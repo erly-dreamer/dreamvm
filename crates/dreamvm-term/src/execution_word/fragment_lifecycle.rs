@@ -5222,11 +5222,49 @@ pub struct SharedFragmentRoot {
     root: RootId,
 }
 
+/// Nonowning identity token for one exact shared Fragment root.
+///
+/// Semantic plans may retain this token without extending the backing or any
+/// external lease lifetime. A purpose-local caller must upgrade and validate
+/// the exact backing generation before projecting a value, then drop the
+/// returned strong root before ending that bounded read.
+pub(super) struct WeakSharedFragmentRoot {
+    backing: Weak<SealedFragmentBacking>,
+    root: RootId,
+    identity: UniqueFragmentIdentity,
+}
+
+impl WeakSharedFragmentRoot {
+    pub(super) const fn identity(&self) -> UniqueFragmentIdentity {
+        self.identity
+    }
+
+    pub(super) fn retained_control_blocks(&self) -> usize {
+        let _ = (&self.backing, &self.root);
+        2
+    }
+
+    pub(super) fn matches_semantic_owner(&self, owner: &SharedFragmentRoot) -> bool {
+        self.identity == owner.fragment_identity()
+            && self
+                .backing
+                .ptr_eq(&Arc::downgrade(&owner.fragment.backing))
+    }
+}
+
 impl SharedFragmentRoot {
     /// Exact Fragment and manifest generations retained by this root.
     #[must_use]
     pub fn fragment_identity(&self) -> UniqueFragmentIdentity {
         self.fragment.identity()
+    }
+
+    pub(super) fn downgrade_for_semantic_plan(&self) -> WeakSharedFragmentRoot {
+        WeakSharedFragmentRoot {
+            backing: Arc::downgrade(&self.fragment.backing),
+            root: self.root.clone(),
+            identity: self.fragment_identity(),
+        }
     }
 
     /// Opaque root identity paired with this exact shared owner.
@@ -10083,11 +10121,7 @@ mod tests {
             words,
             starts,
         );
-        let root = proof.fragment_root_location(
-            FragmentRootShape::Boxed,
-            segment_id,
-            outer_offset,
-        );
+        let root = proof.fragment_root_location(FragmentRootShape::Boxed, segment_id, outer_offset);
         let proof = proof
             .fragment_storage_seal_candidate(vec![segment], vec![root])
             .seal()

@@ -818,9 +818,11 @@ selected Fragment graph and share one semantic normalization schedule.
 The closed admitted-universe store is now implemented beside it. One exact VM
 owns an immutable map built by the shared private 16-way OTP-shaped HAMT
 kernel and fixed DREAM-local semantic hash stream. Nodes path-copy, collisions
-exact-compare, changed-value replacement installs the whole incoming key and
-value pair, and values retire independently. The owning cursor uses a fixed
-17-frame stack and reserves no heap storage. For Fragment roots, absent-key
+exact-compare through a persistent fixed-fanout sequence, changed-value
+replacement installs the whole incoming key and value pair, and values retire
+independently. The owning cursor uses a fixed 17-frame HAMT route plus a
+checked 21-frame collision path and reserves no heap storage. For Fragment
+roots, absent-key
 publication requires sole backing ownership and distinct backing identity
 across key and value. Since no backing `Weak` or clone seam escapes, observing
 a strong count of one while consuming a Fragment root cannot race upward. Old
@@ -916,7 +918,8 @@ retained-map input adapter, arithmetic ordering, ETF, formatting, public hash,
 and cross-VM rebuilding remain open.
 
 The 64-bit store evidence pins 40-byte roots, 88-byte direct-root entries,
-16-byte children, a 48-byte store, and a 584-byte owning cursor. Observations
+16-byte children, a 48-byte store, a 968-byte owning cursor, and a 2,448-byte
+physical topology walker. Observations
 split retained lineage allocation, HAMT, VM-domain, Fragment-backing, and
 portable-atom `Arc` edges. Semantic work
 reports visit counts, peak task, digest, memo, equality-stack and equality-set
@@ -944,12 +947,16 @@ unavailable, so the ceiling is neither an RSS nor a total-allocation claim.
 Production `HamtMapStorage` still owns `imbl::HashMap<Term, Term>`, a local
 `RandomState`, `OnceLock` ordering state, and an O(n) retained default-iteration
 snapshot. The private `0x8b` `HamtDescriptor` now owns one
-`Arc<PersistentMapStore>`, one owner-local binary-lease generation, and no
-mutable execution children. Fresh descriptors start Young. Stopped relocation
-and collection clone that exact store edge once per descriptor and preserve
-its generation, while repeated descriptors preserve store aliases and
-Fragment manifests remain detached ownership rather than collector word
-slots. Record locus, owner, scope, slot generation, initialized-prefix
+`Arc<PersistentMapStore>`, one semantic-authority edge, one resident-origin
+overlay edge, and one owner-local binary-lease generation in 40 bytes. The
+detached form has no mutable execution children. An unpublished purpose-private
+Hybrid form reaches shallow key and value execution words through separately
+traced `ResidentMapOriginDescriptor` records. Fresh descriptors start Young.
+Stopped relocation and collection retain the immutable edges, rewrite resident
+origin tokens, and preserve an existing descriptor's generation, while
+repeated descriptors preserve store aliases and Fragment manifests remain
+detached ownership rather than collector word slots. Record locus, owner,
+scope, slot generation, initialized-prefix
 rollback, and source/candidate terminal laws use the same B5 checks as every
 other cold descriptor. Raw Fragment HamtMap pair carriers instead normalize to
 `ResidentFlatMapDescriptor`; production `HamtMapStorage` admission remains
@@ -973,14 +980,23 @@ same fallible census but contributes no charge; the reachable trace folds the
 neutral totals once under the descriptor's Young or Old generation. One
 reachable descriptor alias charges once, while distinct descriptors over the
 same Store charge separately. Raw B5 requested bytes remain separate from the
-descriptor's one store allocation and `Arc` edge.
+descriptor's known Store allocation, representation-specific semantic edges,
+and Hybrid overlay and origin topology.
 
-HAMT maps use the detached-only exception to these child-owner forms.
+HAMT maps use a detached exception to these child-owner forms.
 `HamtDescriptor` owns one `Arc<PersistentMapStore>` and exposes no mutable
-process word slots. It presents an immutable HAMT interface under a
-`PersistentMapScope`; node layout, fanout, routing-hash width and seed, and
-allocation strategy remain private and reversible. HAMT key and value entries
-contain direct roots of these forms:
+process word slots of its own. Its detached form presents an immutable HAMT
+interface under a `PersistentMapScope`; node layout, fanout, routing-hash width
+and seed, and allocation strategy remain private and reversible. The
+term-layer point-update kernel also has an unpublished purpose-private Hybrid
+form. It combines the immutable Store base with a semantic plan and an overlay
+whose tokens reach separately traced `ResidentMapOriginDescriptor` key and
+value words. Relocation rewrites those tokens through the destination
+inventory, and physical traversal, census, and consuming drop include the
+overlay and origin graph. Production construction and final BEAM-visible
+publication remain closed until every composite-map consumer is joined. HAMT
+key and value entries in the detached Store contain direct roots of these
+forms:
 
 ```text
 PersistentRoot::Inline(PortableImmediate)
@@ -1772,11 +1788,13 @@ trace and quiescence proof.
 Install the separated resident and immutable descriptor child owners in the
 same slice. Fun, flat-map, and native-record descriptors expose their
 family-specific ordered children.
-`HamtDescriptor` uses the detached-only `PersistentMapStore`, whose keys,
-values, routing state, bounded cursors, and ordered materializations contain
-only `PersistentRoot` handles or stable positions. No descriptor may use
-`Term`, `OffHeapTerm`, an untyped payload, or a raw process pointer, and default
-iteration may not retain an O(n) snapshot.
+The detached `HamtDescriptor` uses `PersistentMapStore`, whose keys, values,
+routing state, bounded cursors, and ordered materializations contain only
+`PersistentRoot` handles or stable positions. Its purpose-private unpublished
+Hybrid peer adds a resident origin overlay whose key and value words remain in
+separately traced descriptors; it does not put execution words into the Store.
+No descriptor may use `Term`, `OffHeapTerm`, an untyped payload, or a raw
+process pointer, and default iteration may not retain an O(n) snapshot.
 Private whole-Store comparison borrows two ordered schedules through the same
 VM scope and retains neither schedule nor root after the call.
 
@@ -2461,8 +2479,9 @@ work.
 - Every deferred family needs a concrete `owner-descriptor-v1`; the current
   `LegacyProcessTerm` and `LegacyDetachedTerm` wrappers are classification
   evidence, not production descriptors. The private B5 precursor now proves
-  resident flat-map and native-record child layouts plus the detached-only
-  `PersistentMapStore` HAMT bridge. The store now admits same-VM local identity
+  resident flat-map and native-record child layouts plus the detached
+  `PersistentMapStore` HAMT bridge and unpublished purpose-private Hybrid
+  origin overlay. The store now admits same-VM local identity
   shells, joined local MagicRef shells, joined legacy Resource identities,
   Binary, BitBinary, NativeRecord, structurally sealed Fragment flat-map and
   topology-neutral raw-HAMT pair carriers, and direct same-VM nested Stores with

@@ -1712,6 +1712,9 @@ impl FragmentCopyPlan {
                             .checked_add(planning_allocation(map.children.slots.len()))
                             .ok_or(FragmentHeapCopyRejection::Capacity)?;
                     }
+                    PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::MapOrigin(_)) => {
+                        unreachable!("private resident map origins never enter fragment copying")
+                    }
                     PreparedFragmentDescriptor::Resident(
                         ResidentDescriptorInput::NativeRecord(record),
                     ) => {

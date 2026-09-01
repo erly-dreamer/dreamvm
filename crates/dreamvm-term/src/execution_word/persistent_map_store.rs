@@ -24,7 +24,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use erly_symbols::Atom;
 use num_bigint::{BigInt as NumBigInt, Sign as NumBigIntSign};
@@ -34,8 +34,9 @@ use crate::atom_registry;
 use crate::otp_hamt::{
     BulkKeySemantics, Entry as OtpHamtEntry, InsertPolicy, KeySemantics, MapKeyHash64,
     MapKeyHasher64, OtpHamtAllocationIdentity, OtpHamtConsumingVisitor, OtpHamtCursor,
-    OtpHamtCursorCheckpoint, OtpHamtError, OtpHamtMap, OtpHamtPhysicalEvent, OtpHamtResumeError,
-    PreplannedRow, ValueIdentity,
+    OtpHamtCursorCheckpoint, OtpHamtError, OtpHamtMap, OtpHamtPhysicalEvent,
+    OtpHamtPreparedSelectedRemoval, OtpHamtQueryRoute, OtpHamtResumeError, PreplannedRow,
+    ValueIdentity,
 };
 use crate::vm_identity::ValidatedLocalIdentityPayload;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -49,8 +50,8 @@ use super::fragment_lifecycle::{
     LocalFragmentBuilding, ModuleLiteralInternalRootRejection, RootResolutionRejection,
 };
 use super::persistent_map::{
-    PersistentFragmentSemanticEdge, PersistentMapPairRoot, PersistentRoot,
-    PersistentRootProjection, PortableImmediate,
+    PersistentFragmentSemanticEdge, PersistentFragmentSemanticWeakEdge, PersistentMapPairRoot,
+    PersistentRoot, PersistentRootProjection, PortableImmediate,
 };
 use super::structural_fragment::{
     FragmentBackingV1, FragmentBigIntLimbs, FragmentBigIntSign, FragmentNumericProjection,
@@ -72,7 +73,7 @@ use semantic_kernel::semantic_equal_with;
 use super::BINARY_WINDOW_INLINE;
 
 #[derive(Clone, Copy, Default)]
-struct FixedMapKeyState;
+pub(super) struct FixedMapKeyState;
 
 impl FixedMapKeyState {
     fn build_hasher(self) -> MapKeyHasher64 {
@@ -208,6 +209,10 @@ pub(super) enum PersistentMapRejection {
     AliasedIndependentCohorts,
     DuplicateKey,
     MissingKey,
+    SemanticPlanIdentityMismatch,
+    SemanticPlanSourceChanged,
+    SemanticPlanRoleMismatch,
+    SemanticPlanBindingExpired,
     CursorDepthExceeded,
     Storage {
         stage: &'static str,
@@ -279,6 +284,18 @@ impl fmt::Display for PersistentMapRejection {
                 formatter.write_str("persistent map input contains an exact duplicate key")
             }
             Self::MissingKey => formatter.write_str("persistent map update key is absent"),
+            Self::SemanticPlanIdentityMismatch => {
+                formatter.write_str("persistent semantic plan belongs to another source")
+            }
+            Self::SemanticPlanSourceChanged => {
+                formatter.write_str("persistent semantic plan source publication changed")
+            }
+            Self::SemanticPlanRoleMismatch => {
+                formatter.write_str("persistent semantic plan source role changed")
+            }
+            Self::SemanticPlanBindingExpired => {
+                formatter.write_str("persistent semantic plan owner binding expired")
+            }
             Self::CursorDepthExceeded => {
                 formatter.write_str("persistent map cursor exceeded its closed depth bound")
             }
@@ -631,6 +648,19 @@ impl SemanticWorkspaceBudget {
         Ok(())
     }
 
+    fn release_known_payload_bytes(
+        &self,
+        released_known_payload_bytes: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        let retained = self
+            .live_known_payload_bytes
+            .get()
+            .checked_sub(released_known_payload_bytes)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        self.live_known_payload_bytes.set(retained);
+        Ok(())
+    }
+
     fn reserve_vec<T>(
         &self,
         values: &mut Vec<T>,
@@ -704,6 +734,28 @@ impl SemanticWorkspaceScratchBudget<'_> {
         self.owner
             .peak_known_payload_bytes
             .set(self.owner.peak_known_payload_bytes.get().max(required));
+        self.restore_checkpoint = false;
+        Ok(())
+    }
+
+    fn replace_with_exact_retained_payload(
+        &mut self,
+        retained_known_payload_bytes: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        if retained_known_payload_bytes > self.owner.configured_known_payload_bytes {
+            return Err(self.owner.limit_rejection(retained_known_payload_bytes));
+        }
+        self.owner.peak_known_payload_bytes.set(
+            self.owner.peak_known_payload_bytes.get().max(
+                self.owner
+                    .live_known_payload_bytes
+                    .get()
+                    .max(retained_known_payload_bytes),
+            ),
+        );
+        self.owner
+            .live_known_payload_bytes
+            .set(retained_known_payload_bytes);
         self.restore_checkpoint = false;
         Ok(())
     }
@@ -2070,6 +2122,13 @@ trait FragmentSemanticOwner {
     ) -> Result<bool, PersistentMapRejection> {
         Ok(false)
     }
+
+    fn uses_loader_flat_map_order(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<bool, PersistentMapRejection> {
+        Ok(resolved.shape() == FragmentObjectShape::FlatMap)
+    }
 }
 
 impl FragmentSemanticOwner for PersistentFragmentSemanticEdge {
@@ -2121,6 +2180,20 @@ impl FragmentSemanticOwner for PersistentFragmentSemanticEdge {
     ) -> Result<Option<JoinedFragmentExternalIdentitySemantic<'_>>, PersistentMapRejection> {
         self.joined_external_identity_semantic(resolved)
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
+    }
+
+    fn uses_loader_flat_map_order(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<bool, PersistentMapRejection> {
+        Ok(match self.module_literal_map_lineage() {
+            Ok(Some(lineage)) => matches!(
+                lineage.representation(resolved),
+                Some(ModuleLiteralMapRepresentation::Flat { .. })
+            ),
+            Ok(None) => resolved.shape() == FragmentObjectShape::FlatMap,
+            Err(_) => return Err(PersistentMapRejection::InvalidFragmentProjection),
+        })
     }
 }
 
@@ -2749,6 +2822,12 @@ pub(super) struct CanonicalFragmentMapSchedule {
     map_indices: SemanticTable<ResolvedFragmentRoot, usize>,
     orders: Box<[CanonicalFragmentMapOrder]>,
     pair_indices: Box<[usize]>,
+    /// Purpose-only OTP loader order for nested Flat map comparisons.
+    ///
+    /// Ordinary map comparison, hashing, and enumeration continue to use
+    /// `pair_indices`. This sibling schedule changes only the virtual key and
+    /// value arrays observed by `beam_load_map_key_sort` exact fallback.
+    loader_pair_indices: Box<[usize]>,
     postorder: Box<[usize]>,
     report: CanonicalFragmentMapScheduleReport,
 }
@@ -3511,6 +3590,51 @@ where
             }
         }
     }
+
+    fn map_field_value(
+        &self,
+        map: usize,
+        index: usize,
+        loader_order: bool,
+    ) -> Result<SemanticValue<'_, FragmentPlanObject>, PersistentMapRejection> {
+        let object = *self
+            .plan
+            .maps
+            .get(map)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let order = self
+            .plan
+            .order(map)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        if index >= order.field_count {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        let (semantic_pair, side) = if index < order.pair_count {
+            (index, 0_usize)
+        } else {
+            (index - order.pair_count, 1_usize)
+        };
+        let indices = if loader_order && self.owner.uses_loader_flat_map_order(object)? {
+            &self.plan.loader_pair_indices
+        } else {
+            &self.plan.pair_indices
+        };
+        let physical_pair = *indices
+            .get(
+                order
+                    .order_start
+                    .checked_add(semantic_pair)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+            )
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let pair = self
+            .owner
+            .fragment_backing()?
+            .structural_map_projection(object)?
+            .pair(physical_pair)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        self.word_value(if side == 0 { pair.0 } else { pair.1 })
+    }
 }
 
 impl<Owner> ExactMapKeySemanticSource for FragmentMapSemanticSource<'_, Owner>
@@ -3587,42 +3711,7 @@ where
         index: usize,
     ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
         match object {
-            FragmentPlanObject::Map(map) => {
-                let object = *self
-                    .plan
-                    .maps
-                    .get(map)
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                let order = self
-                    .plan
-                    .order(map)
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                if index >= order.field_count {
-                    return Err(PersistentMapRejection::InvalidFragmentProjection);
-                }
-                let (semantic_pair, side) = if index < order.pair_count {
-                    (index, 0_usize)
-                } else {
-                    (index - order.pair_count, 1_usize)
-                };
-                let physical_pair = *self
-                    .plan
-                    .pair_indices
-                    .get(
-                        order
-                            .order_start
-                            .checked_add(semantic_pair)
-                            .ok_or(PersistentMapRejection::CounterOverflow)?,
-                    )
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                let pair = self
-                    .owner
-                    .fragment_backing()?
-                    .structural_map_projection(object)?
-                    .pair(physical_pair)
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-                self.word_value(if side == 0 { pair.0 } else { pair.1 })
-            }
+            FragmentPlanObject::Map(map) => self.map_field_value(map, index, false),
             FragmentPlanObject::Object(object) => {
                 let backing = self.owner.fragment_backing()?;
                 let word = if object.shape() == FragmentObjectShape::NativeRecord {
@@ -3638,6 +3727,63 @@ where
                 };
                 self.word_value(word)
             }
+        }
+    }
+}
+
+/// Exact semantic source whose nested Flat maps follow the loader's virtual
+/// physical schedule while every descendant scalar keeps ordinary exact
+/// ordering. HAMT maps continue to use the canonical minimum-key schedule.
+struct FragmentLoaderMapSemanticSource<'owner, Owner> {
+    inner: FragmentMapSemanticSource<'owner, Owner>,
+}
+
+impl<'owner, Owner> FragmentLoaderMapSemanticSource<'owner, Owner>
+where
+    Owner: FragmentSemanticOwner,
+{
+    fn new(
+        owner: &'owner Owner,
+        plan: &'owner CanonicalFragmentMapSchedule,
+        root: FragmentPlanRoot,
+    ) -> Result<Self, PersistentMapRejection> {
+        FragmentMapSemanticSource::new(owner, plan, root).map(|inner| Self { inner })
+    }
+}
+
+impl<Owner> ExactMapKeySemanticSource for FragmentLoaderMapSemanticSource<'_, Owner>
+where
+    Owner: FragmentSemanticOwner,
+{
+    type Object = FragmentPlanObject;
+
+    fn root_value(&self) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        self.inner.value_for_root(self.inner.root)
+    }
+
+    fn object_header(
+        &self,
+        object: Self::Object,
+    ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
+        self.inner.object_header(object)
+    }
+
+    fn native_record_field_name(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<&str, PersistentMapRejection> {
+        self.inner.native_record_field_name(object, index)
+    }
+
+    fn object_field_value(
+        &self,
+        object: Self::Object,
+        index: usize,
+    ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
+        match object {
+            FragmentPlanObject::Map(map) => self.inner.map_field_value(map, index, true),
+            FragmentPlanObject::Object(_) => self.inner.object_field_value(object, index),
         }
     }
 }
@@ -3778,19 +3924,31 @@ enum PreparedSemanticRoot<'source> {
     Object(PreparedSemanticObject),
 }
 
-struct PreparedSemanticSource<'source> {
+pub(super) struct PreparedSemanticSource<'source> {
     root: PreparedSemanticRoot<'source>,
-    fragment_edges: &'source [PersistentFragmentSemanticEdge],
+    owners: PreparedSemanticOwners<'source>,
     fragment_edge_indices: &'source SemanticTable<UniqueFragmentIdentity, usize>,
     fragment_owner_schedule_indices: &'source [Option<usize>],
     fragment_schedules: &'source [CanonicalFragmentMapSchedule],
     fragment_map_store_overrides:
-        &'source SemanticTable<(SemanticFragmentOwnerLocus, ResolvedFragmentRoot), usize>,
-    nested_stores: &'source [PersistentNestedStoreEdge],
+        Option<&'source SemanticTable<(SemanticFragmentOwnerLocus, ResolvedFragmentRoot), usize>>,
     nested_store_indices: &'source SemanticTable<PersistentNestedStoreIdentity, usize>,
     nested_orders: &'source [Option<NestedMapOrder>],
     nested_entry_checkpoints: &'source [OtpHamtCursorCheckpoint],
     nested_order_indices: &'source [usize],
+}
+
+enum PreparedSemanticOwners<'source> {
+    Dense {
+        fragment_edges: &'source [PersistentFragmentSemanticEdge],
+        nested_stores: &'source [PersistentNestedStoreEdge],
+    },
+    Sparse {
+        fragment_edges: &'source [(usize, PersistentFragmentSemanticEdge)],
+        fragment_indices: &'source SemanticTable<usize, usize>,
+        nested_stores: &'source [(usize, PersistentNestedStoreEdge)],
+        nested_indices: &'source SemanticTable<usize, usize>,
+    },
 }
 
 impl<'source> PreparedSemanticSource<'source> {
@@ -3798,9 +3956,42 @@ impl<'source> PreparedSemanticSource<'source> {
         &self,
         owner: SemanticFragmentOwnerLocus,
     ) -> Result<&'source PersistentFragmentSemanticEdge, PersistentMapRejection> {
-        self.fragment_edges
-            .get(owner.0)
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+        match &self.owners {
+            PreparedSemanticOwners::Dense { fragment_edges, .. } => fragment_edges
+                .get(owner.0)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection),
+            PreparedSemanticOwners::Sparse {
+                fragment_edges,
+                fragment_indices,
+                ..
+            } => fragment_indices
+                .get(&owner.0)
+                .and_then(|index| fragment_edges.get(*index))
+                .filter(|(ordinal, _)| *ordinal == owner.0)
+                .map(|(_, edge)| edge)
+                .ok_or(PersistentMapRejection::SemanticPlanBindingExpired),
+        }
+    }
+
+    fn nested_store_edge(
+        &self,
+        store: usize,
+    ) -> Result<&'source PersistentNestedStoreEdge, PersistentMapRejection> {
+        match &self.owners {
+            PreparedSemanticOwners::Dense { nested_stores, .. } => nested_stores
+                .get(store)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection),
+            PreparedSemanticOwners::Sparse {
+                nested_stores,
+                nested_indices,
+                ..
+            } => nested_indices
+                .get(&store)
+                .and_then(|index| nested_stores.get(*index))
+                .filter(|(ordinal, _)| *ordinal == store)
+                .map(|(_, edge)| edge)
+                .ok_or(PersistentMapRejection::SemanticPlanBindingExpired),
+        }
     }
 
     fn fragment_plan(
@@ -3834,7 +4025,7 @@ impl<'source> PreparedSemanticSource<'source> {
         ) {
             if let Some(store) = self
                 .fragment_map_store_overrides
-                .get(&(owner, object))
+                .and_then(|overrides| overrides.get(&(owner, object)))
                 .copied()
             {
                 return Ok(SemanticValue::Object(PreparedSemanticObject::Map(
@@ -3959,12 +4150,7 @@ impl<'source> PreparedSemanticSource<'source> {
             .ok_or(PersistentMapRejection::InvalidHamtInvariant {
                 message: "prepared semantic Store map checkpoint is absent",
             })?;
-        let edge =
-            self.nested_stores
-                .get(store)
-                .ok_or(PersistentMapRejection::InvalidHamtInvariant {
-                    message: "prepared semantic Store map owner is absent",
-                })?;
+        let edge = self.nested_store_edge(store)?;
         let entry = edge
             .store()
             .map
@@ -4148,6 +4334,61 @@ impl<'source> PreparedSemanticSource<'source> {
         }
     }
 
+    /// Project one child under OTP loader exact-map ordering.
+    ///
+    /// Only Fragment-backed Flat maps differ from the ordinary semantic
+    /// source. Store-backed HAMTs already expose the exact minimum-key order,
+    /// while tuples, lists, records, and every descendant scalar retain the
+    /// ordinary exact relation.
+    pub(super) fn object_loader_field_value_borrowed(
+        &self,
+        object: PreparedSemanticObject,
+        index: usize,
+    ) -> Result<SemanticValue<'source, PreparedSemanticObject>, PersistentMapRejection> {
+        let PreparedSemanticObject::Map(SemanticMapLocation::Fragment { owner, map }) = object
+        else {
+            return self.object_field_value_borrowed(object, index);
+        };
+        let plan = self.fragment_plan(owner)?;
+        let map_object = *plan
+            .maps
+            .get(map)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        if !self
+            .fragment_edge(owner)?
+            .uses_loader_flat_map_order(map_object)?
+        {
+            return self.object_field_value_borrowed(object, index);
+        }
+        let order = plan
+            .order(map)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        if index >= order.field_count {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        let (pair, side) = if index < order.pair_count {
+            (index, 0_usize)
+        } else {
+            (index - order.pair_count, 1_usize)
+        };
+        let physical = *plan
+            .loader_pair_indices
+            .get(
+                order
+                    .order_start
+                    .checked_add(pair)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+            )
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let (key, value) = self
+            .fragment_edge(owner)?
+            .fragment_backing()?
+            .structural_map_projection(map_object)?
+            .pair(physical)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        self.fragment_word_value(owner, if side == 0 { key } else { value })
+    }
+
     /// Retain one exact value role from a semantically ordered map.
     ///
     /// The returned root is private to the map-value import transaction. It
@@ -4195,6 +4436,15 @@ impl<'source> PreparedSemanticSource<'source> {
                             .fragment_edge(owner)?
                             .fragment_backing()?
                             .resolve_reference(reference)?;
+                        if let Some(store) = self
+                            .fragment_map_store_overrides
+                            .and_then(|overrides| overrides.get(&(owner, resolved)))
+                            .copied()
+                        {
+                            return Ok(PersistentMapPairRoot::NestedMap(
+                                self.nested_store_edge(store)?.clone_for_root(),
+                            ));
+                        }
                         let root = self
                             .fragment_edge(owner)?
                             .select_semantic_child(resolved)
@@ -4771,7 +5021,7 @@ fn finish_semantic_object_hash(
     Ok(hasher.finish())
 }
 
-fn hash_scalar(
+pub(super) fn hash_scalar(
     routing: &FixedMapKeyState,
     scalar: &SemanticScalar<'_>,
     work: &mut SemanticWork,
@@ -5212,7 +5462,7 @@ fn semantic_hash(
 }
 
 #[cfg(test)]
-fn exact_semantic_equal<Left, Right>(
+pub(in crate::execution_word) fn exact_semantic_equal<Left, Right>(
     left_source: &Left,
     right_source: &Right,
 ) -> Result<(bool, SemanticWork), PersistentMapRejection>
@@ -5221,6 +5471,18 @@ where
     Right: ExactMapKeySemanticSource,
 {
     semantic_equal_with(left_source, right_source, SemanticEquality::Exact)
+}
+
+#[cfg(test)]
+pub(in crate::execution_word) fn exact_semantic_compare_for_test<Left, Right>(
+    left_source: &Left,
+    right_source: &Right,
+) -> Result<(Ordering, SemanticWork), PersistentMapRejection>
+where
+    Left: ExactMapKeySemanticSource,
+    Right: ExactMapKeySemanticSource,
+{
+    exact_semantic_compare(left_source, right_source)
 }
 
 #[cfg(test)]
@@ -5751,6 +6013,9 @@ struct PersistentSemanticWorkspace {
     retain_fragment_schedules: bool,
     nested_stores: Vec<PersistentNestedStoreEdge>,
     nested_store_indices: SemanticTable<PersistentNestedStoreIdentity, usize>,
+    nested_plan_store_roots: Vec<usize>,
+    nested_plan_store_reachable: Vec<bool>,
+    nested_plan_reachability_stack: Vec<usize>,
     nested_orders: Vec<Option<NestedMapOrder>>,
     nested_dependency_ranges: Vec<NestedDependencyRange>,
     nested_dependencies: Vec<usize>,
@@ -5811,6 +6076,9 @@ impl Default for PersistentSemanticWorkspace {
             retain_fragment_schedules: false,
             nested_stores: Vec::new(),
             nested_store_indices: SemanticTable::default(),
+            nested_plan_store_roots: Vec::new(),
+            nested_plan_store_reachable: Vec::new(),
+            nested_plan_reachability_stack: Vec::new(),
             nested_orders: Vec::new(),
             nested_dependency_ranges: Vec::new(),
             nested_dependencies: Vec::new(),
@@ -5839,9 +6107,1146 @@ impl Default for PersistentSemanticWorkspace {
 pub(super) struct PersistentSemanticForest {
     roots: Box<[PersistentRoot]>,
     cohort_census: PersistentSemanticRootCensus,
-    workspace: PersistentSemanticWorkspace,
+    fragment_edges: Box<[PersistentFragmentSemanticEdge]>,
+    nested_stores: Box<[PersistentNestedStoreEdge]>,
+    fragment_map_store_overrides:
+        SemanticTable<(SemanticFragmentOwnerLocus, ResolvedFragmentRoot), usize>,
+    dense_nested_schedule: Option<PersistentDenseNestedSemanticSchedule>,
+    plan: Arc<PersistentSemanticPlan>,
     retained_store_arc_edges: usize,
     retained_known_payload_bytes: usize,
+}
+
+struct PersistentDenseNestedSemanticSchedule {
+    store_indices: SemanticTable<PersistentNestedStoreIdentity, usize>,
+    orders: Box<[Option<NestedMapOrder>]>,
+    entry_checkpoints: Box<[OtpHamtCursorCheckpoint]>,
+    order_indices: Box<[usize]>,
+    retained_known_payload_bytes: usize,
+}
+
+/// Payload-owner-free semantic coordinates retained across map-update yields.
+///
+/// Fragment and Store entries are weak allocation bindings. They prevent
+/// control-block address reuse but retain no backing payload, map value,
+/// manifest lease, or nested Store. This type deliberately exposes no upgrade
+/// operation. The selected map-update binder must first validate its exact
+/// source-role, generation, publication, route, and candidate receipt before
+/// a purpose-local projection can reborrow one owner.
+pub(super) struct PersistentSemanticPlan {
+    fragment_bindings: Box<[PersistentFragmentSemanticWeakEdge]>,
+    fragment_edge_indices: SemanticTable<UniqueFragmentIdentity, usize>,
+    fragment_owner_schedule_indices: Box<[Option<usize>]>,
+    fragment_schedules: Box<[CanonicalFragmentMapSchedule]>,
+    nested_bindings: Box<[PersistentNestedStoreWeakEdge]>,
+    nested_store_indices: SemanticTable<PersistentNestedStoreIdentity, usize>,
+    nested_orders: Box<[Option<NestedMapOrder>]>,
+    nested_entry_checkpoints: Box<[OtpHamtCursorCheckpoint]>,
+    nested_order_indices: Box<[usize]>,
+    weak_control_blocks: usize,
+    retained_known_payload_bytes: usize,
+}
+
+/// Explicit accounting for the nonowning semantic-plan boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PersistentSemanticPlanObservation {
+    pub(super) fragment_bindings: usize,
+    pub(super) nested_store_bindings: usize,
+    pub(super) nested_order_count: usize,
+    pub(super) nested_entry_checkpoint_count: usize,
+    pub(super) nested_order_index_count: usize,
+    pub(super) weak_control_blocks: usize,
+    pub(super) retained_known_payload_bytes: usize,
+    pub(super) control_block_header_bytes_unavailable: bool,
+    pub(super) hash_table_bucket_bytes_unavailable: bool,
+    pub(super) allocator_header_bytes_unavailable: bool,
+}
+
+/// Call-local strong owners admitted from one exact current map candidate.
+///
+/// The vectors retain strong immutable owners for the current candidate across
+/// bounded continuations. The map-update holder must clear the session before
+/// changing candidates or publications and before every holder terminal. Only
+/// roots reborrowed from the current immutable base route may populate the
+/// session. Weak plan bindings validate allocation identity without minting
+/// authority.
+pub(super) struct PersistentSemanticPlanBindingSession {
+    fragment_edges: Vec<(usize, PersistentFragmentSemanticEdge)>,
+    fragment_indices: SemanticTable<usize, usize>,
+    nested_stores: Vec<(usize, PersistentNestedStoreEdge)>,
+    nested_indices: SemanticTable<usize, usize>,
+}
+
+/// The one owner family required by a blocked candidate semantic field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReachableSemanticBindingFamily {
+    Fragment,
+    NestedStore,
+}
+
+/// One inductively reachable child owner needed by an unchanged semantic task.
+///
+/// The receipt contains only plan ordinals and the exact parent Store field.
+/// It retains no root, Store, Fragment, execution word, or publication owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReachableSemanticBindingNeed {
+    parent_store: usize,
+    parent_field: usize,
+    family: ReachableSemanticBindingFamily,
+    target_ordinal: usize,
+}
+
+impl ReachableSemanticBindingNeed {
+    pub(super) const fn family(self) -> ReachableSemanticBindingFamily {
+        self.family
+    }
+
+    pub(super) const fn matches_parent(self, object: PreparedSemanticObject, field: usize) -> bool {
+        matches!(
+            object,
+            PreparedSemanticObject::Map(SemanticMapLocation::Store(store))
+                if store == self.parent_store && field == self.parent_field
+        )
+    }
+}
+
+/// Exact immutable base-Store route for one selected map-update hash.
+///
+/// The route owns its path-shared Store topology but exposes no key, value,
+/// node, or persistent root outside this term-private module boundary.
+pub(super) struct PersistentMapUpdateQueryRoute {
+    route: OtpHamtQueryRoute<PersistentRoot, PersistentRoot>,
+    vm: VmIdentityDomain,
+    hamt_dynamic: bool,
+}
+
+pub(super) struct PersistentMapPreparedSelectedRemoval {
+    prepared: OtpHamtPreparedSelectedRemoval<PersistentRoot, PersistentRoot>,
+    vm: VmIdentityDomain,
+}
+
+impl PersistentMapUpdateQueryRoute {
+    pub(super) fn candidate_count(&self) -> usize {
+        self.route.candidate_count()
+    }
+
+    pub(super) fn route_depth(&self) -> usize {
+        self.route.report().route_depth
+    }
+
+    pub(super) fn candidate_key(
+        &self,
+        candidate: usize,
+    ) -> Result<&PersistentRoot, PersistentMapRejection> {
+        self.route
+            .candidate(candidate)
+            .map_err(map_infallible_otp_hamt_error)?
+            .map(|candidate| candidate.key())
+            .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                message: "map-update query candidate is absent",
+            })
+    }
+
+    pub(super) fn candidate_value(
+        &self,
+        candidate: usize,
+    ) -> Result<&PersistentRoot, PersistentMapRejection> {
+        self.route
+            .candidate(candidate)
+            .map_err(map_infallible_otp_hamt_error)?
+            .map(|candidate| candidate.value())
+            .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                message: "map-update query candidate is absent",
+            })
+    }
+
+    pub(super) fn try_prepare_selected_remove(
+        self,
+        candidate: usize,
+    ) -> Result<PersistentMapPreparedSelectedRemoval, PersistentMapRejection> {
+        if !self.hamt_dynamic {
+            return Err(PersistentMapRejection::InvalidHamtInvariant {
+                message: "map-update removal requires dynamic HAMT lineage",
+            });
+        }
+        let selected = self
+            .route
+            .select(candidate)
+            .map_err(map_infallible_otp_hamt_error)?;
+        let prepared = selected
+            .try_prepare_remove()
+            .map_err(|error| map_infallible_otp_hamt_error(error.into_parts().0))?;
+        Ok(PersistentMapPreparedSelectedRemoval {
+            prepared,
+            vm: self.vm,
+        })
+    }
+}
+
+impl PersistentMapPreparedSelectedRemoval {
+    pub(super) fn commit(self) -> PersistentMapStore {
+        let removal = self.prepared.commit();
+        PersistentMapStore {
+            vm: self.vm,
+            map: removal.map,
+            order_lineage: PersistentMapOrderLineage::HamtDynamic,
+        }
+    }
+}
+
+fn map_infallible_otp_hamt_error(
+    error: OtpHamtError<core::convert::Infallible>,
+) -> PersistentMapRejection {
+    match error {
+        OtpHamtError::Semantic(never) => match never {},
+        OtpHamtError::Storage(stage) => PersistentMapRejection::Storage { stage },
+        OtpHamtError::SemanticContract(message) | OtpHamtError::Invariant(message) => {
+            PersistentMapRejection::InvalidHamtInvariant { message }
+        }
+        OtpHamtError::DuplicateKey => PersistentMapRejection::DuplicateKey,
+        OtpHamtError::MissingKey => PersistentMapRejection::MissingKey,
+    }
+}
+
+impl PersistentSemanticPlanBindingSession {
+    pub(super) fn new() -> Self {
+        Self {
+            fragment_edges: Vec::new(),
+            fragment_indices: SemanticTable::default(),
+            nested_stores: Vec::new(),
+            nested_indices: SemanticTable::default(),
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.fragment_edges.clear();
+        self.fragment_indices.clear();
+        self.nested_stores.clear();
+        self.nested_indices.clear();
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.fragment_edges.is_empty()
+            && self.fragment_indices.is_empty()
+            && self.nested_stores.is_empty()
+            && self.nested_indices.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn bound_owner_count(&self) -> usize {
+        self.fragment_edges.len() + self.nested_stores.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn nested_family_is_capacity_full(&self) -> bool {
+        self.nested_stores.len() == self.nested_stores.capacity()
+            || self.nested_indices.len() == self.nested_indices.capacity()
+    }
+
+    pub(super) fn try_reserve_one_fragment(&mut self) -> Result<(), PersistentMapRejection> {
+        if self.fragment_edges.len() == self.fragment_edges.capacity() {
+            self.fragment_edges
+                .try_reserve(1)
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "map-update semantic Fragment bindings",
+                })?;
+        }
+        if self.fragment_indices.len() == self.fragment_indices.capacity() {
+            self.fragment_indices
+                .try_reserve(1)
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "map-update semantic Fragment binding index",
+                })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn try_reserve_one_nested_store(&mut self) -> Result<(), PersistentMapRejection> {
+        if self.nested_stores.len() == self.nested_stores.capacity() {
+            self.nested_stores
+                .try_reserve(1)
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "map-update semantic Store bindings",
+                })?;
+        }
+        if self.nested_indices.len() == self.nested_indices.capacity() {
+            self.nested_indices
+                .try_reserve(1)
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "map-update semantic Store binding index",
+                })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn try_reserve_for_root(
+        &mut self,
+        root: &PersistentRoot,
+    ) -> Result<(), PersistentMapRejection> {
+        match root.project()? {
+            PersistentRootProjection::Inline(_) => Ok(()),
+            PersistentRootProjection::Fragment { .. } => self.try_reserve_one_fragment(),
+            PersistentRootProjection::NestedMap => self.try_reserve_one_nested_store(),
+        }
+    }
+
+    pub(super) fn try_reserve_for_need(
+        &mut self,
+        need: ReachableSemanticBindingNeed,
+    ) -> Result<(), PersistentMapRejection> {
+        match need.family {
+            ReachableSemanticBindingFamily::Fragment => self.try_reserve_one_fragment(),
+            ReachableSemanticBindingFamily::NestedStore => self.try_reserve_one_nested_store(),
+        }
+    }
+
+    pub(super) fn missing_capacity_for_root(
+        &self,
+        plan: &PersistentSemanticPlan,
+        root: &PersistentRoot,
+    ) -> Result<Option<ReachableSemanticBindingFamily>, PersistentMapRejection> {
+        Ok(match root.project()? {
+            PersistentRootProjection::Inline(_) => None,
+            PersistentRootProjection::Fragment { .. } => {
+                let identity = root
+                    .fragment_storage_identity()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let ordinal = plan
+                    .fragment_edge_indices
+                    .get(&identity)
+                    .copied()
+                    .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+                if self.fragment_indices.contains_key(&ordinal) {
+                    None
+                } else if self.fragment_edges.len() == self.fragment_edges.capacity()
+                    || self.fragment_indices.len() == self.fragment_indices.capacity()
+                {
+                    Some(ReachableSemanticBindingFamily::Fragment)
+                } else {
+                    None
+                }
+            }
+            PersistentRootProjection::NestedMap => {
+                let identity = root
+                    .nested_store_edge()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                    .identity();
+                let ordinal = plan
+                    .nested_store_indices
+                    .get(&identity)
+                    .copied()
+                    .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+                if self.nested_indices.contains_key(&ordinal) {
+                    None
+                } else if self.nested_stores.len() == self.nested_stores.capacity()
+                    || self.nested_indices.len() == self.nested_indices.capacity()
+                {
+                    Some(ReachableSemanticBindingFamily::NestedStore)
+                } else {
+                    None
+                }
+            }
+        })
+    }
+
+    pub(super) fn need_still_requires_capacity(&self, need: ReachableSemanticBindingNeed) -> bool {
+        match need.family {
+            ReachableSemanticBindingFamily::Fragment => {
+                self.fragment_edges.len() == self.fragment_edges.capacity()
+                    || self.fragment_indices.len() == self.fragment_indices.capacity()
+            }
+            ReachableSemanticBindingFamily::NestedStore => {
+                self.nested_stores.len() == self.nested_stores.capacity()
+                    || self.nested_indices.len() == self.nested_indices.capacity()
+            }
+        }
+    }
+
+    pub(super) fn try_reserve_family(
+        &mut self,
+        family: ReachableSemanticBindingFamily,
+    ) -> Result<(), PersistentMapRejection> {
+        match family {
+            ReachableSemanticBindingFamily::Fragment => self.try_reserve_one_fragment(),
+            ReachableSemanticBindingFamily::NestedStore => self.try_reserve_one_nested_store(),
+        }
+    }
+
+    fn bound_nested_root<'source>(
+        &'source self,
+        plan: &PersistentSemanticPlan,
+        store: usize,
+        field: usize,
+    ) -> Result<&'source PersistentRoot, PersistentMapRejection> {
+        let order = plan
+            .nested_orders
+            .get(store)
+            .copied()
+            .flatten()
+            .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+        let field_count = order
+            .len
+            .checked_mul(2)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        if field >= field_count {
+            return Err(PersistentMapRejection::InvalidHamtInvariant {
+                message: "semantic binding parent field is outside the Store map",
+            });
+        }
+        let (pair, side) = if field < order.len {
+            (field, NestedRootSide::Key)
+        } else {
+            (field - order.len, NestedRootSide::Value)
+        };
+        let physical = *plan
+            .nested_order_indices
+            .get(
+                order
+                    .order_start
+                    .checked_add(pair)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+            )
+            .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+        let checkpoint = *plan
+            .nested_entry_checkpoints
+            .get(
+                order
+                    .checkpoint_start
+                    .checked_add(physical)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+            )
+            .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+        let edge = self
+            .nested_indices
+            .get(&store)
+            .and_then(|index| self.nested_stores.get(*index))
+            .filter(|(ordinal, _)| *ordinal == store)
+            .map(|(_, edge)| edge)
+            .ok_or(PersistentMapRejection::SemanticPlanBindingExpired)?;
+        let entry = edge
+            .store()
+            .map
+            .entry_from_checkpoint(checkpoint)
+            .map_err(|_| PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+        Ok(match side {
+            NestedRootSide::Key => entry.key(),
+            NestedRootSide::Value => entry.value(),
+        })
+    }
+
+    pub(super) fn binding_need_for_child(
+        &self,
+        plan: &PersistentSemanticPlan,
+        object: PreparedSemanticObject,
+        field: usize,
+    ) -> Result<Option<ReachableSemanticBindingNeed>, PersistentMapRejection> {
+        let PreparedSemanticObject::Map(SemanticMapLocation::Store(parent_store)) = object else {
+            return Ok(None);
+        };
+        let root = self.bound_nested_root(plan, parent_store, field)?;
+        let (family, target_ordinal, already_bound) = match root.project()? {
+            PersistentRootProjection::Inline(_) => return Ok(None),
+            PersistentRootProjection::Fragment { .. } => {
+                let identity = root
+                    .fragment_storage_identity()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let ordinal = plan
+                    .fragment_edge_indices
+                    .get(&identity)
+                    .copied()
+                    .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+                (
+                    ReachableSemanticBindingFamily::Fragment,
+                    ordinal,
+                    self.fragment_indices.contains_key(&ordinal),
+                )
+            }
+            PersistentRootProjection::NestedMap => {
+                let identity = root
+                    .nested_store_edge()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                    .identity();
+                let ordinal = plan
+                    .nested_store_indices
+                    .get(&identity)
+                    .copied()
+                    .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+                (
+                    ReachableSemanticBindingFamily::NestedStore,
+                    ordinal,
+                    self.nested_indices.contains_key(&ordinal),
+                )
+            }
+        };
+        Ok((!already_bound).then_some(ReachableSemanticBindingNeed {
+            parent_store,
+            parent_field: field,
+            family,
+            target_ordinal,
+        }))
+    }
+
+    pub(super) fn bind_need_no_growth(
+        &mut self,
+        plan: &PersistentSemanticPlan,
+        need: ReachableSemanticBindingNeed,
+    ) -> Result<(), PersistentMapRejection> {
+        let root = self
+            .bound_nested_root(plan, need.parent_store, need.parent_field)?
+            .clone();
+        let matches = match (need.family, root.project()?) {
+            (
+                ReachableSemanticBindingFamily::Fragment,
+                PersistentRootProjection::Fragment { .. },
+            ) => {
+                root.fragment_storage_identity()
+                    .and_then(|identity| plan.fragment_edge_indices.get(&identity).copied())
+                    == Some(need.target_ordinal)
+            }
+            (ReachableSemanticBindingFamily::NestedStore, PersistentRootProjection::NestedMap) => {
+                root.nested_store_edge()
+                    .and_then(|edge| plan.nested_store_indices.get(&edge.identity()).copied())
+                    == Some(need.target_ordinal)
+            }
+            _ => false,
+        };
+        if !matches {
+            return Err(PersistentMapRejection::SemanticPlanIdentityMismatch);
+        }
+        self.bind_root_no_growth(plan, &root)
+    }
+
+    pub(super) fn bind_root_no_growth(
+        &mut self,
+        plan: &PersistentSemanticPlan,
+        root: &PersistentRoot,
+    ) -> Result<(), PersistentMapRejection> {
+        match root.project()? {
+            PersistentRootProjection::Inline(_) => Ok(()),
+            PersistentRootProjection::Fragment { .. } => {
+                let identity = root
+                    .fragment_storage_identity()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let ordinal = plan
+                    .fragment_edge_indices
+                    .get(&identity)
+                    .copied()
+                    .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+                if self.fragment_indices.contains_key(&ordinal) {
+                    return Ok(());
+                }
+                if self.fragment_edges.len() == self.fragment_edges.capacity()
+                    || self.fragment_indices.len() == self.fragment_indices.capacity()
+                {
+                    return Err(PersistentMapRejection::SemanticContract {
+                        message: "map-update Fragment binding capacity was not reserved",
+                    });
+                }
+                let edge = root
+                    .clone_fragment_for_semantic_operation()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                if plan
+                    .fragment_bindings
+                    .get(ordinal)
+                    .is_none_or(|binding| !binding.matches_semantic_owner(&edge))
+                {
+                    return Err(PersistentMapRejection::SemanticPlanBindingExpired);
+                }
+                let index = self.fragment_edges.len();
+                self.fragment_edges.push((ordinal, edge));
+                if self.fragment_indices.insert(ordinal, index).is_some() {
+                    return Err(PersistentMapRejection::SemanticPlanIdentityMismatch);
+                }
+                Ok(())
+            }
+            PersistentRootProjection::NestedMap => {
+                let edge = root
+                    .nested_store_edge()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let ordinal = plan
+                    .nested_store_indices
+                    .get(&edge.identity())
+                    .copied()
+                    .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+                if self.nested_indices.contains_key(&ordinal) {
+                    return Ok(());
+                }
+                if self.nested_stores.len() == self.nested_stores.capacity()
+                    || self.nested_indices.len() == self.nested_indices.capacity()
+                {
+                    return Err(PersistentMapRejection::SemanticContract {
+                        message: "map-update Store binding capacity was not reserved",
+                    });
+                }
+                let edge = edge.clone_for_semantic_operation();
+                if plan
+                    .nested_bindings
+                    .get(ordinal)
+                    .is_none_or(|binding| !binding.matches_semantic_owner(&edge))
+                {
+                    return Err(PersistentMapRejection::SemanticPlanBindingExpired);
+                }
+                let index = self.nested_stores.len();
+                self.nested_stores.push((ordinal, edge));
+                if self.nested_indices.insert(ordinal, index).is_some() {
+                    return Err(PersistentMapRejection::SemanticPlanIdentityMismatch);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn prepared_source<'source>(
+        &'source self,
+        plan: &'source PersistentSemanticPlan,
+        root: &'source PersistentRoot,
+    ) -> Result<PreparedSemanticSource<'source>, PersistentMapRejection> {
+        let prepared_root = match root.project()? {
+            PersistentRootProjection::Inline(immediate) => PreparedSemanticRoot::Inline(immediate),
+            PersistentRootProjection::Fragment { resolved, .. } => {
+                let identity = root
+                    .fragment_storage_identity()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let owner = plan
+                    .fragment_edge_indices
+                    .get(&identity)
+                    .copied()
+                    .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+                if !self.fragment_indices.contains_key(&owner) {
+                    return Err(PersistentMapRejection::SemanticPlanBindingExpired);
+                }
+                PreparedSemanticRoot::Object(PreparedSemanticObject::Fragment {
+                    owner: SemanticFragmentOwnerLocus(owner),
+                    object: resolved,
+                })
+            }
+            PersistentRootProjection::NestedMap => {
+                let edge = root
+                    .nested_store_edge()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let store = plan
+                    .nested_store_indices
+                    .get(&edge.identity())
+                    .copied()
+                    .ok_or(PersistentMapRejection::SemanticPlanIdentityMismatch)?;
+                if !self.nested_indices.contains_key(&store) {
+                    return Err(PersistentMapRejection::SemanticPlanBindingExpired);
+                }
+                PreparedSemanticRoot::Object(PreparedSemanticObject::Map(
+                    SemanticMapLocation::Store(store),
+                ))
+            }
+        };
+        Ok(PreparedSemanticSource {
+            root: prepared_root,
+            owners: PreparedSemanticOwners::Sparse {
+                fragment_edges: &self.fragment_edges,
+                fragment_indices: &self.fragment_indices,
+                nested_stores: &self.nested_stores,
+                nested_indices: &self.nested_indices,
+            },
+            fragment_edge_indices: &plan.fragment_edge_indices,
+            fragment_owner_schedule_indices: &plan.fragment_owner_schedule_indices,
+            fragment_schedules: &plan.fragment_schedules,
+            fragment_map_store_overrides: None,
+            nested_store_indices: &plan.nested_store_indices,
+            nested_orders: &plan.nested_orders,
+            nested_entry_checkpoints: &plan.nested_entry_checkpoints,
+            nested_order_indices: &plan.nested_order_indices,
+        })
+    }
+}
+
+impl PersistentSemanticPlan {
+    fn finish(
+        workspace: &mut PersistentSemanticWorkspace,
+        budget: &SemanticWorkspaceBudget,
+    ) -> Result<
+        (
+            Arc<Self>,
+            Box<[PersistentFragmentSemanticEdge]>,
+            Box<[PersistentNestedStoreEdge]>,
+            Option<PersistentDenseNestedSemanticSchedule>,
+        ),
+        PersistentMapRejection,
+    > {
+        let mut fragment_bindings = Vec::new();
+        budget.reserve_vec(
+            &mut fragment_bindings,
+            workspace.fragment_edges.len(),
+            true,
+            "semantic-plan Fragment weak bindings",
+        )?;
+        fragment_bindings.extend(
+            workspace
+                .fragment_edges
+                .iter()
+                .map(PersistentFragmentSemanticEdge::downgrade_for_plan),
+        );
+        let split_dense_nested_schedule = workspace
+            .nested_plan_store_reachable
+            .iter()
+            .any(|reachable| !reachable);
+        let plan_nested_store_count = workspace
+            .nested_plan_store_reachable
+            .iter()
+            .filter(|reachable| **reachable)
+            .count();
+        let mut nested_bindings = Vec::new();
+        budget.reserve_vec(
+            &mut nested_bindings,
+            plan_nested_store_count,
+            true,
+            "semantic-plan nested Store weak bindings",
+        )?;
+        for (store, reachable) in workspace
+            .nested_stores
+            .iter()
+            .zip(&workspace.nested_plan_store_reachable)
+        {
+            if *reachable {
+                nested_bindings.push(store.downgrade_for_semantic_plan());
+            }
+        }
+
+        let mut plan_nested_store_indices = SemanticTable::default();
+        let mut plan_nested_orders = Vec::new();
+        let mut plan_nested_entry_checkpoints = Vec::new();
+        let mut plan_nested_order_indices = Vec::new();
+        if split_dense_nested_schedule {
+            budget.reserve_table(
+                &mut plan_nested_store_indices,
+                plan_nested_store_count,
+                "semantic-plan filtered Store identity index",
+            )?;
+            budget.reserve_vec(
+                &mut plan_nested_orders,
+                plan_nested_store_count,
+                true,
+                "semantic-plan filtered Store order ranges",
+            )?;
+            let plan_nested_entry_count = workspace
+                .nested_orders
+                .iter()
+                .zip(&workspace.nested_plan_store_reachable)
+                .try_fold(0_usize, |total, (order, reachable)| {
+                    if !reachable {
+                        return Ok(total);
+                    }
+                    total
+                        .checked_add(
+                            order
+                                .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                                    message: "reachable semantic-plan Store order is absent",
+                                })?
+                                .len,
+                        )
+                        .ok_or(PersistentMapRejection::CounterOverflow)
+                })?;
+            budget.reserve_vec(
+                &mut plan_nested_entry_checkpoints,
+                plan_nested_entry_count,
+                true,
+                "semantic-plan filtered Store checkpoints",
+            )?;
+            budget.reserve_vec(
+                &mut plan_nested_order_indices,
+                plan_nested_entry_count,
+                true,
+                "semantic-plan filtered Store order indices",
+            )?;
+            for (old_store, reachable) in workspace
+                .nested_plan_store_reachable
+                .iter()
+                .copied()
+                .enumerate()
+            {
+                if !reachable {
+                    continue;
+                }
+                let edge = workspace.nested_stores.get(old_store).ok_or(
+                    PersistentMapRejection::InvalidHamtInvariant {
+                        message: "reachable semantic-plan Store owner is absent",
+                    },
+                )?;
+                let order = workspace
+                    .nested_orders
+                    .get(old_store)
+                    .copied()
+                    .flatten()
+                    .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                        message: "reachable semantic-plan Store order is absent",
+                    })?;
+                let checkpoint_end = order
+                    .checkpoint_start
+                    .checked_add(order.len)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                let order_end = order
+                    .order_start
+                    .checked_add(order.len)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                let checkpoint_start = plan_nested_entry_checkpoints.len();
+                let order_start = plan_nested_order_indices.len();
+                plan_nested_entry_checkpoints.extend_from_slice(
+                    workspace
+                        .nested_entry_checkpoints
+                        .get(order.checkpoint_start..checkpoint_end)
+                        .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                            message: "reachable semantic-plan Store checkpoints are absent",
+                        })?,
+                );
+                plan_nested_order_indices.extend_from_slice(
+                    workspace
+                        .nested_order_indices
+                        .get(order.order_start..order_end)
+                        .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                            message: "reachable semantic-plan Store order indices are absent",
+                        })?,
+                );
+                let new_store = plan_nested_orders.len();
+                plan_nested_orders.push(Some(NestedMapOrder {
+                    checkpoint_start,
+                    order_start,
+                    len: order.len,
+                }));
+                if plan_nested_store_indices
+                    .insert(edge.identity(), new_store)
+                    .is_some()
+                {
+                    return Err(PersistentMapRejection::InvalidHamtInvariant {
+                        message: "semantic-plan Store identity was filtered twice",
+                    });
+                }
+            }
+        } else {
+            plan_nested_store_indices = core::mem::take(&mut workspace.nested_store_indices);
+            plan_nested_orders = core::mem::take(&mut workspace.nested_orders);
+            plan_nested_entry_checkpoints =
+                core::mem::take(&mut workspace.nested_entry_checkpoints);
+            plan_nested_order_indices = core::mem::take(&mut workspace.nested_order_indices);
+        }
+
+        let fragment_edges = finish_semantic_exact_box(
+            core::mem::take(&mut workspace.fragment_edges),
+            "semantic-forest Fragment owner box",
+            Some(budget),
+        )?;
+        let nested_stores = finish_semantic_exact_box(
+            core::mem::take(&mut workspace.nested_stores),
+            "semantic-forest nested Store owner box",
+            Some(budget),
+        )?;
+        let fragment_bindings = finish_semantic_exact_box(
+            fragment_bindings,
+            "semantic-plan Fragment weak binding box",
+            Some(budget),
+        )?;
+        let nested_bindings = finish_semantic_exact_box(
+            nested_bindings,
+            "semantic-plan nested Store weak binding box",
+            Some(budget),
+        )?;
+        let fragment_owner_schedule_indices = finish_semantic_exact_box(
+            core::mem::take(&mut workspace.fragment_owner_schedule_indices),
+            "semantic-plan Fragment schedule index box",
+            Some(budget),
+        )?;
+        let fragment_schedules = finish_semantic_exact_box(
+            core::mem::take(&mut workspace.fragment_schedules),
+            "semantic-plan Fragment schedule box",
+            Some(budget),
+        )?;
+        let nested_orders = finish_semantic_exact_box(
+            plan_nested_orders,
+            "semantic-plan nested order box",
+            Some(budget),
+        )?;
+        let nested_entry_checkpoints = finish_semantic_exact_box(
+            plan_nested_entry_checkpoints,
+            "semantic-plan nested checkpoint box",
+            Some(budget),
+        )?;
+        let nested_order_indices = finish_semantic_exact_box(
+            plan_nested_order_indices,
+            "semantic-plan nested order index box",
+            Some(budget),
+        )?;
+        let dense_nested_schedule = if split_dense_nested_schedule {
+            let store_indices = core::mem::take(&mut workspace.nested_store_indices);
+            let orders = finish_semantic_exact_box(
+                core::mem::take(&mut workspace.nested_orders),
+                "semantic-forest dense nested order box",
+                Some(budget),
+            )?;
+            let entry_checkpoints = finish_semantic_exact_box(
+                core::mem::take(&mut workspace.nested_entry_checkpoints),
+                "semantic-forest dense nested checkpoint box",
+                Some(budget),
+            )?;
+            let order_indices = finish_semantic_exact_box(
+                core::mem::take(&mut workspace.nested_order_indices),
+                "semantic-forest dense nested order index box",
+                Some(budget),
+            )?;
+            let retained_known_payload_bytes = size_of::<PersistentDenseNestedSemanticSchedule>()
+                .checked_add(
+                    store_indices
+                        .capacity()
+                        .checked_mul(size_of::<(PersistentNestedStoreIdentity, usize)>())
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                )
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        orders
+                            .len()
+                            .checked_mul(size_of::<Option<NestedMapOrder>>())?,
+                    )
+                })
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        entry_checkpoints
+                            .len()
+                            .checked_mul(size_of::<OtpHamtCursorCheckpoint>())?,
+                    )
+                })
+                .and_then(|bytes| {
+                    bytes.checked_add(order_indices.len().checked_mul(size_of::<usize>())?)
+                })
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            Some(PersistentDenseNestedSemanticSchedule {
+                store_indices,
+                orders,
+                entry_checkpoints,
+                order_indices,
+                retained_known_payload_bytes,
+            })
+        } else {
+            None
+        };
+        let fragment_weak_control_blocks = fragment_bindings
+            .iter()
+            .try_fold(0_usize, |total, binding| {
+                total.checked_add(binding.retained_control_blocks())
+            })
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let nested_weak_control_blocks = nested_bindings
+            .iter()
+            .try_fold(0_usize, |total, binding| {
+                total.checked_add(binding.retained_control_blocks())
+            })
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let weak_control_blocks = fragment_weak_control_blocks
+            .checked_add(nested_weak_control_blocks)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let fragment_schedule_inner_payload_bytes =
+            fragment_schedules
+                .iter()
+                .try_fold(0_usize, |total, schedule| {
+                    let payload = usize::try_from(schedule.report.retained_known_payload_bytes())
+                        .map_err(|_| PersistentMapRejection::CounterOverflow)?;
+                    total
+                        .checked_add(payload)
+                        .ok_or(PersistentMapRejection::CounterOverflow)
+                })?;
+        let retained_known_payload_bytes = size_of::<Self>()
+            .checked_add(
+                fragment_bindings
+                    .len()
+                    .checked_mul(size_of::<PersistentFragmentSemanticWeakEdge>())
+                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+            )
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    nested_bindings
+                        .len()
+                        .checked_mul(size_of::<PersistentNestedStoreWeakEdge>())?,
+                )
+            })
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    fragment_owner_schedule_indices
+                        .len()
+                        .checked_mul(size_of::<Option<usize>>())?,
+                )
+            })
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    fragment_schedules
+                        .len()
+                        .checked_mul(size_of::<CanonicalFragmentMapSchedule>())?,
+                )
+            })
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    nested_orders
+                        .len()
+                        .checked_mul(size_of::<Option<NestedMapOrder>>())?,
+                )
+            })
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    nested_entry_checkpoints
+                        .len()
+                        .checked_mul(size_of::<OtpHamtCursorCheckpoint>())?,
+                )
+            })
+            .and_then(|bytes| {
+                bytes.checked_add(nested_order_indices.len().checked_mul(size_of::<usize>())?)
+            })
+            .and_then(|bytes| bytes.checked_add(fragment_schedule_inner_payload_bytes))
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    workspace
+                        .fragment_edge_indices
+                        .capacity()
+                        .checked_mul(size_of::<(UniqueFragmentIdentity, usize)>())?,
+                )
+            })
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    plan_nested_store_indices
+                        .capacity()
+                        .checked_mul(size_of::<(PersistentNestedStoreIdentity, usize)>())?,
+                )
+            })
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let plan = Self {
+            fragment_bindings,
+            fragment_edge_indices: core::mem::take(&mut workspace.fragment_edge_indices),
+            fragment_owner_schedule_indices,
+            fragment_schedules,
+            nested_bindings,
+            nested_store_indices: plan_nested_store_indices,
+            nested_orders,
+            nested_entry_checkpoints,
+            nested_order_indices,
+            weak_control_blocks,
+            retained_known_payload_bytes,
+        };
+        budget.preflight_growth(0, 1, size_of::<Self>())?;
+        semantic_reserve_attempt("semantic-plan Arc payload")?;
+        let plan = Arc::new(plan);
+        budget.commit_growth(0, 1, size_of::<Self>())?;
+        Ok((plan, fragment_edges, nested_stores, dense_nested_schedule))
+    }
+
+    fn prepared_source<'source>(
+        &'source self,
+        root: &'source PersistentRoot,
+        fragment_edges: &'source [PersistentFragmentSemanticEdge],
+        nested_stores: &'source [PersistentNestedStoreEdge],
+        fragment_map_store_overrides: Option<
+            &'source SemanticTable<(SemanticFragmentOwnerLocus, ResolvedFragmentRoot), usize>,
+        >,
+        dense_nested_schedule: Option<&'source PersistentDenseNestedSemanticSchedule>,
+    ) -> Result<PreparedSemanticSource<'source>, PersistentMapRejection> {
+        let (nested_store_indices, nested_orders, nested_entry_checkpoints, nested_order_indices) =
+            dense_nested_schedule.map_or(
+                (
+                    &self.nested_store_indices,
+                    self.nested_orders.as_ref(),
+                    self.nested_entry_checkpoints.as_ref(),
+                    self.nested_order_indices.as_ref(),
+                ),
+                |dense| {
+                    (
+                        &dense.store_indices,
+                        dense.orders.as_ref(),
+                        dense.entry_checkpoints.as_ref(),
+                        dense.order_indices.as_ref(),
+                    )
+                },
+            );
+        if fragment_edges.len() != self.fragment_bindings.len()
+            || dense_nested_schedule.is_none() && nested_stores.len() != self.nested_bindings.len()
+        {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        let prepared_root = match root.project()? {
+            PersistentRootProjection::Inline(immediate) => PreparedSemanticRoot::Inline(immediate),
+            PersistentRootProjection::Fragment { resolved, .. } => {
+                let identity = root
+                    .fragment_storage_identity()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let owner = self
+                    .fragment_edge_indices
+                    .get(&identity)
+                    .copied()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                if self
+                    .fragment_bindings
+                    .get(owner)
+                    .is_none_or(|binding| binding.identity() != identity)
+                    || fragment_edges
+                        .get(owner)
+                        .is_none_or(|edge| edge.identity() != identity)
+                {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                PreparedSemanticRoot::Object(PreparedSemanticObject::Fragment {
+                    owner: SemanticFragmentOwnerLocus(owner),
+                    object: resolved,
+                })
+            }
+            PersistentRootProjection::NestedMap => {
+                let edge = root
+                    .nested_store_edge()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let store = nested_store_indices
+                    .get(&edge.identity())
+                    .copied()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                if dense_nested_schedule.is_none()
+                    && self
+                        .nested_bindings
+                        .get(store)
+                        .is_none_or(|binding| binding.identity != edge.identity())
+                    || nested_stores
+                        .get(store)
+                        .is_none_or(|owner| owner.identity() != edge.identity())
+                {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                }
+                PreparedSemanticRoot::Object(PreparedSemanticObject::Map(
+                    SemanticMapLocation::Store(store),
+                ))
+            }
+        };
+        Ok(PreparedSemanticSource {
+            root: prepared_root,
+            owners: PreparedSemanticOwners::Dense {
+                fragment_edges,
+                nested_stores,
+            },
+            fragment_edge_indices: &self.fragment_edge_indices,
+            fragment_owner_schedule_indices: &self.fragment_owner_schedule_indices,
+            fragment_schedules: &self.fragment_schedules,
+            fragment_map_store_overrides,
+            nested_store_indices,
+            nested_orders,
+            nested_entry_checkpoints,
+            nested_order_indices,
+        })
+    }
+
+    pub(super) fn observation(&self) -> PersistentSemanticPlanObservation {
+        PersistentSemanticPlanObservation {
+            fragment_bindings: self.fragment_bindings.len(),
+            nested_store_bindings: self.nested_bindings.len(),
+            nested_order_count: self.nested_orders.len(),
+            nested_entry_checkpoint_count: self.nested_entry_checkpoints.len(),
+            nested_order_index_count: self.nested_order_indices.len(),
+            weak_control_blocks: self.weak_control_blocks,
+            retained_known_payload_bytes: self.retained_known_payload_bytes,
+            control_block_header_bytes_unavailable: true,
+            hash_table_bucket_bytes_unavailable: true,
+            allocator_header_bytes_unavailable: true,
+        }
+    }
+
+    fn retained_known_payload_bytes(&self) -> usize {
+        self.retained_known_payload_bytes
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5932,7 +7337,7 @@ impl PersistentSemanticForest {
         root_refs.extend(roots.iter());
         let mut workspace = PersistentSemanticWorkspace::default();
         if let Some(stores) = module_literal_stores {
-            workspace.prepare_module_literal_store_overrides(&root_refs, stores, Some(budget))?;
+            workspace.prepare_module_literal_fragment_schedule(&root_refs, stores, Some(budget))?;
         }
         workspace.prepare_nested_maps(&root_refs, Some(budget))?;
         let mut census_stack = Vec::new();
@@ -5990,25 +7395,58 @@ impl PersistentSemanticForest {
                 }
             }
         }
-        let workspace_known_payload_bytes = workspace.bulk_latched_known_payload_bytes()?;
         let retained_store_arc_edges = roots
             .iter()
             .filter(|root| root.is_nested_map())
             .count()
             .checked_add(workspace.nested_stores.len())
             .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let (plan, fragment_edges, nested_stores, dense_nested_schedule) =
+            PersistentSemanticPlan::finish(&mut workspace, budget)?;
+        let fragment_map_store_overrides =
+            core::mem::take(&mut workspace.fragment_map_store_overrides);
         let retained_known_payload_bytes = roots
             .len()
             .checked_mul(size_of::<PersistentRoot>())
-            .and_then(|roots| roots.checked_add(workspace_known_payload_bytes))
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    fragment_edges
+                        .len()
+                        .checked_mul(size_of::<PersistentFragmentSemanticEdge>())?,
+                )
+            })
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    nested_stores
+                        .len()
+                        .checked_mul(size_of::<PersistentNestedStoreEdge>())?,
+                )
+            })
+            .and_then(|bytes| {
+                bytes.checked_add(fragment_map_store_overrides.capacity().checked_mul(
+                    size_of::<((SemanticFragmentOwnerLocus, ResolvedFragmentRoot), usize)>(),
+                )?)
+            })
+            .and_then(|bytes| bytes.checked_add(plan.retained_known_payload_bytes()))
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    dense_nested_schedule
+                        .as_ref()
+                        .map_or(0, |schedule| schedule.retained_known_payload_bytes),
+                )
+            })
             .and_then(|bytes| bytes.checked_add(size_of::<PersistentSemanticRootCensus>()))
             .ok_or(PersistentMapRejection::CounterOverflow)?;
-        preparation_scratch.retain_known_payload_bytes(retained_known_payload_bytes)?;
+        preparation_scratch.replace_with_exact_retained_payload(retained_known_payload_bytes)?;
         drop(preparation_scratch);
         Ok(Self {
             roots,
             cohort_census,
-            workspace,
+            fragment_edges,
+            nested_stores,
+            fragment_map_store_overrides,
+            dense_nested_schedule,
+            plan,
             retained_store_arc_edges,
             retained_known_payload_bytes,
         })
@@ -6024,8 +7462,7 @@ impl PersistentSemanticForest {
 
     #[cfg(test)]
     pub(super) fn shares_store_for_test(&self, expected: &Arc<PersistentMapStore>) -> bool {
-        self.workspace
-            .nested_stores
+        self.nested_stores
             .iter()
             .any(|edge| Arc::ptr_eq(&edge.0, expected))
     }
@@ -6058,11 +7495,19 @@ impl PersistentSemanticForest {
         &self,
         index: usize,
     ) -> Result<PreparedSemanticSource<'_>, PersistentMapRejection> {
-        self.workspace.prepared_source(
+        self.plan.prepared_source(
             self.roots
                 .get(index)
                 .ok_or(PersistentMapRejection::InvalidFragmentRoot)?,
+            &self.fragment_edges,
+            &self.nested_stores,
+            Some(&self.fragment_map_store_overrides),
+            self.dense_nested_schedule.as_ref(),
         )
+    }
+
+    pub(super) fn semantic_plan(&self) -> &Arc<PersistentSemanticPlan> {
+        &self.plan
     }
 
     pub(super) fn root_value_at(
@@ -6098,6 +7543,16 @@ impl PersistentSemanticForest {
     ) -> Result<SemanticValue<'_, PreparedSemanticObject>, PersistentMapRejection> {
         self.source_for(index)?
             .object_field_value_borrowed(object, field)
+    }
+
+    pub(super) fn object_loader_field_value_at(
+        &self,
+        index: usize,
+        object: PreparedSemanticObject,
+        field: usize,
+    ) -> Result<SemanticValue<'_, PreparedSemanticObject>, PersistentMapRejection> {
+        self.source_for(index)?
+            .object_loader_field_value_borrowed(object, field)
     }
 
     /// Retain one value from one exact semantic map root for the selected
@@ -6151,6 +7606,15 @@ impl ExactMapKeySemanticSource for PersistentSemanticForestRoot<'_> {
 }
 
 impl PersistentSemanticForestRoot<'_> {
+    pub(super) fn object_loader_field_value(
+        &self,
+        object: PreparedSemanticObject,
+        field: usize,
+    ) -> Result<SemanticValue<'_, PreparedSemanticObject>, PersistentMapRejection> {
+        self.forest
+            .object_loader_field_value_at(self.root, object, field)
+    }
+
     pub(super) fn map_value_import(
         self,
         object: PreparedSemanticObject,
@@ -6281,6 +7745,15 @@ impl PersistentSemanticWorkspace {
         root: &PersistentRoot,
         budget: Option<&SemanticWorkspaceBudget>,
     ) -> Result<Option<(usize, ResolvedFragmentRoot)>, PersistentMapRejection> {
+        self.register_fragment_root_with_schedule_roots(root, None, budget)
+    }
+
+    fn register_fragment_root_with_schedule_roots(
+        &mut self,
+        root: &PersistentRoot,
+        schedule_roots: Option<&[ResolvedFragmentRoot]>,
+        budget: Option<&SemanticWorkspaceBudget>,
+    ) -> Result<Option<(usize, ResolvedFragmentRoot)>, PersistentMapRejection> {
         let Some(identity) = root.fragment_storage_identity() else {
             return Ok(None);
         };
@@ -6337,9 +7810,10 @@ impl PersistentSemanticWorkspace {
                 .clone_fragment_for_semantic_operation()
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
             let live_workspace_before_plan = usize_u64(self.bulk_latched_known_payload_bytes()?)?;
+            let one_root = [resolved];
             let unreported = prepare_unreported_canonical_fragment_map_schedule(
                 &edge,
-                &[resolved],
+                schedule_roots.unwrap_or(&one_root),
                 FragmentMapValidationPolicy::CompleteRoots,
                 budget,
             )?;
@@ -6416,33 +7890,56 @@ impl PersistentSemanticWorkspace {
         Ok(Some((owner, resolved)))
     }
 
-    fn prepare_module_literal_store_overrides(
+    fn prepare_module_literal_fragment_schedule(
         &mut self,
         roots: &[&PersistentRoot],
         stores: &[Arc<PersistentMapStore>],
         budget: Option<&SemanticWorkspaceBudget>,
     ) -> Result<(), PersistentMapRejection> {
-        for root in roots {
-            self.register_fragment_root(root, budget)?;
+        let mut first = None;
+        let mut identity = None;
+        let mut resolved = Vec::new();
+        Self::reserve_vec(
+            &mut resolved,
+            roots.len(),
+            true,
+            "activated semantic Fragment cohort roots",
+            budget,
+        )?;
+        for &root in roots {
+            let Some(root_identity) = root.fragment_storage_identity() else {
+                continue;
+            };
+            if identity.is_some_and(|identity| identity != root_identity) {
+                return Err(PersistentMapRejection::InvalidHamtInvariant {
+                    message: "activated module semantic roots must share one Fragment backing",
+                });
+            }
+            first.get_or_insert(root);
+            identity = Some(root_identity);
+            resolved.push(
+                root.resolve_fragment()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,
+            );
         }
-        if stores.is_empty() {
-            return Ok(());
+        if let Some(root) = first {
+            self.register_fragment_root_with_schedule_roots(root, Some(&resolved), budget)?;
         }
-        if self.fragment_edges.len() != 1 {
+        if !stores.is_empty() && self.fragment_edges.len() != 1 {
             return Err(PersistentMapRejection::InvalidHamtInvariant {
                 message: "activated module semantic roots must share one Fragment backing",
             });
         }
-        let owner = SemanticFragmentOwnerLocus(0);
-        let mut loci = Vec::new();
-        Self::reserve_vec(
-            &mut loci,
-            stores.len(),
-            true,
-            "activated semantic HAMT lineage loci",
-            budget,
-        )?;
-        {
+        if !stores.is_empty() {
+            let mut loci = Vec::new();
+            Self::reserve_vec(
+                &mut loci,
+                stores.len(),
+                true,
+                "activated semantic HAMT lineage loci",
+                budget,
+            )?;
             let lineage = self.fragment_edges[0]
                 .module_literal_map_lineage()
                 .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
@@ -6464,31 +7961,32 @@ impl PersistentSemanticWorkspace {
                         .0,
                 );
             }
-        }
-        Self::reserve_table(
-            &mut self.fragment_map_store_overrides,
-            stores.len(),
-            self.allow_growth,
-            "activated semantic Fragment map Store overrides",
-            budget,
-        )?;
-        for (locus, store) in loci.into_iter().zip(stores) {
-            let edge = PersistentNestedStoreEdge::from_shared(Arc::clone(store));
-            let simultaneous = self
-                .nested_stores
-                .len()
-                .checked_add(1)
-                .ok_or(PersistentMapRejection::CounterOverflow)?;
-            self.record_nested_edge_clone(simultaneous)?;
-            let store = self.register_nested_edge(edge, budget)?;
-            if self
-                .fragment_map_store_overrides
-                .insert((owner, locus), store)
-                .is_some()
-            {
-                return Err(PersistentMapRejection::InvalidHamtInvariant {
-                    message: "activated module HAMT locus was registered twice",
-                });
+            let owner = SemanticFragmentOwnerLocus(0);
+            Self::reserve_table(
+                &mut self.fragment_map_store_overrides,
+                stores.len(),
+                self.allow_growth,
+                "activated semantic Fragment map Store overrides",
+                budget,
+            )?;
+            for (locus, store) in loci.into_iter().zip(stores) {
+                let edge = PersistentNestedStoreEdge::from_shared(Arc::clone(store));
+                let simultaneous = self
+                    .nested_stores
+                    .len()
+                    .checked_add(1)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                self.record_nested_edge_clone(simultaneous)?;
+                let store = self.register_nested_edge(edge, budget)?;
+                if self
+                    .fragment_map_store_overrides
+                    .insert((owner, locus), store)
+                    .is_some()
+                {
+                    return Err(PersistentMapRejection::InvalidHamtInvariant {
+                        message: "activated module HAMT locus was registered twice",
+                    });
+                }
             }
         }
         Ok(())
@@ -6530,12 +8028,14 @@ impl PersistentSemanticWorkspace {
         };
         Ok(PreparedSemanticSource {
             root: prepared_root,
-            fragment_edges: &self.fragment_edges,
+            owners: PreparedSemanticOwners::Dense {
+                fragment_edges: &self.fragment_edges,
+                nested_stores: &self.nested_stores,
+            },
             fragment_edge_indices: &self.fragment_edge_indices,
             fragment_owner_schedule_indices: &self.fragment_owner_schedule_indices,
             fragment_schedules: &self.fragment_schedules,
-            fragment_map_store_overrides: &self.fragment_map_store_overrides,
-            nested_stores: &self.nested_stores,
+            fragment_map_store_overrides: Some(&self.fragment_map_store_overrides),
             nested_store_indices: &self.nested_store_indices,
             nested_orders: &self.nested_orders,
             nested_entry_checkpoints: &self.nested_entry_checkpoints,
@@ -6621,6 +8121,15 @@ impl PersistentSemanticWorkspace {
             (
                 self.nested_store_indices.capacity(),
                 size_of::<(PersistentNestedStoreIdentity, usize)>(),
+            ),
+            (self.nested_plan_store_roots.capacity(), size_of::<usize>()),
+            (
+                self.nested_plan_store_reachable.capacity(),
+                size_of::<bool>(),
+            ),
+            (
+                self.nested_plan_reachability_stack.capacity(),
+                size_of::<usize>(),
             ),
             (
                 self.nested_orders.capacity(),
@@ -7020,6 +8529,27 @@ impl PersistentSemanticWorkspace {
             None,
         )?;
         Self::reserve_vec(
+            &mut self.nested_plan_store_roots,
+            nested.store_count,
+            true,
+            "persistent semantic plan Store roots",
+            None,
+        )?;
+        Self::reserve_vec(
+            &mut self.nested_plan_store_reachable,
+            nested.store_count,
+            true,
+            "persistent semantic plan Store reachability",
+            None,
+        )?;
+        Self::reserve_vec(
+            &mut self.nested_plan_reachability_stack,
+            nested.dependency_count,
+            true,
+            "persistent semantic plan Store reachability stack",
+            None,
+        )?;
+        Self::reserve_vec(
             &mut self.nested_orders,
             nested.store_count,
             true,
@@ -7133,6 +8663,9 @@ impl PersistentSemanticWorkspace {
         self.fragment_schedule_builder_peak = 0;
         self.nested_stores.clear();
         self.nested_store_indices.clear();
+        self.nested_plan_store_roots.clear();
+        self.nested_plan_store_reachable.clear();
+        self.nested_plan_reachability_stack.clear();
         self.nested_orders.clear();
         self.nested_dependency_ranges.clear();
         self.nested_dependencies.clear();
@@ -7244,7 +8777,16 @@ impl PersistentSemanticWorkspace {
             .checked_add(1)
             .ok_or(PersistentMapRejection::CounterOverflow)?;
         self.record_nested_edge_clone(simultaneous)?;
-        self.register_nested_edge(edge, budget).map(Some)
+        let index = self.register_nested_edge(edge, budget)?;
+        Self::reserve_vec(
+            &mut self.nested_plan_store_roots,
+            1,
+            self.allow_growth,
+            "persistent semantic plan Store roots",
+            budget,
+        )?;
+        self.nested_plan_store_roots.push(index);
+        Ok(Some(index))
     }
 
     fn nested_store_index(
@@ -7363,6 +8905,69 @@ impl PersistentSemanticWorkspace {
                 len: self.nested_dependencies.len() - start,
             });
             scan += 1;
+        }
+
+        Self::reserve_vec(
+            &mut self.nested_plan_store_reachable,
+            self.nested_stores.len(),
+            self.allow_growth,
+            "persistent semantic plan Store reachability",
+            budget,
+        )?;
+        self.nested_plan_store_reachable
+            .resize(self.nested_stores.len(), false);
+        self.nested_plan_store_roots.sort_unstable();
+        self.nested_plan_store_roots.dedup();
+        Self::reserve_vec(
+            &mut self.nested_plan_reachability_stack,
+            self.nested_dependencies.len(),
+            self.allow_growth,
+            "persistent semantic plan Store reachability stack",
+            budget,
+        )?;
+        for source in self.nested_plan_store_roots.iter().copied() {
+            let range = *self.nested_dependency_ranges.get(source).ok_or(
+                PersistentMapRejection::InvalidHamtInvariant {
+                    message: "semantic plan source Store dependency range is absent",
+                },
+            )?;
+            let end = range
+                .start
+                .checked_add(range.len)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            self.nested_plan_reachability_stack.extend(
+                self.nested_dependencies
+                    .get(range.start..end)
+                    .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                        message: "semantic plan source Store dependencies are absent",
+                    })?
+                    .iter()
+                    .copied(),
+            );
+        }
+        while let Some(store) = self.nested_plan_reachability_stack.pop() {
+            let reachable = self.nested_plan_store_reachable.get_mut(store).ok_or(
+                PersistentMapRejection::InvalidHamtInvariant {
+                    message: "semantic plan Store root is outside the dense registry",
+                },
+            )?;
+            if *reachable {
+                continue;
+            }
+            *reachable = true;
+            if self.nested_plan_store_roots.binary_search(&store).is_ok() {
+                continue;
+            }
+            let range = *self.nested_dependency_ranges.get(store).ok_or(
+                PersistentMapRejection::InvalidHamtInvariant {
+                    message: "semantic plan Store dependency range is absent",
+                },
+            )?;
+            self.nested_plan_reachability_stack.extend(
+                self.nested_dependencies[range.start..range.start + range.len]
+                    .iter()
+                    .copied(),
+            );
         }
 
         let store_count = self.nested_stores.len();
@@ -8147,6 +9752,22 @@ impl PersistentSemanticWorkspace {
     }
 }
 
+pub(super) fn semantic_compare_persistent_roots(
+    left: &PersistentRoot,
+    right: &PersistentRoot,
+) -> Result<Ordering, PersistentMapRejection> {
+    let mut workspace = PersistentSemanticWorkspace::default();
+    workspace.compare_roots(left, right)
+}
+
+pub(super) fn semantic_equal_persistent_roots(
+    left: &PersistentRoot,
+    right: &PersistentRoot,
+) -> Result<bool, PersistentMapRejection> {
+    let mut workspace = PersistentSemanticWorkspace::default();
+    workspace.exact_equal_operation(left, right, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES)
+}
+
 #[derive(Clone, Copy)]
 struct PersistentSemantics;
 
@@ -8749,12 +10370,19 @@ fn finish_semantic_exact_box<T>(
         return Ok(values.into_boxed_slice());
     }
     let expected = values.len();
+    let replaced_payload_bytes = values
+        .capacity()
+        .checked_mul(size_of::<T>())
+        .ok_or(PersistentMapRejection::CounterOverflow)?;
     let mut exact = Vec::new();
     reserve_semantic_vec_with_budget(&mut exact, expected, true, stage, budget)?;
     if exact.capacity() != expected {
         return Err(PersistentMapRejection::Storage { stage });
     }
     exact.extend(values);
+    if let Some(budget) = budget {
+        budget.release_known_payload_bytes(replaced_payload_bytes)?;
+    }
     Ok(exact.into_boxed_slice())
 }
 
@@ -8789,9 +10417,11 @@ struct FragmentMapScheduleReportInputs {
     builder_map_capacity: usize,
     builder_order_capacity: usize,
     builder_pair_index_capacity: usize,
+    builder_loader_pair_index_capacity: usize,
     map_box_replaced: bool,
     order_box_replaced: bool,
     pair_index_box_replaced: bool,
+    loader_pair_index_box_replaced: bool,
     discovery_visit_capacity: usize,
     discovery_stack_capacity: usize,
     postorder_capacity: usize,
@@ -8815,7 +10445,13 @@ fn fragment_map_schedule_report(
         payload_bytes(plan.maps.len(), size_of::<ResolvedFragmentRoot>())?;
     let retained_order_range_bytes =
         payload_bytes(plan.orders.len(), size_of::<CanonicalFragmentMapOrder>())?;
-    let retained_pair_index_bytes = payload_bytes(plan.pair_indices.len(), size_of::<usize>())?;
+    let retained_canonical_pair_index_bytes =
+        payload_bytes(plan.pair_indices.len(), size_of::<usize>())?;
+    let retained_loader_pair_index_bytes =
+        payload_bytes(plan.loader_pair_indices.len(), size_of::<usize>())?;
+    let retained_pair_index_bytes = retained_canonical_pair_index_bytes
+        .checked_add(retained_loader_pair_index_bytes)
+        .ok_or(PersistentMapRejection::CounterOverflow)?;
     let retained_postorder_bytes = payload_bytes(plan.postorder.len(), size_of::<usize>())?;
     let retained_map_index_entry_payload_bytes = payload_bytes(
         plan.map_indices.capacity(),
@@ -8860,6 +10496,15 @@ fn fragment_map_schedule_report(
         )
     })
     .and_then(|bytes| {
+        bytes.checked_add(
+            payload_bytes(
+                inputs.builder_loader_pair_index_capacity,
+                size_of::<usize>(),
+            )
+            .ok()?,
+        )
+    })
+    .and_then(|bytes| {
         bytes.checked_add(payload_bytes(inputs.postorder_capacity, size_of::<usize>()).ok()?)
     })
     .ok_or(PersistentMapRejection::CounterOverflow)?;
@@ -8873,6 +10518,10 @@ fn fragment_map_schedule_report(
     )?;
     let builder_pair_index_bytes =
         payload_bytes(inputs.builder_pair_index_capacity, size_of::<usize>())?;
+    let builder_loader_pair_index_bytes = payload_bytes(
+        inputs.builder_loader_pair_index_capacity,
+        size_of::<usize>(),
+    )?;
     let builder_postorder_bytes = payload_bytes(inputs.postorder_capacity, size_of::<usize>())?;
     let mut boxing_live_bytes = builder_vector_bytes;
     let mut boxing_peak_bytes = boxing_live_bytes;
@@ -8901,12 +10550,23 @@ fn fragment_map_schedule_report(
     if inputs.pair_index_box_replaced {
         boxing_peak_bytes = boxing_peak_bytes.max(
             boxing_live_bytes
-                .checked_add(retained_pair_index_bytes)
+                .checked_add(retained_canonical_pair_index_bytes)
                 .ok_or(PersistentMapRejection::CounterOverflow)?,
         );
         boxing_live_bytes = boxing_live_bytes
             .checked_sub(builder_pair_index_bytes)
-            .and_then(|bytes| bytes.checked_add(retained_pair_index_bytes))
+            .and_then(|bytes| bytes.checked_add(retained_canonical_pair_index_bytes))
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+    }
+    if inputs.loader_pair_index_box_replaced {
+        boxing_peak_bytes = boxing_peak_bytes.max(
+            boxing_live_bytes
+                .checked_add(retained_loader_pair_index_bytes)
+                .ok_or(PersistentMapRejection::CounterOverflow)?,
+        );
+        boxing_live_bytes = boxing_live_bytes
+            .checked_sub(builder_loader_pair_index_bytes)
+            .and_then(|bytes| bytes.checked_add(retained_loader_pair_index_bytes))
             .ok_or(PersistentMapRejection::CounterOverflow)?;
     }
     if inputs.postorder_capacity != plan.postorder.len() {
@@ -8942,6 +10602,7 @@ fn fragment_map_schedule_report(
         + size_of::<Vec<FragmentMapDiscoveryFrame>>()
         + size_of::<Vec<usize>>()
         + size_of::<Vec<CanonicalFragmentMapOrder>>()
+        + size_of::<Vec<usize>>()
         + size_of::<Vec<usize>>();
     let postbox_control_inline_bytes = size_of::<CanonicalFragmentMapSchedule>()
         + size_of::<SemanticTable<ResolvedFragmentRoot, NestedVisitState>>()
@@ -8965,6 +10626,7 @@ fn fragment_map_schedule_report(
         retained_known_allocations: u64::from(!plan.maps.is_empty())
             + u64::from(!plan.orders.is_empty())
             + u64::from(!plan.pair_indices.is_empty())
+            + u64::from(!plan.loader_pair_indices.is_empty())
             + u64::from(!plan.postorder.is_empty())
             + u64::from(plan.map_indices.capacity() != 0),
         builder_map_capacity: inputs.builder_map_capacity,
@@ -9156,14 +10818,26 @@ fn prepare_unreported_canonical_fragment_map_schedule(
         planner_budget,
     )?;
     pair_indices.resize(pair_total, 0);
+    let mut loader_pair_indices = Vec::new();
+    reserve_semantic_vec_with_budget(
+        &mut loader_pair_indices,
+        pair_total,
+        true,
+        "Fragment loader map pair indices",
+        planner_budget,
+    )?;
+    loader_pair_indices.resize(pair_total, 0);
 
     let builder_map_capacity = maps.capacity();
     let builder_order_capacity = orders.capacity();
     let builder_pair_index_capacity = pair_indices.capacity();
+    let builder_loader_pair_index_capacity = loader_pair_indices.capacity();
     let postorder_capacity = postorder.capacity();
     let map_box_replaced = builder_map_capacity != maps.len();
     let order_box_replaced = builder_order_capacity != orders.len();
     let pair_index_box_replaced = builder_pair_index_capacity != pair_indices.len();
+    let loader_pair_index_box_replaced =
+        builder_loader_pair_index_capacity != loader_pair_indices.len();
 
     let mut plan = CanonicalFragmentMapSchedule {
         identity: owner.fragment_identity(),
@@ -9173,6 +10847,11 @@ fn prepare_unreported_canonical_fragment_map_schedule(
         pair_indices: finish_semantic_exact_box(
             pair_indices,
             "Fragment map pair indices box",
+            planner_budget,
+        )?,
+        loader_pair_indices: finish_semantic_exact_box(
+            loader_pair_indices,
+            "Fragment loader map pair indices box",
             planner_budget,
         )?,
         postorder: finish_semantic_exact_box(
@@ -9275,6 +10954,79 @@ fn prepare_unreported_canonical_fragment_map_schedule(
             .copy_from_slice(&current);
     }
 
+    // The loader's root Atom/Atom shortcut is deliberately confined to each
+    // Flat map's virtual key-array schedule. Every fallback comparison uses
+    // ordinary exact semantics whose nested Flat children consult schedules
+    // already completed by this postorder walk. HAMTs keep the canonical
+    // exact-minimum schedule.
+    for &map in plan.postorder.iter() {
+        let order = plan.orders[map];
+        let object = plan.maps[map];
+        if !owner.uses_loader_flat_map_order(object)? {
+            let source =
+                &plan.pair_indices[order.order_start..order.order_start + order.pair_count];
+            plan.loader_pair_indices[order.order_start..order.order_start + order.pair_count]
+                .copy_from_slice(source);
+            continue;
+        }
+        current.clear();
+        current.extend(0..order.pair_count);
+        stable_sort_indices(
+            &mut current,
+            &mut scratch[..order.pair_count],
+            |left, right| {
+                let projection = backing.structural_map_projection(object)?;
+                let left = projection
+                    .pair(left)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                    .0;
+                let right = projection
+                    .pair(right)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                    .0;
+                let direct = match (left.decode()?, right.decode()?) {
+                    (
+                        DecodedFragmentStorageWord::Atom(left),
+                        DecodedFragmentStorageWord::Atom(right),
+                    ) => Some(left.cmp(&right)),
+                    _ => None,
+                };
+                let (ordering, work) = match direct {
+                    Some(ordering) => (
+                        ordering,
+                        SemanticWork {
+                            exact_comparisons: 1,
+                            ..SemanticWork::default()
+                        },
+                    ),
+                    None => {
+                        let left = FragmentLoaderMapSemanticSource::new(
+                            owner,
+                            &plan,
+                            FragmentPlanRoot::Word(left),
+                        )?;
+                        let right = FragmentLoaderMapSemanticSource::new(
+                            owner,
+                            &plan,
+                            FragmentPlanRoot::Word(right),
+                        )?;
+                        exact_semantic_compare_using_budget(&left, &right, planner_budget)?
+                    }
+                };
+                semantic_work = semantic_work.checked_add(work)?;
+                comparison_scratch_peak =
+                    comparison_scratch_peak.max(work.scratch_peak_known_payload_bytes);
+                comparison_task_capacity = comparison_task_capacity
+                    .max(usize::try_from(work.equality_stack_capacity).unwrap_or(usize::MAX));
+                comparison_seen_capacity = comparison_seen_capacity
+                    .max(usize::try_from(work.equality_seen_capacity).unwrap_or(usize::MAX));
+                Ok(ordering)
+            },
+        )?;
+        plan.loader_pair_indices[order.order_start..order.order_start + order.pair_count]
+            .copy_from_slice(&current);
+    }
+
     let validation_work = match validation {
         FragmentMapValidationPolicy::CompleteRoots => {
             if let Some(&root) = roots.first() {
@@ -9319,9 +11071,11 @@ fn prepare_unreported_canonical_fragment_map_schedule(
         builder_map_capacity,
         builder_order_capacity,
         builder_pair_index_capacity,
+        builder_loader_pair_index_capacity,
         map_box_replaced,
         order_box_replaced,
         pair_index_box_replaced,
+        loader_pair_index_box_replaced,
         discovery_visit_capacity: visit_states.capacity(),
         discovery_stack_capacity: dfs.capacity(),
         postorder_capacity,
@@ -9608,8 +11362,30 @@ impl PersistentMapMutationError {
 /// below, but it cannot borrow the Store or its `Arc`.
 pub(super) struct PersistentNestedStoreEdge(Arc<PersistentMapStore>);
 
+/// Nonowning identity token for one nested Store in a semantic plan.
+///
+/// Keeping the allocation control block prevents address reuse without
+/// retaining any map entry, Fragment, binary lease, or nested Store value.
+/// Callers upgrade one exact ordinal only after validating the enclosing
+/// source-role and publication receipt.
+struct PersistentNestedStoreWeakEdge {
+    store: Weak<PersistentMapStore>,
+    identity: PersistentNestedStoreIdentity,
+}
+
+impl PersistentNestedStoreWeakEdge {
+    fn retained_control_blocks(&self) -> usize {
+        let _ = &self.store;
+        1
+    }
+
+    fn matches_semantic_owner(&self, owner: &PersistentNestedStoreEdge) -> bool {
+        self.identity == owner.identity() && self.store.ptr_eq(&Arc::downgrade(&owner.0))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct PersistentNestedStoreIdentity(usize);
+pub(super) struct PersistentNestedStoreIdentity(usize);
 
 impl PersistentNestedStoreIdentity {
     fn from_store(store: &PersistentMapStore) -> Self {
@@ -9634,11 +11410,18 @@ impl PersistentNestedStoreEdge {
         Self(Arc::clone(&self.0))
     }
 
+    fn downgrade_for_semantic_plan(&self) -> PersistentNestedStoreWeakEdge {
+        PersistentNestedStoreWeakEdge {
+            store: Arc::downgrade(&self.0),
+            identity: self.identity(),
+        }
+    }
+
     fn into_unique_store(self) -> Option<PersistentMapStore> {
         Arc::into_inner(self.0)
     }
 
-    fn identity(&self) -> PersistentNestedStoreIdentity {
+    pub(super) fn identity(&self) -> PersistentNestedStoreIdentity {
         PersistentNestedStoreIdentity::from_store(&self.0)
     }
 
@@ -9849,6 +11632,28 @@ const _: () = {
 };
 
 impl PersistentMapStore {
+    pub(super) fn prepare_map_update_query_route(
+        &self,
+        hash: MapKeyHash64,
+    ) -> Result<PersistentMapUpdateQueryRoute, PersistentMapRejection> {
+        self.map
+            .prepare_query_route(hash)
+            .map(|route| PersistentMapUpdateQueryRoute {
+                route,
+                vm: self.vm.clone(),
+                hamt_dynamic: matches!(self.order_lineage, PersistentMapOrderLineage::HamtDynamic),
+            })
+            .map_err(map_infallible_otp_hamt_error)
+    }
+
+    #[cfg(test)]
+    pub(super) fn map_update_hash_for_test(
+        &self,
+        root: &PersistentRoot,
+    ) -> Result<u64, PersistentMapRejection> {
+        PersistentSemanticWorkspace::default().hash_root(&FixedMapKeyState, root)
+    }
+
     fn new_with_source(vm: VmIdentityDomain, source: PersistentMapSourceOrder) -> Self {
         Self {
             vm,
@@ -11631,7 +13436,7 @@ struct PersistentMapCursor {
 }
 
 const _: () = {
-    assert!(size_of::<PersistentMapCursor>() == 584);
+    assert!(size_of::<PersistentMapCursor>() == 968);
     assert!(align_of::<PersistentMapCursor>() == 8);
 };
 
@@ -11660,6 +13465,7 @@ pub(super) struct PersistentMapObservation {
     store_count: usize,
     entries: usize,
     node_allocations: usize,
+    node_slice_allocations: usize,
     entry_allocations: usize,
     node_inline_bytes: usize,
     child_slice_bytes: usize,
@@ -11819,11 +13625,12 @@ impl PersistentMapObservation {
         .and_then(|bytes| bytes.checked_add(self.fragment_requested_bytes))
         .ok_or(PersistentMapRejection::CounterOverflow)?;
         let retained_requested_allocations = usize_u64(self.store_count)?
-            .checked_add(
-                usize_u64(self.node_allocations)?
-                    .checked_mul(2)
-                    .ok_or(PersistentMapRejection::CounterOverflow)?,
-            )
+            .checked_add(usize_u64(self.node_allocations)?)
+            .and_then(|count| {
+                usize_u64(self.node_slice_allocations)
+                    .ok()?
+                    .checked_add(count)
+            })
             .and_then(|count| usize_u64(self.entry_allocations).ok()?.checked_add(count))
             .and_then(|count| count.checked_add(self.order_lineage_known_allocations))
             .and_then(|count| count.checked_add(self.fragment_requested_allocations))
@@ -12109,6 +13916,10 @@ impl PersistentMapObservation {
                             .node_allocations
                             .checked_add(1)
                             .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.node_slice_allocations = self
+                            .node_slice_allocations
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
                         self.child_slice_bytes = self
                             .child_slice_bytes
                             .checked_add(child_bytes)
@@ -12146,6 +13957,10 @@ impl PersistentMapObservation {
                     )? {
                         self.node_allocations = self
                             .node_allocations
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.node_slice_allocations = self
+                            .node_slice_allocations
                             .checked_add(1)
                             .ok_or(PersistentMapRejection::CounterOverflow)?;
                         self.child_slice_bytes = self
@@ -12193,16 +14008,89 @@ impl PersistentMapObservation {
                             .ok_or(PersistentMapRejection::CounterOverflow)?;
                         self.hamt_arc_edges = self
                             .hamt_arc_edges
-                            .checked_add(len)
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    } else {
+                        self.skipped_hamt_containers = self
+                            .skipped_hamt_containers
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        events.skip_current_container();
+                    }
+                }
+                OtpHamtPhysicalEvent::CollisionSequenceLeafStart {
+                    entry_count,
+                    entry_bytes,
+                    node_bytes,
+                    ..
+                } => {
+                    let identity = allocation_identity.expect("node start has allocation identity");
+                    if insert_hamt_allocation_identity(
+                        self,
+                        seen_hamt_allocations,
+                        identity,
+                        "persistent observation HAMT allocation identities",
+                    )? {
+                        self.node_allocations = self
+                            .node_allocations
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.node_slice_allocations = self
+                            .node_slice_allocations
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.node_inline_bytes = self
+                            .node_inline_bytes
+                            .checked_add(node_bytes)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.hamt_arc_edges = self
+                            .hamt_arc_edges
+                            .checked_add(entry_count)
                             .ok_or(PersistentMapRejection::CounterOverflow)?;
                         self.collision_slice_bytes = self
                             .collision_slice_bytes
-                            .checked_add(
-                                len.checked_mul(size_of::<
-                                    Arc<OtpHamtEntry<PersistentRoot, PersistentRoot>>,
-                                >())
-                                .ok_or(PersistentMapRejection::CounterOverflow)?,
-                            )
+                            .checked_add(entry_bytes)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    } else {
+                        self.skipped_hamt_containers = self
+                            .skipped_hamt_containers
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        events.skip_current_container();
+                    }
+                }
+                OtpHamtPhysicalEvent::CollisionSequenceBranchStart {
+                    child_count,
+                    child_bytes,
+                    node_bytes,
+                    ..
+                } => {
+                    let identity = allocation_identity.expect("node start has allocation identity");
+                    if insert_hamt_allocation_identity(
+                        self,
+                        seen_hamt_allocations,
+                        identity,
+                        "persistent observation HAMT allocation identities",
+                    )? {
+                        self.node_allocations = self
+                            .node_allocations
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.node_slice_allocations = self
+                            .node_slice_allocations
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.node_inline_bytes = self
+                            .node_inline_bytes
+                            .checked_add(node_bytes)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.child_slice_bytes = self
+                            .child_slice_bytes
+                            .checked_add(child_bytes)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        self.hamt_arc_edges = self
+                            .hamt_arc_edges
+                            .checked_add(child_count)
                             .ok_or(PersistentMapRejection::CounterOverflow)?;
                     } else {
                         self.skipped_hamt_containers = self
@@ -12237,6 +14125,7 @@ impl PersistentMapObservation {
                     )?;
                 }
                 OtpHamtPhysicalEvent::CollisionEnd => {}
+                OtpHamtPhysicalEvent::CollisionSequenceEnd => {}
             }
         }
         Ok(())
@@ -15219,7 +17108,10 @@ mod tests {
             align_of::<OtpHamtEntry<PersistentRoot, PersistentRoot>>(),
             8
         );
-        assert_eq!(size_of::<PersistentMapCursor>(), 584);
+        // The cursor retains the complete sixteen-level HAMT route plus one
+        // checked twenty-one-frame collision-sequence path without heap
+        // scratch. The occupancy-derived sequence bound keeps this fixed.
+        assert_eq!(size_of::<PersistentMapCursor>(), 968);
         assert_eq!(size_of::<PersistentMapStore>(), 48);
     }
 
@@ -19745,7 +21637,9 @@ mod tests {
     #[test]
     fn persistent_semantic_forest_reuses_one_preparation_and_kernel_budget() {
         let domains = TestDomains::new();
-        let (fragment_key, fragment_probe) = domains.flat_map_of_small_pairs(&[(1, 10), (2, 20)]);
+        let resource_drops = Arc::new(AtomicUsize::new(0));
+        let (fragment_key, fragment_probe) =
+            domains.resource(counted_resource(Arc::clone(&resource_drops)));
         let nested = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
             vec![(small(3), small(30))],
@@ -19769,6 +21663,29 @@ mod tests {
         .unwrap();
         let prepared_live = operation.budget.live_known_payload_bytes.get();
         assert!(prepared_live > 0);
+        assert_eq!(
+            prepared_live,
+            operation.prepared.retained_known_payload_bytes()
+        );
+        let retained_plan = Arc::clone(operation.prepared.semantic_plan());
+        let plan_observation = retained_plan.observation();
+        assert!(plan_observation.fragment_bindings > 0);
+        assert!(plan_observation.nested_store_bindings > 0);
+        assert_eq!(
+            plan_observation.weak_control_blocks,
+            plan_observation
+                .fragment_bindings
+                .checked_mul(2)
+                .and_then(|blocks| blocks.checked_add(plan_observation.nested_store_bindings))
+                .unwrap()
+        );
+        assert!(
+            plan_observation.retained_known_payload_bytes > size_of::<PersistentSemanticPlan>()
+        );
+        assert!(plan_observation.control_block_header_bytes_unavailable);
+        assert!(plan_observation.hash_table_bucket_bytes_unavailable);
+        assert!(plan_observation.allocator_header_bytes_unavailable);
+        let store_probe = Arc::downgrade(&store);
 
         let first = operation.prepared.root(0).unwrap();
         let second = operation.prepared.root(1).unwrap();
@@ -19797,23 +21714,164 @@ mod tests {
         );
         assert!(operation.budget.peak_known_payload_bytes.get() >= prepared_live);
         assert!(fragment_probe.upgrade().is_some());
+        assert_eq!(resource_drops.load(AtomicOrdering::Relaxed), 0);
         drop(operation);
         drop(store);
+        assert!(store_probe.upgrade().is_none());
+        assert!(fragment_probe.upgrade().is_none());
+        assert_eq!(resource_drops.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(retained_plan.observation(), plan_observation);
+    }
+
+    #[test]
+    fn semantic_plan_weak_binding_and_arc_faults_are_retryable() {
+        let domains = TestDomains::new();
+        let (fragment_key, fragment_probe) = domains.tuple_of_smalls(&[1, 2, 3]);
+        let nested = PersistentMapStore::from_hamt_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(4), small(40))],
+        )
+        .unwrap()
+        .into_nested_root(&domains.vm)
+        .unwrap();
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domains.vm.clone(),
+                vec![(fragment_key, nested)],
+            )
+            .unwrap(),
+        );
+        let store_strong = Arc::strong_count(&store);
+
+        arm_semantic_reserve_fault(usize::MAX);
+        let baseline = PreparedSemanticOperation::try_prepare(|budget| {
+            PersistentSemanticForest::from_stores(vec![Arc::clone(&store)], budget)
+        })
+        .unwrap();
+        let (armed, attempts) = clear_semantic_reserve_fault();
+        assert!(armed);
+        assert!(attempts > 0);
+        drop(baseline);
+        assert_eq!(Arc::strong_count(&store), store_strong);
+
+        let mut saw_fragment_weak = false;
+        let mut saw_nested_weak = false;
+        let mut saw_plan_arc = false;
+        for ordinal in 0..attempts {
+            arm_semantic_reserve_fault(ordinal);
+            let failure = PreparedSemanticOperation::try_prepare(|budget| {
+                PersistentSemanticForest::from_stores(vec![Arc::clone(&store)], budget)
+            })
+            .err()
+            .expect("each observed semantic reserve ordinal must reject");
+            let PersistentMapRejection::Storage { stage } = failure else {
+                panic!("semantic plan fault must be classified as storage")
+            };
+            saw_fragment_weak |= stage == "semantic-plan Fragment weak bindings";
+            saw_nested_weak |= stage == "semantic-plan nested Store weak bindings";
+            saw_plan_arc |= stage == "semantic-plan Arc payload";
+            assert!(!clear_semantic_reserve_fault().0);
+            assert_eq!(Arc::strong_count(&store), store_strong);
+            assert!(fragment_probe.upgrade().is_some());
+        }
+        assert!(saw_fragment_weak);
+        assert!(saw_nested_weak);
+        assert!(saw_plan_arc);
+
+        let retry = PreparedSemanticOperation::try_prepare(|budget| {
+            PersistentSemanticForest::from_stores(vec![Arc::clone(&store)], budget)
+        })
+        .unwrap();
+        assert!(
+            retry
+                .prepared
+                .semantic_plan()
+                .observation()
+                .weak_control_blocks
+                > 0
+        );
+        drop((retry, store));
         assert!(fragment_probe.upgrade().is_none());
     }
 
     #[test]
+    fn semantic_plan_reachability_reserves_repeated_shared_dependencies() {
+        let domains = TestDomains::new();
+        let nested = PersistentMapStore::from_hamt_pairs_last_wins(
+            domains.vm.clone(),
+            vec![(small(0), small(1))],
+        )
+        .unwrap()
+        .into_nested_root(&domains.vm)
+        .unwrap();
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domains.vm.clone(),
+                (0_i64..64)
+                    .map(|key| (small(key), nested.clone()))
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let source_strong = Arc::strong_count(&store);
+
+        arm_semantic_reserve_fault(usize::MAX);
+        let baseline = PersistentSemanticForest::from_stores(
+            vec![Arc::clone(&store)],
+            &SemanticWorkspaceBudget::new(usize::MAX),
+        )
+        .unwrap();
+        assert_eq!(
+            baseline.semantic_plan().observation().nested_store_bindings,
+            1
+        );
+        let (armed, attempts) = clear_semantic_reserve_fault();
+        assert!(armed);
+        assert!(attempts > 0);
+        drop(baseline);
+        assert_eq!(Arc::strong_count(&store), source_strong);
+
+        let mut saw_reachability_stack = false;
+        for ordinal in 0..attempts {
+            arm_semantic_reserve_fault(ordinal);
+            let failure = PersistentSemanticForest::from_stores(
+                vec![Arc::clone(&store)],
+                &SemanticWorkspaceBudget::new(usize::MAX),
+            )
+            .err()
+            .expect("each observed semantic reserve ordinal must reject");
+            let PersistentMapRejection::Storage { stage } = failure else {
+                panic!("semantic reachability fault must be classified as storage")
+            };
+            saw_reachability_stack |= stage == "persistent semantic plan Store reachability stack";
+            assert!(!clear_semantic_reserve_fault().0);
+            assert_eq!(Arc::strong_count(&store), source_strong);
+        }
+        assert!(saw_reachability_stack);
+
+        let retry = PersistentSemanticForest::from_stores(
+            vec![Arc::clone(&store)],
+            &SemanticWorkspaceBudget::new(usize::MAX),
+        )
+        .unwrap();
+        assert_eq!(retry.semantic_plan().observation().nested_store_bindings, 1);
+    }
+
+    #[test]
     fn live_semantic_store_root_box_overcapacity_fault_is_typed_and_retryable() {
-        fn overcapacity_roots() -> Vec<PersistentRoot> {
-            let mut roots = Vec::with_capacity(4);
+        fn overcapacity_roots(
+            budget: &SemanticWorkspaceBudget,
+        ) -> Result<Vec<PersistentRoot>, PersistentMapRejection> {
+            let mut roots = Vec::new();
+            budget.reserve_vec(&mut roots, 4, true, "live semantic Store roots builder")?;
             roots.push(small(1));
-            roots
+            Ok(roots)
         }
 
-        arm_semantic_reserve_fault(0);
+        arm_semantic_reserve_fault(1);
         let failure = PreparedSemanticOperation::try_prepare(|budget| {
             finish_semantic_exact_box(
-                overcapacity_roots(),
+                overcapacity_roots(budget)?,
                 "live semantic Store roots box",
                 Some(budget),
             )
@@ -19830,7 +21888,7 @@ mod tests {
 
         let retry = PreparedSemanticOperation::try_prepare(|budget| {
             finish_semantic_exact_box(
-                overcapacity_roots(),
+                overcapacity_roots(budget)?,
                 "live semantic Store roots box",
                 Some(budget),
             )
@@ -21001,7 +23059,7 @@ mod tests {
         }
         assert_eq!(seen.len(), 256);
         assert_eq!(cursor.heap_reserved_bytes(), 0);
-        assert_eq!(cursor.inline_bytes(), 584);
+        assert_eq!(cursor.inline_bytes(), 968);
         let observation = store.observe().unwrap();
         assert_eq!(observation.entries, 256);
         assert_eq!(observation.entry_allocations, 256);
@@ -23026,7 +25084,7 @@ mod tests {
             (65 / size_of::<u64>()) * 2
         );
         assert_eq!(census.scratch, census.physical.census_scratch_report());
-        assert_eq!(census.scratch.physical_event_walker_inline_bytes, 832);
+        assert_eq!(census.scratch.physical_event_walker_inline_bytes, 2_448);
         assert_eq!(
             census.scratch.census_control_inline_bytes,
             size_of::<HashSet<PersistentNestedStoreIdentity>>()
@@ -23072,6 +25130,180 @@ mod tests {
         drop(outer);
         assert!(first_probe.upgrade().is_none());
         assert!(second_probe.upgrade().is_none());
+    }
+
+    #[test]
+    fn persistent_map_census_dedupes_shared_collision_sequence_nodes() {
+        let vm = VmIdentityDomain::new();
+        let base = forced_collision_store(
+            &vm,
+            (0..257)
+                .map(|key| (small(key), small(1_000 + key)))
+                .collect(),
+        );
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let mutation = base
+            .map
+            .insert(
+                MapKeyHash64::from_raw(37),
+                small(128),
+                small(9_128),
+                InsertPolicy::Put,
+                &PersistentSemantics,
+                &mut workspace,
+                &PersistentValueIdentity,
+            )
+            .unwrap();
+        assert!(!mutation.inserted);
+        assert!(mutation.previous.is_some());
+        let changed = PersistentMapStore {
+            vm: vm.clone(),
+            order_lineage: raw_hamt_order_lineage(),
+            map: mutation.map,
+        };
+        let base_root = base.clone().into_nested_root(&vm).unwrap();
+        let changed_root = changed.clone().into_nested_root(&vm).unwrap();
+        let outer = PersistentMapStore::from_hamt_pairs_last_wins(
+            vm.clone(),
+            vec![(small(1), base_root), (small(2), changed_root)],
+        )
+        .unwrap();
+
+        let mut seen = HashSet::new();
+        let mut expected_nodes = 0_usize;
+        let mut expected_slices = 0_usize;
+        let mut expected_entries = 0_usize;
+        let mut expected_node_bytes = 0_usize;
+        let mut expected_child_bytes = 0_usize;
+        let mut expected_collision_bytes = 0_usize;
+        let mut expected_edges = 0_usize;
+        let mut expected_visits = 0_usize;
+        let mut expected_skips = 0_usize;
+        let mut saw_collision_leaf = false;
+        let mut saw_collision_branch = false;
+        for map in [&outer.map, &base.map, &changed.map] {
+            let mut events = map.physical_events();
+            while let Some(event) = events.next() {
+                expected_visits += 1;
+                let identity = event.allocation_identity();
+                match event {
+                    OtpHamtPhysicalEvent::HeadBitmapStart {
+                        child_count,
+                        child_bytes,
+                        node_bytes,
+                        ..
+                    }
+                    | OtpHamtPhysicalEvent::HeadArray16Start {
+                        child_count,
+                        child_bytes,
+                        node_bytes,
+                        ..
+                    } => {
+                        expected_edges += 1;
+                        if seen.insert(identity.unwrap()) {
+                            expected_nodes += 1;
+                            expected_slices += 1;
+                            expected_node_bytes += node_bytes;
+                            expected_child_bytes += child_bytes;
+                            expected_edges += child_count;
+                        } else {
+                            expected_skips += 1;
+                            events.skip_current_container();
+                        }
+                    }
+                    OtpHamtPhysicalEvent::BitmapStart {
+                        child_count,
+                        child_bytes,
+                        node_bytes,
+                        ..
+                    } => {
+                        if seen.insert(identity.unwrap()) {
+                            expected_nodes += 1;
+                            expected_slices += 1;
+                            expected_node_bytes += node_bytes;
+                            expected_child_bytes += child_bytes;
+                            expected_edges += child_count;
+                        } else {
+                            expected_skips += 1;
+                            events.skip_current_container();
+                        }
+                    }
+                    OtpHamtPhysicalEvent::CollisionStart { node_bytes, .. } => {
+                        if seen.insert(identity.unwrap()) {
+                            expected_nodes += 1;
+                            expected_node_bytes += node_bytes;
+                            expected_edges += 1;
+                        } else {
+                            expected_skips += 1;
+                            events.skip_current_container();
+                        }
+                    }
+                    OtpHamtPhysicalEvent::CollisionSequenceLeafStart {
+                        entry_count,
+                        entry_bytes,
+                        node_bytes,
+                        ..
+                    } => {
+                        saw_collision_leaf = true;
+                        if seen.insert(identity.unwrap()) {
+                            expected_nodes += 1;
+                            expected_slices += 1;
+                            expected_node_bytes += node_bytes;
+                            expected_collision_bytes += entry_bytes;
+                            expected_edges += entry_count;
+                        } else {
+                            expected_skips += 1;
+                            events.skip_current_container();
+                        }
+                    }
+                    OtpHamtPhysicalEvent::CollisionSequenceBranchStart {
+                        child_count,
+                        child_bytes,
+                        node_bytes,
+                        ..
+                    } => {
+                        saw_collision_branch = true;
+                        if seen.insert(identity.unwrap()) {
+                            expected_nodes += 1;
+                            expected_slices += 1;
+                            expected_node_bytes += node_bytes;
+                            expected_child_bytes += child_bytes;
+                            expected_edges += child_count;
+                        } else {
+                            expected_skips += 1;
+                            events.skip_current_container();
+                        }
+                    }
+                    OtpHamtPhysicalEvent::Entry(_) => {
+                        if seen.insert(identity.unwrap()) {
+                            expected_entries += 1;
+                        }
+                    }
+                    OtpHamtPhysicalEvent::Empty
+                    | OtpHamtPhysicalEvent::HeadEnd
+                    | OtpHamtPhysicalEvent::BitmapEnd
+                    | OtpHamtPhysicalEvent::CollisionEnd
+                    | OtpHamtPhysicalEvent::CollisionSequenceEnd => {}
+                }
+            }
+        }
+        assert!(saw_collision_leaf);
+        assert!(saw_collision_branch);
+        assert!(expected_skips > 0);
+
+        let census = outer.external_lease_census().unwrap();
+        assert_eq!(census.physical.node_allocations, expected_nodes);
+        assert_eq!(census.physical.node_slice_allocations, expected_slices);
+        assert_eq!(census.physical.entry_allocations, expected_entries);
+        assert_eq!(census.physical.node_inline_bytes, expected_node_bytes);
+        assert_eq!(census.physical.child_slice_bytes, expected_child_bytes);
+        assert_eq!(
+            census.physical.collision_slice_bytes,
+            expected_collision_bytes
+        );
+        assert_eq!(census.physical.hamt_arc_edges, expected_edges);
+        assert_eq!(census.physical.physical_event_visits, expected_visits);
+        assert_eq!(census.physical.skipped_hamt_containers, expected_skips);
     }
 
     #[test]

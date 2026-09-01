@@ -15,7 +15,7 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::mem::{align_of, size_of, size_of_val};
-use std::collections::TryReserveError;
+use std::collections::{HashMap, TryReserveError};
 use std::sync::Arc;
 
 use smallvec::SmallVec;
@@ -31,6 +31,27 @@ const BITS_PER_LEVEL: u32 = 4;
 const FANOUT: usize = 1 << BITS_PER_LEVEL;
 const LEVELS: usize = u64::BITS as usize / BITS_PER_LEVEL as usize;
 const FULL_BITMAP: u16 = u16::MAX;
+const COLLISION_SEQUENCE_FANOUT: usize = 16;
+const COLLISION_SEQUENCE_MIN_OCCUPANCY: usize = COLLISION_SEQUENCE_FANOUT / 2;
+
+const fn collision_sequence_stack_capacity() -> usize {
+    let mut minimum_entries = 2usize;
+    let mut frames = 1usize;
+    while minimum_entries <= usize::MAX / COLLISION_SEQUENCE_MIN_OCCUPANCY {
+        minimum_entries *= COLLISION_SEQUENCE_MIN_OCCUPANCY;
+        frames += 1;
+    }
+    frames
+}
+
+const COLLISION_SEQUENCE_STACK_CAPACITY: usize = collision_sequence_stack_capacity();
+
+const _: () = {
+    assert!(COLLISION_SEQUENCE_STACK_CAPACITY > 1);
+    if usize::BITS == 64 {
+        assert!(COLLISION_SEQUENCE_STACK_CAPACITY == 21);
+    }
+};
 
 /// Fixed DREAM-local map-routing hash.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -80,6 +101,16 @@ impl MapKeyHasher64 {
             state: Self::SEED,
             bytes: 0,
         }
+    }
+
+    /// Suspend this private mixer without retaining a borrowed semantic value.
+    pub(crate) const fn checkpoint(&self) -> (u64, u64) {
+        (self.state, self.bytes)
+    }
+
+    /// Resume one previously checkpointed private mixer.
+    pub(crate) const fn from_checkpoint((state, bytes): (u64, u64)) -> Self {
+        Self { state, bytes }
     }
 
     #[inline]
@@ -328,6 +359,117 @@ pub(crate) struct OtpHamtBorrowedLookup<'a, K, V> {
     pub(crate) report: OtpHamtPointReport,
 }
 
+/// One immutable hash route whose candidate keys are compared by a caller.
+///
+/// Routing itself is allocation-free and never invokes semantic callbacks.
+/// A collision candidate can therefore be retained by index while a bounded
+/// owner-relative comparison yields. Selecting one candidate consumes the
+/// route, so the later path-copy removal cannot observe another map version.
+pub(crate) struct OtpHamtQueryRoute<K, V> {
+    map: OtpHamtMap<K, V>,
+    hash: MapKeyHash64,
+    candidate_count: usize,
+    report: OtpHamtPointReport,
+}
+
+/// One borrowed candidate from an immutable query route.
+pub(crate) struct OtpHamtQueryCandidate<'route, K, V> {
+    entry: &'route Entry<K, V>,
+}
+
+impl<'route, K, V> OtpHamtQueryCandidate<'route, K, V> {
+    pub(crate) fn key(&self) -> &'route K {
+        self.entry.key()
+    }
+
+    pub(crate) fn value(&self) -> &'route V {
+        self.entry.value()
+    }
+}
+
+/// One semantically selected candidate bound to its exact immutable route.
+pub(crate) struct OtpHamtSelectedQuery<K, V> {
+    route: OtpHamtQueryRoute<K, V>,
+    candidate: usize,
+}
+
+/// Allocation-complete removal selected by a prior semantic comparison.
+pub(crate) struct OtpHamtPreparedSelectedRemoval<K, V> {
+    prepared: PreparedPointRemove<K, V>,
+}
+
+/// Allocation-complete replacement selected by a prior semantic comparison.
+pub(crate) struct OtpHamtPreparedSelectedReplacement<K, V> {
+    prepared: PreparedPointInsert<K, V>,
+}
+
+/// Allocation-complete insertion whose absence and collision order were
+/// proven by an upper bounded semantic driver.
+pub(crate) struct OtpHamtPreparedMissingInsert<K, V> {
+    prepared: PreparedPointInsert<K, V>,
+}
+
+/// Reversible failure while preparing a callback-free missing insertion.
+pub(crate) struct OtpHamtMissingInsertError<K, V> {
+    cause: OtpHamtError<core::convert::Infallible>,
+    route: OtpHamtQueryRoute<K, V>,
+    key: K,
+    value: V,
+    insertion: usize,
+}
+
+impl<K, V> OtpHamtMissingInsertError<K, V> {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        OtpHamtError<core::convert::Infallible>,
+        OtpHamtQueryRoute<K, V>,
+        K,
+        V,
+        usize,
+    ) {
+        (self.cause, self.route, self.key, self.value, self.insertion)
+    }
+}
+
+/// Reversible failure while preparing a selected path-copy replacement.
+pub(crate) struct OtpHamtSelectedReplacementError<K, V> {
+    cause: OtpHamtError<core::convert::Infallible>,
+    selected: OtpHamtSelectedQuery<K, V>,
+    key: K,
+    value: V,
+}
+
+impl<K, V> OtpHamtSelectedReplacementError<K, V> {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        OtpHamtError<core::convert::Infallible>,
+        OtpHamtSelectedQuery<K, V>,
+        K,
+        V,
+    ) {
+        (self.cause, self.selected, self.key, self.value)
+    }
+}
+
+/// Reversible failure while preparing a selected path-copy removal.
+pub(crate) struct OtpHamtSelectedRemovalError<K, V> {
+    cause: OtpHamtError<core::convert::Infallible>,
+    selected: OtpHamtSelectedQuery<K, V>,
+}
+
+impl<K, V> OtpHamtSelectedRemovalError<K, V> {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        OtpHamtError<core::convert::Infallible>,
+        OtpHamtSelectedQuery<K, V>,
+    ) {
+        (self.cause, self.selected)
+    }
+}
+
 /// Completed point lookup and its physical route report.
 pub(crate) struct OtpHamtLookup<K, V> {
     pub(crate) entry: Option<Arc<Entry<K, V>>>,
@@ -355,9 +497,903 @@ struct BitmapNode<K, V> {
     children: Box<[Child<K, V>]>,
 }
 
+enum CollisionSequenceNode<K, V> {
+    Leaf {
+        entries: Box<[Arc<Entry<K, V>>]>,
+    },
+    Branch {
+        len: usize,
+        height: usize,
+        children: Box<[Arc<CollisionSequenceNode<K, V>>]>,
+    },
+}
+
+impl<K, V> CollisionSequenceNode<K, V> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Leaf { entries } => entries.len(),
+            Self::Branch { len, .. } => *len,
+        }
+    }
+
+    fn height(&self) -> usize {
+        match self {
+            Self::Leaf { .. } => 0,
+            Self::Branch { height, .. } => *height,
+        }
+    }
+
+    fn occupancy(&self) -> usize {
+        match self {
+            Self::Leaf { entries } => entries.len(),
+            Self::Branch { children, .. } => children.len(),
+        }
+    }
+
+    fn get(&self, mut index: usize) -> Option<&Arc<Entry<K, V>>> {
+        let mut node = self;
+        loop {
+            match node {
+                Self::Leaf { entries } => return entries.get(index),
+                Self::Branch { children, .. } => {
+                    let mut selected = None;
+                    for child in children {
+                        let child_len = child.len();
+                        if index < child_len {
+                            selected = Some(child.as_ref());
+                            break;
+                        }
+                        index = index.checked_sub(child_len)?;
+                    }
+                    node = selected?;
+                }
+            }
+        }
+    }
+}
+
+struct CollisionSequence<K, V> {
+    len: usize,
+    root: Arc<CollisionSequenceNode<K, V>>,
+}
+
+trait CollisionSequencePrepareControl {
+    fn reserve_sequence<T, E>(
+        &mut self,
+        len: usize,
+        stage: &'static str,
+    ) -> Result<Vec<T>, OtpHamtError<E>>;
+}
+
+#[derive(Clone, Copy)]
+struct CollisionSequencePathLayer<'a, K, V> {
+    children: &'a [Arc<CollisionSequenceNode<K, V>>],
+    selected: usize,
+}
+
+struct CollisionSequencePath<'a, K, V> {
+    layers: [Option<CollisionSequencePathLayer<'a, K, V>>; COLLISION_SEQUENCE_STACK_CAPACITY],
+    len: usize,
+    leaf: &'a [Arc<Entry<K, V>>],
+    leaf_index: usize,
+}
+
+enum CollisionSequenceCarry<K, V> {
+    One(Arc<CollisionSequenceNode<K, V>>),
+    Two(
+        Arc<CollisionSequenceNode<K, V>>,
+        Arc<CollisionSequenceNode<K, V>>,
+    ),
+}
+
+impl<K, V> CollisionSequence<K, V> {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn get(&self, index: usize) -> Option<&Arc<Entry<K, V>>> {
+        if index >= self.len {
+            return None;
+        }
+        self.root.get(index)
+    }
+
+    fn iter(&self) -> CollisionSequenceIter<'_, K, V> {
+        CollisionSequenceIter::new(self, IterDirection::Forward, 0)
+            .expect("a private collision sequence has a valid root")
+    }
+
+    fn locate(&self, index: usize, allow_end: bool) -> Option<CollisionSequencePath<'_, K, V>> {
+        if index > self.len || (!allow_end && index == self.len) || self.len == 0 {
+            return None;
+        }
+        let mut layers = std::array::from_fn(|_| None);
+        let mut layer_len = 0;
+        let mut remaining = index;
+        let mut node = self.root.as_ref();
+        loop {
+            match node {
+                CollisionSequenceNode::Leaf { entries } => {
+                    if remaining > entries.len() || (!allow_end && remaining == entries.len()) {
+                        return None;
+                    }
+                    return Some(CollisionSequencePath {
+                        layers,
+                        len: layer_len,
+                        leaf: entries,
+                        leaf_index: remaining,
+                    });
+                }
+                CollisionSequenceNode::Branch { children, .. } => {
+                    let mut selected = None;
+                    for (child_index, child) in children.iter().enumerate() {
+                        let child_len = child.len();
+                        if remaining < child_len
+                            || (allow_end
+                                && remaining == child_len
+                                && child_index + 1 == children.len())
+                        {
+                            selected = Some((child_index, child));
+                            break;
+                        }
+                        remaining = remaining.checked_sub(child_len)?;
+                    }
+                    let (selected, child) = selected?;
+                    let slot = layers.get_mut(layer_len)?;
+                    *slot = Some(CollisionSequencePathLayer { children, selected });
+                    layer_len += 1;
+                    node = child.as_ref();
+                }
+            }
+        }
+    }
+
+    fn from_ordered_entries<E, C>(
+        entries: &[Arc<Entry<K, V>>],
+        control: &mut C,
+    ) -> Result<Self, OtpHamtError<E>>
+    where
+        C: CollisionSequencePrepareControl,
+    {
+        if entries.len() < 2 {
+            return Err(OtpHamtError::Invariant(
+                "collision sequence requires at least two entries",
+            ));
+        }
+        let mut level = collision_sequence_leaf_level(entries, control)?;
+        while level.len() > 1 {
+            level = collision_sequence_branch_level(&level, control)?;
+        }
+        let root = level
+            .pop()
+            .ok_or(OtpHamtError::Invariant("collision sequence lost its root"))?;
+        Ok(Self {
+            len: entries.len(),
+            root,
+        })
+    }
+
+    fn replace<E, C>(
+        &self,
+        index: usize,
+        incoming: &Arc<Entry<K, V>>,
+        control: &mut C,
+    ) -> Result<Self, OtpHamtError<E>>
+    where
+        C: CollisionSequencePrepareControl,
+    {
+        let path = self.locate(index, false).ok_or(OtpHamtError::Invariant(
+            "collision replacement index is invalid",
+        ))?;
+        let mut entries =
+            control.reserve_sequence(path.leaf.len(), "collision sequence replacement leaf")?;
+        entries.extend_from_slice(path.leaf);
+        entries[path.leaf_index] = Arc::clone(incoming);
+        let mut carry = Arc::new(CollisionSequenceNode::Leaf {
+            entries: finish_prepared_box(entries),
+        });
+        for layer in path.layers[..path.len].iter().rev() {
+            let layer = layer
+                .as_ref()
+                .expect("a collision sequence path has a contiguous prefix");
+            let mut children = control.reserve_sequence(
+                layer.children.len(),
+                "collision sequence replacement branch",
+            )?;
+            children.extend_from_slice(layer.children);
+            children[layer.selected] = carry;
+            carry = collision_sequence_branch(children)?;
+        }
+        Ok(Self {
+            len: self.len,
+            root: carry,
+        })
+    }
+
+    fn insert<E, C>(
+        &self,
+        index: usize,
+        incoming: &Arc<Entry<K, V>>,
+        control: &mut C,
+    ) -> Result<Self, OtpHamtError<E>>
+    where
+        C: CollisionSequencePrepareControl,
+    {
+        let path = self.locate(index, true).ok_or(OtpHamtError::Invariant(
+            "collision insertion index is invalid",
+        ))?;
+        let mut entries = control.reserve_sequence(
+            path.leaf
+                .len()
+                .checked_add(1)
+                .ok_or(OtpHamtError::Invariant(
+                    "collision insertion leaf length overflow",
+                ))?,
+            "collision sequence insertion leaf",
+        )?;
+        entries.extend_from_slice(&path.leaf[..path.leaf_index]);
+        entries.push(Arc::clone(incoming));
+        entries.extend_from_slice(&path.leaf[path.leaf_index..]);
+        let mut carry = collision_sequence_nodes_from_entries(entries, control)?;
+        for layer in path.layers[..path.len].iter().rev() {
+            let layer = layer
+                .as_ref()
+                .expect("a collision sequence path has a contiguous prefix");
+            let target_len = layer
+                .children
+                .len()
+                .checked_add(matches!(carry, CollisionSequenceCarry::Two(_, _)) as usize)
+                .ok_or(OtpHamtError::Invariant(
+                    "collision insertion branch length overflow",
+                ))?;
+            let mut children =
+                control.reserve_sequence(target_len, "collision sequence insertion branch")?;
+            children.extend_from_slice(&layer.children[..layer.selected]);
+            match carry {
+                CollisionSequenceCarry::One(node) => children.push(node),
+                CollisionSequenceCarry::Two(left, right) => {
+                    children.push(left);
+                    children.push(right);
+                }
+            }
+            children.extend_from_slice(&layer.children[layer.selected + 1..]);
+            carry = collision_sequence_nodes_from_children(children, control)?;
+        }
+        let root = match carry {
+            CollisionSequenceCarry::One(root) => root,
+            CollisionSequenceCarry::Two(left, right) => {
+                let mut children = control.reserve_sequence(2, "collision sequence split root")?;
+                children.push(left);
+                children.push(right);
+                collision_sequence_branch(children)?
+            }
+        };
+        Ok(Self {
+            len: self.len.checked_add(1).ok_or(OtpHamtError::Invariant(
+                "collision insertion length overflow",
+            ))?,
+            root,
+        })
+    }
+
+    fn remove<E, C>(&self, index: usize, control: &mut C) -> Result<Self, OtpHamtError<E>>
+    where
+        C: CollisionSequencePrepareControl,
+    {
+        if self.len <= 2 {
+            return Err(OtpHamtError::Invariant(
+                "two-entry collision must leave the sequence on removal",
+            ));
+        }
+        let path = self.locate(index, false).ok_or(OtpHamtError::Invariant(
+            "collision removal index is invalid",
+        ))?;
+        let mut entries = control.reserve_sequence(
+            path.leaf
+                .len()
+                .checked_sub(1)
+                .ok_or(OtpHamtError::Invariant(
+                    "collision removal leaf length underflow",
+                ))?,
+            "collision sequence removal leaf",
+        )?;
+        entries.extend_from_slice(&path.leaf[..path.leaf_index]);
+        entries.extend_from_slice(&path.leaf[path.leaf_index + 1..]);
+        let mut child = Arc::new(CollisionSequenceNode::Leaf {
+            entries: finish_prepared_box(entries),
+        });
+        let mut underfull = child.occupancy() < COLLISION_SEQUENCE_MIN_OCCUPANCY;
+        for (position, layer) in path.layers[..path.len].iter().enumerate().rev() {
+            let layer = layer
+                .as_ref()
+                .expect("a collision sequence path has a contiguous prefix");
+            let root_layer = position == 0;
+            let mut children = if underfull {
+                collision_sequence_rebalance_children(layer, child, control)?
+            } else {
+                let mut children = control
+                    .reserve_sequence(layer.children.len(), "collision sequence removal branch")?;
+                children.extend_from_slice(layer.children);
+                children[layer.selected] = child;
+                children
+            };
+            if root_layer && children.len() == 1 {
+                child = children
+                    .pop()
+                    .expect("a unary collision sequence root retains one child");
+                underfull = false;
+            } else {
+                child = collision_sequence_branch(children)?;
+                underfull = !root_layer && child.occupancy() < COLLISION_SEQUENCE_MIN_OCCUPANCY;
+            }
+        }
+        Ok(Self {
+            len: self.len.checked_sub(1).ok_or(OtpHamtError::Invariant(
+                "collision removal length underflow",
+            ))?,
+            root: child,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CollisionSequenceValidationFrame<'a, K, V> {
+    node: &'a CollisionSequenceNode<K, V>,
+    next_child: usize,
+    root: bool,
+}
+
+fn validate_collision_sequence_node<K, V>(
+    node: &CollisionSequenceNode<K, V>,
+    root: bool,
+) -> Result<(), &'static str> {
+    let minimum = if root {
+        2
+    } else {
+        COLLISION_SEQUENCE_MIN_OCCUPANCY
+    };
+    if !(minimum..=COLLISION_SEQUENCE_FANOUT).contains(&node.occupancy()) {
+        return Err("collision sequence node occupancy is invalid");
+    }
+    if let CollisionSequenceNode::Branch {
+        len,
+        height,
+        children,
+    } = node
+    {
+        if *height == 0 || *height >= COLLISION_SEQUENCE_STACK_CAPACITY {
+            return Err("collision sequence branch height is invalid");
+        }
+        let mut child_sum = 0usize;
+        for child in children {
+            if child.height().checked_add(1) != Some(*height) {
+                return Err("collision sequence branch leaf depths disagree");
+            }
+            child_sum = child_sum
+                .checked_add(child.len())
+                .ok_or("collision sequence branch length overflow")?;
+        }
+        if child_sum != *len {
+            return Err("collision sequence branch child lengths disagree");
+        }
+    }
+    Ok(())
+}
+
+fn validate_collision_sequence_root<K, V>(
+    sequence: &CollisionSequence<K, V>,
+) -> Result<(), &'static str> {
+    if sequence.len < 2 || sequence.root.len() != sequence.len {
+        return Err("collision sequence root length is invalid");
+    }
+    validate_collision_sequence_node(sequence.root.as_ref(), true)
+}
+
+fn validate_collision_sequence<K, V>(
+    sequence: &CollisionSequence<K, V>,
+    hash: MapKeyHash64,
+) -> Result<(), &'static str> {
+    validate_collision_sequence_root(sequence)?;
+    let mut stack: [Option<CollisionSequenceValidationFrame<'_, K, V>>;
+        COLLISION_SEQUENCE_STACK_CAPACITY] = std::array::from_fn(|_| None);
+    stack[0] = Some(CollisionSequenceValidationFrame {
+        node: sequence.root.as_ref(),
+        next_child: 0,
+        root: true,
+    });
+    let mut stack_len = 1usize;
+    let mut entries_seen = 0usize;
+    while stack_len != 0 {
+        let frame = stack[stack_len - 1]
+            .as_mut()
+            .expect("a collision validation path is contiguous");
+        validate_collision_sequence_node(frame.node, frame.root)?;
+        match frame.node {
+            CollisionSequenceNode::Leaf { entries } => {
+                if entries.iter().any(|entry| entry.hash != hash) {
+                    return Err("collision sequence entry hash differs from its node");
+                }
+                entries_seen = entries_seen
+                    .checked_add(entries.len())
+                    .ok_or("collision sequence entry count overflow")?;
+                stack_len -= 1;
+                stack[stack_len] = None;
+            }
+            CollisionSequenceNode::Branch { children, .. } => {
+                let Some(child) = children.get(frame.next_child) else {
+                    stack_len -= 1;
+                    stack[stack_len] = None;
+                    continue;
+                };
+                frame.next_child += 1;
+                let slot = stack
+                    .get_mut(stack_len)
+                    .ok_or("collision sequence exceeds its fixed maximum depth")?;
+                *slot = Some(CollisionSequenceValidationFrame {
+                    node: child.as_ref(),
+                    next_child: 0,
+                    root: false,
+                });
+                stack_len += 1;
+            }
+        }
+    }
+    if entries_seen != sequence.len {
+        return Err("collision sequence entries disagree with its length");
+    }
+    Ok(())
+}
+
+fn collision_sequence_leaf_level<K, V, E, C>(
+    entries: &[Arc<Entry<K, V>>],
+    control: &mut C,
+) -> Result<Vec<Arc<CollisionSequenceNode<K, V>>>, OtpHamtError<E>>
+where
+    C: CollisionSequencePrepareControl,
+{
+    let groups = entries.len().div_ceil(COLLISION_SEQUENCE_FANOUT);
+    let base = entries.len() / groups;
+    let remainder = entries.len() % groups;
+    if groups > 1 && base < COLLISION_SEQUENCE_MIN_OCCUPANCY {
+        return Err(OtpHamtError::Invariant(
+            "collision sequence leaf partition is underfull",
+        ));
+    }
+    let mut level = control.reserve_sequence(groups, "collision sequence leaf level")?;
+    let mut offset = 0;
+    for group in 0..groups {
+        let len = base + usize::from(group < remainder);
+        let mut leaf = control.reserve_sequence(len, "collision sequence leaf entries")?;
+        leaf.extend_from_slice(&entries[offset..offset + len]);
+        level.push(Arc::new(CollisionSequenceNode::Leaf {
+            entries: finish_prepared_box(leaf),
+        }));
+        offset += len;
+    }
+    Ok(level)
+}
+
+fn collision_sequence_branch_level<K, V, E, C>(
+    children: &[Arc<CollisionSequenceNode<K, V>>],
+    control: &mut C,
+) -> Result<Vec<Arc<CollisionSequenceNode<K, V>>>, OtpHamtError<E>>
+where
+    C: CollisionSequencePrepareControl,
+{
+    let groups = children.len().div_ceil(COLLISION_SEQUENCE_FANOUT);
+    let base = children.len() / groups;
+    let remainder = children.len() % groups;
+    if groups > 1 && base < COLLISION_SEQUENCE_MIN_OCCUPANCY {
+        return Err(OtpHamtError::Invariant(
+            "collision sequence branch partition is underfull",
+        ));
+    }
+    let mut level = control.reserve_sequence(groups, "collision sequence branch level")?;
+    let mut offset = 0;
+    for group in 0..groups {
+        let len = base + usize::from(group < remainder);
+        let mut branch = control.reserve_sequence(len, "collision sequence branch children")?;
+        branch.extend_from_slice(&children[offset..offset + len]);
+        level.push(collision_sequence_branch(branch)?);
+        offset += len;
+    }
+    Ok(level)
+}
+
+fn collision_sequence_branch<K, V, E>(
+    children: Vec<Arc<CollisionSequenceNode<K, V>>>,
+) -> Result<Arc<CollisionSequenceNode<K, V>>, OtpHamtError<E>> {
+    if children.is_empty() || children.len() > COLLISION_SEQUENCE_FANOUT {
+        return Err(OtpHamtError::Invariant(
+            "collision sequence branch occupancy is invalid",
+        ));
+    }
+    let child_height = children[0].height();
+    let mut len = 0usize;
+    for child in &children {
+        if child.height() != child_height {
+            return Err(OtpHamtError::Invariant(
+                "collision sequence branch leaf depths disagree",
+            ));
+        }
+        len = len.checked_add(child.len()).ok_or(OtpHamtError::Invariant(
+            "collision sequence branch length overflow",
+        ))?;
+    }
+    let height = child_height.checked_add(1).ok_or(OtpHamtError::Invariant(
+        "collision sequence height overflow",
+    ))?;
+    if height >= COLLISION_SEQUENCE_STACK_CAPACITY {
+        return Err(OtpHamtError::Invariant(
+            "collision sequence exceeds its fixed maximum depth",
+        ));
+    }
+    Ok(Arc::new(CollisionSequenceNode::Branch {
+        len,
+        height,
+        children: finish_prepared_box(children),
+    }))
+}
+
+fn collision_sequence_nodes_from_entries<K, V, E, C>(
+    entries: Vec<Arc<Entry<K, V>>>,
+    control: &mut C,
+) -> Result<CollisionSequenceCarry<K, V>, OtpHamtError<E>>
+where
+    C: CollisionSequencePrepareControl,
+{
+    if entries.len() <= COLLISION_SEQUENCE_FANOUT {
+        return Ok(CollisionSequenceCarry::One(Arc::new(
+            CollisionSequenceNode::Leaf {
+                entries: finish_prepared_box(entries),
+            },
+        )));
+    }
+    if entries.len() != COLLISION_SEQUENCE_FANOUT + 1 {
+        return Err(OtpHamtError::Invariant(
+            "collision sequence leaf split has an invalid length",
+        ));
+    }
+    let split = COLLISION_SEQUENCE_MIN_OCCUPANCY;
+    let mut left = control.reserve_sequence(split, "collision sequence split leaf left")?;
+    left.extend_from_slice(&entries[..split]);
+    let mut right =
+        control.reserve_sequence(entries.len() - split, "collision sequence split leaf right")?;
+    right.extend_from_slice(&entries[split..]);
+    Ok(CollisionSequenceCarry::Two(
+        Arc::new(CollisionSequenceNode::Leaf {
+            entries: finish_prepared_box(left),
+        }),
+        Arc::new(CollisionSequenceNode::Leaf {
+            entries: finish_prepared_box(right),
+        }),
+    ))
+}
+
+fn collision_sequence_nodes_from_children<K, V, E, C>(
+    children: Vec<Arc<CollisionSequenceNode<K, V>>>,
+    control: &mut C,
+) -> Result<CollisionSequenceCarry<K, V>, OtpHamtError<E>>
+where
+    C: CollisionSequencePrepareControl,
+{
+    if children.len() <= COLLISION_SEQUENCE_FANOUT {
+        return Ok(CollisionSequenceCarry::One(collision_sequence_branch(
+            children,
+        )?));
+    }
+    if children.len() != COLLISION_SEQUENCE_FANOUT + 1 {
+        return Err(OtpHamtError::Invariant(
+            "collision sequence branch split has an invalid length",
+        ));
+    }
+    let split = COLLISION_SEQUENCE_MIN_OCCUPANCY;
+    let mut left = control.reserve_sequence(split, "collision sequence split branch left")?;
+    left.extend_from_slice(&children[..split]);
+    let mut right = control.reserve_sequence(
+        children.len() - split,
+        "collision sequence split branch right",
+    )?;
+    right.extend_from_slice(&children[split..]);
+    Ok(CollisionSequenceCarry::Two(
+        collision_sequence_branch(left)?,
+        collision_sequence_branch(right)?,
+    ))
+}
+
+fn collision_sequence_rebalance_children<K, V, E, C>(
+    layer: &CollisionSequencePathLayer<'_, K, V>,
+    child: Arc<CollisionSequenceNode<K, V>>,
+    control: &mut C,
+) -> Result<Vec<Arc<CollisionSequenceNode<K, V>>>, OtpHamtError<E>>
+where
+    C: CollisionSequencePrepareControl,
+{
+    if child.occupancy() + 1 != COLLISION_SEQUENCE_MIN_OCCUPANCY {
+        return Err(OtpHamtError::Invariant(
+            "collision sequence child underflow is not one item",
+        ));
+    }
+    if layer.selected >= layer.children.len() {
+        return Err(OtpHamtError::Invariant(
+            "collision sequence rebalance index is invalid",
+        ));
+    }
+    if layer.selected > 0 {
+        let left = &layer.children[layer.selected - 1];
+        if left.occupancy() > COLLISION_SEQUENCE_MIN_OCCUPANCY {
+            let (left, child) = collision_sequence_borrow_from_left(left, &child, control)?;
+            let mut children = control.reserve_sequence(
+                layer.children.len(),
+                "collision sequence borrow-left parent",
+            )?;
+            children.extend_from_slice(layer.children);
+            children[layer.selected - 1] = left;
+            children[layer.selected] = child;
+            return Ok(children);
+        }
+    }
+    if layer.selected + 1 < layer.children.len() {
+        let right = &layer.children[layer.selected + 1];
+        if right.occupancy() > COLLISION_SEQUENCE_MIN_OCCUPANCY {
+            let (child, right) = collision_sequence_borrow_from_right(&child, right, control)?;
+            let mut children = control.reserve_sequence(
+                layer.children.len(),
+                "collision sequence borrow-right parent",
+            )?;
+            children.extend_from_slice(layer.children);
+            children[layer.selected] = child;
+            children[layer.selected + 1] = right;
+            return Ok(children);
+        }
+    }
+    let target_len = layer
+        .children
+        .len()
+        .checked_sub(1)
+        .ok_or(OtpHamtError::Invariant(
+            "collision sequence merge parent underflow",
+        ))?;
+    let mut children = control.reserve_sequence(target_len, "collision sequence merge parent")?;
+    if layer.selected > 0 {
+        children.extend_from_slice(&layer.children[..layer.selected - 1]);
+        children.push(collision_sequence_merge(
+            &layer.children[layer.selected - 1],
+            &child,
+            control,
+        )?);
+        children.extend_from_slice(&layer.children[layer.selected + 1..]);
+    } else {
+        let right = layer.children.get(1).ok_or(OtpHamtError::Invariant(
+            "collision sequence underflow has no sibling",
+        ))?;
+        children.push(collision_sequence_merge(&child, right, control)?);
+        children.extend_from_slice(&layer.children[2..]);
+    }
+    Ok(children)
+}
+
+fn collision_sequence_borrow_from_left<K, V, E, C>(
+    left: &Arc<CollisionSequenceNode<K, V>>,
+    child: &Arc<CollisionSequenceNode<K, V>>,
+    control: &mut C,
+) -> Result<
+    (
+        Arc<CollisionSequenceNode<K, V>>,
+        Arc<CollisionSequenceNode<K, V>>,
+    ),
+    OtpHamtError<E>,
+>
+where
+    C: CollisionSequencePrepareControl,
+{
+    match (left.as_ref(), child.as_ref()) {
+        (
+            CollisionSequenceNode::Leaf { entries: left },
+            CollisionSequenceNode::Leaf { entries: child },
+        ) => {
+            let moved = left.last().ok_or(OtpHamtError::Invariant(
+                "collision sequence left leaf is empty",
+            ))?;
+            let mut new_left = control.reserve_sequence(
+                left.len() - 1,
+                "collision sequence borrow-left leaf sibling",
+            )?;
+            new_left.extend_from_slice(&left[..left.len() - 1]);
+            let mut new_child = control
+                .reserve_sequence(child.len() + 1, "collision sequence borrow-left leaf child")?;
+            new_child.push(Arc::clone(moved));
+            new_child.extend_from_slice(child);
+            Ok((
+                Arc::new(CollisionSequenceNode::Leaf {
+                    entries: finish_prepared_box(new_left),
+                }),
+                Arc::new(CollisionSequenceNode::Leaf {
+                    entries: finish_prepared_box(new_child),
+                }),
+            ))
+        }
+        (
+            CollisionSequenceNode::Branch { children: left, .. },
+            CollisionSequenceNode::Branch {
+                children: child, ..
+            },
+        ) => {
+            let moved = left.last().ok_or(OtpHamtError::Invariant(
+                "collision sequence left branch is empty",
+            ))?;
+            let mut new_left = control.reserve_sequence(
+                left.len() - 1,
+                "collision sequence borrow-left branch sibling",
+            )?;
+            new_left.extend_from_slice(&left[..left.len() - 1]);
+            let mut new_child = control.reserve_sequence(
+                child.len() + 1,
+                "collision sequence borrow-left branch child",
+            )?;
+            new_child.push(Arc::clone(moved));
+            new_child.extend_from_slice(child);
+            Ok((
+                collision_sequence_branch(new_left)?,
+                collision_sequence_branch(new_child)?,
+            ))
+        }
+        _ => Err(OtpHamtError::Invariant(
+            "collision sequence sibling heights disagree",
+        )),
+    }
+}
+
+fn collision_sequence_borrow_from_right<K, V, E, C>(
+    child: &Arc<CollisionSequenceNode<K, V>>,
+    right: &Arc<CollisionSequenceNode<K, V>>,
+    control: &mut C,
+) -> Result<
+    (
+        Arc<CollisionSequenceNode<K, V>>,
+        Arc<CollisionSequenceNode<K, V>>,
+    ),
+    OtpHamtError<E>,
+>
+where
+    C: CollisionSequencePrepareControl,
+{
+    match (child.as_ref(), right.as_ref()) {
+        (
+            CollisionSequenceNode::Leaf { entries: child },
+            CollisionSequenceNode::Leaf { entries: right },
+        ) => {
+            let moved = right.first().ok_or(OtpHamtError::Invariant(
+                "collision sequence right leaf is empty",
+            ))?;
+            let mut new_child = control.reserve_sequence(
+                child.len() + 1,
+                "collision sequence borrow-right leaf child",
+            )?;
+            new_child.extend_from_slice(child);
+            new_child.push(Arc::clone(moved));
+            let mut new_right = control.reserve_sequence(
+                right.len() - 1,
+                "collision sequence borrow-right leaf sibling",
+            )?;
+            new_right.extend_from_slice(&right[1..]);
+            Ok((
+                Arc::new(CollisionSequenceNode::Leaf {
+                    entries: finish_prepared_box(new_child),
+                }),
+                Arc::new(CollisionSequenceNode::Leaf {
+                    entries: finish_prepared_box(new_right),
+                }),
+            ))
+        }
+        (
+            CollisionSequenceNode::Branch {
+                children: child, ..
+            },
+            CollisionSequenceNode::Branch {
+                children: right, ..
+            },
+        ) => {
+            let moved = right.first().ok_or(OtpHamtError::Invariant(
+                "collision sequence right branch is empty",
+            ))?;
+            let mut new_child = control.reserve_sequence(
+                child.len() + 1,
+                "collision sequence borrow-right branch child",
+            )?;
+            new_child.extend_from_slice(child);
+            new_child.push(Arc::clone(moved));
+            let mut new_right = control.reserve_sequence(
+                right.len() - 1,
+                "collision sequence borrow-right branch sibling",
+            )?;
+            new_right.extend_from_slice(&right[1..]);
+            Ok((
+                collision_sequence_branch(new_child)?,
+                collision_sequence_branch(new_right)?,
+            ))
+        }
+        _ => Err(OtpHamtError::Invariant(
+            "collision sequence sibling heights disagree",
+        )),
+    }
+}
+
+fn collision_sequence_merge<K, V, E, C>(
+    left: &Arc<CollisionSequenceNode<K, V>>,
+    right: &Arc<CollisionSequenceNode<K, V>>,
+    control: &mut C,
+) -> Result<Arc<CollisionSequenceNode<K, V>>, OtpHamtError<E>>
+where
+    C: CollisionSequencePrepareControl,
+{
+    let target_len =
+        left.occupancy()
+            .checked_add(right.occupancy())
+            .ok_or(OtpHamtError::Invariant(
+                "collision sequence merge length overflow",
+            ))?;
+    if target_len > COLLISION_SEQUENCE_FANOUT {
+        return Err(OtpHamtError::Invariant(
+            "collision sequence merge exceeds fanout",
+        ));
+    }
+    match (left.as_ref(), right.as_ref()) {
+        (
+            CollisionSequenceNode::Leaf { entries: left },
+            CollisionSequenceNode::Leaf { entries: right },
+        ) => {
+            let mut entries =
+                control.reserve_sequence(target_len, "collision sequence merge leaf")?;
+            entries.extend_from_slice(left);
+            entries.extend_from_slice(right);
+            Ok(Arc::new(CollisionSequenceNode::Leaf {
+                entries: finish_prepared_box(entries),
+            }))
+        }
+        (
+            CollisionSequenceNode::Branch { children: left, .. },
+            CollisionSequenceNode::Branch {
+                children: right, ..
+            },
+        ) => {
+            let mut children =
+                control.reserve_sequence(target_len, "collision sequence merge branch")?;
+            children.extend_from_slice(left);
+            children.extend_from_slice(right);
+            collision_sequence_branch(children)
+        }
+        _ => Err(OtpHamtError::Invariant(
+            "collision sequence merge heights disagree",
+        )),
+    }
+}
+
+impl<K, V> core::ops::Index<usize> for CollisionSequence<K, V> {
+    type Output = Arc<Entry<K, V>>;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index)
+            .expect("a private collision-sequence index is in range")
+    }
+}
+
+impl<'a, K, V> IntoIterator for &'a CollisionSequence<K, V> {
+    type Item = &'a Arc<Entry<K, V>>;
+    type IntoIter = CollisionSequenceIter<'a, K, V>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 struct CollisionNode<K, V> {
     hash: MapKeyHash64,
-    entries: Box<[Arc<Entry<K, V>>]>,
+    entries: CollisionSequence<K, V>,
 }
 
 enum Child<K, V> {
@@ -387,6 +1423,33 @@ pub(crate) struct OtpHamtMap<K, V> {
     len: usize,
 }
 
+/// Shared-allocation memo for one topology-preserving HAMT rewrite cohort.
+///
+/// The destination owner supplies one memo for every simultaneously reachable
+/// version. Entries and internal nodes shared by source versions are therefore
+/// transformed once and remain shared after the rewrite.
+pub(crate) struct OtpHamtTopologyRewriteMemo<K, V> {
+    heads: HashMap<usize, Arc<HeadNode<K, V>>>,
+    bitmaps: HashMap<usize, Arc<BitmapNode<K, V>>>,
+    collisions: HashMap<usize, Arc<CollisionNode<K, V>>>,
+    collision_leaves: HashMap<usize, Arc<CollisionSequenceNode<K, V>>>,
+    collision_branches: HashMap<usize, Arc<CollisionSequenceNode<K, V>>>,
+    entries: HashMap<usize, Arc<Entry<K, V>>>,
+}
+
+impl<K, V> Default for OtpHamtTopologyRewriteMemo<K, V> {
+    fn default() -> Self {
+        Self {
+            heads: HashMap::new(),
+            bitmaps: HashMap::new(),
+            collisions: HashMap::new(),
+            collision_leaves: HashMap::new(),
+            collision_branches: HashMap::new(),
+            entries: HashMap::new(),
+        }
+    }
+}
+
 impl<K, V> Clone for OtpHamtMap<K, V> {
     fn clone(&self) -> Self {
         Self {
@@ -413,6 +1476,24 @@ impl<K, V> OtpHamtMap<K, V> {
 
     pub(crate) const fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Freeze the candidates under one exact 64-bit hash route.
+    ///
+    /// No key comparison occurs here. The returned route owns a path-shared
+    /// map version and can survive an arbitrary number of bounded semantic
+    /// comparison continuations without exposing `K`, `V`, or HAMT nodes.
+    pub(crate) fn prepare_query_route(
+        &self,
+        hash: MapKeyHash64,
+    ) -> Result<OtpHamtQueryRoute<K, V>, OtpHamtError<core::convert::Infallible>> {
+        let probe = probe_point_query_route(self, hash)?;
+        Ok(OtpHamtQueryRoute {
+            map: self.clone(),
+            hash,
+            candidate_count: probe.candidate_count(),
+            report: probe.report,
+        })
     }
 
     pub(crate) fn build_preplanned<B>(
@@ -705,7 +1786,14 @@ impl<K, V> OtpHamtMap<K, V> {
         S: KeySemantics<K>,
         I: ValueIdentity<V>,
     {
-        let preparation = match prepare_point_insert(
+        if self.root.is_none() != (self.len == 0) {
+            return Err(OtpHamtInsertError {
+                cause: OtpHamtError::Invariant("point-insert root and length disagree"),
+                key,
+                value,
+            });
+        }
+        let probe = match probe_point_insert(
             self,
             hash,
             &key,
@@ -714,23 +1802,39 @@ impl<K, V> OtpHamtMap<K, V> {
             semantics,
             workspace,
             value_identity,
-            &mut control,
         ) {
-            Ok(preparation) => preparation,
+            Ok(probe) => probe,
             Err(cause) => {
                 return Err(OtpHamtInsertError { cause, key, value });
             }
         };
-        match preparation {
-            PointInsertPreparation::Unchanged(report) => Ok(OtpHamtMutation {
-                map: self.clone(),
-                previous: None,
-                inserted: false,
-                unused: Some((key, value)),
-                report,
-            }),
-            PointInsertPreparation::Change(change) => Ok(change.commit(hash, key, value)),
-        }
+        let probe = match probe {
+            PointInsertProbeResult::Unchanged(report) => {
+                return Ok(OtpHamtMutation {
+                    map: self.clone(),
+                    previous: None,
+                    inserted: false,
+                    unused: Some((key, value)),
+                    report,
+                });
+            }
+            PointInsertProbeResult::Change(probe) => probe,
+        };
+        let incoming = Arc::new(Entry { hash, key, value });
+        let change = match prepare_point_insert_change(self, hash, probe, &incoming, &mut control) {
+            Ok(change) => change,
+            Err(cause) => {
+                let Entry {
+                    hash: _,
+                    key,
+                    value,
+                } = Arc::into_inner(incoming)
+                    .expect("failed point-insert preparation releases every incoming clone");
+                return Err(OtpHamtInsertError { cause, key, value });
+            }
+        };
+        drop(incoming);
+        Ok(change.commit())
     }
 
     pub(crate) fn remove<S>(
@@ -779,11 +1883,12 @@ impl<K, V> OtpHamtMap<K, V> {
         key: &K,
         semantics: &S,
         workspace: &mut S::Workspace,
-        mut control: RemovePrepareControl,
+        control: RemovePrepareControl,
     ) -> Result<OtpHamtRemoval<K, V>, OtpHamtError<S::Error>>
     where
         S: KeySemantics<K>,
     {
+        let mut control = control;
         match prepare_point_remove(self, hash, key, semantics, workspace, &mut control)? {
             PointRemovePreparation::Missing(report) => Ok(OtpHamtRemoval {
                 map: self.clone(),
@@ -865,22 +1970,36 @@ impl<K, V> OtpHamtMap<K, V> {
             return match (checkpoint.kind, step) {
                 (CursorCheckpointKind::Direct, CursorTransitionRef::Entry(entry)) => Ok(entry),
                 (CursorCheckpointKind::Collision, CursorTransitionRef::Collision(collision)) => {
-                    match cursor_transition(
-                        CursorContainerRef::Collision(collision),
-                        checkpoint.collision_ordinal,
-                        internal_depth,
+                    if checkpoint.collision_ordinal >= collision.entries.len() {
+                        return Err(OtpHamtResumeError::InvalidCheckpoint(
+                            "checkpoint collision ordinal is absent",
+                        ));
+                    }
+                    validate_collision_sequence_root(&collision.entries)
+                        .map_err(OtpHamtResumeError::Invariant)?;
+                    let mut iter = CollisionSequenceIter::new(
+                        &collision.entries,
                         checkpoint.direction,
+                        checkpoint.collision_ordinal,
                     )
-                    .map_err(CursorCoreError::resumed)?
-                    {
-                        CursorTransitionRef::Entry(entry) => Ok(entry),
-                        CursorTransitionRef::Bitmap(_, _)
-                        | CursorTransitionRef::Collision(_)
-                        | CursorTransitionRef::Exhausted => {
-                            Err(OtpHamtResumeError::InvalidCheckpoint(
-                                "checkpoint collision ordinal is absent",
-                            ))
-                        }
+                    .map_err(|_| {
+                        OtpHamtResumeError::Invariant(
+                            "checkpoint collision path is structurally invalid",
+                        )
+                    })?;
+                    let entry = iter.next_checked().map_err(|_| {
+                        OtpHamtResumeError::Invariant(
+                            "checkpoint collision path is structurally invalid",
+                        )
+                    })?;
+                    match entry {
+                        Some(entry) if entry.hash == collision.hash => Ok(entry),
+                        Some(_) => Err(OtpHamtResumeError::Invariant(
+                            "collision entry hash differs from its node",
+                        )),
+                        None => Err(OtpHamtResumeError::InvalidCheckpoint(
+                            "checkpoint collision ordinal is absent",
+                        )),
                     }
                 }
                 (CursorCheckpointKind::Direct, _) | (CursorCheckpointKind::Collision, _) => {
@@ -899,16 +2018,227 @@ impl<K, V> OtpHamtMap<K, V> {
         OtpHamtPhysicalEvents::new(self.root.as_deref())
     }
 
+    /// Rebuild this map's exact physical topology while transforming leaves.
+    ///
+    /// HAMT depth is fixed by the 64-bit route, so the private recursive walk
+    /// is bounded by [`LEVELS`]. The memo preserves allocation sharing across
+    /// every map version passed through the same collection transaction.
+    pub(crate) fn rewrite_shared_topology<E, F>(
+        &self,
+        memo: &mut OtpHamtTopologyRewriteMemo<K, V>,
+        transform: &mut F,
+    ) -> Result<Self, OtpHamtError<E>>
+    where
+        F: FnMut(&K, &V) -> Result<(K, V), E>,
+    {
+        let root = self
+            .root
+            .as_ref()
+            .map(|root| rewrite_hamt_head(root, memo, transform))
+            .transpose()?;
+        Ok(Self {
+            root,
+            len: self.len,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn head_is_array(&self) -> bool {
         matches!(self.root.as_deref(), Some(HeadNode::Array16(_)))
     }
 }
 
+fn rewrite_hamt_head<K, V, E, F>(
+    source: &Arc<HeadNode<K, V>>,
+    memo: &mut OtpHamtTopologyRewriteMemo<K, V>,
+    transform: &mut F,
+) -> Result<Arc<HeadNode<K, V>>, OtpHamtError<E>>
+where
+    F: FnMut(&K, &V) -> Result<(K, V), E>,
+{
+    let identity = match source.as_ref() {
+        HeadNode::Bitmap(node) => node.children.as_ptr().addr(),
+        HeadNode::Array16(children) => children.as_ptr().addr(),
+    };
+    if let Some(rewritten) = memo.heads.get(&identity) {
+        return Ok(Arc::clone(rewritten));
+    }
+    memo.heads
+        .try_reserve(1)
+        .map_err(storage("HAMT topology rewrite head memo"))?;
+    let rewritten = match source.as_ref() {
+        HeadNode::Bitmap(node) => HeadNode::Bitmap(BitmapNode {
+            bitmap: node.bitmap,
+            children: rewrite_hamt_children(&node.children, memo, transform)?,
+        }),
+        HeadNode::Array16(children) => {
+            HeadNode::Array16(rewrite_hamt_children(children, memo, transform)?)
+        }
+    };
+    let rewritten = Arc::new(rewritten);
+    memo.heads.insert(identity, Arc::clone(&rewritten));
+    Ok(rewritten)
+}
+
+fn rewrite_hamt_children<K, V, E, F>(
+    source: &[Child<K, V>],
+    memo: &mut OtpHamtTopologyRewriteMemo<K, V>,
+    transform: &mut F,
+) -> Result<Box<[Child<K, V>]>, OtpHamtError<E>>
+where
+    F: FnMut(&K, &V) -> Result<(K, V), E>,
+{
+    let mut rewritten = exact_vec(source.len(), "HAMT topology rewrite children")?;
+    for child in source {
+        rewritten.push(match child {
+            Child::Entry(entry) => Child::Entry(rewrite_hamt_entry(entry, memo, transform)?),
+            Child::Node(node) => Child::Node(rewrite_hamt_bitmap(node, memo, transform)?),
+            Child::Collision(collision) => {
+                Child::Collision(rewrite_hamt_collision(collision, memo, transform)?)
+            }
+        });
+    }
+    Ok(rewritten.into_boxed_slice())
+}
+
+fn rewrite_hamt_bitmap<K, V, E, F>(
+    source: &Arc<BitmapNode<K, V>>,
+    memo: &mut OtpHamtTopologyRewriteMemo<K, V>,
+    transform: &mut F,
+) -> Result<Arc<BitmapNode<K, V>>, OtpHamtError<E>>
+where
+    F: FnMut(&K, &V) -> Result<(K, V), E>,
+{
+    let identity = source.children.as_ptr().addr();
+    if let Some(rewritten) = memo.bitmaps.get(&identity) {
+        return Ok(Arc::clone(rewritten));
+    }
+    let rewritten = Arc::new(BitmapNode {
+        bitmap: source.bitmap,
+        children: rewrite_hamt_children(&source.children, memo, transform)?,
+    });
+    memo.bitmaps
+        .try_reserve(1)
+        .map_err(storage("HAMT topology rewrite bitmap memo"))?;
+    memo.bitmaps.insert(identity, Arc::clone(&rewritten));
+    Ok(rewritten)
+}
+
+fn rewrite_hamt_collision<K, V, E, F>(
+    source: &Arc<CollisionNode<K, V>>,
+    memo: &mut OtpHamtTopologyRewriteMemo<K, V>,
+    transform: &mut F,
+) -> Result<Arc<CollisionNode<K, V>>, OtpHamtError<E>>
+where
+    F: FnMut(&K, &V) -> Result<(K, V), E>,
+{
+    let identity = Arc::as_ptr(source).addr();
+    if let Some(rewritten) = memo.collisions.get(&identity) {
+        return Ok(Arc::clone(rewritten));
+    }
+    validate_collision_sequence(&source.entries, source.hash).map_err(OtpHamtError::Invariant)?;
+    memo.collisions
+        .try_reserve(1)
+        .map_err(storage("HAMT topology rewrite collision memo"))?;
+    let root = rewrite_hamt_collision_sequence(&source.entries.root, memo, transform)?;
+    let rewritten = Arc::new(CollisionNode {
+        hash: source.hash,
+        entries: CollisionSequence {
+            len: source.entries.len,
+            root,
+        },
+    });
+    memo.collisions.insert(identity, Arc::clone(&rewritten));
+    Ok(rewritten)
+}
+
+fn rewrite_hamt_collision_sequence<K, V, E, F>(
+    source: &Arc<CollisionSequenceNode<K, V>>,
+    memo: &mut OtpHamtTopologyRewriteMemo<K, V>,
+    transform: &mut F,
+) -> Result<Arc<CollisionSequenceNode<K, V>>, OtpHamtError<E>>
+where
+    F: FnMut(&K, &V) -> Result<(K, V), E>,
+{
+    let identity = Arc::as_ptr(source).addr();
+    let retained = match source.as_ref() {
+        CollisionSequenceNode::Leaf { .. } => memo.collision_leaves.get(&identity),
+        CollisionSequenceNode::Branch { .. } => memo.collision_branches.get(&identity),
+    };
+    if let Some(rewritten) = retained {
+        return Ok(Arc::clone(rewritten));
+    }
+    match source.as_ref() {
+        CollisionSequenceNode::Leaf { entries } => {
+            memo.collision_leaves
+                .try_reserve(1)
+                .map_err(storage("HAMT topology rewrite collision-leaf memo"))?;
+            let mut rewritten = exact_vec(entries.len(), "HAMT topology rewrite collision leaf")?;
+            for entry in entries {
+                rewritten.push(rewrite_hamt_entry(entry, memo, transform)?);
+            }
+            let rewritten = Arc::new(CollisionSequenceNode::Leaf {
+                entries: rewritten.into_boxed_slice(),
+            });
+            memo.collision_leaves
+                .insert(identity, Arc::clone(&rewritten));
+            Ok(rewritten)
+        }
+        CollisionSequenceNode::Branch {
+            len,
+            height,
+            children,
+        } => {
+            let mut rewritten =
+                exact_vec(children.len(), "HAMT topology rewrite collision branch")?;
+            for child in children {
+                rewritten.push(rewrite_hamt_collision_sequence(child, memo, transform)?);
+            }
+            let rewritten = Arc::new(CollisionSequenceNode::Branch {
+                len: *len,
+                height: *height,
+                children: rewritten.into_boxed_slice(),
+            });
+            memo.collision_branches
+                .try_reserve(1)
+                .map_err(storage("HAMT topology rewrite collision-branch memo"))?;
+            memo.collision_branches
+                .insert(identity, Arc::clone(&rewritten));
+            Ok(rewritten)
+        }
+    }
+}
+
+fn rewrite_hamt_entry<K, V, E, F>(
+    source: &Arc<Entry<K, V>>,
+    memo: &mut OtpHamtTopologyRewriteMemo<K, V>,
+    transform: &mut F,
+) -> Result<Arc<Entry<K, V>>, OtpHamtError<E>>
+where
+    F: FnMut(&K, &V) -> Result<(K, V), E>,
+{
+    let identity = Arc::as_ptr(source).addr();
+    if let Some(rewritten) = memo.entries.get(&identity) {
+        return Ok(Arc::clone(rewritten));
+    }
+    memo.entries
+        .try_reserve(1)
+        .map_err(storage("HAMT topology rewrite entry memo"))?;
+    let (key, value) = transform(source.key(), source.value()).map_err(OtpHamtError::Semantic)?;
+    let rewritten = Arc::new(Entry {
+        hash: source.hash,
+        key,
+        value,
+    });
+    memo.entries.insert(identity, Arc::clone(&rewritten));
+    Ok(rewritten)
+}
+
 enum OtpHamtConsumingItem<K, V> {
     Head(Arc<HeadNode<K, V>>),
     Bitmap(Arc<BitmapNode<K, V>>),
     Collision(Arc<CollisionNode<K, V>>),
+    CollisionSequence(Arc<CollisionSequenceNode<K, V>>),
     Entry(Arc<Entry<K, V>>),
 }
 
@@ -986,12 +2316,28 @@ impl<K, V> OtpHamtConsumingVisitor<K, V> {
                     let Some(node) = Arc::into_inner(owner) else {
                         continue;
                     };
-                    self.work.extend(
-                        node.entries
-                            .into_vec()
-                            .into_iter()
-                            .map(OtpHamtConsumingItem::Entry),
-                    );
+                    self.work
+                        .push(OtpHamtConsumingItem::CollisionSequence(node.entries.root));
+                    self.observe_frontier();
+                }
+                OtpHamtConsumingItem::CollisionSequence(owner) => {
+                    let Some(node) = Arc::into_inner(owner) else {
+                        continue;
+                    };
+                    match node {
+                        CollisionSequenceNode::Leaf { entries } => self.work.extend(
+                            entries
+                                .into_vec()
+                                .into_iter()
+                                .map(OtpHamtConsumingItem::Entry),
+                        ),
+                        CollisionSequenceNode::Branch { children, .. } => self.work.extend(
+                            children
+                                .into_vec()
+                                .into_iter()
+                                .map(OtpHamtConsumingItem::CollisionSequence),
+                        ),
+                    }
                     self.observe_frontier();
                 }
                 OtpHamtConsumingItem::Entry(owner) => {
@@ -1084,6 +2430,13 @@ pub(crate) struct OtpHamtRemoval<K, V> {
     pub(crate) report: OtpHamtPointReport,
 }
 
+/// Completed removal whose selected physical candidate must be present.
+pub(crate) struct OtpHamtSelectedRemoval<K, V> {
+    pub(crate) map: OtpHamtMap<K, V>,
+    pub(crate) removed: Arc<Entry<K, V>>,
+    pub(crate) report: OtpHamtPointReport,
+}
+
 #[derive(Default)]
 struct InsertPrepareControl {
     next_reserve: usize,
@@ -1118,6 +2471,16 @@ impl InsertPrepareControl {
     }
 }
 
+impl CollisionSequencePrepareControl for InsertPrepareControl {
+    fn reserve_sequence<T, E>(
+        &mut self,
+        len: usize,
+        stage: &'static str,
+    ) -> Result<Vec<T>, OtpHamtError<E>> {
+        self.reserve(len, stage)
+    }
+}
+
 #[derive(Default)]
 struct RemovePrepareControl {
     next_reserve: usize,
@@ -1149,6 +2512,16 @@ impl RemovePrepareControl {
             return Err(OtpHamtError::Storage(stage));
         }
         exact_vec(len, stage)
+    }
+}
+
+impl CollisionSequencePrepareControl for RemovePrepareControl {
+    fn reserve_sequence<T, E>(
+        &mut self,
+        len: usize,
+        stage: &'static str,
+    ) -> Result<Vec<T>, OtpHamtError<E>> {
+        self.reserve(len, stage)
     }
 }
 
@@ -1197,6 +2570,16 @@ impl BulkPrepareControl {
             return Err(OtpHamtError::Storage(stage));
         }
         exact_vec(len, stage)
+    }
+}
+
+impl CollisionSequencePrepareControl for BulkPrepareControl {
+    fn reserve_sequence<T, E>(
+        &mut self,
+        len: usize,
+        stage: &'static str,
+    ) -> Result<Vec<T>, OtpHamtError<E>> {
+        self.reserve(len, stage)
     }
 }
 
@@ -1261,12 +2644,12 @@ enum ProbeAction<'a, K, V> {
         incoming_first: bool,
     },
     CollisionReplace {
-        collision: &'a CollisionNode<K, V>,
+        collision: &'a Arc<CollisionNode<K, V>>,
         index: usize,
         existing: &'a Arc<Entry<K, V>>,
     },
     CollisionInsert {
-        collision: &'a CollisionNode<K, V>,
+        collision: &'a Arc<CollisionNode<K, V>>,
         index: usize,
     },
     JoinDistinct {
@@ -1451,16 +2834,8 @@ where
                 }));
             }
             Child::Collision(collision) => {
-                if collision.entries.len() < 2
-                    || collision
-                        .entries
-                        .iter()
-                        .any(|entry| entry.hash != collision.hash)
-                {
-                    return Err(OtpHamtError::Invariant(
-                        "invalid point-insert collision node",
-                    ));
-                }
+                validate_collision_sequence(&collision.entries, collision.hash)
+                    .map_err(OtpHamtError::Invariant)?;
                 if collision.hash != hash {
                     if policy == InsertPolicy::UpdateExisting {
                         return Err(OtpHamtError::MissingKey);
@@ -1665,21 +3040,8 @@ enum PreparedLeaf<K, V> {
         children: Vec<Child<K, V>>,
     },
     ReplaceEntry,
-    FirstCollision {
-        hash: MapKeyHash64,
-        existing: Arc<Entry<K, V>>,
-        incoming_first: bool,
-        entries: Vec<Arc<Entry<K, V>>>,
-    },
-    CollisionReplace {
-        hash: MapKeyHash64,
-        index: usize,
-        entries: Vec<Arc<Entry<K, V>>>,
-    },
-    CollisionInsert {
-        hash: MapKeyHash64,
-        index: usize,
-        entries: Vec<Arc<Entry<K, V>>>,
+    Collision {
+        collision: Arc<CollisionNode<K, V>>,
     },
     JoinDistinct {
         current: Child<K, V>,
@@ -1732,45 +3094,9 @@ impl<K, V> PreparedLeaf<K, V> {
                 })))
             }
             Self::ReplaceEntry => PreparedAssembly::Child(Child::Entry(incoming)),
-            Self::FirstCollision {
-                hash,
-                existing,
-                incoming_first,
-                mut entries,
-            } => {
-                if incoming_first {
-                    entries.push(incoming);
-                    entries.push(existing);
-                } else {
-                    entries.push(existing);
-                    entries.push(incoming);
-                }
-                PreparedAssembly::Child(Child::Collision(Arc::new(CollisionNode {
-                    hash,
-                    entries: finish_prepared_box(entries),
-                })))
-            }
-            Self::CollisionReplace {
-                hash,
-                index,
-                mut entries,
-            } => {
-                entries[index] = incoming;
-                PreparedAssembly::Child(Child::Collision(Arc::new(CollisionNode {
-                    hash,
-                    entries: finish_prepared_box(entries),
-                })))
-            }
-            Self::CollisionInsert {
-                hash,
-                index,
-                mut entries,
-            } => {
-                entries.insert(index, incoming);
-                PreparedAssembly::Child(Child::Collision(Arc::new(CollisionNode {
-                    hash,
-                    entries: finish_prepared_box(entries),
-                })))
+            Self::Collision { collision } => {
+                let _ = incoming;
+                PreparedAssembly::Child(Child::Collision(collision))
             }
             Self::JoinDistinct { current, split } => {
                 PreparedAssembly::Child(split.commit(current, Child::Entry(incoming)))
@@ -1786,14 +3112,14 @@ struct PreparedPointInsert<K, V> {
     inserted: bool,
     len: usize,
     report: OtpHamtPointReport,
+    incoming: Arc<Entry<K, V>>,
 }
 
 impl<K, V> PreparedPointInsert<K, V> {
     /// Commit owns no fallible collection operation. `Arc::new` control blocks
     /// remain Rust's ordinary allocator-abort boundary.
-    fn commit(mut self, hash: MapKeyHash64, key: K, value: V) -> OtpHamtMutation<K, V> {
-        let incoming = Arc::new(Entry { hash, key, value });
-        let mut assembly = self.leaf.commit(incoming);
+    fn commit(mut self) -> OtpHamtMutation<K, V> {
+        let mut assembly = self.leaf.commit(Arc::clone(&self.incoming));
         while let Some(layer) = self.path.pop() {
             let PreparedAssembly::Child(child) = assembly else {
                 panic!("prepared head has no ancestor");
@@ -1846,15 +3172,6 @@ impl<K, V> PreparedPointInsert<K, V> {
             report: self.report,
         }
     }
-}
-
-#[allow(
-    clippy::large_enum_variant,
-    reason = "the prepared transaction must not add an untyped box allocation"
-)]
-enum PointInsertPreparation<K, V> {
-    Unchanged(OtpHamtPointReport),
-    Change(PreparedPointInsert<K, V>),
 }
 
 fn finish_prepared_box<T>(values: Vec<T>) -> Box<[T]> {
@@ -1992,45 +3309,13 @@ fn prepare_split<K, V, E>(
     Ok(prepared)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "preflight keeps source borrows and owner semantics explicit"
-)]
-fn prepare_point_insert<K, V, S, I>(
+fn prepare_point_insert_change<K, V, E>(
     map: &OtpHamtMap<K, V>,
     hash: MapKeyHash64,
-    key: &K,
-    value: &V,
-    policy: InsertPolicy,
-    semantics: &S,
-    workspace: &mut S::Workspace,
-    value_identity: &I,
+    probe: PointInsertProbe<'_, K, V>,
+    incoming: &Arc<Entry<K, V>>,
     control: &mut InsertPrepareControl,
-) -> Result<PointInsertPreparation<K, V>, OtpHamtError<S::Error>>
-where
-    S: KeySemantics<K>,
-    I: ValueIdentity<V>,
-{
-    if map.root.is_none() != (map.len == 0) {
-        return Err(OtpHamtError::Invariant(
-            "point-insert root and length disagree",
-        ));
-    }
-    let probe = match probe_point_insert(
-        map,
-        hash,
-        key,
-        value,
-        policy,
-        semantics,
-        workspace,
-        value_identity,
-    )? {
-        PointInsertProbeResult::Unchanged(report) => {
-            return Ok(PointInsertPreparation::Unchanged(report));
-        }
-        PointInsertProbeResult::Change(probe) => probe,
-    };
+) -> Result<PreparedPointInsert<K, V>, OtpHamtError<E>> {
     let len = if probe.inserted {
         map.len
             .checked_add(1)
@@ -2073,38 +3358,37 @@ where
         ProbeAction::FirstCollision {
             existing,
             incoming_first,
-        } => PreparedLeaf::FirstCollision {
-            hash,
-            existing: existing.clone(),
-            incoming_first,
-            entries: control.reserve(2, "point-insert first collision")?,
-        },
+        } => {
+            let ordered = if incoming_first {
+                [Arc::clone(incoming), Arc::clone(existing)]
+            } else {
+                [Arc::clone(existing), Arc::clone(incoming)]
+            };
+            PreparedLeaf::Collision {
+                collision: Arc::new(CollisionNode {
+                    hash,
+                    entries: CollisionSequence::from_ordered_entries(&ordered, control)?,
+                }),
+            }
+        }
         ProbeAction::CollisionReplace {
             collision,
             index,
             existing,
         } => {
             previous = Some(existing.clone());
-            PreparedLeaf::CollisionReplace {
-                hash: collision.hash,
-                index,
-                entries: clone_entries_with_spare(
-                    &collision.entries,
-                    0,
-                    "point-insert collision replacement",
-                    control,
-                )?,
+            PreparedLeaf::Collision {
+                collision: Arc::new(CollisionNode {
+                    hash: collision.hash,
+                    entries: collision.entries.replace(index, incoming, control)?,
+                }),
             }
         }
-        ProbeAction::CollisionInsert { collision, index } => PreparedLeaf::CollisionInsert {
-            hash: collision.hash,
-            index,
-            entries: clone_entries_with_spare(
-                &collision.entries,
-                1,
-                "point-insert collision insertion",
-                control,
-            )?,
+        ProbeAction::CollisionInsert { collision, index } => PreparedLeaf::Collision {
+            collision: Arc::new(CollisionNode {
+                hash: collision.hash,
+                entries: collision.entries.insert(index, incoming, control)?,
+            }),
         },
         ProbeAction::JoinDistinct {
             current,
@@ -2115,14 +3399,15 @@ where
         },
     };
     let path = prepare_path(probe.path, control)?;
-    Ok(PointInsertPreparation::Change(PreparedPointInsert {
+    Ok(PreparedPointInsert {
         path,
         leaf,
         previous,
         inserted: probe.inserted,
         len,
         report: probe.report,
-    }))
+        incoming: Arc::clone(incoming),
+    })
 }
 
 enum RemoveProbeLeaf<'a, K, V> {
@@ -2130,7 +3415,7 @@ enum RemoveProbeLeaf<'a, K, V> {
         removed: &'a Arc<Entry<K, V>>,
     },
     Collision {
-        collision: &'a CollisionNode<K, V>,
+        collision: &'a Arc<CollisionNode<K, V>>,
         index: usize,
         removed: &'a Arc<Entry<K, V>>,
     },
@@ -2149,6 +3434,768 @@ struct PointRemoveProbe<'a, K, V> {
 enum PointRemoveProbeResult<'a, K, V> {
     Missing(OtpHamtPointReport),
     Found(PointRemoveProbe<'a, K, V>),
+}
+
+enum PointQueryLeaf<'a, K, V> {
+    Empty,
+    Entry(&'a Arc<Entry<K, V>>),
+    Collision(&'a Arc<CollisionNode<K, V>>),
+}
+
+struct PointQueryProbe<'a, K, V> {
+    path: BorrowedPath<'a, K, V>,
+    leaf: PointQueryLeaf<'a, K, V>,
+    report: OtpHamtPointReport,
+}
+
+impl<'route, K, V> PointQueryProbe<'route, K, V> {
+    fn candidate_count(&self) -> usize {
+        match self.leaf {
+            PointQueryLeaf::Empty => 0,
+            PointQueryLeaf::Entry(_) => 1,
+            PointQueryLeaf::Collision(collision) => collision.entries.len(),
+        }
+    }
+
+    fn candidate(&self, index: usize) -> Option<&'route Arc<Entry<K, V>>> {
+        match self.leaf {
+            PointQueryLeaf::Empty => None,
+            PointQueryLeaf::Entry(entry) => (index == 0).then_some(entry),
+            PointQueryLeaf::Collision(collision) => collision.entries.get(index),
+        }
+    }
+
+    fn select(self, index: usize) -> Option<PointRemoveProbe<'route, K, V>> {
+        let leaf = match self.leaf {
+            PointQueryLeaf::Empty => return None,
+            PointQueryLeaf::Entry(removed) if index == 0 => RemoveProbeLeaf::Entry { removed },
+            PointQueryLeaf::Entry(_) => return None,
+            PointQueryLeaf::Collision(collision) => RemoveProbeLeaf::Collision {
+                collision,
+                index,
+                removed: collision.entries.get(index)?,
+            },
+        };
+        Some(PointRemoveProbe {
+            path: self.path,
+            leaf,
+            report: self.report,
+        })
+    }
+}
+
+fn probe_point_query_route<K, V, E>(
+    map: &OtpHamtMap<K, V>,
+    hash: MapKeyHash64,
+) -> Result<PointQueryProbe<'_, K, V>, OtpHamtError<E>> {
+    let Some(head) = map.root.as_deref() else {
+        return Ok(PointQueryProbe {
+            path: BorrowedPath::new(),
+            leaf: PointQueryLeaf::Empty,
+            report: OtpHamtPointReport { route_depth: 0 },
+        });
+    };
+    let mut path = BorrowedPath::new();
+    let mut depth = 0;
+    let mut report = OtpHamtPointReport { route_depth: 1 };
+    let mut current = match head {
+        HeadNode::Bitmap(node) => {
+            validate_bitmap(node, "invalid point-query head bitmap")?;
+            let bit = route_bit(hash, depth);
+            if node.bitmap & bit == 0 {
+                return Ok(PointQueryProbe {
+                    path,
+                    leaf: PointQueryLeaf::Empty,
+                    report,
+                });
+            }
+            let index = packed_index(node.bitmap, bit);
+            let current = node
+                .children
+                .get(index)
+                .ok_or(OtpHamtError::Invariant("point-query head child is absent"))?;
+            path.push(BorrowedLayer::HeadBitmap { node, index })?;
+            current
+        }
+        HeadNode::Array16(children) => {
+            if children.len() != FANOUT {
+                return Err(OtpHamtError::Invariant(
+                    "point-query array head is not full",
+                ));
+            }
+            let index = route_index(hash, depth);
+            let current = children
+                .get(index)
+                .ok_or(OtpHamtError::Invariant("point-query array child is absent"))?;
+            path.push(BorrowedLayer::HeadArray16 { children, index })?;
+            current
+        }
+    };
+
+    loop {
+        match current {
+            Child::Entry(entry) => {
+                let leaf = if entry.hash == hash {
+                    PointQueryLeaf::Entry(entry)
+                } else {
+                    PointQueryLeaf::Empty
+                };
+                return Ok(PointQueryProbe { path, leaf, report });
+            }
+            Child::Collision(collision) => {
+                validate_collision_sequence_root(&collision.entries)
+                    .map_err(OtpHamtError::Invariant)?;
+                let leaf = if collision.hash == hash {
+                    PointQueryLeaf::Collision(collision)
+                } else {
+                    PointQueryLeaf::Empty
+                };
+                return Ok(PointQueryProbe { path, leaf, report });
+            }
+            Child::Node(node) => {
+                depth = depth
+                    .checked_add(1)
+                    .ok_or(OtpHamtError::Invariant("point-query route depth overflow"))?;
+                if depth >= LEVELS {
+                    return Err(OtpHamtError::Invariant(
+                        "point-query node exceeds the 64-bit route",
+                    ));
+                }
+                report.route_depth = depth + 1;
+                validate_bitmap(node, "invalid point-query internal bitmap")?;
+                let bit = route_bit(hash, depth);
+                if node.bitmap & bit == 0 {
+                    return Ok(PointQueryProbe {
+                        path,
+                        leaf: PointQueryLeaf::Empty,
+                        report,
+                    });
+                }
+                let index = packed_index(node.bitmap, bit);
+                current = node.children.get(index).ok_or(OtpHamtError::Invariant(
+                    "point-query bitmap child is absent",
+                ))?;
+                path.push(BorrowedLayer::Bitmap { node, index })?;
+            }
+        }
+    }
+}
+
+fn probe_missing_point_insert<K, V, E>(
+    map: &OtpHamtMap<K, V>,
+    hash: MapKeyHash64,
+    insertion: usize,
+) -> Result<PointInsertProbe<'_, K, V>, OtpHamtError<E>> {
+    let Some(head) = map.root.as_deref() else {
+        if insertion != 0 {
+            return Err(OtpHamtError::Invariant(
+                "empty point insertion has a collision order",
+            ));
+        }
+        return Ok(PointInsertProbe {
+            path: BorrowedPath::new(),
+            action: ProbeAction::RootEmpty,
+            inserted: true,
+            report: OtpHamtPointReport { route_depth: 0 },
+        });
+    };
+    let mut path = BorrowedPath::new();
+    let mut depth = 0;
+    let mut report = OtpHamtPointReport { route_depth: 1 };
+    let mut current = match head {
+        HeadNode::Bitmap(node) => {
+            validate_bitmap(node, "invalid missing-insert head bitmap")?;
+            let bit = route_bit(hash, depth);
+            let index = packed_index(node.bitmap, bit);
+            if node.bitmap & bit == 0 {
+                if insertion != 0 {
+                    return Err(OtpHamtError::Invariant(
+                        "missing head insertion has a collision order",
+                    ));
+                }
+                return Ok(PointInsertProbe {
+                    path,
+                    action: ProbeAction::MissingHeadBitmap { node, bit, index },
+                    inserted: true,
+                    report,
+                });
+            }
+            let current = node.children.get(index).ok_or(OtpHamtError::Invariant(
+                "missing-insert head child is absent",
+            ))?;
+            path.push(BorrowedLayer::HeadBitmap { node, index })?;
+            current
+        }
+        HeadNode::Array16(children) => {
+            if children.len() != FANOUT {
+                return Err(OtpHamtError::Invariant(
+                    "missing-insert array head is not full",
+                ));
+            }
+            let index = route_index(hash, depth);
+            let current = children.get(index).ok_or(OtpHamtError::Invariant(
+                "missing-insert array child is absent",
+            ))?;
+            path.push(BorrowedLayer::HeadArray16 { children, index })?;
+            current
+        }
+    };
+
+    loop {
+        match current {
+            Child::Entry(existing) => {
+                let action = if existing.hash == hash {
+                    if insertion > 1 {
+                        return Err(OtpHamtError::Invariant(
+                            "first collision insertion index is invalid",
+                        ));
+                    }
+                    ProbeAction::FirstCollision {
+                        existing,
+                        incoming_first: insertion == 0,
+                    }
+                } else {
+                    if insertion != 0 {
+                        return Err(OtpHamtError::Invariant(
+                            "distinct-hash insertion has a collision order",
+                        ));
+                    }
+                    ProbeAction::JoinDistinct {
+                        current,
+                        current_hash: existing.hash,
+                    }
+                };
+                return Ok(PointInsertProbe {
+                    path,
+                    action,
+                    inserted: true,
+                    report,
+                });
+            }
+            Child::Collision(collision) => {
+                validate_collision_sequence_root(&collision.entries)
+                    .map_err(OtpHamtError::Invariant)?;
+                let action = if collision.hash == hash {
+                    if insertion > collision.entries.len() {
+                        return Err(OtpHamtError::Invariant(
+                            "collision insertion index is invalid",
+                        ));
+                    }
+                    ProbeAction::CollisionInsert {
+                        collision,
+                        index: insertion,
+                    }
+                } else {
+                    if insertion != 0 {
+                        return Err(OtpHamtError::Invariant(
+                            "distinct collision insertion has a collision order",
+                        ));
+                    }
+                    ProbeAction::JoinDistinct {
+                        current,
+                        current_hash: collision.hash,
+                    }
+                };
+                return Ok(PointInsertProbe {
+                    path,
+                    action,
+                    inserted: true,
+                    report,
+                });
+            }
+            Child::Node(node) => {
+                depth = depth.checked_add(1).ok_or(OtpHamtError::Invariant(
+                    "missing-insert route depth overflow",
+                ))?;
+                if depth >= LEVELS {
+                    return Err(OtpHamtError::Invariant(
+                        "missing-insert node exceeds the 64-bit route",
+                    ));
+                }
+                report.route_depth = depth + 1;
+                validate_bitmap(node, "invalid missing-insert internal bitmap")?;
+                let bit = route_bit(hash, depth);
+                let index = packed_index(node.bitmap, bit);
+                if node.bitmap & bit == 0 {
+                    if insertion != 0 {
+                        return Err(OtpHamtError::Invariant(
+                            "missing bitmap insertion has a collision order",
+                        ));
+                    }
+                    return Ok(PointInsertProbe {
+                        path,
+                        action: ProbeAction::MissingBitmap { node, bit, index },
+                        inserted: true,
+                        report,
+                    });
+                }
+                current = node.children.get(index).ok_or(OtpHamtError::Invariant(
+                    "missing-insert bitmap child is absent",
+                ))?;
+                path.push(BorrowedLayer::Bitmap { node, index })?;
+            }
+        }
+    }
+}
+
+impl<K, V> OtpHamtQueryRoute<K, V> {
+    pub(crate) const fn candidate_count(&self) -> usize {
+        self.candidate_count
+    }
+
+    pub(crate) const fn report(&self) -> OtpHamtPointReport {
+        self.report
+    }
+
+    pub(crate) fn candidate(
+        &self,
+        index: usize,
+    ) -> Result<Option<OtpHamtQueryCandidate<'_, K, V>>, OtpHamtError<core::convert::Infallible>>
+    {
+        if index >= self.candidate_count {
+            return Ok(None);
+        }
+        let probe = probe_point_query_route(&self.map, self.hash)?;
+        if probe.candidate_count() != self.candidate_count || probe.report != self.report {
+            return Err(OtpHamtError::Invariant(
+                "retained point-query route changed",
+            ));
+        }
+        let Some(entry) = probe.candidate(index) else {
+            return Ok(None);
+        };
+        if entry.hash != self.hash {
+            return Err(OtpHamtError::Invariant(
+                "point-query candidate hash differs from its route",
+            ));
+        }
+        Ok(Some(OtpHamtQueryCandidate { entry }))
+    }
+
+    /// Prepare a callback-free insertion after the caller has proven that
+    /// every route candidate is exact-distinct and has derived the exact
+    /// total-order insertion position for a same-hash collision.
+    pub(crate) fn try_prepare_missing_insert(
+        self,
+        key: K,
+        value: V,
+        insertion: usize,
+    ) -> Result<OtpHamtPreparedMissingInsert<K, V>, OtpHamtMissingInsertError<K, V>> {
+        self.try_prepare_missing_insert_with_control(
+            key,
+            value,
+            insertion,
+            InsertPrepareControl::default(),
+        )
+    }
+
+    #[cfg(test)]
+    fn try_prepare_missing_insert_with_reserve_fault(
+        self,
+        key: K,
+        value: V,
+        insertion: usize,
+        reserve_ordinal: usize,
+    ) -> Result<OtpHamtPreparedMissingInsert<K, V>, OtpHamtMissingInsertError<K, V>> {
+        self.try_prepare_missing_insert_with_control(
+            key,
+            value,
+            insertion,
+            InsertPrepareControl::fail_reserve(reserve_ordinal),
+        )
+    }
+
+    fn try_prepare_missing_insert_with_control(
+        self,
+        key: K,
+        value: V,
+        insertion: usize,
+        mut control: InsertPrepareControl,
+    ) -> Result<OtpHamtPreparedMissingInsert<K, V>, OtpHamtMissingInsertError<K, V>> {
+        let incoming = Arc::new(Entry {
+            hash: self.hash,
+            key,
+            value,
+        });
+        let preparation = (|| {
+            let probe = probe_missing_point_insert(&self.map, self.hash, insertion)?;
+            if probe.report != self.report {
+                return Err(OtpHamtError::Invariant(
+                    "missing-insert route report changed",
+                ));
+            }
+            let observed_candidates = match &probe.action {
+                ProbeAction::FirstCollision { .. } => 1,
+                ProbeAction::CollisionInsert { collision, .. } => collision.entries.len(),
+                ProbeAction::RootEmpty
+                | ProbeAction::MissingHeadBitmap { .. }
+                | ProbeAction::MissingBitmap { .. }
+                | ProbeAction::JoinDistinct { .. } => 0,
+                ProbeAction::ReplaceEntry { .. } | ProbeAction::CollisionReplace { .. } => {
+                    return Err(OtpHamtError::Invariant(
+                        "missing-insert probe selected an existing key",
+                    ));
+                }
+            };
+            if observed_candidates != self.candidate_count {
+                return Err(OtpHamtError::Invariant(
+                    "missing-insert candidate count changed",
+                ));
+            }
+            let len = self
+                .map
+                .len
+                .checked_add(1)
+                .ok_or(OtpHamtError::Invariant("map length overflow"))?;
+            let report = probe.report;
+            let path_depth = probe.path.len;
+            let path = prepare_path(probe.path, &mut control)?;
+            let state = match probe.action {
+                ProbeAction::RootEmpty => PreparedPointInsert {
+                    path,
+                    leaf: PreparedLeaf::RootEmpty {
+                        bit: route_bit(self.hash, 0),
+                        children: control.reserve(1, "selected point-insert first head")?,
+                    },
+                    previous: None,
+                    inserted: true,
+                    len,
+                    report,
+                    incoming: Arc::clone(&incoming),
+                },
+                ProbeAction::MissingHeadBitmap { node, bit, index } => PreparedPointInsert {
+                    path,
+                    leaf: PreparedLeaf::MissingHeadBitmap {
+                        bitmap: node.bitmap,
+                        bit,
+                        index,
+                        children: clone_children_with_spare(
+                            &node.children,
+                            1,
+                            "selected point-insert head insertion",
+                            &mut control,
+                        )?,
+                    },
+                    previous: None,
+                    inserted: true,
+                    len,
+                    report,
+                    incoming: Arc::clone(&incoming),
+                },
+                ProbeAction::MissingBitmap { node, bit, index } => PreparedPointInsert {
+                    path,
+                    leaf: PreparedLeaf::MissingBitmap {
+                        bitmap: node.bitmap,
+                        bit,
+                        index,
+                        children: clone_children_with_spare(
+                            &node.children,
+                            1,
+                            "selected point-insert bitmap insertion",
+                            &mut control,
+                        )?,
+                    },
+                    previous: None,
+                    inserted: true,
+                    len,
+                    report,
+                    incoming: Arc::clone(&incoming),
+                },
+                ProbeAction::FirstCollision {
+                    existing,
+                    incoming_first,
+                } => {
+                    let ordered = if incoming_first {
+                        [Arc::clone(&incoming), Arc::clone(existing)]
+                    } else {
+                        [Arc::clone(existing), Arc::clone(&incoming)]
+                    };
+                    PreparedPointInsert {
+                        path,
+                        leaf: PreparedLeaf::Collision {
+                            collision: Arc::new(CollisionNode {
+                                hash: self.hash,
+                                entries: CollisionSequence::from_ordered_entries(
+                                    &ordered,
+                                    &mut control,
+                                )?,
+                            }),
+                        },
+                        previous: None,
+                        inserted: true,
+                        len,
+                        report,
+                        incoming: Arc::clone(&incoming),
+                    }
+                }
+                ProbeAction::CollisionInsert { collision, index } => PreparedPointInsert {
+                    path,
+                    leaf: PreparedLeaf::Collision {
+                        collision: Arc::new(CollisionNode {
+                            hash: collision.hash,
+                            entries: collision.entries.insert(index, &incoming, &mut control)?,
+                        }),
+                    },
+                    previous: None,
+                    inserted: true,
+                    len,
+                    report,
+                    incoming: Arc::clone(&incoming),
+                },
+                ProbeAction::JoinDistinct {
+                    current,
+                    current_hash,
+                } => PreparedPointInsert {
+                    path,
+                    leaf: PreparedLeaf::JoinDistinct {
+                        current: current.clone(),
+                        split: prepare_split(current_hash, self.hash, path_depth, &mut control)?,
+                    },
+                    previous: None,
+                    inserted: true,
+                    len,
+                    report,
+                    incoming: Arc::clone(&incoming),
+                },
+                ProbeAction::ReplaceEntry { .. } | ProbeAction::CollisionReplace { .. } => {
+                    return Err(OtpHamtError::Invariant(
+                        "missing insertion selected an existing key",
+                    ));
+                }
+            };
+            Ok(state)
+        })();
+        match preparation {
+            Ok(state) => {
+                drop(incoming);
+                Ok(OtpHamtPreparedMissingInsert { prepared: state })
+            }
+            Err(cause) => {
+                let Entry {
+                    hash: _,
+                    key,
+                    value,
+                } = Arc::into_inner(incoming)
+                    .expect("failed missing insertion releases every incoming clone");
+                Err(OtpHamtMissingInsertError {
+                    cause,
+                    route: self,
+                    key,
+                    value,
+                    insertion,
+                })
+            }
+        }
+    }
+
+    pub(crate) fn select(
+        self,
+        candidate: usize,
+    ) -> Result<OtpHamtSelectedQuery<K, V>, OtpHamtError<core::convert::Infallible>> {
+        if self.candidate(candidate)?.is_none() {
+            return Err(OtpHamtError::Invariant(
+                "selected point-query candidate is absent",
+            ));
+        }
+        Ok(OtpHamtSelectedQuery {
+            route: self,
+            candidate,
+        })
+    }
+}
+
+impl<K, V> OtpHamtSelectedQuery<K, V> {
+    pub(crate) fn key(&self) -> Result<&K, OtpHamtError<core::convert::Infallible>> {
+        self.route
+            .candidate(self.candidate)?
+            .map(|candidate| candidate.key())
+            .ok_or(OtpHamtError::Invariant(
+                "selected point-query key disappeared",
+            ))
+    }
+
+    pub(crate) fn value(&self) -> Result<&V, OtpHamtError<core::convert::Infallible>> {
+        self.route
+            .candidate(self.candidate)?
+            .map(|candidate| candidate.value())
+            .ok_or(OtpHamtError::Invariant(
+                "selected point-query value disappeared",
+            ))
+    }
+
+    /// Prepare a callback-free replacement for this exact selected leaf.
+    ///
+    /// Fixed-depth HAMT and fixed-fanout collision path copies are
+    /// allocation-complete before this method returns. Commit is infallible.
+    pub(crate) fn try_prepare_replace(
+        self,
+        key: K,
+        value: V,
+    ) -> Result<OtpHamtPreparedSelectedReplacement<K, V>, OtpHamtSelectedReplacementError<K, V>>
+    {
+        self.try_prepare_replace_with_control(key, value, InsertPrepareControl::default())
+    }
+
+    #[cfg(test)]
+    fn try_prepare_replace_with_reserve_fault(
+        self,
+        key: K,
+        value: V,
+        reserve_ordinal: usize,
+    ) -> Result<OtpHamtPreparedSelectedReplacement<K, V>, OtpHamtSelectedReplacementError<K, V>>
+    {
+        self.try_prepare_replace_with_control(
+            key,
+            value,
+            InsertPrepareControl::fail_reserve(reserve_ordinal),
+        )
+    }
+
+    fn try_prepare_replace_with_control(
+        self,
+        key: K,
+        value: V,
+        mut control: InsertPrepareControl,
+    ) -> Result<OtpHamtPreparedSelectedReplacement<K, V>, OtpHamtSelectedReplacementError<K, V>>
+    {
+        let incoming = Arc::new(Entry {
+            hash: self.route.hash,
+            key,
+            value,
+        });
+        let preparation = (|| {
+            let probe = probe_point_query_route(&self.route.map, self.route.hash)?;
+            if probe.candidate_count() != self.route.candidate_count
+                || probe.report != self.route.report
+            {
+                return Err(OtpHamtError::Invariant(
+                    "selected point-query route changed before replacement",
+                ));
+            }
+            let selected = probe.select(self.candidate).ok_or(OtpHamtError::Invariant(
+                "selected point-query candidate disappeared before replacement",
+            ))?;
+            let report = selected.report;
+            let path = prepare_path(selected.path, &mut control)?;
+            let state = match selected.leaf {
+                RemoveProbeLeaf::Entry { removed } => PreparedPointInsert {
+                    path,
+                    leaf: PreparedLeaf::ReplaceEntry,
+                    previous: Some(Arc::clone(removed)),
+                    inserted: false,
+                    len: self.route.map.len,
+                    report,
+                    incoming: Arc::clone(&incoming),
+                },
+                RemoveProbeLeaf::Collision {
+                    collision,
+                    index,
+                    removed,
+                } => PreparedPointInsert {
+                    path,
+                    leaf: PreparedLeaf::Collision {
+                        collision: Arc::new(CollisionNode {
+                            hash: collision.hash,
+                            entries: collision.entries.replace(index, &incoming, &mut control)?,
+                        }),
+                    },
+                    previous: Some(Arc::clone(removed)),
+                    inserted: false,
+                    len: self.route.map.len,
+                    report,
+                    incoming: Arc::clone(&incoming),
+                },
+            };
+            Ok(state)
+        })();
+        match preparation {
+            Ok(state) => {
+                drop(incoming);
+                Ok(OtpHamtPreparedSelectedReplacement { prepared: state })
+            }
+            Err(cause) => {
+                let Entry {
+                    hash: _,
+                    key,
+                    value,
+                } = Arc::into_inner(incoming)
+                    .expect("failed selected replacement releases every incoming clone");
+                Err(OtpHamtSelectedReplacementError {
+                    cause,
+                    selected: self,
+                    key,
+                    value,
+                })
+            }
+        }
+    }
+
+    pub(crate) fn try_prepare_remove(
+        self,
+    ) -> Result<OtpHamtPreparedSelectedRemoval<K, V>, OtpHamtSelectedRemovalError<K, V>> {
+        self.try_prepare_remove_with_control(RemovePrepareControl::default())
+    }
+
+    #[cfg(test)]
+    fn try_prepare_remove_with_reserve_fault(
+        self,
+        reserve_ordinal: usize,
+    ) -> Result<OtpHamtPreparedSelectedRemoval<K, V>, OtpHamtSelectedRemovalError<K, V>> {
+        self.try_prepare_remove_with_control(RemovePrepareControl::fail_reserve(reserve_ordinal))
+    }
+
+    fn try_prepare_remove_with_control(
+        self,
+        mut control: RemovePrepareControl,
+    ) -> Result<OtpHamtPreparedSelectedRemoval<K, V>, OtpHamtSelectedRemovalError<K, V>> {
+        let preparation = (|| {
+            let probe = probe_point_query_route(&self.route.map, self.route.hash)?;
+            if probe.candidate_count() != self.route.candidate_count
+                || probe.report != self.route.report
+            {
+                return Err(OtpHamtError::Invariant(
+                    "selected point-query route changed before removal",
+                ));
+            }
+            if probe
+                .candidate(self.candidate)
+                .is_none_or(|entry| entry.hash != self.route.hash)
+            {
+                return Err(OtpHamtError::Invariant(
+                    "selected point-query candidate is invalid",
+                ));
+            }
+            let probe = probe.select(self.candidate).ok_or(OtpHamtError::Invariant(
+                "selected point-query candidate disappeared before removal",
+            ))?;
+            prepare_selected_point_remove(self.route.map.len, probe, &mut control)
+        })();
+        match preparation {
+            Ok(prepared) => Ok(OtpHamtPreparedSelectedRemoval { prepared }),
+            Err(cause) => Err(OtpHamtSelectedRemovalError {
+                cause,
+                selected: self,
+            }),
+        }
+    }
+}
+
+impl<K, V> OtpHamtPreparedSelectedRemoval<K, V> {
+    pub(crate) fn commit(self) -> OtpHamtSelectedRemoval<K, V> {
+        self.prepared.commit_selected()
+    }
+}
+
+impl<K, V> OtpHamtPreparedSelectedReplacement<K, V> {
+    pub(crate) fn commit(self) -> OtpHamtMutation<K, V> {
+        self.prepared.commit()
+    }
+}
+
+impl<K, V> OtpHamtPreparedMissingInsert<K, V> {
+    pub(crate) fn commit(self) -> OtpHamtMutation<K, V> {
+        self.prepared.commit()
+    }
 }
 
 fn probe_point_remove<'a, K, V, S>(
@@ -2216,16 +4263,8 @@ where
                 }));
             }
             Child::Collision(collision) => {
-                if collision.entries.len() < 2
-                    || collision
-                        .entries
-                        .iter()
-                        .any(|entry| entry.hash != collision.hash)
-                {
-                    return Err(OtpHamtError::Invariant(
-                        "invalid point-remove collision node",
-                    ));
-                }
+                validate_collision_sequence(&collision.entries, collision.hash)
+                    .map_err(OtpHamtError::Invariant)?;
                 if collision.hash != hash {
                     return Ok(PointRemoveProbeResult::Missing(report));
                 }
@@ -2296,7 +4335,7 @@ enum RemoveLeafPlan<'a, K, V> {
     },
     Collision {
         hash: MapKeyHash64,
-        entries: &'a [Arc<Entry<K, V>>],
+        entries: &'a CollisionSequence<K, V>,
         index: usize,
         removed: &'a Arc<Entry<K, V>>,
         target_len: usize,
@@ -2568,7 +4607,7 @@ enum PreparedRemoveLeaf<K, V> {
     },
     Collision {
         hash: MapKeyHash64,
-        entries: Vec<Arc<Entry<K, V>>>,
+        entries: CollisionSequence<K, V>,
     },
 }
 
@@ -2635,15 +4674,21 @@ struct PreparedPointRemove<K, V> {
 impl<K, V> PreparedPointRemove<K, V> {
     /// Commit owns no fallible collection operation. `Arc::new` control blocks
     /// remain Rust's ordinary allocator-abort boundary.
-    fn commit(mut self) -> OtpHamtRemoval<K, V> {
+    fn commit(self) -> OtpHamtRemoval<K, V> {
+        let selected = self.commit_selected();
+        OtpHamtRemoval {
+            map: selected.map,
+            removed: Some(selected.removed),
+            report: selected.report,
+        }
+    }
+
+    fn commit_selected(mut self) -> OtpHamtSelectedRemoval<K, V> {
         let child = match self.leaf {
             PreparedRemoveLeaf::Entry => None,
             PreparedRemoveLeaf::CollisionToEntry { survivor } => Some(Child::Entry(survivor)),
             PreparedRemoveLeaf::Collision { hash, entries } => {
-                Some(Child::Collision(Arc::new(CollisionNode {
-                    hash,
-                    entries: finish_prepared_box(entries),
-                })))
+                Some(Child::Collision(Arc::new(CollisionNode { hash, entries })))
             }
         };
         let mut assembly = PreparedRemoveAssembly::Child(child);
@@ -2745,12 +4790,12 @@ impl<K, V> PreparedPointRemove<K, V> {
         let PreparedRemoveAssembly::Head(root) = assembly else {
             panic!("prepared point remove did not rebuild its head");
         };
-        OtpHamtRemoval {
+        OtpHamtSelectedRemoval {
             map: OtpHamtMap {
                 root,
                 len: self.len,
             },
-            removed: Some(self.removed),
+            removed: self.removed,
             report: self.report,
         }
     }
@@ -2777,20 +4822,6 @@ fn clone_remove_children<K, V, E>(
     let mut prepared = control.reserve(target_len, stage)?;
     prepared.extend_from_slice(&children[..index]);
     prepared.extend_from_slice(&children[index + 1..]);
-    Ok(prepared)
-}
-
-fn clone_remove_entries<K, V, E>(
-    entries: &[Arc<Entry<K, V>>],
-    index: usize,
-    target_len: usize,
-    control: &mut RemovePrepareControl,
-) -> Result<Vec<Arc<Entry<K, V>>>, OtpHamtError<E>> {
-    debug_assert_eq!(entries.len() - 1, target_len);
-    debug_assert!(index < entries.len());
-    let mut prepared = control.reserve(target_len, "point-remove collision")?;
-    prepared.extend_from_slice(&entries[..index]);
-    prepared.extend_from_slice(&entries[index + 1..]);
     Ok(prepared)
 }
 
@@ -2924,8 +4955,16 @@ where
         }
         PointRemoveProbeResult::Found(probe) => probe,
     };
+    prepare_point_remove_probe(map.len, probe, control).map(PointRemovePreparation::Found)
+}
+
+fn prepare_point_remove_probe<K, V, E>(
+    map_len: usize,
+    probe: PointRemoveProbe<'_, K, V>,
+    control: &mut RemovePrepareControl,
+) -> Result<PreparedPointRemove<K, V>, OtpHamtError<E>> {
     let report = probe.report;
-    let plan = plan_point_remove(map.len, probe)?;
+    let plan = plan_point_remove(map_len, probe)?;
     let (leaf, removed) = match plan.leaf {
         RemoveLeafPlan::Entry { removed } => (PreparedRemoveLeaf::Entry, removed.clone()),
         RemoveLeafPlan::CollisionToEntry { removed, survivor } => (
@@ -2939,15 +4978,29 @@ where
             entries,
             index,
             removed,
-            target_len,
+            target_len: _,
         } => (
             PreparedRemoveLeaf::Collision {
                 hash,
-                entries: clone_remove_entries(entries, index, target_len, control)?,
+                entries: entries.remove(index, control)?,
             },
             removed.clone(),
         ),
     };
+    let path = prepare_remove_path(&plan, control)?;
+    Ok(PreparedPointRemove {
+        path,
+        leaf,
+        removed,
+        len: plan.removed_len,
+        report,
+    })
+}
+
+fn prepare_remove_path<K, V, E>(
+    plan: &PointRemovePlan<'_, K, V>,
+    control: &mut RemovePrepareControl,
+) -> Result<PreparedRemovePath<K, V>, OtpHamtError<E>> {
     let mut path = PreparedRemovePath {
         layers: std::array::from_fn(|_| None),
         len: plan.len,
@@ -2958,13 +5011,52 @@ where
             .expect("validated point-remove plan has every layer");
         path.layers[position] = Some(clone_remove_path(layer, control)?);
     }
-    Ok(PointRemovePreparation::Found(PreparedPointRemove {
-        path,
-        leaf,
-        removed,
-        len: plan.removed_len,
-        report,
-    }))
+    Ok(path)
+}
+
+fn prepare_selected_point_remove<K, V, E>(
+    map_len: usize,
+    probe: PointRemoveProbe<'_, K, V>,
+    control: &mut RemovePrepareControl,
+) -> Result<PreparedPointRemove<K, V>, OtpHamtError<E>> {
+    let report = probe.report;
+    let plan = plan_point_remove(map_len, probe)?;
+    let path = prepare_remove_path(&plan, control)?;
+    let state = match plan.leaf {
+        RemoveLeafPlan::Entry { removed } => PreparedPointRemove {
+            path,
+            leaf: PreparedRemoveLeaf::Entry,
+            removed: Arc::clone(removed),
+            len: plan.removed_len,
+            report,
+        },
+        RemoveLeafPlan::CollisionToEntry { removed, survivor } => PreparedPointRemove {
+            path,
+            leaf: PreparedRemoveLeaf::CollisionToEntry {
+                survivor: Arc::clone(survivor),
+            },
+            removed: Arc::clone(removed),
+            len: plan.removed_len,
+            report,
+        },
+        RemoveLeafPlan::Collision {
+            hash,
+            entries,
+            index,
+            removed,
+            target_len: _,
+        } => PreparedPointRemove {
+            path,
+            leaf: PreparedRemoveLeaf::Collision {
+                hash,
+                entries: entries.remove(index, control)?,
+            },
+            removed: Arc::clone(removed),
+            len: plan.removed_len,
+            report,
+        },
+    };
+    Ok(state)
 }
 
 fn stable_merge_sort_indices<E, F>(
@@ -3162,12 +5254,139 @@ impl BulkChildSources {
     }
 }
 
+struct PreparedBulkCollisionSequenceLevel<K, V> {
+    groups: Vec<Vec<Arc<CollisionSequenceNode<K, V>>>>,
+    nodes: Vec<Arc<CollisionSequenceNode<K, V>>>,
+}
+
+struct PreparedBulkCollisionSequence<K, V> {
+    len: usize,
+    leaf_groups: Vec<Vec<Arc<Entry<K, V>>>>,
+    leaf_nodes: Vec<Arc<CollisionSequenceNode<K, V>>>,
+    branch_levels: Vec<PreparedBulkCollisionSequenceLevel<K, V>>,
+}
+
+impl<K, V> PreparedBulkCollisionSequence<K, V> {
+    fn prepare<E>(len: usize, control: &mut BulkPrepareControl) -> Result<Self, OtpHamtError<E>> {
+        if len < 2 {
+            return Err(OtpHamtError::Invariant(
+                "bulk collision sequence requires at least two entries",
+            ));
+        }
+        let leaf_count = len.div_ceil(COLLISION_SEQUENCE_FANOUT);
+        let leaf_base = len / leaf_count;
+        let leaf_remainder = len % leaf_count;
+        if leaf_count > 1 && leaf_base < COLLISION_SEQUENCE_MIN_OCCUPANCY {
+            return Err(OtpHamtError::Invariant(
+                "bulk collision leaf partition is underfull",
+            ));
+        }
+        let mut leaf_groups = control.reserve(leaf_count, "bulk collision leaf groups")?;
+        for group in 0..leaf_count {
+            leaf_groups.push(control.reserve(
+                leaf_base + usize::from(group < leaf_remainder),
+                "bulk collision leaf entries",
+            )?);
+        }
+        let leaf_nodes = control.reserve(leaf_count, "bulk collision leaf nodes")?;
+
+        let mut level_counts = [0usize; COLLISION_SEQUENCE_STACK_CAPACITY];
+        let mut level_count = 0;
+        let mut child_count = leaf_count;
+        while child_count > 1 {
+            let parent_count = child_count.div_ceil(COLLISION_SEQUENCE_FANOUT);
+            let slot = level_counts
+                .get_mut(level_count)
+                .ok_or(OtpHamtError::Invariant(
+                    "bulk collision sequence exceeds fixed depth",
+                ))?;
+            *slot = child_count;
+            level_count += 1;
+            child_count = parent_count;
+        }
+        let mut branch_levels = control.reserve(level_count, "bulk collision branch levels")?;
+        for child_count in level_counts.into_iter().take(level_count) {
+            let group_count = child_count.div_ceil(COLLISION_SEQUENCE_FANOUT);
+            let base = child_count / group_count;
+            let remainder = child_count % group_count;
+            if group_count > 1 && base < COLLISION_SEQUENCE_MIN_OCCUPANCY {
+                return Err(OtpHamtError::Invariant(
+                    "bulk collision branch partition is underfull",
+                ));
+            }
+            let mut groups = control.reserve(group_count, "bulk collision branch groups")?;
+            for group in 0..group_count {
+                groups.push(control.reserve(
+                    base + usize::from(group < remainder),
+                    "bulk collision branch children",
+                )?);
+            }
+            branch_levels.push(PreparedBulkCollisionSequenceLevel {
+                groups,
+                nodes: control.reserve(group_count, "bulk collision branch nodes")?,
+            });
+        }
+        Ok(Self {
+            len,
+            leaf_groups,
+            leaf_nodes,
+            branch_levels,
+        })
+    }
+
+    fn commit(mut self, entries: Vec<Arc<Entry<K, V>>>) -> CollisionSequence<K, V> {
+        assert_eq!(entries.len(), self.len);
+        let mut entries = entries.into_iter();
+        for mut group in self.leaf_groups {
+            while group.len() < group.capacity() {
+                group.push(
+                    entries
+                        .next()
+                        .expect("bulk collision leaf consumes every prepared entry"),
+                );
+            }
+            self.leaf_nodes.push(Arc::new(CollisionSequenceNode::Leaf {
+                entries: finish_prepared_box(group),
+            }));
+        }
+        assert!(entries.next().is_none());
+        let mut nodes = self.leaf_nodes;
+        for mut level in self.branch_levels {
+            let mut children = nodes.into_iter();
+            for mut group in level.groups {
+                while group.len() < group.capacity() {
+                    group.push(
+                        children
+                            .next()
+                            .expect("bulk collision branch consumes every child"),
+                    );
+                }
+                level.nodes.push(
+                    collision_sequence_branch::<K, V, core::convert::Infallible>(group)
+                        .expect("a prepared bulk collision branch remains valid"),
+                );
+            }
+            assert!(children.next().is_none());
+            nodes = level.nodes;
+        }
+        let root = nodes
+            .pop()
+            .expect("a prepared bulk collision sequence has one root");
+        assert!(nodes.is_empty());
+        CollisionSequence {
+            len: self.len,
+            root,
+        }
+    }
+}
+
 enum BulkPlanNode<K, V> {
     Collision {
         hash: MapKeyHash64,
         route_start: usize,
         route_len: usize,
         entries: Vec<Arc<Entry<K, V>>>,
+        sequence: PreparedBulkCollisionSequence<K, V>,
     },
     Bitmap {
         bitmap: u16,
@@ -3302,13 +5521,16 @@ fn emit_bulk_child<K, V, E>(
     let first_hash = rows[route_indices[start]].hash();
     let last_hash = rows[route_indices[end - 1]].hash();
     if first_hash == last_hash {
-        let entries = control.reserve(end - start, "bulk collision entries")?;
+        let route_len = end - start;
+        let entries = control.reserve(route_len, "bulk collision entries")?;
+        let sequence = PreparedBulkCollisionSequence::prepare(route_len, control)?;
         let index = plans.len();
         plans.push(BulkPlanNode::Collision {
             hash: first_hash,
             route_start: start,
-            route_len: end - start,
+            route_len,
             entries,
+            sequence,
         });
         return Ok(BulkChildSource::Node(index));
     }
@@ -3469,6 +5691,7 @@ impl<K, V> PreparedBulkBuild<K, V> {
                     route_start,
                     route_len,
                     mut entries,
+                    sequence,
                 } => {
                     for route_position in route_start..route_start + route_len {
                         let row_index = self.route_indices[route_position];
@@ -3480,7 +5703,7 @@ impl<K, V> PreparedBulkBuild<K, V> {
                     }
                     BulkAssembly::Child(Child::Collision(Arc::new(CollisionNode {
                         hash,
-                        entries: finish_prepared_box(entries),
+                        entries: sequence.commit(entries),
                     })))
                 }
                 BulkPlanNode::Bitmap {
@@ -3683,7 +5906,413 @@ enum IterDirection {
     Reverse,
 }
 
+struct CollisionSequenceIterFrame<'a, K, V> {
+    node: &'a CollisionSequenceNode<K, V>,
+    next: usize,
+}
+
+struct CollisionSequenceIter<'a, K, V> {
+    stack: [Option<CollisionSequenceIterFrame<'a, K, V>>; COLLISION_SEQUENCE_STACK_CAPACITY],
+    stack_len: usize,
+    direction: IterDirection,
+    remaining: usize,
+}
+
+impl<'a, K, V> CollisionSequenceIter<'a, K, V> {
+    fn new(
+        sequence: &'a CollisionSequence<K, V>,
+        direction: IterDirection,
+        consumed: usize,
+    ) -> Result<Self, OtpHamtError<core::convert::Infallible>> {
+        if consumed > sequence.len {
+            return Err(OtpHamtError::Invariant(
+                "collision sequence root length is invalid",
+            ));
+        }
+        let mut iter = Self {
+            stack: std::array::from_fn(|_| None),
+            stack_len: 0,
+            direction,
+            remaining: sequence.len - consumed,
+        };
+        if consumed == sequence.len {
+            return Ok(iter);
+        }
+        validate_collision_sequence_root(sequence).map_err(OtpHamtError::Invariant)?;
+        let mut ordinal = match direction {
+            IterDirection::Forward => consumed,
+            IterDirection::Reverse => sequence.len - consumed - 1,
+        };
+        let mut node = sequence.root.as_ref();
+        loop {
+            match node {
+                CollisionSequenceNode::Leaf { entries } => {
+                    if ordinal >= entries.len() {
+                        return Err(OtpHamtError::Invariant(
+                            "collision sequence leaf ordinal is invalid",
+                        ));
+                    }
+                    let next = match direction {
+                        IterDirection::Forward => ordinal,
+                        IterDirection::Reverse => entries.len() - ordinal - 1,
+                    };
+                    iter.push(
+                        node,
+                        next,
+                        node as *const _ == sequence.root.as_ref() as *const _,
+                    )?;
+                    break;
+                }
+                CollisionSequenceNode::Branch { children, .. } => {
+                    let mut selected = None;
+                    for (index, child) in children.iter().enumerate() {
+                        validate_collision_sequence_node(child.as_ref(), false)
+                            .map_err(OtpHamtError::Invariant)?;
+                        if ordinal < child.len() {
+                            selected = Some((index, child));
+                            break;
+                        }
+                        ordinal =
+                            ordinal
+                                .checked_sub(child.len())
+                                .ok_or(OtpHamtError::Invariant(
+                                    "collision sequence branch ordinal underflow",
+                                ))?;
+                    }
+                    let (selected, child) = selected.ok_or(OtpHamtError::Invariant(
+                        "collision sequence branch ordinal is absent",
+                    ))?;
+                    let next = match direction {
+                        IterDirection::Forward => selected + 1,
+                        IterDirection::Reverse => children.len() - selected,
+                    };
+                    iter.push(
+                        node,
+                        next,
+                        node as *const _ == sequence.root.as_ref() as *const _,
+                    )?;
+                    node = child.as_ref();
+                }
+            }
+        }
+        Ok(iter)
+    }
+
+    fn push(
+        &mut self,
+        node: &'a CollisionSequenceNode<K, V>,
+        next: usize,
+        root: bool,
+    ) -> Result<(), OtpHamtError<core::convert::Infallible>> {
+        validate_collision_sequence_node(node, root).map_err(OtpHamtError::Invariant)?;
+        let slot = self
+            .stack
+            .get_mut(self.stack_len)
+            .ok_or(OtpHamtError::Invariant(
+                "collision sequence exceeds its fixed iterator stack",
+            ))?;
+        *slot = Some(CollisionSequenceIterFrame { node, next });
+        self.stack_len += 1;
+        Ok(())
+    }
+
+    fn descend_edge(
+        &mut self,
+        mut node: &'a CollisionSequenceNode<K, V>,
+    ) -> Result<(), OtpHamtError<core::convert::Infallible>> {
+        loop {
+            match node {
+                CollisionSequenceNode::Leaf { entries } => {
+                    let _ = entries;
+                    return self.push(node, 0, false);
+                }
+                CollisionSequenceNode::Branch { children, .. } => {
+                    let selected = match self.direction {
+                        IterDirection::Forward => 0,
+                        IterDirection::Reverse => {
+                            children
+                                .len()
+                                .checked_sub(1)
+                                .ok_or(OtpHamtError::Invariant(
+                                    "collision sequence branch is empty",
+                                ))?
+                        }
+                    };
+                    self.push(node, 1, false)?;
+                    node = children
+                        .get(selected)
+                        .ok_or(OtpHamtError::Invariant(
+                            "collision sequence edge child is absent",
+                        ))?
+                        .as_ref();
+                }
+            }
+        }
+    }
+
+    fn next_checked(
+        &mut self,
+    ) -> Result<Option<&'a Arc<Entry<K, V>>>, OtpHamtError<core::convert::Infallible>> {
+        if self.remaining == 0 {
+            if self.stack_len != 0 {
+                return Err(OtpHamtError::Invariant(
+                    "collision sequence iterator retained an exhausted path",
+                ));
+            }
+            return Ok(None);
+        }
+        loop {
+            let frame_index = self
+                .stack_len
+                .checked_sub(1)
+                .ok_or(OtpHamtError::Invariant(
+                    "collision sequence iterator lost its path",
+                ))?;
+            let frame = self.stack[frame_index]
+                .as_mut()
+                .expect("a collision sequence iterator path is contiguous");
+            match frame.node {
+                CollisionSequenceNode::Leaf { entries } => {
+                    let Some(index) = self.direction.index(frame.next, entries.len()) else {
+                        self.stack_len -= 1;
+                        self.stack[self.stack_len] = None;
+                        continue;
+                    };
+                    frame.next = frame.next.checked_add(1).ok_or(OtpHamtError::Invariant(
+                        "collision sequence leaf cursor overflow",
+                    ))?;
+                    self.remaining -= 1;
+                    if self.remaining == 0 {
+                        self.stack = std::array::from_fn(|_| None);
+                        self.stack_len = 0;
+                    }
+                    return Ok(Some(&entries[index]));
+                }
+                CollisionSequenceNode::Branch { children, .. } => {
+                    let Some(index) = self.direction.index(frame.next, children.len()) else {
+                        self.stack_len -= 1;
+                        self.stack[self.stack_len] = None;
+                        continue;
+                    };
+                    frame.next = frame.next.checked_add(1).ok_or(OtpHamtError::Invariant(
+                        "collision sequence branch cursor overflow",
+                    ))?;
+                    let child = children[index].as_ref();
+                    self.descend_edge(child)?;
+                }
+            }
+        }
+    }
+}
+
+impl<'a, K, V> Iterator for CollisionSequenceIter<'a, K, V> {
+    type Item = &'a Arc<Entry<K, V>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_checked()
+            .expect("a private collision sequence remains valid")
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<K, V> ExactSizeIterator for CollisionSequenceIter<'_, K, V> {}
+
+struct CollisionSequenceOwnedIterFrame<K, V> {
+    node: Arc<CollisionSequenceNode<K, V>>,
+    next: usize,
+}
+
+struct CollisionSequenceOwnedIter<K, V> {
+    stack: [Option<CollisionSequenceOwnedIterFrame<K, V>>; COLLISION_SEQUENCE_STACK_CAPACITY],
+    stack_len: usize,
+    direction: IterDirection,
+    remaining: usize,
+}
+
+impl<K, V> CollisionSequenceOwnedIter<K, V> {
+    fn new(
+        sequence: &CollisionSequence<K, V>,
+        direction: IterDirection,
+        consumed: usize,
+    ) -> Result<Self, CursorCoreError> {
+        if consumed > sequence.len {
+            return Err(CursorCoreError::Invariant(
+                "collision sequence cursor position is invalid",
+            ));
+        }
+        let mut iter = Self {
+            stack: std::array::from_fn(|_| None),
+            stack_len: 0,
+            direction,
+            remaining: sequence.len - consumed,
+        };
+        if consumed == sequence.len {
+            return Ok(iter);
+        }
+        validate_collision_sequence_root(sequence).map_err(CursorCoreError::Invariant)?;
+        let mut ordinal = match direction {
+            IterDirection::Forward => consumed,
+            IterDirection::Reverse => sequence.len - consumed - 1,
+        };
+        let mut node = Arc::clone(&sequence.root);
+        loop {
+            match node.as_ref() {
+                CollisionSequenceNode::Leaf { entries } => {
+                    if ordinal >= entries.len() {
+                        return Err(CursorCoreError::Invariant(
+                            "collision sequence leaf ordinal is invalid",
+                        ));
+                    }
+                    let next = match direction {
+                        IterDirection::Forward => ordinal,
+                        IterDirection::Reverse => entries.len() - ordinal - 1,
+                    };
+                    let root = Arc::ptr_eq(&node, &sequence.root);
+                    iter.push(node, next, root)?;
+                    break;
+                }
+                CollisionSequenceNode::Branch { children, .. } => {
+                    let mut selected = None;
+                    for (index, child) in children.iter().enumerate() {
+                        validate_collision_sequence_node(child.as_ref(), false)
+                            .map_err(CursorCoreError::Invariant)?;
+                        if ordinal < child.len() {
+                            selected = Some((index, Arc::clone(child)));
+                            break;
+                        }
+                        ordinal =
+                            ordinal
+                                .checked_sub(child.len())
+                                .ok_or(CursorCoreError::Invariant(
+                                    "collision sequence branch ordinal underflow",
+                                ))?;
+                    }
+                    let (selected, child) = selected.ok_or(CursorCoreError::Invariant(
+                        "collision sequence branch ordinal is absent",
+                    ))?;
+                    let next = match direction {
+                        IterDirection::Forward => selected + 1,
+                        IterDirection::Reverse => children.len() - selected,
+                    };
+                    let root = Arc::ptr_eq(&node, &sequence.root);
+                    iter.push(node, next, root)?;
+                    node = child;
+                }
+            }
+        }
+        Ok(iter)
+    }
+
+    fn push(
+        &mut self,
+        node: Arc<CollisionSequenceNode<K, V>>,
+        next: usize,
+        root: bool,
+    ) -> Result<(), CursorCoreError> {
+        validate_collision_sequence_node(node.as_ref(), root)
+            .map_err(CursorCoreError::Invariant)?;
+        let slot = self
+            .stack
+            .get_mut(self.stack_len)
+            .ok_or(CursorCoreError::Invariant(
+                "collision sequence exceeds its fixed cursor stack",
+            ))?;
+        *slot = Some(CollisionSequenceOwnedIterFrame { node, next });
+        self.stack_len += 1;
+        Ok(())
+    }
+
+    fn descend_edge(
+        &mut self,
+        mut node: Arc<CollisionSequenceNode<K, V>>,
+    ) -> Result<(), CursorCoreError> {
+        loop {
+            match node.as_ref() {
+                CollisionSequenceNode::Leaf { .. } => return self.push(node, 0, false),
+                CollisionSequenceNode::Branch { children, .. } => {
+                    let selected = match self.direction {
+                        IterDirection::Forward => 0,
+                        IterDirection::Reverse => {
+                            children
+                                .len()
+                                .checked_sub(1)
+                                .ok_or(CursorCoreError::Invariant(
+                                    "collision sequence branch is empty",
+                                ))?
+                        }
+                    };
+                    let child = children
+                        .get(selected)
+                        .ok_or(CursorCoreError::Invariant(
+                            "collision sequence edge child is absent",
+                        ))?
+                        .clone();
+                    self.push(node, 1, false)?;
+                    node = child;
+                }
+            }
+        }
+    }
+
+    fn next_checked(&mut self) -> Result<Option<Arc<Entry<K, V>>>, CursorCoreError> {
+        if self.remaining == 0 {
+            if self.stack_len != 0 {
+                return Err(CursorCoreError::Invariant(
+                    "collision sequence cursor retained an exhausted path",
+                ));
+            }
+            return Ok(None);
+        }
+        loop {
+            let frame_index = self
+                .stack_len
+                .checked_sub(1)
+                .ok_or(CursorCoreError::Invariant(
+                    "collision sequence cursor lost its path",
+                ))?;
+            let frame = self.stack[frame_index]
+                .as_mut()
+                .expect("a collision sequence cursor path is contiguous");
+            match frame.node.as_ref() {
+                CollisionSequenceNode::Leaf { entries } => {
+                    let Some(index) = self.direction.index(frame.next, entries.len()) else {
+                        self.stack_len -= 1;
+                        self.stack[self.stack_len] = None;
+                        continue;
+                    };
+                    frame.next = frame.next.checked_add(1).ok_or(CursorCoreError::Invariant(
+                        "collision sequence leaf cursor overflow",
+                    ))?;
+                    self.remaining -= 1;
+                    let entry = Arc::clone(&entries[index]);
+                    if self.remaining == 0 {
+                        self.stack = std::array::from_fn(|_| None);
+                        self.stack_len = 0;
+                    }
+                    return Ok(Some(entry));
+                }
+                CollisionSequenceNode::Branch { children, .. } => {
+                    let Some(index) = self.direction.index(frame.next, children.len()) else {
+                        self.stack_len -= 1;
+                        self.stack[self.stack_len] = None;
+                        continue;
+                    };
+                    frame.next = frame.next.checked_add(1).ok_or(CursorCoreError::Invariant(
+                        "collision sequence branch cursor overflow",
+                    ))?;
+                    let child = Arc::clone(&children[index]);
+                    self.descend_edge(child)?;
+                }
+            }
+        }
+    }
+}
+
 const ITER_STACK_CAPACITY: usize = LEVELS + 1;
+const PHYSICAL_STACK_CAPACITY: usize = ITER_STACK_CAPACITY + COLLISION_SEQUENCE_STACK_CAPACITY;
 
 const CURSOR_CHECKPOINT_VERSION: u64 = 0x4452_4d01_0000_0000;
 const CURSOR_CHECKPOINT_VERSION_MASK: u64 = 0xffff_ffff_0000_0000;
@@ -3940,7 +6569,6 @@ impl CursorProvenance {
 enum CursorContainerRef<'a, K, V> {
     Head(&'a HeadNode<K, V>),
     Bitmap(&'a BitmapNode<K, V>),
-    Collision(&'a CollisionNode<K, V>),
 }
 
 enum CursorTransitionRef<'a, K, V> {
@@ -3975,27 +6603,6 @@ fn cursor_transition<'a, K, V>(
             validate_cursor_bitmap(node, "invalid cursor internal bitmap")?;
             node.children.as_ref()
         }
-        CursorContainerRef::Collision(node) => {
-            if node.entries.len() < 2 {
-                return Err(CursorCoreError::Invariant("invalid cursor collision node"));
-            }
-            let Some(index) = direction.index(consumed, node.entries.len()) else {
-                return Ok(CursorTransitionRef::Exhausted);
-            };
-            #[cfg(test)]
-            CURSOR_COLLISION_VALIDATION_VISITS.with(|visits| {
-                visits.set(
-                    visits
-                        .get()
-                        .checked_add(1)
-                        .expect("test cursor validation counter stays bounded"),
-                );
-            });
-            if node.entries[index].hash != node.hash {
-                return Err(CursorCoreError::Invariant("invalid cursor collision node"));
-            }
-            return Ok(CursorTransitionRef::Entry(&node.entries[index]));
-        }
     };
     let Some(index) = direction.index(consumed, children.len()) else {
         return Ok(CursorTransitionRef::Exhausted);
@@ -4017,34 +6624,140 @@ fn cursor_transition<'a, K, V>(
     }
 }
 
+struct BorrowedCollisionCursor<'a, K, V> {
+    node: &'a CollisionNode<K, V>,
+    hash: MapKeyHash64,
+    len: usize,
+    iter: CollisionSequenceIter<'a, K, V>,
+}
+
+impl<'a, K, V> BorrowedCollisionCursor<'a, K, V> {
+    fn new(
+        node: &'a CollisionNode<K, V>,
+        direction: IterDirection,
+        consumed: usize,
+    ) -> Result<Self, CursorCoreError> {
+        validate_collision_sequence_root(&node.entries).map_err(CursorCoreError::Invariant)?;
+        let iter = CollisionSequenceIter::new(&node.entries, direction, consumed)
+            .map_err(|_| CursorCoreError::Invariant("invalid cursor collision sequence"))?;
+        Ok(Self {
+            node,
+            hash: node.hash,
+            len: node.entries.len(),
+            iter,
+        })
+    }
+
+    fn next(&mut self, consumed: usize) -> Result<Option<&'a Entry<K, V>>, CursorCoreError> {
+        if self.len.checked_sub(self.iter.remaining) != Some(consumed) {
+            return Err(CursorCoreError::Invariant(
+                "collision sequence cursor position disagrees with its frame",
+            ));
+        }
+        let entry = self
+            .iter
+            .next_checked()
+            .map_err(|_| CursorCoreError::Invariant("invalid cursor collision sequence"))?;
+        if let Some(entry) = entry {
+            #[cfg(test)]
+            CURSOR_COLLISION_VALIDATION_VISITS.with(|visits| {
+                visits.set(
+                    visits
+                        .get()
+                        .checked_add(1)
+                        .expect("test cursor validation counter stays bounded"),
+                );
+            });
+            if entry.hash != self.hash {
+                return Err(CursorCoreError::Invariant("invalid cursor collision node"));
+            }
+        }
+        Ok(entry.map(Arc::as_ref))
+    }
+}
+
+struct OwningCollisionCursor<K, V> {
+    node: Arc<CollisionNode<K, V>>,
+    len: usize,
+    iter: CollisionSequenceOwnedIter<K, V>,
+}
+
+impl<K, V> OwningCollisionCursor<K, V> {
+    fn new(
+        node: Arc<CollisionNode<K, V>>,
+        direction: IterDirection,
+        consumed: usize,
+    ) -> Result<Self, CursorCoreError> {
+        validate_collision_sequence_root(&node.entries).map_err(CursorCoreError::Invariant)?;
+        let iter = CollisionSequenceOwnedIter::new(&node.entries, direction, consumed)?;
+        let len = node.entries.len();
+        Ok(Self { node, len, iter })
+    }
+
+    fn next(&mut self, consumed: usize) -> Result<Option<Arc<Entry<K, V>>>, CursorCoreError> {
+        if self.len.checked_sub(self.iter.remaining) != Some(consumed) {
+            return Err(CursorCoreError::Invariant(
+                "collision sequence cursor position disagrees with its frame",
+            ));
+        }
+        let entry = self.iter.next_checked()?;
+        if let Some(entry) = entry.as_ref() {
+            #[cfg(test)]
+            CURSOR_COLLISION_VALIDATION_VISITS.with(|visits| {
+                visits.set(
+                    visits
+                        .get()
+                        .checked_add(1)
+                        .expect("test cursor validation counter stays bounded"),
+                );
+            });
+            if entry.hash != self.node.hash {
+                return Err(CursorCoreError::Invariant("invalid cursor collision node"));
+            }
+        }
+        Ok(entry)
+    }
+}
+
 enum BorrowedCursorContainer<'a, K, V> {
     Head(&'a HeadNode<K, V>),
     Bitmap(&'a BitmapNode<K, V>),
-    Collision(&'a CollisionNode<K, V>),
 }
 
 enum OwningCursorContainer<K, V> {
     Head(Arc<HeadNode<K, V>>),
     Bitmap(Arc<BitmapNode<K, V>>),
-    Collision(Arc<CollisionNode<K, V>>),
 }
 
-enum CursorAccessStep<C, I> {
+enum CursorAccessStep<C, D, I> {
     Entry(I),
     Descend(C, usize),
+    Collision(D),
     Exhausted,
 }
 
 trait CursorAccess<K, V> {
     type Container;
+    type Collision;
     type Item;
 
     fn transition(
-        container: &Self::Container,
+        container: &mut Self::Container,
         consumed: usize,
         internal_depth: usize,
         direction: IterDirection,
-    ) -> Result<CursorAccessStep<Self::Container, Self::Item>, CursorCoreError>;
+    ) -> Result<CursorAccessStep<Self::Container, Self::Collision, Self::Item>, CursorCoreError>;
+
+    fn collision_next(
+        collision: &mut Self::Collision,
+        consumed: usize,
+    ) -> Result<Option<Self::Item>, CursorCoreError>;
+
+    fn collision_seek(
+        collision: &mut Self::Collision,
+        consumed: usize,
+        direction: IterDirection,
+    ) -> Result<(), CursorCoreError>;
 }
 
 struct BorrowedCursorAccess<'a>(core::marker::PhantomData<&'a ()>);
@@ -4052,18 +6765,19 @@ struct OwningCursorAccess;
 
 impl<'a, K: 'a, V: 'a> CursorAccess<K, V> for BorrowedCursorAccess<'a> {
     type Container = BorrowedCursorContainer<'a, K, V>;
+    type Collision = BorrowedCollisionCursor<'a, K, V>;
     type Item = &'a Entry<K, V>;
 
     fn transition(
-        container: &Self::Container,
+        container: &mut Self::Container,
         consumed: usize,
         internal_depth: usize,
         direction: IterDirection,
-    ) -> Result<CursorAccessStep<Self::Container, Self::Item>, CursorCoreError> {
+    ) -> Result<CursorAccessStep<Self::Container, Self::Collision, Self::Item>, CursorCoreError>
+    {
         let view = match container {
             BorrowedCursorContainer::Head(node) => CursorContainerRef::Head(node),
             BorrowedCursorContainer::Bitmap(node) => CursorContainerRef::Bitmap(node),
-            BorrowedCursorContainer::Collision(node) => CursorContainerRef::Collision(node),
         };
         Ok(
             match cursor_transition(view, consumed, internal_depth, direction)? {
@@ -4071,30 +6785,46 @@ impl<'a, K: 'a, V: 'a> CursorAccess<K, V> for BorrowedCursorAccess<'a> {
                 CursorTransitionRef::Bitmap(node, depth) => {
                     CursorAccessStep::Descend(BorrowedCursorContainer::Bitmap(node), depth)
                 }
-                CursorTransitionRef::Collision(node) => CursorAccessStep::Descend(
-                    BorrowedCursorContainer::Collision(node),
-                    internal_depth,
-                ),
+                CursorTransitionRef::Collision(node) => {
+                    CursorAccessStep::Collision(BorrowedCollisionCursor::new(node, direction, 0)?)
+                }
                 CursorTransitionRef::Exhausted => CursorAccessStep::Exhausted,
             },
         )
+    }
+
+    fn collision_next(
+        collision: &mut Self::Collision,
+        consumed: usize,
+    ) -> Result<Option<Self::Item>, CursorCoreError> {
+        collision.next(consumed)
+    }
+
+    fn collision_seek(
+        collision: &mut Self::Collision,
+        consumed: usize,
+        direction: IterDirection,
+    ) -> Result<(), CursorCoreError> {
+        *collision = BorrowedCollisionCursor::new(collision.node, direction, consumed)?;
+        Ok(())
     }
 }
 
 impl<K, V> CursorAccess<K, V> for OwningCursorAccess {
     type Container = OwningCursorContainer<K, V>;
+    type Collision = OwningCollisionCursor<K, V>;
     type Item = Arc<Entry<K, V>>;
 
     fn transition(
-        container: &Self::Container,
+        container: &mut Self::Container,
         consumed: usize,
         internal_depth: usize,
         direction: IterDirection,
-    ) -> Result<CursorAccessStep<Self::Container, Self::Item>, CursorCoreError> {
+    ) -> Result<CursorAccessStep<Self::Container, Self::Collision, Self::Item>, CursorCoreError>
+    {
         let view = match container {
             OwningCursorContainer::Head(node) => CursorContainerRef::Head(node),
             OwningCursorContainer::Bitmap(node) => CursorContainerRef::Bitmap(node),
-            OwningCursorContainer::Collision(node) => CursorContainerRef::Collision(node),
         };
         Ok(
             match cursor_transition(view, consumed, internal_depth, direction)? {
@@ -4102,13 +6832,29 @@ impl<K, V> CursorAccess<K, V> for OwningCursorAccess {
                 CursorTransitionRef::Bitmap(node, depth) => {
                     CursorAccessStep::Descend(OwningCursorContainer::Bitmap(node.clone()), depth)
                 }
-                CursorTransitionRef::Collision(node) => CursorAccessStep::Descend(
-                    OwningCursorContainer::Collision(node.clone()),
-                    internal_depth,
+                CursorTransitionRef::Collision(node) => CursorAccessStep::Collision(
+                    OwningCollisionCursor::new(node.clone(), direction, 0)?,
                 ),
                 CursorTransitionRef::Exhausted => CursorAccessStep::Exhausted,
             },
         )
+    }
+
+    fn collision_next(
+        collision: &mut Self::Collision,
+        consumed: usize,
+    ) -> Result<Option<Self::Item>, CursorCoreError> {
+        collision.next(consumed)
+    }
+
+    fn collision_seek(
+        collision: &mut Self::Collision,
+        consumed: usize,
+        direction: IterDirection,
+    ) -> Result<(), CursorCoreError> {
+        let node = Arc::clone(&collision.node);
+        *collision = OwningCollisionCursor::new(node, direction, consumed)?;
+        Ok(())
     }
 }
 
@@ -4124,6 +6870,8 @@ where
 {
     stack: [Option<CursorFrame<A::Container>>; ITER_STACK_CAPACITY],
     stack_len: usize,
+    collision: Option<A::Collision>,
+    collision_next: usize,
     current: Option<A::Item>,
     direction: IterDirection,
     expected_len: usize,
@@ -4143,6 +6891,8 @@ where
         let mut core = Self {
             stack: std::array::from_fn(|_| None),
             stack_len: 0,
+            collision: None,
+            collision_next: 0,
             current: None,
             direction,
             expected_len,
@@ -4187,6 +6937,31 @@ where
 
     fn seek_next(&mut self) -> Result<bool, CursorCoreError> {
         loop {
+            if let Some(collision) = self.collision.as_mut() {
+                let entry = A::collision_next(collision, self.collision_next)?;
+                let Some(entry) = entry else {
+                    self.collision = None;
+                    self.collision_next = 0;
+                    continue;
+                };
+                self.collision_next =
+                    self.collision_next
+                        .checked_add(1)
+                        .ok_or(CursorCoreError::Invariant(
+                            "cursor collision position overflow",
+                        ))?;
+                self.visited = self
+                    .visited
+                    .checked_add(1)
+                    .ok_or(self.provenance.count_error("cursor entry count overflow"))?;
+                if self.visited > self.expected_len {
+                    return Err(self
+                        .provenance
+                        .count_error("cursor found more entries than map length"));
+                }
+                self.current = Some(entry);
+                return Ok(true);
+            }
             let Some(frame) = self
                 .stack_len
                 .checked_sub(1)
@@ -4201,7 +6976,7 @@ where
                 return Ok(false);
             };
             let step = A::transition(
-                &frame.container,
+                &mut frame.container,
                 frame.next,
                 frame.internal_depth,
                 self.direction,
@@ -4228,6 +7003,10 @@ where
                 }
                 CursorAccessStep::Descend(container, internal_depth) => {
                     self.push(container, internal_depth)?;
+                }
+                CursorAccessStep::Collision(collision) => {
+                    self.collision = Some(collision);
+                    self.collision_next = 0;
                 }
                 CursorAccessStep::Exhausted => {
                     self.stack_len -= 1;
@@ -4259,6 +7038,8 @@ impl<K, V> CursorCore<OwningCursorAccess, K, V> {
         let mut core = Self {
             stack: std::array::from_fn(|_| None),
             stack_len: 0,
+            collision: None,
+            collision_next: 0,
             current: None,
             direction: checkpoint.direction,
             expected_len: checkpoint.expected_len,
@@ -4278,10 +7059,10 @@ impl<K, V> CursorCore<OwningCursorAccess, K, V> {
                 ))?;
             let step = {
                 let frame = core.stack[frame_index]
-                    .as_ref()
+                    .as_mut()
                     .ok_or(CursorCoreError::Invariant("resumed cursor frame is absent"))?;
                 OwningCursorAccess::transition(
-                    &frame.container,
+                    &mut frame.container,
                     ordinal,
                     frame.internal_depth,
                     checkpoint.direction,
@@ -4306,6 +7087,7 @@ impl<K, V> CursorCore<OwningCursorAccess, K, V> {
                     }
                     CursorAccessStep::Entry(_)
                     | CursorAccessStep::Descend(_, _)
+                    | CursorAccessStep::Collision(_)
                     | CursorAccessStep::Exhausted => {
                         return Err(CursorCoreError::InvalidCheckpoint(
                             "checkpoint path ends before its declared route depth",
@@ -4319,39 +7101,28 @@ impl<K, V> CursorCore<OwningCursorAccess, K, V> {
                 (CursorCheckpointKind::Direct, CursorAccessStep::Entry(entry)) => {
                     core.current = Some(entry);
                 }
-                (
-                    CursorCheckpointKind::Collision,
-                    CursorAccessStep::Descend(container, internal_depth),
-                ) if matches!(&container, OwningCursorContainer::Collision(_)) => {
-                    core.push(container, internal_depth)?;
-                    let collision_frame =
-                        core.stack_len
-                            .checked_sub(1)
-                            .ok_or(CursorCoreError::Invariant(
-                                "resumed collision frame is absent",
-                            ))?;
-                    let collision_step = {
-                        let frame = core.stack[collision_frame].as_ref().ok_or(
-                            CursorCoreError::Invariant("resumed collision frame is absent"),
-                        )?;
-                        OwningCursorAccess::transition(
-                            &frame.container,
-                            checkpoint.collision_ordinal,
-                            frame.internal_depth,
-                            checkpoint.direction,
-                        )?
-                    };
-                    core.stack[collision_frame]
-                        .as_mut()
-                        .expect("the resumed collision frame was just validated")
-                        .next = checkpoint.collision_ordinal.checked_add(1).ok_or(
-                        CursorCoreError::InvalidCheckpoint("checkpoint collision ordinal overflow"),
-                    )?;
-                    let CursorAccessStep::Entry(entry) = collision_step else {
+                (CursorCheckpointKind::Collision, CursorAccessStep::Collision(mut collision)) => {
+                    if checkpoint.collision_ordinal >= collision.len {
                         return Err(CursorCoreError::InvalidCheckpoint(
                             "checkpoint collision ordinal is absent",
                         ));
-                    };
+                    }
+                    OwningCursorAccess::collision_seek(
+                        &mut collision,
+                        checkpoint.collision_ordinal,
+                        checkpoint.direction,
+                    )?;
+                    let entry = OwningCursorAccess::collision_next(
+                        &mut collision,
+                        checkpoint.collision_ordinal,
+                    )?
+                    .ok_or(CursorCoreError::InvalidCheckpoint(
+                        "checkpoint collision ordinal is absent",
+                    ))?;
+                    core.collision_next = checkpoint.collision_ordinal.checked_add(1).ok_or(
+                        CursorCoreError::InvalidCheckpoint("checkpoint collision ordinal overflow"),
+                    )?;
+                    core.collision = Some(collision);
                     core.current = Some(entry);
                 }
                 (CursorCheckpointKind::Direct, _) | (CursorCheckpointKind::Collision, _) => {
@@ -4371,7 +7142,7 @@ impl<K, V> CursorCore<OwningCursorAccess, K, V> {
         let mut kind = CursorCheckpointKind::Direct;
         let mut collision_ordinal = 0_usize;
 
-        for (frame_index, frame) in self.stack[..self.stack_len].iter().enumerate() {
+        for frame in &self.stack[..self.stack_len] {
             let frame = frame
                 .as_ref()
                 .expect("a live private cursor has a contiguous frame stack");
@@ -4379,25 +7150,19 @@ impl<K, V> CursorCore<OwningCursorAccess, K, V> {
                 .next
                 .checked_sub(1)
                 .expect("a current private cursor consumed every retained frame");
-            match &frame.container {
-                OwningCursorContainer::Head(_) | OwningCursorContainer::Bitmap(_) => {
-                    assert!(
-                        route_depth < LEVELS && ordinal < FANOUT,
-                        "a private cursor coordinate fits the 64-bit physical route"
-                    );
-                    packed_path |= (ordinal as u64) << (route_depth * BITS_PER_LEVEL as usize);
-                    route_depth += 1;
-                }
-                OwningCursorContainer::Collision(_) => {
-                    assert_eq!(
-                        frame_index + 1,
-                        self.stack_len,
-                        "a collision is the terminal private cursor frame"
-                    );
-                    kind = CursorCheckpointKind::Collision;
-                    collision_ordinal = ordinal;
-                }
-            }
+            assert!(
+                route_depth < LEVELS && ordinal < FANOUT,
+                "a private cursor coordinate fits the 64-bit physical route"
+            );
+            packed_path |= (ordinal as u64) << (route_depth * BITS_PER_LEVEL as usize);
+            route_depth += 1;
+        }
+        if self.collision.is_some() {
+            kind = CursorCheckpointKind::Collision;
+            collision_ordinal = self
+                .collision_next
+                .checked_sub(1)
+                .expect("a current collision cursor consumed one entry");
         }
         Some(OtpHamtCursorCheckpoint::new(
             self.direction,
@@ -4483,7 +7248,7 @@ impl<K, V> OtpHamtCursor<K, V> {
     }
 
     pub(crate) const fn stack_depth(&self) -> usize {
-        self.core.stack_len
+        self.core.stack_len + self.core.collision.is_some() as usize
     }
 
     pub(crate) const fn heap_reserved_bytes(&self) -> usize {
@@ -4523,7 +7288,7 @@ impl<K, V> OtpHamtResumedCursor<K, V> {
     }
 
     pub(crate) const fn stack_depth(&self) -> usize {
-        self.core.stack_len
+        self.core.stack_len + self.core.collision.is_some() as usize
     }
 
     pub(crate) const fn heap_reserved_bytes(&self) -> usize {
@@ -4569,10 +7334,23 @@ pub(crate) enum OtpHamtPhysicalEvent<'a, K, V> {
         len: usize,
         node_bytes: usize,
     },
+    CollisionSequenceLeafStart {
+        identity: OtpHamtAllocationIdentity,
+        entry_count: usize,
+        entry_bytes: usize,
+        node_bytes: usize,
+    },
+    CollisionSequenceBranchStart {
+        identity: OtpHamtAllocationIdentity,
+        child_count: usize,
+        child_bytes: usize,
+        node_bytes: usize,
+    },
     Entry(&'a Entry<K, V>),
     HeadEnd,
     BitmapEnd,
     CollisionEnd,
+    CollisionSequenceEnd,
 }
 
 impl<K, V> OtpHamtPhysicalEvent<'_, K, V> {
@@ -4581,12 +7359,18 @@ impl<K, V> OtpHamtPhysicalEvent<'_, K, V> {
             Self::HeadBitmapStart { identity, .. }
             | Self::HeadArray16Start { identity, .. }
             | Self::BitmapStart { identity, .. }
-            | Self::CollisionStart { identity, .. } => Some(*identity),
+            | Self::CollisionStart { identity, .. }
+            | Self::CollisionSequenceLeafStart { identity, .. }
+            | Self::CollisionSequenceBranchStart { identity, .. } => Some(*identity),
             Self::Entry(entry) => Some(OtpHamtAllocationIdentity {
                 address: (*entry as *const Entry<K, V>).addr(),
                 kind: 3,
             }),
-            Self::Empty | Self::HeadEnd | Self::BitmapEnd | Self::CollisionEnd => None,
+            Self::Empty
+            | Self::HeadEnd
+            | Self::BitmapEnd
+            | Self::CollisionEnd
+            | Self::CollisionSequenceEnd => None,
         }
     }
 }
@@ -4611,8 +7395,18 @@ enum PhysicalContainer<'a, K, V> {
         children: &'a [Child<K, V>],
     },
     Collision {
+        identity: OtpHamtAllocationIdentity,
         hash: MapKeyHash64,
+        len: usize,
+        root: &'a Arc<CollisionSequenceNode<K, V>>,
+    },
+    CollisionSequenceLeaf {
+        identity: OtpHamtAllocationIdentity,
         entries: &'a [Arc<Entry<K, V>>],
+    },
+    CollisionSequenceBranch {
+        identity: OtpHamtAllocationIdentity,
+        children: &'a [Arc<CollisionSequenceNode<K, V>>],
     },
 }
 
@@ -4655,12 +7449,43 @@ impl<'a, K, V> PhysicalFrame<'a, K, V> {
         }
     }
 
-    fn collision(node: &'a CollisionNode<K, V>) -> Self {
+    fn collision(node: &'a Arc<CollisionNode<K, V>>) -> Self {
         Self {
             container: PhysicalContainer::Collision {
+                identity: OtpHamtAllocationIdentity {
+                    address: Arc::as_ptr(node).addr(),
+                    kind: 2,
+                },
                 hash: node.hash,
-                entries: &node.entries,
+                len: node.entries.len,
+                root: &node.entries.root,
             },
+            next: 0,
+            phase: PhysicalPhase::Start,
+        }
+    }
+
+    fn collision_sequence(node: &'a Arc<CollisionSequenceNode<K, V>>) -> Self {
+        let container = match node.as_ref() {
+            CollisionSequenceNode::Leaf { entries } => PhysicalContainer::CollisionSequenceLeaf {
+                identity: OtpHamtAllocationIdentity {
+                    address: Arc::as_ptr(node).addr(),
+                    kind: 4,
+                },
+                entries,
+            },
+            CollisionSequenceNode::Branch { children, .. } => {
+                PhysicalContainer::CollisionSequenceBranch {
+                    identity: OtpHamtAllocationIdentity {
+                        address: Arc::as_ptr(node).addr(),
+                        kind: 5,
+                    },
+                    children,
+                }
+            }
+        };
+        Self {
+            container,
             next: 0,
             phase: PhysicalPhase::Start,
         }
@@ -4706,15 +7531,31 @@ impl<'a, K, V> PhysicalFrame<'a, K, V> {
                             node_bytes: size_of::<BitmapNode<K, V>>(),
                         }
                     }
-                    PhysicalContainer::Collision { hash, entries } => {
-                        OtpHamtPhysicalEvent::CollisionStart {
-                            identity: OtpHamtAllocationIdentity {
-                                address: entries.as_ptr().addr(),
-                                kind: 2,
-                            },
-                            hash: *hash,
-                            len: entries.len(),
-                            node_bytes: size_of::<CollisionNode<K, V>>(),
+                    PhysicalContainer::Collision {
+                        identity,
+                        hash,
+                        len,
+                        ..
+                    } => OtpHamtPhysicalEvent::CollisionStart {
+                        identity: *identity,
+                        hash: *hash,
+                        len: *len,
+                        node_bytes: size_of::<CollisionNode<K, V>>(),
+                    },
+                    PhysicalContainer::CollisionSequenceLeaf { identity, entries } => {
+                        OtpHamtPhysicalEvent::CollisionSequenceLeafStart {
+                            identity: *identity,
+                            entry_count: entries.len(),
+                            entry_bytes: size_of_val(*entries),
+                            node_bytes: size_of::<CollisionSequenceNode<K, V>>(),
+                        }
+                    }
+                    PhysicalContainer::CollisionSequenceBranch { identity, children } => {
+                        OtpHamtPhysicalEvent::CollisionSequenceBranchStart {
+                            identity: *identity,
+                            child_count: children.len(),
+                            child_bytes: size_of_val(*children),
+                            node_bytes: size_of::<CollisionSequenceNode<K, V>>(),
                         }
                     }
                 })
@@ -4738,13 +7579,29 @@ impl<'a, K, V> PhysicalFrame<'a, K, V> {
                         }
                     }
                 }
-                PhysicalContainer::Collision { entries, .. } => {
+                PhysicalContainer::Collision { root, .. } => {
+                    if self.next != 0 {
+                        self.phase = PhysicalPhase::End;
+                        return PhysicalStep::Continue;
+                    }
+                    self.next = 1;
+                    PhysicalStep::Push(Self::collision_sequence(root))
+                }
+                PhysicalContainer::CollisionSequenceLeaf { entries, .. } => {
                     let Some(entry) = entries.get(self.next) else {
                         self.phase = PhysicalPhase::End;
                         return PhysicalStep::Continue;
                     };
                     self.next += 1;
                     PhysicalStep::Event(OtpHamtPhysicalEvent::Entry(entry))
+                }
+                PhysicalContainer::CollisionSequenceBranch { children, .. } => {
+                    let Some(child) = children.get(self.next) else {
+                        self.phase = PhysicalPhase::End;
+                        return PhysicalStep::Continue;
+                    };
+                    self.next += 1;
+                    PhysicalStep::Push(Self::collision_sequence(child))
                 }
             },
             PhysicalPhase::End => PhysicalStep::Event(match &self.container {
@@ -4753,6 +7610,10 @@ impl<'a, K, V> PhysicalFrame<'a, K, V> {
                 }
                 PhysicalContainer::Bitmap { .. } => OtpHamtPhysicalEvent::BitmapEnd,
                 PhysicalContainer::Collision { .. } => OtpHamtPhysicalEvent::CollisionEnd,
+                PhysicalContainer::CollisionSequenceLeaf { .. }
+                | PhysicalContainer::CollisionSequenceBranch { .. } => {
+                    OtpHamtPhysicalEvent::CollisionSequenceEnd
+                }
             }),
         }
     }
@@ -4760,7 +7621,7 @@ impl<'a, K, V> PhysicalFrame<'a, K, V> {
 
 /// Fixed-inline forward traversal of the complete physical HAMT shape.
 pub(crate) struct OtpHamtPhysicalEvents<'a, K, V> {
-    stack: [Option<PhysicalFrame<'a, K, V>>; ITER_STACK_CAPACITY],
+    stack: [Option<PhysicalFrame<'a, K, V>>; PHYSICAL_STACK_CAPACITY],
     stack_len: usize,
     empty_pending: bool,
 }
@@ -4780,7 +7641,7 @@ impl<'a, K, V> OtpHamtPhysicalEvents<'a, K, V> {
 
     fn push(&mut self, frame: PhysicalFrame<'a, K, V>) {
         assert!(
-            self.stack_len < ITER_STACK_CAPACITY,
+            self.stack_len < PHYSICAL_STACK_CAPACITY,
             "physical HAMT iterator exceeds the fixed route depth"
         );
         self.stack[self.stack_len] = Some(frame);
@@ -4836,6 +7697,7 @@ impl<'a, K, V> Iterator for OtpHamtPhysicalEvents<'a, K, V> {
                         OtpHamtPhysicalEvent::HeadEnd
                             | OtpHamtPhysicalEvent::BitmapEnd
                             | OtpHamtPhysicalEvent::CollisionEnd
+                            | OtpHamtPhysicalEvent::CollisionSequenceEnd
                     ) {
                         self.pop();
                     }
@@ -4865,7 +7727,7 @@ const _: () = {
     assert!(align_of::<CollisionNode<u64, u64>>() == 8);
     assert!(size_of::<OtpHamtPhysicalEvent<'static, u64, u64>>() == 48);
     assert!(align_of::<OtpHamtPhysicalEvent<'static, u64, u64>>() == 8);
-    assert!(size_of::<OtpHamtPhysicalEvents<'static, u64, u64>>() == 832);
+    assert!(size_of::<OtpHamtPhysicalEvents<'static, u64, u64>>() == 2_448);
     assert!(align_of::<OtpHamtPhysicalEvents<'static, u64, u64>>() == 8);
     assert!(size_of::<OtpHamtCursorCheckpoint>() == 40);
     assert!(align_of::<OtpHamtCursorCheckpoint>() == 8);
@@ -4875,6 +7737,7 @@ const _: () = {
 mod tests {
     use super::*;
     use core::convert::Infallible;
+    use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     struct U64Semantics;
@@ -5122,6 +7985,641 @@ mod tests {
         MapKeyHash64::from_raw(value)
     }
 
+    fn test_collision_sequence<K, V>(entries: Vec<Arc<Entry<K, V>>>) -> CollisionSequence<K, V> {
+        CollisionSequence::from_ordered_entries::<Infallible, _>(
+            &entries,
+            &mut InsertPrepareControl::default(),
+        )
+        .expect("test collision sequence is valid")
+    }
+
+    fn test_u64_collision_leaf(
+        route: MapKeyHash64,
+        start: u64,
+        len: usize,
+    ) -> Arc<CollisionSequenceNode<u64, u64>> {
+        Arc::new(CollisionSequenceNode::Leaf {
+            entries: (0..len)
+                .map(|offset| {
+                    let key = start + offset as u64;
+                    Arc::new(Entry {
+                        hash: route,
+                        key,
+                        value: key + 100,
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        })
+    }
+
+    fn test_collision_branch(
+        len: usize,
+        height: usize,
+        children: Vec<Arc<CollisionSequenceNode<u64, u64>>>,
+    ) -> Arc<CollisionSequenceNode<u64, u64>> {
+        Arc::new(CollisionSequenceNode::Branch {
+            len,
+            height,
+            children: children.into_boxed_slice(),
+        })
+    }
+
+    fn test_collision_map(
+        route: MapKeyHash64,
+        sequence: CollisionSequence<u64, u64>,
+    ) -> OtpHamtMap<u64, u64> {
+        let len = sequence.len;
+        OtpHamtMap {
+            root: Some(Arc::new(HeadNode::Bitmap(BitmapNode {
+                bitmap: 1 << route_index(route, 0),
+                children: vec![Child::Collision(Arc::new(CollisionNode {
+                    hash: route,
+                    entries: sequence,
+                }))]
+                .into_boxed_slice(),
+            }))),
+            len,
+        }
+    }
+
+    fn test_u64_collision_sequence(route: MapKeyHash64, len: usize) -> CollisionSequence<u64, u64> {
+        test_collision_sequence(
+            (0..len)
+                .map(|key| {
+                    Arc::new(Entry {
+                        hash: route,
+                        key: key as u64,
+                        value: key as u64 + 100,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn test_u64_two_level_collision_sequence(
+        route: MapKeyHash64,
+        branch_occupancies: &[usize],
+    ) -> CollisionSequence<u64, u64> {
+        let mut next_key = 0_u64;
+        let children = branch_occupancies
+            .iter()
+            .map(|occupancy| {
+                let leaves = (0..*occupancy)
+                    .map(|_| {
+                        let leaf = test_u64_collision_leaf(route, next_key, 8);
+                        next_key += 8;
+                        leaf
+                    })
+                    .collect::<Vec<_>>();
+                test_collision_branch(occupancy * 8, 1, leaves)
+            })
+            .collect::<Vec<_>>();
+        CollisionSequence {
+            len: next_key as usize,
+            root: test_collision_branch(next_key as usize, 2, children),
+        }
+    }
+
+    #[test]
+    fn topology_rewrite_memo_visits_shared_version_entries_once() {
+        let mut current = sequential_rows(
+            &(0_u64..128)
+                .map(|key| (key.wrapping_mul(0x9e37_79b9), key))
+                .collect::<Vec<_>>(),
+        );
+        let mut versions = vec![current.clone()];
+        for generation in 0_u64..96 {
+            let key = generation % 128;
+            current = insert_u64(
+                &current,
+                hash(key.wrapping_mul(0x9e37_79b9)),
+                key,
+                10_000 + generation,
+                InsertPolicy::Put,
+            )
+            .unwrap()
+            .map;
+            versions.push(current.clone());
+        }
+
+        let unique_source_allocations = versions
+            .iter()
+            .flat_map(OtpHamtMap::physical_events)
+            .filter_map(|event| event.allocation_identity())
+            .collect::<HashSet<_>>();
+        let unique_count = |kind| {
+            unique_source_allocations
+                .iter()
+                .filter(|identity| identity.kind == kind)
+                .count()
+        };
+        let unique_source_entries = unique_count(3);
+        let mut transforms = 0_usize;
+        let mut memo = OtpHamtTopologyRewriteMemo::default();
+        let rewritten = versions
+            .iter()
+            .map(|map| {
+                map.rewrite_shared_topology(&mut memo, &mut |key, value| {
+                    transforms += 1;
+                    Ok::<_, Infallible>((*key, value + 1))
+                })
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(transforms, unique_source_entries);
+        assert_eq!(memo.heads.len(), unique_count(0));
+        assert_eq!(memo.bitmaps.len(), unique_count(1));
+        assert_eq!(memo.collisions.len(), unique_count(2));
+        assert_eq!(memo.entries.len(), unique_source_entries);
+        for (source, destination) in versions.iter().zip(&rewritten) {
+            assert_eq!(source.len(), destination.len());
+            for entry in source.iter() {
+                let lookup = destination
+                    .get(entry.hash(), entry.key(), &U64Semantics, &mut ())
+                    .unwrap()
+                    .entry
+                    .unwrap();
+                assert_eq!(*lookup.value(), entry.value() + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn topology_rewrite_memo_preserves_shared_collision_sequence_nodes() {
+        let route = hash(7);
+        let source = sequential_rows(&(0_u64..257).map(|key| (7, key)).collect::<Vec<_>>());
+        let changed = insert_u64(&source, route, 128, 90_128, InsertPolicy::Put)
+            .unwrap()
+            .map;
+
+        let identities = |map: &OtpHamtMap<u64, u64>, kind| {
+            map.physical_events()
+                .filter_map(|event| event.allocation_identity())
+                .filter(|identity| identity.kind == kind)
+                .collect::<HashSet<_>>()
+        };
+        let source_leaves = identities(&source, 4);
+        let changed_leaves = identities(&changed, 4);
+        let source_branches = identities(&source, 5);
+        let changed_branches = identities(&changed, 5);
+        assert!(!source_leaves.is_empty());
+        assert!(!source_branches.is_empty());
+        let shared_leaves = source_leaves.intersection(&changed_leaves).count();
+        let shared_branches = source_branches.intersection(&changed_branches).count();
+        assert!(shared_leaves > 0);
+        assert!(shared_branches > 0);
+
+        let unique_leaves = source_leaves.union(&changed_leaves).count();
+        let unique_branches = source_branches.union(&changed_branches).count();
+        let unique_entries = [&source, &changed]
+            .into_iter()
+            .flat_map(|map| map.physical_events())
+            .filter_map(|event| event.allocation_identity())
+            .filter(|identity| identity.kind == 3)
+            .collect::<HashSet<_>>()
+            .len();
+        let mut transforms = 0_usize;
+        let mut memo = OtpHamtTopologyRewriteMemo::default();
+        let rewritten_source = source
+            .rewrite_shared_topology(&mut memo, &mut |key, value| {
+                transforms += 1;
+                Ok::<_, Infallible>((*key, value + 1))
+            })
+            .unwrap();
+        let rewritten_changed = changed
+            .rewrite_shared_topology(&mut memo, &mut |key, value| {
+                transforms += 1;
+                Ok::<_, Infallible>((*key, value + 1))
+            })
+            .unwrap();
+
+        assert_eq!(transforms, unique_entries);
+        assert_eq!(memo.collision_leaves.len(), unique_leaves);
+        assert_eq!(memo.collision_branches.len(), unique_branches);
+        let rewritten_source_leaves = identities(&rewritten_source, 4);
+        let rewritten_changed_leaves = identities(&rewritten_changed, 4);
+        let rewritten_source_branches = identities(&rewritten_source, 5);
+        let rewritten_changed_branches = identities(&rewritten_changed, 5);
+        assert_eq!(
+            rewritten_source_leaves
+                .intersection(&rewritten_changed_leaves)
+                .count(),
+            shared_leaves
+        );
+        assert_eq!(
+            rewritten_source_branches
+                .intersection(&rewritten_changed_branches)
+                .count(),
+            shared_branches
+        );
+        assert_eq!(
+            *rewritten_source
+                .get(route, &128, &U64Semantics, &mut ())
+                .unwrap()
+                .entry
+                .unwrap()
+                .value(),
+            229
+        );
+        assert_eq!(
+            *rewritten_changed
+                .get(route, &128, &U64Semantics, &mut ())
+                .unwrap()
+                .entry
+                .unwrap()
+                .value(),
+            90_129
+        );
+    }
+
+    #[test]
+    fn selected_query_retries_path_allocation_without_semantic_replay() {
+        let source = sequential_rows(&[(7, 1), (7, 2), (7, 3)]);
+        let route = source.prepare_query_route(hash(7)).unwrap();
+        assert_eq!(route.candidate_count(), 3);
+        assert_eq!(route.report().route_depth, 1);
+        assert_eq!(*route.candidate(1).unwrap().unwrap().key(), 2);
+
+        let selected = route.select(1).unwrap();
+        assert_eq!(
+            (*selected.key().unwrap(), *selected.value().unwrap()),
+            (2, 102)
+        );
+        let error = match selected.try_prepare_remove_with_reserve_fault(0) {
+            Ok(_) => panic!("the selected path-copy reservation must reject"),
+            Err(error) => error,
+        };
+        let (cause, selected) = error.into_parts();
+        assert!(matches!(cause, OtpHamtError::Storage(_)));
+        assert_eq!(
+            (*selected.key().unwrap(), *selected.value().unwrap()),
+            (2, 102)
+        );
+
+        let prepared = match selected.try_prepare_remove() {
+            Ok(prepared) => prepared,
+            Err(_) => panic!("the selected path-copy retry must succeed"),
+        };
+        let removed = prepared.commit();
+        assert_eq!(source.len(), 3);
+        assert_eq!(removed.map.len(), 2);
+        let removed_entry = removed.removed;
+        assert_eq!((*removed_entry.key(), *removed_entry.value()), (2, 102));
+        assert!(
+            removed
+                .map
+                .get(hash(7), &2, &U64Semantics, &mut ())
+                .unwrap()
+                .entry
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn selected_query_removes_through_internal_bitmap_route() {
+        let source = sequential_rows(&[(0x0001, 1), (0x0011, 17), (0x0002, 2)]);
+        let route = source.prepare_query_route(hash(0x0011)).unwrap();
+        assert_eq!(route.candidate_count(), 1);
+        assert_eq!(route.report().route_depth, 2);
+        assert_eq!(*route.candidate(0).unwrap().unwrap().key(), 17);
+
+        let selected = route.select(0).unwrap();
+        let prepared = match selected.try_prepare_remove() {
+            Ok(prepared) => prepared,
+            Err(_) => panic!("the internal-bitmap removal must prepare"),
+        };
+        let removed = prepared.commit();
+
+        assert_eq!(source.len(), 3);
+        assert_eq!(removed.map.len(), 2);
+        assert_eq!(*removed.removed.key(), 17);
+        assert!(
+            removed
+                .map
+                .get(hash(0x0011), &17, &U64Semantics, &mut ())
+                .unwrap()
+                .entry
+                .is_none()
+        );
+        for (route, key) in [(0x0001, 1), (0x0002, 2)] {
+            let survivor = removed
+                .map
+                .get(hash(route), &key, &U64Semantics, &mut ())
+                .unwrap()
+                .entry
+                .unwrap();
+            assert_eq!((*survivor.key(), *survivor.value()), (key, key + 100));
+        }
+    }
+
+    #[test]
+    fn selected_query_removes_from_large_collision_by_fixed_depth_path_copy() {
+        const ENTRIES: usize = 4096;
+        let route_hash = hash(7);
+        let mut collision_entries = Vec::with_capacity(ENTRIES);
+        for key in 0..ENTRIES {
+            collision_entries.push(Arc::new(Entry {
+                hash: route_hash,
+                key,
+                value: key + 10_000,
+            }));
+        }
+        let collision = Arc::new(CollisionNode {
+            hash: route_hash,
+            entries: test_collision_sequence(collision_entries),
+        });
+        let route_index = route_index(route_hash, 0);
+        let source = OtpHamtMap {
+            root: Some(Arc::new(HeadNode::Bitmap(BitmapNode {
+                bitmap: 1_u16 << route_index,
+                children: vec![Child::Collision(collision)].into_boxed_slice(),
+            }))),
+            len: ENTRIES,
+        };
+
+        let route = source.prepare_query_route(route_hash).unwrap();
+        assert_eq!(route.candidate_count(), ENTRIES);
+        assert_eq!(
+            *route.candidate(ENTRIES - 1).unwrap().unwrap().key(),
+            ENTRIES - 1
+        );
+        let selected = route.select(ENTRIES - 1).unwrap();
+        let prepared = match selected.try_prepare_remove() {
+            Ok(prepared) => prepared,
+            Err(_) => panic!("large collision removal preparation must succeed"),
+        };
+        let removed = prepared.commit();
+        assert_eq!(removed.map.len(), ENTRIES - 1);
+        assert_eq!(*removed.removed.key(), ENTRIES - 1);
+    }
+
+    #[test]
+    fn selected_query_replaces_large_collision_without_semantic_replay() {
+        const ENTRIES: usize = 4096;
+        let route_hash = hash(7);
+        let mut collision_entries = Vec::with_capacity(ENTRIES);
+        for key in 0..ENTRIES {
+            let key = key as u64;
+            collision_entries.push(Arc::new(Entry {
+                hash: route_hash,
+                key,
+                value: key + 10_000,
+            }));
+        }
+        let collision = Arc::new(CollisionNode {
+            hash: route_hash,
+            entries: test_collision_sequence(collision_entries),
+        });
+        let route_index = route_index(route_hash, 0);
+        let source = OtpHamtMap {
+            root: Some(Arc::new(HeadNode::Bitmap(BitmapNode {
+                bitmap: 1_u16 << route_index,
+                children: vec![Child::Collision(collision)].into_boxed_slice(),
+            }))),
+            len: ENTRIES,
+        };
+
+        let selected = source
+            .prepare_query_route(route_hash)
+            .unwrap()
+            .select(ENTRIES - 1)
+            .unwrap();
+        let error = match selected.try_prepare_replace_with_reserve_fault(
+            (ENTRIES - 1) as u64,
+            99_999,
+            0,
+        ) {
+            Ok(_) => panic!("selected replacement reserve must fail"),
+            Err(error) => error,
+        };
+        let (cause, selected, key, value) = error.into_parts();
+        assert!(matches!(cause, OtpHamtError::Storage(_)));
+        assert_eq!((key, value), ((ENTRIES - 1) as u64, 99_999));
+
+        let prepared = match selected.try_prepare_replace(key, value) {
+            Ok(prepared) => prepared,
+            Err(_) => panic!("selected replacement retry must succeed"),
+        };
+        let replaced = prepared.commit();
+        assert_eq!(source.len(), ENTRIES);
+        assert_eq!(replaced.map.len(), ENTRIES);
+        assert!(!replaced.inserted);
+        assert_eq!(
+            *replaced.previous.unwrap().value(),
+            (ENTRIES - 1) as u64 + 10_000
+        );
+        assert_eq!(
+            *replaced
+                .map
+                .get(route_hash, &((ENTRIES - 1) as u64), &U64Semantics, &mut ())
+                .unwrap()
+                .entry
+                .unwrap()
+                .value(),
+            99_999
+        );
+        assert_eq!(
+            *source
+                .get(route_hash, &((ENTRIES - 1) as u64), &U64Semantics, &mut ())
+                .unwrap()
+                .entry
+                .unwrap()
+                .value(),
+            (ENTRIES - 1) as u64 + 10_000
+        );
+    }
+
+    #[test]
+    fn proven_collision_order_inserts_by_fixed_depth_path_copy() {
+        const ENTRIES: usize = 4096;
+        const INSERTION: usize = ENTRIES / 2;
+        let route_hash = hash(11);
+        let mut collision_entries = Vec::with_capacity(ENTRIES);
+        for ordinal in 0..ENTRIES {
+            let key = (ordinal as u64) * 2;
+            collision_entries.push(Arc::new(Entry {
+                hash: route_hash,
+                key,
+                value: key + 10_000,
+            }));
+        }
+        let collision = Arc::new(CollisionNode {
+            hash: route_hash,
+            entries: test_collision_sequence(collision_entries),
+        });
+        let route_index = route_index(route_hash, 0);
+        let source = OtpHamtMap {
+            root: Some(Arc::new(HeadNode::Bitmap(BitmapNode {
+                bitmap: 1_u16 << route_index,
+                children: vec![Child::Collision(collision)].into_boxed_slice(),
+            }))),
+            len: ENTRIES,
+        };
+        let incoming_key = (INSERTION as u64) * 2 - 1;
+
+        let route = source.prepare_query_route(route_hash).unwrap();
+        assert_eq!(route.candidate_count(), ENTRIES);
+        let error = match route.try_prepare_missing_insert_with_reserve_fault(
+            incoming_key,
+            88_888,
+            INSERTION,
+            0,
+        ) {
+            Ok(_) => panic!("missing insertion reserve must fail"),
+            Err(error) => error,
+        };
+        let (cause, route, key, value, insertion) = error.into_parts();
+        assert!(matches!(cause, OtpHamtError::Storage(_)));
+        assert_eq!((key, value, insertion), (incoming_key, 88_888, INSERTION));
+
+        let prepared = match route.try_prepare_missing_insert(key, value, insertion) {
+            Ok(prepared) => prepared,
+            Err(_) => panic!("missing insertion retry must succeed"),
+        };
+        let inserted = prepared.commit();
+        assert_eq!(source.len(), ENTRIES);
+        assert_eq!(inserted.map.len(), ENTRIES + 1);
+        assert!(inserted.inserted);
+        assert!(inserted.previous.is_none());
+        let inserted_route = inserted.map.prepare_query_route(route_hash).unwrap();
+        assert_eq!(inserted_route.candidate_count(), ENTRIES + 1);
+        assert_eq!(
+            *inserted_route.candidate(INSERTION).unwrap().unwrap().key(),
+            incoming_key
+        );
+        assert_eq!(
+            *inserted_route
+                .candidate(INSERTION + 1)
+                .unwrap()
+                .unwrap()
+                .key(),
+            (INSERTION as u64) * 2
+        );
+        assert_eq!(
+            source
+                .prepare_query_route(route_hash)
+                .unwrap()
+                .candidate_count(),
+            ENTRIES
+        );
+    }
+
+    #[test]
+    fn proven_missing_insert_matches_generic_point_topology() {
+        fn selected_insert(
+            source: &OtpHamtMap<u64, u64>,
+            route_hash: MapKeyHash64,
+            key: u64,
+            value: u64,
+            insertion: usize,
+        ) -> OtpHamtMap<u64, u64> {
+            let route = source.prepare_query_route(route_hash).unwrap();
+            let prepared = match route.try_prepare_missing_insert(key, value, insertion) {
+                Ok(prepared) => prepared,
+                Err(_) => panic!("proven missing insert must prepare"),
+            };
+            prepared.commit().map
+        }
+
+        let fixtures = [
+            (OtpHamtMap::new(), 7, 10, 0),
+            (sequential_rows(&[(7, 10)]), 7, 5, 0),
+            (sequential_rows(&[(7, 10)]), 7, 15, 1),
+            (sequential_rows(&[(7, 10), (7, 20), (7, 30)]), 7, 5, 0),
+            (sequential_rows(&[(7, 10), (7, 20), (7, 30)]), 7, 25, 2),
+            (sequential_rows(&[(7, 10), (7, 20), (7, 30)]), 7, 35, 3),
+            (sequential_rows(&[(0x0001, 1), (0x0011, 17)]), 0x0021, 33, 0),
+            (sequential_rows(&[(0x0001, 1)]), 0x1001, 4097, 0),
+        ];
+        for (source, route, key, insertion) in fixtures {
+            let route_hash = hash(route);
+            let selected = selected_insert(&source, route_hash, key, key + 100, insertion);
+            let generic = insert_u64(&source, route_hash, key, key + 100, InsertPolicy::Put)
+                .unwrap()
+                .map;
+            assert_eq!(physical_trace(&selected), physical_trace(&generic));
+            assert_eq!(
+                *selected
+                    .get(route_hash, &key, &U64Semantics, &mut ())
+                    .unwrap()
+                    .entry
+                    .unwrap()
+                    .value(),
+                key + 100
+            );
+        }
+    }
+
+    #[test]
+    fn selected_and_generic_collision_mutations_share_every_boundary_topology() {
+        let route = hash(7);
+        for width in [16, 256] {
+            let source = test_collision_map(route, test_u64_collision_sequence(route, width));
+            let selected = source
+                .prepare_query_route(route)
+                .unwrap()
+                .try_prepare_missing_insert(width as u64, width as u64 + 100, width)
+                .unwrap_or_else(|_| panic!("selected collision insertion must prepare"))
+                .commit()
+                .map;
+            let generic = insert_u64(
+                &source,
+                route,
+                width as u64,
+                width as u64 + 100,
+                InsertPolicy::Put,
+            )
+            .unwrap()
+            .map;
+            assert_eq!(physical_trace(&selected), physical_trace(&generic));
+        }
+
+        let removal_cases = [
+            (test_u64_collision_sequence(route, 17), 9),
+            (
+                CollisionSequence {
+                    len: 17,
+                    root: test_collision_branch(
+                        17,
+                        1,
+                        vec![
+                            test_u64_collision_leaf(route, 0, 8),
+                            test_u64_collision_leaf(route, 8, 9),
+                        ],
+                    ),
+                },
+                0,
+            ),
+            (test_u64_two_level_collision_sequence(route, &[8, 9]), 0),
+            (test_u64_two_level_collision_sequence(route, &[9, 8]), 9 * 8),
+            (test_u64_two_level_collision_sequence(route, &[8, 8]), 0),
+        ];
+        for (sequence, index) in removal_cases {
+            let key = sequence.get(index).unwrap().key;
+            let source = test_collision_map(route, sequence);
+            let selected = source
+                .prepare_query_route(route)
+                .unwrap()
+                .select(index)
+                .unwrap()
+                .try_prepare_remove()
+                .unwrap_or_else(|_| panic!("selected collision removal must prepare"))
+                .commit()
+                .map;
+            let generic = source
+                .remove(route, &key, &U64Semantics, &mut ())
+                .unwrap()
+                .map;
+            assert_eq!(physical_trace(&selected), physical_trace(&generic));
+            assert_eq!(
+                selected.iter().map(|entry| entry.key).collect::<Vec<_>>(),
+                generic.iter().map(|entry| entry.key).collect::<Vec<_>>()
+            );
+        }
+    }
+
     #[derive(Clone, Debug, PartialEq, Eq)]
     enum PhysicalTrace {
         Empty,
@@ -5129,10 +8627,13 @@ mod tests {
         HeadArray16Start,
         BitmapStart(u16),
         CollisionStart(u64, usize),
+        CollisionSequenceLeafStart(usize),
+        CollisionSequenceBranchStart(usize),
         Entry(u64, u64, u64),
         HeadEnd,
         BitmapEnd,
         CollisionEnd,
+        CollisionSequenceEnd,
     }
 
     fn physical_trace(map: &OtpHamtMap<u64, u64>) -> Vec<PhysicalTrace> {
@@ -5149,12 +8650,19 @@ mod tests {
                 OtpHamtPhysicalEvent::CollisionStart { hash, len, .. } => {
                     PhysicalTrace::CollisionStart(hash.get(), len)
                 }
+                OtpHamtPhysicalEvent::CollisionSequenceLeafStart { entry_count, .. } => {
+                    PhysicalTrace::CollisionSequenceLeafStart(entry_count)
+                }
+                OtpHamtPhysicalEvent::CollisionSequenceBranchStart { child_count, .. } => {
+                    PhysicalTrace::CollisionSequenceBranchStart(child_count)
+                }
                 OtpHamtPhysicalEvent::Entry(entry) => {
                     PhysicalTrace::Entry(entry.hash().get(), *entry.key(), *entry.value())
                 }
                 OtpHamtPhysicalEvent::HeadEnd => PhysicalTrace::HeadEnd,
                 OtpHamtPhysicalEvent::BitmapEnd => PhysicalTrace::BitmapEnd,
                 OtpHamtPhysicalEvent::CollisionEnd => PhysicalTrace::CollisionEnd,
+                OtpHamtPhysicalEvent::CollisionSequenceEnd => PhysicalTrace::CollisionSequenceEnd,
             })
             .collect()
     }
@@ -5173,6 +8681,12 @@ mod tests {
                 OtpHamtPhysicalEvent::CollisionStart { hash, len, .. } => {
                     PhysicalTrace::CollisionStart(hash.get(), len)
                 }
+                OtpHamtPhysicalEvent::CollisionSequenceLeafStart { entry_count, .. } => {
+                    PhysicalTrace::CollisionSequenceLeafStart(entry_count)
+                }
+                OtpHamtPhysicalEvent::CollisionSequenceBranchStart { child_count, .. } => {
+                    PhysicalTrace::CollisionSequenceBranchStart(child_count)
+                }
                 OtpHamtPhysicalEvent::Entry(entry) => PhysicalTrace::Entry(
                     entry.hash().get(),
                     entry.key().identity,
@@ -5181,6 +8695,7 @@ mod tests {
                 OtpHamtPhysicalEvent::HeadEnd => PhysicalTrace::HeadEnd,
                 OtpHamtPhysicalEvent::BitmapEnd => PhysicalTrace::BitmapEnd,
                 OtpHamtPhysicalEvent::CollisionEnd => PhysicalTrace::CollisionEnd,
+                OtpHamtPhysicalEvent::CollisionSequenceEnd => PhysicalTrace::CollisionSequenceEnd,
             })
             .collect()
     }
@@ -5194,7 +8709,7 @@ mod tests {
         assert_eq!(size_of::<BitmapNode<u64, u64>>(), 24);
         assert_eq!(size_of::<CollisionNode<u64, u64>>(), 24);
         assert_eq!(size_of::<OtpHamtPhysicalEvent<'static, u64, u64>>(), 48);
-        assert_eq!(size_of::<OtpHamtPhysicalEvents<'static, u64, u64>>(), 832);
+        assert_eq!(size_of::<OtpHamtPhysicalEvents<'static, u64, u64>>(), 2_448);
         assert_eq!(size_of::<PreparedLayer<u64, u64>>(), 40);
         assert_eq!(size_of::<PreparedPath<u64, u64>>(), 648);
         assert_eq!(size_of::<PreparedSplitLayer<u64, u64>>(), 32);
@@ -5208,9 +8723,9 @@ mod tests {
         assert_eq!(align_of::<OtpHamtMutation<u64, u64>>(), 8);
         assert_eq!(size_of::<OtpHamtRemoval<u64, u64>>(), 32);
         assert_eq!(align_of::<OtpHamtRemoval<u64, u64>>(), 8);
-        assert_eq!(size_of::<PreparedPointInsert<u64, u64>>(), 1216);
+        assert_eq!(size_of::<PreparedPointInsert<u64, u64>>(), 1_224);
         assert_eq!(size_of::<RemoveLayerPlan<'static, u64, u64>>(), 40);
-        assert_eq!(size_of::<PointRemovePlan<'static, u64, u64>>(), 712);
+        assert_eq!(size_of::<PointRemovePlan<'static, u64, u64>>(), 704);
         assert_eq!(size_of::<PreparedRemoveLeaf<u64, u64>>(), 32);
         assert_eq!(size_of::<PreparedRemoveLayer<u64, u64>>(), 40);
         assert_eq!(size_of::<PreparedRemovePath<u64, u64>>(), 648);
@@ -5241,7 +8756,7 @@ mod tests {
         });
         let mut child = Child::Collision(Arc::new(CollisionNode {
             hash: hash(0),
-            entries: vec![first, second].into_boxed_slice(),
+            entries: test_collision_sequence(vec![first, second]),
         }));
         for _ in 1..LEVELS {
             child = singleton_node(child);
@@ -5631,7 +9146,7 @@ mod tests {
             });
             let mut child = Child::Collision(Arc::new(CollisionNode {
                 hash: hash(u64::MAX),
-                entries: vec![first, second].into_boxed_slice(),
+                entries: test_collision_sequence(vec![first, second]),
             }));
             let mut next_key = 100_u64;
             for depth in (1..LEVELS).rev() {
@@ -5885,7 +9400,12 @@ mod tests {
                 bitmap: 1,
                 children: vec![Child::Collision(Arc::new(CollisionNode {
                     hash: hash(0),
-                    entries: vec![entry()].into_boxed_slice(),
+                    entries: CollisionSequence {
+                        len: 1,
+                        root: Arc::new(CollisionSequenceNode::Leaf {
+                            entries: vec![entry()].into_boxed_slice(),
+                        }),
+                    },
                 }))]
                 .into_boxed_slice(),
             }))),
@@ -5893,7 +9413,9 @@ mod tests {
         };
         assert!(matches!(
             invalid_collision.cursor(),
-            Err(OtpHamtError::Invariant("invalid cursor collision node"))
+            Err(OtpHamtError::Invariant(
+                "collision sequence root length is invalid"
+            ))
         ));
 
         let mismatched_collision = OtpHamtMap {
@@ -5901,7 +9423,7 @@ mod tests {
                 bitmap: 1,
                 children: vec![Child::Collision(Arc::new(CollisionNode {
                     hash: hash(7),
-                    entries: vec![entry(), entry()].into_boxed_slice(),
+                    entries: test_collision_sequence(vec![entry(), entry()]),
                 }))]
                 .into_boxed_slice(),
             }))),
@@ -5984,6 +9506,384 @@ mod tests {
     }
 
     #[test]
+    fn collision_sequence_validator_rejects_every_b_plus_invariant() {
+        let route = hash(7);
+        let leaves = |count: usize, occupancy: usize| {
+            (0..count)
+                .map(|index| test_u64_collision_leaf(route, (index * occupancy) as u64, occupancy))
+                .collect::<Vec<_>>()
+        };
+        let branch_level = |count: usize, occupancy: usize| {
+            (0..count)
+                .map(|index| {
+                    test_collision_branch(
+                        8 * occupancy,
+                        1,
+                        (0..occupancy)
+                            .map(|leaf| {
+                                test_u64_collision_leaf(route, (index * 1_000 + leaf * 8) as u64, 8)
+                            })
+                            .collect(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let malformed = vec![
+            (
+                CollisionSequence {
+                    len: 17,
+                    root: test_u64_collision_leaf(route, 0, 16),
+                },
+                "collision sequence root length is invalid",
+            ),
+            (
+                CollisionSequence {
+                    len: 8,
+                    root: test_collision_branch(8, 1, leaves(1, 8)),
+                },
+                "collision sequence node occupancy is invalid",
+            ),
+            (
+                CollisionSequence {
+                    len: 17,
+                    root: test_u64_collision_leaf(route, 0, 17),
+                },
+                "collision sequence node occupancy is invalid",
+            ),
+            (
+                CollisionSequence {
+                    len: 14,
+                    root: test_collision_branch(14, 1, leaves(2, 7)),
+                },
+                "collision sequence node occupancy is invalid",
+            ),
+            (
+                CollisionSequence {
+                    len: 34,
+                    root: test_collision_branch(34, 1, leaves(2, 17)),
+                },
+                "collision sequence node occupancy is invalid",
+            ),
+            (
+                CollisionSequence {
+                    len: 2 * 7 * 8,
+                    root: test_collision_branch(2 * 7 * 8, 2, branch_level(2, 7)),
+                },
+                "collision sequence node occupancy is invalid",
+            ),
+            (
+                CollisionSequence {
+                    len: 2 * 17 * 8,
+                    root: test_collision_branch(2 * 17 * 8, 2, branch_level(2, 17)),
+                },
+                "collision sequence node occupancy is invalid",
+            ),
+            (
+                CollisionSequence {
+                    len: 17,
+                    root: test_collision_branch(17, 1, leaves(2, 8)),
+                },
+                "collision sequence branch child lengths disagree",
+            ),
+            (
+                CollisionSequence {
+                    len: 16,
+                    root: test_collision_branch(16, 2, leaves(2, 8)),
+                },
+                "collision sequence branch leaf depths disagree",
+            ),
+            (
+                CollisionSequence {
+                    len: 16,
+                    root: test_collision_branch(16, 0, leaves(2, 8)),
+                },
+                "collision sequence branch height is invalid",
+            ),
+            (
+                CollisionSequence {
+                    len: 16,
+                    root: test_collision_branch(
+                        16,
+                        COLLISION_SEQUENCE_STACK_CAPACITY,
+                        leaves(2, 8),
+                    ),
+                },
+                "collision sequence branch height is invalid",
+            ),
+            (
+                CollisionSequence {
+                    len: usize::MAX,
+                    root: test_collision_branch(
+                        usize::MAX,
+                        2,
+                        vec![
+                            test_collision_branch(usize::MAX, 1, leaves(8, 8)),
+                            test_collision_branch(64, 1, leaves(8, 8)),
+                        ],
+                    ),
+                },
+                "collision sequence branch length overflow",
+            ),
+            (
+                CollisionSequence {
+                    len: 2,
+                    root: test_u64_collision_leaf(hash(8), 0, 2),
+                },
+                "collision sequence entry hash differs from its node",
+            ),
+        ];
+
+        for (case, (sequence, message)) in malformed.into_iter().enumerate() {
+            assert_eq!(
+                validate_collision_sequence(&sequence, route),
+                Err(message),
+                "malformed collision sequence case {case}"
+            );
+            for reverse in [false, true] {
+                let map = test_collision_map(
+                    route,
+                    CollisionSequence {
+                        len: sequence.len,
+                        root: Arc::clone(&sequence.root),
+                    },
+                );
+                let result = if reverse {
+                    map.cursor_rev()
+                } else {
+                    map.cursor()
+                };
+                assert!(matches!(result, Err(OtpHamtError::Invariant(_))));
+            }
+        }
+
+        let valid = test_collision_map(
+            route,
+            test_collision_sequence(
+                (0..14)
+                    .map(|key| {
+                        Arc::new(Entry {
+                            hash: route,
+                            key,
+                            value: key + 100,
+                        })
+                    })
+                    .collect(),
+            ),
+        );
+        let forward = valid.cursor().unwrap().checkpoint().unwrap();
+        let reverse = valid.cursor_rev().unwrap().checkpoint().unwrap();
+        let invalid_path = test_collision_map(
+            route,
+            CollisionSequence {
+                len: 14,
+                root: test_collision_branch(14, 1, leaves(2, 7)),
+            },
+        );
+        for checkpoint in [forward, reverse] {
+            assert!(matches!(
+                invalid_path.entry_from_checkpoint(checkpoint),
+                Err(OtpHamtResumeError::Invariant(
+                    "checkpoint collision path is structurally invalid"
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn collision_sequence_bulk_boundaries_preserve_occupancy_and_order() {
+        let route = hash(7);
+        for len in [2, 8, 9, 16, 17, 24, 31, 32, 33, 128, 129, 256, 257] {
+            let sequence = test_u64_collision_sequence(route, len);
+            assert_eq!(validate_collision_sequence(&sequence, route), Ok(()));
+            assert_eq!(sequence.len, len);
+            assert_eq!(
+                sequence.iter().map(|entry| entry.key).collect::<Vec<_>>(),
+                (0..len as u64).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                CollisionSequenceIter::new(&sequence, IterDirection::Reverse, 0)
+                    .unwrap()
+                    .map(|entry| entry.key)
+                    .collect::<Vec<_>>(),
+                (0..len as u64).rev().collect::<Vec<_>>()
+            );
+        }
+
+        let split = test_u64_collision_sequence(route, 17);
+        let CollisionSequenceNode::Branch { children, .. } = split.root.as_ref() else {
+            panic!("seventeen entries must split the root leaf");
+        };
+        assert_eq!(
+            children
+                .iter()
+                .map(|child| child.occupancy())
+                .collect::<Vec<_>>(),
+            vec![9, 8]
+        );
+        let deep = test_u64_collision_sequence(route, 257);
+        assert_eq!(deep.root.height(), 2);
+        let CollisionSequenceNode::Branch { children, .. } = deep.root.as_ref() else {
+            panic!("two hundred fifty-seven entries must have a branch root");
+        };
+        assert_eq!(children.len(), 2);
+        assert!(
+            children
+                .iter()
+                .all(|child| (8..=9).contains(&child.occupancy()))
+        );
+    }
+
+    #[test]
+    fn collision_sequence_mutation_faults_preserve_source_and_incoming_authority() {
+        fn fault_insert(
+            source: &CollisionSequence<u64, u64>,
+            index: usize,
+            incoming: &Arc<Entry<u64, u64>>,
+        ) -> CollisionSequence<u64, u64> {
+            let source_root = Arc::clone(&source.root);
+            for reserve_ordinal in 0..128 {
+                let mut control = InsertPrepareControl::fail_reserve(reserve_ordinal);
+                let result: Result<_, OtpHamtError<Infallible>> =
+                    source.insert(index, incoming, &mut control);
+                match result {
+                    Ok(sequence) => {
+                        assert!(reserve_ordinal > 0);
+                        assert!(Arc::ptr_eq(&source.root, &source_root));
+                        assert_eq!(Arc::strong_count(incoming), 2);
+                        return sequence;
+                    }
+                    Err(OtpHamtError::Storage(_)) => {
+                        assert!(Arc::ptr_eq(&source.root, &source_root));
+                        assert_eq!(Arc::strong_count(incoming), 1);
+                    }
+                    Err(error) => panic!("unexpected insert fault: {error:?}"),
+                }
+            }
+            panic!("collision insertion never passed its final reserve seam");
+        }
+
+        fn fault_remove(
+            source: &CollisionSequence<u64, u64>,
+            index: usize,
+        ) -> CollisionSequence<u64, u64> {
+            let source_root = Arc::clone(&source.root);
+            let removed = Arc::clone(source.get(index).unwrap());
+            for reserve_ordinal in 0..128 {
+                let mut control = RemovePrepareControl::fail_reserve(reserve_ordinal);
+                let result: Result<_, OtpHamtError<Infallible>> =
+                    source.remove(index, &mut control);
+                match result {
+                    Ok(sequence) => {
+                        assert!(reserve_ordinal > 0);
+                        assert!(Arc::ptr_eq(&source.root, &source_root));
+                        assert!(Arc::ptr_eq(source.get(index).unwrap(), &removed));
+                        return sequence;
+                    }
+                    Err(OtpHamtError::Storage(_)) => {
+                        assert!(Arc::ptr_eq(&source.root, &source_root));
+                        assert!(Arc::ptr_eq(source.get(index).unwrap(), &removed));
+                    }
+                    Err(error) => panic!("unexpected remove fault: {error:?}"),
+                }
+            }
+            panic!("collision removal never passed its final reserve seam");
+        }
+
+        let route = hash(7);
+        for width in [16, 256] {
+            let source = test_u64_collision_sequence(route, width);
+            let incoming = Arc::new(Entry {
+                hash: route,
+                key: width as u64,
+                value: width as u64 + 100,
+            });
+            let inserted = fault_insert(&source, width, &incoming);
+            assert_eq!(inserted.len, width + 1);
+            assert_eq!(inserted.get(width).unwrap().key, width as u64);
+            assert_eq!(validate_collision_sequence(&inserted, route), Ok(()));
+        }
+
+        let leaf_borrow_left = test_u64_collision_sequence(route, 17);
+        let leaf_borrow_left = fault_remove(&leaf_borrow_left, 9);
+        assert_eq!(
+            validate_collision_sequence(&leaf_borrow_left, route),
+            Ok(())
+        );
+        let CollisionSequenceNode::Branch { children, .. } = leaf_borrow_left.root.as_ref() else {
+            panic!("leaf borrow must retain the branch root");
+        };
+        assert_eq!(
+            children
+                .iter()
+                .map(|child| child.occupancy())
+                .collect::<Vec<_>>(),
+            vec![8, 8]
+        );
+
+        let leaf_borrow_right = CollisionSequence {
+            len: 17,
+            root: test_collision_branch(
+                17,
+                1,
+                vec![
+                    test_u64_collision_leaf(route, 0, 8),
+                    test_u64_collision_leaf(route, 8, 9),
+                ],
+            ),
+        };
+        let leaf_borrow_right = fault_remove(&leaf_borrow_right, 0);
+        assert_eq!(
+            validate_collision_sequence(&leaf_borrow_right, route),
+            Ok(())
+        );
+        let CollisionSequenceNode::Branch { children, .. } = leaf_borrow_right.root.as_ref() else {
+            panic!("leaf borrow must retain the branch root");
+        };
+        assert_eq!(
+            children
+                .iter()
+                .map(|child| child.occupancy())
+                .collect::<Vec<_>>(),
+            vec![8, 8]
+        );
+
+        let borrow_right = test_u64_two_level_collision_sequence(route, &[8, 9]);
+        let borrow_right = fault_remove(&borrow_right, 0);
+        assert_eq!(validate_collision_sequence(&borrow_right, route), Ok(()));
+        let CollisionSequenceNode::Branch { children, .. } = borrow_right.root.as_ref() else {
+            panic!("branch borrow must retain the two-level root");
+        };
+        assert_eq!(
+            children
+                .iter()
+                .map(|child| child.occupancy())
+                .collect::<Vec<_>>(),
+            vec![8, 8]
+        );
+
+        let borrow_left = test_u64_two_level_collision_sequence(route, &[9, 8]);
+        let borrow_left = fault_remove(&borrow_left, 9 * 8);
+        assert_eq!(validate_collision_sequence(&borrow_left, route), Ok(()));
+        let CollisionSequenceNode::Branch { children, .. } = borrow_left.root.as_ref() else {
+            panic!("branch borrow must retain the two-level root");
+        };
+        assert_eq!(
+            children
+                .iter()
+                .map(|child| child.occupancy())
+                .collect::<Vec<_>>(),
+            vec![8, 8]
+        );
+
+        let merge = test_u64_two_level_collision_sequence(route, &[8, 8]);
+        let merged = fault_remove(&merge, 0);
+        assert_eq!(validate_collision_sequence(&merged, route), Ok(()));
+        assert_eq!(merged.root.height(), 1);
+        assert_eq!(merged.root.occupancy(), 15);
+    }
+
+    #[test]
     fn resumed_cursor_separates_checkpoint_errors_from_private_invariants() {
         let mut valid_collision = OtpHamtMap::new();
         for key in 1..=2 {
@@ -6012,7 +9912,7 @@ mod tests {
                 bitmap: 1 << 7,
                 children: vec![Child::Collision(Arc::new(CollisionNode {
                     hash: hash(7),
-                    entries: vec![valid_first, invalid_second].into_boxed_slice(),
+                    entries: test_collision_sequence(vec![valid_first, invalid_second]),
                 }))]
                 .into_boxed_slice(),
             }))),
@@ -6130,22 +10030,34 @@ mod tests {
             8
         );
         assert_eq!(
-            size_of::<CursorAccessStep<OwningCursorContainer<u64, u64>, Arc<Entry<u64, u64>>>>(),
-            24
+            size_of::<
+                CursorAccessStep<
+                    OwningCursorContainer<u64, u64>,
+                    OwningCollisionCursor<u64, u64>,
+                    Arc<Entry<u64, u64>>,
+                >,
+            >(),
+            376
         );
         assert_eq!(
-            align_of::<CursorAccessStep<OwningCursorContainer<u64, u64>, Arc<Entry<u64, u64>>>>(),
+            align_of::<
+                CursorAccessStep<
+                    OwningCursorContainer<u64, u64>,
+                    OwningCollisionCursor<u64, u64>,
+                    Arc<Entry<u64, u64>>,
+                >,
+            >(),
             8
         );
         assert!(core::mem::needs_drop::<
             CursorFrame<OwningCursorContainer<u64, u64>>,
         >());
         assert!(core::mem::needs_drop::<OtpHamtCursor<u64, u64>>());
-        assert_eq!(size_of::<OtpHamtCursor<u64, u64>>(), 584);
+        assert_eq!(size_of::<OtpHamtCursor<u64, u64>>(), 968);
         assert_eq!(align_of::<OtpHamtCursor<u64, u64>>(), 8);
-        assert_eq!(size_of::<OtpHamtResumedCursor<u64, u64>>(), 584);
+        assert_eq!(size_of::<OtpHamtResumedCursor<u64, u64>>(), 968);
         assert_eq!(align_of::<OtpHamtResumedCursor<u64, u64>>(), 8);
-        assert_eq!(size_of::<OtpHamtIter<'static, u64, u64>>(), 584);
+        assert_eq!(size_of::<OtpHamtIter<'static, u64, u64>>(), 976);
         assert_eq!(align_of::<OtpHamtIter<'static, u64, u64>>(), 8);
         assert_eq!(size_of::<OtpHamtCursorCheckpoint>(), 40);
         assert_eq!(align_of::<OtpHamtCursorCheckpoint>(), 8);
@@ -6213,14 +10125,79 @@ mod tests {
         );
         assert_eq!(report.visitor_inline_bytes, 528);
         assert_eq!(report.inline_frontier_capacity, 32);
-        assert_eq!(report.frontier_peak, 65);
-        assert!(report.spill_capacity >= report.frontier_peak);
-        assert_eq!(
-            report.spill_known_payload_bytes,
-            report.spill_capacity * size_of::<OtpHamtConsumingItem<u64, u64>>()
-        );
+        assert_eq!(report.frontier_peak, COLLISION_SEQUENCE_FANOUT);
+        assert_eq!(report.spill_capacity, 0);
+        assert_eq!(report.spill_known_payload_bytes, 0);
         assert_eq!(report.allocator_header_bytes, None);
         assert_eq!(report.rss_bytes, None);
+    }
+
+    #[test]
+    fn consuming_visitor_drains_shared_collision_sequence_versions_once() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut source = OtpHamtMap::new();
+        for key in 0..257_u64 {
+            source = source
+                .insert(
+                    hash(7),
+                    tracked(key, key, &drops),
+                    tracked(1_000 + key, 1_000 + key, &drops),
+                    InsertPolicy::Put,
+                    &TrackedSemantics,
+                    &mut (),
+                    &TrackedValueIdentity,
+                )
+                .unwrap()
+                .map;
+        }
+        let mutation = source
+            .insert(
+                hash(7),
+                tracked(10_128, 128, &drops),
+                tracked(20_128, 20_128, &drops),
+                InsertPolicy::Put,
+                &TrackedSemantics,
+                &mut (),
+                &TrackedValueIdentity,
+            )
+            .unwrap();
+        let OtpHamtMutation {
+            map: changed,
+            previous,
+            inserted,
+            report: _,
+            unused,
+        } = mutation;
+        assert!(!inserted);
+        assert!(unused.is_none());
+        drop(previous);
+        assert_eq!(drops.load(AtomicOrdering::SeqCst), 0);
+
+        let source_sequence_nodes = source
+            .physical_events()
+            .filter_map(|event| event.allocation_identity())
+            .filter(|identity| matches!(identity.kind, 4 | 5))
+            .collect::<HashSet<_>>();
+        let changed_sequence_nodes = changed
+            .physical_events()
+            .filter_map(|event| event.allocation_identity())
+            .filter(|identity| matches!(identity.kind, 4 | 5))
+            .collect::<HashSet<_>>();
+        assert!(
+            source_sequence_nodes
+                .intersection(&changed_sequence_nodes)
+                .count()
+                > 0
+        );
+
+        let mut visitor = OtpHamtConsumingVisitor::new(source);
+        visitor.push_map(changed);
+        let mut entries = 0_usize;
+        let report = visitor.drain(|_, _, _| entries += 1);
+        assert_eq!(entries, 258);
+        assert_eq!(drops.load(AtomicOrdering::SeqCst), 516);
+        assert_eq!(report.frontier_peak, 26);
+        assert_eq!(report.spill_capacity, 0);
     }
 
     #[test]
@@ -6241,7 +10218,7 @@ mod tests {
                 bitmap: 1 << 7,
                 children: vec![Child::Collision(Arc::new(CollisionNode {
                     hash: hash(7),
-                    entries,
+                    entries: test_collision_sequence(entries.into_vec()),
                 }))]
                 .into_boxed_slice(),
             }))),
@@ -6862,7 +10839,7 @@ mod tests {
         });
         let mut child = Child::Collision(Arc::new(CollisionNode {
             hash: hash(0),
-            entries: vec![first, second].into_boxed_slice(),
+            entries: test_collision_sequence(vec![first, second]),
         }));
         for _ in 1..LEVELS {
             child = singleton_node(child);
@@ -6935,7 +10912,7 @@ mod tests {
                 bitmap: route_bit(hash(7), 0),
                 children: vec![Child::Collision(Arc::new(CollisionNode {
                     hash: hash(7),
-                    entries: vec![first, second].into_boxed_slice(),
+                    entries: test_collision_sequence(vec![first, second]),
                 }))]
                 .into_boxed_slice(),
             }))),
@@ -7056,7 +11033,7 @@ mod tests {
             drops,
             hash(7),
             2,
-            &["point-remove collision", "point-remove head path"],
+            &["collision sequence removal leaf", "point-remove head path"],
         );
 
         let (internal, drops) = build(&[(hash(0x10), 1), (hash(0x20), 2)]);
@@ -7070,7 +11047,7 @@ mod tests {
             hash(0),
             2,
             &[
-                "point-remove collision",
+                "collision sequence removal leaf",
                 "point-remove bitmap path",
                 "point-remove head path",
             ],
@@ -7099,7 +11076,7 @@ mod tests {
             drops,
             hash(0),
             101,
-            &["point-remove collision", "point-remove array path"],
+            &["collision sequence removal leaf", "point-remove array path"],
         );
     }
 
@@ -7643,6 +11620,10 @@ mod tests {
                 "bulk merge scratch",
                 "bulk plan nodes",
                 "bulk collision entries",
+                "bulk collision leaf groups",
+                "bulk collision leaf entries",
+                "bulk collision leaf nodes",
+                "bulk collision branch levels",
                 "bulk bitmap children",
                 "bulk head children",
                 "bulk entry slots",
@@ -7935,7 +11916,11 @@ mod tests {
             hash(1),
             2,
             InsertPolicy::Put,
-            &["point-insert first collision", "point-insert head path"],
+            &[
+                "collision sequence leaf level",
+                "collision sequence leaf entries",
+                "point-insert head path",
+            ],
         );
 
         let collision = head_bitmap
@@ -7955,7 +11940,10 @@ mod tests {
             hash(1),
             3,
             InsertPolicy::Put,
-            &["point-insert collision insertion", "point-insert head path"],
+            &[
+                "collision sequence insertion leaf",
+                "point-insert head path",
+            ],
         );
         assert_faults(
             &collision,
@@ -7963,7 +11951,7 @@ mod tests {
             2,
             InsertPolicy::Put,
             &[
-                "point-insert collision replacement",
+                "collision sequence replacement leaf",
                 "point-insert head path",
             ],
         );
@@ -8252,7 +12240,14 @@ mod tests {
                 }
                 PhysicalTrace::BitmapStart(_) => boundaries.push(PhysicalTrace::BitmapEnd),
                 PhysicalTrace::CollisionStart(_, _) => boundaries.push(PhysicalTrace::CollisionEnd),
-                PhysicalTrace::HeadEnd | PhysicalTrace::BitmapEnd | PhysicalTrace::CollisionEnd => {
+                PhysicalTrace::CollisionSequenceLeafStart(_)
+                | PhysicalTrace::CollisionSequenceBranchStart(_) => {
+                    boundaries.push(PhysicalTrace::CollisionSequenceEnd)
+                }
+                PhysicalTrace::HeadEnd
+                | PhysicalTrace::BitmapEnd
+                | PhysicalTrace::CollisionEnd
+                | PhysicalTrace::CollisionSequenceEnd => {
                     assert_eq!(boundaries.pop(), Some(event))
                 }
                 PhysicalTrace::Empty | PhysicalTrace::Entry(_, _, _) => {}
@@ -8380,18 +12375,21 @@ mod tests {
                 OtpHamtPhysicalEvent::HeadBitmapStart { .. }
                 | OtpHamtPhysicalEvent::HeadArray16Start { .. }
                 | OtpHamtPhysicalEvent::BitmapStart { .. }
-                | OtpHamtPhysicalEvent::CollisionStart { .. } => {
+                | OtpHamtPhysicalEvent::CollisionStart { .. }
+                | OtpHamtPhysicalEvent::CollisionSequenceLeafStart { .. }
+                | OtpHamtPhysicalEvent::CollisionSequenceBranchStart { .. } => {
                     depth += 1;
                     max_depth = max_depth.max(depth);
                 }
                 OtpHamtPhysicalEvent::HeadEnd
                 | OtpHamtPhysicalEvent::BitmapEnd
-                | OtpHamtPhysicalEvent::CollisionEnd => depth -= 1,
+                | OtpHamtPhysicalEvent::CollisionEnd
+                | OtpHamtPhysicalEvent::CollisionSequenceEnd => depth -= 1,
                 OtpHamtPhysicalEvent::Empty | OtpHamtPhysicalEvent::Entry(_) => {}
             }
         }
         assert_eq!(depth, 0);
-        assert_eq!(max_depth, ITER_STACK_CAPACITY);
+        assert_eq!(max_depth, ITER_STACK_CAPACITY + 1);
     }
 
     #[test]
@@ -8727,7 +12725,7 @@ mod tests {
             calls: &identity_calls,
         };
         let mut control = InsertPrepareControl::default();
-        let preparation = prepare_point_insert(
+        let probe = probe_point_insert(
             &map,
             hash(9),
             &3,
@@ -8736,18 +12734,31 @@ mod tests {
             &semantics,
             &mut (),
             &identity,
-            &mut control,
         )
         .unwrap();
         assert!(semantic_calls.get() >= 3);
         assert_eq!(identity_calls.get(), 1);
-        let PointInsertPreparation::Change(change) = preparation else {
+        let PointInsertProbeResult::Change(probe) = probe else {
             panic!("changed value must prepare a replacement");
         };
+        let incoming = Arc::new(Entry {
+            hash: hash(9),
+            key: 3,
+            value: 999,
+        });
+        let change = prepare_point_insert_change::<_, _, Infallible>(
+            &map,
+            hash(9),
+            probe,
+            &incoming,
+            &mut control,
+        )
+        .unwrap();
+        drop(incoming);
         let semantic_calls_before_commit = semantic_calls.get();
         let identity_calls_before_commit = identity_calls.get();
         armed.set(true);
-        let mutation = change.commit(hash(9), 3, 999);
+        let mutation = change.commit();
         assert_eq!(semantic_calls.get(), semantic_calls_before_commit);
         assert_eq!(identity_calls.get(), identity_calls_before_commit);
         assert_eq!(

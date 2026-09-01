@@ -821,16 +821,24 @@ artifact, cache, or lookup capability. Structurally sealed local and external
 Fragment Funs use the same value law in `PersistentMapStore` and copy into the
 private `0x85` resident descriptor. Flat-map and native-record descriptors
 likewise own family metadata plus one ordered resident or immutable child owner:
-alternating map key and value order or record definition order. HAMT
-maps use a detached-only `HamtDescriptor` owning `Arc<PersistentMapStore>`.
-Under `PersistentMapScope`, its keys, values, schedules, and cursors contain
-only portable immediate roots, sealed Fragment roots, opaque direct nested
-Store roots, routing hashes, or stable positions. They never contain an owning
-term, execution word, or process borrow. Node layout, fanout, and routing-hash
-details remain private and reversible. A persistent key and its independently
-replaceable value use independently retireable Fragment backings, manifests,
-or nested Store edges. Retaining a stored key after update cannot pin the
-replaced value graph. Multi-root Fragment
+alternating map key and value order or record definition order. A detached
+`HamtDescriptor` owns an `Arc<PersistentMapStore>`. The term-layer map-update
+kernel can also build an unpublished purpose-private Hybrid descriptor from
+that immutable Store base, a semantic plan, and a resident origin overlay.
+Each overlay token is traced through a separate `ResidentMapOriginDescriptor`
+containing the shallow key and value execution words. Relocation rewrites those
+tokens, and reachability, binary-vheap census, consuming drop, and collection
+deduplicate the overlay and origin graph. No production constructor or final
+BEAM-visible publication uses Hybrid until the remaining map consumers accept
+the composite representation. Under `PersistentMapScope`, detached keys,
+values, schedules, and cursors contain only portable immediate roots, sealed
+Fragment roots, opaque direct nested Store roots, routing hashes, or stable
+positions. They never contain an owning term, execution word, or process
+borrow. Node layout, fanout, and routing-hash details remain private and
+reversible. A persistent key and its independently replaceable value use
+independently retireable Fragment backings, manifests, or nested Store edges.
+Retaining a stored key after update cannot pin the replaced value graph.
+Multi-root Fragment
 storage uses opaque `RootId` values in one move-only `RootGroup` and is allowed
 only within one semantic lifetime unit whose roots retire together. A group
 cannot span backings or split retirement. Sharing across replaceable entries
@@ -853,11 +861,12 @@ whole incoming key and value pair, while old and new values retire
 independently. Removal releases each versioned edge once. Final nested-Store
 retirement uses one safe consuming HAMT worklist, `Arc::into_inner`, and
 contained descendant destructors, so deep last-owner chains do not recurse.
-The owning cursor uses a fixed 17-frame stack and no O(n) entry snapshot.
+The owning cursor uses a fixed 17-frame HAMT route plus a checked 21-frame
+fixed-fanout collision path and no O(n) entry snapshot.
 
 The 64-bit layouts are 24 bytes for `PortableImmediate`, 32 bytes for the
 Fragment capability, 40 bytes for `PersistentRoot`, 88 bytes for a direct-root
-entry, 16 bytes for a child, 48 bytes for the store, and 584 bytes for the
+entry, 16 bytes for a child, 48 bytes for the store, and 968 bytes for the
 owning cursor. The Store includes one representation lineage: retained Flat
 physical ordinals or a zero-allocation dynamic HAMT marker. Store observations
 separate that lineage allocation, HAMT `Arc` edges, the VM-domain edge,
@@ -866,8 +875,8 @@ Fragment requested storage. Transitive observation deduplicates Store,
 physical HAMT allocation, and Fragment identities across nested versions while
 counting independent manifest leases separately. It reports three
 identity-table controls, one borrowed Store-worklist control, their
-capacity-backed payload, and the
-832-byte physical walker separately. Semantic observations record visits,
+capacity-backed payload, and the 2,448-byte physical walker separately.
+Semantic observations record visits,
 mixer work, stack and hash-table peak lengths and capacities, transient nested
 Store edge clones, and the known payload lower bound. Hash-table bucket and
 control allocation, allocator headers, and RSS remain typed unavailable. Fault,
@@ -875,18 +884,19 @@ property, optimized,
 strict-provenance Miri, UI, pinned-OTP vector, and lifecycle evidence cover the
 private precursor.
 
-The private B5 join stores one HAMT `Arc` and one owner-local binary-lease
-generation in an exact 16-byte record. Fresh descriptors start Young, while
-stopped relocation and collection preserve the recorded generation. Build
-validates exact VM provenance, input order, and the Store's fallible neutral
-binary-lease census before candidate publication-revision derivation or any
-raw B5 allocation attempt.
+The private B5 join stores one HAMT Store `Arc`, one semantic-authority edge,
+one resident-origin-overlay edge, and one owner-local binary-lease generation
+in an exact 40-byte record. Fresh descriptors start Young, while stopped
+relocation and collection preserve the recorded generation. Build validates
+exact VM provenance, input order, and the Store's fallible neutral binary-lease
+census before candidate publication-revision derivation or any raw B5
+allocation attempt.
 Qualified projection revalidates owner generation, scope epoch, slot
 generation, kind, record locus, and VM. Raw B5 requested bytes exclude the
 detached store allocation; descriptor observation reports the one known
-48-byte store payload, one `Arc` edge, generation, and neutral lease totals
-separately while leaving the `Arc` header, allocator header, and RSS typed
-unavailable.
+48-byte store payload, generation, the Store and representation-specific
+forest-or-plan and semantic Store edges, plus the Hybrid overlay and origin
+topology. It leaves `Arc` headers, allocator headers, and RSS typed unavailable.
 
 The current closed root universe also admits validated Binary and BitBinary
 windows. Its bit-only semantic view exposes kind, significant length, and

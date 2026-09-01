@@ -33,6 +33,7 @@ mod fragment_copy;
 pub(in crate::execution_word) use fragment_copy::prepare_activated_module_literal_hamt_cohort;
 
 use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 use core::num::NonZeroU64;
@@ -42,9 +43,9 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
-use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Weak};
 
 use erly_symbols::Atom;
 use num_bigint::{BigInt as NumBigInt, Sign as NumBigIntSign};
@@ -96,17 +97,19 @@ use super::super::fragment_lifecycle::{
     arm_fragment_heap_copy_rejection_panic_for_test, arm_fragment_heap_copy_retire_panic_for_test,
     arm_fragment_heap_copy_transfer_panic_for_test,
 };
-use super::super::persistent_map::PersistentMapPairRoot;
+use super::super::persistent_map::{PersistentMapPairRoot, PersistentRoot};
 use super::super::persistent_map_store::{
-    CanonicalBigInt, CanonicalSmall, ExactFiniteFloat, ExactMapKeySemanticSource,
+    CanonicalBigInt, CanonicalSmall, ExactFiniteFloat, ExactMapKeySemanticSource, FixedMapKeyState,
     MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES, PersistentMapCensusScratchReport,
     PersistentMapExternalLeaseObservation, PersistentMapObservation, PersistentMapRejection,
     PersistentMapSnapshotCheckpoint, PersistentMapSnapshotDirection, PersistentMapSnapshotImport,
     PersistentMapSnapshotRole, PersistentMapSnapshotSelection, PersistentMapStore,
-    PersistentNestedStoreEdge, PersistentSemanticForest, PreparedSemanticObject,
-    PreparedSemanticOperation, SemanticBinary, SemanticBinarySource, SemanticCanonicalIdentity,
-    SemanticEquality, SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar,
-    SemanticValue, SemanticWorkspaceScratchBudget, compare_scalars, lexical_atom_map_scalar,
+    PersistentMapUpdateQueryRoute, PersistentNestedStoreEdge, PersistentSemanticForest,
+    PersistentSemanticPlan, PersistentSemanticPlanBindingSession, PreparedSemanticObject,
+    PreparedSemanticOperation, ReachableSemanticBindingFamily, ReachableSemanticBindingNeed,
+    SemanticBinary, SemanticBinarySource, SemanticCanonicalIdentity, SemanticEquality,
+    SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar, SemanticValue, SemanticWork,
+    SemanticWorkspaceScratchBudget, compare_scalars, hash_scalar, lexical_atom_map_scalar,
     lexical_binary_bit_len, lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64,
     lexical_function_arity_argument, lexical_is_tagged_tuple, lexical_otp_utf_sizing_role,
     scalar_equal_with, scalar_rank, semantic_compare_prepared_operation,
@@ -145,6 +148,11 @@ use super::super::{
     LexicalFunctionArityArgument, LexicalTermClass, MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
     MAX_PROCESS_HEAP_WORDS, ObjectKind, ObjectStorageControl, ObjectStorageWord,
     RegionOwnerGeneration, SegmentId, TermScopeEpoch, WordCount, WordOffset,
+};
+use crate::otp_hamt::{
+    Entry as OtpHamtEntry, MapKeyHash64, MapKeyHasher64, OtpHamtAllocationIdentity,
+    OtpHamtConsumingVisitor, OtpHamtError, OtpHamtMap, OtpHamtPhysicalEvent, OtpHamtQueryRoute,
+    OtpHamtTopologyRewriteMemo,
 };
 
 const B5_FORMAT_TAG: u64 = 0b001;
@@ -791,21 +799,354 @@ impl ResidentNativeRecordDescriptor {
     }
 }
 
-/// Detached immutable HAMT owner selected by `persistent-map-store-v1`.
+/// Immutable HAMT owner selected by `persistent-map-store-v1`.
 ///
-/// The raw B5 record owns one strong edge to the already-validated Store and
-/// one edge to its prepublication semantic forest. The forest retains only
-/// the exact immutable Store roots and canonical topology needed by lexical
-/// reads; it never reconstructs a HAMT or owns the RegionSet. Relocation clones
-/// both edges, never the Store value or its HAMT nodes. Fresh descriptors start
-/// Young; stopped relocation and collection preserve the owner-local
-/// binary-lease generation carried by the record.
+/// A detached record owns one strong edge to the already-validated Store and
+/// one edge to its prepublication semantic forest. The forest retains only the
+/// exact immutable Store roots and canonical topology needed by lexical reads;
+/// it never reconstructs a HAMT or owns the RegionSet. A purpose-private
+/// unpublished Hybrid candidate instead owns the immutable Store base, a
+/// semantic plan, and an overlay whose tokens name separately traced
+/// `ResidentMapOriginDescriptor` key and value words in this RegionSet.
+/// Relocation retains the immutable edges and rewrites every resident origin
+/// token through the destination inventory. Fresh descriptors start Young;
+/// stopped relocation and collection preserve the owner-local binary-lease
+/// generation carried by an existing record.
 #[repr(C)]
 struct HamtDescriptor {
     store: Arc<PersistentMapStore>,
-    semantic: Arc<PersistentSemanticForest>,
-    semantic_root: usize,
+    semantic: HamtSemanticAuthority,
+    origins: Arc<ResidentMapOriginOverlay>,
     generation: BinaryLeaseGeneration,
+}
+
+enum HamtSemanticAuthority {
+    Detached {
+        forest: Arc<PersistentSemanticForest>,
+        root: usize,
+    },
+    Hybrid {
+        plan: Arc<PersistentSemanticPlan>,
+    },
+}
+
+impl HamtSemanticAuthority {
+    fn retain_for_relocation(&self) -> Self {
+        match self {
+            Self::Detached { forest, root } => Self::Detached {
+                forest: Arc::clone(forest),
+                root: *root,
+            },
+            Self::Hybrid { plan } => Self::Hybrid {
+                plan: Arc::clone(plan),
+            },
+        }
+    }
+}
+
+/// One process-local key/value pair retained by a resident HAMT overlay.
+///
+/// The private external tokens stored by the HAMT never project as BEAM
+/// values. They select one exact child in this descriptor and carry the slot
+/// generation that qualified the token when the overlay was built. Ordinary
+/// stopped replacement preserves the slot and generation. Collection rebuilds
+/// both the descriptor and every token that names it.
+#[repr(C)]
+struct ResidentMapOriginDescriptor {
+    children: ResidentChildren,
+}
+
+impl ResidentMapOriginDescriptor {
+    const CHILD_COUNT: usize = 2;
+    const KEY_OFFSET: u64 = 1;
+    const VALUE_OFFSET: u64 = 2;
+
+    fn new(children: Box<[ExecutionWord]>) -> Result<Self, DescriptorPayloadRejection> {
+        let descriptor = Self {
+            children: ResidentChildren::new(children),
+        };
+        descriptor.validate()?;
+        Ok(descriptor)
+    }
+
+    fn validate(&self) -> Result<(), DescriptorPayloadRejection> {
+        if self.children.len() != Self::CHILD_COUNT {
+            return Err(DescriptorPayloadRejection::ResidentMapOriginChildCount {
+                observed: self.children.len(),
+            });
+        }
+        Ok(())
+    }
+
+    fn child(&self, offset: u64) -> Option<ExecutionWord> {
+        let index = match offset {
+            Self::KEY_OFFSET => 0,
+            Self::VALUE_OFFSET => 1,
+            _ => return None,
+        };
+        self.children.slots.get(index).copied()
+    }
+}
+
+/// Exact owner-relative token stored in one process-local HAMT overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResidentMapOriginToken {
+    word: ExecutionWord,
+    generation: DescriptorSlotGeneration,
+}
+
+#[derive(Clone, Copy)]
+enum ResidentMapOriginRole {
+    Key,
+    Value,
+}
+
+impl ResidentMapOriginRole {
+    const fn offset(self) -> u64 {
+        match self {
+            Self::Key => ResidentMapOriginDescriptor::KEY_OFFSET,
+            Self::Value => ResidentMapOriginDescriptor::VALUE_OFFSET,
+        }
+    }
+}
+
+/// Persistent process-local overlay for changed HAMT entries.
+///
+/// The detached base Store and this overlay have disjoint key sets. Updating
+/// a base key first prunes it from the Store, then inserts the exact incoming
+/// origin here. This invariant prevents an overlay from retaining superseded
+/// base values or binary leases.
+struct ResidentMapOriginOverlay {
+    map: OtpHamtMap<ResidentMapOriginToken, ResidentMapOriginToken>,
+}
+
+impl ResidentMapOriginOverlay {
+    const fn empty() -> Self {
+        Self {
+            map: OtpHamtMap::new(),
+        }
+    }
+
+    const fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    fn allocation_identities(&self) -> impl Iterator<Item = OtpHamtAllocationIdentity> + '_ {
+        self.map
+            .physical_events()
+            .filter_map(|event| event.allocation_identity())
+    }
+
+    fn entries(
+        &self,
+    ) -> impl Iterator<Item = &OtpHamtEntry<ResidentMapOriginToken, ResidentMapOriginToken>> + '_
+    {
+        self.map.iter()
+    }
+
+    fn observe(&self) -> Result<ResidentMapOriginOverlayObservation, PersistentMapRejection> {
+        let mut observation = ResidentMapOriginOverlayObservation {
+            overlay_arc_edges: 1,
+            known_allocations: 1,
+            known_payload_bytes: size_of::<Self>(),
+            logical_entries: self.len(),
+            arc_header_bytes_unavailable: true,
+            allocator_header_bytes_unavailable: true,
+            ..ResidentMapOriginOverlayObservation::default()
+        };
+        let mut content = MapKeyHasher64::new();
+        self.len().hash(&mut content);
+        for event in self.map.physical_events() {
+            if let Some(identity) = event.allocation_identity() {
+                identity.hash(&mut content);
+            }
+            match event {
+                OtpHamtPhysicalEvent::Empty
+                | OtpHamtPhysicalEvent::HeadEnd
+                | OtpHamtPhysicalEvent::BitmapEnd
+                | OtpHamtPhysicalEvent::CollisionEnd
+                | OtpHamtPhysicalEvent::CollisionSequenceEnd => {}
+                OtpHamtPhysicalEvent::HeadBitmapStart {
+                    bitmap,
+                    child_count,
+                    child_bytes,
+                    node_bytes,
+                    ..
+                } => {
+                    observation.head_allocations = observation
+                        .head_allocations
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    observation.known_allocations = observation
+                        .known_allocations
+                        .checked_add(2)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    observation.known_payload_bytes = observation
+                        .known_payload_bytes
+                        .checked_add(child_bytes)
+                        .and_then(|bytes| bytes.checked_add(node_bytes))
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    bitmap.hash(&mut content);
+                    child_count.hash(&mut content);
+                }
+                OtpHamtPhysicalEvent::HeadArray16Start {
+                    child_count,
+                    child_bytes,
+                    node_bytes,
+                    ..
+                } => {
+                    observation.head_allocations = observation
+                        .head_allocations
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    observation.known_allocations = observation
+                        .known_allocations
+                        .checked_add(2)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    observation.known_payload_bytes = observation
+                        .known_payload_bytes
+                        .checked_add(child_bytes)
+                        .and_then(|bytes| bytes.checked_add(node_bytes))
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    child_count.hash(&mut content);
+                }
+                OtpHamtPhysicalEvent::BitmapStart {
+                    bitmap,
+                    child_count,
+                    child_bytes,
+                    node_bytes,
+                    ..
+                } => {
+                    observation.bitmap_allocations = observation
+                        .bitmap_allocations
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    observation.known_allocations = observation
+                        .known_allocations
+                        .checked_add(2)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    observation.known_payload_bytes = observation
+                        .known_payload_bytes
+                        .checked_add(child_bytes)
+                        .and_then(|bytes| bytes.checked_add(node_bytes))
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    bitmap.hash(&mut content);
+                    child_count.hash(&mut content);
+                }
+                OtpHamtPhysicalEvent::CollisionStart {
+                    hash,
+                    len,
+                    node_bytes,
+                    ..
+                } => {
+                    observation.collision_allocations = observation
+                        .collision_allocations
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    observation.known_allocations = observation
+                        .known_allocations
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    observation.known_payload_bytes = observation
+                        .known_payload_bytes
+                        .checked_add(node_bytes)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    hash.hash(&mut content);
+                    len.hash(&mut content);
+                }
+                OtpHamtPhysicalEvent::CollisionSequenceLeafStart {
+                    entry_count,
+                    entry_bytes,
+                    node_bytes,
+                    ..
+                } => {
+                    observation.collision_sequence_leaf_allocations = observation
+                        .collision_sequence_leaf_allocations
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    observation.known_allocations = observation
+                        .known_allocations
+                        .checked_add(2)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    observation.known_payload_bytes = observation
+                        .known_payload_bytes
+                        .checked_add(node_bytes)
+                        .and_then(|bytes| bytes.checked_add(entry_bytes))
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    entry_count.hash(&mut content);
+                }
+                OtpHamtPhysicalEvent::CollisionSequenceBranchStart {
+                    child_count,
+                    child_bytes,
+                    node_bytes,
+                    ..
+                } => {
+                    observation.collision_sequence_branch_allocations = observation
+                        .collision_sequence_branch_allocations
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    observation.known_allocations = observation
+                        .known_allocations
+                        .checked_add(2)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    observation.known_payload_bytes = observation
+                        .known_payload_bytes
+                        .checked_add(node_bytes)
+                        .and_then(|bytes| bytes.checked_add(child_bytes))
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    child_count.hash(&mut content);
+                }
+                OtpHamtPhysicalEvent::Entry(entry) => {
+                    observation.entry_allocations = observation
+                        .entry_allocations
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    observation.known_allocations = observation
+                        .known_allocations
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    observation.known_payload_bytes = observation
+                        .known_payload_bytes
+                        .checked_add(size_of::<
+                            OtpHamtEntry<ResidentMapOriginToken, ResidentMapOriginToken>,
+                        >())
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    entry.hash().hash(&mut content);
+                    for (role, token) in [entry.key(), entry.value()].into_iter().enumerate() {
+                        role.hash(&mut content);
+                        observation.resident_roots = observation
+                            .resident_roots
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        token.word.raw().hash(&mut content);
+                        token.generation.get().hash(&mut content);
+                    }
+                }
+            }
+        }
+        if observation.entry_allocations != observation.logical_entries {
+            return Err(PersistentMapRejection::InvalidHamtInvariant {
+                message: "resident HAMT overlay entry count differs from logical length",
+            });
+        }
+        observation.content_fingerprint = content.finish();
+        Ok(observation)
+    }
+}
+
+impl Drop for ResidentMapOriginOverlay {
+    fn drop(&mut self) {
+        if self.map.is_empty() {
+            return;
+        }
+        let map = core::mem::take(&mut self.map);
+        let mut visitor = OtpHamtConsumingVisitor::new(map);
+        visitor.drain(|_, _, _| {});
+    }
 }
 
 impl HamtDescriptor {
@@ -813,8 +1154,11 @@ impl HamtDescriptor {
         let semantic = Arc::new(PersistentSemanticForest::from_store(Arc::clone(&store))?);
         Ok(Self {
             store,
-            semantic,
-            semantic_root: 0,
+            semantic: HamtSemanticAuthority::Detached {
+                forest: semantic,
+                root: 0,
+            },
+            origins: Arc::new(ResidentMapOriginOverlay::empty()),
             generation: BinaryLeaseGeneration::Young,
         })
     }
@@ -827,22 +1171,25 @@ impl HamtDescriptor {
         semantic.validate_root(semantic_root)?;
         Ok(Self {
             store,
-            semantic,
-            semantic_root,
+            semantic: HamtSemanticAuthority::Detached {
+                forest: semantic,
+                root: semantic_root,
+            },
+            origins: Arc::new(ResidentMapOriginOverlay::empty()),
             generation: BinaryLeaseGeneration::Young,
         })
     }
 
     fn relocated(
         store: Arc<PersistentMapStore>,
-        semantic: Arc<PersistentSemanticForest>,
-        semantic_root: usize,
+        semantic: HamtSemanticAuthority,
+        origins: Arc<ResidentMapOriginOverlay>,
         generation: BinaryLeaseGeneration,
     ) -> Self {
         Self {
             store,
             semantic,
-            semantic_root,
+            origins,
             generation,
         }
     }
@@ -856,28 +1203,89 @@ impl HamtDescriptor {
             PersistentSemanticForest::from_store(Arc::clone(&store))
                 .expect("a test Store has valid semantic topology"),
         );
-        Self::relocated(store, semantic, 0, generation)
+        Self::relocated(
+            store,
+            HamtSemanticAuthority::Detached {
+                forest: semantic,
+                root: 0,
+            },
+            Arc::new(ResidentMapOriginOverlay::empty()),
+            generation,
+        )
     }
 
     fn validate_vm(&self, marker: &PublicationTargetMarker) -> Result<(), HamtDescriptorRejection> {
-        if marker.belongs_to_vm(self.store.vm_domain()) {
-            Ok(())
-        } else {
-            Err(HamtDescriptorRejection::ForeignVm)
+        if !marker.belongs_to_vm(self.store.vm_domain()) {
+            return Err(HamtDescriptorRejection::ForeignVm);
+        }
+        match (&self.semantic, self.origins.is_empty()) {
+            (HamtSemanticAuthority::Detached { .. }, true)
+            | (HamtSemanticAuthority::Hybrid { .. }, false) => Ok(()),
+            (HamtSemanticAuthority::Detached { .. }, false)
+            | (HamtSemanticAuthority::Hybrid { .. }, true) => {
+                Err(HamtDescriptorRejection::SemanticAuthorityMismatch)
+            }
+        }
+    }
+
+    fn detached_semantic(
+        &self,
+    ) -> Result<(&PersistentSemanticForest, usize), PersistentMapRejection> {
+        match &self.semantic {
+            HamtSemanticAuthority::Detached { forest, root } if self.origins.is_empty() => {
+                Ok((forest, *root))
+            }
+            HamtSemanticAuthority::Detached { .. } | HamtSemanticAuthority::Hybrid { .. } => {
+                Err(PersistentMapRejection::SemanticContract {
+                    message: "hybrid resident HAMT requires composite semantic authority",
+                })
+            }
+        }
+    }
+
+    fn logical_len(&self) -> Result<usize, PersistentMapRejection> {
+        self.store
+            .len()
+            .checked_add(self.origins.len())
+            .ok_or(PersistentMapRejection::CounterOverflow)
+    }
+
+    fn semantic_plan(&self) -> &Arc<PersistentSemanticPlan> {
+        match &self.semantic {
+            HamtSemanticAuthority::Detached { forest, .. } => forest.semantic_plan(),
+            HamtSemanticAuthority::Hybrid { plan } => plan,
         }
     }
 
     fn observe(&self) -> Result<HamtDescriptorObservation, PersistentMapRejection> {
         let census = self.store.external_lease_census()?;
+        let (
+            semantic_forest_arc_edges,
+            semantic_plan_arc_edges,
+            semantic_store_arc_edges,
+            known_semantic_payload_bytes,
+        ) = match &self.semantic {
+            HamtSemanticAuthority::Detached { forest, .. } => (
+                1,
+                0,
+                forest.retained_store_arc_edges(),
+                forest.retained_known_payload_bytes(),
+            ),
+            HamtSemanticAuthority::Hybrid { plan } => {
+                (0, 1, 0, plan.observation().retained_known_payload_bytes)
+            }
+        };
         Ok(HamtDescriptorObservation {
             descriptor_record_bytes: size_of::<Self>(),
             binary_lease_generation: self.generation,
             store_arc_edges: 1,
-            semantic_forest_arc_edges: 1,
-            semantic_store_arc_edges: self.semantic.retained_store_arc_edges(),
+            semantic_forest_arc_edges,
+            semantic_plan_arc_edges,
+            semantic_store_arc_edges,
             store_allocations: 1,
             known_store_payload_bytes: size_of::<PersistentMapStore>(),
-            known_semantic_payload_bytes: self.semantic.retained_known_payload_bytes(),
+            known_semantic_payload_bytes,
+            origins: self.origins.observe()?,
             arc_header_bytes_unavailable: true,
             allocator_header_bytes_unavailable: true,
             rss_unavailable: true,
@@ -891,6 +1299,7 @@ impl HamtDescriptor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HamtDescriptorRejection {
     ForeignVm,
+    SemanticAuthorityMismatch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -899,16 +1308,36 @@ struct HamtDescriptorObservation {
     binary_lease_generation: BinaryLeaseGeneration,
     store_arc_edges: usize,
     semantic_forest_arc_edges: usize,
+    semantic_plan_arc_edges: usize,
     semantic_store_arc_edges: usize,
     store_allocations: usize,
     known_store_payload_bytes: usize,
     known_semantic_payload_bytes: usize,
+    origins: ResidentMapOriginOverlayObservation,
     arc_header_bytes_unavailable: bool,
     allocator_header_bytes_unavailable: bool,
     rss_unavailable: bool,
     store: PersistentMapObservation,
     binary_leases: PersistentMapExternalLeaseObservation,
     binary_lease_census_scratch: PersistentMapCensusScratchReport,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ResidentMapOriginOverlayObservation {
+    overlay_arc_edges: usize,
+    logical_entries: usize,
+    head_allocations: usize,
+    bitmap_allocations: usize,
+    collision_allocations: usize,
+    collision_sequence_leaf_allocations: usize,
+    collision_sequence_branch_allocations: usize,
+    entry_allocations: usize,
+    known_allocations: usize,
+    known_payload_bytes: usize,
+    resident_roots: usize,
+    content_fingerprint: u64,
+    arc_header_bytes_unavailable: bool,
+    allocator_header_bytes_unavailable: bool,
 }
 
 /// Preparation-only carrier for separately typed resident records.
@@ -925,6 +1354,7 @@ enum ResidentDescriptorInput {
     Pid(ResidentPidDescriptor),
     Fun(ResidentFunDescriptor),
     FlatMap(ResidentFlatMapDescriptor),
+    MapOrigin(ResidentMapOriginDescriptor),
     BinaryLease(ResidentBinaryLeaseDescriptor),
     MatchContext(ResidentMatchContextDescriptor),
     NativeRecord(ResidentNativeRecordDescriptor),
@@ -942,6 +1372,7 @@ impl ResidentDescriptorInput {
             Self::Pid(_) => DescriptorRecordKind::ResidentPid,
             Self::Fun(_) => DescriptorRecordKind::ResidentFun,
             Self::FlatMap(_) => DescriptorRecordKind::ResidentFlatMap,
+            Self::MapOrigin(_) => DescriptorRecordKind::ResidentMapOrigin,
             Self::BinaryLease(_) => DescriptorRecordKind::ResidentBinaryLease,
             Self::MatchContext(_) => DescriptorRecordKind::ResidentMatchContext,
             Self::NativeRecord(_) => DescriptorRecordKind::ResidentNativeRecord,
@@ -967,12 +1398,13 @@ enum DescriptorRecordKind {
     ResidentFlatMap = 0x8a,
     HamtMap = 0x8b,
     ResidentBinaryLease = 0x8c,
+    ResidentMapOrigin = 0x8d,
     ResidentMatchContext = 0x8e,
     ResidentNativeRecord = 0x8f,
 }
 
 impl DescriptorRecordKind {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::ResidentBigInt,
         Self::ResidentFloat,
         Self::ResidentRef,
@@ -984,6 +1416,7 @@ impl DescriptorRecordKind {
         Self::ResidentFlatMap,
         Self::HamtMap,
         Self::ResidentBinaryLease,
+        Self::ResidentMapOrigin,
         Self::ResidentMatchContext,
         Self::ResidentNativeRecord,
     ];
@@ -1012,6 +1445,7 @@ impl DescriptorRecordKind {
             Self::ResidentFlatMap => Layout::new::<ResidentFlatMapDescriptor>(),
             Self::HamtMap => Layout::new::<HamtDescriptor>(),
             Self::ResidentBinaryLease => Layout::new::<ResidentBinaryLeaseDescriptor>(),
+            Self::ResidentMapOrigin => Layout::new::<ResidentMapOriginDescriptor>(),
             Self::ResidentMatchContext => Layout::new::<ResidentMatchContextDescriptor>(),
             Self::ResidentNativeRecord => Layout::new::<ResidentNativeRecordDescriptor>(),
         }
@@ -1151,6 +1585,7 @@ impl PackedDescriptorRecordLocator {
             0x8a => DescriptorRecordKind::ResidentFlatMap,
             0x8b => DescriptorRecordKind::HamtMap,
             0x8c => DescriptorRecordKind::ResidentBinaryLease,
+            0x8d => DescriptorRecordKind::ResidentMapOrigin,
             0x8e => DescriptorRecordKind::ResidentMatchContext,
             0x8f => DescriptorRecordKind::ResidentNativeRecord,
             _ => unreachable!("a published B5 slot retains its validated record kind"),
@@ -1212,7 +1647,8 @@ const _: () = {
     assert!(align_of::<ResidentResourceDescriptor>() == 8);
     assert!(size_of::<ResidentPidDescriptor>() == 24);
     assert!(size_of::<ResidentFlatMapDescriptor>() == 32);
-    assert!(size_of::<HamtDescriptor>() == 32);
+    assert!(size_of::<HamtDescriptor>() == 40);
+    assert!(size_of::<ResidentMapOriginDescriptor>() == 16);
     assert!(align_of::<HamtDescriptor>() == 8);
     assert!(size_of::<ResidentBinaryLeaseDescriptor>() == 48);
     assert!(size_of::<ResidentMatchContextDescriptor>() == 24);
@@ -1334,6 +1770,9 @@ const fn assert_published_storage_is_send(kind: DescriptorRecordKind) {
         DescriptorRecordKind::ResidentPid => assert_send::<ResidentPidDescriptor>(),
         DescriptorRecordKind::ResidentFlatMap => assert_send::<ResidentFlatMapDescriptor>(),
         DescriptorRecordKind::HamtMap => assert_send::<HamtDescriptor>(),
+        DescriptorRecordKind::ResidentMapOrigin => {
+            assert_send::<ResidentMapOriginDescriptor>();
+        }
         DescriptorRecordKind::ResidentBinaryLease => {
             assert_send::<ResidentBinaryLeaseDescriptor>();
         }
@@ -1401,6 +1840,17 @@ struct B5CollectionFailure {
     owner: RegionSetOwner,
     roots: Box<[ExecutionWord]>,
     rejection: B5RelocationRejection,
+}
+
+enum PreparedRegionSetMapUpdatePoint {
+    NoOp,
+    Changed {
+        candidate: RegionSetOwner,
+        rewritten_roots: Box<[ExecutionWord]>,
+        result_root_ordinal: usize,
+        binary_vheap: B5BinaryVHeapScan,
+        retirement: B5RetirementPlan,
+    },
 }
 
 /// Production-facing summary of one stopped RegionSet compaction.
@@ -2567,8 +3017,10 @@ pub struct PreparedLexicalSemanticWorkspace {
     >,
     hash_tasks: Vec<PreparedLexicalSemanticHashTask>,
     hash_seen: HashMap<PreparedLexicalSemanticObjectLocus, PreparedLexicalSemanticHashVisit>,
+    hash_returned: Option<u64>,
     scalar_cursor: Option<PreparedLexicalSemanticScalarCursor>,
     pending_pair_capacity: Option<(usize, usize)>,
+    pending_hash_capacity: Option<(usize, usize)>,
     get_map_elements: Option<PreparedGetMapElementsSelectionState>,
 }
 
@@ -2603,6 +3055,568 @@ pub struct PreparedGetMapElementsSelectionBatch {
     identity: RegionRootScanIdentity,
     qualification: Arc<()>,
     values: Box<[PreparedGetMapElementsValueSelection]>,
+}
+
+/// Publication-bound semantic plan retained for one selected map update.
+///
+/// The receipt owns only the payload-owner-free plan and weak immutable Store
+/// identity. It exposes neither the source word nor any Store, Fragment,
+/// descriptor, origin overlay, or candidate root. The current inventoried
+/// source is revalidated on every use, so collection may rewrite the source
+/// word and overlay allocation without invalidating charged logical progress.
+#[doc(hidden)]
+pub struct PreparedMapUpdateSemanticPlanReceipt {
+    update_generation: u64,
+    source_role: usize,
+    plan: Arc<PersistentSemanticPlan>,
+    source_store: Weak<PersistentMapStore>,
+}
+
+/// Physical source family selected for one resident map update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum PreparedMapUpdateSourceKind {
+    NonMap,
+    Flat,
+    Hamt,
+}
+
+/// Exact overlay-first collision counts for one current HAMT route.
+///
+/// The report contains no Store, descriptor, token, or topology authority.
+/// It is valid only for the revalidated semantic receipt and current source
+/// passed to the call that produced it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct PreparedMapUpdateCandidateRouteReport {
+    overlay_candidates: usize,
+    base_candidates: usize,
+}
+
+impl PreparedMapUpdateCandidateRouteReport {
+    #[must_use]
+    pub const fn overlay_candidates(self) -> usize {
+        self.overlay_candidates
+    }
+
+    #[must_use]
+    pub const fn base_candidates(self) -> usize {
+        self.base_candidates
+    }
+
+    pub fn total_candidates(self) -> Option<usize> {
+        self.overlay_candidates.checked_add(self.base_candidates)
+    }
+}
+
+/// Source-free logical route for one postvalidation point mutation.
+///
+/// Candidate ordinals and the missing-key insertion position are qualified
+/// only by the route counts and depths retained beside the receipt. The
+/// stopped installer rebuilds those routes from the current inventoried map
+/// and creates every physical path copy before publishing one owner swap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum PreparedMapUpdatePointRoute {
+    Overlay { candidate: usize },
+    Base { candidate: usize, insertion: usize },
+    Missing { insertion: usize },
+}
+
+/// Logical current-result witness for one selected map-update point.
+///
+/// This value contains no execution word, descriptor reference, Store,
+/// origin token, query route, or prepared HAMT topology. It may cross a
+/// scheduler yield because the complete stopped installer rederives every
+/// physical authority from the inventoried root ordinals.
+#[derive(Debug, PartialEq, Eq)]
+#[doc(hidden)]
+#[must_use = "a prepared map-update point must install or retire"]
+pub struct PreparedMapUpdatePointReceipt {
+    update_generation: u64,
+    current_map_role: usize,
+    key_role: usize,
+    value_role: usize,
+    hash: MapKeyHash64,
+    route: PreparedMapUpdatePointRoute,
+    base_candidate_count: usize,
+    base_depth: usize,
+    overlay_candidate_count: usize,
+    overlay_depth: usize,
+}
+
+/// Why one stopped map-update point could not publish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RegionSetMapUpdatePointRejection {
+    Allocation,
+    CounterOverflow,
+    TermDomain,
+    RootOrdinal,
+    SourceChanged,
+    RouteChanged,
+    InvalidPoint,
+    OwnerStorage,
+}
+
+/// Exact failure payload for one unpublished point transaction.
+#[doc(hidden)]
+pub struct RegionSetMapUpdatePointFailure {
+    pub receipt: PreparedMapUpdatePointReceipt,
+    pub existing_roots: Box<[ExecutionWord]>,
+    pub rejection: RegionSetMapUpdatePointRejection,
+}
+
+impl core::fmt::Debug for RegionSetMapUpdatePointFailure {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("RegionSetMapUpdatePointFailure")
+            .field("receipt", &self.receipt)
+            .field("root_count", &self.existing_roots.len())
+            .field("rejection", &self.rejection)
+            .finish()
+    }
+}
+
+/// One allocation-complete point result retained only by its holder.
+///
+/// The enum makes the postcommit root and binary-accounting shape impossible
+/// to mix. A stopped caller can therefore publish every returned field without
+/// another fallible validation after the owner swap.
+#[doc(hidden)]
+pub enum RegionSetMapUpdatePointCommit {
+    NoOp {
+        rewritten_existing_roots: Box<[ExecutionWord]>,
+        result_root_ordinal: usize,
+    },
+    Changed {
+        rewritten_existing_roots: Box<[ExecutionWord]>,
+        result_root_ordinal: usize,
+        replacement_young_binary_words: usize,
+        replacement_old_binary_words: usize,
+        retirement_incident: bool,
+    },
+}
+
+/// Opaque retained authority for one current map-update collision candidate.
+///
+/// Only logical route metadata and sparse owner bindings persist. The exact
+/// Store and resident-origin overlay routes are reborrowed for each bounded
+/// call and never enter this workspace. The scheduler may retain this value in
+/// the map-update holder across a collection after the rewritten source,
+/// immutable plan and Store, and logical routes requalify exactly. It clears
+/// on a changed logical route or candidate and before terminal retirement.
+#[doc(hidden)]
+pub struct PreparedMapUpdateCandidateSemanticWorkspace {
+    receipt_update_generation: Option<u64>,
+    receipt_source_role: Option<usize>,
+    receipt_plan: Weak<PersistentSemanticPlan>,
+    receipt_store: Weak<PersistentMapStore>,
+    route_hash: Option<MapKeyHash64>,
+    route_base_candidate_count: Option<usize>,
+    route_base_depth: Option<usize>,
+    route_overlay_candidate_count: Option<usize>,
+    route_overlay_depth: Option<usize>,
+    candidate: Option<usize>,
+    pending_resident_root: Option<PreparedMapUpdateResidentSemanticRootNeed>,
+    pending_root_binding: Option<ReachableSemanticBindingFamily>,
+    pending_binding_need: Option<ReachableSemanticBindingNeed>,
+    bindings: PersistentSemanticPlanBindingSession,
+    semantic: PreparedLexicalSemanticWorkspace,
+}
+
+/// The exact sparse owner family whose source-free capacity must grow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum PreparedMapUpdateSemanticBindingCapacity {
+    Fragment,
+    NestedStore,
+}
+
+/// Progress from one exact candidate-key comparison.
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub enum PreparedMapUpdateCandidateSemanticProgress {
+    Pending {
+        work_charged: usize,
+    },
+    NeedPairCapacity {
+        work_charged: usize,
+        required_tasks: usize,
+        required_seen: usize,
+    },
+    NeedBindingCapacity {
+        work_charged: usize,
+        family: PreparedMapUpdateSemanticBindingCapacity,
+    },
+    NeedResidentSemanticRoot {
+        work_charged: usize,
+        need: PreparedMapUpdateResidentSemanticRootNeed,
+    },
+    Ready {
+        work_charged: usize,
+        equal: bool,
+    },
+}
+
+/// Owner-free logical receipt for one resident overlay candidate key.
+///
+/// The receipt contains no execution word, descriptor reference, origin
+/// token, Store owner, or RegionSet owner. It may cross a collection because
+/// fulfillment rederives the exact current overlay route from the inventoried
+/// source root before publishing a child into an inventoried placeholder.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct PreparedMapUpdateResidentSemanticRootNeed {
+    update_generation: u64,
+    source_role: usize,
+    locus: PreparedMapUpdateResidentSemanticRootLocus,
+}
+
+#[derive(Clone)]
+enum PreparedMapUpdateResidentSemanticRootLocus {
+    OverlayCandidate {
+        hash: MapKeyHash64,
+        candidate: usize,
+        base_candidate_count: usize,
+        base_depth: usize,
+        overlay_candidate_count: usize,
+        overlay_depth: usize,
+        plan: Weak<PersistentSemanticPlan>,
+        store: Weak<PersistentMapStore>,
+    },
+}
+
+impl core::fmt::Debug for PreparedMapUpdateResidentSemanticRootNeed {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("PreparedMapUpdateResidentSemanticRootNeed")
+            .field("update_generation", &self.update_generation)
+            .field("source_role", &self.source_role)
+            .field(
+                "locus",
+                &match self.locus {
+                    PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate {
+                        candidate,
+                        ..
+                    } => ("overlay", candidate),
+                },
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedMapUpdateResidentSemanticRootNeed {
+    fn matches(&self, other: &Self) -> bool {
+        self.update_generation == other.update_generation
+            && self.source_role == other.source_role
+            && match (&self.locus, &other.locus) {
+                (
+                    PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate {
+                        hash: left_hash,
+                        candidate: left_candidate,
+                        base_candidate_count: left_base_count,
+                        base_depth: left_base_depth,
+                        overlay_candidate_count: left_overlay_count,
+                        overlay_depth: left_overlay_depth,
+                        plan: left_plan,
+                        store: left_store,
+                    },
+                    PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate {
+                        hash: right_hash,
+                        candidate: right_candidate,
+                        base_candidate_count: right_base_count,
+                        base_depth: right_base_depth,
+                        overlay_candidate_count: right_overlay_count,
+                        overlay_depth: right_overlay_depth,
+                        plan: right_plan,
+                        store: right_store,
+                    },
+                ) => {
+                    left_hash == right_hash
+                        && left_candidate == right_candidate
+                        && left_base_count == right_base_count
+                        && left_base_depth == right_base_depth
+                        && left_overlay_count == right_overlay_count
+                        && left_overlay_depth == right_overlay_depth
+                        && left_plan.ptr_eq(right_plan)
+                        && left_store.ptr_eq(right_store)
+                }
+            }
+    }
+}
+
+/// Terminal candidate-semantic rejection with already charged work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct PreparedMapUpdateCandidateSemanticFailure {
+    pub rejection: PreparedMapUpdateCandidateSemanticRejection,
+    pub work_charged: usize,
+}
+
+/// Why one exact map-update candidate comparison could not continue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum PreparedMapUpdateCandidateSemanticRejection {
+    Plan(PreparedMapUpdateSemanticPlanRejection),
+    Semantic(PreparedLexicalSemanticWorkspaceRejection),
+}
+
+impl PreparedMapUpdateCandidateSemanticWorkspace {
+    /// Create empty candidate semantic authority without allocating.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            receipt_update_generation: None,
+            receipt_source_role: None,
+            receipt_plan: Weak::new(),
+            receipt_store: Weak::new(),
+            route_hash: None,
+            route_base_candidate_count: None,
+            route_base_depth: None,
+            route_overlay_candidate_count: None,
+            route_overlay_depth: None,
+            candidate: None,
+            pending_resident_root: None,
+            pending_root_binding: None,
+            pending_binding_need: None,
+            bindings: PersistentSemanticPlanBindingSession::new(),
+            semantic: PreparedLexicalSemanticWorkspace::new(),
+        }
+    }
+
+    /// Drop every logical route receipt and strong semantic owner.
+    pub fn clear(&mut self) {
+        self.receipt_update_generation = None;
+        self.receipt_source_role = None;
+        self.receipt_plan = Weak::new();
+        self.receipt_store = Weak::new();
+        self.route_hash = None;
+        self.route_base_candidate_count = None;
+        self.route_base_depth = None;
+        self.route_overlay_candidate_count = None;
+        self.route_overlay_depth = None;
+        self.candidate = None;
+        self.pending_resident_root = None;
+        self.pending_root_binding = None;
+        self.pending_binding_need = None;
+        self.bindings.clear();
+        self.semantic.clear();
+    }
+
+    /// Report whether no candidate route, binding, or semantic task remains.
+    #[must_use]
+    pub fn is_clear(&self) -> bool {
+        self.receipt_update_generation.is_none()
+            && self.receipt_source_role.is_none()
+            && self.receipt_plan.strong_count() == 0
+            && self.receipt_store.strong_count() == 0
+            && self.route_hash.is_none()
+            && self.route_base_candidate_count.is_none()
+            && self.route_base_depth.is_none()
+            && self.route_overlay_candidate_count.is_none()
+            && self.route_overlay_depth.is_none()
+            && self.candidate.is_none()
+            && self.pending_resident_root.is_none()
+            && self.pending_root_binding.is_none()
+            && self.pending_binding_need.is_none()
+            && self.bindings.is_empty()
+            && self.semantic.is_clear()
+    }
+
+    fn clear_candidate_state(&mut self) {
+        self.candidate = None;
+        self.pending_resident_root = None;
+        self.pending_root_binding = None;
+        self.pending_binding_need = None;
+        self.bindings.clear();
+        self.semantic.clear();
+    }
+
+    /// Reserve only the exact owner family named by the unchanged need.
+    pub fn try_reserve_pending_binding_capacity(
+        &mut self,
+    ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        match (self.pending_root_binding, self.pending_binding_need) {
+            (Some(family), None) => self
+                .bindings
+                .try_reserve_family(family)
+                .map_err(map_map_update_plan_rejection),
+            (None, Some(need)) => self
+                .bindings
+                .try_reserve_for_need(need)
+                .map_err(map_map_update_plan_rejection),
+            (None, None) | (Some(_), Some(_)) => {
+                Err(PreparedMapUpdateSemanticPlanRejection::Candidate)
+            }
+        }
+    }
+
+    /// Reserve the exact pair-task high water requested by the unchanged task.
+    pub fn try_reserve_pending_pair_capacity(
+        &mut self,
+    ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        self.semantic
+            .try_reserve_pending_pair_capacity()
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)
+    }
+
+    #[cfg(test)]
+    fn retained_state_for_test(&self) -> (bool, Option<usize>, usize) {
+        (
+            self.route_base_candidate_count.is_some()
+                || self.route_overlay_candidate_count.is_some(),
+            self.candidate,
+            self.bindings.bound_owner_count(),
+        )
+    }
+}
+
+impl Default for PreparedMapUpdateCandidateSemanticWorkspace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Rejection from admitting or revalidating one selected map-update plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum PreparedMapUpdateSemanticPlanRejection {
+    /// The scheduler lease belongs to another term domain.
+    TermDomain(TermDomainClockRejection),
+    /// The source is not a current resident HAMT root.
+    MapRoot,
+    /// The RegionSet publication or exact source word changed.
+    SourceChanged,
+    /// The retained update generation or source role changed.
+    RoleMismatch,
+    /// The resident HAMT no longer carries the exact retained plan.
+    PlanIdentityMismatch,
+    /// The selected hash route or collision candidate is malformed or absent.
+    Candidate,
+    /// Source-free binding scratch could not grow.
+    Allocation,
+    /// A plan binding no longer names the current rooted candidate owner.
+    BindingExpired,
+}
+
+fn map_map_update_plan_rejection(
+    rejection: PersistentMapRejection,
+) -> PreparedMapUpdateSemanticPlanRejection {
+    match rejection {
+        PersistentMapRejection::SemanticPlanSourceChanged => {
+            PreparedMapUpdateSemanticPlanRejection::SourceChanged
+        }
+        PersistentMapRejection::SemanticPlanRoleMismatch => {
+            PreparedMapUpdateSemanticPlanRejection::RoleMismatch
+        }
+        PersistentMapRejection::SemanticPlanIdentityMismatch => {
+            PreparedMapUpdateSemanticPlanRejection::PlanIdentityMismatch
+        }
+        PersistentMapRejection::SemanticPlanBindingExpired => {
+            PreparedMapUpdateSemanticPlanRejection::BindingExpired
+        }
+        PersistentMapRejection::Storage { .. }
+        | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
+            PreparedMapUpdateSemanticPlanRejection::Allocation
+        }
+        _ => PreparedMapUpdateSemanticPlanRejection::Candidate,
+    }
+}
+
+fn map_overlay_query_rejection(
+    rejection: OtpHamtError<core::convert::Infallible>,
+) -> PersistentMapRejection {
+    match rejection {
+        OtpHamtError::Semantic(never) => match never {},
+        OtpHamtError::Storage(stage) => PersistentMapRejection::Storage { stage },
+        OtpHamtError::SemanticContract(message) | OtpHamtError::Invariant(message) => {
+            PersistentMapRejection::InvalidHamtInvariant { message }
+        }
+        OtpHamtError::DuplicateKey => PersistentMapRejection::DuplicateKey,
+        OtpHamtError::MissingKey => PersistentMapRejection::MissingKey,
+    }
+}
+
+fn map_map_update_point_persistent_rejection(
+    rejection: PersistentMapRejection,
+) -> RegionSetMapUpdatePointRejection {
+    match rejection {
+        PersistentMapRejection::Storage { .. }
+        | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
+            RegionSetMapUpdatePointRejection::Allocation
+        }
+        PersistentMapRejection::CounterOverflow => {
+            RegionSetMapUpdatePointRejection::CounterOverflow
+        }
+        PersistentMapRejection::MissingKey | PersistentMapRejection::DuplicateKey => {
+            RegionSetMapUpdatePointRejection::InvalidPoint
+        }
+        _ => RegionSetMapUpdatePointRejection::OwnerStorage,
+    }
+}
+
+fn map_map_update_point_build_rejection(
+    rejection: B5BuildRejection,
+) -> RegionSetMapUpdatePointRejection {
+    match rejection {
+        B5BuildRejection::AllocationFailure => RegionSetMapUpdatePointRejection::Allocation,
+        B5BuildRejection::TermDomain(_) => RegionSetMapUpdatePointRejection::TermDomain,
+        B5BuildRejection::PersistentMapStore { error, .. } => {
+            map_map_update_point_persistent_rejection(error)
+        }
+        _ => RegionSetMapUpdatePointRejection::OwnerStorage,
+    }
+}
+
+fn map_map_update_point_relocation_rejection(
+    rejection: B5RelocationRejection,
+) -> RegionSetMapUpdatePointRejection {
+    match rejection {
+        B5RelocationRejection::Build(rejection) => map_map_update_point_build_rejection(rejection),
+        B5RelocationRejection::TraversalAllocationFailure
+        | B5RelocationRejection::RootAllocationFailure
+        | B5RelocationRejection::DescriptorAllocationFailure { .. } => {
+            RegionSetMapUpdatePointRejection::Allocation
+        }
+        B5RelocationRejection::BinaryVHeapAccountingOverflow { .. } => {
+            RegionSetMapUpdatePointRejection::CounterOverflow
+        }
+        B5RelocationRejection::PersistentMap(rejection) => {
+            map_map_update_point_persistent_rejection(rejection)
+        }
+        B5RelocationRejection::Source(_)
+        | B5RelocationRejection::InvalidExecutionWord { .. }
+        | B5RelocationRejection::DirectOutsideOwner { .. }
+        | B5RelocationRejection::DirectNotExactStart { .. }
+        | B5RelocationRejection::DirectShapeMismatch { .. }
+        | B5RelocationRejection::ExternalSlotOutOfBounds { .. }
+        | B5RelocationRejection::ExternalOffsetNotRoot { .. }
+        | B5RelocationRejection::ExternalShapeMismatch { .. } => {
+            RegionSetMapUpdatePointRejection::SourceChanged
+        }
+        _ => RegionSetMapUpdatePointRejection::OwnerStorage,
+    }
+}
+
+fn map_update_same_portable_word(word: ExecutionWord, root: &PersistentRoot) -> bool {
+    let Some(stored) = root.as_inline() else {
+        return false;
+    };
+    match word.decode() {
+        Ok(DecodedExecutionWord::Small(value)) => stored.as_small() == Some(value),
+        Ok(DecodedExecutionWord::Atom(index)) => stored.as_atom().is_some_and(|atom| {
+            crate::atom_registry::resolve(index)
+                .is_some_and(|entry| entry.atom_index().atom().as_str() == atom.as_str())
+        }),
+        Ok(DecodedExecutionWord::Nil) => stored.is_nil(),
+        Ok(
+            DecodedExecutionWord::Direct(_)
+            | DecodedExecutionWord::External(_)
+            | DecodedExecutionWord::NonValue,
+        )
+        | Err(_) => false,
+    }
 }
 
 impl PreparedGetMapElementsSelectionBatch {
@@ -2659,6 +3673,12 @@ pub enum PreparedLexicalSemanticPurpose {
     MapMembership,
     /// Exact key selection plus retained values for GetMapElements.
     GetMapElements,
+    /// OTP loader ordering for one map-update key pair.
+    ///
+    /// Only a direct root Atom/Atom pair uses runtime registry ordinals. Every
+    /// fallback descendant uses ordinary exact ordering, with nested Flat maps
+    /// traversed through their purpose-only virtual loader schedule.
+    LoaderMapKeyOrder,
 }
 
 /// A completed operand-local semantic operation.
@@ -2671,8 +3691,12 @@ pub enum PreparedLexicalSemanticResult {
     Ordering(core::cmp::Ordering),
     /// Exact semantic hash.
     Hash(u64),
-    /// Whether one exact key occurs in the selected persistent map.
-    Membership(bool),
+    /// Exact physical pair ordinal selected by map membership.
+    ///
+    /// `None` means the key is absent. The ordinal is qualified only by the
+    /// source identity retained by the completed operation and must be
+    /// rederived when a later map version becomes the mutation source.
+    Membership(Option<usize>),
 }
 
 /// One call-local operand re-resolved from an upper retained holder.
@@ -2682,6 +3706,7 @@ pub enum PreparedLexicalSemanticResult {
 /// Activated values remain behind their nonescaping term view. Neither arm is
 /// stored in [`PreparedLexicalSemanticWorkspace`].
 #[doc(hidden)]
+#[derive(Clone, Copy)]
 pub enum PreparedLexicalSemanticOperandRef<'operand> {
     /// One current process-holder word.
     Resident(ExecutionWord),
@@ -2756,6 +3781,7 @@ pub struct PreparedLexicalSemanticWorkspaceFailure {
 enum PreparedLexicalSemanticObjectLocus {
     Resident(LiveSemanticObject),
     Activated(PreparedSemanticObject),
+    Candidate(PreparedSemanticObject),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2809,6 +3835,7 @@ enum PreparedLexicalSemanticRelation {
     EquivalentEquality,
     TotalOrder,
     ArithmeticOrder,
+    LoaderMapKeyOrder,
 }
 
 impl PreparedLexicalSemanticRelation {
@@ -2816,18 +3843,22 @@ impl PreparedLexicalSemanticRelation {
         match self {
             Self::ExactEquality => Some(SemanticEquality::Exact),
             Self::EquivalentEquality => Some(SemanticEquality::Equivalent),
-            Self::TotalOrder | Self::ArithmeticOrder => None,
+            Self::TotalOrder | Self::ArithmeticOrder | Self::LoaderMapKeyOrder => None,
         }
     }
 
     const fn orders(self) -> bool {
-        matches!(self, Self::TotalOrder | Self::ArithmeticOrder)
+        matches!(
+            self,
+            Self::TotalOrder | Self::ArithmeticOrder | Self::LoaderMapKeyOrder
+        )
     }
 
     const fn exact_child(self) -> Self {
         match self {
             Self::ExactEquality | Self::EquivalentEquality => Self::ExactEquality,
             Self::TotalOrder | Self::ArithmeticOrder => Self::TotalOrder,
+            Self::LoaderMapKeyOrder => Self::LoaderMapKeyOrder,
         }
     }
 }
@@ -2835,10 +3866,31 @@ impl PreparedLexicalSemanticRelation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreparedLexicalSemanticHashTask {
     Value(PreparedLexicalSemanticValueLocus),
-    Finish {
+    Object {
         object: PreparedLexicalSemanticObjectLocus,
-        state: u64,
+        header: PreparedLexicalSemanticHashHeader,
+        arity: usize,
+        next: usize,
+        state: PreparedLexicalSemanticObjectHashState,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreparedLexicalSemanticObjectHashState {
+    Linear((u64, u64)),
+    Map {
+        unordered: u64,
+        pending_key: Option<u64>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreparedLexicalSemanticHashHeader {
+    Fun(u64),
+    Tuple,
+    NativeRecord(u64),
+    Cons,
+    Map(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2869,7 +3921,7 @@ enum PreparedLexicalSemanticScalarCursor {
     Hash {
         value: PreparedLexicalSemanticValueLocus,
         offset: u64,
-        state: u64,
+        state: (u64, u64),
     },
     HeaderPair {
         left: PreparedLexicalSemanticObjectLocus,
@@ -2882,7 +3934,7 @@ enum PreparedLexicalSemanticScalarCursor {
         object: PreparedLexicalSemanticObjectLocus,
         field: usize,
         offset: u64,
-        state: u64,
+        state: (u64, u64),
     },
 }
 
@@ -2899,8 +3951,10 @@ impl PreparedLexicalSemanticWorkspace {
             pair_seen: HashMap::new(),
             hash_tasks: Vec::new(),
             hash_seen: HashMap::new(),
+            hash_returned: None,
             scalar_cursor: None,
             pending_pair_capacity: None,
+            pending_hash_capacity: None,
             get_map_elements: None,
         }
     }
@@ -2913,8 +3967,44 @@ impl PreparedLexicalSemanticWorkspace {
         self.pair_seen.clear();
         self.hash_tasks.clear();
         self.hash_seen.clear();
+        self.hash_returned = None;
         self.scalar_cursor = None;
         self.pending_pair_capacity = None;
+        self.pending_hash_capacity = None;
+    }
+
+    /// Report whether no operation-local semantic work remains.
+    #[must_use]
+    pub fn is_clear(&self) -> bool {
+        self.operation.is_none()
+            && self.map_membership.is_none()
+            && self.pair_tasks.is_empty()
+            && self.pair_seen.is_empty()
+            && self.hash_tasks.is_empty()
+            && self.hash_seen.is_empty()
+            && self.hash_returned.is_none()
+            && self.scalar_cursor.is_none()
+            && self.pending_pair_capacity.is_none()
+            && self.pending_hash_capacity.is_none()
+            && self.get_map_elements.is_none()
+    }
+
+    fn pending_candidate_child(&self) -> Option<(PreparedSemanticObject, usize)> {
+        let locus = match self.scalar_cursor {
+            Some(PreparedLexicalSemanticScalarCursor::Pair { right, .. }) => Some(right),
+            _ => match self.pair_tasks.last().copied() {
+                Some(PreparedLexicalSemanticPairTask::Values { right, .. }) => Some(right),
+                _ => None,
+            },
+        }?;
+        let PreparedLexicalSemanticValueLocus::Child {
+            object: PreparedLexicalSemanticObjectLocus::Candidate(object),
+            index,
+        } = locus
+        else {
+            return None;
+        };
+        Some((object, index))
     }
 
     /// Grow pair scratch after the lexical source read has ended.
@@ -2955,6 +4045,43 @@ impl PreparedLexicalSemanticWorkspace {
         };
         self.try_reserve_pair_capacity(required_tasks, required_seen)?;
         self.pending_pair_capacity = None;
+        Ok(())
+    }
+
+    /// Grow exact-hash scratch after the lexical source read has ended.
+    pub fn try_reserve_hash_capacity(
+        &mut self,
+        required_tasks: usize,
+        required_seen: usize,
+    ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
+        if self.hash_tasks.capacity() < required_tasks {
+            self.hash_tasks
+                .try_reserve(required_tasks.saturating_sub(self.hash_tasks.len()))
+                .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)?;
+        }
+        if self.hash_seen.capacity() < required_seen {
+            self.hash_seen
+                .try_reserve(required_seen.saturating_sub(self.hash_seen.len()))
+                .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)?;
+        }
+        Ok(())
+    }
+
+    /// Exact hash high-water request retained across a Service retry.
+    #[must_use]
+    pub fn pending_hash_capacity(&self) -> Option<(usize, usize)> {
+        self.pending_hash_capacity
+    }
+
+    /// Retry the exact source-free hash reservation requested by one task.
+    pub fn try_reserve_pending_hash_capacity(
+        &mut self,
+    ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
+        let Some((tasks, seen)) = self.pending_hash_capacity else {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+        };
+        self.try_reserve_hash_capacity(tasks, seen)?;
+        self.pending_hash_capacity = None;
         Ok(())
     }
 
@@ -3199,7 +4326,7 @@ fn reject_lexical_semantic_pair(
         workspace.clear();
         return Ok(Some(PreparedLexicalSemanticWorkspaceProgress::Ready {
             work_charged,
-            result: PreparedLexicalSemanticResult::Membership(false),
+            result: PreparedLexicalSemanticResult::Membership(None),
         }));
     }
     workspace.pair_tasks.clear();
@@ -3655,11 +4782,16 @@ impl RegionSetTermRef<'_> {
                         };
                         Ok(saturating_u32(map.pair_count))
                     }
-                    DescriptorRecordKind::HamtMap => self
-                        .owner
-                        .project_hamt_descriptor(qualified)
-                        .map(|descriptor| saturating_u32(descriptor.store.len()))
-                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
+                    DescriptorRecordKind::HamtMap => {
+                        let descriptor = self
+                            .owner
+                            .project_hamt_descriptor(qualified)
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                        descriptor
+                            .logical_len()
+                            .map(saturating_u32)
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                    }
                     _ => Ok(1),
                 }
             }
@@ -9060,6 +10192,12 @@ struct LiveB5Source<'owner> {
     _owner: PhantomData<&'owner RegionSetOwner>,
 }
 
+struct QualifiedResidentMapOrigin<'owner> {
+    source_index: usize,
+    descriptor: &'owner ResidentMapOriginDescriptor,
+    offset: u64,
+}
+
 impl<'owner> LiveB5Source<'owner> {
     fn open(owner: &'owner RegionSetOwner) -> Result<Self, B5RelocationRejection> {
         let (base, allocation) = owner.live_base_and_layout()?;
@@ -9348,6 +10486,53 @@ impl<'owner> LiveB5Source<'owner> {
         Ok((slot, plan, pointer))
     }
 
+    fn qualify_resident_map_origin(
+        &'owner self,
+        enclosing: &HamtDescriptor,
+        token: ResidentMapOriginToken,
+        role: ResidentMapOriginRole,
+        location: RelocationWordLocation,
+    ) -> Result<QualifiedResidentMapOrigin<'owner>, B5RelocationRejection> {
+        enclosing
+            .validate_vm(self.marker())
+            .map_err(DescriptorPayloadRejection::HamtMap)?;
+        let reference = match token
+            .word
+            .decode()
+            .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?
+        {
+            DecodedExecutionWord::External(reference)
+                if reference.kind() == ExternalKind::Boxed
+                    && reference.word_offset() == role.offset() =>
+            {
+                reference
+            }
+            _ => {
+                return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+            }
+        };
+        let source_index = usize::try_from(reference.owner_slot() - 1)
+            .map_err(|_| B5RelocationRejection::ExternalSlotOutOfBounds { location })?;
+        let (slot, plan, record) = self.record_pointer(source_index)?;
+        if plan.kind != DescriptorRecordKind::ResidentMapOrigin
+            || slot.generation != token.generation
+        {
+            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+        }
+        // SAFETY: the exact private kind, checked slot generation, record
+        // extent, and still-live enclosing RegionSet qualify this payload.
+        let descriptor = unsafe { &*record.cast::<ResidentMapOriginDescriptor>().as_ptr() };
+        descriptor.validate()?;
+        if descriptor.child(reference.word_offset()).is_none() {
+            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+        }
+        Ok(QualifiedResidentMapOrigin {
+            source_index,
+            descriptor,
+            offset: reference.word_offset(),
+        })
+    }
+
     fn direct_coordinate(
         &self,
         reference: DirectReference,
@@ -9488,6 +10673,9 @@ impl<'owner> LiveB5Source<'owner> {
                 unsafe { &*record.cast::<HamtDescriptor>().as_ptr() }
                     .validate_vm(self.marker())
                     .map_err(DescriptorPayloadRejection::HamtMap)?;
+            }
+            DescriptorRecordKind::ResidentMapOrigin => {
+                return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
             }
             DescriptorRecordKind::ResidentBinaryLease => {
                 return Err(B5RelocationRejection::BinaryLeaseEscaped { location });
@@ -10119,6 +11307,7 @@ enum DescriptorPayloadRejection {
     InvalidFun,
     FlatMapChildCount { pair_count: usize, children: usize },
     HamtMap(HamtDescriptorRejection),
+    ResidentMapOriginChildCount { observed: usize },
     BinaryLease(BinaryOwnerLeaseRejection),
     BinaryWindow(BinaryWindowPayloadRejection),
     MatchContext(MatchContextPayloadRejection),
@@ -10362,6 +11551,9 @@ enum B5RelocationRejection {
     BinaryLeaseEscaped {
         location: RelocationWordLocation,
     },
+    PrivateDescriptorEscaped {
+        location: RelocationWordLocation,
+    },
     DirectOutsideOwner {
         location: RelocationWordLocation,
     },
@@ -10441,7 +11633,8 @@ fn map_root_storage_rejection(rejection: B5RelocationRejection) -> RegionRootVal
             B5ProjectionRejection::DescriptorControl(_)
             | B5ProjectionRejection::DescriptorPayload(_),
         )
-        | B5RelocationRejection::BinaryLeaseEscaped { .. } => {
+        | B5RelocationRejection::BinaryLeaseEscaped { .. }
+        | B5RelocationRejection::PrivateDescriptorEscaped { .. } => {
             RegionRootValidationRejection::ExternalMalformedObject
         }
         B5RelocationRejection::Source(_)
@@ -15185,6 +16378,1499 @@ impl RegionSetOwner {
             .map(|stamp| RegionRootScanIdentity { stamp })
     }
 
+    /// Admit the payload-owner-free plan carried by one current HAMT source.
+    #[doc(hidden)]
+    pub fn prepare_map_update_semantic_plan_receipt(
+        &self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+    ) -> Result<PreparedMapUpdateSemanticPlanReceipt, PreparedMapUpdateSemanticPlanRejection> {
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
+        self.shallow_validate_root_word(&identity, source)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        let descriptor = self
+            .map_update_hamt_descriptor(source)
+            .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        Ok(PreparedMapUpdateSemanticPlanReceipt {
+            update_generation,
+            source_role,
+            plan: Arc::clone(descriptor.semantic_plan()),
+            source_store: Arc::downgrade(&descriptor.store),
+        })
+    }
+
+    /// Classify one current resident map without exposing its descriptor.
+    #[doc(hidden)]
+    pub fn map_update_source_kind(
+        &self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+    ) -> Result<PreparedMapUpdateSourceKind, PreparedMapUpdateSemanticPlanRejection> {
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
+        self.shallow_validate_root_word(&identity, source)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        let class = self
+            .with_owner_term_ref(source, |source| source.class())
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        if !matches!(class, LexicalTermClass::Map { .. }) {
+            return Ok(PreparedMapUpdateSourceKind::NonMap);
+        }
+        let DecodedExecutionWord::External(reference) = source
+            .decode()
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
+        else {
+            return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
+        };
+        if reference.kind() != ExternalKind::Boxed || reference.word_offset() != 0 {
+            return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
+        }
+        let one_based = NonZeroU32::new(reference.owner_slot())
+            .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        let descriptor = self
+            .descriptor_reference(one_based)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        match descriptor.kind {
+            DescriptorRecordKind::ResidentFlatMap => {
+                let ResidentDescriptorView::FlatMap(_) = self
+                    .project_descriptor(descriptor)
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?
+                else {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
+                };
+                Ok(PreparedMapUpdateSourceKind::Flat)
+            }
+            DescriptorRecordKind::HamtMap => {
+                self.project_hamt_descriptor(descriptor)
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+                Ok(PreparedMapUpdateSourceKind::Hamt)
+            }
+            _ => Err(PreparedMapUpdateSemanticPlanRejection::MapRoot),
+        }
+    }
+
+    /// Count the exact overlay-first collision route for one current source.
+    #[doc(hidden)]
+    pub fn map_update_candidate_count(
+        &self,
+        lease: &SchedulerTermLease,
+        receipt: &PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+    ) -> Result<usize, PreparedMapUpdateSemanticPlanRejection> {
+        self.revalidate_map_update_semantic_plan(
+            lease,
+            receipt,
+            source,
+            update_generation,
+            source_role,
+        )
+        .map_err(map_map_update_plan_rejection)?;
+        let descriptor = self
+            .map_update_hamt_descriptor(source)
+            .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        let hash = MapKeyHash64::from_raw(hash);
+        let base = descriptor
+            .store
+            .prepare_map_update_query_route(hash)
+            .map_err(map_map_update_plan_rejection)?;
+        let overlay = descriptor
+            .origins
+            .map
+            .prepare_query_route(hash)
+            .map_err(|rejection| {
+                map_map_update_plan_rejection(map_overlay_query_rejection(rejection))
+            })?;
+        overlay
+            .candidate_count()
+            .checked_add(base.candidate_count())
+            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)
+    }
+
+    /// Report exact overlay and immutable-base collision counts.
+    #[doc(hidden)]
+    pub fn map_update_candidate_route_report(
+        &self,
+        lease: &SchedulerTermLease,
+        receipt: &PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+    ) -> Result<PreparedMapUpdateCandidateRouteReport, PreparedMapUpdateSemanticPlanRejection> {
+        self.revalidate_map_update_semantic_plan(
+            lease,
+            receipt,
+            source,
+            update_generation,
+            source_role,
+        )
+        .map_err(map_map_update_plan_rejection)?;
+        let descriptor = self
+            .map_update_hamt_descriptor(source)
+            .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        let hash = MapKeyHash64::from_raw(hash);
+        let base = descriptor
+            .store
+            .prepare_map_update_query_route(hash)
+            .map_err(map_map_update_plan_rejection)?;
+        let overlay = descriptor
+            .origins
+            .map
+            .prepare_query_route(hash)
+            .map_err(|rejection| {
+                map_map_update_plan_rejection(map_overlay_query_rejection(rejection))
+            })?;
+        Ok(PreparedMapUpdateCandidateRouteReport {
+            overlay_candidates: overlay.candidate_count(),
+            base_candidates: base.candidate_count(),
+        })
+    }
+
+    /// Prepare a source-free need for one current overlay candidate key.
+    #[doc(hidden)]
+    pub fn prepare_map_update_resident_semantic_root_need(
+        &self,
+        lease: &SchedulerTermLease,
+        receipt: &PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+        candidate: usize,
+    ) -> Result<PreparedMapUpdateResidentSemanticRootNeed, PreparedMapUpdateSemanticPlanRejection>
+    {
+        let plan = self
+            .revalidate_map_update_semantic_plan(
+                lease,
+                receipt,
+                source,
+                update_generation,
+                source_role,
+            )
+            .map_err(map_map_update_plan_rejection)?;
+        let descriptor = self
+            .map_update_hamt_descriptor(source)
+            .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        let hash = MapKeyHash64::from_raw(hash);
+        let base = descriptor
+            .store
+            .prepare_map_update_query_route(hash)
+            .map_err(map_map_update_plan_rejection)?;
+        let overlay = descriptor
+            .origins
+            .map
+            .prepare_query_route(hash)
+            .map_err(|rejection| {
+                map_map_update_plan_rejection(map_overlay_query_rejection(rejection))
+            })?;
+        if candidate >= overlay.candidate_count() {
+            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+        }
+        Ok(PreparedMapUpdateResidentSemanticRootNeed {
+            update_generation,
+            source_role,
+            locus: PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate {
+                hash,
+                candidate,
+                base_candidate_count: base.candidate_count(),
+                base_depth: base.route_depth(),
+                overlay_candidate_count: overlay.candidate_count(),
+                overlay_depth: overlay.report().route_depth,
+                plan: Arc::downgrade(plan),
+                store: receipt.source_store.clone(),
+            },
+        })
+    }
+
+    /// Bind one source-free point receipt to the current inventoried roots.
+    ///
+    /// The caller has already performed bounded exact equality and, for a
+    /// missing same-hash key, total-order insertion discovery. This admission
+    /// validates only the current physical route shape. No route or token is
+    /// retained in the returned receipt.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn prepare_map_update_point_receipt(
+        &self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        current_map_role: usize,
+        current_map: ExecutionWord,
+        key_role: usize,
+        key: ExecutionWord,
+        value_role: usize,
+        value: ExecutionWord,
+        hash: u64,
+        route: PreparedMapUpdatePointRoute,
+    ) -> Result<PreparedMapUpdatePointReceipt, RegionSetMapUpdatePointRejection> {
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(|_| RegionSetMapUpdatePointRejection::TermDomain)?;
+        for word in [current_map, key, value] {
+            self.shallow_validate_root_word(&identity, word)
+                .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
+        }
+        if current_map_role == key_role || current_map_role == value_role {
+            return Err(RegionSetMapUpdatePointRejection::RootOrdinal);
+        }
+        let descriptor = self
+            .map_update_hamt_descriptor(current_map)
+            .ok_or(RegionSetMapUpdatePointRejection::SourceChanged)?;
+        let hash = MapKeyHash64::from_raw(hash);
+        let base = descriptor
+            .store
+            .prepare_map_update_query_route(hash)
+            .map_err(map_map_update_point_persistent_rejection)?;
+        let overlay = descriptor
+            .origins
+            .map
+            .prepare_query_route(hash)
+            .map_err(|rejection| {
+                map_map_update_point_persistent_rejection(map_overlay_query_rejection(rejection))
+            })?;
+        match route {
+            PreparedMapUpdatePointRoute::Overlay { candidate }
+                if candidate >= overlay.candidate_count() =>
+            {
+                return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
+            }
+            PreparedMapUpdatePointRoute::Base { candidate, .. }
+                if candidate >= base.candidate_count() =>
+            {
+                return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
+            }
+            PreparedMapUpdatePointRoute::Base { insertion, .. }
+                if insertion > overlay.candidate_count() =>
+            {
+                return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
+            }
+            PreparedMapUpdatePointRoute::Missing { insertion }
+                if insertion > overlay.candidate_count() =>
+            {
+                return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
+            }
+            PreparedMapUpdatePointRoute::Overlay { .. }
+            | PreparedMapUpdatePointRoute::Base { .. }
+            | PreparedMapUpdatePointRoute::Missing { .. } => {}
+        }
+        Ok(PreparedMapUpdatePointReceipt {
+            update_generation,
+            current_map_role,
+            key_role,
+            value_role,
+            hash,
+            route,
+            base_candidate_count: base.candidate_count(),
+            base_depth: base.route_depth(),
+            overlay_candidate_count: overlay.candidate_count(),
+            overlay_depth: overlay.report().route_depth,
+        })
+    }
+
+    /// Install one logical point through a single stopped owner transaction.
+    ///
+    /// Query routes, origin tokens, Store path copies, and overlay path copies
+    /// are all function-local. Every fallible preparation completes before
+    /// the owner swap, and rejection returns the exact move-only receipt and
+    /// unchanged root box for retry or terminal retirement.
+    #[doc(hidden)]
+    pub fn install_prepared_map_update_point(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        existing_roots: Box<[ExecutionWord]>,
+        receipt: PreparedMapUpdatePointReceipt,
+    ) -> Result<RegionSetMapUpdatePointCommit, RegionSetMapUpdatePointFailure> {
+        self.install_prepared_map_update_point_with_faults(
+            lease,
+            update_generation,
+            existing_roots,
+            receipt,
+            &RelocationFaultSelector::default(),
+        )
+    }
+
+    #[cfg(test)]
+    fn install_prepared_map_update_point_with_fault(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        existing_roots: Box<[ExecutionWord]>,
+        receipt: PreparedMapUpdatePointReceipt,
+        fault: RelocationFaultPoint,
+    ) -> Result<RegionSetMapUpdatePointCommit, RegionSetMapUpdatePointFailure> {
+        self.install_prepared_map_update_point_with_faults(
+            lease,
+            update_generation,
+            existing_roots,
+            receipt,
+            &RelocationFaultSelector::selected(fault),
+        )
+    }
+
+    fn install_prepared_map_update_point_with_faults(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        existing_roots: Box<[ExecutionWord]>,
+        receipt: PreparedMapUpdatePointReceipt,
+        faults: &RelocationFaultSelector,
+    ) -> Result<RegionSetMapUpdatePointCommit, RegionSetMapUpdatePointFailure> {
+        if update_generation != receipt.update_generation {
+            return Err(RegionSetMapUpdatePointFailure {
+                receipt,
+                existing_roots,
+                rejection: RegionSetMapUpdatePointRejection::SourceChanged,
+            });
+        }
+        let prepared =
+            match self.prepare_map_update_point_candidate(lease, &existing_roots, &receipt, faults)
+            {
+                Ok(prepared) => prepared,
+                Err(rejection) => {
+                    return Err(RegionSetMapUpdatePointFailure {
+                        receipt,
+                        existing_roots,
+                        rejection,
+                    });
+                }
+            };
+        match prepared {
+            PreparedRegionSetMapUpdatePoint::NoOp => Ok(RegionSetMapUpdatePointCommit::NoOp {
+                rewritten_existing_roots: existing_roots,
+                result_root_ordinal: receipt.current_map_role,
+            }),
+            PreparedRegionSetMapUpdatePoint::Changed {
+                mut candidate,
+                rewritten_roots,
+                result_root_ordinal,
+                binary_vheap,
+                retirement,
+            } => {
+                let retirement_incident = self.commit_stopped_replacement(
+                    &mut candidate,
+                    retirement,
+                    "a validated map-update point publishes one handle",
+                );
+                Ok(RegionSetMapUpdatePointCommit::Changed {
+                    rewritten_existing_roots: rewritten_roots,
+                    result_root_ordinal,
+                    replacement_young_binary_words: binary_vheap.young_words,
+                    replacement_old_binary_words: binary_vheap.old_words,
+                    retirement_incident: retirement_incident.is_some(),
+                })
+            }
+        }
+    }
+
+    fn prepare_map_update_point_candidate(
+        &self,
+        lease: &SchedulerTermLease,
+        existing_roots: &[ExecutionWord],
+        receipt: &PreparedMapUpdatePointReceipt,
+        faults: &RelocationFaultSelector,
+    ) -> Result<PreparedRegionSetMapUpdatePoint, RegionSetMapUpdatePointRejection> {
+        let current_map = existing_roots
+            .get(receipt.current_map_role)
+            .copied()
+            .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
+        let key = existing_roots
+            .get(receipt.key_role)
+            .copied()
+            .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
+        let value = existing_roots
+            .get(receipt.value_role)
+            .copied()
+            .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
+        if receipt.current_map_role == receipt.key_role
+            || receipt.current_map_role == receipt.value_role
+        {
+            return Err(RegionSetMapUpdatePointRejection::RootOrdinal);
+        }
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(|_| RegionSetMapUpdatePointRejection::TermDomain)?;
+        for word in [current_map, key, value] {
+            self.shallow_validate_root_word(&identity, word)
+                .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
+        }
+        let DecodedExecutionWord::External(reference) = current_map
+            .decode()
+            .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?
+        else {
+            return Err(RegionSetMapUpdatePointRejection::SourceChanged);
+        };
+        if reference.kind() != ExternalKind::Boxed || reference.word_offset() != 0 {
+            return Err(RegionSetMapUpdatePointRejection::SourceChanged);
+        }
+        let one_based = NonZeroU32::new(reference.owner_slot())
+            .ok_or(RegionSetMapUpdatePointRejection::SourceChanged)?;
+        let descriptor_reference = self
+            .descriptor_reference(one_based)
+            .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
+        if descriptor_reference.kind != DescriptorRecordKind::HamtMap {
+            return Err(RegionSetMapUpdatePointRejection::SourceChanged);
+        }
+        let descriptor = self
+            .project_hamt_descriptor(descriptor_reference)
+            .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
+        descriptor
+            .validate_vm(
+                self.publication_marker()
+                    .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?,
+            )
+            .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
+
+        let base_route = descriptor
+            .store
+            .prepare_map_update_query_route(receipt.hash)
+            .map_err(map_map_update_point_persistent_rejection)?;
+        let overlay_route = descriptor
+            .origins
+            .map
+            .prepare_query_route(receipt.hash)
+            .map_err(|rejection| {
+                map_map_update_point_persistent_rejection(map_overlay_query_rejection(rejection))
+            })?;
+        if base_route.candidate_count() != receipt.base_candidate_count
+            || base_route.route_depth() != receipt.base_depth
+            || overlay_route.candidate_count() != receipt.overlay_candidate_count
+            || overlay_route.report().route_depth != receipt.overlay_depth
+        {
+            return Err(RegionSetMapUpdatePointRejection::RouteChanged);
+        }
+
+        if let PreparedMapUpdatePointRoute::Base { candidate, .. } = receipt.route {
+            let current_value = base_route
+                .candidate_value(candidate)
+                .map_err(map_map_update_point_persistent_rejection)?;
+            if map_update_same_portable_word(value, current_value) {
+                return Ok(PreparedRegionSetMapUpdatePoint::NoOp);
+            }
+        }
+
+        if let PreparedMapUpdatePointRoute::Overlay { candidate } = receipt.route {
+            let current_value = overlay_route
+                .candidate(candidate)
+                .map_err(|rejection| {
+                    map_map_update_point_persistent_rejection(map_overlay_query_rejection(
+                        rejection,
+                    ))
+                })?
+                .ok_or(RegionSetMapUpdatePointRejection::RouteChanged)?
+                .value();
+            let source =
+                LiveB5Source::open(self).map_err(map_map_update_point_relocation_rejection)?;
+            let qualified = source
+                .qualify_resident_map_origin(
+                    descriptor,
+                    *current_value,
+                    ResidentMapOriginRole::Value,
+                    RelocationWordLocation::Root(receipt.current_map_role),
+                )
+                .map_err(map_map_update_point_relocation_rejection)?;
+            let stored_value = qualified
+                .descriptor
+                .child(qualified.offset)
+                .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?;
+            if stored_value.raw() == value.raw() {
+                return Ok(PreparedRegionSetMapUpdatePoint::NoOp);
+            }
+        }
+
+        let source = LiveB5Source::open(self).map_err(map_map_update_point_relocation_rejection)?;
+        let new_result_index = source.descriptor.cold_len;
+        let new_origin_index = new_result_index
+            .checked_add(1)
+            .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
+        let new_cold_len = source
+            .descriptor
+            .cold_len
+            .checked_add(2)
+            .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
+        let new_one_based = u32::try_from(new_cold_len)
+            .map_err(|_| RegionSetMapUpdatePointRejection::RootOrdinal)?;
+        let token = |offset| {
+            ExecutionWord::external(ExternalKind::Boxed, new_one_based, offset)
+                .map(|word| ResidentMapOriginToken {
+                    word,
+                    generation: DescriptorSlotGeneration::INITIAL,
+                })
+                .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)
+        };
+        let incoming_key = token(ResidentMapOriginDescriptor::KEY_OFFSET)?;
+        let incoming_value = token(ResidentMapOriginDescriptor::VALUE_OFFSET)?;
+
+        let (replacement_store, replacement_overlay) = match receipt.route {
+            PreparedMapUpdatePointRoute::Overlay { candidate } => {
+                let selected = overlay_route.select(candidate).map_err(|rejection| {
+                    map_map_update_point_persistent_rejection(map_overlay_query_rejection(
+                        rejection,
+                    ))
+                })?;
+                let prepared = selected
+                    .try_prepare_replace(incoming_key, incoming_value)
+                    .map_err(|failure| {
+                        let (cause, _, _, _) = failure.into_parts();
+                        map_map_update_point_persistent_rejection(map_overlay_query_rejection(
+                            cause,
+                        ))
+                    })?;
+                let mutation = prepared.commit();
+                (
+                    Arc::clone(&descriptor.store),
+                    Arc::new(ResidentMapOriginOverlay { map: mutation.map }),
+                )
+            }
+            PreparedMapUpdatePointRoute::Base {
+                candidate,
+                insertion,
+            } => {
+                let prepared_base = base_route
+                    .try_prepare_selected_remove(candidate)
+                    .map_err(map_map_update_point_persistent_rejection)?;
+                let prepared_overlay = overlay_route
+                    .try_prepare_missing_insert(incoming_key, incoming_value, insertion)
+                    .map_err(|failure| {
+                        let (cause, _, _, _, _) = failure.into_parts();
+                        map_map_update_point_persistent_rejection(map_overlay_query_rejection(
+                            cause,
+                        ))
+                    })?;
+                (
+                    Arc::new(prepared_base.commit()),
+                    Arc::new(ResidentMapOriginOverlay {
+                        map: prepared_overlay.commit().map,
+                    }),
+                )
+            }
+            PreparedMapUpdatePointRoute::Missing { insertion } => {
+                let prepared_overlay = overlay_route
+                    .try_prepare_missing_insert(incoming_key, incoming_value, insertion)
+                    .map_err(|failure| {
+                        let (cause, _, _, _, _) = failure.into_parts();
+                        map_map_update_point_persistent_rejection(map_overlay_query_rejection(
+                            cause,
+                        ))
+                    })?;
+                (
+                    Arc::clone(&descriptor.store),
+                    Arc::new(ResidentMapOriginOverlay {
+                        map: prepared_overlay.commit().map,
+                    }),
+                )
+            }
+        };
+        let mut origin_children = Vec::new();
+        origin_children
+            .try_reserve_exact(ResidentMapOriginDescriptor::CHILD_COUNT)
+            .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
+        if !has_exact_capacity(&origin_children, ResidentMapOriginDescriptor::CHILD_COUNT) {
+            return Err(RegionSetMapUpdatePointRejection::Allocation);
+        }
+        let descriptor_layout = CanonicalDescriptor {
+            young_len: source.descriptor.young_len,
+            young_capacity: source.descriptor.young_capacity,
+            old_len: source.descriptor.old_len,
+            old_capacity: source.descriptor.old_capacity,
+            cold_len: new_cold_len,
+            cold_capacity: source.descriptor.cold_capacity.max(new_cold_len),
+        };
+        validate_canonical_descriptor_for_build(descriptor_layout)
+            .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
+        let mut record_kinds = Vec::new();
+        record_kinds
+            .try_reserve_exact(new_cold_len)
+            .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
+        if !has_exact_capacity(&record_kinds, new_cold_len) {
+            return Err(RegionSetMapUpdatePointRejection::Allocation);
+        }
+        record_kinds.extend(source.record_kinds());
+        record_kinds.push(DescriptorRecordKind::HamtMap);
+        record_kinds.push(DescriptorRecordKind::ResidentMapOrigin);
+        let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor_layout), &record_kinds)
+            .map_err(map_map_update_point_build_rejection)?;
+        let (mut draft, destination) = begin_stopped_replacement(
+            Some(lease),
+            &source,
+            Some(descriptor_layout),
+            layout,
+            faults,
+        )
+        .map_err(map_map_update_point_relocation_rejection)?;
+        let mut work = B5RelocationWork::default();
+        initialize_relocated_direct_space(
+            &mut draft,
+            &source,
+            &destination,
+            DirectSpace::Young,
+            descriptor_layout.young_capacity,
+            faults,
+            &mut work,
+            DirectRelocationTail::PreserveCapacity,
+        )
+        .map_err(map_map_update_point_relocation_rejection)?;
+        initialize_relocated_direct_space(
+            &mut draft,
+            &source,
+            &destination,
+            DirectSpace::Old,
+            descriptor_layout.old_capacity,
+            faults,
+            &mut work,
+            DirectRelocationTail::PreserveCapacity,
+        )
+        .map_err(map_map_update_point_relocation_rejection)?;
+        let mut rewritten_roots = rewrite_stopped_roots(
+            existing_roots,
+            &source,
+            draft.base(),
+            &destination,
+            faults,
+            &mut work,
+        )
+        .map_err(map_map_update_point_relocation_rejection)?;
+        let replacement = HamtDescriptor::relocated(
+            replacement_store,
+            HamtSemanticAuthority::Hybrid {
+                plan: Arc::clone(descriptor.semantic_plan()),
+            },
+            replacement_overlay,
+            BinaryLeaseGeneration::Young,
+        );
+        initialize_relocated_descriptors(
+            &mut draft,
+            &source,
+            &destination,
+            None,
+            faults,
+            &mut work,
+        )
+        .map_err(map_map_update_point_relocation_rejection)?;
+        let result_plan = draft
+            .plan
+            .records
+            .get(new_result_index)
+            .copied()
+            .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?;
+        if result_plan.kind != DescriptorRecordKind::HamtMap
+            || new_result_index != draft.descriptor_records_initialized
+        {
+            return Err(RegionSetMapUpdatePointRejection::OwnerStorage);
+        }
+        // SAFETY: the private draft reserves this exact next Hamt record and
+        // the initialized prefix excludes it.
+        unsafe { write_hamt_descriptor_record(draft.base(), result_plan, replacement) };
+        draft.descriptor_records_initialized += 1;
+        initialize_relocated_descriptor_slot(
+            &mut draft,
+            new_result_index,
+            DescriptorSlotGeneration::INITIAL,
+            result_plan,
+            faults,
+        )
+        .map_err(map_map_update_point_relocation_rejection)?;
+        origin_children.push(rewritten_roots[receipt.key_role]);
+        origin_children.push(rewritten_roots[receipt.value_role]);
+        let origin = ResidentMapOriginDescriptor::new(
+            finish_exact_box(origin_children, ResidentMapOriginDescriptor::CHILD_COUNT)
+                .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?,
+        )
+        .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
+        let origin_plan = write_resident_descriptor_record(
+            &mut draft,
+            new_origin_index,
+            ResidentDescriptorInput::MapOrigin(origin),
+        )
+        .map_err(map_map_update_point_build_rejection)?;
+        initialize_relocated_descriptor_slot(
+            &mut draft,
+            new_origin_index,
+            DescriptorSlotGeneration::INITIAL,
+            origin_plan,
+            faults,
+        )
+        .map_err(map_map_update_point_relocation_rejection)?;
+        rewritten_roots[receipt.current_map_role] = ExecutionWord::external(
+            ExternalKind::Boxed,
+            u32::try_from(new_result_index + 1)
+                .map_err(|_| RegionSetMapUpdatePointRejection::RootOrdinal)?,
+            0,
+        )
+        .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
+        draft
+            .validate_before_publication(Some(descriptor_layout))
+            .map_err(map_map_update_point_build_rejection)?;
+        faults
+            .check(RelocationFaultPoint::BeforeCandidateValidation)
+            .map_err(map_map_update_point_relocation_rejection)?;
+        let retirement = source.retirement_plan();
+        let candidate = draft.publish();
+        let binary_vheap = candidate
+            .scan_binary_vheap(&rewritten_roots)
+            .map_err(map_map_update_point_relocation_rejection)?;
+        faults
+            .check(RelocationFaultPoint::AfterCandidateValidation)
+            .map_err(map_map_update_point_relocation_rejection)?;
+        faults
+            .check(RelocationFaultPoint::BeforeSwap)
+            .map_err(map_map_update_point_relocation_rejection)?;
+        Ok(PreparedRegionSetMapUpdatePoint::Changed {
+            candidate,
+            rewritten_roots,
+            result_root_ordinal: receipt.current_map_role,
+            binary_vheap,
+            retirement,
+        })
+    }
+
+    fn revalidate_map_update_candidate_route<'receipt>(
+        &self,
+        lease: &SchedulerTermLease,
+        receipt: &'receipt PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: MapKeyHash64,
+        candidate: usize,
+        workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
+    ) -> Result<
+        (
+            &'receipt Arc<PersistentSemanticPlan>,
+            PersistentMapUpdateQueryRoute,
+            OtpHamtQueryRoute<ResidentMapOriginToken, ResidentMapOriginToken>,
+        ),
+        PreparedMapUpdateSemanticPlanRejection,
+    > {
+        let plan = match self.revalidate_map_update_semantic_plan(
+            lease,
+            receipt,
+            source,
+            update_generation,
+            source_role,
+        ) {
+            Ok(plan) => plan,
+            Err(rejection) => {
+                workspace.clear();
+                return Err(map_map_update_plan_rejection(rejection));
+            }
+        };
+        let Some(descriptor) = self.map_update_hamt_descriptor(source) else {
+            workspace.clear();
+            return Err(PreparedMapUpdateSemanticPlanRejection::MapRoot);
+        };
+        let receipt_changed = workspace.receipt_update_generation
+            != Some(receipt.update_generation)
+            || workspace.receipt_source_role != Some(receipt.source_role)
+            || !workspace
+                .receipt_plan
+                .ptr_eq(&Arc::downgrade(&receipt.plan))
+            || !workspace.receipt_store.ptr_eq(&receipt.source_store);
+        if receipt_changed || workspace.route_hash != Some(hash) {
+            workspace.clear();
+            workspace.receipt_update_generation = Some(receipt.update_generation);
+            workspace.receipt_source_role = Some(receipt.source_role);
+            workspace.receipt_plan = Arc::downgrade(&receipt.plan);
+            workspace.receipt_store = receipt.source_store.clone();
+            workspace.route_hash = Some(hash);
+        }
+        let base_route = match descriptor.store.prepare_map_update_query_route(hash) {
+            Ok(route) => route,
+            Err(rejection) => {
+                workspace.clear();
+                return Err(map_map_update_plan_rejection(rejection));
+            }
+        };
+        let overlay_route = match descriptor.origins.map.prepare_query_route(hash) {
+            Ok(route) => route,
+            Err(rejection) => {
+                workspace.clear();
+                return Err(map_map_update_plan_rejection(map_overlay_query_rejection(
+                    rejection,
+                )));
+            }
+        };
+        let base_candidate_count = base_route.candidate_count();
+        let base_depth = base_route.route_depth();
+        let overlay_candidate_count = overlay_route.candidate_count();
+        let overlay_depth = overlay_route.report().route_depth;
+        if workspace
+            .route_base_candidate_count
+            .is_some_and(|count| count != base_candidate_count)
+            || workspace
+                .route_base_depth
+                .is_some_and(|depth| depth != base_depth)
+            || workspace
+                .route_overlay_candidate_count
+                .is_some_and(|count| count != overlay_candidate_count)
+            || workspace
+                .route_overlay_depth
+                .is_some_and(|depth| depth != overlay_depth)
+        {
+            workspace.clear();
+            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+        }
+        workspace.route_base_candidate_count = Some(base_candidate_count);
+        workspace.route_base_depth = Some(base_depth);
+        workspace.route_overlay_candidate_count = Some(overlay_candidate_count);
+        workspace.route_overlay_depth = Some(overlay_depth);
+        let candidate_count = overlay_candidate_count
+            .checked_add(base_candidate_count)
+            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+        if candidate >= candidate_count {
+            workspace.clear();
+            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+        }
+        if workspace.candidate != Some(candidate) {
+            workspace.clear_candidate_state();
+            workspace.candidate = Some(candidate);
+        }
+        Ok((plan, base_route, overlay_route))
+    }
+
+    /// Compare one incoming key with one resident-overlay or immutable-base
+    /// collision candidate.
+    ///
+    /// The exact route is rebuilt and revalidated for each bounded slice. Only
+    /// sparse owner bindings and source-free semantic tasks persist. A child
+    /// binding need is emitted before its task advances or charges work.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn start_or_resume_map_update_candidate_equality(
+        &self,
+        lease: &SchedulerTermLease,
+        receipt: &PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+        candidate: usize,
+        workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
+        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        incoming: PreparedLexicalSemanticOperandRef<'_>,
+        resident_candidate: Option<ExecutionWord>,
+        work_budget: usize,
+    ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
+    {
+        if work_budget == 0 {
+            return Err(PreparedMapUpdateCandidateSemanticFailure {
+                rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                    PreparedLexicalSemanticWorkspaceRejection::EmptyWorkBudget,
+                ),
+                work_charged: 0,
+            });
+        }
+        let hash = MapKeyHash64::from_raw(hash);
+        let mut work_charged = 0_usize;
+        loop {
+            let (plan, base_route, overlay_route) = self
+                .revalidate_map_update_candidate_route(
+                    lease,
+                    receipt,
+                    source,
+                    update_generation,
+                    source_role,
+                    hash,
+                    candidate,
+                    workspace,
+                )
+                .map_err(|rejection| PreparedMapUpdateCandidateSemanticFailure {
+                    rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(rejection),
+                    work_charged,
+                })?;
+            let overlay_count = overlay_route.candidate_count();
+            let base_candidate = candidate.checked_sub(overlay_count);
+            let base_root = if let Some(base_candidate) = base_candidate {
+                Some(
+                    base_route
+                        .candidate_key(base_candidate)
+                        .map_err(|rejection| {
+                            workspace.clear();
+                            PreparedMapUpdateCandidateSemanticFailure {
+                                rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                                    map_map_update_plan_rejection(rejection),
+                                ),
+                                work_charged,
+                            }
+                        })?,
+                )
+            } else {
+                None
+            };
+            if let Some(root) = base_root {
+                if let Some(family) = workspace
+                    .bindings
+                    .missing_capacity_for_root(plan, root)
+                    .map_err(|rejection| {
+                        workspace.clear();
+                        PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                                map_map_update_plan_rejection(rejection),
+                            ),
+                            work_charged,
+                        }
+                    })?
+                {
+                    workspace.pending_root_binding = Some(family);
+                    return Ok(
+                        PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
+                            work_charged,
+                            family: match family {
+                                ReachableSemanticBindingFamily::Fragment => {
+                                    PreparedMapUpdateSemanticBindingCapacity::Fragment
+                                }
+                                ReachableSemanticBindingFamily::NestedStore => {
+                                    PreparedMapUpdateSemanticBindingCapacity::NestedStore
+                                }
+                            },
+                        },
+                    );
+                }
+                if let Err(rejection) = workspace.bindings.bind_root_no_growth(plan, root) {
+                    workspace.clear();
+                    return Err(PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                            map_map_update_plan_rejection(rejection),
+                        ),
+                        work_charged,
+                    });
+                }
+                workspace.pending_root_binding = None;
+            } else if workspace.pending_root_binding.is_some()
+                || workspace.pending_binding_need.is_some()
+            {
+                workspace.clear();
+                return Err(PreparedMapUpdateCandidateSemanticFailure {
+                    rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                        PreparedMapUpdateSemanticPlanRejection::Candidate,
+                    ),
+                    work_charged,
+                });
+            }
+
+            if base_root.is_some()
+                && let Some(need) = workspace.pending_binding_need
+            {
+                if workspace.bindings.need_still_requires_capacity(need) {
+                    return Ok(
+                        PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
+                            work_charged,
+                            family: match need.family() {
+                                ReachableSemanticBindingFamily::Fragment => {
+                                    PreparedMapUpdateSemanticBindingCapacity::Fragment
+                                }
+                                ReachableSemanticBindingFamily::NestedStore => {
+                                    PreparedMapUpdateSemanticBindingCapacity::NestedStore
+                                }
+                            },
+                        },
+                    );
+                }
+                let current = workspace.semantic.pending_candidate_child();
+                let rederived = current
+                    .filter(|(object, field)| need.matches_parent(*object, *field))
+                    .and_then(|(object, field)| {
+                        workspace
+                            .bindings
+                            .binding_need_for_child(plan, object, field)
+                            .ok()
+                            .flatten()
+                    });
+                if rederived != Some(need) {
+                    workspace.clear();
+                    return Err(PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                            PreparedMapUpdateSemanticPlanRejection::PlanIdentityMismatch,
+                        ),
+                        work_charged,
+                    });
+                }
+                if let Err(rejection) = workspace.bindings.bind_need_no_growth(plan, need) {
+                    workspace.clear();
+                    return Err(PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                            map_map_update_plan_rejection(rejection),
+                        ),
+                        work_charged,
+                    });
+                }
+                workspace.pending_binding_need = None;
+            }
+
+            if base_root.is_some()
+                && let Some((object, field)) = workspace.semantic.pending_candidate_child()
+            {
+                let need = workspace
+                    .bindings
+                    .binding_need_for_child(plan, object, field)
+                    .map_err(|rejection| {
+                        workspace.clear();
+                        PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                                map_map_update_plan_rejection(rejection),
+                            ),
+                            work_charged,
+                        }
+                    })?;
+                if let Some(need) = need {
+                    if workspace.bindings.need_still_requires_capacity(need) {
+                        let family = need.family();
+                        workspace.pending_binding_need = Some(need);
+                        return Ok(
+                            PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
+                                work_charged,
+                                family: match family {
+                                    ReachableSemanticBindingFamily::Fragment => {
+                                        PreparedMapUpdateSemanticBindingCapacity::Fragment
+                                    }
+                                    ReachableSemanticBindingFamily::NestedStore => {
+                                        PreparedMapUpdateSemanticBindingCapacity::NestedStore
+                                    }
+                                },
+                            },
+                        );
+                    }
+                    if let Err(rejection) = workspace.bindings.bind_need_no_growth(plan, need) {
+                        workspace.clear();
+                        return Err(PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                                map_map_update_plan_rejection(rejection),
+                            ),
+                            work_charged,
+                        });
+                    }
+                }
+            }
+            if let Some((required_tasks, required_seen)) =
+                workspace.semantic.pending_pair_capacity()
+            {
+                return Ok(
+                    PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
+                        work_charged,
+                        required_tasks,
+                        required_seen,
+                    },
+                );
+            }
+            if !workspace.semantic.is_active() && workspace.semantic.pair_tasks.capacity() == 0 {
+                workspace.semantic.pending_pair_capacity = Some((1, 0));
+                return Ok(
+                    PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
+                        work_charged,
+                        required_tasks: 1,
+                        required_seen: 0,
+                    },
+                );
+            }
+
+            let incoming_source = match self.lexical_semantic_source(incoming) {
+                Ok(source) => source,
+                Err(rejection) => {
+                    workspace.clear();
+                    return Err(PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                            map_lexical_semantic_rejection(rejection),
+                        ),
+                        work_charged,
+                    });
+                }
+            };
+            let bound_candidate = if let Some(root) = base_root {
+                Some(match workspace.bindings.prepared_source(plan, root) {
+                    Ok(source) => source,
+                    Err(rejection) => {
+                        workspace.clear();
+                        return Err(PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                                map_map_update_plan_rejection(rejection),
+                            ),
+                            work_charged,
+                        });
+                    }
+                })
+            } else {
+                None
+            };
+            let candidate_source = if let Some(bound_candidate) = bound_candidate.as_ref() {
+                if resident_candidate.is_some() || workspace.pending_resident_root.is_some() {
+                    workspace.clear();
+                    return Err(PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                            PreparedMapUpdateSemanticPlanRejection::Candidate,
+                        ),
+                        work_charged,
+                    });
+                }
+                PreparedLexicalSemanticSource::Candidate(bound_candidate)
+            } else {
+                let need = PreparedMapUpdateResidentSemanticRootNeed {
+                    update_generation,
+                    source_role,
+                    locus: PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate {
+                        hash,
+                        candidate,
+                        base_candidate_count: base_route.candidate_count(),
+                        base_depth: base_route.route_depth(),
+                        overlay_candidate_count: overlay_route.candidate_count(),
+                        overlay_depth: overlay_route.report().route_depth,
+                        plan: Arc::downgrade(plan),
+                        store: receipt.source_store.clone(),
+                    },
+                };
+                if workspace
+                    .pending_resident_root
+                    .as_ref()
+                    .is_some_and(|pending| !pending.matches(&need))
+                {
+                    workspace.clear();
+                    return Err(PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                            PreparedMapUpdateSemanticPlanRejection::Candidate,
+                        ),
+                        work_charged,
+                    });
+                }
+                let Some(resident_candidate) = resident_candidate else {
+                    workspace.pending_resident_root = Some(need.clone());
+                    return Ok(
+                        PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                            work_charged,
+                            need,
+                        },
+                    );
+                };
+                let token = overlay_route
+                    .candidate(candidate)
+                    .map_err(|rejection| {
+                        workspace.clear();
+                        PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                                map_map_update_plan_rejection(map_overlay_query_rejection(
+                                    rejection,
+                                )),
+                            ),
+                            work_charged,
+                        }
+                    })?
+                    .ok_or_else(|| {
+                        workspace.clear();
+                        PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                                PreparedMapUpdateSemanticPlanRejection::Candidate,
+                            ),
+                            work_charged,
+                        }
+                    })?
+                    .key();
+                let descriptor = self.map_update_hamt_descriptor(source).ok_or_else(|| {
+                    workspace.clear();
+                    PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                            PreparedMapUpdateSemanticPlanRejection::SourceChanged,
+                        ),
+                        work_charged,
+                    }
+                })?;
+                let live = LiveB5Source::open_region_set_detach(self).map_err(|_| {
+                    workspace.clear();
+                    PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                            PreparedMapUpdateSemanticPlanRejection::BindingExpired,
+                        ),
+                        work_charged,
+                    }
+                })?;
+                let qualified = live
+                    .qualify_resident_map_origin(
+                        descriptor,
+                        *token,
+                        ResidentMapOriginRole::Key,
+                        RelocationWordLocation::Root(0),
+                    )
+                    .map_err(|_| {
+                        workspace.clear();
+                        PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                                PreparedMapUpdateSemanticPlanRejection::BindingExpired,
+                            ),
+                            work_charged,
+                        }
+                    })?;
+                let word = qualified
+                    .descriptor
+                    .child(qualified.offset)
+                    .ok_or_else(|| {
+                        workspace.clear();
+                        PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                                PreparedMapUpdateSemanticPlanRejection::BindingExpired,
+                            ),
+                            work_charged,
+                        }
+                    })?;
+                if word.raw() != resident_candidate.raw() {
+                    workspace.clear();
+                    return Err(PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                            PreparedMapUpdateSemanticPlanRejection::SourceChanged,
+                        ),
+                        work_charged,
+                    });
+                }
+                workspace.pending_resident_root = None;
+                match self.lexical_semantic_source(PreparedLexicalSemanticOperandRef::Resident(
+                    resident_candidate,
+                )) {
+                    Ok(source) => source,
+                    Err(rejection) => {
+                        workspace.clear();
+                        return Err(PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                                map_lexical_semantic_rejection(rejection),
+                            ),
+                            work_charged,
+                        });
+                    }
+                }
+            };
+            let mut slice_failure_work = 0_usize;
+            let progress = self
+                .start_or_resume_lexical_semantic_sources_inner(
+                    &mut workspace.semantic,
+                    capability,
+                    PreparedLexicalSemanticPurpose::ExactEquality,
+                    incoming_source,
+                    candidate_source,
+                    1,
+                    &mut slice_failure_work,
+                )
+                .map_err(|rejection| {
+                    let total = work_charged.saturating_add(slice_failure_work);
+                    workspace.clear();
+                    PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(rejection),
+                        work_charged: total,
+                    }
+                })?;
+            match progress {
+                PreparedLexicalSemanticWorkspaceProgress::Pending {
+                    work_charged: slice,
+                } => {
+                    work_charged = work_charged.checked_add(slice).ok_or_else(|| {
+                        workspace.clear();
+                        PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                                PreparedLexicalSemanticWorkspaceRejection::Capacity,
+                            ),
+                            work_charged,
+                        }
+                    })?;
+                    if work_charged == work_budget {
+                        return Ok(PreparedMapUpdateCandidateSemanticProgress::Pending {
+                            work_charged,
+                        });
+                    }
+                }
+                PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+                    work_charged: slice,
+                    required_tasks,
+                    required_seen,
+                } => {
+                    work_charged = work_charged.checked_add(slice).ok_or_else(|| {
+                        workspace.clear();
+                        PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                                PreparedLexicalSemanticWorkspaceRejection::Capacity,
+                            ),
+                            work_charged,
+                        }
+                    })?;
+                    return Ok(
+                        PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
+                            work_charged,
+                            required_tasks,
+                            required_seen,
+                        },
+                    );
+                }
+                PreparedLexicalSemanticWorkspaceProgress::Ready {
+                    work_charged: slice,
+                    result: PreparedLexicalSemanticResult::Equality(equal),
+                } => {
+                    work_charged = work_charged.checked_add(slice).ok_or_else(|| {
+                        workspace.clear();
+                        PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                                PreparedLexicalSemanticWorkspaceRejection::Capacity,
+                            ),
+                            work_charged,
+                        }
+                    })?;
+                    return Ok(PreparedMapUpdateCandidateSemanticProgress::Ready {
+                        work_charged,
+                        equal,
+                    });
+                }
+                PreparedLexicalSemanticWorkspaceProgress::Ready { .. } => {
+                    workspace.clear();
+                    return Err(PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                            PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
+                        ),
+                        work_charged,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Resolve one current overlay key into an opaque inventoried root.
+    ///
+    /// The caller must obtain `source` from the exact running root inventory
+    /// and publish the result only into the placeholder admitted beside that
+    /// source. The logical need is safe to retain across collection because
+    /// this method rebuilds both routes and qualifies the rewritten origin
+    /// token under the current RegionSet owner.
+    #[doc(hidden)]
+    pub fn fulfill_map_update_resident_semantic_root(
+        &self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        need: &PreparedMapUpdateResidentSemanticRootNeed,
+        placeholder: &mut ExecutionWord,
+    ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        if placeholder.raw() != ExecutionWord::nil().raw() {
+            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+        }
+        if update_generation != need.update_generation || source_role != need.source_role {
+            return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
+        }
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
+        self.shallow_validate_root_word(&identity, source)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+        let word = match &need.locus {
+            PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate {
+                hash,
+                candidate,
+                base_candidate_count,
+                base_depth,
+                overlay_candidate_count,
+                overlay_depth,
+                plan,
+                store,
+            } => {
+                let descriptor = self
+                    .map_update_hamt_descriptor(source)
+                    .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+                if !plan.ptr_eq(&Arc::downgrade(descriptor.semantic_plan()))
+                    || !store.ptr_eq(&Arc::downgrade(&descriptor.store))
+                {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::PlanIdentityMismatch);
+                }
+                let base_route = descriptor
+                    .store
+                    .prepare_map_update_query_route(*hash)
+                    .map_err(map_map_update_plan_rejection)?;
+                let overlay_route =
+                    descriptor
+                        .origins
+                        .map
+                        .prepare_query_route(*hash)
+                        .map_err(|rejection| {
+                            map_map_update_plan_rejection(map_overlay_query_rejection(rejection))
+                        })?;
+                if base_route.candidate_count() != *base_candidate_count
+                    || base_route.route_depth() != *base_depth
+                    || overlay_route.candidate_count() != *overlay_candidate_count
+                    || overlay_route.report().route_depth != *overlay_depth
+                    || *candidate >= *overlay_candidate_count
+                {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+                }
+                let token = overlay_route
+                    .candidate(*candidate)
+                    .map_err(|rejection| {
+                        map_map_update_plan_rejection(map_overlay_query_rejection(rejection))
+                    })?
+                    .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
+                    .key();
+                let live = LiveB5Source::open_region_set_detach(self)
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::BindingExpired)?;
+                let qualified = live
+                    .qualify_resident_map_origin(
+                        descriptor,
+                        *token,
+                        ResidentMapOriginRole::Key,
+                        RelocationWordLocation::Root(0),
+                    )
+                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::BindingExpired)?;
+                qualified
+                    .descriptor
+                    .child(qualified.offset)
+                    .ok_or(PreparedMapUpdateSemanticPlanRejection::BindingExpired)?
+            }
+        };
+        *placeholder = word;
+        Ok(())
+    }
+
+    fn revalidate_map_update_semantic_plan<'receipt>(
+        &self,
+        lease: &SchedulerTermLease,
+        receipt: &'receipt PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+    ) -> Result<&'receipt Arc<PersistentSemanticPlan>, PersistentMapRejection> {
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(|_| PersistentMapRejection::SemanticPlanSourceChanged)?;
+        if update_generation != receipt.update_generation || source_role != receipt.source_role {
+            return Err(PersistentMapRejection::SemanticPlanRoleMismatch);
+        }
+        self.shallow_validate_root_word(&identity, source)
+            .map_err(|_| PersistentMapRejection::SemanticPlanSourceChanged)?;
+        let descriptor = self
+            .map_update_hamt_descriptor(source)
+            .ok_or(PersistentMapRejection::SemanticPlanSourceChanged)?;
+        if !Arc::ptr_eq(descriptor.semantic_plan(), &receipt.plan)
+            || !receipt
+                .source_store
+                .ptr_eq(&Arc::downgrade(&descriptor.store))
+        {
+            return Err(PersistentMapRejection::SemanticPlanIdentityMismatch);
+        }
+        Ok(&receipt.plan)
+    }
+
+    fn map_update_hamt_descriptor(&self, source: ExecutionWord) -> Option<&HamtDescriptor> {
+        let DecodedExecutionWord::External(reference) = source.decode().ok()? else {
+            return None;
+        };
+        if reference.kind() != ExternalKind::Boxed || reference.word_offset() != 0 {
+            return None;
+        }
+        let one_based = NonZeroU32::new(reference.owner_slot())?;
+        let descriptor = self.descriptor_reference(one_based).ok()?;
+        if descriptor.kind != DescriptorRecordKind::HamtMap {
+            return None;
+        }
+        self.project_hamt_descriptor(descriptor).ok()
+    }
+
     fn lexical_root_scan_identity(
         &self,
         vm: &VmIdentityDomain,
@@ -18473,6 +21159,11 @@ impl RegionSetOwner {
                     kind: observed_kind,
                 },
             ),
+            DescriptorRecordKind::ResidentMapOrigin => Err(
+                B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection {
+                    kind: observed_kind,
+                },
+            ),
             DescriptorRecordKind::ResidentBinaryLease => {
                 // SAFETY: the qualified slot kind and checked record extent
                 // select one concrete ordinary lease.
@@ -18896,6 +21587,15 @@ impl RegionSetOwner {
                         .slots
                 }
             }
+            DescriptorRecordKind::ResidentMapOrigin => {
+                // SAFETY: the validated locus selects this private record and
+                // exclusive owner access permits mutating its shallow child.
+                unsafe {
+                    &mut (*record.cast::<ResidentMapOriginDescriptor>().as_ptr())
+                        .children
+                        .slots
+                }
+            }
             DescriptorRecordKind::ResidentFun => {
                 // SAFETY: the validated locus selects this concrete record and
                 // exclusive owner access permits mutating its child owner.
@@ -19155,15 +21855,33 @@ enum LiveSemanticObject {
 /// One operation-scoped semantic source over a single live resident root.
 ///
 /// The source retains no execution word beyond the lexical owner borrow. It
-/// projects typed resident values on demand and follows each published HAMT
-/// descriptor through its already-prepared immutable semantic forest. Source
-/// construction neither discovers maps nor clones Store edges.
+/// projects typed resident values on demand. Detached HAMTs follow their
+/// already-prepared immutable semantic forest. Hybrid HAMTs currently expose
+/// only their checked map header; their composite field producer joins later
+/// in the selected yielding workspace. Source construction neither discovers
+/// maps nor clones Store edges.
 struct LiveRegionSemanticSource<'owner> {
     owner: &'owner RegionSetOwner,
-    source: LiveB5Source<'owner>,
+    source: LiveRegionSemanticStorage<'owner>,
     root: ExecutionWord,
     local_node: Atom,
     local_creation: u32,
+}
+
+enum LiveRegionSemanticStorage<'owner> {
+    Owned(LiveB5Source<'owner>),
+    Borrowed(&'owner LiveB5Source<'owner>),
+}
+
+impl<'owner> core::ops::Deref for LiveRegionSemanticStorage<'owner> {
+    type Target = LiveB5Source<'owner>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(source) => source,
+            Self::Borrowed(source) => source,
+        }
+    }
 }
 
 impl<'owner> LiveRegionSemanticSource<'owner> {
@@ -19179,7 +21897,25 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
         Ok(Self {
             owner,
-            source,
+            source: LiveRegionSemanticStorage::Owned(source),
+            root,
+            local_node,
+            local_creation,
+        })
+    }
+
+    fn from_open_source(
+        owner: &'owner RegionSetOwner,
+        source: &'owner LiveB5Source<'owner>,
+        root: ExecutionWord,
+    ) -> Result<Self, PersistentMapRejection> {
+        let (local_node, local_creation) = source
+            .marker()
+            .current_vm_wire_identity()
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+        Ok(Self {
+            owner,
+            source: LiveRegionSemanticStorage::Borrowed(source),
             root,
             local_node,
             local_creation,
@@ -19406,12 +22142,20 @@ impl LiveRegionSemanticSource<'_> {
                             .owner
                             .project_hamt_descriptor(qualified)
                             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                        Ok(Self::wrap_store_value(
-                            qualified,
-                            descriptor
-                                .semantic
-                                .root_value_at(descriptor.semantic_root)?,
-                        ))
+                        match &descriptor.semantic {
+                            HamtSemanticAuthority::Detached { .. } => {
+                                let (semantic, semantic_root) = descriptor.detached_semantic()?;
+                                Ok(Self::wrap_store_value(
+                                    qualified,
+                                    semantic.root_value_at(semantic_root)?,
+                                ))
+                            }
+                            HamtSemanticAuthority::Hybrid { .. } => {
+                                Ok(SemanticValue::Object(LiveSemanticObject::Resident(
+                                    LiveResidentSemanticObject::Descriptor(qualified),
+                                )))
+                            }
+                        }
                     }
                     Err(_) => Err(PersistentMapRejection::InvalidFragmentProjection),
                 }
@@ -19483,6 +22227,20 @@ impl LiveRegionSemanticSource<'_> {
                     Ok(SemanticObjectHeader::Map {
                         pair_count: map.pair_count,
                         field_count: map.children.len(),
+                    })
+                }
+                DescriptorRecordKind::HamtMap => {
+                    let descriptor = self
+                        .owner
+                        .project_hamt_descriptor(reference)
+                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                    let pair_count = descriptor.logical_len()?;
+                    let field_count = pair_count
+                        .checked_mul(2)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    Ok(SemanticObjectHeader::Map {
+                        pair_count,
+                        field_count,
                     })
                 }
                 DescriptorRecordKind::ResidentNativeRecord => {
@@ -19620,9 +22378,8 @@ impl ExactMapKeySemanticSource for LiveRegionSemanticSource<'_> {
                     .owner
                     .project_hamt_descriptor(descriptor)
                     .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                descriptor
-                    .semantic
-                    .object_header_at(descriptor.semantic_root, object)
+                let (semantic, semantic_root) = descriptor.detached_semantic()?;
+                semantic.object_header_at(semantic_root, object)
             }
         }
     }
@@ -19654,11 +22411,8 @@ impl ExactMapKeySemanticSource for LiveRegionSemanticSource<'_> {
                     .owner
                     .project_hamt_descriptor(descriptor)
                     .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                descriptor.semantic.native_record_field_name_at(
-                    descriptor.semantic_root,
-                    object,
-                    index,
-                )
+                let (semantic, semantic_root) = descriptor.detached_semantic()?;
+                semantic.native_record_field_name_at(semantic_root, object, index)
             }
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
@@ -19679,13 +22433,10 @@ impl ExactMapKeySemanticSource for LiveRegionSemanticSource<'_> {
                     .owner
                     .project_hamt_descriptor(descriptor)
                     .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                let (semantic, semantic_root) = descriptor.detached_semantic()?;
                 Ok(Self::wrap_store_value(
                     descriptor_ref,
-                    descriptor.semantic.object_field_value_at(
-                        descriptor.semantic_root,
-                        object,
-                        index,
-                    )?,
+                    semantic.object_field_value_at(semantic_root, object, index)?,
                 ))
             }
         }
@@ -19753,9 +22504,41 @@ impl SemanticBinarySource for LiveRegionSemanticSource<'_> {
 enum PreparedLexicalSemanticSource<'source> {
     Resident(LiveRegionSemanticSource<'source>),
     Activated(&'source ActivatedModuleLiteralTermRef<'source>),
+    Candidate(&'source super::super::persistent_map_store::PreparedSemanticSource<'source>),
 }
 
 impl PreparedLexicalSemanticSource<'_> {
+    fn loader_root_atom_registry_index(&self) -> Option<u32> {
+        match self {
+            Self::Resident(_) => None,
+            Self::Activated(source) => source.loader_root_atom_registry_index(),
+            Self::Candidate(_) => None,
+        }
+    }
+
+    fn same_portable_word(&self, stored: &PersistentRoot) -> Result<bool, PersistentMapRejection> {
+        let Some(stored) = stored.as_inline() else {
+            return Ok(false);
+        };
+        Ok(
+            match (
+                stored.as_small(),
+                stored.as_atom(),
+                stored.is_nil(),
+                self.root_value()?,
+            ) {
+                (Some(left), None, false, SemanticValue::Scalar(SemanticScalar::Small(right))) => {
+                    left == right.value()
+                }
+                (None, Some(left), false, SemanticValue::Scalar(SemanticScalar::Atom(right))) => {
+                    left.as_str() == right
+                }
+                (None, None, true, SemanticValue::Scalar(SemanticScalar::Nil)) => true,
+                _ => false,
+            },
+        )
+    }
+
     fn wrap_resident_value(
         value: SemanticValue<'_, LiveSemanticObject>,
     ) -> SemanticValue<'_, PreparedLexicalSemanticObjectLocus> {
@@ -19774,6 +22557,17 @@ impl PreparedLexicalSemanticSource<'_> {
             SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
             SemanticValue::Object(object) => {
                 SemanticValue::Object(PreparedLexicalSemanticObjectLocus::Activated(object))
+            }
+        }
+    }
+
+    fn wrap_candidate_value(
+        value: SemanticValue<'_, PreparedSemanticObject>,
+    ) -> SemanticValue<'_, PreparedLexicalSemanticObjectLocus> {
+        match value {
+            SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+            SemanticValue::Object(object) => {
+                SemanticValue::Object(PreparedLexicalSemanticObjectLocus::Candidate(object))
             }
         }
     }
@@ -19806,6 +22600,43 @@ impl PreparedLexicalSemanticSource<'_> {
                 },
             ) => source
                 .object_field_value(object, index)
+                .map(Self::wrap_activated_value),
+            (Self::Candidate(source), PreparedLexicalSemanticValueLocus::Root) => {
+                source.root_value().map(Self::wrap_candidate_value)
+            }
+            (
+                Self::Candidate(source),
+                PreparedLexicalSemanticValueLocus::Child {
+                    object: PreparedLexicalSemanticObjectLocus::Candidate(object),
+                    index,
+                },
+            ) => source
+                .object_field_value(object, index)
+                .map(Self::wrap_candidate_value),
+            _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+        }
+    }
+
+    fn value_for_relation(
+        &self,
+        locus: PreparedLexicalSemanticValueLocus,
+        relation: PreparedLexicalSemanticRelation,
+    ) -> Result<SemanticValue<'_, PreparedLexicalSemanticObjectLocus>, PersistentMapRejection> {
+        if relation != PreparedLexicalSemanticRelation::LoaderMapKeyOrder {
+            return self.value(locus);
+        }
+        match (self, locus) {
+            (Self::Activated(source), PreparedLexicalSemanticValueLocus::Root) => {
+                source.root_value().map(Self::wrap_activated_value)
+            }
+            (
+                Self::Activated(source),
+                PreparedLexicalSemanticValueLocus::Child {
+                    object: PreparedLexicalSemanticObjectLocus::Activated(object),
+                    index,
+                },
+            ) => source
+                .loader_object_field_value(object, index)
                 .map(Self::wrap_activated_value),
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
@@ -19844,9 +22675,9 @@ impl PreparedLexicalSemanticSource<'_> {
                     .owner
                     .project_hamt_descriptor(descriptor)
                     .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                descriptor
-                    .semantic
-                    .map_value_import_at(descriptor.semantic_root, object, pair)
+                let (semantic, semantic_root) = descriptor.detached_semantic()?;
+                semantic
+                    .map_value_import_at(semantic_root, object, pair)
                     .map(PreparedGetMapElementsValueSelection::Imported)
             }
             (Self::Activated(source), PreparedLexicalSemanticObjectLocus::Activated(object)) => {
@@ -19878,6 +22709,9 @@ impl ExactMapKeySemanticSource for PreparedLexicalSemanticSource<'_> {
             (Self::Activated(source), PreparedLexicalSemanticObjectLocus::Activated(object)) => {
                 source.object_header(object)
             }
+            (Self::Candidate(source), PreparedLexicalSemanticObjectLocus::Candidate(object)) => {
+                source.object_header(object)
+            }
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
     }
@@ -19892,6 +22726,9 @@ impl ExactMapKeySemanticSource for PreparedLexicalSemanticSource<'_> {
                 source.native_record_field_name(object, index)
             }
             (Self::Activated(source), PreparedLexicalSemanticObjectLocus::Activated(object)) => {
+                source.native_record_field_name(object, index)
+            }
+            (Self::Candidate(source), PreparedLexicalSemanticObjectLocus::Candidate(object)) => {
                 source.native_record_field_name(object, index)
             }
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
@@ -19927,6 +22764,323 @@ enum PreparedLexicalNamePairStep {
 enum PreparedLexicalNameOrderStep {
     Pending { next_offset: u64 },
     Done(Ordering),
+}
+
+enum PreparedLexicalHashStep<T> {
+    Pending {
+        field: usize,
+        next_offset: u64,
+        state: (u64, u64),
+    },
+    Done(T),
+}
+
+fn resume_lexical_hash_name(
+    name: &str,
+    offset: u64,
+    state: (u64, u64),
+) -> Result<PreparedLexicalHashStep<(u64, u64)>, PersistentMapRejection> {
+    let offset = usize::try_from(offset).map_err(|_| PersistentMapRejection::CounterOverflow)?;
+    if offset > name.len() {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    }
+    let mut hasher = MapKeyHasher64::from_checkpoint(state);
+    let end = offset
+        .checked_add(64)
+        .ok_or(PersistentMapRejection::CounterOverflow)?
+        .min(name.len());
+    hasher.write(&name.as_bytes()[offset..end]);
+    if end == name.len() {
+        hasher.write_u8(0xff);
+        Ok(PreparedLexicalHashStep::Done(hasher.checkpoint()))
+    } else {
+        Ok(PreparedLexicalHashStep::Pending {
+            field: 0,
+            next_offset: u64::try_from(end).map_err(|_| PersistentMapRejection::CounterOverflow)?,
+            state: hasher.checkpoint(),
+        })
+    }
+}
+
+fn resume_lexical_scalar_hash(
+    source: &PreparedLexicalSemanticSource<'_>,
+    value: PreparedLexicalSemanticValueLocus,
+    offset: u64,
+    state: (u64, u64),
+) -> Result<PreparedLexicalHashStep<u64>, PersistentMapRejection> {
+    let SemanticValue::Scalar(scalar) = source.value(value)? else {
+        return Err(PersistentMapRejection::InvalidFragmentProjection);
+    };
+    let mut hasher = MapKeyHasher64::from_checkpoint(state);
+    match scalar {
+        SemanticScalar::Atom(name) => match resume_lexical_hash_name(name, offset, state)? {
+            PreparedLexicalHashStep::Pending {
+                next_offset, state, ..
+            } => Ok(PreparedLexicalHashStep::Pending {
+                field: 0,
+                next_offset,
+                state,
+            }),
+            PreparedLexicalHashStep::Done(state) => Ok(PreparedLexicalHashStep::Done(
+                MapKeyHasher64::from_checkpoint(state).finish(),
+            )),
+        },
+        SemanticScalar::BigInt(value) => {
+            let index =
+                usize::try_from(offset).map_err(|_| PersistentMapRejection::CounterOverflow)?;
+            let limb = value
+                .limb(index)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            limb.hash(&mut hasher);
+            let next = index
+                .checked_add(1)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            if next == value.limb_count() {
+                Ok(PreparedLexicalHashStep::Done(hasher.finish()))
+            } else {
+                Ok(PreparedLexicalHashStep::Pending {
+                    field: 0,
+                    next_offset: u64::try_from(next)
+                        .map_err(|_| PersistentMapRejection::CounterOverflow)?,
+                    state: hasher.checkpoint(),
+                })
+            }
+        }
+        SemanticScalar::Binary(binary) => {
+            let (chunk, width) = binary
+                .chunk_bits(offset)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            chunk.hash(&mut hasher);
+            width.hash(&mut hasher);
+            let next = offset
+                .checked_add(u64::from(width))
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            if next == binary.bit_len() {
+                Ok(PreparedLexicalHashStep::Done(hasher.finish()))
+            } else {
+                Ok(PreparedLexicalHashStep::Pending {
+                    field: 0,
+                    next_offset: next,
+                    state: hasher.checkpoint(),
+                })
+            }
+        }
+        _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+    }
+}
+
+fn resume_lexical_header_hash(
+    source: &PreparedLexicalSemanticSource<'_>,
+    object: PreparedLexicalSemanticObjectLocus,
+    field: usize,
+    offset: u64,
+    state: (u64, u64),
+) -> Result<PreparedLexicalHashStep<PreparedLexicalSemanticHashHeader>, PersistentMapRejection> {
+    let header = source.object_header(object)?;
+    let resume_name = |name: &str, next_field: usize| {
+        Ok(match resume_lexical_hash_name(name, offset, state)? {
+            PreparedLexicalHashStep::Pending {
+                next_offset, state, ..
+            } => PreparedLexicalHashStep::Pending {
+                field,
+                next_offset,
+                state,
+            },
+            PreparedLexicalHashStep::Done(state) => PreparedLexicalHashStep::Pending {
+                field: next_field,
+                next_offset: 0,
+                state,
+            },
+        })
+    };
+    match header {
+        SemanticObjectHeader::FunLocal {
+            module,
+            index,
+            old_uniq,
+            env_count,
+            ..
+        } => match field {
+            0 => resume_name(module, 1),
+            _ => {
+                let mut hasher = MapKeyHasher64::from_checkpoint(state);
+                index.hash(&mut hasher);
+                old_uniq.hash(&mut hasher);
+                env_count.hash(&mut hasher);
+                Ok(PreparedLexicalHashStep::Done(
+                    PreparedLexicalSemanticHashHeader::Fun(hasher.finish()),
+                ))
+            }
+        },
+        SemanticObjectHeader::FunExternal {
+            module,
+            function,
+            arity,
+        } => match field {
+            0 => resume_name(module, 1),
+            1 => resume_name(function, 2),
+            _ => {
+                let mut hasher = MapKeyHasher64::from_checkpoint(state);
+                arity.hash(&mut hasher);
+                Ok(PreparedLexicalHashStep::Done(
+                    PreparedLexicalSemanticHashHeader::Fun(hasher.finish()),
+                ))
+            }
+        },
+        SemanticObjectHeader::Tuple { .. } => Ok(PreparedLexicalHashStep::Done(
+            PreparedLexicalSemanticHashHeader::Tuple,
+        )),
+        SemanticObjectHeader::Cons => Ok(PreparedLexicalHashStep::Done(
+            PreparedLexicalSemanticHashHeader::Cons,
+        )),
+        SemanticObjectHeader::Map { pair_count, .. } => Ok(PreparedLexicalHashStep::Done(
+            PreparedLexicalSemanticHashHeader::Map(pair_count),
+        )),
+        SemanticObjectHeader::NativeRecord {
+            module,
+            name,
+            is_exported,
+            field_count,
+        } => match field {
+            0 => resume_name(module, 1),
+            1 => resume_name(name, 2),
+            2 => {
+                let mut hasher = MapKeyHasher64::from_checkpoint(state);
+                is_exported.hash(&mut hasher);
+                field_count.hash(&mut hasher);
+                Ok(PreparedLexicalHashStep::Pending {
+                    field: 3,
+                    next_offset: 0,
+                    state: hasher.checkpoint(),
+                })
+            }
+            field if field < field_count.saturating_add(3) => resume_name(
+                source.native_record_field_name(object, field - 3)?,
+                field
+                    .checked_add(1)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?,
+            ),
+            _ => Ok(PreparedLexicalHashStep::Done(
+                PreparedLexicalSemanticHashHeader::NativeRecord(
+                    MapKeyHasher64::from_checkpoint(state).finish(),
+                ),
+            )),
+        },
+    }
+}
+
+fn lexical_header_hash_initial_state(header: SemanticObjectHeader<'_>) -> (u64, u64) {
+    let mut hasher = MapKeyHasher64::new();
+    match header {
+        SemanticObjectHeader::FunLocal { .. } => 0_u8.hash(&mut hasher),
+        SemanticObjectHeader::FunExternal { .. } => 1_u8.hash(&mut hasher),
+        SemanticObjectHeader::Tuple { .. }
+        | SemanticObjectHeader::Cons
+        | SemanticObjectHeader::Map { .. }
+        | SemanticObjectHeader::NativeRecord { .. } => {}
+    }
+    hasher.checkpoint()
+}
+
+fn lexical_object_hash_state(
+    header: PreparedLexicalSemanticHashHeader,
+    arity: usize,
+) -> PreparedLexicalSemanticObjectHashState {
+    match header {
+        PreparedLexicalSemanticHashHeader::Map(_) => PreparedLexicalSemanticObjectHashState::Map {
+            unordered: 0,
+            pending_key: None,
+        },
+        _ => {
+            let mut hasher = MapKeyHasher64::new();
+            match header {
+                PreparedLexicalSemanticHashHeader::Fun(metadata) => {
+                    8_u8.hash(&mut hasher);
+                    metadata.hash(&mut hasher);
+                }
+                PreparedLexicalSemanticHashHeader::Tuple => {
+                    5_u8.hash(&mut hasher);
+                    arity.hash(&mut hasher);
+                }
+                PreparedLexicalSemanticHashHeader::NativeRecord(metadata) => {
+                    7_u8.hash(&mut hasher);
+                    metadata.hash(&mut hasher);
+                    arity.hash(&mut hasher);
+                }
+                PreparedLexicalSemanticHashHeader::Cons => {
+                    6_u8.hash(&mut hasher);
+                    arity.hash(&mut hasher);
+                }
+                PreparedLexicalSemanticHashHeader::Map(_) => unreachable!(),
+            }
+            PreparedLexicalSemanticObjectHashState::Linear(hasher.checkpoint())
+        }
+    }
+}
+
+fn validate_lexical_hash_object_arity(
+    header: PreparedLexicalSemanticHashHeader,
+    arity: usize,
+) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
+    if let PreparedLexicalSemanticHashHeader::Map(pair_count) = header
+        && pair_count.checked_mul(2) != Some(arity)
+    {
+        return Err(PreparedLexicalSemanticWorkspaceRejection::OwnerStorageMalformed);
+    }
+    Ok(())
+}
+
+fn feed_lexical_object_hash(state: &mut PreparedLexicalSemanticObjectHashState, digest: u64) {
+    match state {
+        PreparedLexicalSemanticObjectHashState::Linear(checkpoint) => {
+            let mut hasher = MapKeyHasher64::from_checkpoint(*checkpoint);
+            digest.hash(&mut hasher);
+            *checkpoint = hasher.checkpoint();
+        }
+        PreparedLexicalSemanticObjectHashState::Map {
+            unordered,
+            pending_key,
+        } => {
+            if let Some(key) = pending_key.take() {
+                let mut pair = MapKeyHasher64::new();
+                11_u8.hash(&mut pair);
+                key.hash(&mut pair);
+                digest.hash(&mut pair);
+                *unordered ^= pair.finish();
+            } else {
+                *pending_key = Some(digest);
+            }
+        }
+    }
+}
+
+fn finish_lexical_object_hash(
+    header: PreparedLexicalSemanticHashHeader,
+    state: PreparedLexicalSemanticObjectHashState,
+) -> Result<u64, PersistentMapRejection> {
+    match (header, state) {
+        (
+            PreparedLexicalSemanticHashHeader::Map(pair_count),
+            PreparedLexicalSemanticObjectHashState::Map {
+                unordered,
+                pending_key: None,
+            },
+        ) => {
+            let mut hasher = MapKeyHasher64::new();
+            10_u8.hash(&mut hasher);
+            pair_count.hash(&mut hasher);
+            unordered.hash(&mut hasher);
+            Ok(hasher.finish())
+        }
+        (
+            PreparedLexicalSemanticHashHeader::Fun(_)
+            | PreparedLexicalSemanticHashHeader::Tuple
+            | PreparedLexicalSemanticHashHeader::NativeRecord(_)
+            | PreparedLexicalSemanticHashHeader::Cons,
+            PreparedLexicalSemanticObjectHashState::Linear(checkpoint),
+        ) => Ok(MapKeyHasher64::from_checkpoint(checkpoint).finish()),
+        _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+    }
 }
 
 fn resume_lexical_name_pair(
@@ -20412,14 +23566,15 @@ fn resume_lexical_scalar_order(
     left_locus: PreparedLexicalSemanticValueLocus,
     right_locus: PreparedLexicalSemanticValueLocus,
     offset: u64,
-    arithmetic: bool,
+    relation: PreparedLexicalSemanticRelation,
 ) -> Result<PreparedLexicalScalarPairStep, PersistentMapRejection> {
     let (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) = (
-        left_source.value(left_locus)?,
-        right_source.value(right_locus)?,
+        left_source.value_for_relation(left_locus, relation)?,
+        right_source.value_for_relation(right_locus, relation)?,
     ) else {
         return Err(PersistentMapRejection::InvalidFragmentProjection);
     };
+    let arithmetic = relation == PreparedLexicalSemanticRelation::ArithmeticOrder;
     match (left, right) {
         (SemanticScalar::Binary(left), SemanticScalar::Binary(right)) => {
             let shared = left.bit_len().min(right.bit_len());
@@ -20766,6 +23921,377 @@ impl RegionSetOwner {
         }
     }
 
+    /// Lower owner-only backend for one reduction-bounded exact hash.
+    #[doc(hidden)]
+    pub fn start_or_resume_lexical_semantic_hash(
+        &self,
+        workspace: &mut PreparedLexicalSemanticWorkspace,
+        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        operand: PreparedLexicalSemanticOperandRef<'_>,
+        work_budget: usize,
+    ) -> Result<PreparedLexicalSemanticWorkspaceProgress, PreparedLexicalSemanticWorkspaceFailure>
+    {
+        let mut failure_work_charged = 0;
+        let result = (|| {
+            if work_budget == 0 {
+                return Err(PreparedLexicalSemanticWorkspaceRejection::EmptyWorkBudget);
+            }
+            let observed = self
+                .lexical_root_scan_identity(capability.vm())
+                .map_err(PreparedLexicalSemanticWorkspaceRejection::TermDomain)?;
+            let source = self
+                .lexical_semantic_source(operand)
+                .map_err(map_lexical_semantic_rejection)?;
+            if let Some(operation) = workspace.operation.as_ref() {
+                if !operation.identity.same_publication(&observed) {
+                    workspace.clear();
+                    return Err(PreparedLexicalSemanticWorkspaceRejection::PublicationChanged);
+                }
+                if operation.purpose != PreparedLexicalSemanticPurpose::ExactHash {
+                    workspace.clear();
+                    return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+                }
+                if !Arc::ptr_eq(&operation.qualification, capability.qualification()) {
+                    workspace.clear();
+                    return Err(PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged);
+                }
+                if let Some((required_tasks, required_seen)) = workspace.pending_hash_capacity {
+                    return Ok(PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+                        work_charged: 0,
+                        required_tasks,
+                        required_seen,
+                    });
+                }
+            } else {
+                if let Some((required_tasks, required_seen)) = workspace.pending_hash_capacity {
+                    return Ok(PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+                        work_charged: 0,
+                        required_tasks,
+                        required_seen,
+                    });
+                }
+                workspace.clear();
+                if workspace.hash_tasks.capacity() == 0 {
+                    workspace.pending_hash_capacity = Some((1, 0));
+                    return Ok(PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+                        work_charged: 0,
+                        required_tasks: 1,
+                        required_seen: 0,
+                    });
+                }
+                workspace.operation = Some(PreparedLexicalSemanticOperation {
+                    identity: observed,
+                    qualification: Arc::clone(capability.qualification()),
+                    purpose: PreparedLexicalSemanticPurpose::ExactHash,
+                });
+                workspace
+                    .hash_tasks
+                    .push(PreparedLexicalSemanticHashTask::Value(
+                        PreparedLexicalSemanticValueLocus::Root,
+                    ));
+            }
+
+            let mut work_charged = 0;
+            while work_charged < work_budget {
+                if let Some(cursor) = workspace.scalar_cursor {
+                    match cursor {
+                        PreparedLexicalSemanticScalarCursor::Hash {
+                            value,
+                            offset,
+                            state,
+                        } => {
+                            failure_work_charged = work_charged + 1;
+                            match resume_lexical_scalar_hash(&source, value, offset, state)
+                                .map_err(map_lexical_semantic_rejection)?
+                            {
+                                PreparedLexicalHashStep::Pending {
+                                    next_offset, state, ..
+                                } => {
+                                    workspace.scalar_cursor =
+                                        Some(PreparedLexicalSemanticScalarCursor::Hash {
+                                            value,
+                                            offset: next_offset,
+                                            state,
+                                        });
+                                }
+                                PreparedLexicalHashStep::Done(digest) => {
+                                    workspace.scalar_cursor = None;
+                                    workspace.hash_tasks.pop();
+                                    workspace.hash_returned = Some(digest);
+                                }
+                            }
+                        }
+                        PreparedLexicalSemanticScalarCursor::HeaderHash {
+                            object,
+                            field,
+                            offset,
+                            state,
+                        } => {
+                            failure_work_charged = work_charged + 1;
+                            match resume_lexical_header_hash(&source, object, field, offset, state)
+                                .map_err(map_lexical_semantic_rejection)?
+                            {
+                                PreparedLexicalHashStep::Pending {
+                                    field,
+                                    next_offset,
+                                    state,
+                                } => {
+                                    workspace.scalar_cursor =
+                                        Some(PreparedLexicalSemanticScalarCursor::HeaderHash {
+                                            object,
+                                            field,
+                                            offset: next_offset,
+                                            state,
+                                        });
+                                }
+                                PreparedLexicalHashStep::Done(header) => {
+                                    let arity = source
+                                        .object_header(object)
+                                        .map_err(map_lexical_semantic_rejection)?
+                                        .value_count();
+                                    validate_lexical_hash_object_arity(header, arity)?;
+                                    workspace
+                                        .hash_seen
+                                        .insert(object, PreparedLexicalSemanticHashVisit::Active);
+                                    let task = workspace.hash_tasks.last_mut().ok_or(
+                                        PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
+                                    )?;
+                                    *task = PreparedLexicalSemanticHashTask::Object {
+                                        object,
+                                        header,
+                                        arity,
+                                        next: 0,
+                                        state: lexical_object_hash_state(header, arity),
+                                    };
+                                    workspace.scalar_cursor = None;
+                                }
+                            }
+                        }
+                        _ => {
+                            workspace.clear();
+                            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+                        }
+                    }
+                    work_charged += 1;
+                    failure_work_charged = work_charged;
+                    continue;
+                }
+
+                let Some(task) = workspace.hash_tasks.last().copied() else {
+                    let digest = workspace
+                        .hash_returned
+                        .take()
+                        .ok_or(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch)?;
+                    workspace.clear();
+                    return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
+                        work_charged,
+                        result: PreparedLexicalSemanticResult::Hash(digest),
+                    });
+                };
+                match task {
+                    PreparedLexicalSemanticHashTask::Value(value) => {
+                        failure_work_charged = work_charged + 1;
+                        match source
+                            .value(value)
+                            .map_err(map_lexical_semantic_rejection)?
+                        {
+                            SemanticValue::Scalar(scalar) => match scalar {
+                                SemanticScalar::Atom(_) => {
+                                    let mut hasher = MapKeyHasher64::new();
+                                    3_u8.hash(&mut hasher);
+                                    workspace.scalar_cursor =
+                                        Some(PreparedLexicalSemanticScalarCursor::Hash {
+                                            value,
+                                            offset: 0,
+                                            state: hasher.checkpoint(),
+                                        });
+                                }
+                                SemanticScalar::BigInt(big) => {
+                                    let mut hasher = MapKeyHasher64::new();
+                                    1_u8.hash(&mut hasher);
+                                    big.negative().hash(&mut hasher);
+                                    big.limb_count().hash(&mut hasher);
+                                    if big.limb_count() == 0 {
+                                        workspace.hash_tasks.pop();
+                                        workspace.hash_returned = Some(hasher.finish());
+                                    } else {
+                                        workspace.scalar_cursor =
+                                            Some(PreparedLexicalSemanticScalarCursor::Hash {
+                                                value,
+                                                offset: 0,
+                                                state: hasher.checkpoint(),
+                                            });
+                                    }
+                                }
+                                SemanticScalar::Binary(binary) => {
+                                    let mut hasher = MapKeyHasher64::new();
+                                    9_u8.hash(&mut hasher);
+                                    binary.bit_len().hash(&mut hasher);
+                                    if binary.bit_len() == 0 {
+                                        workspace.hash_tasks.pop();
+                                        workspace.hash_returned = Some(hasher.finish());
+                                    } else {
+                                        workspace.scalar_cursor =
+                                            Some(PreparedLexicalSemanticScalarCursor::Hash {
+                                                value,
+                                                offset: 0,
+                                                state: hasher.checkpoint(),
+                                            });
+                                    }
+                                }
+                                scalar => {
+                                    let digest = hash_scalar(
+                                        &FixedMapKeyState,
+                                        &scalar,
+                                        &mut SemanticWork::default(),
+                                    )
+                                    .map_err(map_lexical_semantic_rejection)?;
+                                    workspace.hash_tasks.pop();
+                                    workspace.hash_returned = Some(digest);
+                                }
+                            },
+                            SemanticValue::Object(object) => {
+                                match workspace.hash_seen.get(&object).copied() {
+                                    Some(PreparedLexicalSemanticHashVisit::Active) => {
+                                        workspace.clear();
+                                        return Err(
+                                            PreparedLexicalSemanticWorkspaceRejection::CyclicSemanticSource,
+                                        );
+                                    }
+                                    Some(PreparedLexicalSemanticHashVisit::Done(digest)) => {
+                                        workspace.hash_tasks.pop();
+                                        workspace.hash_returned = Some(digest);
+                                    }
+                                    None => {
+                                        let required_seen =
+                                            workspace.hash_seen.len().checked_add(1).ok_or(
+                                                PreparedLexicalSemanticWorkspaceRejection::Capacity,
+                                            )?;
+                                        if required_seen > workspace.hash_seen.capacity() {
+                                            workspace.pending_hash_capacity =
+                                                Some((workspace.hash_tasks.len(), required_seen));
+                                            return Ok(
+                                                PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+                                                    work_charged,
+                                                    required_tasks: workspace.hash_tasks.len(),
+                                                    required_seen,
+                                                },
+                                            );
+                                        }
+                                        let header = source
+                                            .object_header(object)
+                                            .map_err(map_lexical_semantic_rejection)?;
+                                        workspace.scalar_cursor =
+                                            Some(PreparedLexicalSemanticScalarCursor::HeaderHash {
+                                                object,
+                                                field: 0,
+                                                offset: 0,
+                                                state: lexical_header_hash_initial_state(header),
+                                            });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    PreparedLexicalSemanticHashTask::Object {
+                        object,
+                        header,
+                        arity,
+                        next,
+                        mut state,
+                    } => {
+                        if let Some(digest) = workspace.hash_returned.take() {
+                            failure_work_charged = work_charged + 1;
+                            feed_lexical_object_hash(&mut state, digest);
+                            let task = workspace.hash_tasks.last_mut().expect("task is present");
+                            *task = PreparedLexicalSemanticHashTask::Object {
+                                object,
+                                header,
+                                arity,
+                                next,
+                                state,
+                            };
+                        } else if next < arity {
+                            let required_tasks = workspace
+                                .hash_tasks
+                                .len()
+                                .checked_add(1)
+                                .ok_or(PreparedLexicalSemanticWorkspaceRejection::Capacity)?;
+                            if required_tasks > workspace.hash_tasks.capacity() {
+                                workspace.pending_hash_capacity =
+                                    Some((required_tasks, workspace.hash_seen.len()));
+                                return Ok(
+                                    PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+                                        work_charged,
+                                        required_tasks,
+                                        required_seen: workspace.hash_seen.len(),
+                                    },
+                                );
+                            }
+                            failure_work_charged = work_charged + 1;
+                            let field = match header {
+                                PreparedLexicalSemanticHashHeader::Map(pair_count) => {
+                                    if next % 2 == 0 {
+                                        next / 2
+                                    } else {
+                                        pair_count.checked_add(next / 2).ok_or(
+                                            PreparedLexicalSemanticWorkspaceRejection::Capacity,
+                                        )?
+                                    }
+                                }
+                                _ => next,
+                            };
+                            let task = workspace.hash_tasks.last_mut().expect("task is present");
+                            *task = PreparedLexicalSemanticHashTask::Object {
+                                object,
+                                header,
+                                arity,
+                                next: next
+                                    .checked_add(1)
+                                    .ok_or(PreparedLexicalSemanticWorkspaceRejection::Capacity)?,
+                                state,
+                            };
+                            workspace
+                                .hash_tasks
+                                .push(PreparedLexicalSemanticHashTask::Value(
+                                    PreparedLexicalSemanticValueLocus::Child {
+                                        object,
+                                        index: field,
+                                    },
+                                ));
+                        } else {
+                            failure_work_charged = work_charged + 1;
+                            let digest = finish_lexical_object_hash(header, state)
+                                .map_err(map_lexical_semantic_rejection)?;
+                            workspace.hash_tasks.pop();
+                            let Some(visit) = workspace.hash_seen.get_mut(&object) else {
+                                workspace.clear();
+                                return Err(
+                                    PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
+                                );
+                            };
+                            *visit = PreparedLexicalSemanticHashVisit::Done(digest);
+                            workspace.hash_returned = Some(digest);
+                        }
+                    }
+                }
+                work_charged += 1;
+                failure_work_charged = work_charged;
+            }
+            Ok(PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged })
+        })();
+        match result {
+            Ok(progress) => Ok(progress),
+            Err(rejection) => {
+                workspace.clear();
+                Err(PreparedLexicalSemanticWorkspaceFailure {
+                    rejection,
+                    work_charged: failure_work_charged,
+                })
+            }
+        }
+    }
+
     /// Project every matched GetMapElements value in one final lexical read.
     ///
     /// The yielding workspace retains only owner-relative map coordinates.
@@ -20829,6 +24355,34 @@ impl RegionSetOwner {
         failure_work_charged: &mut usize,
     ) -> Result<PreparedLexicalSemanticWorkspaceProgress, PreparedLexicalSemanticWorkspaceRejection>
     {
+        let left_source = self
+            .lexical_semantic_source(left)
+            .map_err(map_lexical_semantic_rejection)?;
+        let right_source = self
+            .lexical_semantic_source(right)
+            .map_err(map_lexical_semantic_rejection)?;
+        self.start_or_resume_lexical_semantic_sources_inner(
+            workspace,
+            capability,
+            purpose,
+            left_source,
+            right_source,
+            work_budget,
+            failure_work_charged,
+        )
+    }
+
+    fn start_or_resume_lexical_semantic_sources_inner(
+        &self,
+        workspace: &mut PreparedLexicalSemanticWorkspace,
+        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        purpose: PreparedLexicalSemanticPurpose,
+        left_source: PreparedLexicalSemanticSource<'_>,
+        right_source: PreparedLexicalSemanticSource<'_>,
+        work_budget: usize,
+        failure_work_charged: &mut usize,
+    ) -> Result<PreparedLexicalSemanticWorkspaceProgress, PreparedLexicalSemanticWorkspaceRejection>
+    {
         if work_budget == 0 {
             return Err(PreparedLexicalSemanticWorkspaceRejection::EmptyWorkBudget);
         }
@@ -20841,6 +24395,9 @@ impl RegionSetOwner {
             }
             PreparedLexicalSemanticPurpose::ArithmeticOrder => {
                 PreparedLexicalSemanticRelation::ArithmeticOrder
+            }
+            PreparedLexicalSemanticPurpose::LoaderMapKeyOrder => {
+                PreparedLexicalSemanticRelation::LoaderMapKeyOrder
             }
             PreparedLexicalSemanticPurpose::MapMembership
             | PreparedLexicalSemanticPurpose::GetMapElements => {
@@ -20905,12 +24462,26 @@ impl RegionSetOwner {
             }
             true
         };
-        let left_source = self
-            .lexical_semantic_source(left)
-            .map_err(map_lexical_semantic_rejection)?;
-        let right_source = self
-            .lexical_semantic_source(right)
-            .map_err(map_lexical_semantic_rejection)?;
+        if purpose == PreparedLexicalSemanticPurpose::LoaderMapKeyOrder {
+            if !matches!(left_source, PreparedLexicalSemanticSource::Activated(_))
+                || !matches!(right_source, PreparedLexicalSemanticSource::Activated(_))
+            {
+                workspace.clear();
+                return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+            }
+            if starting
+                && let (Some(left), Some(right)) = (
+                    left_source.loader_root_atom_registry_index(),
+                    right_source.loader_root_atom_registry_index(),
+                )
+            {
+                workspace.clear();
+                return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
+                    work_charged: 1,
+                    result: PreparedLexicalSemanticResult::Ordering(left.cmp(&right)),
+                });
+            }
+        }
         if starting
             && matches!(
                 purpose,
@@ -20925,7 +24496,7 @@ impl RegionSetOwner {
                 workspace.clear();
                 return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
                     work_charged: 1,
-                    result: PreparedLexicalSemanticResult::Membership(false),
+                    result: PreparedLexicalSemanticResult::Membership(None),
                 });
             };
             let SemanticObjectHeader::Map { pair_count, .. } = left_source
@@ -20935,14 +24506,14 @@ impl RegionSetOwner {
                 workspace.clear();
                 return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
                     work_charged: 1,
-                    result: PreparedLexicalSemanticResult::Membership(false),
+                    result: PreparedLexicalSemanticResult::Membership(None),
                 });
             };
             if pair_count == 0 {
                 workspace.clear();
                 return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
                     work_charged: 1,
-                    result: PreparedLexicalSemanticResult::Membership(false),
+                    result: PreparedLexicalSemanticResult::Membership(None),
                 });
             }
             workspace.map_membership = Some(PreparedLexicalSemanticMapMembership {
@@ -20979,7 +24550,7 @@ impl RegionSetOwner {
                             left,
                             right,
                             offset,
-                            relation == PreparedLexicalSemanticRelation::ArithmeticOrder,
+                            relation,
                         )
                     } else {
                         resume_lexical_scalar_pair(
@@ -21127,7 +24698,7 @@ impl RegionSetOwner {
                 }
                 None => {
                     let Some(task) = workspace.pair_tasks.last().copied() else {
-                        let membership = workspace.map_membership.is_some();
+                        let membership = workspace.map_membership;
                         if purpose == PreparedLexicalSemanticPurpose::GetMapElements {
                             let selected = workspace.map_membership.ok_or(
                                 PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
@@ -21143,8 +24714,10 @@ impl RegionSetOwner {
                         workspace.clear();
                         return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
                             work_charged,
-                            result: if membership {
-                                PreparedLexicalSemanticResult::Membership(true)
+                            result: if let Some(membership) = membership {
+                                PreparedLexicalSemanticResult::Membership(Some(
+                                    membership.next_candidate,
+                                ))
                             } else if relation.orders() {
                                 PreparedLexicalSemanticResult::Ordering(Ordering::Equal)
                             } else {
@@ -21291,10 +24864,10 @@ impl RegionSetOwner {
                             relation,
                         } => {
                             let left_value = left_source
-                                .value(left_locus)
+                                .value_for_relation(left_locus, relation)
                                 .map_err(map_lexical_semantic_rejection)?;
                             let right_value = right_source
-                                .value(right_locus)
+                                .value_for_relation(right_locus, relation)
                                 .map_err(map_lexical_semantic_rejection)?;
                             if relation.orders() {
                                 let arithmetic =
@@ -21417,7 +24990,7 @@ impl RegionSetOwner {
             }
 
             if workspace.pair_tasks.is_empty() {
-                let membership = workspace.map_membership.is_some();
+                let membership = workspace.map_membership;
                 if purpose == PreparedLexicalSemanticPurpose::GetMapElements {
                     let selected = workspace
                         .map_membership
@@ -21431,8 +25004,8 @@ impl RegionSetOwner {
                 workspace.clear();
                 return Ok(PreparedLexicalSemanticWorkspaceProgress::Ready {
                     work_charged,
-                    result: if membership {
-                        PreparedLexicalSemanticResult::Membership(true)
+                    result: if let Some(membership) = membership {
+                        PreparedLexicalSemanticResult::Membership(Some(membership.next_candidate))
                     } else if relation.orders() {
                         PreparedLexicalSemanticResult::Ordering(Ordering::Equal)
                     } else {
@@ -22174,6 +25747,7 @@ fn initialize_relocated_descriptors(
     faults: &RelocationFaultSelector,
     work: &mut B5RelocationWork,
 ) -> Result<(), B5RelocationRejection> {
+    let mut origin_rewrite_memo = OtpHamtTopologyRewriteMemo::default();
     for source_index in 0..source.descriptor.cold_len {
         let destination_index = match collection {
             Some(collection) => {
@@ -22203,10 +25777,19 @@ fn initialize_relocated_descriptors(
             source_descriptor
                 .validate_vm(source.marker())
                 .map_err(DescriptorPayloadRejection::HamtMap)?;
+            let origins = match collection {
+                None => Arc::clone(&source_descriptor.origins),
+                Some(collection) => Arc::new(rewrite_resident_map_origin_overlay(
+                    source,
+                    source_descriptor,
+                    collection,
+                    &mut origin_rewrite_memo,
+                )?),
+            };
             let record = HamtDescriptor::relocated(
                 Arc::clone(&source_descriptor.store),
-                Arc::clone(&source_descriptor.semantic),
-                source_descriptor.semantic_root,
+                source_descriptor.semantic.retain_for_relocation(),
+                origins,
                 collection.map_or(source_descriptor.generation, |collection| {
                     collection.relocated_binary_generation(source_descriptor.generation)
                 }),
@@ -22374,6 +25957,24 @@ fn initialize_relocated_descriptors(
             DescriptorRecordKind::HamtMap => {
                 unreachable!("the detached HAMT record takes the separate typed path")
             }
+            DescriptorRecordKind::ResidentMapOrigin => {
+                // SAFETY: the validated source plan selects this private
+                // process-local origin record for the source borrow.
+                let source_descriptor =
+                    unsafe { &*source_record.cast::<ResidentMapOriginDescriptor>().as_ptr() };
+                source_descriptor.validate()?;
+                let children = rewrite_descriptor_children(
+                    &source_descriptor.children.slots,
+                    one_based_slot,
+                    source,
+                    draft.base(),
+                    destination,
+                    collection,
+                    faults,
+                    work,
+                )?;
+                ResidentDescriptorInput::MapOrigin(ResidentMapOriginDescriptor::new(children)?)
+            }
             DescriptorRecordKind::ResidentBinaryLease => {
                 // SAFETY: the validated source plan selects this complete
                 // concrete lease for the source borrow.
@@ -22508,6 +26109,99 @@ fn initialize_relocated_descriptors(
         )?;
     }
     Ok(())
+}
+
+fn rewrite_resident_map_origin_overlay(
+    source: &LiveB5Source<'_>,
+    enclosing: &HamtDescriptor,
+    collection: &B5CollectionPlan,
+    memo: &mut OtpHamtTopologyRewriteMemo<ResidentMapOriginToken, ResidentMapOriginToken>,
+) -> Result<ResidentMapOriginOverlay, B5RelocationRejection> {
+    let map = enclosing
+        .origins
+        .map
+        .rewrite_shared_topology(memo, &mut |key, value| {
+            Ok((
+                rewrite_resident_map_origin_token(
+                    source,
+                    enclosing,
+                    key,
+                    ResidentMapOriginRole::Key,
+                    collection,
+                )?,
+                rewrite_resident_map_origin_token(
+                    source,
+                    enclosing,
+                    value,
+                    ResidentMapOriginRole::Value,
+                    collection,
+                )?,
+            ))
+        })
+        .map_err(map_origin_topology_rewrite_error)?;
+    Ok(ResidentMapOriginOverlay { map })
+}
+
+fn map_origin_topology_rewrite_error(
+    rejection: OtpHamtError<B5RelocationRejection>,
+) -> B5RelocationRejection {
+    match rejection {
+        OtpHamtError::Semantic(rejection) => rejection,
+        OtpHamtError::Storage(_) => B5RelocationRejection::TraversalAllocationFailure,
+        OtpHamtError::SemanticContract(message) | OtpHamtError::Invariant(message) => {
+            B5RelocationRejection::PersistentMap(PersistentMapRejection::InvalidHamtInvariant {
+                message,
+            })
+        }
+        OtpHamtError::DuplicateKey | OtpHamtError::MissingKey => {
+            B5RelocationRejection::PersistentMap(PersistentMapRejection::InvalidHamtInvariant {
+                message: "topology rewrite changed resident HAMT membership",
+            })
+        }
+    }
+}
+
+fn rewrite_resident_map_origin_token(
+    source: &LiveB5Source<'_>,
+    enclosing: &HamtDescriptor,
+    token: &ResidentMapOriginToken,
+    role: ResidentMapOriginRole,
+    collection: &B5CollectionPlan,
+) -> Result<ResidentMapOriginToken, B5RelocationRejection> {
+    let location = RelocationWordLocation::Root(0);
+    let qualified = source.qualify_resident_map_origin(enclosing, *token, role, location)?;
+    let destination_index = collection
+        .cold
+        .destination_by_source_slot
+        .get(qualified.source_index)
+        .copied()
+        .filter(|index| *index != COLLECTION_UNMAPPED)
+        .ok_or(
+            B5RelocationRejection::ReachableDescriptorMissingFromCollection {
+                source_slot: qualified.source_index,
+            },
+        )?;
+    let destination_generation = *collection
+        .cold
+        .destination_generations
+        .get(destination_index)
+        .ok_or(
+            B5RelocationRejection::ReachableDescriptorMissingFromCollection {
+                source_slot: qualified.source_index,
+            },
+        )?;
+    let one_based = u32::try_from(
+        destination_index
+            .checked_add(1)
+            .ok_or(B5ProjectionRejection::SlotOutOfBounds)?,
+    )
+    .map_err(|_| B5ProjectionRejection::SlotOutOfBounds)?;
+    let word = ExecutionWord::external(ExternalKind::Boxed, one_based, qualified.offset)
+        .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?;
+    Ok(ResidentMapOriginToken {
+        word,
+        generation: destination_generation,
+    })
 }
 
 fn initialize_relocated_descriptor_slot(
@@ -25071,6 +28765,7 @@ fn detach_descriptor_family(kind: DescriptorRecordKind) -> MigrationTermFamily {
         DescriptorRecordKind::ResidentPid => MigrationTermFamily::Pid,
         DescriptorRecordKind::ResidentFlatMap => MigrationTermFamily::FlatMap,
         DescriptorRecordKind::HamtMap => MigrationTermFamily::HamtMap,
+        DescriptorRecordKind::ResidentMapOrigin => MigrationTermFamily::HamtMap,
         DescriptorRecordKind::ResidentBinaryLease => MigrationTermFamily::Binary,
         DescriptorRecordKind::ResidentMatchContext => MigrationTermFamily::MatchContext,
         DescriptorRecordKind::ResidentNativeRecord => MigrationTermFamily::NativeRecord,
@@ -25492,6 +29187,9 @@ fn detach_descriptor_plan<'source, 'owner>(
                 }),
                 children: none,
             })
+        }
+        DescriptorRecordKind::ResidentMapOrigin => {
+            Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant)
         }
         DescriptorRecordKind::ResidentBinaryLease | DescriptorRecordKind::ResidentMatchContext => {
             Err(RegionSetFragmentDetachRejection::UnsupportedFamily(
@@ -26864,6 +30562,7 @@ fn trace_b5_reachability(
         descriptors: zeroed_trace_marks(source.descriptor.cold_len)?,
         binary_vheap: B5BinaryVHeapScan::default(),
     };
+    let mut origin_allocations = HashSet::<OtpHamtAllocationIdentity>::new();
     let mut cursor = 0_usize;
 
     while cursor < pending.len() {
@@ -27048,8 +30747,14 @@ fn trace_b5_reachability(
                     return Err(B5RelocationRejection::ExternalSlotOutOfBounds { location });
                 }
                 let (_, plan, record) = source.record_pointer(index)?;
-                if plan.kind == DescriptorRecordKind::ResidentBinaryLease {
-                    return Err(B5RelocationRejection::BinaryLeaseEscaped { location });
+                match plan.kind {
+                    DescriptorRecordKind::ResidentBinaryLease => {
+                        return Err(B5RelocationRejection::BinaryLeaseEscaped { location });
+                    }
+                    DescriptorRecordKind::ResidentMapOrigin => {
+                        return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+                    }
+                    _ => {}
                 }
                 if std::mem::replace(&mut reachability.descriptors[index], 1) != 0 {
                     continue;
@@ -27142,6 +30847,86 @@ fn trace_b5_reachability(
                             observation.lease_count,
                             &mut reachability.binary_vheap,
                         )?;
+                        let mut events = descriptor.origins.map.physical_events();
+                        while let Some(event) = events.next() {
+                            let Some(identity) = event.allocation_identity() else {
+                                continue;
+                            };
+                            if origin_allocations.contains(&identity) {
+                                if matches!(
+                                    event,
+                                    OtpHamtPhysicalEvent::HeadBitmapStart { .. }
+                                        | OtpHamtPhysicalEvent::HeadArray16Start { .. }
+                                        | OtpHamtPhysicalEvent::BitmapStart { .. }
+                                        | OtpHamtPhysicalEvent::CollisionStart { .. }
+                                        | OtpHamtPhysicalEvent::CollisionSequenceLeafStart { .. }
+                                        | OtpHamtPhysicalEvent::CollisionSequenceBranchStart { .. }
+                                ) {
+                                    events.skip_current_container();
+                                }
+                                continue;
+                            }
+                            origin_allocations
+                                .try_reserve(1)
+                                .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+                            origin_allocations.insert(identity);
+                            let OtpHamtPhysicalEvent::Entry(entry) = event else {
+                                continue;
+                            };
+                            for (role, token) in
+                                [entry.key(), entry.value()].into_iter().enumerate()
+                            {
+                                let location = RelocationWordLocation::DescriptorChild {
+                                    one_based_slot,
+                                    index: role,
+                                };
+                                let qualified = source.qualify_resident_map_origin(
+                                    descriptor,
+                                    *token,
+                                    if role == 0 {
+                                        ResidentMapOriginRole::Key
+                                    } else {
+                                        ResidentMapOriginRole::Value
+                                    },
+                                    location,
+                                )?;
+                                if std::mem::replace(
+                                    &mut reachability.descriptors[qualified.source_index],
+                                    1,
+                                ) != 0
+                                {
+                                    continue;
+                                }
+                                let origin_slot = NonZeroU32::new(
+                                    u32::try_from(qualified.source_index + 1)
+                                        .map_err(|_| B5ProjectionRejection::SlotOutOfBounds)?,
+                                )
+                                .expect("a one-based origin slot is nonzero");
+                                for (child_index, child) in qualified
+                                    .descriptor
+                                    .children
+                                    .slots
+                                    .iter()
+                                    .copied()
+                                    .enumerate()
+                                {
+                                    push_b5_trace_work(
+                                        &mut pending,
+                                        traversal_bound,
+                                        (
+                                            child,
+                                            RelocationWordLocation::DescriptorChild {
+                                                one_based_slot: origin_slot,
+                                                index: child_index,
+                                            },
+                                        ),
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    DescriptorRecordKind::ResidentMapOrigin => {
+                        unreachable!("private origin records are rejected before visitation")
                     }
                     DescriptorRecordKind::ResidentBinaryLease => {
                         unreachable!("support-only leases are rejected before visitation")
@@ -27641,6 +31426,13 @@ fn b5_trace_traversal_bound(
                 // but contributes no charge. The reachable trace folds it once.
                 0
             }
+            DescriptorRecordKind::ResidentMapOrigin => {
+                // SAFETY: checked record kind and extent select this complete
+                // private origin descriptor.
+                let descriptor = unsafe { &*record.cast::<ResidentMapOriginDescriptor>().as_ptr() };
+                descriptor.validate()?;
+                descriptor.children.len()
+            }
             DescriptorRecordKind::ResidentBinaryLease => {
                 // SAFETY: checked concrete-record premise.
                 unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() }
@@ -27992,6 +31784,16 @@ fn write_resident_descriptor_record(
                     .write(record);
             }
         }
+        ResidentDescriptorInput::MapOrigin(record) => {
+            // SAFETY: caller validated the private origin kind, exact offset,
+            // alignment, extent, and one-time initialization.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentMapOriginDescriptor>()
+                    .write(record);
+            }
+        }
         ResidentDescriptorInput::BinaryLease(record) => {
             // SAFETY: caller validated the concrete kind, exact offset,
             // alignment, extent, and one-time initialization.
@@ -28140,6 +31942,16 @@ unsafe fn drop_descriptor_record(base: NonNull<u8>, plan: DescriptorRecordPlan) 
                 base.as_ptr()
                     .add(plan.offset)
                     .cast::<HamtDescriptor>()
+                    .drop_in_place();
+            }
+        }
+        DescriptorRecordKind::ResidentMapOrigin => {
+            // SAFETY: caller's exact initialized prefix proves this private
+            // origin value remains live at the checked record start.
+            unsafe {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentMapOriginDescriptor>()
                     .drop_in_place();
             }
         }
@@ -28300,6 +32112,7 @@ mod tests {
     use crate::Term;
     use crate::atom_registry;
     use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
+    use crate::otp_hamt::{InsertPolicy, KeySemantics, MapKeyHash64, ValueIdentity};
     use crate::{
         ExternalNodeLease, FragmentStorageWord, ModuleLiteralInput, NodeIdentityReservation,
         OwnedTerm, OwnedTermCohort, OwnedTermVisitEvent, OwnedTermVisitFailure, OwnedTermVisitor,
@@ -30806,7 +34619,7 @@ mod tests {
         assert_eq!(success.exported_roots.len(), 2);
         assert_eq!(success.exported_roots[0], success.exported_roots[1]);
         let projection = owner_projection_state(&success.owner);
-        assert_eq!(projection.requested_bytes, 192);
+        assert_eq!(projection.requested_bytes, 200);
         assert_eq!(projection.descriptor.young_len, 6);
         assert_eq!(projection.descriptor.cold_len, 1);
         assert_eq!(projection.direct_words[0].2, DirectStartShape::Boxed);
@@ -31017,7 +34830,7 @@ mod tests {
             ));
             assert_eq!(success.exported_roots[1], external_word(2));
             let projection = owner_projection_state(&success.owner);
-            assert_eq!(projection.requested_bytes, 240);
+            assert_eq!(projection.requested_bytes, 248);
             assert_eq!(projection.descriptor.young_len, 6);
             assert_eq!(projection.descriptor.cold_len, 2);
             assert!(matches!(
@@ -32351,7 +36164,7 @@ mod tests {
                 .install_fragment_copy(&domain.lease, Box::new([]), transit)
                 .unwrap_or_else(|_| panic!("unaligned leased BitBinary copy must succeed"));
             let projection = owner_projection_state(&success.owner);
-            assert_eq!(projection.requested_bytes, 192);
+            assert_eq!(projection.requested_bytes, 200);
             assert_eq!(
                 projection.direct_words[0].3,
                 ObjectStorageWord::header(ObjectKind::BitBinary, 5).unwrap()
@@ -32378,7 +36191,7 @@ mod tests {
                 .install_fragment_copy(&domain.lease, Box::new([]), transit)
                 .unwrap_or_else(|_| panic!("distinct leased loci must copy"));
             let projection = owner_projection_state(&success.owner);
-            assert_eq!(projection.requested_bytes, 296);
+            assert_eq!(projection.requested_bytes, 312);
             assert_eq!(projection.descriptor.young_len, 12);
             assert_eq!(projection.descriptor.cold_len, 2);
             assert_ne!(success.exported_roots[0], success.exported_roots[1]);
@@ -32514,8 +36327,8 @@ mod tests {
             .install_fragment_copy(&domain.lease, existing_roots, transit)
             .unwrap_or_else(|_| panic!("the inhabited binary import must install"));
         let after = owner_projection_state(&success.owner);
-        assert_eq!(after.requested_bytes, 312);
-        assert_eq!(after.requested_bytes - before.requested_bytes, 56);
+        assert_eq!(after.requested_bytes, 320);
+        assert_eq!(after.requested_bytes - before.requested_bytes, 64);
         assert_eq!(after.descriptor.young_len, 9);
         assert_eq!(after.descriptor.young_capacity, 9);
         assert_eq!(after.descriptor.cold_len, 2);
@@ -41304,6 +45117,83 @@ mod tests {
         hamt_descriptor_for_store(&persistent_store(domain), slot_index)
     }
 
+    fn hybrid_hamt_descriptor_for_origin(
+        domain: &Domain,
+        slot_index: usize,
+        one_based_origin_slot: u32,
+    ) -> FreshHamtDescriptorInput {
+        struct TokenSemantics;
+
+        impl KeySemantics<ResidentMapOriginToken> for TokenSemantics {
+            type Error = core::convert::Infallible;
+            type Workspace = ();
+
+            fn strict_eq(
+                &self,
+                left: &ResidentMapOriginToken,
+                right: &ResidentMapOriginToken,
+                (): &mut (),
+            ) -> Result<bool, Self::Error> {
+                Ok(left == right)
+            }
+
+            fn compare(
+                &self,
+                left: &ResidentMapOriginToken,
+                right: &ResidentMapOriginToken,
+                (): &mut (),
+            ) -> Result<core::cmp::Ordering, Self::Error> {
+                Ok(left.word.raw().cmp(&right.word.raw()))
+            }
+        }
+
+        struct TokenIdentity;
+
+        impl ValueIdentity<ResidentMapOriginToken> for TokenIdentity {
+            fn identical(
+                &self,
+                stored: &ResidentMapOriginToken,
+                incoming: &ResidentMapOriginToken,
+            ) -> bool {
+                stored == incoming
+            }
+        }
+
+        let store = persistent_store(domain);
+        let hash = store
+            .map_update_hash_for_test(&persistent_small(8))
+            .unwrap();
+        let token = |offset| ResidentMapOriginToken {
+            word: ExecutionWord::external(ExternalKind::Boxed, one_based_origin_slot, offset)
+                .unwrap(),
+            generation: DescriptorSlotGeneration::INITIAL,
+        };
+        let origins = match ResidentMapOriginOverlay::empty().map.insert(
+            MapKeyHash64::from_raw(hash),
+            token(ResidentMapOriginDescriptor::KEY_OFFSET),
+            token(ResidentMapOriginDescriptor::VALUE_OFFSET),
+            InsertPolicy::Put,
+            &TokenSemantics,
+            &mut (),
+            &TokenIdentity,
+        ) {
+            Ok(mutation) => Arc::new(ResidentMapOriginOverlay { map: mutation.map }),
+            Err(_) => panic!("the all-family Hybrid overlay must insert"),
+        };
+        let forest = Arc::new(PersistentSemanticForest::from_store(Arc::clone(&store)).unwrap());
+        FreshHamtDescriptorInput {
+            slot_index,
+            descriptor: Some(HamtDescriptor::relocated(
+                store,
+                HamtSemanticAuthority::Hybrid {
+                    plan: Arc::clone(forest.semantic_plan()),
+                },
+                origins,
+                BinaryLeaseGeneration::Young,
+            )),
+        }
+    }
+
     fn hamt_only_input(
         store: &Arc<PersistentMapStore>,
         descriptor_count: usize,
@@ -41353,14 +45243,25 @@ mod tests {
                     BinaryLeaseGeneration::Young,
                     Arc::from(vec![0x5a; 1024]),
                 )),
+                Some(ResidentDescriptorInput::MapOrigin(
+                    ResidentMapOriginDescriptor::new(
+                        vec![
+                            ExecutionWord::small(8).unwrap(),
+                            ExecutionWord::small(80).unwrap(),
+                        ]
+                        .into_boxed_slice(),
+                    )
+                    .unwrap(),
+                )),
                 Some(ResidentDescriptorInput::MatchContext(
                     ResidentMatchContextDescriptor::new(nil_word(), 0, 0).unwrap(),
                 )),
                 Some(native_record(2)),
             ]
             .into_boxed_slice(),
-            hamt_descriptors: vec![hamt_descriptor(domain, 9)].into_boxed_slice(),
-            descriptor_capacity: 13,
+            hamt_descriptors: vec![hybrid_hamt_descriptor_for_origin(domain, 9, 12)]
+                .into_boxed_slice(),
+            descriptor_capacity: 14,
         }
     }
 
@@ -42164,8 +46065,8 @@ mod tests {
         let binary = owner
             .direct_execution_word_for_test(DirectSpace::Young, 4, DirectKind::Boxed)
             .unwrap();
-        let match_context = external_word(12);
-        let native_record = external_word(13);
+        let match_context = external_word(13);
+        let native_record = external_word(14);
 
         owner
             .overwrite_direct_execution_for_test(DirectSpace::Young, 1, old)
@@ -42201,13 +46102,13 @@ mod tests {
             .overwrite_descriptor_child_for_test(NonZeroU32::new(9).unwrap(), 3, flat_map)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(12).unwrap(), 0, binary)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(13).unwrap(), 0, binary)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(13).unwrap(), 0, young)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(14).unwrap(), 0, young)
             .unwrap();
         owner
-            .overwrite_descriptor_child_for_test(NonZeroU32::new(13).unwrap(), 1, flat_map)
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(14).unwrap(), 1, flat_map)
             .unwrap();
 
         let roots = vec![
@@ -42508,6 +46409,10 @@ mod tests {
             store_address: usize,
             observation: HamtDescriptorObservation,
         },
+        MapOrigin {
+            reference: DescriptorReference,
+            children: Box<[ExecutionWord]>,
+        },
         BinaryLease {
             reference: DescriptorReference,
             payload_address: usize,
@@ -42586,6 +46491,18 @@ mod tests {
                     old_index: descriptor.old_index,
                     old_uniq: descriptor.old_uniq,
                     kind: descriptor.kind,
+                });
+                continue;
+            }
+            if reference.kind == DescriptorRecordKind::ResidentMapOrigin {
+                let (_, _, record) = source.record_pointer(index).unwrap();
+                // SAFETY: the checked record reference names this exact live
+                // private descriptor kind in the stopped test owner.
+                let descriptor = unsafe { &*record.cast::<ResidentMapOriginDescriptor>().as_ptr() };
+                descriptor.validate().unwrap();
+                descriptors.push(DescriptorProjectionState::MapOrigin {
+                    reference,
+                    children: descriptor.children.slots.clone(),
                 });
                 continue;
             }
@@ -42889,8 +46806,8 @@ mod tests {
         };
         let one_binary = B5LayoutPlan::prepare(&binary_input(1)).unwrap();
         let two_binaries = B5LayoutPlan::prepare(&binary_input(2)).unwrap();
-        assert_eq!(one_binary.allocation.size(), 136);
-        assert_eq!(two_binaries.allocation.size(), 192);
+        assert_eq!(one_binary.allocation.size(), 144);
+        assert_eq!(two_binaries.allocation.size(), 208);
         assert_eq!(
             two_binaries.allocation.size() - one_binary.allocation.size(),
             size_of::<ColdDescriptorSlot>() + size_of::<ResidentBinaryLeaseDescriptor>()
@@ -42987,7 +46904,7 @@ mod tests {
         assert_eq!(
             DescriptorRecordKind::ALL.map(DescriptorRecordKind::code),
             [
-                0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x8a, 0x8b, 0x8c, 0x8e, 0x8f,
+                0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f,
             ]
         );
 
@@ -44277,13 +48194,15 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
 
         assert_send_sync::<HamtDescriptor>();
-        assert_eq!(size_of::<HamtDescriptor>(), 32);
+        assert_eq!(size_of::<HamtDescriptor>(), 40);
         assert_eq!(align_of::<HamtDescriptor>(), 8);
 
         let domain = Domain::new();
         let store = persistent_store(&domain);
-        let expected_store_observation = store.observe().unwrap();
-        let expected_census_scratch = store.external_lease_census().unwrap().scratch;
+        let expected_census = store.external_lease_census().unwrap();
+        let expected_store_observation = expected_census.physical;
+        let expected_census_scratch = expected_census.scratch;
+        let expected_origins = ResidentMapOriginOverlay::empty().observe().unwrap();
         let input = hamt_only_input(&store, 2, 4);
         let plan = B5LayoutPlan::prepare(&input).unwrap();
         assert_eq!(plan.records.len(), 2);
@@ -44292,7 +48211,7 @@ mod tests {
                 .iter()
                 .all(|record| record.kind == DescriptorRecordKind::HamtMap)
         );
-        assert_eq!(plan.records[1].offset - plan.records[0].offset, 32);
+        assert_eq!(plan.records[1].offset - plan.records[0].offset, 40);
 
         let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
         assert_eq!(owner.requested_bytes().unwrap(), plan.allocation.size());
@@ -44320,16 +48239,20 @@ mod tests {
             assert_eq!(
                 descriptor.observe().unwrap(),
                 HamtDescriptorObservation {
-                    descriptor_record_bytes: 32,
+                    descriptor_record_bytes: 40,
                     binary_lease_generation: BinaryLeaseGeneration::Young,
                     store_arc_edges: 1,
                     semantic_forest_arc_edges: 1,
+                    semantic_plan_arc_edges: 0,
                     semantic_store_arc_edges: 2,
                     store_allocations: 1,
                     known_store_payload_bytes: size_of::<PersistentMapStore>(),
                     known_semantic_payload_bytes: descriptor
-                        .semantic
+                        .detached_semantic()
+                        .unwrap()
+                        .0
                         .retained_known_payload_bytes(),
+                    origins: expected_origins,
                     arc_header_bytes_unavailable: true,
                     allocator_header_bytes_unavailable: true,
                     rss_unavailable: true,
@@ -44384,6 +48307,1671 @@ mod tests {
         assert_eq!(Arc::strong_count(&store), 7);
         owner.close();
         assert_eq!(Arc::strong_count(&store), 1);
+    }
+
+    #[test]
+    fn hybrid_hamt_observation_covers_overlay_topology_and_resident_content() {
+        struct TokenSemantics;
+
+        impl KeySemantics<ResidentMapOriginToken> for TokenSemantics {
+            type Error = core::convert::Infallible;
+            type Workspace = ();
+
+            fn strict_eq(
+                &self,
+                left: &ResidentMapOriginToken,
+                right: &ResidentMapOriginToken,
+                (): &mut (),
+            ) -> Result<bool, Self::Error> {
+                Ok(left == right)
+            }
+
+            fn compare(
+                &self,
+                left: &ResidentMapOriginToken,
+                right: &ResidentMapOriginToken,
+                (): &mut (),
+            ) -> Result<core::cmp::Ordering, Self::Error> {
+                Ok(left.word.raw().cmp(&right.word.raw()))
+            }
+        }
+
+        struct TokenIdentity;
+
+        impl ValueIdentity<ResidentMapOriginToken> for TokenIdentity {
+            fn identical(
+                &self,
+                stored: &ResidentMapOriginToken,
+                incoming: &ResidentMapOriginToken,
+            ) -> bool {
+                stored == incoming
+            }
+        }
+
+        fn token(slot: u32, offset: u64) -> ResidentMapOriginToken {
+            ResidentMapOriginToken {
+                word: ExecutionWord::external(ExternalKind::Boxed, slot, offset).unwrap(),
+                generation: DescriptorSlotGeneration::INITIAL,
+            }
+        }
+
+        let key = token(1, ResidentMapOriginDescriptor::KEY_OFFSET);
+        let first_value = token(1, ResidentMapOriginDescriptor::VALUE_OFFSET);
+        let first = match ResidentMapOriginOverlay::empty().map.insert(
+            MapKeyHash64::from_raw(7),
+            key,
+            first_value,
+            InsertPolicy::Put,
+            &TokenSemantics,
+            &mut (),
+            &TokenIdentity,
+        ) {
+            Ok(mutation) => mutation.map,
+            Err(_) => panic!("first resident overlay entry must insert"),
+        };
+        let first = ResidentMapOriginOverlay { map: first };
+        let first_observation = first.observe().unwrap();
+        assert_eq!(first_observation.logical_entries, 1);
+        assert_eq!(first_observation.head_allocations, 1);
+        assert_eq!(first_observation.bitmap_allocations, 0);
+        assert_eq!(first_observation.collision_allocations, 0);
+        assert_eq!(first_observation.entry_allocations, 1);
+        assert_eq!(first_observation.known_allocations, 4);
+        assert_eq!(first_observation.resident_roots, 2);
+        assert!(first_observation.known_payload_bytes > size_of::<ResidentMapOriginOverlay>());
+
+        let second = match first.map.insert(
+            MapKeyHash64::from_raw(7),
+            token(1, ResidentMapOriginDescriptor::KEY_OFFSET),
+            token(2, ResidentMapOriginDescriptor::VALUE_OFFSET),
+            InsertPolicy::Put,
+            &TokenSemantics,
+            &mut (),
+            &TokenIdentity,
+        ) {
+            Ok(mutation) => mutation.map,
+            Err(_) => panic!("resident overlay value replacement must insert"),
+        };
+        let second = ResidentMapOriginOverlay { map: second };
+        let second_observation = second.observe().unwrap();
+        assert_eq!(second_observation.logical_entries, 1);
+        assert_ne!(
+            first_observation.content_fingerprint,
+            second_observation.content_fingerprint
+        );
+
+        let domain = Domain::new();
+        let store = persistent_store(&domain);
+        let forest = Arc::new(PersistentSemanticForest::from_store(Arc::clone(&store)).unwrap());
+        let plan = Arc::clone(forest.semantic_plan());
+        let first_descriptor = HamtDescriptor::relocated(
+            Arc::clone(&store),
+            HamtSemanticAuthority::Hybrid {
+                plan: Arc::clone(&plan),
+            },
+            Arc::new(first),
+            BinaryLeaseGeneration::Young,
+        );
+        let second_descriptor = HamtDescriptor::relocated(
+            store,
+            HamtSemanticAuthority::Hybrid { plan },
+            Arc::new(second),
+            BinaryLeaseGeneration::Young,
+        );
+        assert_ne!(
+            first_descriptor.observe().unwrap(),
+            second_descriptor.observe().unwrap()
+        );
+    }
+
+    #[test]
+    fn map_update_candidate_equality_binds_descendants_without_advancing_the_task() {
+        let domain = Domain::new();
+        let leaf = PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(
+            Arc::new(
+                PersistentMapStore::from_hamt_pairs_last_wins(
+                    domain.vm.clone(),
+                    (0..33)
+                        .map(|value| (persistent_small(value), persistent_small(value + 1)))
+                        .collect(),
+                )
+                .unwrap(),
+            ),
+        ));
+        let middle = PersistentRoot::from_nested_store_edge(
+            PersistentNestedStoreEdge::from_shared(Arc::new(
+                PersistentMapStore::from_hamt_pairs_last_wins(
+                    domain.vm.clone(),
+                    vec![(persistent_small(2), leaf)],
+                )
+                .unwrap(),
+            )),
+        );
+        let candidate_key = PersistentRoot::from_nested_store_edge(
+            PersistentNestedStoreEdge::from_shared(Arc::new(
+                PersistentMapStore::from_hamt_pairs_last_wins(
+                    domain.vm.clone(),
+                    vec![(persistent_small(1), middle)],
+                )
+                .unwrap(),
+            )),
+        );
+        let mut pairs = (100..132)
+            .map(|value| (persistent_small(value), persistent_small(value + 1)))
+            .collect::<Vec<_>>();
+        pairs.push((candidate_key.clone(), persistent_small(7)));
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(domain.vm.clone(), pairs).unwrap(),
+        );
+        let hash = store.map_update_hash_for_test(&candidate_key).unwrap();
+        let owner = RegionSetOwner::build(&domain.lease, hamt_only_input(&store, 1, 1)).unwrap();
+        let source = external_word(1);
+        let receipt = owner
+            .prepare_map_update_semantic_plan_receipt(&domain.lease, source, 29, 5)
+            .unwrap();
+
+        let large = EtfTerm::Map(
+            (0_u8..33)
+                .map(|value| {
+                    (
+                        EtfTerm::SmallInteger(value),
+                        EtfTerm::SmallInteger(value + 1),
+                    )
+                })
+                .collect(),
+        );
+        let incoming = EtfTerm::Map(vec![(
+            EtfTerm::SmallInteger(1),
+            EtfTerm::Map(vec![(EtfTerm::SmallInteger(2), large)]),
+        )]);
+        let cohort = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&incoming)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let selected = cohort.select_role(&cohort.roles()[0]).unwrap();
+        let capability = cohort.lexical_semantic_capability();
+        let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+        let mut binding_needs = 0_usize;
+        let mut pair_needs = 0_usize;
+        let mut charged = 0_usize;
+        loop {
+            let progress = selected
+                .with_term_ref(|incoming| {
+                    owner.start_or_resume_map_update_candidate_equality(
+                        &domain.lease,
+                        &receipt,
+                        source,
+                        29,
+                        5,
+                        hash,
+                        0,
+                        &mut workspace,
+                        &capability,
+                        PreparedLexicalSemanticOperandRef::Activated(&incoming),
+                        None,
+                        1,
+                    )
+                })
+                .unwrap()
+                .unwrap();
+            match progress {
+                PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
+                    assert_eq!(work_charged, 1);
+                    charged += work_charged;
+                }
+                PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
+                    work_charged,
+                    ..
+                } => {
+                    assert_eq!(work_charged, 0);
+                    pair_needs += 1;
+                    workspace.try_reserve_pending_pair_capacity().unwrap();
+                }
+                PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
+                    work_charged,
+                    family: PreparedMapUpdateSemanticBindingCapacity::NestedStore,
+                } => {
+                    assert_eq!(work_charged, 0);
+                    let tasks = workspace.semantic.pair_tasks.clone();
+                    let cursor = workspace.semantic.scalar_cursor;
+                    let repeated = selected
+                        .with_term_ref(|incoming| {
+                            owner.start_or_resume_map_update_candidate_equality(
+                                &domain.lease,
+                                &receipt,
+                                source,
+                                29,
+                                5,
+                                hash,
+                                0,
+                                &mut workspace,
+                                &capability,
+                                PreparedLexicalSemanticOperandRef::Activated(&incoming),
+                                None,
+                                1,
+                            )
+                        })
+                        .unwrap()
+                        .unwrap();
+                    assert!(matches!(
+                        repeated,
+                        PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
+                            work_charged: 0,
+                            family: PreparedMapUpdateSemanticBindingCapacity::NestedStore,
+                        }
+                    ));
+                    assert_eq!(workspace.semantic.pair_tasks, tasks);
+                    assert_eq!(workspace.semantic.scalar_cursor, cursor);
+                    workspace.try_reserve_pending_binding_capacity().unwrap();
+                    binding_needs += 1;
+                }
+                PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
+                    family: PreparedMapUpdateSemanticBindingCapacity::Fragment,
+                    ..
+                } => panic!("the nested Store chain must not request a Fragment owner"),
+                PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot { .. } => {
+                    panic!("an immutable base candidate must not request a resident root")
+                }
+                PreparedMapUpdateCandidateSemanticProgress::Ready {
+                    work_charged,
+                    equal,
+                } => {
+                    charged += work_charged;
+                    assert!(equal);
+                    break;
+                }
+            }
+        }
+        assert!(binding_needs > 0);
+        assert!(pair_needs > 0);
+        assert!(charged > 0);
+        assert_eq!(workspace.retained_state_for_test(), (true, Some(0), 3));
+        assert!(workspace.bindings.nested_family_is_capacity_full());
+
+        let mut repeated_binding_needs = 0_usize;
+        loop {
+            let progress = selected
+                .with_term_ref(|incoming| {
+                    owner.start_or_resume_map_update_candidate_equality(
+                        &domain.lease,
+                        &receipt,
+                        source,
+                        29,
+                        5,
+                        hash,
+                        0,
+                        &mut workspace,
+                        &capability,
+                        PreparedLexicalSemanticOperandRef::Activated(&incoming),
+                        None,
+                        64,
+                    )
+                })
+                .unwrap()
+                .unwrap();
+            match progress {
+                PreparedMapUpdateCandidateSemanticProgress::Pending { .. } => {}
+                PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity { .. } => {
+                    workspace.try_reserve_pending_pair_capacity().unwrap();
+                }
+                PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity { .. } => {
+                    repeated_binding_needs += 1;
+                    workspace.try_reserve_pending_binding_capacity().unwrap();
+                }
+                PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot { .. } => {
+                    panic!("an immutable base candidate must not request a resident root")
+                }
+                PreparedMapUpdateCandidateSemanticProgress::Ready { equal, .. } => {
+                    assert!(equal);
+                    break;
+                }
+            }
+        }
+        assert_eq!(repeated_binding_needs, 0);
+    }
+
+    #[test]
+    fn map_update_candidate_equality_queries_resident_overlay_before_base() {
+        struct TokenSemantics;
+
+        impl KeySemantics<ResidentMapOriginToken> for TokenSemantics {
+            type Error = core::convert::Infallible;
+            type Workspace = ();
+
+            fn strict_eq(
+                &self,
+                left: &ResidentMapOriginToken,
+                right: &ResidentMapOriginToken,
+                (): &mut (),
+            ) -> Result<bool, Self::Error> {
+                Ok(left == right)
+            }
+
+            fn compare(
+                &self,
+                left: &ResidentMapOriginToken,
+                right: &ResidentMapOriginToken,
+                (): &mut (),
+            ) -> Result<core::cmp::Ordering, Self::Error> {
+                Ok(left.word.raw().cmp(&right.word.raw()))
+            }
+        }
+
+        struct TokenIdentity;
+
+        impl ValueIdentity<ResidentMapOriginToken> for TokenIdentity {
+            fn identical(
+                &self,
+                stored: &ResidentMapOriginToken,
+                incoming: &ResidentMapOriginToken,
+            ) -> bool {
+                stored == incoming
+            }
+        }
+
+        let domain = Domain::new();
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                core::iter::once(7)
+                    .chain(100..133)
+                    .map(|value| (persistent_small(value), persistent_small(value + 1)))
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let key = persistent_small(7);
+        let hash = store.map_update_hash_for_test(&key).unwrap();
+        let key_token = ResidentMapOriginToken {
+            word: ExecutionWord::external(
+                ExternalKind::Boxed,
+                1,
+                ResidentMapOriginDescriptor::KEY_OFFSET,
+            )
+            .unwrap(),
+            generation: DescriptorSlotGeneration::INITIAL,
+        };
+        let value_token = ResidentMapOriginToken {
+            word: ExecutionWord::external(
+                ExternalKind::Boxed,
+                1,
+                ResidentMapOriginDescriptor::VALUE_OFFSET,
+            )
+            .unwrap(),
+            generation: DescriptorSlotGeneration::INITIAL,
+        };
+        // Force the exact-distinct resident key 8 into key 7's test route.
+        // Production admission computes each route hash from its qualified
+        // key and separately proves that base and overlay keys are disjoint.
+        let overlay = match ResidentMapOriginOverlay::empty().map.insert(
+            MapKeyHash64::from_raw(hash),
+            key_token,
+            value_token,
+            InsertPolicy::Put,
+            &TokenSemantics,
+            &mut (),
+            &TokenIdentity,
+        ) {
+            Ok(mutation) => Arc::new(ResidentMapOriginOverlay { map: mutation.map }),
+            Err(_) => panic!("resident overlay fixture must insert"),
+        };
+        let forest = Arc::new(PersistentSemanticForest::from_store(Arc::clone(&store)).unwrap());
+        let descriptor = HamtDescriptor::relocated(
+            Arc::clone(&store),
+            HamtSemanticAuthority::Hybrid {
+                plan: Arc::clone(forest.semantic_plan()),
+            },
+            overlay,
+            BinaryLeaseGeneration::Young,
+        );
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
+                    ResidentMapOriginDescriptor::new(
+                        vec![
+                            ExecutionWord::small(8).unwrap(),
+                            ExecutionWord::small(80).unwrap(),
+                        ]
+                        .into_boxed_slice(),
+                    )
+                    .unwrap(),
+                ))]
+                .into_boxed_slice(),
+                hamt_descriptors: vec![FreshHamtDescriptorInput {
+                    slot_index: 1,
+                    descriptor: Some(descriptor),
+                }]
+                .into_boxed_slice(),
+                descriptor_capacity: 2,
+            },
+        )
+        .unwrap();
+        let source = external_word(2);
+        let (class, bounded_len, generic_hash) = owner
+            .with_owner_term_ref(source, |term| {
+                (
+                    term.class(),
+                    term.bounded_structural_len(0),
+                    term.exact_hash(),
+                )
+            })
+            .unwrap();
+        assert_eq!(class.unwrap(), LexicalTermClass::Map { pairs: 35 });
+        assert_eq!(bounded_len.unwrap(), 35);
+        assert!(matches!(
+            generic_hash,
+            Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+        ));
+        let receipt = owner
+            .prepare_map_update_semantic_plan_receipt(&domain.lease, source, 31, 0)
+            .unwrap();
+        let incoming = domain
+            .lease
+            .activate_module_literal_image(
+                &[
+                    ModuleLiteralInput::etf(&EtfTerm::SmallInteger(8)),
+                    ModuleLiteralInput::etf(&EtfTerm::SmallInteger(7)),
+                ],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let capability = incoming.lexical_semantic_capability();
+        let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+        for (role, candidate, expected) in [(0, 0, true), (1, 0, false), (1, 1, true)] {
+            let selected = incoming.select_role(&incoming.roles()[role]).unwrap();
+            let mut resident_candidate = None;
+            loop {
+                let progress = selected
+                    .with_term_ref(|incoming| {
+                        owner.start_or_resume_map_update_candidate_equality(
+                            &domain.lease,
+                            &receipt,
+                            source,
+                            31,
+                            0,
+                            hash,
+                            candidate,
+                            &mut workspace,
+                            &capability,
+                            PreparedLexicalSemanticOperandRef::Activated(&incoming),
+                            resident_candidate,
+                            1,
+                        )
+                    })
+                    .unwrap()
+                    .unwrap();
+                match progress {
+                    PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
+                        assert_eq!(work_charged, 1);
+                    }
+                    PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity { .. } => {
+                        workspace.try_reserve_pending_pair_capacity().unwrap();
+                    }
+                    PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity { .. } => {
+                        workspace.try_reserve_pending_binding_capacity().unwrap();
+                    }
+                    PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                        work_charged,
+                        need,
+                    } => {
+                        assert_eq!(work_charged, 0);
+                        let tasks = workspace.semantic.pair_tasks.clone();
+                        let cursor = workspace.semantic.scalar_cursor;
+                        let repeated = selected
+                            .with_term_ref(|incoming| {
+                                owner.start_or_resume_map_update_candidate_equality(
+                                    &domain.lease,
+                                    &receipt,
+                                    source,
+                                    31,
+                                    0,
+                                    hash,
+                                    candidate,
+                                    &mut workspace,
+                                    &capability,
+                                    PreparedLexicalSemanticOperandRef::Activated(&incoming),
+                                    None,
+                                    1,
+                                )
+                            })
+                            .unwrap()
+                            .unwrap();
+                        let PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                            work_charged: repeated_work,
+                            need: repeated_need,
+                        } = repeated
+                        else {
+                            panic!("an unfulfilled resident need must repeat")
+                        };
+                        assert_eq!(repeated_work, 0);
+                        assert!(repeated_need.matches(&need));
+                        assert_eq!(workspace.semantic.pair_tasks, tasks);
+                        assert_eq!(workspace.semantic.scalar_cursor, cursor);
+                        let mut occupied_slot = ExecutionWord::small(91).unwrap();
+                        assert!(matches!(
+                            owner.fulfill_map_update_resident_semantic_root(
+                                &domain.lease,
+                                source,
+                                31,
+                                0,
+                                &need,
+                                &mut occupied_slot,
+                            ),
+                            Err(PreparedMapUpdateSemanticPlanRejection::Candidate)
+                        ));
+                        assert_eq!(occupied_slot, ExecutionWord::small(91).unwrap());
+                        let mut wrong_generation_slot = ExecutionWord::nil();
+                        assert!(matches!(
+                            owner.fulfill_map_update_resident_semantic_root(
+                                &domain.lease,
+                                source,
+                                32,
+                                0,
+                                &need,
+                                &mut wrong_generation_slot,
+                            ),
+                            Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch)
+                        ));
+                        assert_eq!(wrong_generation_slot, ExecutionWord::nil());
+                        let mut wrong_plan = need.clone();
+                        let PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate {
+                            plan,
+                            ..
+                        } = &mut wrong_plan.locus;
+                        *plan = Weak::new();
+                        let mut wrong_plan_slot = ExecutionWord::nil();
+                        assert!(matches!(
+                            owner.fulfill_map_update_resident_semantic_root(
+                                &domain.lease,
+                                source,
+                                31,
+                                0,
+                                &wrong_plan,
+                                &mut wrong_plan_slot,
+                            ),
+                            Err(PreparedMapUpdateSemanticPlanRejection::PlanIdentityMismatch)
+                        ));
+                        assert_eq!(wrong_plan_slot, ExecutionWord::nil());
+                        let mut wrong_route = need.clone();
+                        let PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate {
+                            overlay_candidate_count,
+                            ..
+                        } = &mut wrong_route.locus;
+                        *overlay_candidate_count += 1;
+                        let mut wrong_route_slot = ExecutionWord::nil();
+                        assert!(matches!(
+                            owner.fulfill_map_update_resident_semantic_root(
+                                &domain.lease,
+                                source,
+                                31,
+                                0,
+                                &wrong_route,
+                                &mut wrong_route_slot,
+                            ),
+                            Err(PreparedMapUpdateSemanticPlanRejection::Candidate)
+                        ));
+                        assert_eq!(wrong_route_slot, ExecutionWord::nil());
+                        let mut root = ExecutionWord::nil();
+                        owner
+                            .fulfill_map_update_resident_semantic_root(
+                                &domain.lease,
+                                source,
+                                31,
+                                0,
+                                &need,
+                                &mut root,
+                            )
+                            .unwrap();
+                        resident_candidate = Some(root);
+                    }
+                    PreparedMapUpdateCandidateSemanticProgress::Ready { equal, .. } => {
+                        assert_eq!(equal, expected);
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(workspace.retained_state_for_test(), (true, Some(1), 0));
+        owner.close();
+    }
+
+    #[test]
+    fn stopped_map_update_point_preserves_source_aliases_and_retries_logical_receipts() {
+        let domain = Domain::new();
+        let store = persistent_store(&domain);
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: vec![hamt_descriptor_for_store(&store, 0)].into_boxed_slice(),
+                descriptor_capacity: 1,
+            },
+        )
+        .unwrap();
+        let source = external_word(1);
+        let key = ExecutionWord::small(1).unwrap();
+        let stored_value = ExecutionWord::small(10).unwrap();
+        let changed_value = ExecutionWord::small(11).unwrap();
+        let hash = store
+            .map_update_hash_for_test(&persistent_small(1))
+            .unwrap();
+
+        let no_op_roots = vec![source, source, key, stored_value].into_boxed_slice();
+        let no_op = owner
+            .prepare_map_update_point_receipt(
+                &domain.lease,
+                71,
+                1,
+                source,
+                2,
+                key,
+                3,
+                stored_value,
+                hash,
+                PreparedMapUpdatePointRoute::Base {
+                    candidate: 0,
+                    insertion: 0,
+                },
+            )
+            .unwrap();
+        let no_op = owner
+            .install_prepared_map_update_point(&domain.lease, 71, no_op_roots, no_op)
+            .unwrap();
+        let RegionSetMapUpdatePointCommit::NoOp {
+            rewritten_existing_roots: no_op_roots,
+            result_root_ordinal: no_op_result_ordinal,
+        } = no_op
+        else {
+            panic!("a raw-identical base value must not publish a result")
+        };
+        assert_eq!(no_op_result_ordinal, 1);
+        assert_eq!(
+            no_op_roots
+                .iter()
+                .map(|word| word.raw())
+                .collect::<Vec<_>>(),
+            [source.raw(), source.raw(), key.raw(), stored_value.raw()]
+        );
+
+        let stale_roots = vec![source, source, key, changed_value].into_boxed_slice();
+        let stale = owner
+            .prepare_map_update_point_receipt(
+                &domain.lease,
+                72,
+                1,
+                source,
+                2,
+                key,
+                3,
+                changed_value,
+                hash,
+                PreparedMapUpdatePointRoute::Base {
+                    candidate: 0,
+                    insertion: 0,
+                },
+            )
+            .unwrap();
+        let stale =
+            match owner.install_prepared_map_update_point(&domain.lease, 73, stale_roots, stale) {
+                Ok(_) => panic!("a stale update generation must not install"),
+                Err(failure) => failure,
+            };
+        assert_eq!(
+            stale.rejection,
+            RegionSetMapUpdatePointRejection::SourceChanged
+        );
+        assert_eq!(stale.receipt.update_generation, 72);
+        assert_eq!(
+            stale
+                .existing_roots
+                .iter()
+                .map(|word| word.raw())
+                .collect::<Vec<_>>(),
+            [source.raw(), source.raw(), key.raw(), changed_value.raw()]
+        );
+
+        let changed = owner
+            .prepare_map_update_point_receipt(
+                &domain.lease,
+                74,
+                1,
+                source,
+                2,
+                key,
+                3,
+                changed_value,
+                hash,
+                PreparedMapUpdatePointRoute::Base {
+                    candidate: 0,
+                    insertion: 0,
+                },
+            )
+            .unwrap();
+        let changed = owner
+            .install_prepared_map_update_point(
+                &domain.lease,
+                74,
+                vec![source, source, key, changed_value].into_boxed_slice(),
+                changed,
+            )
+            .unwrap();
+        let RegionSetMapUpdatePointCommit::Changed {
+            rewritten_existing_roots: roots,
+            result_root_ordinal,
+            retirement_incident,
+            ..
+        } = changed
+        else {
+            panic!("a changed base value must publish a result")
+        };
+        assert_eq!(result_root_ordinal, 1);
+        assert!(!retirement_incident);
+        assert_eq!(roots[0].raw(), source.raw());
+        assert_ne!(roots[1].raw(), source.raw());
+        assert_eq!(roots[2].raw(), key.raw());
+        assert_eq!(roots[3].raw(), changed_value.raw());
+        let source_descriptor = owner.map_update_hamt_descriptor(roots[0]).unwrap();
+        assert_eq!(source_descriptor.store.len(), 1);
+        assert!(source_descriptor.origins.is_empty());
+        let result_descriptor = owner.map_update_hamt_descriptor(roots[1]).unwrap();
+        assert_eq!(result_descriptor.store.len(), 0);
+        assert_eq!(result_descriptor.origins.len(), 1);
+        let route = result_descriptor
+            .origins
+            .map
+            .prepare_query_route(MapKeyHash64::from_raw(hash))
+            .unwrap();
+        let candidate = route.candidate(0).unwrap().unwrap();
+        let live = LiveB5Source::open(&owner).unwrap();
+        for (token, role, expected) in [
+            (*candidate.key(), ResidentMapOriginRole::Key, key),
+            (
+                *candidate.value(),
+                ResidentMapOriginRole::Value,
+                changed_value,
+            ),
+        ] {
+            let qualified = live
+                .qualify_resident_map_origin(
+                    result_descriptor,
+                    token,
+                    role,
+                    RelocationWordLocation::Root(1),
+                )
+                .unwrap();
+            assert_eq!(qualified.descriptor.child(qualified.offset), Some(expected));
+        }
+
+        let overlay_no_op = owner
+            .prepare_map_update_point_receipt(
+                &domain.lease,
+                74,
+                1,
+                roots[1],
+                2,
+                roots[2],
+                3,
+                changed_value,
+                hash,
+                PreparedMapUpdatePointRoute::Overlay { candidate: 0 },
+            )
+            .unwrap();
+        let overlay_no_op = owner
+            .install_prepared_map_update_point(
+                &domain.lease,
+                74,
+                vec![roots[0], roots[1], roots[2], changed_value].into_boxed_slice(),
+                overlay_no_op,
+            )
+            .unwrap();
+        let RegionSetMapUpdatePointCommit::NoOp {
+            rewritten_existing_roots: overlay_no_op_roots,
+            result_root_ordinal: overlay_no_op_result_ordinal,
+        } = overlay_no_op
+        else {
+            panic!("a raw-identical overlay value must not publish a result")
+        };
+        assert_eq!(overlay_no_op_result_ordinal, 1);
+        assert_eq!(overlay_no_op_roots[1].raw(), roots[1].raw());
+
+        let replacement_value = ExecutionWord::small(12).unwrap();
+        let replacement = owner
+            .prepare_map_update_point_receipt(
+                &domain.lease,
+                74,
+                1,
+                roots[1],
+                2,
+                roots[2],
+                3,
+                replacement_value,
+                hash,
+                PreparedMapUpdatePointRoute::Overlay { candidate: 0 },
+            )
+            .unwrap();
+        let replacement = owner
+            .install_prepared_map_update_point(
+                &domain.lease,
+                74,
+                vec![roots[0], roots[1], roots[2], replacement_value].into_boxed_slice(),
+                replacement,
+            )
+            .unwrap();
+        let RegionSetMapUpdatePointCommit::Changed {
+            rewritten_existing_roots: replacement_roots,
+            ..
+        } = replacement
+        else {
+            panic!("a changed overlay value must publish a result")
+        };
+        assert_eq!(replacement_roots[0].raw(), source.raw());
+        assert_ne!(replacement_roots[1].raw(), roots[1].raw());
+
+        let alias_receipt = owner
+            .prepare_map_update_point_receipt(
+                &domain.lease,
+                74,
+                1,
+                replacement_roots[1],
+                2,
+                key,
+                2,
+                key,
+                hash,
+                PreparedMapUpdatePointRoute::Overlay { candidate: 0 },
+            )
+            .unwrap();
+        let alias = owner
+            .install_prepared_map_update_point(
+                &domain.lease,
+                74,
+                vec![source, replacement_roots[1], key].into_boxed_slice(),
+                alias_receipt,
+            )
+            .unwrap();
+        assert!(matches!(
+            alias,
+            RegionSetMapUpdatePointCommit::Changed { .. }
+        ));
+        owner.close();
+    }
+
+    #[test]
+    fn stopped_map_update_point_publishes_exact_binary_vheap_totals() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let binary = fragments.leased_binary_root(
+            BinaryStorage::ordinary(Arc::from(vec![0xa5; 65])),
+            ObjectKind::Binary,
+            520,
+            0,
+        );
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                vec![(persistent_small(1), binary)],
+            )
+            .unwrap(),
+        );
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: vec![hamt_descriptor_for_store_generation(
+                    &store,
+                    0,
+                    BinaryLeaseGeneration::Old,
+                )]
+                .into_boxed_slice(),
+                descriptor_capacity: 1,
+            },
+        )
+        .unwrap();
+        let source = external_word(1);
+        let key = ExecutionWord::small(2).unwrap();
+        let value = ExecutionWord::small(29).unwrap();
+        let hash = store
+            .map_update_hash_for_test(&persistent_small(2))
+            .unwrap();
+        let receipt = owner
+            .prepare_map_update_point_receipt(
+                &domain.lease,
+                101,
+                1,
+                source,
+                2,
+                key,
+                3,
+                value,
+                hash,
+                PreparedMapUpdatePointRoute::Missing { insertion: 0 },
+            )
+            .unwrap();
+        let failure = match owner.install_prepared_map_update_point_with_fault(
+            &domain.lease,
+            101,
+            vec![source, source, key, value].into_boxed_slice(),
+            receipt,
+            RelocationFaultPoint::AfterCandidateValidation,
+        ) {
+            Ok(_) => panic!("the post-scan fault must not publish"),
+            Err(failure) => failure,
+        };
+        assert_eq!(
+            failure.rejection,
+            RegionSetMapUpdatePointRejection::OwnerStorage
+        );
+        assert_eq!(
+            owner.scan_binary_vheap(&[source]).unwrap(),
+            B5BinaryVHeapScan {
+                young_words: 0,
+                old_words: 65 / BEAM_WORD_BYTES,
+                young_leases: 0,
+                old_leases: 1,
+            }
+        );
+        let commit = owner
+            .install_prepared_map_update_point(
+                &domain.lease,
+                101,
+                failure.existing_roots,
+                failure.receipt,
+            )
+            .unwrap();
+        let RegionSetMapUpdatePointCommit::Changed {
+            rewritten_existing_roots,
+            result_root_ordinal,
+            replacement_young_binary_words,
+            replacement_old_binary_words,
+            retirement_incident,
+        } = commit
+        else {
+            panic!("the binary-bearing insertion must publish a result")
+        };
+        assert_eq!(result_root_ordinal, 1);
+        assert_eq!(replacement_young_binary_words, 65 / BEAM_WORD_BYTES);
+        assert_eq!(replacement_old_binary_words, 65 / BEAM_WORD_BYTES);
+        assert!(!retirement_incident);
+        assert_eq!(
+            owner.scan_binary_vheap(&rewritten_existing_roots).unwrap(),
+            B5BinaryVHeapScan {
+                young_words: 65 / BEAM_WORD_BYTES,
+                old_words: 65 / BEAM_WORD_BYTES,
+                young_leases: 1,
+                old_leases: 1,
+            }
+        );
+        assert_eq!(
+            owner
+                .map_update_hamt_descriptor(rewritten_existing_roots[0])
+                .unwrap()
+                .generation,
+            BinaryLeaseGeneration::Old
+        );
+        assert_eq!(
+            owner
+                .map_update_hamt_descriptor(rewritten_existing_roots[1])
+                .unwrap()
+                .generation,
+            BinaryLeaseGeneration::Young
+        );
+        owner.close();
+    }
+
+    #[test]
+    fn stopped_map_update_point_faults_restore_the_logical_transaction() {
+        let domain = Domain::new();
+        let store = persistent_store(&domain);
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: vec![hamt_descriptor_for_store(&store, 0)].into_boxed_slice(),
+                descriptor_capacity: 1,
+            },
+        )
+        .unwrap();
+        let source = external_word(1);
+        let key = ExecutionWord::small(1).unwrap();
+        let value = ExecutionWord::small(19).unwrap();
+        let hash = store
+            .map_update_hash_for_test(&persistent_small(1))
+            .unwrap();
+        let owner_identity = owner.owner_identity().unwrap();
+        let requested_bytes = owner.requested_bytes().unwrap();
+        let store_owners = Arc::strong_count(&store);
+        let faults = [
+            RelocationFaultPoint::BeforeAllocation,
+            RelocationFaultPoint::AfterHeader,
+            RelocationFaultPoint::AfterDescriptor,
+            RelocationFaultPoint::BeforeRootAllocation,
+            RelocationFaultPoint::AfterRootRewrite(1),
+            RelocationFaultPoint::AfterRootRewrite(2),
+            RelocationFaultPoint::AfterRootRewrite(3),
+            RelocationFaultPoint::AfterRootRewrite(4),
+            RelocationFaultPoint::BeforeDescriptorAllocation(1),
+            RelocationFaultPoint::AfterDescriptorPayloadClone(1),
+            RelocationFaultPoint::AfterDescriptorRecord(1),
+            RelocationFaultPoint::AfterDescriptorSlot(1),
+            RelocationFaultPoint::AfterDescriptorSlot(2),
+            RelocationFaultPoint::AfterDescriptorSlot(3),
+            RelocationFaultPoint::BeforeCandidateValidation,
+            RelocationFaultPoint::AfterCandidateValidation,
+            RelocationFaultPoint::BeforeSwap,
+        ];
+
+        for fault in faults {
+            let receipt = owner
+                .prepare_map_update_point_receipt(
+                    &domain.lease,
+                    81,
+                    1,
+                    source,
+                    2,
+                    key,
+                    3,
+                    value,
+                    hash,
+                    PreparedMapUpdatePointRoute::Base {
+                        candidate: 0,
+                        insertion: 0,
+                    },
+                )
+                .unwrap();
+            let roots = vec![source, source, key, value].into_boxed_slice();
+            let failure = match owner.install_prepared_map_update_point_with_fault(
+                &domain.lease,
+                81,
+                roots,
+                receipt,
+                fault,
+            ) {
+                Ok(_) => panic!("fault {fault:?} must reject before publication"),
+                Err(failure) => failure,
+            };
+            assert_eq!(
+                failure.rejection,
+                RegionSetMapUpdatePointRejection::OwnerStorage
+            );
+            assert_eq!(failure.receipt.update_generation, 81);
+            assert_eq!(failure.receipt.current_map_role, 1);
+            assert_eq!(failure.receipt.key_role, 2);
+            assert_eq!(failure.receipt.value_role, 3);
+            assert_eq!(failure.receipt.hash, MapKeyHash64::from_raw(hash));
+            assert_eq!(
+                failure
+                    .existing_roots
+                    .iter()
+                    .map(|word| word.raw())
+                    .collect::<Vec<_>>(),
+                [source.raw(), source.raw(), key.raw(), value.raw()]
+            );
+            assert_eq!(owner.owner_identity().unwrap(), owner_identity);
+            assert_eq!(owner.requested_bytes().unwrap(), requested_bytes);
+            assert_eq!(Arc::strong_count(&store), store_owners);
+            let descriptor = owner.map_update_hamt_descriptor(source).unwrap();
+            assert_eq!(descriptor.store.len(), 1);
+            assert!(descriptor.origins.is_empty());
+        }
+
+        let receipt = owner
+            .prepare_map_update_point_receipt(
+                &domain.lease,
+                81,
+                1,
+                source,
+                2,
+                key,
+                3,
+                value,
+                hash,
+                PreparedMapUpdatePointRoute::Base {
+                    candidate: 0,
+                    insertion: 0,
+                },
+            )
+            .unwrap();
+        let commit = owner
+            .install_prepared_map_update_point(
+                &domain.lease,
+                81,
+                vec![source, source, key, value].into_boxed_slice(),
+                receipt,
+            )
+            .unwrap();
+        let RegionSetMapUpdatePointCommit::Changed {
+            rewritten_existing_roots,
+            ..
+        } = commit
+        else {
+            panic!("the changed base value must publish a result")
+        };
+        assert_ne!(rewritten_existing_roots[1].raw(), source.raw());
+        assert_eq!(rewritten_existing_roots[0].raw(), source.raw());
+        owner.close();
+    }
+
+    #[test]
+    fn stopped_map_update_point_preserves_compound_active_writable_aliases() {
+        let domain = Domain::new();
+        let store = persistent_store(&domain);
+        let bytes = (0_u8..65).collect::<Vec<_>>();
+        let unrelated_bytes = vec![0xa5; 65];
+        let active_descriptor = |payload: &[u8]| {
+            let mut descriptor = ResidentBinaryLeaseDescriptor::try_active_writable(256)
+                .expect("the active map fixture allocation is bounded");
+            descriptor
+                .owner
+                .append_active_writable(payload, 520, None)
+                .expect("the fixture payload fits its active allocation");
+            descriptor
+        };
+        let first_descriptor = active_descriptor(&bytes);
+        let unrelated_descriptor = active_descriptor(&unrelated_bytes);
+        let mut young = FreshDirectInput::empty();
+        let active_index = append_direct_object(
+            &mut young,
+            active_writable_binary_words(
+                ObjectKind::Binary,
+                0,
+                520,
+                first_descriptor.writable_epoch,
+                1,
+                DescriptorSlotGeneration::INITIAL,
+            ),
+        );
+        let tuple_index = append_direct_object(
+            &mut young,
+            [
+                ObjectStorageWord::header(ObjectKind::Tuple, 1).unwrap(),
+                ObjectStorageWord::execution(ExecutionWord::nil()),
+            ],
+        );
+        let unrelated_index = append_direct_object(
+            &mut young,
+            active_writable_binary_words(
+                ObjectKind::Binary,
+                0,
+                520,
+                unrelated_descriptor.writable_epoch,
+                2,
+                DescriptorSlotGeneration::INITIAL,
+            ),
+        );
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![
+                    Some(ResidentDescriptorInput::BinaryLease(first_descriptor)),
+                    Some(ResidentDescriptorInput::BinaryLease(unrelated_descriptor)),
+                ]
+                .into_boxed_slice(),
+                hamt_descriptors: vec![hamt_descriptor_for_store(&store, 2)].into_boxed_slice(),
+                descriptor_capacity: 3,
+            },
+        )
+        .unwrap();
+        let active = owner
+            .direct_execution_word_for_test(DirectSpace::Young, active_index, DirectKind::Boxed)
+            .unwrap();
+        let tuple = owner
+            .direct_execution_word_for_test(DirectSpace::Young, tuple_index, DirectKind::Boxed)
+            .unwrap();
+        let unrelated = owner
+            .direct_execution_word_for_test(DirectSpace::Young, unrelated_index, DirectKind::Boxed)
+            .unwrap();
+        owner
+            .overwrite_direct_execution_for_test(DirectSpace::Young, tuple_index + 1, active)
+            .unwrap();
+        let source = external_word(3);
+        let hash = owner
+            .with_owner_term_ref(tuple, |term| term.exact_hash().unwrap())
+            .unwrap();
+        assert_eq!(
+            store
+                .prepare_map_update_query_route(MapKeyHash64::from_raw(hash))
+                .unwrap()
+                .candidate_count(),
+            0
+        );
+        let receipt = owner
+            .prepare_map_update_point_receipt(
+                &domain.lease,
+                91,
+                1,
+                source,
+                2,
+                tuple,
+                2,
+                tuple,
+                hash,
+                PreparedMapUpdatePointRoute::Missing { insertion: 0 },
+            )
+            .unwrap();
+        let point = owner
+            .install_prepared_map_update_point(
+                &domain.lease,
+                91,
+                vec![source, source, tuple, active, unrelated].into_boxed_slice(),
+                receipt,
+            )
+            .unwrap();
+        let RegionSetMapUpdatePointCommit::Changed {
+            rewritten_existing_roots: point_roots,
+            ..
+        } = point
+        else {
+            panic!("the missing key must publish a result")
+        };
+        assert_eq!(
+            active_writable_state(&owner, point_roots[3]),
+            (Some(1), 1, true, true, 256, bytes.clone())
+        );
+        assert_eq!(
+            active_writable_state(&owner, point_roots[4]),
+            (Some(1), 1, true, true, 256, unrelated_bytes.clone())
+        );
+        let result_descriptor = owner.map_update_hamt_descriptor(point_roots[1]).unwrap();
+        let route = result_descriptor
+            .origins
+            .map
+            .prepare_query_route(MapKeyHash64::from_raw(hash))
+            .unwrap();
+        let candidate = route.candidate(0).unwrap().unwrap();
+        let live = LiveB5Source::open(&owner).unwrap();
+        for (token, role) in [
+            (*candidate.key(), ResidentMapOriginRole::Key),
+            (*candidate.value(), ResidentMapOriginRole::Value),
+        ] {
+            let qualified = live
+                .qualify_resident_map_origin(
+                    result_descriptor,
+                    token,
+                    role,
+                    RelocationWordLocation::Root(1),
+                )
+                .unwrap();
+            assert_eq!(
+                qualified.descriptor.child(qualified.offset),
+                Some(point_roots[2])
+            );
+        }
+        drop(live);
+
+        let append = owner
+            .install_active_writable_append(
+                &domain.lease,
+                point_roots,
+                3,
+                OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
+                RegionSetWritableAppendMode::Checked,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 2 * (256 / BEAM_WORD_BYTES),
+                    old_binary_words: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(append.copied_bits, 0);
+        assert!(!append.retirement_incident);
+        let rewritten = append
+            .rewritten_existing_roots
+            .expect("a nonzero checked append relocates the complete inventory");
+        let mut appended_bytes = bytes.clone();
+        appended_bytes.push(0x5a);
+        assert_eq!(
+            active_writable_state(&owner, rewritten[3]),
+            (Some(1), 2, true, false, 256, appended_bytes.clone())
+        );
+        assert_eq!(
+            owner
+                .with_owner_term_ref(rewritten[3], |binary| { binary.as_binary_bytes().unwrap() })
+                .unwrap(),
+            Some(bytes.clone()),
+            "the map's shared old window keeps its entry extent"
+        );
+        assert_eq!(
+            active_writable_state(&owner, rewritten[4]),
+            (Some(1), 1, true, true, 256, unrelated_bytes)
+        );
+        let mut tuple_child = ExecutionWord::nil();
+        owner
+            .project_owner_tuple_element_into(rewritten[2], 0, &mut tuple_child)
+            .unwrap();
+        assert_eq!(tuple_child.raw(), rewritten[3].raw());
+        let result_descriptor = owner.map_update_hamt_descriptor(rewritten[1]).unwrap();
+        let route = result_descriptor
+            .origins
+            .map
+            .prepare_query_route(MapKeyHash64::from_raw(hash))
+            .unwrap();
+        let candidate = route.candidate(0).unwrap().unwrap();
+        let live = LiveB5Source::open(&owner).unwrap();
+        for (token, role) in [
+            (*candidate.key(), ResidentMapOriginRole::Key),
+            (*candidate.value(), ResidentMapOriginRole::Value),
+        ] {
+            let qualified = live
+                .qualify_resident_map_origin(
+                    result_descriptor,
+                    token,
+                    role,
+                    RelocationWordLocation::Root(1),
+                )
+                .unwrap();
+            assert_eq!(
+                qualified.descriptor.child(qualified.offset),
+                Some(rewritten[2])
+            );
+        }
+        assert_eq!(
+            active_writable_state(&owner, append.exported_root),
+            (Some(2), 2, true, true, 256, appended_bytes)
+        );
+        owner.close();
+    }
+
+    #[test]
+    fn map_update_resident_semantic_root_survives_compaction_without_replay() {
+        struct TokenSemantics;
+
+        impl KeySemantics<ResidentMapOriginToken> for TokenSemantics {
+            type Error = core::convert::Infallible;
+            type Workspace = ();
+
+            fn strict_eq(
+                &self,
+                left: &ResidentMapOriginToken,
+                right: &ResidentMapOriginToken,
+                (): &mut (),
+            ) -> Result<bool, Self::Error> {
+                Ok(left == right)
+            }
+
+            fn compare(
+                &self,
+                left: &ResidentMapOriginToken,
+                right: &ResidentMapOriginToken,
+                (): &mut (),
+            ) -> Result<core::cmp::Ordering, Self::Error> {
+                Ok(left.word.raw().cmp(&right.word.raw()))
+            }
+        }
+
+        struct TokenIdentity;
+
+        impl ValueIdentity<ResidentMapOriginToken> for TokenIdentity {
+            fn identical(
+                &self,
+                stored: &ResidentMapOriginToken,
+                incoming: &ResidentMapOriginToken,
+            ) -> bool {
+                stored == incoming
+            }
+        }
+
+        let domain = Domain::new();
+        let candidate_store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                vec![(persistent_small(1), persistent_small(2))],
+            )
+            .unwrap(),
+        );
+        let candidate_key = PersistentRoot::from_nested_store_edge(
+            PersistentNestedStoreEdge::from_shared(candidate_store),
+        );
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                (100..133)
+                    .map(|value| (persistent_small(value), persistent_small(value + 1)))
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let hash = store.map_update_hash_for_test(&candidate_key).unwrap();
+        let key_token = ResidentMapOriginToken {
+            word: ExecutionWord::external(
+                ExternalKind::Boxed,
+                3,
+                ResidentMapOriginDescriptor::KEY_OFFSET,
+            )
+            .unwrap(),
+            generation: DescriptorSlotGeneration::INITIAL,
+        };
+        let value_token = ResidentMapOriginToken {
+            word: ExecutionWord::external(
+                ExternalKind::Boxed,
+                3,
+                ResidentMapOriginDescriptor::VALUE_OFFSET,
+            )
+            .unwrap(),
+            generation: DescriptorSlotGeneration::INITIAL,
+        };
+        let overlay = match ResidentMapOriginOverlay::empty().map.insert(
+            MapKeyHash64::from_raw(hash),
+            key_token,
+            value_token,
+            InsertPolicy::Put,
+            &TokenSemantics,
+            &mut (),
+            &TokenIdentity,
+        ) {
+            Ok(mutation) => Arc::new(ResidentMapOriginOverlay { map: mutation.map }),
+            Err(_) => panic!("resident overlay fixture must insert"),
+        };
+        let forest = Arc::new(PersistentSemanticForest::from_store(Arc::clone(&store)).unwrap());
+        let descriptor = HamtDescriptor::relocated(
+            Arc::clone(&store),
+            HamtSemanticAuthority::Hybrid {
+                plan: Arc::clone(forest.semantic_plan()),
+            },
+            overlay,
+            BinaryLeaseGeneration::Young,
+        );
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![
+                    Some(flat_map(0)),
+                    Some(ResidentDescriptorInput::FlatMap(
+                        ResidentFlatMapDescriptor::new(
+                            1,
+                            FlatMapPhysicalOrder::CanonicalAtBuild,
+                            vec![
+                                ExecutionWord::small(1).unwrap(),
+                                ExecutionWord::small(2).unwrap(),
+                            ]
+                            .into_boxed_slice(),
+                        )
+                        .unwrap(),
+                    )),
+                    Some(ResidentDescriptorInput::MapOrigin(
+                        ResidentMapOriginDescriptor::new(
+                            vec![external_word(2), ExecutionWord::small(80).unwrap()]
+                                .into_boxed_slice(),
+                        )
+                        .unwrap(),
+                    )),
+                ]
+                .into_boxed_slice(),
+                hamt_descriptors: vec![FreshHamtDescriptorInput {
+                    slot_index: 3,
+                    descriptor: Some(descriptor),
+                }]
+                .into_boxed_slice(),
+                descriptor_capacity: 4,
+            },
+        )
+        .unwrap();
+        let mut source = external_word(4);
+        let incoming = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&EtfTerm::Map(vec![(
+                    EtfTerm::SmallInteger(1),
+                    EtfTerm::SmallInteger(2),
+                )]))],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let selected = incoming.select_role(&incoming.roles()[0]).unwrap();
+        let capability = incoming.lexical_semantic_capability();
+        let receipt = owner
+            .prepare_map_update_semantic_plan_receipt(&domain.lease, source, 37, 0)
+            .unwrap();
+        let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+        let need = loop {
+            let progress = selected
+                .with_term_ref(|incoming| {
+                    owner.start_or_resume_map_update_candidate_equality(
+                        &domain.lease,
+                        &receipt,
+                        source,
+                        37,
+                        0,
+                        hash,
+                        0,
+                        &mut workspace,
+                        &capability,
+                        PreparedLexicalSemanticOperandRef::Activated(&incoming),
+                        None,
+                        1,
+                    )
+                })
+                .unwrap()
+                .unwrap();
+            match progress {
+                PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
+                    work_charged: 0,
+                    ..
+                } => workspace.try_reserve_pending_pair_capacity().unwrap(),
+                PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                    work_charged: 0,
+                    need,
+                } => break need,
+                PreparedMapUpdateCandidateSemanticProgress::Pending { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::Ready { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot { .. } => {
+                    panic!("the resident candidate must block before semantic work")
+                }
+            }
+        };
+        let tasks_before = workspace.semantic.pair_tasks.clone();
+        let cursor_before = workspace.semantic.scalar_cursor;
+        let mut resident_root = ExecutionWord::nil();
+        owner
+            .fulfill_map_update_resident_semantic_root(
+                &domain.lease,
+                source,
+                37,
+                0,
+                &need,
+                &mut resident_root,
+            )
+            .unwrap();
+        assert_ne!(resident_root, ExecutionWord::nil());
+
+        let stale_source = source;
+        let stale_resident_root = resident_root;
+        let mut collected_roots = vec![source, resident_root];
+        owner
+            .compact_stopped_roots(
+                &domain.lease,
+                RegionSetCollectionKind::Full,
+                &mut collected_roots,
+            )
+            .unwrap();
+        source = collected_roots[0];
+        resident_root = collected_roots[1];
+        assert_ne!(source, stale_source);
+        assert_ne!(resident_root, stale_resident_root);
+        let rewritten_descriptor = owner.map_update_hamt_descriptor(source).unwrap();
+        let rewritten_route = rewritten_descriptor
+            .origins
+            .map
+            .prepare_query_route(MapKeyHash64::from_raw(hash))
+            .unwrap();
+        let rewritten_token = rewritten_route.candidate(0).unwrap().unwrap().key();
+        assert_ne!(*rewritten_token, key_token);
+        assert_eq!(workspace.semantic.pair_tasks, tasks_before);
+        assert_eq!(workspace.semantic.scalar_cursor, cursor_before);
+
+        let refreshed_receipt = owner
+            .prepare_map_update_semantic_plan_receipt(&domain.lease, source, 37, 0)
+            .unwrap();
+        let mut charged = 0_usize;
+        loop {
+            let progress = selected
+                .with_term_ref(|incoming| {
+                    owner.start_or_resume_map_update_candidate_equality(
+                        &domain.lease,
+                        &refreshed_receipt,
+                        source,
+                        37,
+                        0,
+                        hash,
+                        0,
+                        &mut workspace,
+                        &capability,
+                        PreparedLexicalSemanticOperandRef::Activated(&incoming),
+                        Some(resident_root),
+                        1,
+                    )
+                })
+                .unwrap()
+                .unwrap();
+            match progress {
+                PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
+                    assert_eq!(work_charged, 1);
+                    charged += work_charged;
+                }
+                PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
+                    work_charged,
+                    ..
+                } => {
+                    charged += work_charged;
+                    workspace.try_reserve_pending_pair_capacity().unwrap();
+                }
+                PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity { .. } => {
+                    workspace.try_reserve_pending_binding_capacity().unwrap();
+                }
+                PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot { .. } => {
+                    panic!("an inventoried rewritten root must satisfy the retained need")
+                }
+                PreparedMapUpdateCandidateSemanticProgress::Ready {
+                    work_charged,
+                    equal,
+                } => {
+                    charged += work_charged;
+                    assert!(equal);
+                    break;
+                }
+            }
+        }
+        assert!(charged > 0);
+        owner.close();
     }
 
     #[test]
@@ -47104,7 +52692,7 @@ mod tests {
         assert_eq!(descriptor.writable_epoch, 1);
         assert!(descriptor.writable_active);
         assert!(descriptor.owner.is_active_writable_storage());
-        assert_eq!(descriptor.owner.accessible_bytes(), &[]);
+        assert_eq!(descriptor.owner.accessible_bytes(), &[] as &[u8]);
         assert_eq!(descriptor.owner.retained_byte_charge(), 257);
 
         let assert_original_is_current = |owner: &RegionSetOwner| {
@@ -47128,7 +52716,7 @@ mod tests {
             let descriptor = unsafe { &*record.cast::<ResidentBinaryLeaseDescriptor>().as_ptr() };
             assert_eq!(descriptor.writable_epoch, 1);
             assert!(descriptor.writable_active);
-            assert_eq!(descriptor.owner.accessible_bytes(), &[]);
+            assert_eq!(descriptor.owner.accessible_bytes(), &[] as &[u8]);
             assert_eq!(descriptor.owner.retained_byte_charge(), 257);
         };
 
@@ -49259,7 +54847,7 @@ mod tests {
         let original_roots_address = roots.as_ptr().addr();
         let original_external_roots =
             [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15].map(|index| (index, roots[index]));
-        let references = (1..=13)
+        let references = (1..=14)
             .map(|slot| {
                 owner
                     .descriptor_reference(NonZeroU32::new(slot).unwrap())
@@ -49289,7 +54877,7 @@ mod tests {
                 Err(B5ProjectionRejection::ScopeEpochMismatch { .. })
             ));
         }
-        let references = (1..=13)
+        let references = (1..=14)
             .map(|slot| {
                 owner
                     .descriptor_reference(NonZeroU32::new(slot).unwrap())
@@ -49312,8 +54900,8 @@ mod tests {
         let binary = owner
             .direct_execution_word_for_test(DirectSpace::Young, 4, DirectKind::Boxed)
             .unwrap();
-        let match_context = external_word(12);
-        let native_record = external_word(13);
+        let match_context = external_word(13);
+        let native_record = external_word(14);
         assert_eq!(roots[0], young);
         assert_eq!(roots[2], old);
         assert_eq!(execution_at(&owner, DirectSpace::Young, 1), old);
@@ -49491,7 +55079,17 @@ mod tests {
             | ResidentDescriptorView::NativeRecord(_)
             | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
         }
-        match owner.project_descriptor(references[11]).unwrap() {
+        let DescriptorProjectionState::MapOrigin { children, .. } = &after.descriptors[11] else {
+            panic!("wrong private origin descriptor")
+        };
+        assert_eq!(
+            children.as_ref(),
+            [
+                ExecutionWord::small(8).unwrap(),
+                ExecutionWord::small(80).unwrap()
+            ]
+        );
+        match owner.project_descriptor(references[12]).unwrap() {
             ResidentDescriptorView::MatchContext(descriptor) => {
                 assert_eq!(descriptor.source, binary);
                 assert_eq!(descriptor.bit_position, 0);
@@ -49508,7 +55106,7 @@ mod tests {
             | ResidentDescriptorView::BinaryLease(_)
             | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
         }
-        match owner.project_descriptor(references[12]).unwrap() {
+        match owner.project_descriptor(references[13]).unwrap() {
             ResidentDescriptorView::NativeRecord(descriptor) => {
                 assert_eq!(descriptor.children.slots.as_ref(), [young, flat_map]);
             }
@@ -49525,7 +55123,7 @@ mod tests {
         }
 
         assert_eq!(report.roots_rewritten, 16);
-        assert_eq!(report.interior_words_rewritten, 16);
+        assert_eq!(report.interior_words_rewritten, 18);
         assert_eq!(report.direct_references_rewritten, 12);
         assert_eq!(report.cold_references_validated, 18);
         assert_eq!(report.region_set_allocations_live_before_swap, 2);
@@ -49533,13 +55131,13 @@ mod tests {
         assert_eq!(snapshot.allocation_attempts, 1);
         assert_eq!(snapshot.allocations, 1);
         assert_eq!(snapshot.deallocations, 1);
-        assert_eq!(snapshot.initialized_records_dropped, 13);
+        assert_eq!(snapshot.initialized_records_dropped, 14);
         assert_eq!(snapshot.relocation_attempts, 1);
         assert_eq!(snapshot.relocation_commits, 1);
         owner.close();
         let snapshot = test_lifecycle();
         assert_eq!(snapshot.deallocations, 2);
-        assert_eq!(snapshot.initialized_records_dropped, 26);
+        assert_eq!(snapshot.initialized_records_dropped, 28);
         assert_eq!(snapshot.close_terminalizations, 1);
     }
 
@@ -51479,7 +57077,7 @@ mod tests {
     fn b5_miri_expanded_record_faults_preserve_source_and_exact_drop_prefixes() {
         let domain = Domain::new();
         let mut faults = Vec::new();
-        for one_based_slot in 1..=13 {
+        for one_based_slot in 1..=14 {
             faults.push((
                 RelocationFaultPoint::BeforeDescriptorAllocation(one_based_slot),
                 one_based_slot - 1,
@@ -51536,7 +57134,7 @@ mod tests {
             assert_eq!(snapshot.deallocations, 2);
             assert_eq!(
                 snapshot.initialized_records_dropped,
-                expected_candidate_drops + 13
+                expected_candidate_drops + 14
             );
             assert_eq!(snapshot.close_terminalizations, 1);
         }
@@ -51546,7 +57144,7 @@ mod tests {
     fn b5_miri_expanded_build_faults_drop_only_initialized_typed_records() {
         let domain = Domain::new();
         let mut faults = Vec::new();
-        for one_based_slot in 1..=13 {
+        for one_based_slot in 1..=14 {
             faults.push((
                 BuildFaultPoint::AfterDescriptorRecord(one_based_slot),
                 one_based_slot,
@@ -51556,7 +57154,7 @@ mod tests {
                 one_based_slot,
             ));
         }
-        faults.push((BuildFaultPoint::BeforePublication, 13));
+        faults.push((BuildFaultPoint::BeforePublication, 14));
 
         for (fault, expected_drops) in faults {
             reset_test_lifecycle();
@@ -52245,7 +57843,7 @@ mod tests {
                 .unwrap();
             owner
                 .overwrite_descriptor_child_for_test(
-                    NonZeroU32::new(12).unwrap(),
+                    NonZeroU32::new(13).unwrap(),
                     0,
                     binary,
                 )
@@ -52261,9 +57859,10 @@ mod tests {
                 external_word(7),
                 external_word(8),
                 external_word(9),
+                external_word(10),
                 binary,
-                external_word(12),
                 external_word(13),
+                external_word(14),
             ]
             .into_boxed_slice();
             let success = match owner.grow_stopped(roots, ALL_ADMITTED_GROWTH) {
@@ -52676,6 +58275,186 @@ mod tests {
             .expect("the activated fixture projects through its prepared forest")
     }
 
+    fn finish_activated_order(
+        owner: &RegionSetOwner,
+        cohort: &crate::ActivatedModuleLiteralCohort,
+        left_index: usize,
+        right_index: usize,
+        purpose: PreparedLexicalSemanticPurpose,
+        work_budget: usize,
+    ) -> (core::cmp::Ordering, usize) {
+        let left = cohort
+            .roles()
+            .get(left_index)
+            .and_then(|role| cohort.select_role(role))
+            .expect("the left loader key belongs to the activated cohort");
+        let right = cohort
+            .roles()
+            .get(right_index)
+            .and_then(|role| cohort.select_role(role))
+            .expect("the right loader key belongs to the activated cohort");
+        let capability = cohort.lexical_semantic_capability();
+        let mut workspace = PreparedLexicalSemanticWorkspace::new();
+        workspace.try_reserve_pair_capacity(8, 4).unwrap();
+        let mut pending = 0_usize;
+        loop {
+            let progress = left
+                .with_term_ref(|left| {
+                    right.with_term_ref(|right| {
+                        owner.start_or_resume_lexical_semantic_pair(
+                            &mut workspace,
+                            &capability,
+                            purpose,
+                            PreparedLexicalSemanticOperandRef::Activated(&left),
+                            PreparedLexicalSemanticOperandRef::Activated(&right),
+                            work_budget,
+                        )
+                    })
+                })
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match progress {
+                PreparedLexicalSemanticWorkspaceProgress::Pending { .. } => pending += 1,
+                PreparedLexicalSemanticWorkspaceProgress::NeedCapacity { .. } => {
+                    workspace.try_reserve_pending_pair_capacity().unwrap();
+                }
+                PreparedLexicalSemanticWorkspaceProgress::Ready {
+                    result: PreparedLexicalSemanticResult::Ordering(order),
+                    ..
+                } => return (order, pending),
+                PreparedLexicalSemanticWorkspaceProgress::Ready { result, .. } => {
+                    panic!("loader key ordering returned {result:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn operand_local_loader_key_order_separates_root_atoms_from_exact_descendants() {
+        let domain = Domain::new();
+        let later_name =
+            Atom::from_utf8(b"zz_loader_workspace_root_atom").expect("valid test atom");
+        let earlier_name =
+            Atom::from_utf8(b"aa_loader_workspace_root_atom").expect("valid test atom");
+        let later = atom_registry::intern_atom(&later_name);
+        let earlier = atom_registry::intern_atom(&earlier_name);
+        assert!(later.index() < earlier.index());
+        assert!(later.atom().as_str() > earlier.atom().as_str());
+
+        let literals = [
+            EtfTerm::Atom(later_name.clone()),
+            EtfTerm::Atom(earlier_name.clone()),
+            EtfTerm::Tuple(vec![EtfTerm::Atom(later_name.clone())]),
+            EtfTerm::Tuple(vec![EtfTerm::Atom(earlier_name.clone())]),
+            EtfTerm::List {
+                elements: vec![EtfTerm::Atom(later_name)],
+                tail: Box::new(EtfTerm::Nil),
+            },
+            EtfTerm::List {
+                elements: vec![EtfTerm::Atom(earlier_name)],
+                tail: Box::new(EtfTerm::Nil),
+            },
+        ];
+        let inputs = literals
+            .iter()
+            .map(ModuleLiteralInput::etf)
+            .collect::<Vec<_>>();
+        let cohort = domain
+            .lease
+            .activate_module_literal_image(&inputs, module_literal_activation_identity(), |atom| {
+                Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+            })
+            .unwrap();
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        assert_eq!(
+            finish_activated_order(
+                &owner,
+                &cohort,
+                0,
+                1,
+                PreparedLexicalSemanticPurpose::LoaderMapKeyOrder,
+                1,
+            ),
+            (core::cmp::Ordering::Less, 0),
+            "only the root Atom pair follows registry order"
+        );
+        assert_eq!(
+            finish_activated_order(
+                &owner,
+                &cohort,
+                2,
+                3,
+                PreparedLexicalSemanticPurpose::LoaderMapKeyOrder,
+                1,
+            )
+            .0,
+            core::cmp::Ordering::Greater,
+            "tuple descendants use exact atom-name order"
+        );
+        assert_eq!(
+            finish_activated_order(
+                &owner,
+                &cohort,
+                4,
+                5,
+                PreparedLexicalSemanticPurpose::LoaderMapKeyOrder,
+                1,
+            )
+            .0,
+            core::cmp::Ordering::Greater,
+            "list descendants use exact atom-name order"
+        );
+        owner.close();
+    }
+
+    #[test]
+    fn operand_local_loader_key_order_uses_nested_flat_virtual_schedule() {
+        let domain = Domain::new();
+        let z_name = Atom::from_utf8(b"zz_loader_workspace_nested_atom").expect("valid test atom");
+        let a_name = Atom::from_utf8(b"aa_loader_workspace_nested_atom").expect("valid test atom");
+        let z = atom_registry::intern_atom(&z_name);
+        let a = atom_registry::intern_atom(&a_name);
+        assert!(z.index() < a.index());
+        assert!(z.atom().as_str() > a.atom().as_str());
+
+        let left = EtfTerm::Map(vec![
+            (EtfTerm::Atom(a_name.clone()), EtfTerm::SmallInteger(1)),
+            (EtfTerm::Atom(z_name.clone()), EtfTerm::SmallInteger(9)),
+        ]);
+        let right = EtfTerm::Map(vec![
+            (EtfTerm::Atom(a_name), EtfTerm::SmallInteger(2)),
+            (EtfTerm::Atom(z_name), EtfTerm::SmallInteger(1)),
+        ]);
+        let cohort = domain
+            .lease
+            .activate_module_literal_image(
+                &[
+                    ModuleLiteralInput::etf(&left),
+                    ModuleLiteralInput::etf(&right),
+                ],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let (loader_order, pending) = finish_activated_order(
+            &owner,
+            &cohort,
+            0,
+            1,
+            PreparedLexicalSemanticPurpose::LoaderMapKeyOrder,
+            1,
+        );
+        assert_eq!(
+            loader_order,
+            core::cmp::Ordering::Greater,
+            "the registry-first Z value decides before the name-first A value"
+        );
+        assert!(pending > 1, "the nested comparison must resume in place");
+        owner.close();
+    }
+
     #[test]
     fn operand_local_exact_equality_is_one_pass_bounded_and_revalidates_receipts() {
         const ARITY: usize = 257;
@@ -52822,6 +58601,273 @@ mod tests {
         assert!(!workspace.is_active());
         owner.close();
         pair_owner.close();
+    }
+
+    #[test]
+    fn operand_local_exact_hash_matches_store_stream_and_repeats_capacity_need() {
+        assert_eq!(
+            validate_lexical_hash_object_arity(PreparedLexicalSemanticHashHeader::Map(2), 3,),
+            Err(PreparedLexicalSemanticWorkspaceRejection::OwnerStorageMalformed),
+            "a malformed map field count must never enter pair folding"
+        );
+
+        fn finish_resident(
+            owner: &RegionSetOwner,
+            capability: &crate::ActivatedModuleLiteralSemanticCapability<'_>,
+            word: ExecutionWord,
+            workspace: &mut PreparedLexicalSemanticWorkspace,
+        ) -> u64 {
+            loop {
+                match owner
+                    .start_or_resume_lexical_semantic_hash(
+                        workspace,
+                        capability,
+                        PreparedLexicalSemanticOperandRef::Resident(word),
+                        1,
+                    )
+                    .unwrap()
+                {
+                    PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged } => {
+                        assert_eq!(work_charged, 1);
+                    }
+                    PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+                        work_charged, ..
+                    } => {
+                        assert_eq!(work_charged, 0);
+                        workspace.try_reserve_pending_hash_capacity().unwrap();
+                    }
+                    PreparedLexicalSemanticWorkspaceProgress::Ready {
+                        result: PreparedLexicalSemanticResult::Hash(hash),
+                        ..
+                    } => return hash,
+                    other => panic!("exact hash returned {other:?}"),
+                }
+            }
+        }
+
+        let domain = Domain::new();
+        let qualification = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&EtfTerm::Nil)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let capability = qualification.lexical_semantic_capability();
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![
+                    Some(big_int(
+                        ResidentBigIntSign::Positive,
+                        &[0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210, 7],
+                    )),
+                    Some(ResidentDescriptorInput::FlatMap(
+                        ResidentFlatMapDescriptor::new(
+                            2,
+                            FlatMapPhysicalOrder::CanonicalAtBuild,
+                            vec![
+                                ExecutionWord::small(1).unwrap(),
+                                external_word(1),
+                                ExecutionWord::small(10).unwrap(),
+                                ExecutionWord::nil(),
+                            ]
+                            .into_boxed_slice(),
+                        )
+                        .unwrap(),
+                    )),
+                ]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 2,
+            },
+        )
+        .unwrap();
+        let map = external_word(2);
+        let mut workspace = PreparedLexicalSemanticWorkspace::new();
+        let first = owner
+            .start_or_resume_lexical_semantic_hash(
+                &mut workspace,
+                &capability,
+                PreparedLexicalSemanticOperandRef::Resident(map),
+                1,
+            )
+            .unwrap();
+        assert_eq!(
+            first,
+            PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+                work_charged: 0,
+                required_tasks: 1,
+                required_seen: 0,
+            }
+        );
+        assert_eq!(
+            owner
+                .start_or_resume_lexical_semantic_hash(
+                    &mut workspace,
+                    &capability,
+                    PreparedLexicalSemanticOperandRef::Resident(map),
+                    1,
+                )
+                .unwrap(),
+            first,
+            "an unacknowledged hash capacity need must repeat unchanged"
+        );
+        workspace.try_reserve_pending_hash_capacity().unwrap();
+        let actual = finish_resident(&owner, &capability, map, &mut workspace);
+        let expected = owner
+            .with_owner_term_ref(map, |term| term.exact_hash().unwrap())
+            .unwrap();
+        assert_eq!(actual, expected);
+
+        let long_atom = Atom::from_utf8(&vec![b'z'; 193]).unwrap();
+        let literal = EtfTerm::Tuple(vec![
+            EtfTerm::Atom(long_atom),
+            EtfTerm::BigInt(erly_etf::BigInt {
+                sign: erly_etf::Sign::Negative,
+                digits: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 1],
+            }),
+            EtfTerm::Binary(Vec::new()),
+            EtfTerm::Map(
+                (0..33)
+                    .map(|value| (EtfTerm::SmallInteger(value), EtfTerm::SmallInteger(value)))
+                    .collect(),
+            ),
+        ]);
+        let activated = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&literal)],
+                crate::ModuleLiteralActivationIdentity::new(
+                    NonZeroU64::new(1).unwrap(),
+                    NonZeroU64::new(2).unwrap(),
+                ),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let selected = activated.select_role(&activated.roles()[0]).unwrap();
+        let activated_capability = activated.lexical_semantic_capability();
+        let mut workspace = PreparedLexicalSemanticWorkspace::new();
+        let actual = loop {
+            let progress = selected
+                .with_term_ref(|term| {
+                    owner.start_or_resume_lexical_semantic_hash(
+                        &mut workspace,
+                        &activated_capability,
+                        PreparedLexicalSemanticOperandRef::Activated(&term),
+                        1,
+                    )
+                })
+                .unwrap()
+                .unwrap();
+            match progress {
+                PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged } => {
+                    assert_eq!(work_charged, 1);
+                }
+                PreparedLexicalSemanticWorkspaceProgress::NeedCapacity { work_charged, .. } => {
+                    assert_eq!(work_charged, 0);
+                    workspace.try_reserve_pending_hash_capacity().unwrap();
+                }
+                PreparedLexicalSemanticWorkspaceProgress::Ready {
+                    result: PreparedLexicalSemanticResult::Hash(hash),
+                    ..
+                } => break hash,
+                other => panic!("activated exact hash returned {other:?}"),
+            }
+        };
+        let expected = selected
+            .with_term_ref(|term| {
+                crate::execution_word::persistent_map_store::semantic_hash_with(&term)
+                    .unwrap()
+                    .0
+            })
+            .unwrap();
+        assert_eq!(actual, expected);
+
+        let mut publication_workspace = PreparedLexicalSemanticWorkspace::new();
+        publication_workspace
+            .try_reserve_hash_capacity(1, 0)
+            .unwrap();
+        loop {
+            match owner
+                .start_or_resume_lexical_semantic_hash(
+                    &mut publication_workspace,
+                    &capability,
+                    PreparedLexicalSemanticOperandRef::Resident(map),
+                    1,
+                )
+                .unwrap()
+            {
+                PreparedLexicalSemanticWorkspaceProgress::Pending { .. } => {}
+                PreparedLexicalSemanticWorkspaceProgress::NeedCapacity { .. } => break,
+                other => panic!("expected an active hash capacity need, got {other:?}"),
+            }
+        }
+        owner.advance_scope_epoch_for_test(&domain.lease).unwrap();
+        assert_eq!(
+            owner.start_or_resume_lexical_semantic_hash(
+                &mut publication_workspace,
+                &capability,
+                PreparedLexicalSemanticOperandRef::Resident(map),
+                1,
+            ),
+            Err(PreparedLexicalSemanticWorkspaceFailure {
+                rejection: PreparedLexicalSemanticWorkspaceRejection::PublicationChanged,
+                work_charged: 0,
+            }),
+            "an active capacity need cannot bypass publication revalidation"
+        );
+        owner.close();
+
+        let malformed = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(
+                    ResidentFlatMapDescriptor::new(
+                        1,
+                        FlatMapPhysicalOrder::RetainedLifecycleOrder,
+                        vec![ExecutionWord::small(1).unwrap(), ExecutionWord::nil()]
+                            .into_boxed_slice(),
+                    )
+                    .unwrap(),
+                ))]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 1,
+            },
+        )
+        .unwrap();
+        let mut malformed_workspace = PreparedLexicalSemanticWorkspace::new();
+        malformed_workspace.try_reserve_hash_capacity(1, 1).unwrap();
+        loop {
+            match malformed.start_or_resume_lexical_semantic_hash(
+                &mut malformed_workspace,
+                &capability,
+                PreparedLexicalSemanticOperandRef::Resident(external_word(1)),
+                1,
+            ) {
+                Ok(PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged: 1 }) => {}
+                Err(failure) => {
+                    assert_eq!(
+                        failure,
+                        PreparedLexicalSemanticWorkspaceFailure {
+                            rejection:
+                                PreparedLexicalSemanticWorkspaceRejection::OwnerStorageMalformed,
+                            work_charged: 1,
+                        },
+                        "the rejecting semantic step is charged exactly once"
+                    );
+                    break;
+                }
+                other => panic!("malformed hash returned {other:?}"),
+            }
+        }
+        malformed.close();
     }
 
     #[test]
@@ -52973,8 +59019,8 @@ mod tests {
                     }
                     PreparedLexicalSemanticWorkspaceProgress::Ready {
                         work_charged,
-                        result: PreparedLexicalSemanticResult::Membership(found),
-                    } => return (found, charged + work_charged),
+                        result: PreparedLexicalSemanticResult::Membership(selected),
+                    } => return (selected.is_some(), charged + work_charged),
                     PreparedLexicalSemanticWorkspaceProgress::Ready { result, .. } => {
                         panic!("map membership returned {result:?}")
                     }
@@ -53019,9 +59065,9 @@ mod tests {
                         workspace.try_reserve_pending_pair_capacity().unwrap();
                     }
                     PreparedLexicalSemanticWorkspaceProgress::Ready {
-                        result: PreparedLexicalSemanticResult::Membership(found),
+                        result: PreparedLexicalSemanticResult::Membership(selected),
                         ..
-                    } => return found,
+                    } => return selected.is_some(),
                     PreparedLexicalSemanticWorkspaceProgress::Ready { result, .. } => {
                         panic!("map membership returned {result:?}")
                     }
@@ -53163,7 +59209,7 @@ mod tests {
                         workspace.try_reserve_pending_pair_capacity().unwrap();
                     }
                     PreparedLexicalSemanticWorkspaceProgress::Ready {
-                        result: PreparedLexicalSemanticResult::Membership(true),
+                        result: PreparedLexicalSemanticResult::Membership(Some(1)),
                         ..
                     } => break,
                     other => panic!("GetMapElements selection returned {other:?}"),

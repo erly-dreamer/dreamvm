@@ -46,6 +46,14 @@ use super::super::{
 };
 use super::SchedulerTermLease;
 
+#[cfg(test)]
+use super::super::persistent_map::PersistentMapPairRoot;
+#[cfg(test)]
+use super::super::persistent_map_store::{
+    PersistentSemanticPlanBindingSession, exact_semantic_compare_for_test, exact_semantic_equal,
+    semantic_hash_with,
+};
+
 const FRAGMENT_SEGMENT: u32 = 1;
 const FUN_METADATA_WORDS: usize = 14;
 
@@ -518,6 +526,31 @@ fn map_semantic_projection_rejection(
 }
 
 impl ActivatedModuleLiteralTermRef<'_> {
+    /// Runtime atom-table ordinal for a direct activated atom operand.
+    ///
+    /// Loader map-key ordering uses this only for its root Atom/Atom shortcut.
+    /// Atoms reached through compound children continue to compare by name.
+    pub(in crate::execution_word) fn loader_root_atom_registry_index(&self) -> Option<u32> {
+        match (&self.source, self.coordinate) {
+            (
+                ActivatedModuleLiteralTermSource::Atom(atom),
+                ActivatedModuleLiteralTermCoordinate::Root,
+            ) => Some(atom.index()),
+            _ => None,
+        }
+    }
+
+    pub(in crate::execution_word) fn loader_object_field_value(
+        &self,
+        object: PreparedSemanticObject,
+        index: usize,
+    ) -> Result<SemanticValue<'_, PreparedSemanticObject>, PersistentMapRejection> {
+        let ActivatedModuleLiteralTermSource::Forest(source) = &self.source else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        source.object_loader_field_value(object, index)
+    }
+
     /// Project the BEAM-visible family without exposing storage identity.
     pub fn class(&self) -> Result<LexicalTermClass, RegionSetTermProjectionRejection> {
         lexical_term_class(self).map_err(map_semantic_projection_rejection)
@@ -828,14 +861,26 @@ impl ActivatedModuleLiteralSelection<'_> {
             ActivatedModuleLiteralSelectionStorage::Inline(ActivatedModuleLiteralInline::Nil) => {
                 ActivatedModuleLiteralTermSource::Nil
             }
-            ActivatedModuleLiteralSelectionStorage::Role(role) => {
-                let source = self
-                    .state
-                    .semantic
-                    .root(role.ordinal)
-                    .map_err(map_semantic_projection_rejection)?;
-                ActivatedModuleLiteralTermSource::Forest(source)
-            }
+            ActivatedModuleLiteralSelectionStorage::Role(role) => match &role.storage {
+                ActivatedModuleLiteralRoleStorage::Inline(ActivatedModuleLiteralInline::Small(
+                    value,
+                )) => ActivatedModuleLiteralTermSource::Small(*value),
+                ActivatedModuleLiteralRoleStorage::Inline(ActivatedModuleLiteralInline::Atom(
+                    atom,
+                )) => ActivatedModuleLiteralTermSource::Atom(atom),
+                ActivatedModuleLiteralRoleStorage::Inline(ActivatedModuleLiteralInline::Nil) => {
+                    ActivatedModuleLiteralTermSource::Nil
+                }
+                ActivatedModuleLiteralRoleStorage::Fragment { .. }
+                | ActivatedModuleLiteralRoleStorage::Hamt { .. } => {
+                    let source = self
+                        .state
+                        .semantic
+                        .root(role.ordinal)
+                        .map_err(map_semantic_projection_rejection)?;
+                    ActivatedModuleLiteralTermSource::Forest(source)
+                }
+            },
         };
         Ok(read(ActivatedModuleLiteralTermRef {
             source,
@@ -2967,5 +3012,297 @@ mod tests {
         for store in hamts.stores() {
             assert!(cohort.state.semantic.shares_store_for_test(store));
         }
+    }
+
+    #[test]
+    fn ownerless_plan_reads_nested_hamt_from_fragment_after_dense_stores_retire() {
+        let (_runtime, _owner, lease) = term_domain();
+        let large = |offset: u8| {
+            EtfTerm::Map(
+                (0_u8..33)
+                    .map(|key| {
+                        (
+                            EtfTerm::SmallInteger(key),
+                            EtfTerm::SmallInteger(key + offset),
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let literals = [
+            EtfTerm::Tuple(vec![large(1)]),
+            EtfTerm::Tuple(vec![large(2)]),
+        ];
+        let cohort = lease
+            .activate_module_literal_image(
+                &literals
+                    .iter()
+                    .map(ModuleLiteralInput::etf)
+                    .collect::<Vec<_>>(),
+                activation_identity(),
+                resolve_atom,
+            )
+            .unwrap();
+        let roots = cohort
+            .state
+            .roles
+            .iter()
+            .map(|role| {
+                let ActivatedModuleLiteralRoleStorage::Fragment { root } = role.storage else {
+                    panic!("tuple root must retain the activated Fragment");
+                };
+                PersistentRoot::from_module_literal_fragment(cohort.state.roots[root].clone())
+            })
+            .collect::<Vec<_>>();
+        assert!(!roots[0].same_storage(&roots[1]));
+        let plan = Arc::clone(cohort.state.semantic.semantic_plan());
+        let plan_observation = plan.observation();
+        assert_eq!(plan_observation.nested_store_bindings, 0);
+        assert_eq!(plan_observation.nested_order_count, 0);
+        assert_eq!(plan_observation.nested_entry_checkpoint_count, 0);
+        assert_eq!(plan_observation.nested_order_index_count, 0);
+        let dense_left = cohort.state.semantic.root(0).unwrap();
+        let dense_right = cohort.state.semantic.root(1).unwrap();
+        let dense_left_hash = semantic_hash_with(&dense_left).unwrap().0;
+        let dense_right_hash = semantic_hash_with(&dense_right).unwrap().0;
+        let stores = cohort
+            .state
+            .hamts
+            .as_ref()
+            .unwrap()
+            .stores()
+            .iter()
+            .map(Arc::downgrade)
+            .collect::<Vec<_>>();
+
+        let mut bindings = PersistentSemanticPlanBindingSession::new();
+        for root in &roots {
+            bindings.try_reserve_for_root(root).unwrap();
+            bindings.bind_root_no_growth(&plan, root).unwrap();
+        }
+        {
+            let raw = bindings.prepared_source(&plan, &roots[0]).unwrap();
+            assert_eq!(semantic_hash_with(&raw).unwrap().0, dense_left_hash);
+            assert!(exact_semantic_equal(&dense_left, &raw).unwrap().0);
+            assert_eq!(
+                exact_semantic_compare_for_test(&dense_left, &raw)
+                    .unwrap()
+                    .0,
+                core::cmp::Ordering::Equal
+            );
+        }
+
+        drop(cohort);
+        assert!(stores.into_iter().all(|store| store.upgrade().is_none()));
+        let left = bindings.prepared_source(&plan, &roots[0]).unwrap();
+        let right = bindings.prepared_source(&plan, &roots[1]).unwrap();
+        assert_eq!(semantic_hash_with(&left).unwrap().0, dense_left_hash);
+        assert_eq!(semantic_hash_with(&right).unwrap().0, dense_right_hash);
+        assert!(!exact_semantic_equal(&left, &right).unwrap().0);
+        assert_eq!(
+            exact_semantic_compare_for_test(&left, &right).unwrap().0,
+            core::cmp::Ordering::Less
+        );
+        for (source, offset) in [(&left, 1_usize), (&right, 2_usize)] {
+            let SemanticValue::Object(tuple) = source.root_value().unwrap() else {
+                panic!("nested literal root must remain a tuple");
+            };
+            let SemanticValue::Object(map) = source.object_field_value(tuple, 0).unwrap() else {
+                panic!("tuple child must remain a semantic map");
+            };
+            assert!(matches!(
+                source.object_header(map).unwrap(),
+                SemanticObjectHeader::Map {
+                    pair_count: 33,
+                    field_count: 66
+                }
+            ));
+            for pair in 0_usize..33 {
+                assert!(matches!(
+                    source.object_field_value(map, pair).unwrap(),
+                    SemanticValue::Scalar(SemanticScalar::Small(value))
+                        if usize::try_from(value.value()).unwrap() == pair
+                ));
+                assert!(matches!(
+                    source.object_field_value(map, 33 + pair).unwrap(),
+                    SemanticValue::Scalar(SemanticScalar::Small(value))
+                        if usize::try_from(value.value()).unwrap() == pair + offset
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn ownerless_plan_keeps_flat_loader_and_hamt_exact_orders_after_store_retirement() {
+        let (_runtime, _owner, lease) = term_domain();
+        let z_atom = Atom::from_utf8(b"zz_ownerless_nested_order_atom").expect("valid test atom");
+        let a_atom = Atom::from_utf8(b"aa_ownerless_nested_order_atom").expect("valid test atom");
+        let z_index = atom_registry::intern_atom(&z_atom);
+        let a_index = atom_registry::intern_atom(&a_atom);
+        assert!(z_index.index() < a_index.index());
+        assert!(z_atom.as_str() > a_atom.as_str());
+
+        let flat = EtfTerm::Map(vec![
+            (EtfTerm::Atom(a_atom.clone()), EtfTerm::SmallInteger(1)),
+            (EtfTerm::Atom(z_atom.clone()), EtfTerm::SmallInteger(9)),
+        ]);
+        let mut hamt_atoms = vec![z_atom.clone(), a_atom.clone()];
+        for ordinal in 0_u8..31 {
+            let atom =
+                Atom::from_utf8(format!("mm_ownerless_nested_order_atom_{ordinal:02}").as_bytes())
+                    .expect("valid test atom");
+            atom_registry::intern_atom(&atom);
+            hamt_atoms.push(atom);
+        }
+        let mut expected_hamt = hamt_atoms
+            .iter()
+            .enumerate()
+            .map(|(ordinal, atom)| (atom.as_str().to_owned(), u8::try_from(ordinal + 1).unwrap()))
+            .collect::<Vec<_>>();
+        expected_hamt.sort_by(|left, right| left.0.cmp(&right.0));
+        let hamt = EtfTerm::Map(
+            hamt_atoms
+                .into_iter()
+                .enumerate()
+                .map(|(ordinal, atom)| {
+                    (
+                        EtfTerm::Tuple(vec![EtfTerm::Atom(atom)]),
+                        EtfTerm::SmallInteger(u8::try_from(ordinal + 1).unwrap()),
+                    )
+                })
+                .collect(),
+        );
+        let literals = [EtfTerm::Tuple(vec![flat, hamt])];
+        let inputs = literals
+            .iter()
+            .map(ModuleLiteralInput::etf)
+            .collect::<Vec<_>>();
+        let cohort = lease
+            .activate_module_literal_image(&inputs, activation_identity(), resolve_atom)
+            .unwrap();
+        let root = cohort
+            .state
+            .roles
+            .first()
+            .map(|role| {
+                let ActivatedModuleLiteralRoleStorage::Fragment { root } = role.storage else {
+                    panic!("tuple root must retain the activated Fragment");
+                };
+                PersistentRoot::from_module_literal_fragment(cohort.state.roots[root].clone())
+            })
+            .unwrap();
+        let plan = Arc::clone(cohort.state.semantic.semantic_plan());
+        let observation = plan.observation();
+        assert_eq!(observation.nested_store_bindings, 0);
+        assert_eq!(observation.nested_order_count, 0);
+        assert_eq!(observation.nested_entry_checkpoint_count, 0);
+        assert_eq!(observation.nested_order_index_count, 0);
+        let stores = cohort
+            .state
+            .hamts
+            .as_ref()
+            .unwrap()
+            .stores()
+            .iter()
+            .map(Arc::downgrade)
+            .collect::<Vec<_>>();
+        let mut bindings = PersistentSemanticPlanBindingSession::new();
+        bindings.try_reserve_for_root(&root).unwrap();
+        bindings.bind_root_no_growth(&plan, &root).unwrap();
+
+        drop(cohort);
+        assert!(stores.into_iter().all(|store| store.upgrade().is_none()));
+        let source = bindings.prepared_source(&plan, &root).unwrap();
+        {
+            let SemanticValue::Object(tuple) = source.root_value().unwrap() else {
+                panic!("nested literal root must remain a tuple");
+            };
+            let SemanticValue::Object(flat) = source.object_field_value(tuple, 0).unwrap() else {
+                panic!("first tuple child must remain a Flat map");
+            };
+            assert!(matches!(
+                source.object_header(flat).unwrap(),
+                SemanticObjectHeader::Map {
+                    pair_count: 2,
+                    field_count: 4
+                }
+            ));
+            assert!(matches!(
+                source.object_field_value(flat, 0).unwrap(),
+                SemanticValue::Scalar(SemanticScalar::Atom(name)) if name == a_atom.as_str()
+            ));
+            assert!(matches!(
+                source.object_field_value(flat, 2).unwrap(),
+                SemanticValue::Scalar(SemanticScalar::Small(value)) if value.value() == 1
+            ));
+            assert!(matches!(
+                source.object_loader_field_value_borrowed(flat, 0).unwrap(),
+                SemanticValue::Scalar(SemanticScalar::Atom(name)) if name == z_atom.as_str()
+            ));
+            assert!(matches!(
+                source.object_loader_field_value_borrowed(flat, 2).unwrap(),
+                SemanticValue::Scalar(SemanticScalar::Small(value)) if value.value() == 9
+            ));
+
+            let SemanticValue::Object(hamt) = source.object_field_value(tuple, 1).unwrap() else {
+                panic!("second tuple child must remain a HAMT map");
+            };
+            assert!(matches!(
+                source.object_header(hamt).unwrap(),
+                SemanticObjectHeader::Map {
+                    pair_count: 33,
+                    field_count: 66
+                }
+            ));
+            for (pair, (expected_atom, expected_value)) in expected_hamt.iter().enumerate() {
+                let SemanticValue::Object(key) = source.object_field_value(hamt, pair).unwrap()
+                else {
+                    panic!("HAMT key must remain a tuple");
+                };
+                assert!(matches!(
+                    source.object_header(key).unwrap(),
+                    SemanticObjectHeader::Tuple { arity: 1 }
+                ));
+                assert!(matches!(
+                    source.object_field_value(key, 0).unwrap(),
+                    SemanticValue::Scalar(SemanticScalar::Atom(name))
+                        if name == expected_atom
+                ));
+                assert!(matches!(
+                    source.object_field_value(hamt, 33 + pair).unwrap(),
+                    SemanticValue::Scalar(SemanticScalar::Small(value))
+                        if value.value() == i64::from(*expected_value)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn dense_activated_value_import_keeps_nested_hamt_store_backed() {
+        let (_runtime, _owner, lease) = term_domain();
+        let large = EtfTerm::Map(
+            (0_u8..33)
+                .map(|key| (EtfTerm::SmallInteger(key), EtfTerm::SmallInteger(key + 1)))
+                .collect(),
+        );
+        let outer = EtfTerm::Map(vec![(EtfTerm::SmallInteger(0), large)]);
+        let cohort = lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&outer)],
+                activation_identity(),
+                resolve_atom,
+            )
+            .unwrap();
+        let SemanticValue::Object(map) = cohort.state.semantic.root_value_at(0).unwrap() else {
+            panic!("outer literal must remain a semantic map");
+        };
+        assert!(matches!(
+            cohort
+                .state
+                .semantic
+                .map_value_import_at(0, map, 0)
+                .unwrap(),
+            PersistentMapPairRoot::NestedMap(_)
+        ));
     }
 }
