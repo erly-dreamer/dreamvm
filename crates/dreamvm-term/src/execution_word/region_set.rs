@@ -37,8 +37,8 @@ pub use storage::{
     PreparedLexicalSemanticWorkspaceRejection, PreparedModuleLiteralTermBuild,
     PreparedOwnedTermTermBuild, PreparedTermBuild, PreparedTermBuildPlan,
     RecoverableOwnedTermTermBuildPreparationFailure, RecoverablePreparedOwnedTermTermBuild,
-    RegionSetCollectionCommit, RegionSetCollectionKind, RegionSetCollectionRejection,
-    RegionSetCollectionReport, RegionSetDetachedMailboxCohort,
+    RegionSetBinarySizeInteger, RegionSetCollectionCommit, RegionSetCollectionKind,
+    RegionSetCollectionRejection, RegionSetCollectionReport, RegionSetDetachedMailboxCohort,
     RegionSetDetachedMailboxInstallCommit, RegionSetDetachedMessageCommit,
     RegionSetDetachedTermDetachRejection, RegionSetDetachedTermInstallCommit,
     RegionSetFragmentDetachCommit, RegionSetFragmentDetachRejection, RegionSetFragmentDetachReport,
@@ -57,6 +57,10 @@ pub use storage::{
     RegionSetTermWalkEvent, RegionSetTermWalkVisit, TermBuildAtomResolver,
     TermBuildPlanPreparationRejection, TermBuildRoot, TermBuildRootCohort, TermBuildRootMap,
     TermBuildRootMapRejection, TermBuilder,
+};
+pub use storage::{
+    RegionSetWritableAppendCommit, RegionSetWritableAppendFailure, RegionSetWritableAppendMode,
+    RegionSetWritableAppendRejection, RegionSetWritableTailFinishRejection,
 };
 
 #[allow(

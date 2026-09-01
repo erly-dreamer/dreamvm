@@ -686,6 +686,21 @@ owners were exhausted. Neither API exposes a word slice or process field. This
 is deliberately a selected process-holder census, not yet the scheduler's
 terminal all-holder root authority.
 
+`ResidentOps` forwards writable-binary preparation, installation, finish, and
+fresh finalization only through the current `ProcessTermScope`. The operation
+accepts the scheduler's sealed complete inventory and returns purpose-specific
+success or typed rejection; it cannot retain the scope, clone a writer lease,
+or expose descriptor storage. Phase-one append therefore crosses the process
+facade with one exact source root and one move-only reserved tail. Successful
+finish returns only the result word and virtual-heap accounting needed by the
+upper publication terminal.
+
+Writable initialization uses the same forwarding boundary with a rootless
+capacity plan. The process layer does not classify the opcode hint or decide
+retry, failure-label, or exception behavior. It only distinguishes semantic
+capacity rejection from transient allocation and leaves X0 and instruction
+publication to the interpreter and scheduler.
+
 Term-bearing signals cross the process boundary as one
 `ResidentSignalPublicationRecipe`, not independent `DetachedTerm` fields. The
 recipe joins scalar signal identity and flags to zero, one, or two ordered

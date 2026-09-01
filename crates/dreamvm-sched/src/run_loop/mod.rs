@@ -4263,6 +4263,85 @@ impl Scheduler {
                                 ),
                             }
                         }
+                        PendingResidentMaterialization::WritableConstruction(request) => {
+                            match active_kernel.settle_running_writable_construction(
+                                task,
+                                &mut heap_scope,
+                                request,
+                            ) {
+                                crate::process_kernel::RunningWritableConstructionSettlement::Installed => {
+                                    PendingResidentMaterializationAttempt::Installed
+                                }
+                                crate::process_kernel::RunningWritableConstructionSettlement::RetryPhaseOne(request) => {
+                                    PendingResidentMaterializationAttempt::Retry(
+                                        PendingResidentMaterialization::WritableConstruction(
+                                            request,
+                                        ),
+                                    )
+                                }
+                                crate::process_kernel::RunningWritableConstructionSettlement::RetryException(request) => {
+                                    PendingResidentMaterializationAttempt::Retry(
+                                        PendingResidentMaterialization::WritableConstructionException(
+                                            request,
+                                        ),
+                                    )
+                                }
+                                crate::process_kernel::RunningWritableConstructionSettlement::Fatal(failure) => {
+                                    PendingResidentMaterializationAttempt::Fatal(failure)
+                                }
+                            }
+                        }
+                        PendingResidentMaterialization::WritableConstructionException(request) => {
+                            match active_kernel
+                                .install_running_writable_construction_exception(
+                                    task,
+                                    &mut heap_scope,
+                                    request,
+                                )
+                            {
+                                crate::process_kernel::RunningWritableConstructionException::Installed => {
+                                    PendingResidentMaterializationAttempt::Installed
+                                }
+                                crate::process_kernel::RunningWritableConstructionException::Retry(request) => {
+                                    PendingResidentMaterializationAttempt::Retry(
+                                        PendingResidentMaterialization::WritableConstructionException(
+                                            request,
+                                        ),
+                                    )
+                                }
+                                crate::process_kernel::RunningWritableConstructionException::WritableFatal(failure) => {
+                                    PendingResidentMaterializationAttempt::Fatal(
+                                        InterpError::WritableConstructionSettlementFailed(failure),
+                                    )
+                                }
+                                crate::process_kernel::RunningWritableConstructionException::ExceptionFatal(failure) => {
+                                    PendingResidentMaterializationAttempt::Fatal(
+                                        InterpError::ResidentExceptionMaterializationFailed(failure),
+                                    )
+                                }
+                            }
+                        }
+                        PendingResidentMaterialization::WritableInitialization(request) => {
+                            match active_kernel.install_running_writable_initialization(
+                                task,
+                                &mut heap_scope,
+                                request,
+                            ) {
+                                crate::process_kernel::RunningWritableInitialization::Installed => {
+                                    PendingResidentMaterializationAttempt::Installed
+                                }
+                                crate::process_kernel::RunningWritableInitialization::Retry(request) => {
+                                    PendingResidentMaterializationAttempt::Retry(
+                                        PendingResidentMaterialization::WritableInitialization(
+                                            request,
+                                        ),
+                                    )
+                                }
+                                crate::process_kernel::RunningWritableInitialization::Fatal(failure) => {
+                                    PendingResidentMaterializationAttempt::Fatal(failure)
+                                }
+                            }
+                        }
                         PendingResidentMaterialization::StatelessBif(request) => {
                             match active_kernel.install_running_resident_stateless_bif(
                                 task,
@@ -5047,6 +5126,100 @@ impl Scheduler {
                             }
                         }
                     }
+                    Err(InterpError::WritableConstructionSettlementRequested { request }) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        match active_kernel.settle_running_writable_construction(
+                            task,
+                            &mut heap_scope,
+                            request,
+                        ) {
+                            crate::process_kernel::RunningWritableConstructionSettlement::Installed => {
+                                continue;
+                            }
+                            crate::process_kernel::RunningWritableConstructionSettlement::RetryPhaseOne(request) => {
+                                task.pending_resident_materialization = Some(
+                                    PendingResidentMaterialization::WritableConstruction(request),
+                                );
+                                break (
+                                    Err(InterpError::Yielded {
+                                        resume_ip: task.interp.ip,
+                                    }),
+                                    std::mem::take(slot.wakeups_scratch),
+                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
+                            crate::process_kernel::RunningWritableConstructionSettlement::RetryException(request) => {
+                                task.pending_resident_materialization = Some(
+                                    PendingResidentMaterialization::WritableConstructionException(
+                                        request,
+                                    ),
+                                );
+                                break (
+                                    Err(InterpError::Yielded {
+                                        resume_ip: task.interp.ip,
+                                    }),
+                                    std::mem::take(slot.wakeups_scratch),
+                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
+                            crate::process_kernel::RunningWritableConstructionSettlement::Fatal(failure) => {
+                                break (
+                                    Err(failure),
+                                    std::mem::take(slot.wakeups_scratch),
+                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
+                        }
+                    }
+                    Err(InterpError::WritableInitializationRequested { request }) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        match active_kernel.install_running_writable_initialization(
+                            task,
+                            &mut heap_scope,
+                            request,
+                        ) {
+                            crate::process_kernel::RunningWritableInitialization::Installed => continue,
+                            crate::process_kernel::RunningWritableInitialization::Retry(request) => {
+                                task.pending_resident_materialization = Some(
+                                    PendingResidentMaterialization::WritableInitialization(request),
+                                );
+                                break (
+                                    Err(InterpError::Yielded {
+                                        resume_ip: task.interp.ip,
+                                    }),
+                                    std::mem::take(slot.wakeups_scratch),
+                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
+                            crate::process_kernel::RunningWritableInitialization::Fatal(failure) => {
+                                break (
+                                    Err(failure),
+                                    std::mem::take(slot.wakeups_scratch),
+                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
+                        }
+                    }
                     Err(InterpError::ListDeconstructionRequested { request }) => {
                         *slot.wakeups_scratch = iteration_wakeups;
                         *slot.signal_wakeups_scratch = iteration_signal_wakeups;
@@ -5512,8 +5685,15 @@ impl Scheduler {
                             &mut heap_scope,
                             request,
                         ) {
-                            Ok(()) => continue,
-                            Err(_) => {
+                            crate::process_kernel::RunningResidentExceptionMaterialization::Installed => {
+                                continue;
+                            }
+                            crate::process_kernel::RunningResidentExceptionMaterialization::Retry => {
+                                unreachable!(
+                                    "writable exception retries stay inside their settlement token"
+                                );
+                            }
+                            crate::process_kernel::RunningResidentExceptionMaterialization::Fatal(_) => {
                                 active_kernel.install_running_resident_transaction_failure(
                                     task,
                                     &mut heap_scope,

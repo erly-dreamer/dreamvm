@@ -1008,6 +1008,8 @@ impl Term {
             crate::storage_observation::record_immediate_copy_root();
             return Term::from_raw_word(self.raw_word());
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        self.pin_legacy_writables_for_escape();
         #[cfg(feature = "test-observability")]
         let _observation = {
             let (request, mode) = dest.copy_observation();

@@ -43,8 +43,9 @@ use dreamvm_term::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
-    ExecutionWord, OwnedTerm, OwnedTermCohort, RegionSetFragmentDetachRejection,
-    RegionSetTermProjectionRejection, RegionSetTermRef, RegionSetTermRefRejection,
+    ExecutionWord, OwnedBitstringBytes, OwnedTerm, OwnedTermCohort,
+    RegionSetFragmentDetachRejection, RegionSetTermProjectionRejection, RegionSetTermRef,
+    RegionSetTermRefRejection, RegionSetWritableAppendMode, RegionSetWritableTailFinishRejection,
     SchedulerTermLease,
 };
 
@@ -1864,6 +1865,24 @@ trait CurrentProcessHeapBackend {
         dreamvm_term::PreparedGetMapElementsSelectionBatch,
         dreamvm_term::PreparedLexicalSemanticWorkspaceRejection,
     >;
+    fn install_active_writable_append<'roots>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: dreamvm_gc::Rootset<'roots>,
+        source_root_ordinal: usize,
+        tail: &mut Option<OwnedBitstringBytes>,
+        mode: RegionSetWritableAppendMode,
+    ) -> Result<dreamvm_gc::ProcessRegionWritableAppendCommit, ResidentWritableAppendFailure>;
+    fn finish_active_writable_tail(
+        &mut self,
+        writer: ExecutionWord,
+        tail_start: u64,
+        tail: OwnedBitstringBytes,
+    ) -> Result<(), RegionSetWritableTailFinishRejection>;
+    fn finalize_fresh_writable_binary(
+        &mut self,
+        writer: ExecutionWord,
+    ) -> Result<(), RegionSetWritableTailFinishRejection>;
     fn detach_owned_term_cohort(
         &mut self,
         lease: &SchedulerTermLease,
@@ -2009,6 +2028,42 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         self.finish_get_map_elements_selection(workspace, capability, map)
     }
 
+    fn install_active_writable_append<'roots>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: dreamvm_gc::Rootset<'roots>,
+        source_root_ordinal: usize,
+        tail: &mut Option<OwnedBitstringBytes>,
+        mode: RegionSetWritableAppendMode,
+    ) -> Result<dreamvm_gc::ProcessRegionWritableAppendCommit, ResidentWritableAppendFailure> {
+        self.prepare_active_writable_append_from_roots(
+            lease,
+            source_root_ordinal,
+            tail,
+            mode,
+            roots,
+        )
+        .map_err(ResidentWritableAppendFailure::Preparation)?
+        .install()
+        .map_err(ResidentWritableAppendFailure::Install)
+    }
+
+    fn finish_active_writable_tail(
+        &mut self,
+        writer: ExecutionWord,
+        tail_start: u64,
+        tail: OwnedBitstringBytes,
+    ) -> Result<(), RegionSetWritableTailFinishRejection> {
+        self.finish_active_writable_tail(writer, tail_start, tail)
+    }
+
+    fn finalize_fresh_writable_binary(
+        &mut self,
+        writer: ExecutionWord,
+    ) -> Result<(), RegionSetWritableTailFinishRejection> {
+        self.finalize_fresh_writable_binary(writer)
+    }
+
     fn detach_owned_term_cohort(
         &mut self,
         lease: &SchedulerTermLease,
@@ -2061,6 +2116,19 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
 pub struct ProcessTermContext<'scope> {
     heap: RefCell<&'scope mut dyn CurrentProcessHeapBackend>,
     _thread_bound: PhantomData<Rc<()>>,
+}
+
+/// Purpose-bound writable append failure through the resident term lender.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ResidentWritableAppendFailure {
+    /// Complete-root scratch or destination-domain preparation rejected.
+    Preparation(
+        dreamvm_gc::ProcessRegionWritableAppendPreparationFailure<core::convert::Infallible>,
+    ),
+    /// The lower RegionSet transaction rejected and returned its exact tail.
+    Install(dreamvm_gc::ProcessRegionWritableAppendFailure),
 }
 
 /// Rootless result of validating one selected `erlang:hibernate/3` request.
@@ -2392,6 +2460,52 @@ impl<'scope> ProcessTermContext<'scope> {
         self.heap
             .borrow_mut()
             .finish_get_map_elements_selection(workspace, capability, map)
+    }
+
+    /// Install one active-writable result through a sealed complete rootset.
+    ///
+    /// The tail remains in `tail` on preparation failure. A lower install
+    /// failure returns the exact tail in [`ResidentWritableAppendFailure`].
+    #[doc(hidden)]
+    pub fn install_active_writable_append<'roots>(
+        &self,
+        lease: &SchedulerTermLease,
+        roots: dreamvm_gc::Rootset<'roots>,
+        source_root_ordinal: usize,
+        tail: &mut Option<OwnedBitstringBytes>,
+        mode: RegionSetWritableAppendMode,
+    ) -> Result<dreamvm_gc::ProcessRegionWritableAppendCommit, ResidentWritableAppendFailure> {
+        self.heap.borrow_mut().install_active_writable_append(
+            lease,
+            roots,
+            source_root_ordinal,
+            tail,
+            mode,
+        )
+    }
+
+    /// Fill one committed unpublished writer suffix allocation-free.
+    #[doc(hidden)]
+    pub fn finish_active_writable_tail(
+        &self,
+        writer: ExecutionWord,
+        tail_start: u64,
+        tail: OwnedBitstringBytes,
+    ) -> Result<(), RegionSetWritableTailFinishRejection> {
+        self.heap
+            .borrow_mut()
+            .finish_active_writable_tail(writer, tail_start, tail)
+    }
+
+    /// Retire one exact-capacity temporary writer before ordinary publication.
+    #[doc(hidden)]
+    pub fn finalize_fresh_writable_binary(
+        &self,
+        writer: ExecutionWord,
+    ) -> Result<(), RegionSetWritableTailFinishRejection> {
+        self.heap
+            .borrow_mut()
+            .finalize_fresh_writable_binary(writer)
     }
 
     fn detach_owned_term_cohort(

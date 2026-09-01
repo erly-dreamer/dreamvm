@@ -214,6 +214,9 @@ pub use arena::{
 pub use atom_index::AtomIndex;
 pub use atom_registry::{AtomEntry, AtomRegistry};
 pub use bif_ref::{BifRef, BifResolver, BifSymbolizer};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use binary_builder::SelectedBinaryBuilderReservationFailure;
 pub use binary_builder::{BinaryBuilder, BuildError, BuildFlags, ValueFail};
 #[doc(hidden)]
 pub use binary_storage::BinaryRefcInfo;
@@ -239,9 +242,9 @@ pub use execution_word::{
     ModuleLiteralActivationRejection, ModuleLiteralAtomResolver, ModuleLiteralInput,
     ModuleLiteralLocalFun, ModuleLiteralTermBuildPreparationRejection,
     ModuleLiteralValueBatchPreparationRejection, ObjectHeader, ObjectKind, ObjectStorageControl,
-    ObjectStorageWord, OwnedBinaryBytes, OwnedBitstringBytes, OwnedBitstringBytesRejection,
-    OwnedTerm, OwnedTermAtomResolver, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor,
-    OwnedTermCohort, OwnedTermCohortAtomResolver, OwnedTermCohortIter,
+    ObjectStorageWord, OtpUtfSizingRole, OwnedBinaryBytes, OwnedBitstringBytes,
+    OwnedBitstringBytesRejection, OwnedTerm, OwnedTermAtomResolver, OwnedTermBoundedVisitEvent,
+    OwnedTermBoundedVisitor, OwnedTermCohort, OwnedTermCohortAtomResolver, OwnedTermCohortIter,
     OwnedTermCohortPreparationRejection, OwnedTermCohortRejection, OwnedTermFunHeader,
     OwnedTermImportBatchPreparationRejection, OwnedTermInstallPreparationRejection, OwnedTermIter,
     OwnedTermNativeRecordHeader, OwnedTermPublicationRejection, OwnedTermRolePath,
@@ -259,12 +262,12 @@ pub use execution_word::{
     PreparedOwnedTermImportBatch, PreparedOwnedTermTermBuild, PreparedTermBuild,
     PreparedTermBuildPlan, RecoverableOwnedTermTermBuildPreparationFailure,
     RecoverablePreparedOwnedTermTermBuild, RegionOwnerGeneration, RegionRootLocus,
-    RegionRootScanIdentity, RegionRootValidationRejection, RegionSetCollectionCommit,
-    RegionSetCollectionKind, RegionSetCollectionRejection, RegionSetCollectionReport,
-    RegionSetDetachedMailboxCohort, RegionSetDetachedMailboxInstallCommit,
-    RegionSetDetachedMessageCommit, RegionSetDetachedTermDetachRejection,
-    RegionSetDetachedTermInstallCommit, RegionSetFragmentDetachCommit,
-    RegionSetFragmentDetachRejection, RegionSetFragmentDetachReport,
+    RegionRootScanIdentity, RegionRootValidationRejection, RegionSetBinarySizeInteger,
+    RegionSetCollectionCommit, RegionSetCollectionKind, RegionSetCollectionRejection,
+    RegionSetCollectionReport, RegionSetDetachedMailboxCohort,
+    RegionSetDetachedMailboxInstallCommit, RegionSetDetachedMessageCommit,
+    RegionSetDetachedTermDetachRejection, RegionSetDetachedTermInstallCommit,
+    RegionSetFragmentDetachCommit, RegionSetFragmentDetachRejection, RegionSetFragmentDetachReport,
     RegionSetFragmentInstallCommit, RegionSetFragmentInstallFailure,
     RegionSetFragmentInstallRejection, RegionSetFragmentInstallReport,
     RegionSetFragmentInstallVHeapBase, RegionSetListItem, RegionSetListVisit,
@@ -289,6 +292,12 @@ pub use execution_word::{
     TermDomainLifecycleSnapshot, TermDomainOwner, TermPublicationPhase, TermScopeEpoch,
     TrapTuple2BuildRejection, UniqueFragmentIdentity, UniqueFragmentTransferRejection,
     ValidatedFragmentStorageProof, WordCount, WordOffset, execution_word_proof,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use execution_word::{
+    RegionSetWritableAppendCommit, RegionSetWritableAppendFailure, RegionSetWritableAppendMode,
+    RegionSetWritableAppendRejection, RegionSetWritableTailFinishRejection,
 };
 pub use float_fmt::{format_float, format_float_scientific};
 pub use identity::{
@@ -320,6 +329,9 @@ pub use storage_observation::{
     BoxedTermKind, TermCloneAction, TermConsStorage, TermCopyMode, TermCopyRequest, TermDropAction,
     TermStorageObservationSnapshot, reset_term_storage_observation, take_term_storage_observation,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[doc(hidden)]
+pub use term::StagedWritableAppend;
 pub use term::{
     FunClosure, FunKind, HamtStore, MapKeyBuildHasher, NativeRecord, SortedMap, Term,
     atom_display_string, bigint_to_f64, biguint_to_f64,

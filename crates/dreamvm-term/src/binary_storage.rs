@@ -9,6 +9,10 @@
 //! right-sized one per iteration.
 
 use std::sync::Arc;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use std::sync::Mutex;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(all(feature = "term-heap-kernel-migration", test))]
 use std::cell::Cell;
@@ -62,16 +66,171 @@ const WRITABLE_PIN_SLACK: usize = 8;
 pub(crate) struct WritableBinaryAlloc {
     bytes: Arc<[u8]>,
     extent: u64,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    lifecycle: Arc<LegacyWritableLifecycle>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    storage_id: usize,
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+static NEXT_LEGACY_WRITABLE_STORAGE_ID: AtomicUsize = AtomicUsize::new(1);
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn next_legacy_writable_storage_id() -> usize {
+    let id = NEXT_LEGACY_WRITABLE_STORAGE_ID.fetch_add(1, Ordering::Relaxed);
+    assert_ne!(id, 0, "legacy writable storage identity exhausted");
+    id
+}
+
+/// Shared scalar observations for the legacy owning-Term writable path.
+///
+/// A raw [`crate::Term`] clone duplicates an Erlang value word, not an OTP
+/// `ProcBin`. Growing the writer must therefore update the retained-capacity
+/// observation seen by every clone without granting any clone mutable-byte
+/// authority. Selected execution never constructs this object: its resident
+/// descriptor is the sole writer and lifecycle authority.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub(crate) struct LegacyWritableLifecycle {
+    state: Mutex<LegacyWritableLifecycleState>,
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+struct LegacyWritableLifecycleState {
+    retained_capacity: usize,
+    apparent_bytes: usize,
+    current_storage_id: usize,
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+impl LegacyWritableLifecycle {
+    fn active(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(LegacyWritableLifecycleState {
+                retained_capacity: capacity,
+                apparent_bytes: capacity,
+                current_storage_id: 0,
+            }),
+        }
+    }
+
+    fn publish_initial(&self, storage_id: usize, retained_capacity: usize, apparent_bytes: usize) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.retained_capacity = retained_capacity;
+        state.apparent_bytes = apparent_bytes;
+        state.current_storage_id = storage_id;
+    }
+
+    fn publish_replacement(
+        &self,
+        expected_storage_id: usize,
+        replacement_storage_id: usize,
+        retained_capacity: usize,
+        apparent_bytes: usize,
+    ) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.current_storage_id != expected_storage_id {
+            return false;
+        }
+        state.retained_capacity = retained_capacity;
+        state.apparent_bytes = apparent_bytes;
+        state.current_storage_id = replacement_storage_id;
+        true
+    }
+
+    fn is_current(&self, storage_id: usize) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.current_storage_id == storage_id
+    }
+
+    fn retained_capacity(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retained_capacity
+    }
+
+    fn current_retained_capacity(&self, storage_id: usize) -> Option<usize> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.current_storage_id == storage_id).then_some(state.retained_capacity)
+    }
+
+    fn identity(&self) -> usize {
+        self as *const Self as usize
+    }
+
+    fn pin(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.retained_capacity.saturating_sub(state.apparent_bytes) >= WRITABLE_PIN_SLACK {
+            state.retained_capacity = state.apparent_bytes;
+        }
+        state.current_storage_id = 0;
+    }
+
+    fn retire_if_current(&self, storage_id: usize) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.current_storage_id == storage_id {
+            state.current_storage_id = 0;
+        }
+    }
 }
 
 impl WritableBinaryAlloc {
     /// An empty accumulator over a fresh `capacity`-byte allocation. This is
     /// `bs_init_writable`, which allocates the compiler's size hint up front.
     fn empty(capacity: usize) -> Self {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        return Self::empty_with_lifecycle(
+            capacity,
+            Arc::new(LegacyWritableLifecycle::active(capacity)),
+        );
+        #[cfg(feature = "term-heap-kernel-migration")]
         Self {
             bytes: std::iter::repeat_n(0, capacity).collect(),
             extent: 0,
         }
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn empty_with_lifecycle(capacity: usize, lifecycle: Arc<LegacyWritableLifecycle>) -> Self {
+        Self {
+            bytes: std::iter::repeat_n(0, capacity).collect(),
+            extent: 0,
+            lifecycle,
+            storage_id: next_legacy_writable_storage_id(),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_empty(capacity: usize) -> Result<Self, ()> {
+        #[cfg(test)]
+        if ACTIVE_WRITABLE_ALLOCATION_FAULT.with(|armed| armed.replace(false)) {
+            return Err(());
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(capacity).map_err(|_| ())?;
+        bytes.resize(capacity, 0);
+        Ok(Self {
+            bytes: Arc::from(bytes.into_boxed_slice()),
+            extent: 0,
+        })
     }
 
     #[inline]
@@ -82,6 +241,7 @@ impl WritableBinaryAlloc {
     /// The accumulator's used bytes, flooring a partial final byte the way
     /// OTP's `NBYTES`/`BYTE_SIZE` pair does at this boundary.
     #[inline]
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn pin_apparent_byte_size(&self) -> usize {
         if self.extent == 0 {
             self.bytes.len()
@@ -91,6 +251,7 @@ impl WritableBinaryAlloc {
     }
 
     #[inline]
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn logical_byte_size(&self) -> usize {
         self.logical_bits().div_ceil(8) as usize
     }
@@ -170,6 +331,11 @@ pub struct BinaryRefcInfo {
 pub(crate) enum RetainedBinaryRoot {
     Ordinary(Arc<[u8]>),
     NativeResource(NativeResourceBinaryLease),
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    LegacyWritable {
+        root: Arc<[u8]>,
+        lifecycle: Arc<LegacyWritableLifecycle>,
+    },
     #[cfg(feature = "term-heap-kernel-migration")]
     PinnedWritable {
         root: Arc<[u8]>,
@@ -183,6 +349,8 @@ impl RetainedBinaryRoot {
         match self {
             Self::Ordinary(_) => None,
             Self::NativeResource(lease) => Some(lease),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            Self::LegacyWritable { .. } => None,
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::PinnedWritable { .. } => None,
         }
@@ -193,6 +361,8 @@ impl RetainedBinaryRoot {
         match self {
             Self::Ordinary(root) => root.len(),
             Self::NativeResource(lease) => lease.retained_byte_size(),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            Self::LegacyWritable { lifecycle, .. } => lifecycle.retained_capacity(),
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::PinnedWritable {
                 retained_byte_charge,
@@ -221,6 +391,17 @@ impl RetainedBinaryRoot {
                 // Account for every storage owner without double-counting it.
                 refcount: lease
                     .strong_count()
+                    .saturating_add(storage_refcount)
+                    .saturating_sub(1),
+            },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            Self::LegacyWritable { root, lifecycle } => BinaryRefcInfo {
+                id: lifecycle.identity(),
+                size: lifecycle.retained_capacity(),
+                // Legacy owning-Term refcounts remain the existing wrapper
+                // approximation until this raw authority is deleted. The
+                // shared identity and retained-capacity semantics are exact.
+                refcount: Arc::strong_count(root)
                     .saturating_add(storage_refcount)
                     .saturating_sub(1),
             },
@@ -255,6 +436,7 @@ impl RetainedBinaryRoot {
 /// B5 owner must snapshot the observed charge before creating its own clones;
 /// persistent alias-cohort pin state remains a separate owner-cutover problem.
 #[inline]
+#[cfg(feature = "term-heap-kernel-migration")]
 fn writable_pin_byte_charge(alloc: &WritableBinaryAlloc) -> usize {
     let allocated = alloc.bytes.len();
     let apparent = alloc.pin_apparent_byte_size();
@@ -266,7 +448,17 @@ fn writable_pin_byte_charge(alloc: &WritableBinaryAlloc) -> usize {
 }
 
 #[inline]
-fn writable_retained_byte_size(alloc: &WritableBinaryAlloc, owners: usize) -> usize {
+fn writable_retained_byte_size(
+    alloc: &WritableBinaryAlloc,
+    owners: usize,
+    #[cfg(not(feature = "term-heap-kernel-migration"))] storage_id: usize,
+) -> usize {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        let _ = (owners, storage_id);
+        return alloc.lifecycle.retained_capacity();
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
     if owners == 1 && Arc::strong_count(&alloc.bytes) == 1 {
         alloc.bytes.len()
     } else {
@@ -286,6 +478,15 @@ pub(crate) enum RetainedBinaryStorage {
         /// Allocation whose lifetime and identity survive derived views.
         root: RetainedBinaryRoot,
     },
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+impl Drop for RetainedBinaryStorage {
+    fn drop(&mut self) {
+        if let Self::Writable(alloc) = self {
+            alloc.lifecycle.retire_if_current(alloc.storage_id);
+        }
+    }
 }
 
 impl RetainedBinaryStorage {
@@ -326,16 +527,21 @@ impl RetainedBinaryStorage {
     }
 
     #[inline]
-    fn retained_byte_size(&self, storage_refcount: usize) -> usize {
+    fn retained_byte_size(&self, storage_refcount: usize, _storage_id: usize) -> usize {
         match self {
             Self::NativeResource(lease) => lease.retained_byte_size(),
-            Self::Writable(alloc) => writable_retained_byte_size(alloc, storage_refcount),
+            Self::Writable(alloc) => writable_retained_byte_size(
+                alloc,
+                storage_refcount,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                _storage_id,
+            ),
             Self::Repacked { root, .. } => root.retained_byte_size(),
         }
     }
 
     #[inline]
-    fn refc_info(&self, storage_refcount: usize) -> BinaryRefcInfo {
+    fn refc_info(&self, storage_refcount: usize, _storage_id: usize) -> BinaryRefcInfo {
         match self {
             Self::NativeResource(lease) => BinaryRefcInfo {
                 id: lease.binary_lease_id(),
@@ -350,8 +556,22 @@ impl RetainedBinaryStorage {
             // The allocation has exactly its storage's owners: there is no
             // separate root reference to discount.
             Self::Writable(alloc) => BinaryRefcInfo {
-                id: alloc.bytes.as_ptr() as usize,
-                size: writable_retained_byte_size(alloc, storage_refcount),
+                id: {
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        alloc.bytes.as_ptr() as usize
+                    }
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    {
+                        alloc.lifecycle.identity()
+                    }
+                },
+                size: writable_retained_byte_size(
+                    alloc,
+                    storage_refcount,
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    _storage_id,
+                ),
                 refcount: storage_refcount,
             },
             Self::Repacked { root, .. } => root.refc_info(storage_refcount),
@@ -382,11 +602,14 @@ pub(crate) enum BinaryStorage {
 }
 
 const _: () = {
+    #[cfg(feature = "term-heap-kernel-migration")]
     assert!(std::mem::size_of::<WritableBinaryAlloc>() == 24);
     #[cfg(not(feature = "term-heap-kernel-migration"))]
-    assert!(std::mem::size_of::<RetainedBinaryRoot>() == 16);
+    assert!(std::mem::size_of::<WritableBinaryAlloc>() == 40);
     #[cfg(not(feature = "term-heap-kernel-migration"))]
-    assert!(std::mem::size_of::<RetainedBinaryStorage>() == 56);
+    assert!(std::mem::size_of::<RetainedBinaryRoot>() == 32);
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    assert!(std::mem::size_of::<RetainedBinaryStorage>() == 64);
     assert!(std::mem::size_of::<BinaryStorage>() == 16);
 };
 
@@ -420,6 +643,14 @@ pub(crate) struct BinaryOwnerLeaseFailure {
 pub(crate) struct BinaryOwnerLease {
     storage: BinaryOwnerLeaseStorage,
     retained_byte_charge: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveWritableSeedCapacity {
+    FreshExact,
+    Checked,
+    Private,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -484,6 +715,258 @@ impl BinaryOwnerLease {
             storage: BinaryOwnerLeaseStorage::Existing(storage),
             retained_byte_charge,
         })
+    }
+
+    /// Allocate one process-private writable owner without freezing it.
+    ///
+    /// The enclosing resident descriptor carries the writer epoch. This
+    /// shell retains the allocation charge while that descriptor is active;
+    /// ordinary immutable ingress continues to use [`Self::try_from_storage`].
+    pub(crate) fn try_active_writable(capacity: usize) -> Result<Self, ()> {
+        let max_bytes = usize::try_from(BINARY_OWNER_LEASE_MAX_BITS / 8).map_err(|_| ())?;
+        if capacity > max_bytes {
+            return Err(());
+        }
+        let alloc = WritableBinaryAlloc::try_empty(capacity)?;
+        Ok(Self {
+            storage: BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(Arc::new(
+                RetainedBinaryStorage::Writable(alloc),
+            ))),
+            retained_byte_charge: capacity,
+        })
+    }
+
+    /// Fallibly seed one fresh active owner from immutable source bits.
+    ///
+    /// The source remains borrowed and unchanged. Every allocation and copy
+    /// completes before the returned owner can enter a RegionSet candidate.
+    /// The caller selects exact fresh construction, OTP's checked 256-byte
+    /// floor, or private growth from the resulting extent, including zero.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_seed_active_writable(
+        source: &[u8],
+        source_bit_offset: u64,
+        source_bit_len: u64,
+        tail: &[u8],
+        tail_bits: u64,
+        total_bits: u64,
+        capacity_policy: ActiveWritableSeedCapacity,
+    ) -> Result<Self, ()> {
+        let source_extent = u64::try_from(source.len())
+            .ok()
+            .and_then(|len| len.checked_mul(8))
+            .ok_or(())?;
+        let tail_extent = u64::try_from(tail.len())
+            .ok()
+            .and_then(|len| len.checked_mul(8))
+            .ok_or(())?;
+        if source_bit_offset
+            .checked_add(source_bit_len)
+            .is_none_or(|end| end > source_extent)
+            || tail_bits > tail_extent
+            || source_bit_len.checked_add(tail_bits) != Some(total_bits)
+            || total_bits > BINARY_OWNER_LEASE_MAX_BITS
+        {
+            return Err(());
+        }
+        let needed = usize::try_from(total_bits.div_ceil(8)).map_err(|_| ())?;
+        let capacity = match capacity_policy {
+            ActiveWritableSeedCapacity::FreshExact => needed,
+            ActiveWritableSeedCapacity::Checked => {
+                grown_writable_bytes(needed).max(MIN_WRITABLE_BYTES)
+            }
+            ActiveWritableSeedCapacity::Private => grown_writable_bytes(needed),
+        };
+        let mut alloc = WritableBinaryAlloc::try_empty(capacity)?;
+        let bytes = Arc::get_mut(&mut alloc.bytes).ok_or(())?;
+        copy_bits(bytes, 0, source, source_bit_offset, source_bit_len);
+        copy_bits(bytes, source_bit_len, tail, 0, tail_bits);
+        alloc.mark_used(total_bits);
+        Ok(Self {
+            storage: BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(Arc::new(
+                RetainedBinaryStorage::Writable(alloc),
+            ))),
+            retained_byte_charge: capacity,
+        })
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_active_writable_storage(&self) -> bool {
+        matches!(
+            &self.storage,
+            BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(storage))
+                if matches!(&**storage, RetainedBinaryStorage::Writable(_))
+        )
+    }
+
+    #[inline]
+    pub(crate) fn active_writable_is_uniquely_owned(&self) -> bool {
+        matches!(
+            &self.storage,
+            BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(storage))
+                if Arc::strong_count(storage) == 1
+                    && matches!(&**storage, RetainedBinaryStorage::Writable(alloc)
+                        if Arc::strong_count(&alloc.bytes) == 1)
+        )
+    }
+
+    #[inline]
+    pub(crate) fn validate_active_writable(&self) -> Result<(), BinaryOwnerLeaseRejection> {
+        let BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(storage)) = &self.storage
+        else {
+            return Err(BinaryOwnerLeaseRejection::RetainedByteChargeMismatch);
+        };
+        let RetainedBinaryStorage::Writable(alloc) = &**storage else {
+            return Err(BinaryOwnerLeaseRejection::RetainedByteChargeMismatch);
+        };
+        if alloc.logical_bits() > BINARY_OWNER_LEASE_MAX_BITS
+            || alloc.logical_byte_size() > alloc.bytes.len()
+            || self.retained_byte_charge != alloc.bytes.len()
+        {
+            return Err(BinaryOwnerLeaseRejection::RetainedByteChargeMismatch);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pin_active_writable(&mut self) -> Result<(), BinaryOwnerLeaseRejection> {
+        let BinaryOwnerLeaseStorage::Existing(storage) = &self.storage else {
+            return Err(BinaryOwnerLeaseRejection::RetainedByteChargeMismatch);
+        };
+        if !storage.is_writable() {
+            return Err(BinaryOwnerLeaseRejection::RetainedByteChargeMismatch);
+        }
+        self.retained_byte_charge = Self::profile(storage)?.2;
+        Ok(())
+    }
+
+    pub(crate) fn clone_pinned_exact(&self) -> Result<Self, BinaryOwnerLeaseRejection> {
+        let storage = match &self.storage {
+            BinaryOwnerLeaseStorage::Existing(storage) => storage.clone(),
+            BinaryOwnerLeaseStorage::Prepared(bytes) => {
+                return Ok(Self {
+                    storage: BinaryOwnerLeaseStorage::Prepared(bytes.clone()),
+                    retained_byte_charge: self.retained_byte_charge,
+                });
+            }
+        };
+        let retained_byte_charge = Self::profile(&storage)?.2;
+        Ok(Self {
+            storage: BinaryOwnerLeaseStorage::Existing(storage),
+            retained_byte_charge,
+        })
+    }
+
+    /// Continue the sole active allocation after its old owner was retired.
+    ///
+    /// Growth storage is prepared before this call. With no growth, the
+    /// stable resident owner is the only Arc holder and mutation cannot fail.
+    pub(crate) fn append_active_writable(
+        &mut self,
+        tail: &[u8],
+        tail_bits: u64,
+        prepared_growth: Option<BinaryOwnerLease>,
+    ) -> Result<u64, ()> {
+        let used_bits = self.accessible_bit_len().ok_or(())?;
+        let total_bits = used_bits.checked_add(tail_bits).ok_or(())?;
+        if total_bits > BINARY_OWNER_LEASE_MAX_BITS {
+            return Err(());
+        }
+        if let Some(growth) = prepared_growth {
+            growth.validate_active_writable().map_err(|_| ())?;
+            *self = growth;
+            return Ok(used_bits);
+        }
+        let BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(storage)) = &mut self.storage
+        else {
+            return Err(());
+        };
+        let retained = Arc::get_mut(storage).ok_or(())?;
+        let RetainedBinaryStorage::Writable(alloc) = retained else {
+            return Err(());
+        };
+        let bytes = Arc::get_mut(&mut alloc.bytes).ok_or(())?;
+        let needed = usize::try_from(total_bits.div_ceil(8)).map_err(|_| ())?;
+        if needed > bytes.len() {
+            return Err(());
+        }
+        copy_bits(bytes, used_bits, tail, 0, tail_bits);
+        alloc.mark_used(total_bits);
+        Ok(0)
+    }
+
+    /// Fill one suffix of an already-committed unpublished active writer.
+    ///
+    /// The preceding append transaction fixed the complete logical extent,
+    /// retained capacity, and writer epoch. The process remains stopped and
+    /// this owner remains uniquely held, so the suffix copy cannot allocate
+    /// or expose an intermediate value.
+    pub(crate) fn finish_active_writable_tail(
+        &mut self,
+        tail_start: u64,
+        tail: &[u8],
+        tail_bits: u64,
+    ) -> Result<(), ()> {
+        let total_bits = self.accessible_bit_len().ok_or(())?;
+        let tail_extent = u64::try_from(tail.len())
+            .ok()
+            .and_then(|bytes| bytes.checked_mul(8))
+            .ok_or(())?;
+        if tail_bits > tail_extent || tail_start.checked_add(tail_bits) != Some(total_bits) {
+            return Err(());
+        }
+        let BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(storage)) = &mut self.storage
+        else {
+            return Err(());
+        };
+        let retained = Arc::get_mut(storage).ok_or(())?;
+        let RetainedBinaryStorage::Writable(alloc) = retained else {
+            return Err(());
+        };
+        let bytes = Arc::get_mut(&mut alloc.bytes).ok_or(())?;
+        copy_bits(bytes, tail_start, tail, 0, tail_bits);
+        Ok(())
+    }
+
+    /// Prepare the complete replacement allocation for a growing append.
+    ///
+    /// This performs every fallible allocation before the resident owner
+    /// relocation. The returned owner is still private and unpublished.
+    pub(crate) fn prepare_active_writable_growth(
+        &self,
+        tail: &[u8],
+        tail_bits: u64,
+    ) -> Result<Option<Self>, ()> {
+        self.validate_active_writable().map_err(|_| ())?;
+        let used_bits = self.accessible_bit_len().ok_or(())?;
+        let total_bits = used_bits.checked_add(tail_bits).ok_or(())?;
+        if total_bits > BINARY_OWNER_LEASE_MAX_BITS {
+            return Err(());
+        }
+        let BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(storage)) = &self.storage
+        else {
+            return Err(());
+        };
+        let RetainedBinaryStorage::Writable(alloc) = &**storage else {
+            return Err(());
+        };
+        let needed = usize::try_from(total_bits.div_ceil(8)).map_err(|_| ())?;
+        if needed <= alloc.bytes.len() {
+            return Ok(None);
+        }
+        let capacity = grown_writable_bytes(needed);
+        let mut replacement = WritableBinaryAlloc::try_empty(capacity)?;
+        let bytes = Arc::get_mut(&mut replacement.bytes).ok_or(())?;
+        copy_bits(bytes, 0, &alloc.bytes, 0, used_bits);
+        copy_bits(bytes, used_bits, tail, 0, tail_bits);
+        replacement.mark_used(total_bits);
+        Ok(Some(Self {
+            storage: BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(Arc::new(
+                RetainedBinaryStorage::Writable(replacement),
+            ))),
+            retained_byte_charge: capacity,
+        }))
     }
 
     /// Fallibly copy one consuming host buffer into a shared leased owner.
@@ -613,11 +1096,17 @@ impl BinaryOwnerLease {
 #[cfg(all(feature = "term-heap-kernel-migration", test))]
 thread_local! {
     static PREPARED_OWNER_ALLOCATION_FAULT: Cell<bool> = const { Cell::new(false) };
+    static ACTIVE_WRITABLE_ALLOCATION_FAULT: Cell<bool> = const { Cell::new(false) };
 }
 
 #[cfg(all(feature = "term-heap-kernel-migration", test))]
 pub(crate) fn arm_prepared_owner_allocation_fault() {
     PREPARED_OWNER_ALLOCATION_FAULT.with(|armed| armed.set(true));
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", test))]
+pub(crate) fn arm_active_writable_allocation_fault() {
+    ACTIVE_WRITABLE_ALLOCATION_FAULT.with(|armed| armed.set(true));
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -638,9 +1127,16 @@ impl BinaryStorage {
     /// An empty binary accumulator over a fresh `capacity`-byte allocation.
     #[inline]
     pub(crate) fn writable(capacity: usize) -> Self {
-        Self::Retained(Arc::new(RetainedBinaryStorage::Writable(
-            WritableBinaryAlloc::empty(capacity),
-        )))
+        let storage = Arc::new(RetainedBinaryStorage::Writable(WritableBinaryAlloc::empty(
+            capacity,
+        )));
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        if let RetainedBinaryStorage::Writable(alloc) = &*storage {
+            alloc
+                .lifecycle
+                .publish_initial(alloc.storage_id, capacity, capacity);
+        }
+        Self::Retained(storage)
     }
 
     /// Whether this storage is a binary accumulator's allocation.
@@ -650,8 +1146,51 @@ impl BinaryStorage {
     #[inline]
     pub(crate) fn is_writable(&self) -> bool {
         matches!(self, Self::Retained(storage)
-            if matches!(**storage, RetainedBinaryStorage::Writable(_)))
+        if matches!(&**storage, RetainedBinaryStorage::Writable(alloc)
+            if {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                { true }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                { let _ = alloc; true }
+            }))
     }
+
+    /// Retained capacity when this wrapper is the cohort's current writer.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[inline]
+    pub(crate) fn current_legacy_writable_capacity(&self) -> Option<usize> {
+        match self {
+            Self::Retained(storage) => match &**storage {
+                RetainedBinaryStorage::Writable(alloc) => {
+                    alloc.lifecycle.current_retained_capacity(alloc.storage_id)
+                }
+                RetainedBinaryStorage::NativeResource(_)
+                | RetainedBinaryStorage::Repacked { .. } => None,
+            },
+            Self::Ordinary(_) => None,
+        }
+    }
+
+    /// Retire and shrink one legacy writable cohort before a match or escape.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub(crate) fn pin_legacy_writable(&self) {
+        match self {
+            Self::Retained(storage) => match &**storage {
+                RetainedBinaryStorage::Writable(alloc) => alloc.lifecycle.pin(),
+                RetainedBinaryStorage::Repacked {
+                    root: RetainedBinaryRoot::LegacyWritable { lifecycle, .. },
+                    ..
+                } => lifecycle.pin(),
+                RetainedBinaryStorage::NativeResource(_)
+                | RetainedBinaryStorage::Repacked { .. } => {}
+            },
+            Self::Ordinary(_) => {}
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[inline]
+    pub(crate) fn pin_legacy_writable(&self) {}
 
     /// Continue this accumulator in place, appending `bit_len` bits of `tail`
     /// (offset zero, MSB-first) after the `used_bits` already accumulated.
@@ -663,6 +1202,7 @@ impl BinaryStorage {
     /// `erts_bs_append_checked`'s `not_writable` branch, and the traced-process
     /// branch of `erts_bs_private_append_checked`.
     #[inline]
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn continue_writable(
         self,
         used_bits: u64,
@@ -670,16 +1210,46 @@ impl BinaryStorage {
         bit_len: u64,
         total_bits: u64,
     ) -> Result<Self, Self> {
+        let storage = self.continue_writable_growth(used_bits, bit_len, total_bits)?;
+        storage.finish_writable_tail(used_bits, tail, bit_len)
+    }
+
+    /// Commit only writable capacity, logical extent, and writer state.
+    ///
+    /// The suffix bytes remain unpublished and may be filled allocation-free
+    /// after ordered `bs_create_bin` puts validate. This is the irreversible
+    /// first phase of OTP's append-before-put construction order.
+    #[inline]
+    pub(crate) fn continue_writable_growth(
+        self,
+        used_bits: u64,
+        tail_bits: u64,
+        total_bits: u64,
+    ) -> Result<Self, Self> {
         let Self::Retained(mut storage) = self else {
             return Err(self);
         };
-        debug_assert_eq!(used_bits.checked_add(bit_len), Some(total_bits));
+        debug_assert_eq!(used_bits.checked_add(tail_bits), Some(total_bits));
         let needed = total_bits.div_ceil(8) as usize;
         match &*storage {
             RetainedBinaryStorage::Writable(alloc)
-                if alloc.logical_bits() == used_bits && alloc.bytes.len() >= needed => {}
+                if alloc.logical_bits() == used_bits && alloc.bytes.len() >= needed && {
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        true
+                    }
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    {
+                        alloc.lifecycle.is_current(alloc.storage_id)
+                    }
+                } => {}
             _ => return Err(Self::Retained(storage)),
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let storage_id = match &*storage {
+            RetainedBinaryStorage::Writable(alloc) => alloc.storage_id,
+            _ => unreachable!("the writable preflight selected one writable storage"),
+        };
         // Sole ownership is the whole safety argument: no other value can be
         // reading the room this write lands in.
         let Some(RetainedBinaryStorage::Writable(alloc)) = Arc::get_mut(&mut storage) else {
@@ -688,8 +1258,53 @@ impl BinaryStorage {
         let Some(bytes) = Arc::get_mut(&mut alloc.bytes) else {
             return Err(Self::Retained(storage));
         };
-        copy_bits(bytes, used_bits, tail, 0, bit_len);
+        let _ = bytes;
         alloc.mark_used(total_bits);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        assert!(
+            alloc.lifecycle.publish_replacement(
+                storage_id,
+                storage_id,
+                alloc.bytes.len(),
+                usize::try_from(total_bits.div_ceil(8))
+                    .expect("the binary system limit fits a host byte extent"),
+            )
+        );
+        Ok(Self::Retained(storage))
+    }
+
+    /// Fill one already-committed unpublished writable suffix.
+    ///
+    /// Capacity and extent were validated by the growth phase. Sole ownership
+    /// makes this copy allocation-free and infallible for a coherent staged
+    /// writer.
+    pub(crate) fn finish_writable_tail(
+        self,
+        tail_start: u64,
+        tail: &[u8],
+        tail_bits: u64,
+    ) -> Result<Self, Self> {
+        let Self::Retained(mut storage) = self else {
+            return Err(self);
+        };
+        let tail_extent = u64::try_from(tail.len())
+            .ok()
+            .and_then(|bytes| bytes.checked_mul(8));
+        let RetainedBinaryStorage::Writable(alloc) = &*storage else {
+            return Err(Self::Retained(storage));
+        };
+        if tail_extent.is_none_or(|extent| tail_bits > extent)
+            || tail_start.checked_add(tail_bits) != Some(alloc.logical_bits())
+        {
+            return Err(Self::Retained(storage));
+        }
+        let Some(RetainedBinaryStorage::Writable(alloc)) = Arc::get_mut(&mut storage) else {
+            return Err(Self::Retained(storage));
+        };
+        let Some(bytes) = Arc::get_mut(&mut alloc.bytes) else {
+            return Err(Self::Retained(storage));
+        };
+        copy_bits(bytes, tail_start, tail, 0, tail_bits);
         Ok(Self::Retained(storage))
     }
 
@@ -698,6 +1313,7 @@ impl BinaryStorage {
     /// Unlike ordinary append seeding, this path has no 256-byte floor. OTP
     /// grows from the exact used byte count, including a zero-capacity result
     /// when tracing made an untouched empty writable non-writable.
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn seed_private_writable(
         &self,
         bit_offset: u64,
@@ -706,14 +1322,82 @@ impl BinaryStorage {
         tail_bits: u64,
         total_bits: u64,
     ) -> Self {
+        let storage = self.seed_private_writable_growth(bit_offset, bit_len, tail_bits, total_bits);
+        match storage.finish_writable_tail(bit_len, tail, tail_bits) {
+            Ok(storage) => storage,
+            Err(_) => panic!("a fresh private writable growth remains uniquely owned"),
+        }
+    }
+
+    /// Seed a private writable result while leaving its suffix unpublished.
+    pub(crate) fn seed_private_writable_growth(
+        &self,
+        bit_offset: u64,
+        bit_len: u64,
+        tail_bits: u64,
+        total_bits: u64,
+        #[cfg(not(feature = "term-heap-kernel-migration"))] share_current_lifecycle: bool,
+    ) -> Self {
         debug_assert_eq!(bit_len.checked_add(tail_bits), Some(total_bits));
-        let capacity = grown_writable_bytes(total_bits.div_ceil(8) as usize);
+        let needed = total_bits.div_ceil(8) as usize;
+        let grown_capacity = grown_writable_bytes(needed);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let shared_lifecycle = match self {
+            Self::Retained(storage)
+                if share_current_lifecycle
+                    && matches!(&**storage, RetainedBinaryStorage::Writable(alloc)
+                    if bit_offset == 0
+                        && alloc.logical_bits() == bit_len) =>
+            {
+                let RetainedBinaryStorage::Writable(alloc) = &**storage else {
+                    unreachable!()
+                };
+                alloc
+                    .lifecycle
+                    .current_retained_capacity(alloc.storage_id)
+                    .map(|capacity| (Arc::clone(&alloc.lifecycle), alloc.storage_id, capacity))
+            }
+            _ => None,
+        };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let capacity = shared_lifecycle
+            .as_ref()
+            .map_or(grown_capacity, |(_, _, retained)| {
+                if *retained >= needed {
+                    *retained
+                } else {
+                    grown_capacity
+                }
+            });
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let capacity = grown_capacity;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let mut alloc = match &shared_lifecycle {
+            Some((lifecycle, _, _)) => {
+                WritableBinaryAlloc::empty_with_lifecycle(capacity, Arc::clone(lifecycle))
+            }
+            None => WritableBinaryAlloc::empty(capacity),
+        };
+        #[cfg(feature = "term-heap-kernel-migration")]
         let mut alloc = WritableBinaryAlloc::empty(capacity);
         let bytes = Arc::get_mut(&mut alloc.bytes).expect("a just-created allocation is unshared");
         copy_bits(bytes, 0, self.as_slice(), bit_offset, bit_len);
-        copy_bits(bytes, bit_len, tail, 0, tail_bits);
         alloc.mark_used(total_bits);
-        Self::Retained(Arc::new(RetainedBinaryStorage::Writable(alloc)))
+        let storage = Arc::new(RetainedBinaryStorage::Writable(alloc));
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        if let RetainedBinaryStorage::Writable(alloc) = &*storage {
+            let expected = shared_lifecycle.as_ref().map_or(0, |(_, id, _)| *id);
+            assert!(
+                alloc.lifecycle.publish_replacement(
+                    expected,
+                    alloc.storage_id,
+                    capacity,
+                    usize::try_from(total_bits.div_ceil(8))
+                        .expect("the binary system limit fits a host byte extent"),
+                )
+            );
+        }
+        Self::Retained(storage)
     }
 
     /// Seed a fresh accumulator from `bit_len` bits of this storage at
@@ -722,6 +1406,7 @@ impl BinaryStorage {
     /// This is OTP's copying branch: allocate room to grow, copy the source in,
     /// then append. The returned bit count is the payload copied out of the
     /// source, which is what OTP charges reductions for.
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn seed_writable(
         &self,
         bit_offset: u64,
@@ -730,15 +1415,82 @@ impl BinaryStorage {
         tail_bits: u64,
         total_bits: u64,
     ) -> Self {
+        let storage = self.seed_writable_growth(bit_offset, bit_len, tail_bits, total_bits);
+        match storage.finish_writable_tail(bit_len, tail, tail_bits) {
+            Ok(storage) => storage,
+            Err(_) => panic!("a fresh checked writable growth remains uniquely owned"),
+        }
+    }
+
+    /// Seed a checked writable result while leaving its suffix unpublished.
+    pub(crate) fn seed_writable_growth(
+        &self,
+        bit_offset: u64,
+        bit_len: u64,
+        tail_bits: u64,
+        total_bits: u64,
+        #[cfg(not(feature = "term-heap-kernel-migration"))] share_current_lifecycle: bool,
+    ) -> Self {
         debug_assert_eq!(bit_len.checked_add(tail_bits), Some(total_bits));
-        let capacity =
-            grown_writable_bytes(total_bits.div_ceil(8) as usize).max(MIN_WRITABLE_BYTES);
+        let needed = total_bits.div_ceil(8) as usize;
+        let grown_capacity = grown_writable_bytes(needed).max(MIN_WRITABLE_BYTES);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let shared_lifecycle = match self {
+            Self::Retained(storage)
+                if share_current_lifecycle
+                    && matches!(&**storage, RetainedBinaryStorage::Writable(alloc)
+                    if bit_offset == 0
+                        && alloc.logical_bits() == bit_len) =>
+            {
+                let RetainedBinaryStorage::Writable(alloc) = &**storage else {
+                    unreachable!()
+                };
+                alloc
+                    .lifecycle
+                    .current_retained_capacity(alloc.storage_id)
+                    .map(|capacity| (Arc::clone(&alloc.lifecycle), alloc.storage_id, capacity))
+            }
+            _ => None,
+        };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let capacity = shared_lifecycle
+            .as_ref()
+            .map_or(grown_capacity, |(_, _, retained)| {
+                if *retained >= needed {
+                    *retained
+                } else {
+                    grown_capacity
+                }
+            });
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let capacity = grown_capacity;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let mut alloc = match &shared_lifecycle {
+            Some((lifecycle, _, _)) => {
+                WritableBinaryAlloc::empty_with_lifecycle(capacity, Arc::clone(lifecycle))
+            }
+            None => WritableBinaryAlloc::empty(capacity),
+        };
+        #[cfg(feature = "term-heap-kernel-migration")]
         let mut alloc = WritableBinaryAlloc::empty(capacity);
         let bytes = Arc::get_mut(&mut alloc.bytes).expect("a just-created allocation is unshared");
         copy_bits(bytes, 0, self.as_slice(), bit_offset, bit_len);
-        copy_bits(bytes, bit_len, tail, 0, tail_bits);
         alloc.mark_used(total_bits);
-        Self::Retained(Arc::new(RetainedBinaryStorage::Writable(alloc)))
+        let storage = Arc::new(RetainedBinaryStorage::Writable(alloc));
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        if let RetainedBinaryStorage::Writable(alloc) = &*storage {
+            let expected = shared_lifecycle.as_ref().map_or(0, |(_, id, _)| *id);
+            assert!(
+                alloc.lifecycle.publish_replacement(
+                    expected,
+                    alloc.storage_id,
+                    capacity,
+                    usize::try_from(total_bits.div_ceil(8))
+                        .expect("the binary system limit fits a host byte extent"),
+                )
+            );
+        }
+        Self::Retained(storage)
     }
 
     /// Root bytes selected from one exact native-resource allocation.
@@ -766,7 +1518,10 @@ impl BinaryStorage {
                     }
                     #[cfg(not(feature = "term-heap-kernel-migration"))]
                     {
-                        RetainedBinaryRoot::Ordinary(Arc::clone(&alloc.bytes))
+                        RetainedBinaryRoot::LegacyWritable {
+                            root: Arc::clone(&alloc.bytes),
+                            lifecycle: Arc::clone(&alloc.lifecycle),
+                        }
                     }
                 }
                 RetainedBinaryStorage::Repacked { root, .. } => root.clone(),
@@ -795,7 +1550,8 @@ impl BinaryStorage {
     pub(crate) fn retained_byte_size(&self) -> usize {
         match self {
             Self::Ordinary(bytes) => bytes.len(),
-            Self::Retained(storage) => storage.retained_byte_size(Arc::strong_count(storage)),
+            Self::Retained(storage) => storage
+                .retained_byte_size(Arc::strong_count(storage), Arc::as_ptr(storage) as usize),
         }
     }
 
@@ -815,7 +1571,9 @@ impl BinaryStorage {
                 size: root.len(),
                 refcount: Arc::strong_count(root),
             },
-            Self::Retained(storage) => storage.refc_info(Arc::strong_count(storage)),
+            Self::Retained(storage) => {
+                storage.refc_info(Arc::strong_count(storage), Arc::as_ptr(storage) as usize)
+            }
         }
     }
 
@@ -876,6 +1634,30 @@ mod tests {
         BinaryStorage::writable(capacity)
             .continue_writable(0, &bytes, bit_len, bit_len)
             .expect("a fresh writable allocation has exact spare capacity")
+    }
+
+    #[test]
+    fn active_owner_checked_zero_is_identity_while_private_zero_marks_apparent_extent() {
+        let checked = BinaryOwnerLease::try_active_writable(256).unwrap();
+        let checked_identity = checked.root_identity();
+        let checked_charge = checked.retained_byte_charge();
+        // The checked-zero transaction bypasses the writable continuation
+        // entirely. Its exact source, epoch, state, and charge stay intact.
+        assert_eq!(checked.accessible_bit_len(), Some(0));
+        assert_eq!(checked.root_identity(), checked_identity);
+        assert_eq!(checked.retained_byte_charge(), checked_charge);
+        checked.validate_active_writable().unwrap();
+
+        let mut private = BinaryOwnerLease::try_active_writable(256).unwrap();
+        let private_identity = private.root_identity();
+        assert_eq!(private.append_active_writable(&[], 0, None), Ok(0));
+        assert_eq!(private.root_identity(), private_identity);
+        assert_eq!(private.accessible_bit_len(), Some(0));
+        private.validate_active_writable().unwrap();
+        private.pin_active_writable().unwrap();
+        assert_eq!(private.root_identity(), private_identity);
+        assert_eq!(private.retained_byte_charge(), 0);
+        private.validate().unwrap();
     }
 
     #[test]

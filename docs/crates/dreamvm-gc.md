@@ -91,6 +91,22 @@ detaches one value or one shared-backing cohort, and unpacks an opaque built
 tuple into a fixed unpublished output array only after validating its complete
 shape. These helpers expose no execution word beyond caller-owned slots.
 
+Writable binary settlement is another purpose-bounded use of that sole scope.
+The GC facade admits the complete running inventory before preparing an active
+append or fresh writer. Preparation returns the exact source and reserved tail
+on every precommit rejection. Installation rewrites every root, publishes the
+unpublished writer into the holder, and reports any retirement incident after
+the owner swap; such an incident is terminal and can never retry phase one.
+Tail finish accepts only that current descriptor epoch and is allocation-free.
+It writes the previously unreachable suffix before descriptor and destination
+publication, so a later put failure cannot expose partial tail bytes.
+
+The same facade builds an empty active accumulator for `bs_init_writable`.
+Inventory or schema rejection is an invariant failure, root-scratch and host
+allocation rejection are retryable, and the result remains unpublished until
+the caller commits X0. Neither facade exposes a mutable byte slice, descriptor
+coordinate, or cloneable writer lease.
+
 Selected introspection uses the same sole scope for retained-key comparison
 and result transfer. `with_pinned_term_ref_pair` validates one opaque build pin
 and one sibling word against the exact current owner, then lends both only to a

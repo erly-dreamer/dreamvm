@@ -129,6 +129,7 @@ define_root_categories! {
     ResidentOperand => (MutableSlots, "resident_operand"),
     ResidentSelectVal => (MutableSlots, "resident_select_val"),
     ResidentGetMapElementsSource => (MutableSlots, "resident_get_map_elements_source"),
+    ResidentWritableConstruction => (MutableSlots, "resident_writable_construction"),
     ResidentPutRecord => (MutableSlots, "resident_put_record"),
     ResidentModuleInfo => (MutableSlots, "resident_module_info"),
     ResidentStatelessBif => (MutableSlots, "resident_stateless_bif"),
@@ -1163,6 +1164,16 @@ pub(crate) enum YieldingBifRootMapRejection {
     Map(TermBuildRootMapRejection),
 }
 
+/// Why a writable-holder local root could not join the complete inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WritableConstructionRootOrdinalRejection {
+    /// The local ordinal is outside the occupied writable-holder category.
+    OrdinalOutOfRange { ordinal: usize, available: usize },
+    /// Complete-inventory ordinal arithmetic overflowed.
+    Allocation,
+}
+
 /// Fail-closed rejection from exact execution-word admission.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug, PartialEq, Eq)]
@@ -1396,6 +1407,34 @@ impl RootCountPlan {
                 return Err(ResidentExceptionTermBuildRootMapRejection::Allocation);
             }
             ordinals.push(ordinal);
+            return TermBuildRootMap::from_complete_inventory_ordinals(
+                self.capacity(),
+                ordinals.into_boxed_slice(),
+            )
+            .map_err(ResidentExceptionTermBuildRootMapRejection::Map);
+        }
+        if selection.writable_construction_generation().is_some() {
+            let mut ordinals = Vec::new();
+            if let Some(local) = selection.writable_construction_root_ordinal() {
+                let selected = RootCategory::ResidentWritableConstruction;
+                if local >= self.counts.get(selected) {
+                    return Err(
+                        ResidentExceptionTermBuildRootMapRejection::RegisterOutOfRange,
+                    );
+                }
+                ordinals
+                    .try_reserve_exact(1)
+                    .map_err(|_| ResidentExceptionTermBuildRootMapRejection::Allocation)?;
+                if ordinals.capacity() != 1 {
+                    return Err(ResidentExceptionTermBuildRootMapRejection::Allocation);
+                }
+                let ordinal = self
+                    .category_start(selected)
+                    .ok_or(ResidentExceptionTermBuildRootMapRejection::Allocation)?
+                    .checked_add(local)
+                    .ok_or(ResidentExceptionTermBuildRootMapRejection::Allocation)?;
+                ordinals.push(ordinal);
+            }
             return TermBuildRootMap::from_complete_inventory_ordinals(
                 self.capacity(),
                 ordinals.into_boxed_slice(),
@@ -1657,6 +1696,28 @@ impl RootCountPlan {
             .ok_or(YieldingBifRootMapRejection::Allocation)
     }
 
+    /// Translate one writable-holder local ordinal into its complete ordinal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn writable_construction_complete_ordinal(
+        self,
+        ordinal: usize,
+    ) -> Result<usize, WritableConstructionRootOrdinalRejection> {
+        let available = self
+            .counts
+            .get(RootCategory::ResidentWritableConstruction);
+        if ordinal >= available {
+            return Err(
+                WritableConstructionRootOrdinalRejection::OrdinalOutOfRange {
+                    ordinal,
+                    available,
+                },
+            );
+        }
+        self.category_start(RootCategory::ResidentWritableConstruction)
+            .and_then(|start| start.checked_add(ordinal))
+            .ok_or(WritableConstructionRootOrdinalRejection::Allocation)
+    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     fn exception_term_build_root_ordinals(self) -> Result<Box<[usize]>, ()> {
         let selected = RootCategory::Exception;
@@ -1795,6 +1856,10 @@ impl RootCountPlan {
             (
                 InterpreterExecutionRootRole::ResidentGetMapElementsSource,
                 RootCategory::ResidentGetMapElementsSource,
+            ),
+            (
+                InterpreterExecutionRootRole::ResidentWritableConstruction,
+                RootCategory::ResidentWritableConstruction,
             ),
             (
                 InterpreterExecutionRootRole::ResidentPutRecord,
@@ -3292,6 +3357,9 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
             InterpreterExecutionRootRole::ResidentSelectVal => RootCategory::ResidentSelectVal,
             InterpreterExecutionRootRole::ResidentGetMapElementsSource => {
                 RootCategory::ResidentGetMapElementsSource
+            }
+            InterpreterExecutionRootRole::ResidentWritableConstruction => {
+                RootCategory::ResidentWritableConstruction
             }
             InterpreterExecutionRootRole::ResidentPutRecord => RootCategory::ResidentPutRecord,
             InterpreterExecutionRootRole::ResidentModuleInfo => RootCategory::ResidentModuleInfo,

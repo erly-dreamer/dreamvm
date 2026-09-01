@@ -37,8 +37,15 @@ use dreamvm_ir::{
 };
 use dreamvm_term::{
     BinaryBuilder, BinaryMatchContext, BitExtractError, BuildError, BuildFlags, FieldFlags,
-    ReprOwned, ReprView, Term, ValueFail, WritableAppendMode, WritableAppendRejection,
+    ReprOwned, ReprView, Term, ValueFail,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{
+    OtpUtfSizingRole, OwnedBitstringBytes, RegionSetBinarySizeInteger, RegionSetNumber,
+    RegionSetTermRef, RegionSetWritableAppendMode, SelectedBinaryBuilderReservationFailure,
+};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{WritableAppendMode, WritableAppendRejection};
 use smallvec::SmallVec;
 
 use crate::ActiveExecutionModule as DreamModule;
@@ -795,6 +802,124 @@ pub(crate) fn set_position<P: SchedulingPolicy>(
 // Construction (bs_create_bin)
 // ---------------------------------------------------------------------------
 
+/// Frozen OTP ptab geometry used only by the UTF-16 sizing pass.
+///
+/// OTP's JIT compares an unvalidated UTF-16 operand's unsigned `Eterm` word
+/// while it sizes the whole construction. Internal pid and port immediates
+/// therefore depend on the configured process and port table geometry. The
+/// dispatcher snapshots both limits before entering the opcode so this helper
+/// never reaches back into scheduler authority during construction. UTF-8 is
+/// different: the JIT validates its operand during sizing and can fail before
+/// the leading append takes effect.
+#[derive(Clone, Copy)]
+pub(crate) struct OtpUtfSizingContext {
+    process: OtpPtabSizingGeometry,
+    port: OtpPtabSizingGeometry,
+}
+
+impl OtpUtfSizingContext {
+    pub(crate) fn from_limits(process_limit: u32, port_limit: u32) -> Self {
+        Self {
+            process: OtpPtabSizingGeometry::new(process_limit),
+            port: OtpPtabSizingGeometry::new(port_limit),
+        }
+    }
+
+    pub(crate) fn otp_defaults() -> Self {
+        Self::from_limits(
+            dreamvm_process::ProcessTable::DEFAULT_MAX_PROCESSES,
+            dreamvm_port::PortTable::DEFAULT_MAX_PORTS,
+        )
+    }
+
+    /// Encode the sizing-pass word used by OTP's UTF construction
+    /// instructions.
+    ///
+    /// DREAM's physical tags are deliberately different, so this projects the
+    /// corresponding OTP lexical role instead of inspecting
+    /// [`Term::raw_word`]. External identities and heap roles sort above every
+    /// relevant threshold.
+    fn word(self, value: &Term) -> u64 {
+        match value.view() {
+            ReprView::Int(value) if (OTP_SMALL_MIN..=OTP_SMALL_MAX).contains(&value) => {
+                otp_small_word(value)
+            }
+            ReprView::Atom(atom) => (u64::from(atom.index()) << 6) | 0x0b,
+            ReprView::Nil => 0x3b,
+            ReprView::Pid(pid) if pid.is_internal() => {
+                let data = (u64::from(pid.serial()) << 28) | u64::from(pid.id());
+                self.process.word(data, 0x03)
+            }
+            ReprView::Port(port) if port.is_internal() => self.port.word(port.id(), 0x07),
+            _ => u64::MAX,
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_small_word(self, value: i64) -> u64 {
+        if (OTP_SMALL_MIN..=OTP_SMALL_MAX).contains(&value) {
+            otp_small_word(value)
+        } else {
+            u64::MAX
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_atom_word(self, index: u32) -> u64 {
+        (u64::from(index) << 6) | 0x0b
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_pid_data_word(self, id: u32, serial: u32) -> u64 {
+        self.process
+            .word((u64::from(serial) << 28) | u64::from(id), 0x03)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_port_data_word(self, id: u64) -> u64 {
+        self.port.word(id, 0x07)
+    }
+}
+
+const OTP_SMALL_MIN: i64 = -(1_i64 << 59);
+const OTP_SMALL_MAX: i64 = (1_i64 << 59) - 1;
+
+/// OTP's 64-bit `ErtsPTab` cache-line permutation for one configured table.
+#[derive(Clone, Copy)]
+struct OtpPtabSizingGeometry {
+    bits: u32,
+}
+
+impl OtpPtabSizingGeometry {
+    const MAX_SIZE: u32 = 1 << 27;
+    const DATA_MASK: u64 = (1_u64 << 60) - 1;
+
+    fn new(configured_limit: u32) -> Self {
+        let normalized = configured_limit
+            .max(8)
+            .checked_next_power_of_two()
+            .unwrap_or(Self::MAX_SIZE)
+            .min(Self::MAX_SIZE);
+        Self {
+            bits: normalized.ilog2(),
+        }
+    }
+
+    fn word(self, data: u64, tag: u64) -> u64 {
+        // Pinned OTP 29 is 64-bit with 64-byte cache lines and 8-byte atomic
+        // table entries. Eight indices occupy one cache line, so ptab_init
+        // rotates the configured-width low field by three bits.
+        let data = data & Self::DATA_MASK;
+        let cache_line_index_bits = self.bits - 3;
+        let cache_line_mask = (1_u64 << cache_line_index_bits) - 1;
+        let index_mask = (1_u64 << self.bits) - 1;
+        let physical_index =
+            ((data & cache_line_mask) << 3) | ((data >> cache_line_index_bits) & 0x07);
+        let physical_data = (data & !index_mask) | physical_index;
+        (physical_data << 4) | tag
+    }
+}
+
 /// `bs_create_bin` -- build a binary by appending each segment, store in `dst`.
 ///
 /// Segments are appended left-to-right into a [`BinaryBuilder`]. A bad segment
@@ -807,165 +932,173 @@ pub(crate) fn set_position<P: SchedulingPolicy>(
 /// OTP source: `erts/emulator/beam/erl_bits.c` `erts_bs_put_integer:1019`,
 /// `erts_new_bs_put_binary`, `erts_bs_put_utf8:1330`, `erts_bs_put_utf16`,
 /// `erts_bs_put_float`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn create_bin<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
     fail: Label,
     dst: Register,
     segments: &[BsConstructSegment],
+    utf_sizing: OtpUtfSizingContext,
 ) -> Result<(), InterpError> {
     #[cfg(feature = "test-observability")]
     {
-        create_bin_inner(process, module, fail, dst, segments, None)
+        create_bin_inner(process, module, fail, dst, segments, utf_sizing, None)
     }
     #[cfg(not(feature = "test-observability"))]
     {
-        create_bin_inner(process, module, fail, dst, segments)
+        create_bin_inner(process, module, fail, dst, segments, utf_sizing)
     }
 }
 
-#[cfg(all(test, feature = "test-observability"))]
+#[cfg(all(
+    test,
+    feature = "test-observability",
+    not(feature = "term-heap-kernel-migration")
+))]
 fn create_bin_with_writable_limit_for_test<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
     fail: Label,
     dst: Register,
     segments: &[BsConstructSegment],
+    utf_sizing: OtpUtfSizingContext,
     writable_limit: u64,
 ) -> Result<(), InterpError> {
-    create_bin_inner(process, module, fail, dst, segments, Some(writable_limit))
+    create_bin_inner(
+        process,
+        module,
+        fail,
+        dst,
+        segments,
+        utf_sizing,
+        Some(writable_limit),
+    )
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn create_bin_inner<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
     fail: Label,
     dst: Register,
     segments: &[BsConstructSegment],
+    utf_sizing: OtpUtfSizingContext,
     #[cfg(feature = "test-observability")] writable_limit: Option<u64>,
 ) -> Result<(), InterpError> {
-    let mut builder = BinaryBuilder::new();
-    let mut copied_bits: u64 = 0;
-
-    // The accumulator is always OTP's FIRST segment. Lifting it out of the loop
-    // keeps the remaining segments in a fresh builder, so the finished
-    // construction can be appended to the accumulator's own allocation instead
-    // of the accumulator being copied into a new buffer. That is what makes
-    // `<<Acc/binary, Chunk>>` in a loop linear rather than quadratic.
-    let (mut accumulator, moved_from, append_private, append_segment, rest) = match segments.first()
-    {
-        Some(
-            first @ BsConstructSegment::Append {
-                value,
-                unit,
-                private,
-                ..
-            },
-        ) => match take_append_accumulator(
-            process,
-            module,
-            dst,
-            &segments[1..],
-            value,
-            *private,
-            *unit,
-        )? {
-            Ok((term, moved_from)) => (
-                Some(term),
-                moved_from,
-                *private,
-                first.seg() as usize,
-                &segments[1..],
-            ),
-            Err(build_err) => {
-                return finish_build_error(process, module, fail, first.seg() as usize, build_err);
-            }
-        },
-        _ => (None, None, false, 0, segments),
+    let (append, rest) = match segments.first() {
+        Some(first @ BsConstructSegment::Append { .. }) => (Some(first), &segments[1..]),
+        _ => (None, segments),
     };
 
-    for seg in rest {
-        // `Ok(Ok(bits))` => segment appended, having copied `bits` bits out of
-        // a bitstring source; `Ok(Err(e))` => a BEAM-level build failure
-        // (badarg/system_limit/unaligned); `Err` => a true interpreter
-        // error (e.g. a register out of bounds). The `Segment` field of OTP's
-        // `format_bs_fail` `cause` tuple is the compiler-baked source-level
-        // segment number (`seg.seg()`), NOT a position computed from the
-        // post-merge segment list -- adjacent literals merge, so a positional
-        // count would under-report (`<<"a", 1, X::binary>>` reports segment 3
-        // for a bad `X`, but the merged list has only 2 segments).
-        match apply_segment(process, module, &mut builder, seg)? {
-            Ok(bits) => copied_bits = copied_bits.saturating_add(bits),
-            Err(build_err) => {
-                // This instruction is not going to write its destination, so
-                // put the accumulator back where it was read from.
-                if let (Some(reg), Some(source)) = (moved_from, accumulator.take()) {
-                    store_register(reg, source, process)?;
-                }
-                return finish_build_error(process, module, fail, seg.seg() as usize, build_err);
+    // OTP first resolves only segment extents. Value validators that do not
+    // affect sizing run after a leading append has already changed the source
+    // BinRef's capacity and writer state.
+    let sizing = match size_create_bin_tail(process, module, rest, utf_sizing)? {
+        Ok(sizing) => sizing,
+        Err((segment, rejection)) => {
+            return finish_build_error(process, module, fail, segment, rejection);
+        }
+    };
+    let mut builder = match BinaryBuilder::try_with_bit_capacity(sizing.bits) {
+        Ok(builder) => builder,
+        Err(BuildError::SystemLimit) => {
+            return finish_build_error(
+                process,
+                module,
+                fail,
+                sizing.reserve_segment,
+                SegmentFail::SystemLimit {
+                    type_atom: sizing.reserve_type_atom,
+                    value: sizing.reserve_value,
+                },
+            );
+        }
+        Err(BuildError::Badarg(_)) => {
+            unreachable!("reserving a known bit extent has no value validator")
+        }
+    };
+
+    let mut staged = if let Some(append) = append {
+        let BsConstructSegment::Append {
+            value,
+            unit,
+            private,
+            ..
+        } = append
+        else {
+            unreachable!()
+        };
+        let source = match read_append_accumulator(process, module, value, *unit)? {
+            Ok(source) => source,
+            Err(rejection) => {
+                return finish_build_error(process, module, fail, append.seg() as usize, rejection);
+            }
+        };
+        let mode = if *private {
+            WritableAppendMode::Private
+        } else {
+            WritableAppendMode::Checked
+        };
+        #[cfg(feature = "test-observability")]
+        let result = match writable_limit {
+            Some(limit) => {
+                source.stage_writable_bitstring_with_limit_for_test(sizing.bits as u64, mode, limit)
+            }
+            None => source.stage_writable_bitstring(sizing.bits as u64, mode),
+        };
+        #[cfg(not(feature = "test-observability"))]
+        let result = source.stage_writable_bitstring(sizing.bits as u64, mode);
+        let staged = match result {
+            Ok(staged) => staged,
+            Err(failure) => {
+                let rejection = match failure.rejection {
+                    WritableAppendRejection::SystemLimit => SegmentFail::SystemLimit {
+                        type_atom: "binary",
+                        value: failure.source,
+                    },
+                    WritableAppendRejection::NotBitstring => {
+                        unreachable!("the append segment classified its source before construction")
+                    }
+                };
+                return finish_build_error(process, module, fail, append.seg() as usize, rejection);
+            }
+        };
+        // Phase 1 is irreversible. Charge it before any later put can fail or
+        // enter destination-owned exception materialization.
+        charge_copy_reductions(process, staged.copied_bits());
+        Some(staged)
+    } else {
+        None
+    };
+
+    for segment in rest {
+        match apply_segment(process, module, &mut builder, segment)? {
+            Ok(copied_bits) => charge_copy_reductions(process, copied_bits),
+            Err(rejection) => {
+                // Dropping `staged` retires its exact current writer. Capacity,
+                // apparent extent, earlier copy charges, source registers, and
+                // the untouched destination remain observable exactly as OTP.
+                drop(staged.take());
+                return finish_build_error(
+                    process,
+                    module,
+                    fail,
+                    segment.seg() as usize,
+                    rejection,
+                );
             }
         }
     }
 
-    // `finish` is infallible now: a sub-byte result becomes a Repr::BitBinary,
-    // a byte-aligned result demotes to Repr::Binary (chunk 3).
-    let term = match accumulator {
-        None => builder.finish(),
-        Some(accumulator) => {
+    let term = match staged {
+        Some(staged) => {
             let (tail, tail_bits) = builder.finish_bits();
-            let append_mode = if append_private {
-                WritableAppendMode::Private
-            } else {
-                WritableAppendMode::Checked
-            };
-            #[cfg(feature = "test-observability")]
-            let append_result = match writable_limit {
-                Some(limit) => accumulator.append_writable_bitstring_with_limit_for_test(
-                    &tail,
-                    tail_bits,
-                    append_mode,
-                    limit,
-                ),
-                None => accumulator.append_writable_bitstring(&tail, tail_bits, append_mode),
-            };
-            #[cfg(not(feature = "test-observability"))]
-            let append_result =
-                accumulator.append_writable_bitstring(&tail, tail_bits, append_mode);
-            let appended = match append_result {
-                Ok(appended) => appended,
-                Err(failure) => {
-                    let rejection_kind = failure.rejection;
-                    let source = failure.source;
-                    let cause = if let Some(reg) = moved_from {
-                        let cause = source.clone();
-                        store_register(reg, source, process)?;
-                        cause
-                    } else {
-                        source
-                    };
-                    let rejection = match rejection_kind {
-                        WritableAppendRejection::SystemLimit => SegmentFail::SystemLimit {
-                            type_atom: "binary",
-                            value: cause,
-                        },
-                        WritableAppendRejection::NotBitstring => unreachable!(
-                            "the append segment classified its source before construction"
-                        ),
-                    };
-                    return finish_build_error(process, module, fail, append_segment, rejection);
-                }
-            };
-            // OTP charges only for the accumulated payload it had to move to a
-            // larger allocation (`BUMP_REDS(p, position / ERL_BITS_PER_REDUCTION)`
-            // guarded by the realloc in `erts_bs_private_append_checked`), not
-            // for every append. Charging the accumulator's length each time
-            // would make a linear build report quadratic reduction cost.
-            copied_bits = copied_bits.saturating_add(appended.copied_bits);
-            appended.term
+            staged.finish(&tail, tail_bits).term
         }
+        None => builder.finish(),
     };
     store_register(dst, term, process)?;
-    charge_copy_reductions(process, copied_bits);
     process.ip += 1;
     Ok(())
 }
@@ -974,8 +1107,8 @@ fn create_bin_inner<P: SchedulingPolicy>(
 ///
 /// OTP's `ERL_BITS_PER_REDUCTION` (`erts/emulator/beam/erl_bits.h`): 8 KiB of
 /// bits, i.e. 1 KiB of data per reduction. Every OTP path that copies
-/// bitstring payload during construction charges at exactly this rate --
-/// `erts_bs_put_binary`, `erts_bs_put_binary_all`, and the copying branches of
+/// bitstring payload during construction charges at exactly this rate. The
+/// `erts_bs_put_binary`, `erts_bs_put_binary_all`, and copying append paths
 /// `erts_bs_append_checked` / `erts_bs_private_append_checked` all end in
 /// `BUMP_REDS(p, bits / ERL_BITS_PER_REDUCTION)`.
 const BITS_PER_REDUCTION: u64 = 8 * 1024;
@@ -984,6 +1117,58 @@ const BITS_PER_REDUCTION: u64 = 8 * 1024;
 /// not a usable hint. OTP's `erts_bs_init_writable` starts from `Uint bin_size
 /// = 1024` and only overrides it for a non-negative small.
 const DEFAULT_WRITABLE_BYTES: usize = 1024;
+
+/// Select the initial accumulator allocation from OTP's exact small-integer
+/// domain.
+///
+/// DREAM can encode one more magnitude bit directly than OTP. Values in that
+/// wider immediate-only band are boxed integers on OTP and therefore take the
+/// 1024-byte fallback rather than becoming an allocation hint.
+#[must_use]
+pub(crate) const fn writable_initial_capacity(small: Option<i64>) -> usize {
+    match small {
+        Some(value) if value >= 0 && value <= OTP_SMALL_MAX => value as usize,
+        _ => DEFAULT_WRITABLE_BYTES,
+    }
+}
+
+/// Whether a byte hint fits the selected and raw binary construction bound.
+#[must_use]
+pub(crate) fn writable_initial_capacity_within_system_limit(capacity: usize) -> bool {
+    u64::try_from(capacity)
+        .ok()
+        .and_then(|bytes| bytes.checked_mul(8))
+        .is_some_and(BinaryBuilder::bit_capacity_within_system_limit)
+}
+
+#[cfg(test)]
+mod writable_initial_capacity_tests {
+    use super::{
+        DEFAULT_WRITABLE_BYTES, OTP_SMALL_MAX, writable_initial_capacity,
+        writable_initial_capacity_within_system_limit,
+    };
+
+    #[test]
+    fn accepts_only_nonnegative_otp_i60_hints() {
+        assert_eq!(writable_initial_capacity(Some(0)), 0);
+        assert_eq!(
+            writable_initial_capacity(Some(OTP_SMALL_MAX)),
+            usize::try_from(OTP_SMALL_MAX).expect("OTP small max fits usize")
+        );
+        assert_eq!(writable_initial_capacity(Some(-1)), DEFAULT_WRITABLE_BYTES);
+        assert_eq!(
+            writable_initial_capacity(Some(OTP_SMALL_MAX + 1)),
+            DEFAULT_WRITABLE_BYTES
+        );
+        assert_eq!(writable_initial_capacity(None), DEFAULT_WRITABLE_BYTES);
+        assert!(writable_initial_capacity_within_system_limit(
+            DEFAULT_WRITABLE_BYTES
+        ));
+        assert!(!writable_initial_capacity_within_system_limit(
+            (1_usize << 45) + 1
+        ));
+    }
+}
 
 /// Charge a `bs_create_bin` for the bitstring payload it copied.
 ///
@@ -999,11 +1184,1474 @@ const DEFAULT_WRITABLE_BYTES: usize = 1024;
 /// integer, float, string, and utf segments have no `BUMP_REDS` in
 /// `erl_bits.c`, and neither does a `private_append` that merely re-seeds the
 /// accumulator without moving its bytes.
-fn charge_copy_reductions<P: SchedulingPolicy>(process: &mut ProcessImpl<P>, copied_bits: u64) {
+pub(crate) fn charge_selected_writable_copy_reductions<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    copied_bits: u64,
+) {
     let reds = copied_bits / BITS_PER_REDUCTION;
     if reds > 0 {
         process.charge_reductions(u32::try_from(reds).unwrap_or(u32::MAX));
     }
+}
+
+fn charge_copy_reductions<P: SchedulingPolicy>(process: &mut ProcessImpl<P>, copied_bits: u64) {
+    charge_selected_writable_copy_reductions(process, copied_bits);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+struct LegacyCreateBinSizing {
+    bits: usize,
+    reserve_segment: usize,
+    reserve_type_atom: &'static str,
+    reserve_value: Term,
+}
+
+/// Perform OTP's `i_bs_create_bin` sizing pass without running later puts.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn size_create_bin_tail<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    segments: &[BsConstructSegment],
+    utf_sizing: OtpUtfSizingContext,
+) -> Result<Result<LegacyCreateBinSizing, (usize, SegmentFail)>, InterpError> {
+    let mut total = 0usize;
+    let mut reserve_segment = 0usize;
+    let mut reserve_type_atom = "binary";
+    let mut reserve_value = Term::int(0);
+
+    for segment in segments {
+        let type_atom = segment_type_atom(segment);
+        let sized = match size_create_bin_segment(process, module, segment, utf_sizing)? {
+            Ok(sized) => sized,
+            Err(rejection) => return Ok(Err((segment.seg() as usize, rejection))),
+        };
+        total = match total.checked_add(sized.0) {
+            Some(total) => total,
+            None => {
+                return Ok(Err((
+                    segment.seg() as usize,
+                    SegmentFail::SystemLimit {
+                        type_atom,
+                        value: sized.1,
+                    },
+                )));
+            }
+        };
+        reserve_segment = segment.seg() as usize;
+        reserve_type_atom = type_atom;
+        reserve_value = sized.1;
+    }
+
+    Ok(Ok(LegacyCreateBinSizing {
+        bits: total,
+        reserve_segment,
+        reserve_type_atom,
+        reserve_value,
+    }))
+}
+
+/// Return one segment's sizing-pass extent and its size-failure operand.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn size_create_bin_segment<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    segment: &BsConstructSegment,
+    utf_sizing: OtpUtfSizingContext,
+) -> Result<Result<(usize, Term), SegmentFail>, InterpError> {
+    let type_atom = segment_type_atom(segment);
+    let sized = match segment {
+        BsConstructSegment::Integer { size, unit, .. }
+        | BsConstructSegment::Float { size, unit, .. }
+        | BsConstructSegment::Binary {
+            size: Some(size),
+            unit,
+            ..
+        } => match segment_bits(process, module, size, *unit)? {
+            Ok(size) => (size.bits, size.term),
+            Err(rejection) => return Ok(Err(rejection.into_fail(type_atom))),
+        },
+        BsConstructSegment::Binary {
+            size: None, value, ..
+        } => {
+            let value = eval_operand(value, process, module)?;
+            let Some(bits) = value.bit_size() else {
+                return Ok(Err(SegmentFail::from_value_fail(
+                    ValueFail::Type,
+                    type_atom,
+                    value,
+                )));
+            };
+            let bits = match usize::try_from(bits) {
+                Ok(bits) => bits,
+                Err(_) => {
+                    return Ok(Err(SegmentFail::SystemLimit { type_atom, value }));
+                }
+            };
+            (bits, value)
+        }
+        BsConstructSegment::Utf8 { value, .. } => {
+            let value = eval_operand(value, process, module)?;
+            // OTP 29's JIT validates UTF-8 during the sizing pass, before a
+            // leading append can retire or grow its source. This intentionally
+            // differs from the emulator loop, which computes a nonsense width
+            // from the raw Eterm word and defers validation to the put pass.
+            let Some(bytes) = otp_jit_utf8_sizing_bytes(&value) else {
+                return Ok(Err(SegmentFail::from_value_fail(
+                    ValueFail::Type,
+                    type_atom,
+                    value,
+                )));
+            };
+            (bytes * 8, value)
+        }
+        BsConstructSegment::Utf16 { value, .. } => {
+            let value = eval_operand(value, process, module)?;
+            let bytes = otp_utf16_sizing_bytes(utf_sizing.word(&value));
+            (bytes * 8, value)
+        }
+        BsConstructSegment::Utf32 { value, .. } => {
+            let value = eval_operand(value, process, module)?;
+            let valid = matches!(value.as_int(), Some(cp)
+                if (0..=0x10_ffff).contains(&cp)
+                    && !(0xd800..=0xdfff).contains(&cp));
+            if !valid {
+                return Ok(Err(SegmentFail::from_value_fail(
+                    ValueFail::Type,
+                    type_atom,
+                    value,
+                )));
+            }
+            (32, value)
+        }
+        BsConstructSegment::String { bytes, .. } => {
+            let bits = match bytes.len().checked_mul(8) {
+                Some(bits) => bits,
+                None => {
+                    return Ok(Err(SegmentFail::SystemLimit {
+                        type_atom,
+                        value: Term::int(i64::MAX),
+                    }));
+                }
+            };
+            (bits, Term::int(bytes.len().min(i64::MAX as usize) as i64))
+        }
+        BsConstructSegment::Append { .. } => (0, Term::int(0)),
+    };
+    Ok(Ok(sized))
+}
+
+const fn otp_small_word(value: i64) -> u64 {
+    ((value as u64) << 4) | 0x0f
+}
+
+fn otp_jit_utf8_sizing_bytes(value: &Term) -> Option<usize> {
+    let codepoint = value.as_int()?;
+    if !(0..=0x10_ffff).contains(&codepoint) || (0xd800..=0xdfff).contains(&codepoint) {
+        return None;
+    }
+    Some(if codepoint < 0x80 {
+        1
+    } else if codepoint < 0x800 {
+        2
+    } else if codepoint < 0x1_0000 {
+        3
+    } else {
+        4
+    })
+}
+
+const fn otp_utf16_sizing_bytes(word: u64) -> usize {
+    if word < otp_small_word(0x1_0000) {
+        2
+    } else {
+        4
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedWritableTermRef<'term> {
+    Resident(RegionSetTermRef<'term>),
+    Activated(dreamvm_term::ActivatedModuleLiteralTermRef<'term>),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedWritableTermRef<'_> {
+    fn number(
+        &self,
+    ) -> Result<Option<RegionSetNumber>, dreamvm_term::RegionSetTermProjectionRejection> {
+        match self {
+            Self::Resident(term) => term.as_number(),
+            Self::Activated(term) => term.as_number(),
+        }
+    }
+
+    fn bitstring_bit_len(
+        &self,
+    ) -> Result<Option<u64>, dreamvm_term::RegionSetTermProjectionRejection> {
+        match self {
+            Self::Resident(term) => term.bitstring_bit_len(),
+            Self::Activated(term) => term.bitstring_bit_len(),
+        }
+    }
+
+    fn small(&self) -> Result<Option<i64>, dreamvm_term::RegionSetTermProjectionRejection> {
+        match self {
+            Self::Resident(term) => Ok(term.as_small()),
+            Self::Activated(term) => term.as_small(),
+        }
+    }
+
+    fn otp_utf_sizing_role(
+        &self,
+    ) -> Result<OtpUtfSizingRole, dreamvm_term::RegionSetTermProjectionRejection> {
+        match self {
+            Self::Resident(term) => term.otp_utf_sizing_role(),
+            Self::Activated(term) => term.otp_utf_sizing_role(),
+        }
+    }
+
+    fn resident_atom_index(&self) -> Option<u32> {
+        match self {
+            Self::Resident(term) => term.atom_registry_index(),
+            Self::Activated(_) => None,
+        }
+    }
+
+    fn push_bitstring_into(
+        &self,
+        builder: &mut BinaryBuilder,
+        size_bits: Option<usize>,
+        unit: u32,
+    ) -> Result<Result<u64, BuildError>, dreamvm_term::RegionSetTermProjectionRejection> {
+        match self {
+            Self::Resident(term) => term.push_bitstring_into(builder, size_bits, unit),
+            Self::Activated(term) => term.push_bitstring_into(builder, size_bits, unit),
+        }
+    }
+
+    fn push_integer_into(
+        &self,
+        builder: &mut BinaryBuilder,
+        bits: usize,
+        flags: BuildFlags,
+    ) -> Result<Result<(), BuildError>, dreamvm_term::RegionSetTermProjectionRejection> {
+        match self {
+            Self::Resident(term) => term.push_integer_into(builder, bits, flags),
+            Self::Activated(term) => term.push_integer_into(builder, bits, flags),
+        }
+    }
+
+    fn push_float_into(
+        &self,
+        builder: &mut BinaryBuilder,
+        bits: usize,
+        flags: BuildFlags,
+    ) -> Result<Result<(), BuildError>, dreamvm_term::RegionSetTermProjectionRejection> {
+        match self {
+            Self::Resident(term) => term.push_float_into(builder, bits, flags),
+            Self::Activated(term) => term.push_float_into(builder, bits, flags),
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_projection_failure(
+    rejection: dreamvm_term::RegionSetTermProjectionRejection,
+) -> crate::WritableConstructionSettlementFailure {
+    match rejection {
+        dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
+            crate::WritableConstructionSettlementFailure::Allocation
+        }
+        _ => crate::WritableConstructionSettlementFailure::HeapInstall,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn with_selected_writable_operand<R>(
+    holder: &crate::ResidentWritableConstructionHolder,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    operand_index: usize,
+    coordinate: &Operand,
+    read: impl for<'term> FnOnce(
+        SelectedWritableTermRef<'term>,
+    ) -> Result<R, dreamvm_term::RegionSetTermProjectionRejection>,
+) -> Result<R, crate::WritableConstructionSettlementFailure> {
+    let locus = holder
+        .operands
+        .get(operand_index)
+        .ok_or(crate::WritableConstructionSettlementFailure::StaleRequest)?;
+    match (locus, coordinate) {
+        (crate::ResidentWritableOperandLocus::Resident(root_ordinal), Operand::Register(_)) => {
+            let word = holder
+                .roots
+                .get(*root_ordinal)
+                .copied()
+                .ok_or(crate::WritableConstructionSettlementFailure::StaleRequest)?;
+            let mut output = None;
+            let mut read = Some(read);
+            terms
+                .with_term_ref(word, &mut |term| {
+                    let read = read
+                        .take()
+                        .expect("one resident operand invokes one lexical projection");
+                    output = Some(read(SelectedWritableTermRef::Resident(term)));
+                })
+                .map_err(|_| crate::WritableConstructionSettlementFailure::HeapInstall)?;
+            output
+                .ok_or(crate::WritableConstructionSettlementFailure::HeapInstall)?
+                .map_err(selected_projection_failure)
+        }
+        (crate::ResidentWritableOperandLocus::Activated, Operand::Literal(value)) => holder
+            .owner
+            .activated_module()
+            .operand(value)
+            .map_err(|_| crate::WritableConstructionSettlementFailure::HeapInstall)?
+            .with_term_ref(|term| read(SelectedWritableTermRef::Activated(term)))
+            .map_err(selected_projection_failure)?
+            .map_err(selected_projection_failure),
+        _ => Err(crate::WritableConstructionSettlementFailure::StaleRequest),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_writable_number(
+    holder: &crate::ResidentWritableConstructionHolder,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    operand_index: usize,
+    coordinate: &Operand,
+) -> Result<Option<RegionSetNumber>, crate::WritableConstructionSettlementFailure> {
+    with_selected_writable_operand(holder, terms, operand_index, coordinate, |term| {
+        term.number()
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_writable_activated_bitstring(
+    holder: &crate::ResidentWritableConstructionHolder,
+    operand_index: usize,
+    coordinate: &Operand,
+) -> Result<Option<OwnedBitstringBytes>, crate::WritableConstructionSettlementFailure> {
+    let Some(crate::ResidentWritableOperandLocus::Activated) = holder.operands.get(operand_index)
+    else {
+        return Err(crate::WritableConstructionSettlementFailure::StaleRequest);
+    };
+    let Operand::Literal(value) = coordinate else {
+        return Err(crate::WritableConstructionSettlementFailure::StaleRequest);
+    };
+    holder
+        .owner
+        .activated_module()
+        .operand(value)
+        .map_err(|_| crate::WritableConstructionSettlementFailure::HeapInstall)?
+        .with_term_ref(|term| term.owned_bitstring_bytes())
+        .map_err(selected_projection_failure)?
+        .map_err(selected_projection_failure)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_writable_bitstring_bit_len(
+    holder: &crate::ResidentWritableConstructionHolder,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    operand_index: usize,
+    coordinate: &Operand,
+) -> Result<Option<u64>, crate::WritableConstructionSettlementFailure> {
+    with_selected_writable_operand(holder, terms, operand_index, coordinate, |term| {
+        term.bitstring_bit_len()
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_writable_push_bitstring(
+    holder: &crate::ResidentWritableConstructionHolder,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    operand_index: usize,
+    coordinate: &Operand,
+    builder: &mut BinaryBuilder,
+    size_bits: Option<usize>,
+    unit: u32,
+) -> Result<Result<u64, BuildError>, crate::WritableConstructionSettlementFailure> {
+    with_selected_writable_operand(holder, terms, operand_index, coordinate, |term| {
+        term.push_bitstring_into(builder, size_bits, unit)
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_writable_push_integer(
+    holder: &crate::ResidentWritableConstructionHolder,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    operand_index: usize,
+    coordinate: &Operand,
+    builder: &mut BinaryBuilder,
+    bits: usize,
+    flags: BuildFlags,
+) -> Result<Result<(), BuildError>, crate::WritableConstructionSettlementFailure> {
+    with_selected_writable_operand(holder, terms, operand_index, coordinate, |term| {
+        term.push_integer_into(builder, bits, flags)
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_writable_push_float(
+    holder: &crate::ResidentWritableConstructionHolder,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    operand_index: usize,
+    coordinate: &Operand,
+    builder: &mut BinaryBuilder,
+    bits: usize,
+    flags: BuildFlags,
+) -> Result<Result<(), BuildError>, crate::WritableConstructionSettlementFailure> {
+    if !matches!(bits, 16 | 32 | 64) {
+        return Ok(Err(BuildError::Badarg(ValueFail::Invalid)));
+    }
+    with_selected_writable_operand(holder, terms, operand_index, coordinate, |term| {
+        term.push_float_into(builder, bits, flags)
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_writable_small(
+    holder: &crate::ResidentWritableConstructionHolder,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    operand_index: usize,
+    coordinate: &Operand,
+) -> Result<Option<i64>, crate::WritableConstructionSettlementFailure> {
+    with_selected_writable_operand(holder, terms, operand_index, coordinate, |term| {
+        term.small()
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_writable_utf16_word(
+    holder: &crate::ResidentWritableConstructionHolder,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    operand_index: usize,
+    coordinate: &Operand,
+    sizing: OtpUtfSizingContext,
+) -> Result<u64, crate::WritableConstructionSettlementFailure> {
+    if let (Some(crate::ResidentWritableOperandLocus::Activated), Operand::Literal(value)) =
+        (holder.operands.get(operand_index), coordinate)
+        && let dreamvm_ir::ModuleValue::Atom(index) = value.as_ref()
+    {
+        return Ok(sizing.selected_atom_word(holder.owner.atom(*index).index()));
+    }
+    let atom_index =
+        with_selected_writable_operand(holder, terms, operand_index, coordinate, |term| {
+            Ok(term.resident_atom_index())
+        })?;
+    if let Some(index) = atom_index {
+        return Ok(sizing.selected_atom_word(index));
+    }
+    let role = with_selected_writable_operand(holder, terms, operand_index, coordinate, |term| {
+        term.otp_utf_sizing_role()
+    })?;
+    Ok(match role {
+        OtpUtfSizingRole::Small(value) => sizing.selected_small_word(value),
+        OtpUtfSizingRole::Atom(_) => {
+            return Err(crate::WritableConstructionSettlementFailure::HeapInstall);
+        }
+        OtpUtfSizingRole::Nil => 0x3b,
+        OtpUtfSizingRole::InternalPid { id, serial } => sizing.selected_pid_data_word(id, serial),
+        OtpUtfSizingRole::InternalPort { id } => sizing.selected_port_data_word(id),
+        OtpUtfSizingRole::High => u64::MAX,
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_writable_failure(
+    segment: usize,
+    type_atom: &'static str,
+    error_atom: &'static str,
+    offender: crate::ResidentWritableFailureOffender,
+    system_limit: bool,
+) -> crate::ResidentWritableBuildFailure {
+    crate::ResidentWritableBuildFailure {
+        segment,
+        type_atom,
+        error_atom,
+        offender,
+        system_limit,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_writable_size_bits(
+    holder: &crate::ResidentWritableConstructionHolder,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    operand_index: usize,
+    coordinate: &Operand,
+    unit: u32,
+    segment: usize,
+    type_atom: &'static str,
+) -> Result<
+    Result<usize, crate::ResidentWritableBuildFailure>,
+    crate::WritableConstructionSettlementFailure,
+> {
+    let Some(number) = selected_writable_number(holder, terms, operand_index, coordinate)? else {
+        return Ok(Err(selected_writable_failure(
+            segment,
+            type_atom,
+            "size",
+            crate::ResidentWritableFailureOffender::Operand(operand_index),
+            false,
+        )));
+    };
+    let magnitude = match number.binary_size_integer() {
+        RegionSetBinarySizeInteger::Nonnegative(value)
+            if value <= u64::try_from(OTP_SMALL_MAX).expect("OTP small max is positive") =>
+        {
+            value
+        }
+        RegionSetBinarySizeInteger::Nonnegative(_)
+        | RegionSetBinarySizeInteger::PositiveOverflow => {
+            return Ok(Err(selected_writable_failure(
+                segment,
+                type_atom,
+                "size",
+                crate::ResidentWritableFailureOffender::Operand(operand_index),
+                true,
+            )));
+        }
+        RegionSetBinarySizeInteger::Negative | RegionSetBinarySizeInteger::NotInteger => {
+            return Ok(Err(selected_writable_failure(
+                segment,
+                type_atom,
+                "size",
+                crate::ResidentWritableFailureOffender::Operand(operand_index),
+                false,
+            )));
+        }
+    };
+    let Some(bits) = magnitude.checked_mul(u64::from(unit)) else {
+        return Ok(Err(selected_writable_failure(
+            segment,
+            type_atom,
+            "size",
+            crate::ResidentWritableFailureOffender::Operand(operand_index),
+            true,
+        )));
+    };
+    if bits >> 63 != 0 {
+        return Ok(Err(selected_writable_failure(
+            segment,
+            type_atom,
+            "size",
+            crate::ResidentWritableFailureOffender::Operand(operand_index),
+            true,
+        )));
+    }
+    Ok(match usize::try_from(bits) {
+        Ok(bits) => Ok(bits),
+        Err(_) => Err(selected_writable_failure(
+            segment,
+            type_atom,
+            "size",
+            crate::ResidentWritableFailureOffender::Operand(operand_index),
+            true,
+        )),
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_writable_build_failure(
+    segment: usize,
+    type_atom: &'static str,
+    offender: crate::ResidentWritableFailureOffender,
+    error: BuildError,
+) -> crate::ResidentWritableBuildFailure {
+    match error {
+        BuildError::Badarg(value) => {
+            selected_writable_failure(segment, type_atom, value_fail_atom(value), offender, false)
+        }
+        BuildError::SystemLimit => {
+            selected_writable_failure(segment, type_atom, "size", offender, true)
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_writable_zero_payload(
+    bits: usize,
+) -> Result<OwnedBitstringBytes, crate::WritableConstructionSettlementFailure> {
+    let byte_len = bits.div_ceil(8);
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(byte_len)
+        .map_err(|_| crate::WritableConstructionSettlementFailure::Allocation)?;
+    if bytes.capacity() != byte_len {
+        return Err(crate::WritableConstructionSettlementFailure::Allocation);
+    }
+    bytes.resize(byte_len, 0);
+    OwnedBitstringBytes::try_from_vec(
+        bytes,
+        u64::try_from(bits)
+            .map_err(|_| crate::WritableConstructionSettlementFailure::Allocation)?,
+    )
+    .map_err(|_| crate::WritableConstructionSettlementFailure::HeapInstall)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn prepare_selected_writable_construction<P: crate::SchedulingPolicy>(
+    process: &mut crate::ProcessImpl<P>,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    request: &crate::WritableConstructionSettlementRequest,
+) -> Result<crate::WritableConstructionPreparation, crate::WritableConstructionSettlementFailure> {
+    let holder = process
+        .resident_writable_construction
+        .as_ref()
+        .ok_or(crate::WritableConstructionSettlementFailure::StaleRequest)?;
+    if holder.generation != request.generation
+        || holder.resume_ip != request.resume_ip
+        || holder.live != request.live
+        || process.ip != request.resume_ip
+    {
+        return Err(crate::WritableConstructionSettlementFailure::StaleRequest);
+    }
+    if matches!(
+        holder.stage,
+        crate::ResidentWritableConstructionStage::SizedReady {
+            placeholder: Some(_),
+            ..
+        }
+    ) {
+        return Ok(crate::WritableConstructionPreparation::Ready);
+    }
+    if matches!(
+        holder.stage,
+        crate::ResidentWritableConstructionStage::PreAppendFailure { .. }
+    ) {
+        return Ok(crate::WritableConstructionPreparation::SemanticFailure);
+    }
+    if !matches!(
+        holder.stage,
+        crate::ResidentWritableConstructionStage::Admitted
+    ) {
+        return Err(crate::WritableConstructionSettlementFailure::StaleRequest);
+    }
+    let dreamvm_ir::Instruction::BsCreateBin {
+        fail,
+        live,
+        dst,
+        segments,
+        ..
+    } = holder
+        .owner
+        .module()
+        .instructions
+        .get(holder.resume_ip)
+        .ok_or(crate::WritableConstructionSettlementFailure::StaleRequest)?
+    else {
+        return Err(crate::WritableConstructionSettlementFailure::StaleRequest);
+    };
+    if *fail != holder.fail
+        || usize::try_from(*live).ok() != Some(holder.live)
+        || *dst != holder.destination
+        || !process.prepared_operand_destination_matches(*dst, holder.dst)
+    {
+        return Err(crate::WritableConstructionSettlementFailure::StaleRequest);
+    }
+
+    let (append, rest) = match segments.first() {
+        Some(first @ BsConstructSegment::Append { .. }) => (Some(first), &segments[1..]),
+        _ => (None, segments.as_slice()),
+    };
+    if rest
+        .iter()
+        .any(|segment| matches!(segment, BsConstructSegment::Append { .. }))
+    {
+        return Err(crate::WritableConstructionSettlementFailure::HeapInstall);
+    }
+
+    let mut operand_index = usize::from(append.is_some());
+    let mut total_bits = 0usize;
+    let mut resolved_bits = Vec::new();
+    resolved_bits
+        .try_reserve_exact(segments.len())
+        .map_err(|_| crate::WritableConstructionSettlementFailure::Allocation)?;
+    if append.is_some() {
+        resolved_bits.push(None);
+    }
+    let mut reserve_failure = selected_writable_failure(
+        0,
+        "binary",
+        "size",
+        crate::ResidentWritableFailureOffender::ResolvedSmall(0),
+        true,
+    );
+    let mut append_source_bits = 0u64;
+    let mut append_source_root = None;
+    let mut activated_append_source = None;
+    let mut append_mode = RegionSetWritableAppendMode::Checked;
+    for segment in rest {
+        let type_atom = segment_type_atom(segment);
+        let segment_number = segment.seg() as usize;
+        let (bits, offender) = match segment {
+            BsConstructSegment::Integer { size, unit, .. }
+            | BsConstructSegment::Float { size, unit, .. }
+            | BsConstructSegment::Binary {
+                size: Some(size),
+                unit,
+                ..
+            } => {
+                let size_index = operand_index;
+                let bits = match selected_writable_size_bits(
+                    holder,
+                    terms,
+                    size_index,
+                    size,
+                    *unit,
+                    segment_number,
+                    type_atom,
+                )? {
+                    Ok(bits) => bits,
+                    Err(failure) => {
+                        process
+                            .resident_writable_construction
+                            .as_mut()
+                            .expect("validated writable holder remains present")
+                            .stage =
+                            crate::ResidentWritableConstructionStage::PreAppendFailure { failure };
+                        return Ok(crate::WritableConstructionPreparation::SemanticFailure);
+                    }
+                };
+                (
+                    bits,
+                    crate::ResidentWritableFailureOffender::Operand(size_index),
+                )
+            }
+            BsConstructSegment::Binary {
+                size: None, value, ..
+            } => {
+                let value_index = operand_index;
+                let Some(bit_len) =
+                    selected_writable_bitstring_bit_len(holder, terms, value_index, value)?
+                else {
+                    process
+                        .resident_writable_construction
+                        .as_mut()
+                        .expect("validated writable holder remains present")
+                        .stage = crate::ResidentWritableConstructionStage::PreAppendFailure {
+                        failure: selected_writable_failure(
+                            segment_number,
+                            type_atom,
+                            "type",
+                            crate::ResidentWritableFailureOffender::Operand(value_index),
+                            false,
+                        ),
+                    };
+                    return Ok(crate::WritableConstructionPreparation::SemanticFailure);
+                };
+                (
+                    usize::try_from(bit_len)
+                        .map_err(|_| crate::WritableConstructionSettlementFailure::Allocation)?,
+                    crate::ResidentWritableFailureOffender::Operand(value_index),
+                )
+            }
+            BsConstructSegment::Utf8 { value, .. } => {
+                let value_index = operand_index;
+                let Some(value) = selected_writable_small(holder, terms, value_index, value)?
+                else {
+                    process
+                        .resident_writable_construction
+                        .as_mut()
+                        .expect("validated writable holder remains present")
+                        .stage = crate::ResidentWritableConstructionStage::PreAppendFailure {
+                        failure: selected_writable_failure(
+                            segment_number,
+                            type_atom,
+                            "type",
+                            crate::ResidentWritableFailureOffender::Operand(value_index),
+                            false,
+                        ),
+                    };
+                    return Ok(crate::WritableConstructionPreparation::SemanticFailure);
+                };
+                let bytes = if (0..0x80).contains(&value) {
+                    Some(1)
+                } else if (0x80..0x800).contains(&value) {
+                    Some(2)
+                } else if (0x800..0x1_0000).contains(&value) && !(0xd800..=0xdfff).contains(&value)
+                {
+                    Some(3)
+                } else if (0x1_0000..=0x10_ffff).contains(&value) {
+                    Some(4)
+                } else {
+                    None
+                };
+                let Some(bytes) = bytes else {
+                    process
+                        .resident_writable_construction
+                        .as_mut()
+                        .expect("validated writable holder remains present")
+                        .stage = crate::ResidentWritableConstructionStage::PreAppendFailure {
+                        failure: selected_writable_failure(
+                            segment_number,
+                            type_atom,
+                            "type",
+                            crate::ResidentWritableFailureOffender::Operand(value_index),
+                            false,
+                        ),
+                    };
+                    return Ok(crate::WritableConstructionPreparation::SemanticFailure);
+                };
+                (
+                    bytes * 8,
+                    crate::ResidentWritableFailureOffender::Operand(value_index),
+                )
+            }
+            BsConstructSegment::Utf16 { value, .. } => {
+                let value_index = operand_index;
+                let word = selected_writable_utf16_word(
+                    holder,
+                    terms,
+                    value_index,
+                    value,
+                    holder.utf_sizing,
+                )?;
+                (
+                    otp_utf16_sizing_bytes(word) * 8,
+                    crate::ResidentWritableFailureOffender::Operand(value_index),
+                )
+            }
+            BsConstructSegment::Utf32 { value, .. } => {
+                let value_index = operand_index;
+                let valid = selected_writable_small(holder, terms, value_index, value)?
+                    .is_some_and(|value| {
+                        (0..=0x10_ffff).contains(&value) && !(0xd800..=0xdfff).contains(&value)
+                    });
+                if !valid {
+                    process
+                        .resident_writable_construction
+                        .as_mut()
+                        .expect("validated writable holder remains present")
+                        .stage = crate::ResidentWritableConstructionStage::PreAppendFailure {
+                        failure: selected_writable_failure(
+                            segment_number,
+                            type_atom,
+                            "type",
+                            crate::ResidentWritableFailureOffender::Operand(value_index),
+                            false,
+                        ),
+                    };
+                    return Ok(crate::WritableConstructionPreparation::SemanticFailure);
+                }
+                (
+                    32,
+                    crate::ResidentWritableFailureOffender::Operand(value_index),
+                )
+            }
+            BsConstructSegment::String { bytes, .. } => (
+                bytes
+                    .len()
+                    .checked_mul(8)
+                    .ok_or(crate::WritableConstructionSettlementFailure::Allocation)?,
+                crate::ResidentWritableFailureOffender::ResolvedSmall(
+                    i64::try_from(bytes.len()).unwrap_or(i64::MAX),
+                ),
+            ),
+            BsConstructSegment::Append { .. } => unreachable!(),
+        };
+        total_bits = match total_bits.checked_add(bits) {
+            Some(total) => total,
+            None => {
+                process
+                    .resident_writable_construction
+                    .as_mut()
+                    .expect("validated writable holder remains present")
+                    .stage = crate::ResidentWritableConstructionStage::PreAppendFailure {
+                    failure: selected_writable_failure(
+                        segment_number,
+                        type_atom,
+                        "size",
+                        offender,
+                        true,
+                    ),
+                };
+                return Ok(crate::WritableConstructionPreparation::SemanticFailure);
+            }
+        };
+        resolved_bits.push(match segment {
+            BsConstructSegment::Integer { .. }
+            | BsConstructSegment::Float { .. }
+            | BsConstructSegment::Binary { size: Some(_), .. } => Some(bits),
+            BsConstructSegment::Binary { size: None, .. }
+            | BsConstructSegment::Utf8 { .. }
+            | BsConstructSegment::Utf16 { .. }
+            | BsConstructSegment::Utf32 { .. }
+            | BsConstructSegment::String { .. } => None,
+            BsConstructSegment::Append { .. } => unreachable!(),
+        });
+        reserve_failure =
+            selected_writable_failure(segment_number, type_atom, "size", offender, true);
+        operand_index += match segment {
+            BsConstructSegment::Integer { .. } | BsConstructSegment::Float { .. } => 2,
+            BsConstructSegment::Binary { size, .. } => 1 + usize::from(size.is_some()),
+            BsConstructSegment::Utf8 { .. }
+            | BsConstructSegment::Utf16 { .. }
+            | BsConstructSegment::Utf32 { .. } => 1,
+            BsConstructSegment::String { .. } | BsConstructSegment::Append { .. } => 0,
+        };
+    }
+    if operand_index != holder.operands.len() || resolved_bits.len() != segments.len() {
+        return Err(crate::WritableConstructionSettlementFailure::StaleRequest);
+    }
+
+    // OTP completes the full sizing pass before it examines the leading
+    // append source. A later dynamic-size or UTF sizing failure therefore
+    // wins over an invalid append source without committing append effects.
+    if let Some(BsConstructSegment::Append {
+        seg,
+        value,
+        unit,
+        private,
+    }) = append
+    {
+        let source_index = 0;
+        let Some(source_bits) =
+            selected_writable_bitstring_bit_len(holder, terms, source_index, value)?
+        else {
+            let stage = crate::ResidentWritableConstructionStage::PreAppendFailure {
+                failure: selected_writable_failure(
+                    *seg as usize,
+                    "binary",
+                    "type",
+                    crate::ResidentWritableFailureOffender::Operand(source_index),
+                    false,
+                ),
+            };
+            process
+                .resident_writable_construction
+                .as_mut()
+                .expect("validated writable holder remains present")
+                .stage = stage;
+            return Ok(crate::WritableConstructionPreparation::SemanticFailure);
+        };
+        if !bitstring_fits_unit(source_bits, *unit) {
+            let stage = crate::ResidentWritableConstructionStage::PreAppendFailure {
+                failure: selected_writable_failure(
+                    *seg as usize,
+                    "binary",
+                    "unit",
+                    crate::ResidentWritableFailureOffender::Operand(source_index),
+                    false,
+                ),
+            };
+            process
+                .resident_writable_construction
+                .as_mut()
+                .expect("validated writable holder remains present")
+                .stage = stage;
+            return Ok(crate::WritableConstructionPreparation::SemanticFailure);
+        }
+        append_source_bits = source_bits;
+        append_mode = if *private {
+            RegionSetWritableAppendMode::Private
+        } else {
+            RegionSetWritableAppendMode::Checked
+        };
+        let append_failure = selected_writable_failure(
+            *seg as usize,
+            "binary",
+            "size",
+            crate::ResidentWritableFailureOffender::Operand(source_index),
+            true,
+        );
+        let full_bits = u64::try_from(total_bits)
+            .ok()
+            .and_then(|tail_bits| source_bits.checked_add(tail_bits));
+        if !full_bits.is_some_and(BinaryBuilder::bit_capacity_within_system_limit) {
+            process
+                .resident_writable_construction
+                .as_mut()
+                .expect("validated writable holder remains present")
+                .stage = crate::ResidentWritableConstructionStage::PreAppendFailure {
+                failure: append_failure,
+            };
+            return Ok(crate::WritableConstructionPreparation::SemanticFailure);
+        }
+        match holder.operands.get(source_index) {
+            Some(crate::ResidentWritableOperandLocus::Resident(root)) => {
+                append_source_root = Some(*root);
+            }
+            Some(crate::ResidentWritableOperandLocus::Activated) => {
+                // Checked append with an empty tail returns the exact source
+                // before OTP copies payload bytes or charges reductions. Keep
+                // only the activated owner locus for that terminal. Private
+                // append and nonempty checked append need one reversible
+                // immutable prefix copy for fresh active-writer construction.
+                if append_mode == RegionSetWritableAppendMode::Private || total_bits != 0 {
+                    let Some(source) =
+                        selected_writable_activated_bitstring(holder, source_index, value)?
+                    else {
+                        return Err(crate::WritableConstructionSettlementFailure::HeapInstall);
+                    };
+                    if source.bit_len() != source_bits {
+                        return Err(crate::WritableConstructionSettlementFailure::HeapInstall);
+                    }
+                    activated_append_source = Some(source);
+                }
+            }
+            None => return Err(crate::WritableConstructionSettlementFailure::StaleRequest),
+        }
+        if rest.is_empty() {
+            reserve_failure = append_failure;
+        }
+    }
+
+    let builder = match BinaryBuilder::try_with_selected_bit_capacity(total_bits) {
+        Ok(builder) => builder,
+        Err(SelectedBinaryBuilderReservationFailure::SystemLimit) => {
+            process
+                .resident_writable_construction
+                .as_mut()
+                .expect("validated writable holder remains present")
+                .stage = crate::ResidentWritableConstructionStage::PreAppendFailure {
+                failure: reserve_failure,
+            };
+            return Ok(crate::WritableConstructionPreparation::SemanticFailure);
+        }
+        Err(SelectedBinaryBuilderReservationFailure::Allocation) => {
+            return Err(crate::WritableConstructionSettlementFailure::Allocation);
+        }
+    };
+    let phase_one_copied_bits = activated_append_source
+        .as_ref()
+        .map_or(0, OwnedBitstringBytes::bit_len);
+    let placeholder = if let Some(source) = activated_append_source.as_ref() {
+        let full_bits = usize::try_from(
+            source
+                .bit_len()
+                .checked_add(u64::try_from(total_bits).map_err(|_| {
+                    crate::WritableConstructionSettlementFailure::PostcommitInvariant
+                })?)
+                .ok_or(crate::WritableConstructionSettlementFailure::PostcommitInvariant)?,
+        )
+        .map_err(|_| crate::WritableConstructionSettlementFailure::PostcommitInvariant)?;
+        let mut prefix =
+            BinaryBuilder::try_with_selected_bit_capacity(full_bits).map_err(|failure| {
+                match failure {
+                    SelectedBinaryBuilderReservationFailure::Allocation => {
+                        crate::WritableConstructionSettlementFailure::Allocation
+                    }
+                    SelectedBinaryBuilderReservationFailure::SystemLimit => {
+                        crate::WritableConstructionSettlementFailure::PostcommitInvariant
+                    }
+                }
+            })?;
+        prefix
+            .push_owned_bitstring(source, None, 1)
+            .map_err(|_| crate::WritableConstructionSettlementFailure::PostcommitInvariant)?;
+        let (mut bytes, observed_source_bits) = prefix.finish_bits();
+        if observed_source_bits != source.bit_len() {
+            return Err(crate::WritableConstructionSettlementFailure::PostcommitInvariant);
+        }
+        bytes.resize(full_bits.div_ceil(8), 0);
+        OwnedBitstringBytes::try_from_vec(
+            bytes,
+            u64::try_from(full_bits)
+                .map_err(|_| crate::WritableConstructionSettlementFailure::Allocation)?,
+        )
+        .map_err(|_| crate::WritableConstructionSettlementFailure::PostcommitInvariant)?
+    } else {
+        selected_writable_zero_payload(total_bits)?
+    };
+    let (next_segment, next_operand) = if append.is_some() { (1, 1) } else { (0, 0) };
+    let leading_append = match (append, append_source_root) {
+        (None, None) => crate::WritableConstructionLeadingAppend::None,
+        (Some(_), Some(source_root_ordinal)) => {
+            crate::WritableConstructionLeadingAppend::Resident {
+                source_root_ordinal,
+                mode: append_mode,
+            }
+        }
+        (Some(_), None) => {
+            crate::WritableConstructionLeadingAppend::Activated { mode: append_mode }
+        }
+        (None, Some(_)) => {
+            return Err(crate::WritableConstructionSettlementFailure::PostcommitInvariant);
+        }
+    };
+    let stage = crate::ResidentWritableConstructionStage::SizedReady {
+        leading_append,
+        source_bits: append_source_bits,
+        tail_bits: u64::try_from(total_bits)
+            .map_err(|_| crate::WritableConstructionSettlementFailure::Allocation)?,
+        placeholder: Some(placeholder),
+        builder,
+        resolved_bits,
+        next_segment,
+        next_operand,
+        phase_one_copied_bits,
+    };
+    process
+        .resident_writable_construction
+        .as_mut()
+        .expect("validated writable holder remains present")
+        .stage = stage;
+    Ok(crate::WritableConstructionPreparation::Ready)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn settle_selected_writable_failure<P: crate::SchedulingPolicy>(
+    process: &mut crate::ProcessImpl<P>,
+    request: &crate::WritableConstructionSettlementRequest,
+) -> Result<
+    crate::WritableConstructionPostAppendOutcome,
+    crate::WritableConstructionSettlementFailure,
+> {
+    let holder = process
+        .resident_writable_construction
+        .as_ref()
+        .ok_or(crate::WritableConstructionSettlementFailure::StaleRequest)?;
+    if holder.generation != request.generation
+        || holder.resume_ip != request.resume_ip
+        || holder.live != request.live
+        || process.ip != request.resume_ip
+        || !matches!(
+            holder.stage,
+            crate::ResidentWritableConstructionStage::PreAppendFailure { .. }
+                | crate::ResidentWritableConstructionStage::PostAppendFailure { .. }
+        )
+    {
+        return Err(crate::WritableConstructionSettlementFailure::StaleRequest);
+    }
+    if holder.fail == Label::NO_FAIL {
+        return Ok(crate::WritableConstructionPostAppendOutcome::ExceptionRequired);
+    }
+    let branch_ip = resolve_label(holder.owner.module(), holder.fail)
+        .map_err(|_| crate::WritableConstructionSettlementFailure::PostcommitInvariant)?;
+    let holder = process
+        .resident_writable_construction
+        .take()
+        .ok_or(crate::WritableConstructionSettlementFailure::StaleRequest)?;
+    let restored = holder
+        .roots
+        .get(holder.destination_root_ordinal)
+        .copied()
+        .ok_or(crate::WritableConstructionSettlementFailure::PostcommitInvariant)?;
+    *process.prepared_operand_destination_slot(holder.dst) = restored;
+    process.ip = branch_ip;
+    Ok(crate::WritableConstructionPostAppendOutcome::Branched)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_postappend_failure(
+    segment: usize,
+    type_atom: &'static str,
+    offender: crate::ResidentWritableFailureOffender,
+    error: BuildError,
+) -> crate::ResidentWritableBuildFailure {
+    match error {
+        BuildError::Badarg(error) => crate::ResidentWritableBuildFailure {
+            segment,
+            type_atom,
+            error_atom: value_fail_atom(error),
+            offender,
+            system_limit: false,
+        },
+        BuildError::SystemLimit => crate::ResidentWritableBuildFailure {
+            segment,
+            type_atom,
+            error_atom: "size",
+            offender,
+            system_limit: true,
+        },
+    }
+}
+
+/// Stream the ordered put phase into its exact pre-reserved tail.
+///
+/// Phase one has already committed the unpublished writer and charged its
+/// copy work. This pass performs no allocation or scheduler-visible retry.
+/// Every successful binary put charges before the next put, while failure is
+/// retained as one durable terminal and never replays the walker.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn finish_selected_writable_construction<P: crate::SchedulingPolicy>(
+    process: &mut crate::ProcessImpl<P>,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    request: &crate::WritableConstructionSettlementRequest,
+) -> Result<
+    crate::WritableConstructionPostAppendOutcome,
+    crate::WritableConstructionSettlementFailure,
+> {
+    let holder = process
+        .resident_writable_construction
+        .as_ref()
+        .ok_or(crate::WritableConstructionSettlementFailure::StaleRequest)?;
+    if holder.generation != request.generation
+        || holder.resume_ip != request.resume_ip
+        || holder.live != request.live
+        || process.ip != request.resume_ip
+    {
+        return Err(crate::WritableConstructionSettlementFailure::StaleRequest);
+    }
+    if matches!(
+        holder.stage,
+        crate::ResidentWritableConstructionStage::PreAppendFailure { .. }
+            | crate::ResidentWritableConstructionStage::PostAppendFailure { .. }
+    ) {
+        return settle_selected_writable_failure(process, request);
+    }
+
+    let stage = {
+        let holder = process
+            .resident_writable_construction
+            .as_mut()
+            .ok_or(crate::WritableConstructionSettlementFailure::StaleRequest)?;
+        core::mem::replace(
+            &mut holder.stage,
+            crate::ResidentWritableConstructionStage::Admitted,
+        )
+    };
+    let crate::ResidentWritableConstructionStage::PostAppend {
+        source_bits,
+        tail_bits,
+        mut builder,
+        resolved_bits,
+        mut next_segment,
+        mut next_operand,
+        finish,
+        retirement_incident,
+    } = stage
+    else {
+        return Err(crate::WritableConstructionSettlementFailure::StaleRequest);
+    };
+    if retirement_incident {
+        return Err(crate::WritableConstructionSettlementFailure::PostcommitInvariant);
+    }
+
+    loop {
+        let attempt = {
+            let holder = process
+                .resident_writable_construction
+                .as_ref()
+                .ok_or(crate::WritableConstructionSettlementFailure::StaleRequest)?;
+            let dreamvm_ir::Instruction::BsCreateBin { segments, .. } = holder
+                .owner
+                .module()
+                .instructions
+                .get(holder.resume_ip)
+                .ok_or(crate::WritableConstructionSettlementFailure::StaleRequest)?
+            else {
+                return Err(crate::WritableConstructionSettlementFailure::StaleRequest);
+            };
+            let Some(segment) = segments.get(next_segment) else {
+                break;
+            };
+            let bits = resolved_bits
+                .get(next_segment)
+                .copied()
+                .ok_or(crate::WritableConstructionSettlementFailure::PostcommitInvariant)?;
+            let segment_number = segment.seg() as usize;
+            let type_atom = segment_type_atom(segment);
+            match segment {
+                BsConstructSegment::Integer { flags, value, .. } => {
+                    let bits = bits
+                        .ok_or(crate::WritableConstructionSettlementFailure::PostcommitInvariant)?;
+                    let value_index = next_operand
+                        .checked_add(1)
+                        .ok_or(crate::WritableConstructionSettlementFailure::PostcommitInvariant)?;
+                    (
+                        selected_writable_push_integer(
+                            holder,
+                            terms,
+                            value_index,
+                            value,
+                            &mut builder,
+                            bits,
+                            build_flags(*flags),
+                        )?
+                        .map(|()| 0),
+                        2,
+                        crate::ResidentWritableFailureOffender::Operand(value_index),
+                        None,
+                        segment_number,
+                        type_atom,
+                    )
+                }
+                BsConstructSegment::Binary {
+                    size, unit, value, ..
+                } => {
+                    let value_index = next_operand
+                        .checked_add(usize::from(size.is_some()))
+                        .ok_or(crate::WritableConstructionSettlementFailure::PostcommitInvariant)?;
+                    (
+                        selected_writable_push_bitstring(
+                            holder,
+                            terms,
+                            value_index,
+                            value,
+                            &mut builder,
+                            bits,
+                            *unit,
+                        )?,
+                        1 + usize::from(size.is_some()),
+                        crate::ResidentWritableFailureOffender::Operand(value_index),
+                        None,
+                        segment_number,
+                        type_atom,
+                    )
+                }
+                BsConstructSegment::Float { flags, value, .. } => {
+                    let bits = bits
+                        .ok_or(crate::WritableConstructionSettlementFailure::PostcommitInvariant)?;
+                    let value_index = next_operand
+                        .checked_add(1)
+                        .ok_or(crate::WritableConstructionSettlementFailure::PostcommitInvariant)?;
+                    (
+                        selected_writable_push_float(
+                            holder,
+                            terms,
+                            value_index,
+                            value,
+                            &mut builder,
+                            bits,
+                            build_flags(*flags),
+                        )?
+                        .map(|()| 0),
+                        2,
+                        crate::ResidentWritableFailureOffender::Operand(value_index),
+                        Some(crate::ResidentWritableFailureOffender::ResolvedSmall(
+                            i64::try_from(bits).unwrap_or(i64::MAX),
+                        )),
+                        segment_number,
+                        type_atom,
+                    )
+                }
+                BsConstructSegment::Utf8 { value, .. } => {
+                    let value_index = next_operand;
+                    let value = selected_writable_small(holder, terms, value_index, value)?;
+                    (
+                        value
+                            .map_or(Err(BuildError::Badarg(ValueFail::Type)), |value| {
+                                builder.push_utf8_small(value)
+                            })
+                            .map(|()| 0),
+                        1,
+                        crate::ResidentWritableFailureOffender::Operand(value_index),
+                        None,
+                        segment_number,
+                        type_atom,
+                    )
+                }
+                BsConstructSegment::Utf16 { flags, value, .. } => {
+                    let value_index = next_operand;
+                    let value = selected_writable_small(holder, terms, value_index, value)?;
+                    (
+                        value
+                            .map_or(Err(BuildError::Badarg(ValueFail::Type)), |value| {
+                                builder.push_utf16_small(value, build_flags(*flags))
+                            })
+                            .map(|()| 0),
+                        1,
+                        crate::ResidentWritableFailureOffender::Operand(value_index),
+                        None,
+                        segment_number,
+                        type_atom,
+                    )
+                }
+                BsConstructSegment::Utf32 { flags, value, .. } => {
+                    let value_index = next_operand;
+                    let value = selected_writable_small(holder, terms, value_index, value)?;
+                    (
+                        value
+                            .map_or(Err(BuildError::Badarg(ValueFail::Type)), |value| {
+                                builder.push_utf32_small(value, build_flags(*flags))
+                            })
+                            .map(|()| 0),
+                        1,
+                        crate::ResidentWritableFailureOffender::Operand(value_index),
+                        None,
+                        segment_number,
+                        type_atom,
+                    )
+                }
+                BsConstructSegment::String { bytes, .. } => (
+                    builder.push_selected_bytes(bytes).map(|()| 0),
+                    0,
+                    crate::ResidentWritableFailureOffender::ResolvedSmall(
+                        i64::try_from(bytes.len()).unwrap_or(i64::MAX),
+                    ),
+                    None,
+                    segment_number,
+                    type_atom,
+                ),
+                BsConstructSegment::Append { .. } => {
+                    return Err(crate::WritableConstructionSettlementFailure::PostcommitInvariant);
+                }
+            }
+        };
+
+        let (result, operand_advance, offender, invalid_offender, segment, type_atom) = attempt;
+        match result {
+            Ok(copied_bits) => {
+                charge_selected_writable_copy_reductions(process, copied_bits);
+                next_segment = next_segment
+                    .checked_add(1)
+                    .ok_or(crate::WritableConstructionSettlementFailure::PostcommitInvariant)?;
+                next_operand = next_operand
+                    .checked_add(operand_advance)
+                    .ok_or(crate::WritableConstructionSettlementFailure::PostcommitInvariant)?;
+            }
+            Err(error) => {
+                let offender = if matches!(error, BuildError::Badarg(ValueFail::Invalid)) {
+                    invalid_offender.unwrap_or(offender)
+                } else {
+                    offender
+                };
+                let failure = selected_postappend_failure(segment, type_atom, offender, error);
+                process
+                    .resident_writable_construction
+                    .as_mut()
+                    .ok_or(crate::WritableConstructionSettlementFailure::StaleRequest)?
+                    .stage =
+                    crate::ResidentWritableConstructionStage::PostAppendFailure { failure };
+                return settle_selected_writable_failure(process, request);
+            }
+        }
+    }
+
+    let (bytes, observed_tail_bits) = builder.finish_bits();
+    if observed_tail_bits != tail_bits {
+        return Err(crate::WritableConstructionSettlementFailure::PostcommitInvariant);
+    }
+    let tail = OwnedBitstringBytes::try_from_vec(bytes, observed_tail_bits)
+        .map_err(|_| crate::WritableConstructionSettlementFailure::PostcommitInvariant)?;
+    let writer = process
+        .resident_writable_construction
+        .as_ref()
+        .ok_or(crate::WritableConstructionSettlementFailure::StaleRequest)?
+        .phase_one_writer;
+    match finish {
+        crate::WritableConstructionFinishDisposition::CheckedZeroIdentity => {
+            if source_bits == 0 && tail_bits != 0 || tail_bits != 0 {
+                return Err(crate::WritableConstructionSettlementFailure::PostcommitInvariant);
+            }
+        }
+        crate::WritableConstructionFinishDisposition::ActiveWriter => terms
+            .finish_active_writable_tail(writer, source_bits, tail)
+            .map_err(|_| crate::WritableConstructionSettlementFailure::PostcommitInvariant)?,
+        crate::WritableConstructionFinishDisposition::FreshOrdinary => {
+            if source_bits != 0 {
+                return Err(crate::WritableConstructionSettlementFailure::PostcommitInvariant);
+            }
+            terms
+                .finish_active_writable_tail(writer, 0, tail)
+                .map_err(|_| crate::WritableConstructionSettlementFailure::PostcommitInvariant)?;
+            terms
+                .finalize_fresh_writable_binary(writer)
+                .map_err(|_| crate::WritableConstructionSettlementFailure::PostcommitInvariant)?;
+        }
+    }
+    let holder = process
+        .resident_writable_construction
+        .take()
+        .ok_or(crate::WritableConstructionSettlementFailure::StaleRequest)?;
+    *process.prepared_operand_destination_slot(holder.dst) = holder.phase_one_writer;
+    process.ip = process
+        .ip
+        .checked_add(1)
+        .ok_or(crate::WritableConstructionSettlementFailure::PostcommitInvariant)?;
+    Ok(crate::WritableConstructionPostAppendOutcome::Installed)
 }
 
 /// Resolve a match instruction's dynamic `size * unit` operand.
@@ -1601,148 +3249,55 @@ pub(crate) fn get_utf32<P: SchedulingPolicy>(
 ///
 /// OTP source: `ops.tab` (`bs_init_writable`),
 /// `bs_instrs.tab` (emulator body, `erts_bs_init_writable`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn init_writable<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
 ) -> Result<(), InterpError> {
     // Read the capacity hint from X(0) before overwriting it. OTP takes a
     // non-negative small as the allocation size and falls back to 1024 for
     // anything else (`erts_bs_init_writable`).
-    let hint: usize = process
-        .x_regs
-        .first()
-        .and_then(|t| i64::try_from(t.clone()).ok())
-        .filter(|n| *n >= 0)
-        .map_or(DEFAULT_WRITABLE_BYTES, |n| n as usize);
+    let hint = writable_initial_capacity(
+        process
+            .x_regs
+            .first()
+            .and_then(|t| i64::try_from(t.clone()).ok()),
+    );
+    if !writable_initial_capacity_within_system_limit(hint) {
+        return Err(InterpError::Exception(
+            dreamvm_error::Exception::system_limit_no_interner(),
+        ));
+    }
     store_register(Register::X(0), Term::writable_binary(hint), process)?;
     process.ip += 1;
     Ok(())
 }
 
-/// Move the current value out of `reg`, leaving an immediate nil sentinel.
+/// Clone and classify the legacy append source without changing its register.
 ///
-/// Used by the `private_append` fast path: the OTP compiler has proven that
-/// `reg` holds the only live reference to the binary and that the source dies
-/// at this instruction, so it is safe to destructively consume the value.
-///
-/// On success, `create_bin` overwrites the destination before another
-/// instruction runs. A later segment or cumulative-size failure restores this
-/// exact value before branching or raising, so a failed instruction cannot
-/// leave the moved register holding the temporary nil sentinel. OTP emits
-/// `private_append` only when alias/liveness analysis proves that the source
-/// dies here and does not appear in a later segment (`beam_ssa_alias.erl`,
-/// `first_fragment_dies`); the restoration is still required by the
-/// instruction's no-destination-write failure law.
-fn take_register<P: SchedulingPolicy>(
-    reg: Register,
-    process: &mut ProcessImpl<P>,
-) -> Result<Term, InterpError> {
-    let placeholder = Term::nil();
-    match reg {
-        Register::X(idx) => {
-            let idx = idx as usize;
-            if idx >= process.x_regs.len() {
-                return Err(InterpError::RegisterOutOfBounds { reg });
-            }
-            Ok(std::mem::replace(&mut process.x_regs[idx], placeholder))
-        }
-        Register::Y(idx) => {
-            let idx = idx as usize;
-            let y_top = process.y_top;
-            if idx >= y_top {
-                return Err(InterpError::RegisterOutOfBounds { reg });
-            }
-            Ok(std::mem::replace(
-                &mut process.y_stack[y_top - 1 - idx],
-                placeholder,
-            ))
-        }
-    }
-}
-
-/// Resolve the accumulator an `append` / `private_append` segment builds on.
-///
-/// The value is MOVED out of its register whenever moving it cannot be
-/// observed, because an accumulator that is still reachable from somewhere else
-/// cannot have bits written into the room after its end -- that room may be
-/// inside an allocation another value is reading. A register qualifies when
-/// nothing later in this same construction reads it, since
-/// `<<Acc/binary, Acc:N/binary>>` names one register twice, AND either
-///
-/// * the segment is `private_append`, where OTP's alias and liveness analysis
-///   has already proven the source dies at this instruction
-///   (`beam_ssa_alias.erl`, `first_fragment_dies`); or
-/// * the source register IS the destination register, the shape every
-///   accumulator loop compiles to. The instruction overwrites that register on
-///   the way out, so nothing can read the moved-from value.
-///
-/// Any other operand is read by value, which leaves the accumulator reachable
-/// and sends the append down OTP's copying branch. Moving from a register never
-/// disturbs other holders of the same value: each holds its own reference, and
-/// a still-shared accumulator is exactly what makes the append copy.
-///
-/// A rejected source goes back where it came from, as does an accumulator whose
-/// construction then fails on a later segment: an instruction that does not
-/// write its destination must not have consumed its source either.
-fn take_append_accumulator<P: SchedulingPolicy>(
+/// Phase 1 can be observable even when a later put fails. Keeping the original
+/// register word in place preserves source and destination aliasing while the
+/// shared lifecycle records the irreversible capacity and writer transition.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn read_append_accumulator<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
-    dst: Register,
-    rest: &[BsConstructSegment],
     value: &Operand,
-    private: bool,
     unit: u32,
-) -> Result<Result<(Term, Option<Register>), SegmentFail>, InterpError> {
-    let moved_from = match value {
-        Operand::Register(reg)
-            if (private || *reg == dst) && !rest.iter().any(|seg| segment_reads(seg, *reg)) =>
-        {
-            Some(*reg)
-        }
-        _ => None,
-    };
-    let source = match moved_from {
-        Some(reg) => take_register(reg, process)?,
-        None => eval_operand(value, process, module)?,
-    };
-
-    // Classify before consuming, so the EEP-54 cause carries the accumulator
-    // OTP would have named. A `unit`-violating bitstring source is OTP's
-    // `unit`; any other non-bitstring source is `type`.
-    let fail = match source.view() {
+) -> Result<Result<Term, SegmentFail>, InterpError> {
+    let source = eval_operand(value, process, module)?;
+    let rejection = match source.view() {
         ReprView::Binary(bytes) if bitstring_fits_unit((bytes.len() as u64) * 8, unit) => {
-            return Ok(Ok((source, moved_from)));
+            return Ok(Ok(source));
         }
-        ReprView::BitBinary(bb) if bitstring_fits_unit(bb.bit_len(), unit) => {
-            return Ok(Ok((source, moved_from)));
+        ReprView::BitBinary(bitstring) if bitstring_fits_unit(bitstring.bit_len(), unit) => {
+            return Ok(Ok(source));
         }
         ReprView::Binary(_) | ReprView::BitBinary(_) => ValueFail::Unit,
         _ => ValueFail::Type,
     };
-    if let Some(reg) = moved_from {
-        store_register(reg, source.clone(), process)?;
-    }
-    Ok(Err(SegmentFail::from_value_fail(fail, "binary", source)))
-}
-
-/// Whether `seg` reads `reg` for either its value or its size.
-///
-/// `<<Acc/binary, Acc:N/binary>>` names the same register twice in one
-/// construction, so an accumulator that looks dead from the destination
-/// register alone can still be needed by a later segment.
-fn segment_reads(seg: &BsConstructSegment, reg: Register) -> bool {
-    let reads = |operand: &Operand| matches!(operand, Operand::Register(r) if *r == reg);
-    match seg {
-        BsConstructSegment::Integer { size, value, .. }
-        | BsConstructSegment::Float { size, value, .. } => reads(size) || reads(value),
-        BsConstructSegment::Binary { size, value, .. } => {
-            size.as_ref().is_some_and(&reads) || reads(value)
-        }
-        BsConstructSegment::Utf8 { value, .. }
-        | BsConstructSegment::Utf16 { value, .. }
-        | BsConstructSegment::Utf32 { value, .. }
-        | BsConstructSegment::Append { value, .. } => reads(value),
-        BsConstructSegment::String { .. } => false,
-    }
+    Ok(Err(SegmentFail::from_value_fail(
+        rejection, "binary", source,
+    )))
 }
 
 /// Whether a sub-byte source of `bit_len` bits may seed an `append` segment of
@@ -1861,8 +3416,17 @@ fn apply_segment<P: SchedulingPolicy>(
                 Ok(s) => s,
                 Err(e) => return Ok(Err(e.into_fail(type_atom))),
             };
-            let value = eval_operand(value, process, module)?;
             let bits = size.bits;
+            // OTP rejects an unsupported float width before inspecting the
+            // value operand. Keep the resolved width as the EEP54 offender.
+            if !matches!(bits, 16 | 32 | 64) {
+                return Ok(Err(SegmentFail::Badarg {
+                    type_atom,
+                    error_atom: "invalid",
+                    value: Term::int(bits as i64),
+                }));
+            }
+            let value = eval_operand(value, process, module)?;
             builder
                 .push_float(&value, bits, build_flags(*flags))
                 .map(|()| 0)
@@ -1870,7 +3434,7 @@ fn apply_segment<P: SchedulingPolicy>(
                     // `invalid` is the one cause whose value is neither the
                     // segment value nor the size operand: OTP returns
                     // `make_small(num_bits)`, so `<<42.0:(id(1))/float>>`
-                    // reports `{1,float,invalid,1}` -- the resolved WIDTH, which
+                    // reports `{1,float,invalid,1}`. The resolved WIDTH, which
                     // for a non-unit-1 segment is not the size operand either.
                     BuildError::Badarg(ValueFail::Invalid) => SegmentFail::Badarg {
                         type_atom,
@@ -2147,6 +3711,7 @@ fn segment_bits<P: SchedulingPolicy>(
 /// `EXF_HAS_EXT_INFO` into whichever reason it was handed, so a bare
 /// `system_limit` with no `error_info` is a divergence, not a simplification.
 /// Both branch to `fail` when `fail != NO_FAIL`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn finish_build_error<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -2176,6 +3741,7 @@ fn finish_build_error<P: SchedulingPolicy>(
 /// Build OTP's EEP-54 binary-construction `error_info` map:
 /// `#{cause => {Segment, Type, Error, Value}, function => format_bs_fail,
 /// module => erl_erts_errors}` (`erl_erts_errors:format_bs_fail/2`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn bs_fail_error_info(
     segment: usize,
     type_atom: &'static str,
@@ -2198,6 +3764,7 @@ fn bs_fail_error_info(
 }
 
 /// Branch to `fail`, or raise `exc` directly when `fail == Label::NO_FAIL`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn raise_or_branch<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -2270,7 +3837,11 @@ mod field_size_tests {
     }
 }
 
-#[cfg(all(test, feature = "test-observability"))]
+#[cfg(all(
+    test,
+    feature = "test-observability",
+    not(feature = "term-heap-kernel-migration")
+))]
 mod observability_tests {
     use std::sync::Arc;
 
@@ -2280,8 +3851,10 @@ mod observability_tests {
     use dreamvm_term::{Arena, AtomIndex, BinaryMatchContext, ReprView, Term};
 
     use super::{
-        BsMatchObservability, BsMatchObservabilityEvent, bs_fail_error_info,
+        BsMatchObservability, BsMatchObservabilityEvent, OTP_SMALL_MAX, OTP_SMALL_MIN,
+        OtpPtabSizingGeometry, OtpUtfSizingContext, bs_fail_error_info,
         bs_match_observability_snapshot, create_bin, create_bin_with_writable_limit_for_test,
+        otp_jit_utf8_sizing_bytes, otp_small_word, otp_utf16_sizing_bytes,
         record_bs_match_observability, reset_bs_match_observability, run_bs_match_commands,
     };
     use crate::{InterpError, Process};
@@ -2308,6 +3881,81 @@ mod observability_tests {
         term.for_each_refc_binary(|root| roots.push(root));
         assert_eq!(roots.len(), 1);
         roots[0].id
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn utf_sizing_matches_jit_validation_and_otp_ptab_geometry() {
+        let context = OtpUtfSizingContext::otp_defaults();
+        let utf16_width = |value: &Term| otp_utf16_sizing_bytes(context.word(value));
+
+        for (name, value, utf8_expected, utf16_expected) in [
+            ("negative small", Term::int(-1), None, 4),
+            ("surrogate", Term::int(0xd800), None, 2),
+            ("past Unicode", Term::int(0x11_0000), None, 4),
+            ("nil", Term::nil(), None, 2),
+            ("float", Term::float(1.0), None, 4),
+            (
+                "bignum",
+                Term::bigint(num_bigint::BigInt::from(1_u8) << 100),
+                None,
+                4,
+            ),
+            (
+                "tuple",
+                Term::tuple(vec![Term::int(1), Term::int(2)]),
+                None,
+                4,
+            ),
+            ("list", Term::cons(Term::int(1), Term::nil()), None, 4),
+            ("binary", Term::binary(vec![1]), None, 4),
+        ] {
+            assert_eq!(otp_jit_utf8_sizing_bytes(&value), utf8_expected, "{name}");
+            assert_eq!(utf16_width(&value), utf16_expected, "{name}");
+        }
+
+        for (codepoint, bytes) in [(0x7f, 1), (0x7ff, 2), (0xffff, 3), (0x10_ffff, 4)] {
+            assert_eq!(
+                otp_jit_utf8_sizing_bytes(&Term::int(codepoint)),
+                Some(bytes)
+            );
+        }
+
+        let atom = Term::atom("false".parse().expect("test atom"));
+        let atom_index = atom.as_atom().expect("atom").index();
+        let atom_word = (u64::from(atom_index) << 6) | 0x0b;
+        assert_eq!(context.word(&atom), atom_word);
+        assert_eq!(otp_jit_utf8_sizing_bytes(&atom), None);
+        assert_eq!(utf16_width(&atom), otp_utf16_sizing_bytes(atom_word));
+
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let pid = Term::pid(domain.mint_pid(1, 0).expect("internal pid"));
+        let port = Term::port(domain.mint_port(1).expect("internal port"));
+        assert_eq!(context.word(&pid), 0x83);
+        assert_eq!(context.word(&port), 0x87);
+        assert_eq!(otp_jit_utf8_sizing_bytes(&pid), None);
+        assert_eq!(otp_jit_utf8_sizing_bytes(&port), None);
+        assert_eq!(utf16_width(&pid), 2);
+        assert_eq!(utf16_width(&port), 2);
+
+        assert_eq!(
+            context.word(&Term::int(OTP_SMALL_MIN)),
+            otp_small_word(OTP_SMALL_MIN)
+        );
+        assert_eq!(
+            context.word(&Term::int(OTP_SMALL_MAX)),
+            otp_small_word(OTP_SMALL_MAX)
+        );
+        assert_eq!(context.word(&Term::int(OTP_SMALL_MIN - 1)), u64::MAX);
+        assert_eq!(context.word(&Term::int(OTP_SMALL_MAX + 1)), u64::MAX);
+        assert_eq!(utf16_width(&Term::int(OTP_SMALL_MIN - 1)), 4);
+        assert_eq!(utf16_width(&Term::int(OTP_SMALL_MAX + 1)), 4);
+
+        assert_eq!(
+            OtpPtabSizingGeometry::new((1 << 19) + 1).word(1, 0x03),
+            OtpPtabSizingGeometry::new(1 << 20).word(1, 0x03),
+            "OTP rounds each configured ptab size up to a power of two"
+        );
     }
 
     #[test]
@@ -2433,6 +4081,7 @@ mod observability_tests {
                 Label::NO_FAIL,
                 Register::X(0),
                 &segments,
+                OtpUtfSizingContext::otp_defaults(),
             )
             .expect("zero append succeeds");
 
@@ -2475,6 +4124,7 @@ mod observability_tests {
             Label::NO_FAIL,
             Register::X(1),
             &segments,
+            OtpUtfSizingContext::otp_defaults(),
             8,
         )
         .expect_err("source plus tail exceeds the test construction limit");
@@ -2492,5 +4142,205 @@ mod observability_tests {
             exception.top_frame_error_info.as_deref(),
             Some(&bs_fail_error_info(7, "binary", "size", source_value))
         );
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn late_put_failure_keeps_phase_one_capacity_and_destination_unchanged() {
+        let mut process = process();
+        let source = Term::writable_binary(600)
+            .append_writable_bitstring(&[0x5a; 300], 300 * 8, WritableAppendMode::Private)
+            .unwrap()
+            .term;
+        let cohort_id = binary_root_id(&source);
+        let destination = Term::tuple(vec![Term::int(4), Term::int(2)]);
+        process.x_regs[0] = source;
+        process.x_regs[1] = Term::atom("not_integer".parse().unwrap());
+        process.x_regs[2] = destination.clone();
+        process.x_regs[3] = Term::int(8);
+        let segments = [
+            BsConstructSegment::Append {
+                seg: 1,
+                value: Operand::Register(Register::X(0)),
+                unit: 8,
+                private: false,
+            },
+            BsConstructSegment::String {
+                seg: 2,
+                bytes: vec![0; 625],
+            },
+            BsConstructSegment::Integer {
+                seg: 3,
+                flags: BsFieldFlags::default(),
+                size: Operand::Register(Register::X(3)),
+                unit: 1,
+                value: Operand::Register(Register::X(1)),
+            },
+        ];
+
+        let error = create_bin(
+            &mut process,
+            &module(),
+            Label::NO_FAIL,
+            Register::X(2),
+            &segments,
+            OtpUtfSizingContext::otp_defaults(),
+        )
+        .expect_err("the later integer put rejects its atom");
+
+        assert_eq!(process.x_regs[2], destination);
+        assert_eq!(process.x_regs[0].as_binary().unwrap().len(), 300);
+        assert_eq!(process.x_regs[0].binary_referenced_byte_size(), Some(1_852));
+        assert_eq!(binary_root_id(&process.x_regs[0]), cohort_id);
+        let InterpError::Exception(exception) = error else {
+            panic!("a NO_FAIL put rejection raises a BEAM exception");
+        };
+        assert_eq!(
+            exception.top_frame_error_info.as_deref(),
+            Some(&bs_fail_error_info(
+                3,
+                "integer",
+                "type",
+                process.x_regs[1].clone(),
+            ))
+        );
+
+        let replacement = process.x_regs[0]
+            .clone()
+            .append_writable_bitstring(&[0xa5], 8, WritableAppendMode::Private)
+            .expect("the failed phase-one writer was retired");
+        assert_eq!(replacement.copied_bits, 300 * 8);
+        assert_ne!(binary_root_id(&replacement.term), cohort_id);
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn late_put_failure_charges_phase_one_copy_before_exception() {
+        let mut process = process();
+        process.x_regs[0] = Term::writable_binary(4_096)
+            .append_writable_bitstring(&[0x5a; 2_048], 2_048 * 8, WritableAppendMode::Private)
+            .unwrap()
+            .term;
+        process.x_regs[1] = Term::atom("not_integer".parse().unwrap());
+        let destination = Term::tuple(vec![Term::int(7)]);
+        process.x_regs[2] = destination.clone();
+        process.x_regs[3] = Term::int(8);
+        let initial_fcalls = process.fcalls;
+        let segments = [
+            BsConstructSegment::Append {
+                seg: 1,
+                value: Operand::Register(Register::X(0)),
+                unit: 8,
+                private: false,
+            },
+            BsConstructSegment::String {
+                seg: 2,
+                bytes: vec![0; 3_000],
+            },
+            BsConstructSegment::Integer {
+                seg: 3,
+                flags: BsFieldFlags::default(),
+                size: Operand::Register(Register::X(3)),
+                unit: 1,
+                value: Operand::Register(Register::X(1)),
+            },
+        ];
+
+        let _ = create_bin(
+            &mut process,
+            &module(),
+            Label::NO_FAIL,
+            Register::X(2),
+            &segments,
+            OtpUtfSizingContext::otp_defaults(),
+        )
+        .expect_err("the later integer put rejects its atom");
+
+        assert_eq!(process.fcalls, initial_fcalls - 2);
+        assert_eq!(process.x_regs[2], destination);
+        assert_eq!(
+            process.x_regs[0].binary_referenced_byte_size(),
+            Some(10_098)
+        );
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn zero_append_still_runs_every_later_zero_width_validator() {
+        for private in [false, true] {
+            for invalid_kind in 0..3 {
+                let mut process = process();
+                let source = Term::writable_binary(256);
+                let cohort_id = binary_root_id(&source);
+                process.x_regs[0] = source;
+                process.x_regs[1] = if invalid_kind == 2 {
+                    Term::float(1.0)
+                } else {
+                    Term::atom("invalid_zero_value".parse().unwrap())
+                };
+                process.x_regs[3] = Term::int(0);
+                let invalid = match invalid_kind {
+                    0 => BsConstructSegment::Integer {
+                        seg: 3,
+                        flags: BsFieldFlags::default(),
+                        size: Operand::Register(Register::X(3)),
+                        unit: 1,
+                        value: Operand::Register(Register::X(1)),
+                    },
+                    1 => BsConstructSegment::Binary {
+                        seg: 4,
+                        size: Some(Operand::Register(Register::X(3))),
+                        unit: 1,
+                        value: Operand::Register(Register::X(1)),
+                    },
+                    2 => BsConstructSegment::Float {
+                        seg: 5,
+                        flags: BsFieldFlags::default(),
+                        size: Operand::Register(Register::X(3)),
+                        unit: 1,
+                        value: Operand::Register(Register::X(1)),
+                    },
+                    _ => unreachable!(),
+                };
+                let segments = vec![
+                    BsConstructSegment::Append {
+                        seg: 1,
+                        value: Operand::Register(Register::X(0)),
+                        unit: 8,
+                        private,
+                    },
+                    BsConstructSegment::String {
+                        seg: 2,
+                        bytes: Vec::new(),
+                    },
+                    invalid,
+                ];
+
+                create_bin(
+                    &mut process,
+                    &module(),
+                    Label::NO_FAIL,
+                    Register::X(0),
+                    &segments,
+                    OtpUtfSizingContext::otp_defaults(),
+                )
+                .expect_err("zero-width puts still validate their values");
+
+                assert_eq!(process.x_regs[0].as_binary(), Some(&[][..]));
+                assert_eq!(
+                    process.x_regs[0].binary_referenced_byte_size(),
+                    Some(if private { 0 } else { 256 })
+                );
+                let replacement = process.x_regs[0]
+                    .clone()
+                    .append_writable_bitstring(&[0x80], 1, WritableAppendMode::Private)
+                    .expect("the surviving source remains a valid bitstring");
+                if private {
+                    assert_ne!(binary_root_id(&replacement.term), cohort_id);
+                } else {
+                    assert_eq!(binary_root_id(&replacement.term), cohort_id);
+                }
+            }
+        }
     }
 }

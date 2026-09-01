@@ -366,6 +366,26 @@ pub struct ResidentExceptionInstallMetadata {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentExceptionInstallMetadata {
+    /// Prepare one opcode-local binary-construction failure with EEP-54 data.
+    ///
+    /// The atomic transaction supplies the reason atom and complete
+    /// `error_info` map. The live interpreted frame remains the exact raise
+    /// site, while the metadata marks the map as top-frame extended info.
+    #[must_use]
+    pub fn binary_construction_failure(system_limit: bool) -> Self {
+        let reason_code = if system_limit { 15 } else { 3 };
+        Self {
+            class: Class::Error,
+            flags: ExceptionFlags::generic_error()
+                .with_reason_code(reason_code)
+                .with_bits(ExceptionFlags::FLAG_HAS_EXT_INFO),
+            stack_trace: StackTrace::empty(),
+            omit_raise_site_frame: false,
+            layout: OwnedExceptionTermLayout::new(false, false, false, false, true, false)
+                .expect("binary failure value and error-info roles cannot conflict"),
+        }
+    }
+
     /// Prepare one generic value-only OTP `error:Reason` terminal.
     ///
     /// # Panics

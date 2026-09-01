@@ -907,6 +907,88 @@ pub struct WritableAppend {
     pub copied_bits: u64,
 }
 
+/// Legacy owning-Term phase-1 writable append result.
+///
+/// The growth/copy effect and full logical extent are committed, but the new
+/// suffix is held only by this move-only value and is not published through a
+/// BEAM register. Dropping it retires the current writer while preserving the
+/// cohort's committed capacity and apparent-size observations.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[doc(hidden)]
+#[must_use = "a staged writable append must finish or retire"]
+pub struct StagedWritableAppend {
+    state: StagedWritableAppendState,
+    copied_bits: u64,
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+enum StagedWritableAppendState {
+    CheckedZero(Term),
+    Growth {
+        storage: BinaryStorage,
+        source_bits: u64,
+        total_bits: u64,
+    },
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+impl StagedWritableAppend {
+    /// Source payload copied by phase 1, before any later put validates.
+    #[must_use]
+    pub const fn copied_bits(&self) -> u64 {
+        self.copied_bits
+    }
+
+    /// Fill the unpublished suffix and return the exact current writer.
+    ///
+    /// Phase 1 already reserved capacity and fixed the logical extent. This
+    /// copy cannot allocate; failure would be an internal staged-transaction
+    /// invariant rather than a BEAM construction result.
+    #[must_use]
+    pub fn finish(self, tail: &[u8], tail_bits: u64) -> WritableAppend {
+        match self.state {
+            StagedWritableAppendState::CheckedZero(term) => {
+                assert_eq!(tail_bits, 0, "checked zero has no writable suffix");
+                assert!(tail.is_empty(), "checked zero has no writable bytes");
+                WritableAppend {
+                    term,
+                    copied_bits: self.copied_bits,
+                }
+            }
+            StagedWritableAppendState::Growth {
+                storage,
+                source_bits,
+                total_bits,
+            } => {
+                assert_eq!(
+                    source_bits.checked_add(tail_bits),
+                    Some(total_bits),
+                    "staged writable tail extent remains exact"
+                );
+                let storage = match storage.finish_writable_tail(source_bits, tail, tail_bits) {
+                    Ok(storage) => storage,
+                    Err(_) => panic!("staged writable tail finish remains allocation-free"),
+                };
+                let term = if total_bits.is_multiple_of(8) {
+                    Term::from_boxed(Boxed::Binary(BinaryData::from_writable(
+                        storage,
+                        usize::try_from(total_bits / 8)
+                            .expect("the binary system limit fits a host byte extent"),
+                    )))
+                } else {
+                    Term::from_boxed(Boxed::BitBinary(BitBinary::new_legacy_writable(
+                        storage, 0, total_bits,
+                    )))
+                };
+                WritableAppend {
+                    term,
+                    copied_bits: self.copied_bits,
+                }
+            }
+        }
+    }
+}
+
 /// Opcode-selected writable append behavior.
 ///
 /// OTP's checked append preserves an exact zero-length source. Its compiler-
@@ -1830,6 +1912,136 @@ impl Term {
         )
     }
 
+    /// Commit raw writable growth before validating later construction puts.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[doc(hidden)]
+    pub fn stage_writable_bitstring(
+        self,
+        bit_len: u64,
+        mode: WritableAppendMode,
+    ) -> Result<StagedWritableAppend, WritableAppendFailure> {
+        self.stage_writable_bitstring_with_limit(
+            bit_len,
+            mode,
+            crate::binary_storage::BINARY_SYSTEM_LIMIT_BITS,
+        )
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn stage_writable_bitstring_with_limit(
+        self,
+        bit_len: u64,
+        mode: WritableAppendMode,
+        limit: u64,
+    ) -> Result<StagedWritableAppend, WritableAppendFailure> {
+        let Some(used_bits) = self.bit_size() else {
+            return Err(WritableAppendFailure {
+                source: self,
+                rejection: WritableAppendRejection::NotBitstring,
+            });
+        };
+        let Some(total_bits) = checked_writable_total(used_bits, bit_len, limit) else {
+            return Err(WritableAppendFailure {
+                source: self,
+                rejection: WritableAppendRejection::SystemLimit,
+            });
+        };
+        if bit_len == 0 && mode == WritableAppendMode::Checked {
+            return Ok(StagedWritableAppend {
+                state: StagedWritableAppendState::CheckedZero(self),
+                copied_bits: 0,
+            });
+        }
+
+        let (storage, bit_offset, used_bits, writer_qualified) = match self.view() {
+            ReprView::Binary(_) => {
+                let binary = tagged::binary_data(&self)
+                    .expect("bit-size preflight proved one binary source");
+                let writer_qualified = binary.is_legacy_writer_qualified();
+                let (storage, byte_offset, byte_len) = binary.match_parts();
+                (
+                    storage,
+                    (byte_offset as u64) * 8,
+                    (byte_len as u64) * 8,
+                    writer_qualified,
+                )
+            }
+            ReprView::BitBinary(bitstring) => (
+                bitstring.storage(),
+                bitstring.bit_offset(),
+                bitstring.bit_len(),
+                bitstring.is_legacy_writer_qualified(),
+            ),
+            _ => unreachable!("bit-size preflight accepts exactly the two bitstring families"),
+        };
+        let source_was_writable = storage.is_writable();
+        let current_writable_capacity = if writer_qualified && bit_offset == 0 {
+            storage.current_legacy_writable_capacity()
+        } else {
+            None
+        };
+        drop(self);
+
+        let (storage, copied_bits) = if writer_qualified && bit_offset == 0 {
+            match storage.continue_writable_growth(used_bits, bit_len, total_bits) {
+                Ok(grown) => (grown, 0),
+                Err(source) if mode == WritableAppendMode::Private && source_was_writable => {
+                    let copied_bits = current_writable_capacity.map_or(used_bits, |capacity| {
+                        let needed = usize::try_from(total_bits.div_ceil(8))
+                            .expect("the binary system limit fits a host byte extent");
+                        if needed > capacity { used_bits } else { 0 }
+                    });
+                    (
+                        source
+                            .seed_private_writable_growth(0, used_bits, bit_len, total_bits, true),
+                        copied_bits,
+                    )
+                }
+                Err(source) => {
+                    let copied_bits = current_writable_capacity.map_or(used_bits, |capacity| {
+                        let needed = usize::try_from(total_bits.div_ceil(8))
+                            .expect("the binary system limit fits a host byte extent");
+                        if needed > capacity { used_bits } else { 0 }
+                    });
+                    (
+                        source.seed_writable_growth(0, used_bits, bit_len, total_bits, true),
+                        copied_bits,
+                    )
+                }
+            }
+        } else {
+            let storage = if mode == WritableAppendMode::Private && source_was_writable {
+                storage
+                    .seed_private_writable_growth(bit_offset, used_bits, bit_len, total_bits, false)
+            } else {
+                storage.seed_writable_growth(bit_offset, used_bits, bit_len, total_bits, false)
+            };
+            (storage, used_bits)
+        };
+
+        Ok(StagedWritableAppend {
+            state: StagedWritableAppendState::Growth {
+                storage,
+                source_bits: used_bits,
+                total_bits,
+            },
+            copied_bits,
+        })
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn append_writable_bitstring_with_limit(
+        self,
+        tail: &[u8],
+        bit_len: u64,
+        mode: WritableAppendMode,
+        limit: u64,
+    ) -> Result<WritableAppend, WritableAppendFailure> {
+        self.stage_writable_bitstring_with_limit(bit_len, mode, limit)
+            .map(|staged| staged.finish(tail, bit_len))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn append_writable_bitstring_with_limit(
         self,
         tail: &[u8],
@@ -1919,6 +2131,21 @@ impl Term {
         limit: u64,
     ) -> Result<WritableAppend, WritableAppendFailure> {
         self.append_writable_bitstring_with_limit(tail, bit_len, mode, limit)
+    }
+
+    /// Test-observability seam for staged construction-limit rejection.
+    #[cfg(all(
+        feature = "test-observability",
+        not(feature = "term-heap-kernel-migration")
+    ))]
+    #[doc(hidden)]
+    pub fn stage_writable_bitstring_with_limit_for_test(
+        self,
+        bit_len: u64,
+        mode: WritableAppendMode,
+        limit: u64,
+    ) -> Result<StagedWritableAppend, WritableAppendFailure> {
+        self.stage_writable_bitstring_with_limit(bit_len, mode, limit)
     }
 
     /// Construct a bitstring `Term` from a bit-granular view.
@@ -2222,6 +2449,16 @@ impl Term {
             ReprView::Binary(_) => Some(tagged::binary_data(self)?.referenced_byte_size()),
             ReprView::BitBinary(bitstring) => Some(bitstring.referenced_byte_size()),
             _ => None,
+        }
+    }
+
+    /// Pin one top-level legacy writable leaf before an owner-boundary copy.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub(crate) fn pin_legacy_writable_leaf_for_escape(&self) {
+        if let Some(binary) = tagged::binary_data(self) {
+            binary.match_parts().0.pin_legacy_writable();
+        } else if let Some(bitstring) = self.as_bit_binary() {
+            bitstring.storage().pin_legacy_writable();
         }
     }
 
@@ -9108,6 +9345,153 @@ mod tests {
             .term;
         assert_eq!(sole_binary_root(&checked_shared), checked_root);
         assert_eq!(sole_binary_root(&checked_alias).id, checked_root.id);
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn staged_writable_cohort_preserves_identity_drop_and_old_alias_pin_laws() {
+        let source = Term::writable_binary(600)
+            .stage_writable_bitstring(300 * 8, WritableAppendMode::Checked)
+            .expect("checked source fits its initial retained capacity")
+            .finish(&vec![0_u8; 300], 300 * 8)
+            .term;
+        let register_alias = source.clone();
+        let staged = source
+            .stage_writable_bitstring(8, WritableAppendMode::Checked)
+            .expect("a register-preserving COW keeps current retained capacity");
+        assert_eq!(staged.copied_bits(), 0);
+        assert_eq!(register_alias.binary_referenced_byte_size(), Some(600));
+        let source = staged.finish(&[0x5a], 8).term;
+        assert_eq!(source.binary_referenced_byte_size(), Some(600));
+        drop((source, register_alias));
+
+        let source = Term::writable_binary(600);
+        let old_alias = source.clone();
+        let cohort_id = sole_binary_root(&source).id;
+        let tail_bits = 10_000_u64;
+        let tail = vec![0_u8; usize::try_from(tail_bits / 8).unwrap()];
+
+        let staged = source
+            .stage_writable_bitstring(tail_bits, WritableAppendMode::Checked)
+            .expect("checked growth stages");
+        assert_eq!(staged.copied_bits(), 0);
+        assert_eq!(
+            old_alias.binary_referenced_byte_size(),
+            Some(2_500),
+            "phase 1 publishes shared BinRef capacity before any put"
+        );
+        let mut current = staged.finish(&tail, tail_bits).term;
+        assert_eq!(sole_binary_root(&current).id, cohort_id);
+        assert_eq!(sole_binary_root(&old_alias).id, cohort_id);
+
+        drop(old_alias);
+        let continued = current
+            .stage_writable_bitstring(8, WritableAppendMode::Private)
+            .expect("dropping an old wrapper does not retire the newer writer");
+        assert_eq!(continued.copied_bits(), 0);
+        current = continued.finish(&[0x5a], 8).term;
+
+        let subbinary = current
+            .binary_subrange(1, 800)
+            .expect("a large aligned subbinary retains the writable cohort");
+        assert_eq!(sole_binary_root(&subbinary).id, cohort_id);
+        assert_eq!(current.binary_referenced_byte_size(), Some(2_500));
+        drop(subbinary);
+
+        let derived = current
+            .binary_subrange(0, 1_251)
+            .expect("a full-range large subbinary remains a volatile reader");
+        assert_eq!(sole_binary_root(&derived).id, cohort_id);
+        let derived_growth = derived
+            .stage_writable_bitstring(8, WritableAppendMode::Private)
+            .expect("a derived reader copies into a fresh writer");
+        assert_eq!(derived_growth.copied_bits(), 10_008);
+        let derived = derived_growth.finish(&[0x11], 8).term;
+        assert_ne!(sole_binary_root(&derived).id, cohort_id);
+        drop(derived);
+
+        let continued = current
+            .stage_writable_bitstring(8, WritableAppendMode::Private)
+            .expect("the original writer remains current after a derived copy");
+        assert_eq!(continued.copied_bits(), 0);
+        current = continued.finish(&[0x22], 8).term;
+
+        let repacked = current
+            .bitstring_subrange(1, 800 * 8)
+            .expect("a large unaligned view retains the writable cohort");
+        assert_eq!(sole_binary_root(&repacked).id, cohort_id);
+        assert_eq!(current.binary_referenced_byte_size(), Some(2_500));
+        drop(
+            repacked
+                .binary_match_context()
+                .expect("the repacked whole-byte value starts a match"),
+        );
+        assert_eq!(
+            current.binary_referenced_byte_size(),
+            Some(1_252),
+            "match admission pins through an old retained lifecycle root"
+        );
+
+        let copied = current
+            .stage_writable_bitstring(8, WritableAppendMode::Private)
+            .expect("a pinned source takes the private copy fallback");
+        assert_eq!(copied.copied_bits(), 10_016);
+        let copied = copied.finish(&[0xa5], 8).term;
+        assert_ne!(sole_binary_root(&copied).id, cohort_id);
+        assert_eq!(copied.as_binary().unwrap().last(), Some(&0xa5));
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn nested_owner_copy_pins_every_legacy_writable_leaf() {
+        let source = Term::writable_binary(600)
+            .append_writable_bitstring(&[0x5a; 300], 300 * 8, WritableAppendMode::Private)
+            .expect("the initial writer fits its hint")
+            .term;
+        assert_eq!(source.binary_referenced_byte_size(), Some(600));
+
+        let list = Term::cons(source.clone(), Term::nil());
+        let tuple = Term::tuple(vec![Term::int(1), list]);
+        let nested = Term::map_from_pairs(vec![(Term::atom("writer".parse().unwrap()), tuple)]);
+        let copied = nested.copy_into(&mut crate::Arena::off_heap());
+
+        assert_eq!(copied, nested);
+        assert_eq!(
+            source.binary_referenced_byte_size(),
+            Some(300),
+            "copy_struct pins a writable leaf below map, tuple, and list nodes"
+        );
+        let replacement = source
+            .stage_writable_bitstring(8, WritableAppendMode::Private)
+            .expect("a recursively pinned leaf copies into a fresh writer");
+        assert_eq!(replacement.copied_bits(), 300 * 8);
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn full_range_derived_bitstring_never_inherits_writer_qualification() {
+        let source = Term::writable_binary(600)
+            .stage_writable_bitstring(513, WritableAppendMode::Private)
+            .expect("a partial-byte writer fits its hint")
+            .finish(&[0xa5; 65], 513)
+            .term;
+        let cohort_id = sole_binary_root(&source).id;
+        let derived = source
+            .bitstring_subrange(0, 513)
+            .expect("the full-range large sub-bitstring remains retained");
+        assert_eq!(sole_binary_root(&derived).id, cohort_id);
+
+        let copied = derived
+            .stage_writable_bitstring(1, WritableAppendMode::Private)
+            .expect("a derived bitstring copies into a fresh writer");
+        assert_eq!(copied.copied_bits(), 513);
+        let copied = copied.finish(&[0x80], 1).term;
+        assert_ne!(sole_binary_root(&copied).id, cohort_id);
+
+        let continued = source
+            .stage_writable_bitstring(1, WritableAppendMode::Private)
+            .expect("the original partial-byte wrapper remains the writer");
+        assert_eq!(continued.copied_bits(), 0);
     }
 
     #[test]

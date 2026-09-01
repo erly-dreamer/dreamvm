@@ -117,29 +117,37 @@ than eight bytes retains the allocation. A shared `Untouched` accumulator
 still reports the initial hint. A private zero append first changes that state
 to `Used(0)`, so a shared observation then reports zero.
 
-The residual difference from C BEAM is persistent pin history and an
-accumulator that stays reachable inside its own process. OTP records a pin in
-the binary header even after the copying alias disappears. DREAM currently
-uses live `Arc` ownership as the pin observation, so dropping the last alias
-can make a surviving value look sole again. An intra-process alias also blocks
-writing past the value end in safe Rust, so an append takes OTP's copying
-branch. Values and retained root identity stay correct, but later reported
-retention can differ after an alias disappears.
+Writability is persistent lifecycle state, not an `Arc` strong-count guess.
+Every accumulator cohort records its retained capacity, apparent extent, and
+one current writer identity coherently. An old alias can observe and pin the
+cohort but cannot become writable again after the current writer advances or
+retires. Dropping an old alias does not reactivate the survivor. Match start,
+cross-owner copy, and other OTP pin edges retire the writer for the whole
+cohort. A derived binary or bitstring remains a readable view but receives no
+writer qualification, even when it covers the full source range.
 
-Reference counting is the wrong instrument for that last case, and B5 is
-already building the right one. Once an accumulator's identity is an
-owner-local `BinaryLease` inside the process's `RegionSetOwner` rather than a
-bare `Arc`, an intra-process alias is another root naming the same lease, the
-running process holds the owner exclusively, and OTP's writable flag and the
-pin it performs at a copy boundary both become ordinary owner-mediated state.
-Whether the lease payload can then be grown in place is a B5 representation
-question, since the lease currently carries a shared payload; it belongs to the
-[runtime architecture ceiling-removal plan](../plans/runtime-architecture-ceiling-removal.md),
-not to a change against the present representation.
+Under `term-heap-kernel-migration`, the same law is owner-mediated through the
+selected binary descriptor and its `BinaryOwnerLease`. The descriptor epoch,
+capacity, apparent extent, and current writer are changed only by the sole
+RegionSet owner. Phase-one append commits capacity and writer state before
+later bit-syntax puts, while tail completion requires that exact unpublished
+writer and performs no allocation. Collection and owner replacement rewrite
+every admitted descriptor root without creating a second mutable-byte
+authority. The default configuration retains a purpose-bounded legacy cohort
+only to provide the same BEAM-visible pin, capacity, and alias behavior while
+the selected heap cutover remains feature-gated.
 
 The allocation is charged where OTP charges it: `binary_overhead_words` sums
 the reported allocation per refcounted header, so an accumulator's spare room
 counts against the binary virtual heap exactly as OTP's `orig_size` does.
+
+DREAM applies its binary system limit before reserving writable capacity.
+`bs_init_writable` accepts a nonnegative OTP small integer as its hint and uses
+1024 bytes for negative, noninteger, boxed, or DREAM-only wider immediates. A
+valid OTP-small hint above DREAM's binary limit raises catchable
+`error:system_limit` without allocating or changing X0. OTP 29 instead passes
+that hint directly to its fatal binary allocator, so the differential uses
+bounded hints and the source guard pins DREAM's deliberate resilience bound.
 
 Use `Term::binary_subrange` for a checked byte view or
 `Term::bitstring_subrange` for a checked bit view. Both copy extracted values

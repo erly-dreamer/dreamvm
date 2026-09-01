@@ -172,6 +172,7 @@ impl BinaryMatchContext {
         byte_offset: usize,
         byte_len: usize,
     ) -> Self {
+        bytes.pin_legacy_writable();
         let bit_pos = byte_offset
             .checked_mul(8)
             .expect("validated binary byte offset must fit a bit position");
@@ -202,8 +203,10 @@ impl BinaryMatchContext {
     pub fn from_bitstring(source: &BitBinary) -> Self {
         let bit_pos = source.bit_offset() as usize;
         let bit_end = bit_pos + source.bit_len() as usize;
+        let base = source.storage();
+        base.pin_legacy_writable();
         BinaryMatchContext {
-            base: source.storage(),
+            base,
             bit_pos,
             bit_end,
         }

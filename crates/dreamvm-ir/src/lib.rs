@@ -2698,11 +2698,12 @@ pub enum Instruction {
     /// subsequent `bs_create_bin` segments with `private_append` can mutate
     /// the same buffer in-place (`bs_instrs.tab:285` `erts_bs_init_writable`).
     ///
-    /// DREAM uses the size hint to pre-allocate the `Vec<u8>` capacity so
-    /// that the companion `private_append` fast path (which TAKES the Vec
-    /// from the register rather than cloning it) stays within that allocation
-    /// across the loop. The visible BEAM semantics are unchanged: X(0) holds
-    /// an empty binary (`apparent_size=0`) on return.
+    /// DREAM retains the accepted size hint as writable-binary capacity.
+    /// The selected runtime installs one owner-qualified active descriptor;
+    /// the default runtime retains the same current-writer and pin lifecycle
+    /// in its binary cohort. A following `private_append` can continue that
+    /// allocation while X(0) still exposes an empty value
+    /// (`apparent_size=0`) on return.
     ///
     /// OTP source: `erts/emulator/beam/emu/ops.tab:1321` (`bs_init_writable`)
     /// and `erts/emulator/beam/emu/bs_instrs.tab:285` (the emulator body).

@@ -243,6 +243,138 @@ mod guarded_owned_cohort_tests {
 }
 
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod active_writable_process_facade_tests {
+    use core::convert::Infallible;
+
+    use dreamvm_term::{
+        OwnedBitstringBytes, PreparedTermBuildPlan, RegionSetWritableAppendMode, TermBuildRootMap,
+        VmIdentityDomain, VmIdentityRuntimeOwner,
+    };
+
+    use super::*;
+
+    #[test]
+    fn preparation_retains_tail_and_install_failure_returns_it_before_retry() {
+        let vm = VmIdentityDomain::new();
+        let runtime = VmIdentityRuntimeOwner::new(vm);
+        let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let mut source = heap.with_term_scope(|scope| scope.nil());
+        let mut output = source;
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            assert!(roots.is_empty());
+            let active = builder.active_writable_binary(64)?;
+            builder.select_result(active)
+        })
+        .unwrap();
+        heap.with_term_scope(|mut scope| {
+            let commit = scope
+                .prepare_term_build(
+                    &lease,
+                    plan,
+                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                    |_atom| -> Result<AtomIndex, Infallible> {
+                        unreachable!("the active builder contains no atoms")
+                    },
+                    |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap();
+            commit.into_parts().0.publish_into(&mut source);
+        });
+        assert_eq!(heap.bin_vheap, 64 / core::mem::size_of::<usize>());
+
+        let mut tail = Some(OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap());
+        let preparation = heap.with_term_scope(|mut scope| {
+            match scope.prepare_active_writable_append(
+                &lease,
+                1,
+                &mut tail,
+                RegionSetWritableAppendMode::Checked,
+                |admission| {
+                    admission.admit(source).unwrap();
+                    let mut roots = Rootset::with_capacity(1);
+                    roots.push(&mut source);
+                    Ok::<_, Infallible>(roots)
+                },
+            ) {
+                Ok(_) => Ok(()),
+                Err(failure) => Err(failure),
+            }
+        });
+        assert!(matches!(
+            preparation,
+            Err(ProcessRegionWritableAppendPreparationFailure::SourceOrdinal)
+        ));
+        assert!(
+            tail.is_some(),
+            "preparation leaves the move-only tail present"
+        );
+
+        let source_before = source;
+        heap.bin_vheap = 0;
+        let failure = heap.with_term_scope(|mut scope| {
+            scope
+                .prepare_active_writable_append(
+                    &lease,
+                    0,
+                    &mut tail,
+                    RegionSetWritableAppendMode::Checked,
+                    |admission| {
+                        admission.admit(source).unwrap();
+                        let mut roots = Rootset::with_capacity(1);
+                        roots.push(&mut source);
+                        Ok::<_, Infallible>(roots)
+                    },
+                )
+                .unwrap()
+                .install()
+                .unwrap_err()
+        });
+        assert_eq!(source, source_before);
+        assert!(matches!(
+            failure.rejection,
+            RegionSetWritableAppendRejection::Build(RegionSetTermBuildRejection::Capacity)
+        ));
+        tail = Some(failure.tail);
+
+        heap.bin_vheap = 64 / core::mem::size_of::<usize>();
+        let commit = heap.with_term_scope(|mut scope| {
+            scope
+                .prepare_active_writable_append(
+                    &lease,
+                    0,
+                    &mut tail,
+                    RegionSetWritableAppendMode::Checked,
+                    |admission| {
+                        admission.admit(source).unwrap();
+                        let mut roots = Rootset::with_capacity(1);
+                        roots.push(&mut source);
+                        Ok::<_, Infallible>(roots)
+                    },
+                )
+                .unwrap()
+                .install()
+                .unwrap()
+        });
+        assert!(tail.is_none());
+        let (built, copied_bits, retirement_incident) = commit.into_parts();
+        assert_eq!(copied_bits, 0);
+        assert!(!retirement_incident);
+        built.publish_into(&mut output);
+        assert_eq!(
+            heap.with_term_scope(|mut scope| {
+                scope
+                    .with_term_ref(output, |binary| binary.as_binary_bytes().unwrap())
+                    .unwrap()
+            }),
+            Some(vec![0x5a])
+        );
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod get_map_elements_selection_tests {
     use core::{convert::Infallible, num::NonZeroU64};
 
@@ -483,8 +615,8 @@ use dreamvm_term::Term;
 use dreamvm_term::{
     AtomIndex, DetachedTerm, ExecutionWord, ExecutionWordError,
     ModuleLiteralTermBuildPreparationRejection, ModuleLiteralValueBatchPreparationRejection,
-    OwnedTerm, OwnedTermAtomResolver, OwnedTermCohort, OwnedTermCohortAtomResolver,
-    OwnedTermCohortPreparationRejection, OwnedTermCohortRejection,
+    OwnedBitstringBytes, OwnedTerm, OwnedTermAtomResolver, OwnedTermCohort,
+    OwnedTermCohortAtomResolver, OwnedTermCohortPreparationRejection, OwnedTermCohortRejection,
     OwnedTermImportBatchPreparationRejection, OwnedTermInstallPreparationRejection,
     OwnedTermPublicationRejection, OwnedTermTermBuildPreparationRejection,
     PortableImmediateRejection, PreparedGetMapElementsSelectionBatch,
@@ -501,9 +633,10 @@ use dreamvm_term::{
     RegionSetPersistentMapSnapshotDirection, RegionSetPersistentMapSnapshotRole,
     RegionSetPersistentMapSnapshotStep, RegionSetPinnedTerm, RegionSetPinnedTermBatchRejection,
     RegionSetResidentListCell, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
-    RegionSetTermRef, RegionSetTermRefRejection, SchedulerTermLease, SealedUniqueFragment,
-    TermBuildAtomResolver, TermBuildPlanPreparationRejection, TermBuildRootMap,
-    TermBuildRootMapRejection, TermDomainClockRejection,
+    RegionSetTermRef, RegionSetTermRefRejection, RegionSetWritableAppendMode,
+    RegionSetWritableAppendRejection, RegionSetWritableTailFinishRejection, SchedulerTermLease,
+    SealedUniqueFragment, TermBuildAtomResolver, TermBuildPlanPreparationRejection,
+    TermBuildRootMap, TermBuildRootMapRejection, TermDomainClockRejection,
 };
 
 /// Irreversible production RegionSet collection outcome.
@@ -581,6 +714,43 @@ pub enum ProcessDetachedTermBuildFailure {
     Build(RegionSetTermBuildRejection),
     /// The committed resident result could not enter detached ownership.
     Detach(RegionSetDetachedTermDetachRejection),
+}
+
+/// Preparation failure before one writable-binary purpose transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ProcessRegionWritableAppendPreparationFailure<InventoryError> {
+    /// The scheduler lease does not name the destination process domain.
+    TermDomain(TermDomainClockRejection),
+    /// The caller's exact complete-root inventory rejected.
+    Inventory(InventoryError),
+    /// Exact root scratch could not be allocated.
+    RootScratchAllocationFailure,
+    /// The source ordinal is outside the complete root inventory.
+    SourceOrdinal,
+    /// The caller did not retain a writable payload for this attempt.
+    MissingPayload,
+}
+
+/// Source-conserving prepublication writable-append failure.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ProcessRegionWritableAppendFailure {
+    /// Exact unconsumed tail for retry or terminal retirement.
+    pub tail: OwnedBitstringBytes,
+    /// Typed lower rejection before any root or heap-policy mutation.
+    pub rejection: RegionSetWritableAppendRejection,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for ProcessRegionWritableAppendFailure {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ProcessRegionWritableAppendFailure")
+            .field("rejection", &self.rejection)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Why one zero-root off-VM build could not publish immutable ownership.
@@ -1760,6 +1930,143 @@ impl ProcessTermScope<'_> {
         })
     }
 
+    /// Prepare one complete-root active-writable append transaction.
+    ///
+    /// Root admission and exact scratch allocation finish before this method
+    /// consumes `tail`. A preparation failure therefore leaves the caller's
+    /// move-only payload available for an unchanged-IP retry.
+    #[doc(hidden)]
+    pub fn prepare_active_writable_append<'heap, 'roots, InventoryError>(
+        &'heap mut self,
+        lease: &'heap SchedulerTermLease,
+        source_root_ordinal: usize,
+        tail: &mut Option<OwnedBitstringBytes>,
+        mode: RegionSetWritableAppendMode,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        ProcessRegionWritableAppendInstaller<'heap, 'roots>,
+        ProcessRegionWritableAppendPreparationFailure<InventoryError>,
+    > {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionWritableAppendPreparationFailure::TermDomain)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let roots = build(&mut admission)
+            .map_err(ProcessRegionWritableAppendPreparationFailure::Inventory)?;
+        drop(admission);
+        if source_root_ordinal >= roots.len() {
+            return Err(ProcessRegionWritableAppendPreparationFailure::SourceOrdinal);
+        }
+        let mut root_words = Vec::new();
+        root_words.try_reserve_exact(roots.len()).map_err(|_| {
+            ProcessRegionWritableAppendPreparationFailure::RootScratchAllocationFailure
+        })?;
+        root_words.extend(roots.iter().copied());
+        if root_words.capacity() != roots.len() {
+            return Err(
+                ProcessRegionWritableAppendPreparationFailure::RootScratchAllocationFailure,
+            );
+        }
+        let tail = tail
+            .take()
+            .ok_or(ProcessRegionWritableAppendPreparationFailure::MissingPayload)?;
+        Ok(ProcessRegionWritableAppendInstaller {
+            heap: self.heap,
+            lease,
+            roots,
+            root_words: root_words.into_boxed_slice(),
+            source_root_ordinal,
+            tail,
+            mode,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Prepare writable append from one already sealed complete rootset.
+    ///
+    /// The scheduler's typed root inventory uses this object-safe forwarding
+    /// seam. The RegionSet transaction independently validates every root
+    /// before publication, while this layer preserves the exact mutable slots
+    /// for the eventual infallible rewrite.
+    #[doc(hidden)]
+    pub fn prepare_active_writable_append_from_roots<'heap, 'roots>(
+        &'heap mut self,
+        lease: &'heap SchedulerTermLease,
+        source_root_ordinal: usize,
+        tail: &mut Option<OwnedBitstringBytes>,
+        mode: RegionSetWritableAppendMode,
+        roots: Rootset<'roots>,
+    ) -> Result<
+        ProcessRegionWritableAppendInstaller<'heap, 'roots>,
+        ProcessRegionWritableAppendPreparationFailure<core::convert::Infallible>,
+    > {
+        self.heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionWritableAppendPreparationFailure::TermDomain)?;
+        if source_root_ordinal >= roots.len() {
+            return Err(ProcessRegionWritableAppendPreparationFailure::SourceOrdinal);
+        }
+        let mut root_words = Vec::new();
+        root_words.try_reserve_exact(roots.len()).map_err(|_| {
+            ProcessRegionWritableAppendPreparationFailure::RootScratchAllocationFailure
+        })?;
+        root_words.extend(roots.iter().copied());
+        if root_words.capacity() != roots.len() {
+            return Err(
+                ProcessRegionWritableAppendPreparationFailure::RootScratchAllocationFailure,
+            );
+        }
+        let tail = tail
+            .take()
+            .ok_or(ProcessRegionWritableAppendPreparationFailure::MissingPayload)?;
+        Ok(ProcessRegionWritableAppendInstaller {
+            heap: self.heap,
+            lease,
+            roots,
+            root_words: root_words.into_boxed_slice(),
+            source_root_ordinal,
+            tail,
+            mode,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Fill one already-committed unpublished active-writable suffix.
+    ///
+    /// Phase one has already installed and rooted `writer`. The process stays
+    /// stopped across this allocation-free finish, so success may be followed
+    /// directly by destination publication and any rejection is an internal
+    /// transaction invariant rather than a retryable BEAM effect.
+    #[doc(hidden)]
+    pub fn finish_active_writable_tail(
+        &mut self,
+        writer: ExecutionWord,
+        tail_start: u64,
+        tail: OwnedBitstringBytes,
+    ) -> Result<(), RegionSetWritableTailFinishRejection> {
+        self.heap
+            .region_set
+            .finish_active_writable_tail(writer, tail_start, tail)
+    }
+
+    /// Retire one exact-capacity temporary writer before ordinary publication.
+    #[doc(hidden)]
+    pub fn finalize_fresh_writable_binary(
+        &mut self,
+        writer: ExecutionWord,
+    ) -> Result<(), RegionSetWritableTailFinishRejection> {
+        self.heap.region_set.finalize_fresh_writable_binary(writer)
+    }
+
     /// Prepare the complete destination inventory for one direct term build.
     ///
     /// The returned move-only transaction owns exact root scratch but no
@@ -2935,6 +3242,7 @@ fn assert_process_region_capabilities_are_move_only_and_thread_bound() {
     let _ = <ProcessRegionRootAdmission<'static> as AmbiguousIfClone<_>>::check;
     let _ = <ProcessRegionFragmentInstaller<'static, 'static> as AmbiguousIfClone<_>>::check;
     let _ = <ProcessRegionTermBuilder<'static, 'static> as AmbiguousIfClone<_>>::check;
+    let _ = <ProcessRegionWritableAppendInstaller<'static, 'static> as AmbiguousIfClone<_>>::check;
     let _ = <ProcessRegionModuleLiteralTermBuildInstaller<'static, 'static> as AmbiguousIfClone<
         _,
     >>::check;
@@ -2964,6 +3272,7 @@ fn assert_process_region_capabilities_are_move_only_and_thread_bound() {
     let _ = <ProcessRegionRootAdmission<'static> as AmbiguousIfSend<_>>::check;
     let _ = <ProcessRegionFragmentInstaller<'static, 'static> as AmbiguousIfSend<_>>::check;
     let _ = <ProcessRegionTermBuilder<'static, 'static> as AmbiguousIfSend<_>>::check;
+    let _ = <ProcessRegionWritableAppendInstaller<'static, 'static> as AmbiguousIfSend<_>>::check;
     let _ = <ProcessRegionModuleLiteralTermBuildInstaller<'static, 'static> as AmbiguousIfSend<
         _,
     >>::check;
@@ -2993,6 +3302,7 @@ fn assert_process_region_capabilities_are_move_only_and_thread_bound() {
     let _ = <ProcessRegionRootAdmission<'static> as AmbiguousIfSync<_>>::check;
     let _ = <ProcessRegionFragmentInstaller<'static, 'static> as AmbiguousIfSync<_>>::check;
     let _ = <ProcessRegionTermBuilder<'static, 'static> as AmbiguousIfSync<_>>::check;
+    let _ = <ProcessRegionWritableAppendInstaller<'static, 'static> as AmbiguousIfSync<_>>::check;
     let _ = <ProcessRegionModuleLiteralTermBuildInstaller<'static, 'static> as AmbiguousIfSync<
         _,
     >>::check;
@@ -3408,6 +3718,31 @@ pub struct ProcessRegionTermBuildCommit {
     pub retirement_incident: bool,
 }
 
+/// Irreversible publication of one active-writable result.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ProcessRegionWritableAppendCommit {
+    built_result: ProcessBuiltTerm,
+    /// Source bits copied by a stale, pinned, or grown fallback.
+    pub copied_bits: u64,
+    /// A contained old owner panicked after publication.
+    pub retirement_incident: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessRegionWritableAppendCommit {
+    /// Consume the commit into its unpublished result and scalar observations.
+    #[doc(hidden)]
+    pub fn into_parts(self) -> (ProcessBuiltTerm, u64, bool) {
+        (
+            self.built_result,
+            self.copied_bits,
+            self.retirement_incident,
+        )
+    }
+}
+
 /// Irreversible fused activated-literal import and enclosing construction.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -3485,12 +3820,88 @@ impl ProcessRegionTermBuildCommit {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessRegionWritableAppendInstaller<'_, '_> {
+    /// Publish one active-writable result and rewrite every admitted root.
+    ///
+    /// Every rejection returns the exact unconsumed tail. Root slots and all
+    /// binary-vheap policy words remain unchanged until the RegionSet commits.
+    pub fn install(
+        self,
+    ) -> Result<ProcessRegionWritableAppendCommit, ProcessRegionWritableAppendFailure> {
+        let Self {
+            heap,
+            lease,
+            mut roots,
+            root_words,
+            source_root_ordinal,
+            tail,
+            mode,
+            _thread_bound: _,
+        } = self;
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: heap.bin_vheap,
+            old_binary_words: heap.bin_old_vheap,
+        };
+        let prior_bin_vheap_size = heap.bin_vheap_sz;
+        let prior_bin_old_vheap_size = heap.bin_old_vheap_sz;
+        let prior_min_bin_vheap_size = heap.min_bin_vheap_size;
+        let commit = heap
+            .region_set
+            .install_active_writable_append(
+                lease,
+                root_words,
+                source_root_ordinal,
+                tail,
+                mode,
+                base,
+            )
+            .map_err(|failure| ProcessRegionWritableAppendFailure {
+                tail: failure.tail,
+                rejection: failure.rejection,
+            })?;
+        if let Some(rewritten) = &commit.rewritten_existing_roots {
+            debug_assert_eq!(rewritten.len(), roots.len());
+            for (slot, word) in roots.slots_mut().zip(rewritten.iter().copied()) {
+                **slot = word;
+            }
+        }
+        heap.bin_vheap = commit.replacement_young_binary_words;
+        heap.bin_vheap_sz = prior_bin_vheap_size;
+        heap.bin_old_vheap = commit.replacement_old_binary_words;
+        heap.bin_old_vheap_sz = prior_bin_old_vheap_size;
+        heap.min_bin_vheap_size = prior_min_bin_vheap_size;
+        Ok(ProcessRegionWritableAppendCommit {
+            built_result: ProcessBuiltTerm {
+                word: commit.exported_root,
+                _thread_bound: core::marker::PhantomData,
+            },
+            copied_bits: commit.copied_bits,
+            retirement_incident: commit.retirement_incident,
+        })
+    }
+}
+
 /// Prepared same-VM owned-value installation under one complete root cohort.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessRegionOwnedTermInstaller<'heap, 'roots> {
     inner: ProcessRegionFragmentInstaller<'heap, 'roots>,
     prepared: PreparedOwnedTerm,
+}
+
+/// Prepared complete-root writable append under one process heap borrow.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ProcessRegionWritableAppendInstaller<'heap, 'roots> {
+    heap: &'heap mut ProcessHeap,
+    lease: &'heap SchedulerTermLease,
+    roots: Rootset<'roots>,
+    root_words: Box<[ExecutionWord]>,
+    source_root_ordinal: usize,
+    tail: OwnedBitstringBytes,
+    mode: RegionSetWritableAppendMode,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 /// Prepared ordered activated-literal batch under one complete root inventory.
@@ -3837,15 +4248,16 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
         heap.bin_old_vheap = report.replacement_old_binary_words;
         heap.bin_old_vheap_sz = prior_bin_old_vheap_size;
         heap.min_bin_vheap_size = prior_min_bin_vheap_size;
-        let retry_retirement_incident = match std::panic::catch_unwind(
-            std::panic::AssertUnwindSafe(|| drop((retry_owned, retry_plan))),
-        ) {
-            Ok(()) => false,
-            Err(payload) => {
-                core::mem::forget(payload);
-                true
-            }
-        };
+        let retry_retirement_incident =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop((retry_owned, retry_plan))
+            })) {
+                Ok(()) => false,
+                Err(payload) => {
+                    core::mem::forget(payload);
+                    true
+                }
+            };
         Ok(ProcessRegionTermBuildCommit {
             built_result: ProcessBuiltTerm {
                 word: exported_root,

@@ -379,6 +379,9 @@ pub use resident_ops::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
+pub use resident_ops::ResidentWritableAppendFailure;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
 pub use resident_ops::{ResidentHibernate3ArgumentFailure, ResidentHibernate3ArgumentShape};
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]

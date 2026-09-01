@@ -20,6 +20,9 @@ use crate::binary_storage::{BinaryRefcInfo, BinaryStorage};
 /// OTP's largest on-heap bitstring (`ERL_ONHEAP_BITS_LIMIT`), in bits.
 pub(crate) const ON_HEAP_BITS_LIMIT: u64 = (ON_HEAP_BINARY_LIMIT as u64) * 8;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+const LEGACY_WRITER_OFFSET_FLAG: u64 = 1 << 63;
+
 /// A requested bitstring view extends beyond its backing bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BitstringBoundsError {
@@ -91,6 +94,18 @@ impl BitBinary {
         }
     }
 
+    /// Construct the exact wrapper for one legacy writable accumulator.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[inline]
+    pub(crate) fn new_legacy_writable(data: BinaryStorage, bit_offset: u64, bit_len: u64) -> Self {
+        debug_assert_eq!(bit_offset, 0);
+        BitBinary {
+            data,
+            bit_offset: LEGACY_WRITER_OFFSET_FLAG,
+            bit_len,
+        }
+    }
+
     /// Construct a large view while preserving its storage root.
     ///
     /// Callers apply OTP's 512-bit small-copy threshold before entering this
@@ -131,7 +146,20 @@ impl BitBinary {
     /// First significant bit, measured from the MSB of `data[0]`.
     #[inline]
     pub fn bit_offset(&self) -> u64 {
-        self.bit_offset
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            self.bit_offset & !LEGACY_WRITER_OFFSET_FLAG
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.bit_offset
+        }
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[inline]
+    pub(crate) fn is_legacy_writer_qualified(&self) -> bool {
+        self.bit_offset & LEGACY_WRITER_OFFSET_FLAG != 0
     }
 
     /// Number of significant bits.
@@ -175,7 +203,7 @@ impl BitBinary {
     /// `bit_at` (`erl_bits.c` bit order).
     #[inline]
     fn bit_at(&self, idx: u64) -> u8 {
-        let abs = self.bit_offset + idx;
+        let abs = self.bit_offset() + idx;
         let byte = self.data.as_slice()[(abs / 8) as usize];
         let shift = 7 - (abs % 8);
         (byte >> shift) & 1
@@ -284,7 +312,7 @@ impl std::fmt::Debug for BitBinary {
         write!(
             f,
             "BitBinary(offset={}, len={}, data={:?})",
-            self.bit_offset,
+            self.bit_offset(),
             self.bit_len,
             self.data.as_slice()
         )

@@ -97,6 +97,17 @@ lexical call boundary, including `case_clause` and the contained
 `rust_panic`. A contained Rust panic remains an ordinary catchable error;
 OTP's panic flag continues to mean uncatchable process termination.
 
+Bit-syntax construction uses the same resident exception transaction for its
+EEP-54 terminal. The cause is the exact
+`{Segment, Type, Error, Offender}` value expected by `format_bs_fail` in
+`erl_erts_errors`. An offender may be a rewritten resident holder root, an
+activated module-literal coordinate under its retained execution owner, or a
+resolved small scalar such as an invalid float width. This crate carries that
+typed selection without owning the writable writer or exposing a process word.
+The scheduler retains the construction holder until the exception reason,
+top frame, cause, formatter function, and formatter module commit together, so
+allocation retry cannot replace the original `badarg` or `system_limit`.
+
 With `unsafe-arena` enabled, `Exception::detach_from_arena` performs the same
 copy for an escaping in-place exception. `term_roots_mut` visits every
 collectable term so the copying collector can trace and rewrite it. Adding a

@@ -28,6 +28,8 @@
 
 use num_bigint::{BigInt as NumBigInt, Sign};
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::OwnedBitstringBytes;
 use crate::{BitBinary, ReprView, Term};
 
 /// Why a binary-construction segment or the final result could not be built.
@@ -52,6 +54,22 @@ pub enum BuildError {
     /// The requested size exceeds the maximum a binary can hold. OTP raises
     /// `error:system_limit` (`erl_bits.c` `ERTS_SYS_BUILD_BINARY` checks).
     SystemLimit,
+}
+
+/// Why an exact selected writable-construction reservation was rejected.
+///
+/// The selected interpreter has already separated BEAM's semantic binary
+/// limit from host allocation before phase one. Keeping the two cases typed
+/// here lets a transient allocator rejection retry without being reported as
+/// a catchable `system_limit` segment failure.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectedBinaryBuilderReservationFailure {
+    /// The requested semantic extent exceeds the binary representation bound.
+    SystemLimit,
+    /// The exact host buffer reservation was rejected.
+    Allocation,
 }
 
 /// Classifies a value-level binary-construction failure, mapping to the
@@ -135,6 +153,18 @@ pub struct BinaryBuilder {
 }
 
 impl BinaryBuilder {
+    /// Whether one complete binary extent is inside the construction limit.
+    ///
+    /// Selected writable construction uses this scalar preflight before it
+    /// copies an activated append source or enters the irreversible append
+    /// transaction. Keeping the limit check here prevents the interpreter
+    /// from duplicating the owning term crate's representation bound.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn bit_capacity_within_system_limit(bit_capacity: u64) -> bool {
+        bit_capacity <= MAX_BITS
+    }
+
     /// A new, empty builder.
     pub fn new() -> Self {
         BinaryBuilder::default()
@@ -152,6 +182,40 @@ impl BinaryBuilder {
             bytes: Vec::with_capacity(capacity),
             bit_len: 0,
         }
+    }
+
+    /// Fallibly reserve the complete byte capacity for a known bit extent.
+    ///
+    /// `bs_create_bin` sizes every segment before it commits a leading
+    /// writable append. Reserving the phase-two buffer here makes every later
+    /// push allocation-free, so an allocation rejection cannot occur after
+    /// the writable source has changed capacity or writer state.
+    #[doc(hidden)]
+    pub fn try_with_bit_capacity(bit_capacity: usize) -> Result<Self, BuildError> {
+        if u64::try_from(bit_capacity).map_or(true, |bits| bits > MAX_BITS) {
+            return Err(BuildError::SystemLimit);
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(bit_capacity.div_ceil(8))
+            .map_err(|_| BuildError::SystemLimit)?;
+        Ok(Self { bytes, bit_len: 0 })
+    }
+
+    /// Fallibly reserve one selected phase-two buffer with typed allocation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_with_selected_bit_capacity(
+        bit_capacity: usize,
+    ) -> Result<Self, SelectedBinaryBuilderReservationFailure> {
+        if u64::try_from(bit_capacity).map_or(true, |bits| bits > MAX_BITS) {
+            return Err(SelectedBinaryBuilderReservationFailure::SystemLimit);
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(bit_capacity.div_ceil(8))
+            .map_err(|_| SelectedBinaryBuilderReservationFailure::Allocation)?;
+        Ok(Self { bytes, bit_len: 0 })
     }
 
     /// A builder seeded from an existing `Vec<u8>` WITHOUT copying.
@@ -469,6 +533,214 @@ impl BinaryBuilder {
         Ok(())
     }
 
+    /// Append one selected host-owned bitstring projection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn push_owned_bitstring(
+        &mut self,
+        value: &OwnedBitstringBytes,
+        size_bits: Option<usize>,
+        unit: u32,
+    ) -> Result<(), BuildError> {
+        let available = usize::try_from(value.bit_len()).map_err(|_| BuildError::SystemLimit)?;
+        let take_bits = match size_bits {
+            None => {
+                if unit > 1 && !available.is_multiple_of(unit as usize) {
+                    return Err(BuildError::Badarg(ValueFail::Unit));
+                }
+                available
+            }
+            Some(bits) if bits <= available => bits,
+            Some(_) => return Err(BuildError::Badarg(ValueFail::Short)),
+        };
+        self.check_capacity(take_bits as u64)?;
+        for index in 0..take_bits {
+            let byte = value.bytes()[index / 8];
+            self.push_bit((byte >> (7 - (index % 8))) & 1);
+        }
+        Ok(())
+    }
+
+    /// Stream one selected semantic bitstring directly into reserved storage.
+    ///
+    /// The caller retains the resident or activated owner while `chunk` is
+    /// live. This method copies only the selected prefix and performs no
+    /// allocation after the writable phase-one commit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn push_selected_semantic_bitstring(
+        &mut self,
+        available_bits: u64,
+        size_bits: Option<usize>,
+        unit: u32,
+        mut chunk: impl FnMut(u64) -> Option<(u64, u8)>,
+    ) -> Result<u64, BuildError> {
+        let available = usize::try_from(available_bits).map_err(|_| BuildError::SystemLimit)?;
+        let take_bits = match size_bits {
+            None if unit > 1 && !available.is_multiple_of(unit as usize) => {
+                return Err(BuildError::Badarg(ValueFail::Unit));
+            }
+            None => available,
+            Some(bits) if bits <= available => bits,
+            Some(_) => return Err(BuildError::Badarg(ValueFail::Short)),
+        };
+        self.check_capacity(take_bits as u64)?;
+        assert!(
+            self.bit_len
+                .checked_add(take_bits)
+                .is_some_and(|end| end <= self.bytes.capacity().saturating_mul(8)),
+            "selected writable sizing reserves every postappend bit"
+        );
+        let mut copied = 0usize;
+        while copied < take_bits {
+            let (bits, width) = chunk(copied as u64).ok_or(BuildError::Badarg(ValueFail::Short))?;
+            let width = usize::from(width).min(take_bits - copied);
+            if width == 0 {
+                return Err(BuildError::Badarg(ValueFail::Short));
+            }
+            for offset in 0..width {
+                self.push_bit(((bits >> (63 - offset)) & 1) as u8);
+            }
+            copied += width;
+        }
+        Ok(take_bits as u64)
+    }
+
+    /// Push one borrowed selected integer without allocating a `BigInt`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn push_selected_integer_limbs(
+        &mut self,
+        small: Option<i64>,
+        negative: bool,
+        limb_count: usize,
+        mut limb: impl FnMut(usize) -> Option<u64>,
+        num_bits: usize,
+        flags: BuildFlags,
+    ) -> Result<(), BuildError> {
+        self.check_capacity(num_bits as u64)?;
+        assert!(
+            self.bit_len
+                .checked_add(num_bits)
+                .is_some_and(|end| end <= self.bytes.capacity().saturating_mul(8)),
+            "selected writable sizing reserves every integer bit"
+        );
+        let first_set = if small.is_none() && negative {
+            let mut first = None;
+            for index in 0..limb_count.min(num_bits.div_ceil(64)) {
+                let word = limb(index).ok_or(BuildError::Badarg(ValueFail::Type))?;
+                if word != 0 {
+                    first = Some(index * 64 + word.trailing_zeros() as usize);
+                    break;
+                }
+            }
+            first.unwrap_or(num_bits)
+        } else {
+            0
+        };
+        let mut bit = |index: usize| -> Result<u8, BuildError> {
+            if let Some(value) = small {
+                return Ok(if index < 64 {
+                    ((value as u64 >> index) & 1) as u8
+                } else {
+                    u8::from(value < 0)
+                });
+            }
+            let magnitude = if index / 64 < limb_count {
+                limb(index / 64).ok_or(BuildError::Badarg(ValueFail::Type))?
+            } else {
+                0
+            };
+            let magnitude_bit = ((magnitude >> (index % 64)) & 1) as u8;
+            Ok(if !negative {
+                magnitude_bit
+            } else if index < first_set {
+                0
+            } else if index == first_set {
+                1
+            } else {
+                magnitude_bit ^ 1
+            })
+        };
+        if flags.resolved_little() && num_bits >= 8 {
+            let full_bytes = num_bits / 8;
+            for byte in 0..full_bytes {
+                for offset in (0..8).rev() {
+                    self.push_bit(bit(byte * 8 + offset)?);
+                }
+            }
+            for offset in (0..num_bits % 8).rev() {
+                self.push_bit(bit(full_bytes * 8 + offset)?);
+            }
+        } else {
+            for index in (0..num_bits).rev() {
+                self.push_bit(bit(index)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Push one already projected selected float without host allocation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn push_selected_float_value(
+        &mut self,
+        value: f64,
+        num_bits: usize,
+        flags: BuildFlags,
+    ) -> Result<(), BuildError> {
+        let little = flags.resolved_little();
+        match num_bits {
+            64 => {
+                let bytes = if little {
+                    value.to_le_bytes()
+                } else {
+                    value.to_be_bytes()
+                };
+                self.push_selected_bytes(&bytes)
+            }
+            32 => {
+                let value = value as f32;
+                let bytes = if little {
+                    value.to_le_bytes()
+                } else {
+                    value.to_be_bytes()
+                };
+                self.push_selected_bytes(&bytes)
+            }
+            16 => {
+                let value = f64_to_f16_bits(value);
+                let bytes = if little {
+                    value.to_le_bytes()
+                } else {
+                    value.to_be_bytes()
+                };
+                self.push_selected_bytes(&bytes)
+            }
+            _ => Err(BuildError::Badarg(ValueFail::Invalid)),
+        }
+    }
+
+    /// Copy fixed host bytes into the already reserved selected tail.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn push_selected_bytes(&mut self, bytes: &[u8]) -> Result<(), BuildError> {
+        let bits = bytes.len().checked_mul(8).ok_or(BuildError::SystemLimit)?;
+        self.check_capacity(bits as u64)?;
+        assert!(
+            self.bit_len
+                .checked_add(bits)
+                .is_some_and(|end| end <= self.bytes.capacity().saturating_mul(8)),
+            "selected writable sizing reserves every literal byte"
+        );
+        if self.bit_len.is_multiple_of(8) {
+            self.bytes.extend_from_slice(bytes);
+            self.bit_len += bits;
+        } else {
+            for byte in bytes {
+                self.push_byte_msb_first(*byte, 8);
+            }
+        }
+        Ok(())
+    }
+
     /// Append a UTF-8 encoded codepoint. The value must be an integer that is
     /// a valid Unicode codepoint.
     ///
@@ -486,6 +758,16 @@ impl BinaryBuilder {
         let mut buf = [0u8; 4];
         let s = cp.encode_utf8(&mut buf);
         self.push_binary(&Term::binary(s.as_bytes().to_vec()), None, 1)
+    }
+
+    /// Append one already projected selected Unicode codepoint as UTF-8.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn push_utf8_small(&mut self, value: i64) -> Result<(), BuildError> {
+        let codepoint = selected_codepoint(value)?;
+        let mut bytes = [0_u8; 4];
+        let encoded = codepoint.encode_utf8(&mut bytes);
+        self.push_selected_bytes(encoded.as_bytes())
     }
 
     /// Append a UTF-16 encoded codepoint in the requested byte order.
@@ -515,6 +797,24 @@ impl BinaryBuilder {
         self.push_binary(&Term::binary(bytes), None, 1)
     }
 
+    /// Append one already projected selected Unicode codepoint as UTF-16.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn push_utf16_small(&mut self, value: i64, flags: BuildFlags) -> Result<(), BuildError> {
+        let codepoint = selected_codepoint(value)?;
+        let little = flags.resolved_little();
+        let mut units = [0_u16; 2];
+        for unit in codepoint.encode_utf16(&mut units).iter().copied() {
+            let bytes = if little {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            };
+            self.push_selected_bytes(&bytes)?;
+        }
+        Ok(())
+    }
+
     /// Append a UTF-32 encoded codepoint (a single 32-bit code unit) in the
     /// requested byte order.
     ///
@@ -538,6 +838,19 @@ impl BinaryBuilder {
             word.to_be_bytes()
         };
         self.push_binary(&Term::binary(bytes.to_vec()), None, 1)
+    }
+
+    /// Append one already projected selected Unicode codepoint as UTF-32.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn push_utf32_small(&mut self, value: i64, flags: BuildFlags) -> Result<(), BuildError> {
+        let codepoint = selected_codepoint(value)? as u32;
+        let bytes = if flags.resolved_little() {
+            codepoint.to_le_bytes()
+        } else {
+            codepoint.to_be_bytes()
+        };
+        self.push_selected_bytes(&bytes)
     }
 
     /// Append an IEEE-754 float segment of `num_bits` bits (16, 32, or 64).
@@ -692,6 +1005,14 @@ fn codepoint(value: &Term) -> Result<char, BuildError> {
         _ => return Err(BuildError::Badarg(ValueFail::Type)),
     };
     u32::try_from(n)
+        .ok()
+        .and_then(char::from_u32)
+        .ok_or(BuildError::Badarg(ValueFail::Type))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_codepoint(value: i64) -> Result<char, BuildError> {
+    u32::try_from(value)
         .ok()
         .and_then(char::from_u32)
         .ok_or(BuildError::Badarg(ValueFail::Type))
@@ -1438,5 +1759,90 @@ mod tests {
         // Both paths produce the same bytes.
         assert_eq!(vec, slow_acc);
         assert_eq!(&vec[..], (0..n).collect::<Vec<u8>>().as_slice());
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_semantic_stream_copies_only_requested_prefix() {
+        let mut builder = BinaryBuilder::try_with_bit_capacity(8).unwrap();
+        let calls = core::cell::Cell::new(0usize);
+        let copied = builder
+            .push_selected_semantic_bitstring(1_000_000, Some(8), 8, |start| {
+                calls.set(calls.get() + 1);
+                assert_eq!(start, 0, "a fixed prefix never scans the unused suffix");
+                Some((0xa5_u64 << 56, 8))
+            })
+            .unwrap();
+        assert_eq!(copied, 8);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(builder.finish_bits(), (vec![0xa5], 8));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_complete_capacity_preflight_pins_the_binary_limit() {
+        assert!(BinaryBuilder::bit_capacity_within_system_limit(MAX_BITS));
+        assert!(!BinaryBuilder::bit_capacity_within_system_limit(
+            MAX_BITS + 1
+        ));
+        assert!(!BinaryBuilder::bit_capacity_within_system_limit(u64::MAX));
+        assert!(matches!(
+            BinaryBuilder::try_with_selected_bit_capacity(
+                usize::try_from(MAX_BITS + 1).expect("selected bound fits usize")
+            ),
+            Err(SelectedBinaryBuilderReservationFailure::SystemLimit)
+        ));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_borrowed_integer_stream_matches_legacy_without_bigint_copy() {
+        let magnitude: NumBigInt = (NumBigInt::from(1_u8) << 80_u32) + NumBigInt::from(0x1234_u16);
+        for value in [magnitude.clone(), -magnitude] {
+            let negative = value.sign() == Sign::Minus;
+            let limbs = value.iter_u64_digits().collect::<Vec<_>>();
+            for flags in [
+                BuildFlags::default(),
+                BuildFlags {
+                    little: true,
+                    native: false,
+                },
+            ] {
+                let mut selected = BinaryBuilder::try_with_bit_capacity(88).unwrap();
+                selected
+                    .push_selected_integer_limbs(
+                        None,
+                        negative,
+                        limbs.len(),
+                        |index| limbs.get(index).copied(),
+                        88,
+                        flags,
+                    )
+                    .unwrap();
+                let mut legacy = BinaryBuilder::new();
+                legacy
+                    .push_integer(&Term::bigint_or_int(value.clone()), 88, flags)
+                    .unwrap();
+                assert_eq!(selected.finish_bits(), legacy.finish_bits());
+            }
+        }
+
+        let mut tiny = BinaryBuilder::try_with_bit_capacity(1).unwrap();
+        let calls = core::cell::Cell::new(0usize);
+        tiny.push_selected_integer_limbs(
+            None,
+            true,
+            1_000_000,
+            |index| {
+                calls.set(calls.get() + 1);
+                assert_eq!(index, 0, "a tiny field never scans high magnitude limbs");
+                Some(0)
+            },
+            1,
+            BuildFlags::default(),
+        )
+        .unwrap();
+        assert_eq!(tiny.finish_bits(), (vec![0], 1));
+        assert!(calls.get() <= 2);
     }
 }

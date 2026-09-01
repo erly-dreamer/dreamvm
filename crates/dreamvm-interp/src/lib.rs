@@ -156,16 +156,16 @@ use dreamvm_process::{OutgoingMonitorTarget, ProcessTable};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
     ActivatedModuleLiteralSelection, ActivatedModuleLiteralSemanticCapability,
-    ActivatedModuleLiteralTermRef, BuiltTerm, CanonicalMapBuildBudget, ExecutionWord,
-    LexicalFconvF64, LexicalFunctionArityArgument, LexicalTermClass,
-    ModuleLiteralValueBatchPreparationRejection, OwnedBinaryBytes, OwnedTerm,
+    ActivatedModuleLiteralTermRef, BinaryBuilder, BuiltTerm, CanonicalMapBuildBudget,
+    ExecutionWord, LexicalFconvF64, LexicalFunctionArityArgument, LexicalTermClass,
+    ModuleLiteralValueBatchPreparationRejection, OwnedBinaryBytes, OwnedBitstringBytes, OwnedTerm,
     PreparedGetMapElementsSelectionBatch, PreparedLexicalSemanticOperandRef,
     PreparedLexicalSemanticPurpose, PreparedLexicalSemanticResult,
     PreparedLexicalSemanticWorkspace, PreparedLexicalSemanticWorkspaceProgress,
     PreparedLexicalSemanticWorkspaceRejection, PreparedModuleLiteralValueBatch,
     PreparedTermBuildPlan, RegionSetListItem, RegionSetListVisit, RegionSetPinnedTerm,
     RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermRef,
-    SchedulerTermLease, TermBuilder,
+    RegionSetWritableAppendMode, SchedulerTermLease, TermBuilder,
 };
 use dreamvm_term::{
     Arena, AtomIndex, BifRef, FunClosure, OffHeapTerm, Pid, ReprOwned, ReprView, Term,
@@ -2909,6 +2909,34 @@ pub enum InterpError {
     #[error("GetMapElements settlement failed: {0}")]
     GetMapElementsSettlementFailed(#[from] GetMapElementsSettlementFailure),
 
+    /// One selected writable construction requires scheduler-owned settlement.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("writable binary construction requires scheduler settlement")]
+    WritableConstructionSettlementRequested {
+        request: WritableConstructionSettlementRequest,
+    },
+
+    /// The selected writable construction transaction failed closed.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("writable binary construction settlement failed: {0}")]
+    WritableConstructionSettlementFailed(#[from] WritableConstructionSettlementFailure),
+
+    /// One selected `bs_init_writable` requires scheduler-owned allocation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("writable binary initialization requires scheduler settlement")]
+    WritableInitializationRequested {
+        request: WritableInitializationRequest,
+    },
+
+    /// The selected `bs_init_writable` heap transaction failed closed.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("writable binary initialization failed: {0}")]
+    WritableInitializationFailed(#[from] WritableInitializationFailure),
+
     /// A selected `trace_pattern` source must be detached before compilation.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -4439,6 +4467,8 @@ pub enum InterpreterExecutionRootRole {
     ResidentSelectVal,
     /// Original map source retained across sequential GetMapElements writes.
     ResidentGetMapElementsSource,
+    /// Snapshotted operands and unpublished writer for binary construction.
+    ResidentWritableConstruction,
     /// Resident inputs and result for one retried fresh native-record build.
     ResidentPutRecord,
     /// One value awaiting or completing module-info materialization.
@@ -4768,6 +4798,18 @@ enum ResidentExceptionRootSelectionKind {
     GetMapElementsSource {
         generation: core::num::NonZeroU64,
     },
+    WritableConstructionRoot {
+        generation: core::num::NonZeroU64,
+        root_ordinal: usize,
+    },
+    WritableConstructionActivated {
+        generation: core::num::NonZeroU64,
+        owner: ExecutionModuleDispatchBorrow,
+        value: ModuleValue,
+    },
+    WritableConstructionResolved {
+        generation: core::num::NonZeroU64,
+    },
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -4795,6 +4837,27 @@ impl core::fmt::Debug for ResidentExceptionRootSelection {
                 .debug_struct("GetMapElementsSource")
                 .field("generation", generation)
                 .finish(),
+            ResidentExceptionRootSelectionKind::WritableConstructionRoot {
+                generation,
+                root_ordinal,
+            } => formatter
+                .debug_struct("WritableConstructionRoot")
+                .field("generation", generation)
+                .field("root_ordinal", root_ordinal)
+                .finish(),
+            ResidentExceptionRootSelectionKind::WritableConstructionActivated {
+                generation,
+                ..
+            } => formatter
+                .debug_struct("WritableConstructionActivated")
+                .field("generation", generation)
+                .finish(),
+            ResidentExceptionRootSelectionKind::WritableConstructionResolved { generation } => {
+                formatter
+                    .debug_struct("WritableConstructionResolved")
+                    .field("generation", generation)
+                    .finish()
+            }
         }
     }
 }
@@ -4834,6 +4897,35 @@ impl ResidentExceptionRootSelection {
         }
     }
 
+    fn writable_construction_root(generation: core::num::NonZeroU64, root_ordinal: usize) -> Self {
+        Self {
+            kind: ResidentExceptionRootSelectionKind::WritableConstructionRoot {
+                generation,
+                root_ordinal,
+            },
+        }
+    }
+
+    fn writable_construction_activated(
+        generation: core::num::NonZeroU64,
+        owner: ExecutionModuleDispatchBorrow,
+        value: ModuleValue,
+    ) -> Self {
+        Self {
+            kind: ResidentExceptionRootSelectionKind::WritableConstructionActivated {
+                generation,
+                owner,
+                value,
+            },
+        }
+    }
+
+    fn writable_construction_resolved(generation: core::num::NonZeroU64) -> Self {
+        Self {
+            kind: ResidentExceptionRootSelectionKind::WritableConstructionResolved { generation },
+        }
+    }
+
     /// Exact X prefix selected from the complete resident inventory.
     #[must_use]
     pub fn x_prefix_count(&self) -> Option<usize> {
@@ -4842,7 +4934,10 @@ impl ResidentExceptionRootSelection {
             ResidentExceptionRootSelectionKind::Register(_)
             | ResidentExceptionRootSelectionKind::CallFun { .. }
             | ResidentExceptionRootSelectionKind::Activated { .. }
-            | ResidentExceptionRootSelectionKind::GetMapElementsSource { .. } => None,
+            | ResidentExceptionRootSelectionKind::GetMapElementsSource { .. }
+            | ResidentExceptionRootSelectionKind::WritableConstructionRoot { .. }
+            | ResidentExceptionRootSelectionKind::WritableConstructionActivated { .. }
+            | ResidentExceptionRootSelectionKind::WritableConstructionResolved { .. } => None,
         }
     }
 
@@ -4854,7 +4949,10 @@ impl ResidentExceptionRootSelection {
             ResidentExceptionRootSelectionKind::XPrefix(_)
             | ResidentExceptionRootSelectionKind::CallFun { .. }
             | ResidentExceptionRootSelectionKind::Activated { .. }
-            | ResidentExceptionRootSelectionKind::GetMapElementsSource { .. } => None,
+            | ResidentExceptionRootSelectionKind::GetMapElementsSource { .. }
+            | ResidentExceptionRootSelectionKind::WritableConstructionRoot { .. }
+            | ResidentExceptionRootSelectionKind::WritableConstructionActivated { .. }
+            | ResidentExceptionRootSelectionKind::WritableConstructionResolved { .. } => None,
         }
     }
 
@@ -4872,7 +4970,10 @@ impl ResidentExceptionRootSelection {
             ResidentExceptionRootSelectionKind::XPrefix(_)
             | ResidentExceptionRootSelectionKind::Register(_)
             | ResidentExceptionRootSelectionKind::Activated { .. }
-            | ResidentExceptionRootSelectionKind::GetMapElementsSource { .. } => None,
+            | ResidentExceptionRootSelectionKind::GetMapElementsSource { .. }
+            | ResidentExceptionRootSelectionKind::WritableConstructionRoot { .. }
+            | ResidentExceptionRootSelectionKind::WritableConstructionActivated { .. }
+            | ResidentExceptionRootSelectionKind::WritableConstructionResolved { .. } => None,
         }
     }
 
@@ -4887,18 +4988,51 @@ impl ResidentExceptionRootSelection {
         }
     }
 
+    /// Exact writable holder retained until this exception terminal settles.
+    #[must_use]
+    pub fn writable_construction_generation(&self) -> Option<core::num::NonZeroU64> {
+        match self.kind {
+            ResidentExceptionRootSelectionKind::WritableConstructionRoot { generation, .. }
+            | ResidentExceptionRootSelectionKind::WritableConstructionActivated {
+                generation,
+                ..
+            }
+            | ResidentExceptionRootSelectionKind::WritableConstructionResolved { generation } => {
+                Some(generation)
+            }
+            _ => None,
+        }
+    }
+
+    /// Holder-local root ordinal selected as the binary failure offender.
+    #[must_use]
+    pub fn writable_construction_root_ordinal(&self) -> Option<usize> {
+        match self.kind {
+            ResidentExceptionRootSelectionKind::WritableConstructionRoot {
+                root_ordinal, ..
+            } => Some(root_ordinal),
+            _ => None,
+        }
+    }
+
     /// Prepare an exact activated source, if this request carries one.
     pub fn prepare_activated_literal_batch(
         &self,
         lease: &SchedulerTermLease,
     ) -> Result<Option<PreparedModuleLiteralValueBatch>, ModuleLiteralValueBatchPreparationRejection>
     {
-        let ResidentExceptionRootSelectionKind::Activated { owner, value } = &self.kind else {
-            return Ok(None);
+        let (owner, value) = match &self.kind {
+            ResidentExceptionRootSelectionKind::Activated { owner, value }
+            | ResidentExceptionRootSelectionKind::WritableConstructionActivated {
+                owner,
+                value,
+                ..
+            } => (owner, *value),
+            _ => return Ok(None),
         };
         let coordinates = [ResidentActivatedOperandCoordinate {
             owner: ResidentActivatedOperandOwner::Execution,
-            value: *value,
+            value,
         }];
         prepare_resident_module_literal_batch(owner, None, &coordinates, lease).map(Some)
     }
@@ -4914,6 +5048,7 @@ pub struct ResidentExceptionMaterializationRequest {
     roots: Option<ResidentExceptionRootSelection>,
     metadata: Option<ResidentExceptionInstallMetadata>,
     plan: Option<PreparedTermBuildPlan>,
+    retry_writable_initialization: bool,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -4931,6 +5066,20 @@ impl core::fmt::Debug for ResidentExceptionMaterializationRequest {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentExceptionMaterializationRequest {
+    /// Whether retry must preserve a failed writable-construction holder.
+    #[must_use]
+    pub fn retains_writable_construction(&self) -> bool {
+        self.roots
+            .as_ref()
+            .is_some_and(|roots| roots.writable_construction_generation().is_some())
+    }
+
+    /// Whether allocation retry must rebuild a rootless BsInit system limit.
+    #[must_use]
+    pub const fn retries_writable_initialization(&self) -> bool {
+        self.retry_writable_initialization
+    }
+
     /// Move the complete lower inputs into the scheduler terminal.
     #[must_use]
     pub fn into_term_build_parts(
@@ -4962,6 +5111,8 @@ struct PendingResidentExceptionMaterialization {
     generation: core::num::NonZeroU64,
     resume_ip: usize,
     retire_get_map_elements: Option<core::num::NonZeroU64>,
+    retire_writable_construction: Option<core::num::NonZeroU64>,
+    retry_writable_initialization: bool,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -7947,6 +8098,339 @@ struct ResidentGetMapElementsHolder {
     selection: Option<PreparedGetMapElementsSelectionBatch>,
 }
 
+/// One admitted `bs_create_bin` operand after entry-time register snapshot.
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentWritableOperandLocus {
+    /// Holder-root ordinal rewritten by every stopped owner replacement.
+    Resident(usize),
+    /// Exact immutable operand position under the retained instruction owner.
+    Activated,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn visit_resident_writable_segment_operands(
+    segment: &BsConstructSegment,
+    mut visit: impl FnMut(&Operand),
+) {
+    match segment {
+        BsConstructSegment::Integer { size, value, .. }
+        | BsConstructSegment::Float { size, value, .. } => {
+            visit(size);
+            visit(value);
+        }
+        BsConstructSegment::Binary { size, value, .. } => {
+            if let Some(size) = size {
+                visit(size);
+            }
+            visit(value);
+        }
+        BsConstructSegment::Utf8 { value, .. }
+        | BsConstructSegment::Utf16 { value, .. }
+        | BsConstructSegment::Utf32 { value, .. }
+        | BsConstructSegment::Append { value, .. } => visit(value),
+        BsConstructSegment::String { .. } => {}
+    }
+}
+
+/// One deferred post-sizing segment failure with its exact offender locus.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResidentWritableBuildFailure {
+    segment: usize,
+    type_atom: &'static str,
+    error_atom: &'static str,
+    offender: ResidentWritableFailureOffender,
+    system_limit: bool,
+}
+
+/// EEP-54 offender source retained after an irreversible append.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResidentWritableFailureOffender {
+    /// Arbitrary resident or activated operand retained by the holder.
+    Operand(usize),
+    /// Allocation-free resolved scalar such as an invalid float width.
+    ResolvedSmall(i64),
+}
+
+/// Exact continuation stage for one selected writable construction.
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentWritableConstructionStage {
+    /// Entry-time destinations and operands are retained, with no heap effect.
+    Admitted,
+    /// Sizing or source validation failed before any writable effect.
+    PreAppendFailure {
+        failure: ResidentWritableBuildFailure,
+    },
+    /// Sizing and exact host capacity are complete; no put has been run.
+    SizedReady {
+        leading_append: WritableConstructionLeadingAppend,
+        source_bits: u64,
+        tail_bits: u64,
+        placeholder: Option<OwnedBitstringBytes>,
+        builder: BinaryBuilder,
+        resolved_bits: Vec<Option<usize>>,
+        next_segment: usize,
+        next_operand: usize,
+        phase_one_copied_bits: u64,
+    },
+    /// Phase one committed writer state and copied-bit charge exactly once.
+    PostAppend {
+        source_bits: u64,
+        tail_bits: u64,
+        builder: BinaryBuilder,
+        resolved_bits: Vec<Option<usize>>,
+        next_segment: usize,
+        next_operand: usize,
+        finish: WritableConstructionFinishDisposition,
+        retirement_incident: bool,
+    },
+    /// One ordered put rejected after phase one; no put may replay.
+    PostAppendFailure {
+        failure: ResidentWritableBuildFailure,
+    },
+}
+
+/// Publication law selected by the irreversible writable phase.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum WritableConstructionFinishDisposition {
+    /// Checked zero append returns the exact source after later validators.
+    CheckedZeroIdentity,
+    /// Append or private-zero construction publishes the current writer.
+    ActiveWriter,
+    /// Ordinary fresh construction retires its temporary exact-capacity writer.
+    FreshOrdinary,
+}
+
+/// Exact leading-append authority carried across the scheduler boundary.
+///
+/// `None` is an ordinary fresh construction, not an append with an empty
+/// source. Activated append sources are immutable under the retained
+/// instruction owner, while resident sources name one holder-local root that
+/// the scheduler translates through the writable root category.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum WritableConstructionLeadingAppend {
+    None,
+    Resident {
+        source_root_ordinal: usize,
+        mode: RegionSetWritableAppendMode,
+    },
+    Activated {
+        mode: RegionSetWritableAppendMode,
+    },
+}
+
+/// Complete resident authority for one selected writable construction.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ResidentWritableConstructionHolder {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    owner: ExecutionModuleDispatchBorrow,
+    fail: Label,
+    destination: Register,
+    dst: ResidentOperandDestination,
+    live: usize,
+    utf_sizing: dispatch::binary::OtpUtfSizingContext,
+    destination_root_ordinal: usize,
+    operands: Box<[ResidentWritableOperandLocus]>,
+    roots: Box<[ProcessWord]>,
+    phase_one_writer: ProcessWord,
+    stage: ResidentWritableConstructionStage,
+}
+
+/// Reversible phase-one payload and scalar coordinates for one writable build.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "phase one must commit or restore its exact placeholder"]
+pub struct WritableConstructionPhaseOne {
+    pub leading_append: WritableConstructionLeadingAppend,
+    pub activated_source: Option<WritableConstructionActivatedSource>,
+    pub source_bits: u64,
+    pub tail_bits: u64,
+    pub placeholder: Option<OwnedBitstringBytes>,
+    pub phase_one_copied_bits: u64,
+    pub finish: WritableConstructionFinishDisposition,
+}
+
+/// Exact immutable activated append source retained across phase one.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct WritableConstructionActivatedSource {
+    owner: ExecutionModuleDispatchBorrow,
+    value: ModuleValue,
+}
+
+/// Outcome of the reversible writable sizing and source-validation pass.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum WritableConstructionPreparation {
+    Ready,
+    SemanticFailure,
+}
+
+/// Terminal reached by one non-yielding postappend pass.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum WritableConstructionPostAppendOutcome {
+    Installed,
+    Branched,
+    ExceptionRequired,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl WritableConstructionActivatedSource {
+    /// Prepare this one qualified owner role under the withdrawn run lease.
+    pub fn prepare_literal_batch(
+        &self,
+        lease: &SchedulerTermLease,
+    ) -> Result<PreparedModuleLiteralValueBatch, ModuleLiteralValueBatchPreparationRejection> {
+        let coordinates = [ResidentActivatedOperandCoordinate {
+            owner: ResidentActivatedOperandOwner::Execution,
+            value: self.value,
+        }];
+        prepare_resident_module_literal_batch(&self.owner, None, &coordinates, lease)
+    }
+}
+
+/// One-shot destination for the committed unpublished writable writer.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a committed writable writer must publish into its holder"]
+pub struct WritableConstructionBuildResultPartition<'slot> {
+    slot: &'slot mut ProcessWord,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl WritableConstructionBuildResultPartition<'_> {
+    /// Publish one committed writer without exposing its execution word.
+    pub fn publish(self, result: dreamvm_gc::ProcessBuiltTerm) {
+        result.publish_into(self.slot);
+    }
+}
+
+/// Rootless one-shot request for the scheduler-owned writable settlement.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a writable construction request must settle or retire"]
+pub struct WritableConstructionSettlementRequest {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    live: usize,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Rootless scheduler request for one `bs_init_writable` accumulator.
+///
+/// The scalar capacity is frozen while X0 is lent lexically. No execution
+/// word or mutable binary authority leaves the interpreter. The scheduler
+/// retains the exact initialized register extents so every allocation retry
+/// repeats under the same complete running inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a writable initialization request must publish or terminate"]
+pub struct WritableInitializationRequest {
+    resume_ip: usize,
+    capacity: usize,
+    x_extent: usize,
+    y_extent: usize,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for WritableInitializationRequest {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("WritableInitializationRequest")
+            .field("resume_ip", &self.resume_ip)
+            .field("capacity", &self.capacity)
+            .field("x_extent", &self.x_extent)
+            .field("y_extent", &self.y_extent)
+            .finish()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl WritableInitializationRequest {
+    /// Exact allocation hint after OTP i60 classification.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Complete initialized X-register extent at opcode admission.
+    #[must_use]
+    pub const fn x_extent(&self) -> usize {
+        self.x_extent
+    }
+
+    /// Complete initialized Y-stack extent at opcode admission.
+    #[must_use]
+    pub const fn y_extent(&self) -> usize {
+        self.y_extent
+    }
+}
+
+/// Failure of one selected `bs_init_writable` heap transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum WritableInitializationFailure {
+    #[error("stale writable initialization request")]
+    StaleRequest,
+    #[error("writable initialization allocation failed")]
+    Allocation,
+    #[error("writable initialization root inventory rejected")]
+    RootInventory,
+    #[error("writable initialization heap install rejected")]
+    HeapInstall,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for WritableConstructionSettlementRequest {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("WritableConstructionSettlementRequest")
+            .field("generation", &self.generation)
+            .field("resume_ip", &self.resume_ip)
+            .field("live", &self.live)
+            .finish()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl WritableConstructionSettlementRequest {
+    /// Exact OTP live X prefix retained by this instruction.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn live(&self) -> usize {
+        self.live
+    }
+}
+
+/// Failure of one selected writable construction settlement.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum WritableConstructionSettlementFailure {
+    #[error("stale writable construction request")]
+    StaleRequest,
+    #[error("writable construction admission allocation failed")]
+    Allocation,
+    #[error("writable construction root inventory rejected")]
+    RootInventory,
+    #[error("writable construction heap install rejected")]
+    HeapInstall,
+    #[error("writable construction postcommit invariant failed")]
+    PostcommitInvariant,
+}
+
 /// Rootless request for one completed GetMapElements semantic selection.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -8264,7 +8748,7 @@ fn assert_yielding_build_capabilities_are_move_only_and_thread_bound() {
 impl InterpreterExecutionRootRole {
     /// Every role in exact ordinal order.
     #[doc(hidden)]
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::XRegister,
         Self::YStack,
         Self::ProcessDictionaryKey,
@@ -8280,6 +8764,7 @@ impl InterpreterExecutionRootRole {
         Self::ResidentOperand,
         Self::ResidentSelectVal,
         Self::ResidentGetMapElementsSource,
+        Self::ResidentWritableConstruction,
         Self::ResidentPutRecord,
         Self::ResidentModuleInfo,
         Self::ResidentIntrospectSource,
@@ -9574,6 +10059,10 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     #[cfg(feature = "term-heap-kernel-migration")]
     next_get_map_elements_generation: Option<core::num::NonZeroU64>,
     #[cfg(feature = "term-heap-kernel-migration")]
+    resident_writable_construction: Option<ResidentWritableConstructionHolder>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    next_writable_construction_generation: Option<core::num::NonZeroU64>,
+    #[cfg(feature = "term-heap-kernel-migration")]
     resident_put_record: Option<ResidentPutRecordCohort>,
     #[cfg(feature = "term-heap-kernel-migration")]
     next_resident_put_record_generation: Option<core::num::NonZeroU64>,
@@ -10439,6 +10928,21 @@ fn contain_inline_apply_control<P: SchedulingPolicy>(
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         InterpError::GetMapElementsSettlementFailed(_) => suspended(),
+        #[cfg(feature = "term-heap-kernel-migration")]
+        InterpError::WritableConstructionSettlementRequested { request } => {
+            if process
+                .abort_writable_construction_settlement(request)
+                .is_err()
+            {
+                panic!("inline writable construction rejected its exact abort")
+            }
+            suspended()
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        InterpError::WritableConstructionSettlementFailed(_) => suspended(),
+        #[cfg(feature = "term-heap-kernel-migration")]
+        InterpError::WritableInitializationRequested { .. }
+        | InterpError::WritableInitializationFailed(_) => suspended(),
         #[cfg(feature = "term-heap-kernel-migration")]
         InterpError::SelectedTracePatternSourceRequested { request } => {
             if process
@@ -16864,6 +17368,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             #[cfg(feature = "term-heap-kernel-migration")]
                 next_get_map_elements_generation: _next_get_map_elements_generation,
             #[cfg(feature = "term-heap-kernel-migration")]
+                resident_writable_construction: _resident_writable_construction,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                next_writable_construction_generation: _next_writable_construction_generation,
+            #[cfg(feature = "term-heap-kernel-migration")]
                 resident_put_record: _resident_put_record,
             #[cfg(feature = "term-heap-kernel-migration")]
                 next_resident_put_record_generation: _next_resident_put_record_generation,
@@ -17182,6 +17690,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             resident_get_map_elements: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             next_get_map_elements_generation: Some(core::num::NonZeroU64::MIN),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_writable_construction: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            next_writable_construction_generation: Some(core::num::NonZeroU64::MIN),
             #[cfg(feature = "term-heap-kernel-migration")]
             resident_put_record: None,
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -19635,6 +20147,545 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    /// Retire one exact writable construction that cannot reach a scheduler.
+    ///
+    /// Inline apply uses this terminal before translating scheduler control to
+    /// `inline_apply_suspended`. Dropping the holder retires every operand root,
+    /// move-only host payload, and any unpublished postappend writer together.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn abort_writable_construction_settlement(
+        &mut self,
+        request: WritableConstructionSettlementRequest,
+    ) -> Result<(), WritableConstructionSettlementFailure> {
+        let holder = self
+            .resident_writable_construction
+            .as_ref()
+            .ok_or(WritableConstructionSettlementFailure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.live != request.live
+            || self.ip != request.resume_ip
+        {
+            return Err(WritableConstructionSettlementFailure::StaleRequest);
+        }
+        let destination = holder.dst;
+        let restored = holder
+            .roots
+            .get(holder.destination_root_ordinal)
+            .copied()
+            .ok_or(WritableConstructionSettlementFailure::PostcommitInvariant)?;
+        *self.prepared_operand_destination_slot(destination) = restored;
+        self.resident_writable_construction = None;
+        Ok(())
+    }
+
+    /// Validate one rootless `bs_init_writable` request before heap mutation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_writable_initialization(
+        &self,
+        request: &WritableInitializationRequest,
+    ) -> Result<(), WritableInitializationFailure> {
+        if self.ip != request.resume_ip
+            || self.x_regs.len() != request.x_extent
+            || self.y_top != request.y_extent
+            || self.x_regs.is_empty()
+        {
+            return Err(WritableInitializationFailure::StaleRequest);
+        }
+        Ok(())
+    }
+
+    /// Publish the installed accumulator into X0 and advance exactly once.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_writable_initialization(
+        &mut self,
+        request: WritableInitializationRequest,
+        result: dreamvm_gc::ProcessBuiltTerm,
+    ) -> Result<(), WritableInitializationFailure> {
+        self.prepare_writable_initialization(&request)?;
+        let next_ip = self
+            .ip
+            .checked_add(1)
+            .ok_or(WritableInitializationFailure::HeapInstall)?;
+        result.publish_into(&mut self.x_regs[0]);
+        self.ip = next_ip;
+        Ok(())
+    }
+
+    /// Select the catchable OTP `system_limit` terminal for an oversized hint.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn request_writable_initialization_system_limit(
+        &mut self,
+        request: &WritableInitializationRequest,
+    ) -> Result<InterpError, WritableInitializationFailure> {
+        self.prepare_writable_initialization(request)?;
+        let requested =
+            self.request_system_limit_materialization()
+                .map_err(|failure| match failure {
+                    ResidentExceptionMaterializationFailure::BuildPlan => {
+                        WritableInitializationFailure::Allocation
+                    }
+                    _ => WritableInitializationFailure::HeapInstall,
+                })?;
+        let InterpError::ResidentExceptionMaterializationRequested { mut request } = requested
+        else {
+            return Err(WritableInitializationFailure::HeapInstall);
+        };
+        let pending = self
+            .pending_resident_exception_materialization
+            .as_mut()
+            .ok_or(WritableInitializationFailure::HeapInstall)?;
+        if pending.generation != request.generation
+            || pending.retry_writable_initialization
+            || pending.retire_writable_construction.is_some()
+        {
+            return Err(WritableInitializationFailure::HeapInstall);
+        }
+        pending.retry_writable_initialization = true;
+        request.retry_writable_initialization = true;
+        Ok(InterpError::ResidentExceptionMaterializationRequested { request })
+    }
+
+    /// Complete the reversible sizing pass for one exact writable request.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_writable_construction_settlement(
+        &mut self,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        request: &WritableConstructionSettlementRequest,
+    ) -> Result<WritableConstructionPreparation, WritableConstructionSettlementFailure> {
+        dispatch::binary::prepare_selected_writable_construction(self, terms, request)
+    }
+
+    /// Take the exact phase-one payload while retaining every later put root.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_writable_construction_phase_one(
+        &mut self,
+        request: &WritableConstructionSettlementRequest,
+    ) -> Result<WritableConstructionPhaseOne, WritableConstructionSettlementFailure> {
+        let holder = self
+            .resident_writable_construction
+            .as_mut()
+            .ok_or(WritableConstructionSettlementFailure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.live != request.live
+            || self.ip != request.resume_ip
+        {
+            return Err(WritableConstructionSettlementFailure::StaleRequest);
+        }
+        let ResidentWritableConstructionStage::SizedReady {
+            leading_append,
+            source_bits,
+            tail_bits,
+            placeholder,
+            phase_one_copied_bits,
+            ..
+        } = &mut holder.stage
+        else {
+            return Err(WritableConstructionSettlementFailure::StaleRequest);
+        };
+        let payload = placeholder
+            .take()
+            .ok_or(WritableConstructionSettlementFailure::StaleRequest)?;
+        let finish = match *leading_append {
+            WritableConstructionLeadingAppend::None => {
+                WritableConstructionFinishDisposition::FreshOrdinary
+            }
+            WritableConstructionLeadingAppend::Resident { mode, .. }
+            | WritableConstructionLeadingAppend::Activated { mode } => {
+                if mode == RegionSetWritableAppendMode::Checked && *tail_bits == 0 {
+                    WritableConstructionFinishDisposition::CheckedZeroIdentity
+                } else {
+                    WritableConstructionFinishDisposition::ActiveWriter
+                }
+            }
+        };
+        let activated_source = match *leading_append {
+            WritableConstructionLeadingAppend::Activated { .. } => {
+                let dreamvm_ir::Instruction::BsCreateBin { segments, .. } = holder
+                    .owner
+                    .module()
+                    .instructions
+                    .get(holder.resume_ip)
+                    .ok_or(WritableConstructionSettlementFailure::StaleRequest)?
+                else {
+                    return Err(WritableConstructionSettlementFailure::StaleRequest);
+                };
+                let Some(BsConstructSegment::Append {
+                    value: Operand::Literal(value),
+                    ..
+                }) = segments.first()
+                else {
+                    return Err(WritableConstructionSettlementFailure::StaleRequest);
+                };
+                Some(WritableConstructionActivatedSource {
+                    owner: holder.owner.shared_dispatch_borrow(),
+                    value: **value,
+                })
+            }
+            WritableConstructionLeadingAppend::None
+            | WritableConstructionLeadingAppend::Resident { .. } => None,
+        };
+        Ok(WritableConstructionPhaseOne {
+            leading_append: *leading_append,
+            activated_source,
+            source_bits: *source_bits,
+            tail_bits: *tail_bits,
+            placeholder: Some(payload),
+            phase_one_copied_bits: *phase_one_copied_bits,
+            finish,
+        })
+    }
+
+    /// Restore one uncommitted phase-one payload for unchanged-IP retry.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn restore_writable_construction_phase_one(
+        &mut self,
+        request: &WritableConstructionSettlementRequest,
+        mut phase_one: WritableConstructionPhaseOne,
+    ) -> Result<(), WritableConstructionSettlementFailure> {
+        let holder = self
+            .resident_writable_construction
+            .as_mut()
+            .ok_or(WritableConstructionSettlementFailure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.live != request.live
+            || self.ip != request.resume_ip
+        {
+            return Err(WritableConstructionSettlementFailure::StaleRequest);
+        }
+        let ResidentWritableConstructionStage::SizedReady { placeholder, .. } = &mut holder.stage
+        else {
+            return Err(WritableConstructionSettlementFailure::StaleRequest);
+        };
+        if placeholder.is_some() {
+            return Err(WritableConstructionSettlementFailure::StaleRequest);
+        }
+        *placeholder = phase_one.placeholder.take();
+        if placeholder.is_none() {
+            return Err(WritableConstructionSettlementFailure::StaleRequest);
+        }
+        Ok(())
+    }
+
+    /// Convert a lower resident-append limit rejection into the exact
+    /// pre-effect BEAM semantic terminal.
+    ///
+    /// The lower transaction has already returned the unconsumed tail and
+    /// left every root unchanged. This transition therefore occurs only
+    /// after [`Self::restore_writable_construction_phase_one`] has restored
+    /// the reversible payload.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn record_writable_append_system_limit(
+        &mut self,
+        request: &WritableConstructionSettlementRequest,
+    ) -> Result<(), WritableConstructionSettlementFailure> {
+        let holder = self
+            .resident_writable_construction
+            .as_mut()
+            .ok_or(WritableConstructionSettlementFailure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.live != request.live
+            || self.ip != request.resume_ip
+            || !matches!(
+                holder.stage,
+                ResidentWritableConstructionStage::SizedReady {
+                    leading_append: WritableConstructionLeadingAppend::Resident { .. },
+                    placeholder: Some(_),
+                    ..
+                }
+            )
+        {
+            return Err(WritableConstructionSettlementFailure::StaleRequest);
+        }
+        let dreamvm_ir::Instruction::BsCreateBin { segments, .. } = holder
+            .owner
+            .module()
+            .instructions
+            .get(holder.resume_ip)
+            .ok_or(WritableConstructionSettlementFailure::StaleRequest)?
+        else {
+            return Err(WritableConstructionSettlementFailure::StaleRequest);
+        };
+        let Some(BsConstructSegment::Append { seg, .. }) = segments.first() else {
+            return Err(WritableConstructionSettlementFailure::StaleRequest);
+        };
+        holder.stage = ResidentWritableConstructionStage::PreAppendFailure {
+            failure: ResidentWritableBuildFailure {
+                segment: *seg as usize,
+                type_atom: "binary",
+                error_atom: "size",
+                offender: ResidentWritableFailureOffender::Operand(0),
+                system_limit: true,
+            },
+        };
+        Ok(())
+    }
+
+    /// Borrow the sole unpublished writer slot after an irreversible commit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn writable_construction_result_partition(
+        &mut self,
+        request: &WritableConstructionSettlementRequest,
+    ) -> Result<WritableConstructionBuildResultPartition<'_>, WritableConstructionSettlementFailure>
+    {
+        let holder = self
+            .resident_writable_construction
+            .as_mut()
+            .ok_or(WritableConstructionSettlementFailure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.live != request.live
+            || !matches!(
+                holder.stage,
+                ResidentWritableConstructionStage::SizedReady {
+                    placeholder: None,
+                    ..
+                }
+            )
+        {
+            return Err(WritableConstructionSettlementFailure::StaleRequest);
+        }
+        Ok(WritableConstructionBuildResultPartition {
+            slot: &mut holder.phase_one_writer,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Latch phase one, including its exact copied-bit charge, once.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_writable_construction_phase_one(
+        &mut self,
+        request: &WritableConstructionSettlementRequest,
+        phase_one: WritableConstructionPhaseOne,
+        lower_copied_bits: u64,
+        retirement_incident: bool,
+    ) -> Result<(), WritableConstructionSettlementFailure> {
+        let holder = self
+            .resident_writable_construction
+            .as_mut()
+            .ok_or(WritableConstructionSettlementFailure::StaleRequest)?;
+        if holder.generation != request.generation
+            || holder.resume_ip != request.resume_ip
+            || holder.live != request.live
+            || phase_one.placeholder.is_some()
+            || !matches!(
+                holder.stage,
+                ResidentWritableConstructionStage::SizedReady {
+                    placeholder: None,
+                    ..
+                }
+            )
+        {
+            return Err(WritableConstructionSettlementFailure::StaleRequest);
+        }
+        let stage = core::mem::replace(
+            &mut holder.stage,
+            ResidentWritableConstructionStage::Admitted,
+        );
+        let ResidentWritableConstructionStage::SizedReady {
+            source_bits,
+            tail_bits,
+            builder,
+            resolved_bits,
+            next_segment,
+            next_operand,
+            placeholder: None,
+            ..
+        } = stage
+        else {
+            return Err(WritableConstructionSettlementFailure::StaleRequest);
+        };
+        holder.stage = ResidentWritableConstructionStage::PostAppend {
+            source_bits,
+            tail_bits,
+            builder,
+            resolved_bits,
+            next_segment,
+            next_operand,
+            finish: phase_one.finish,
+            retirement_incident,
+        };
+        let copied_bits = lower_copied_bits
+            .checked_add(phase_one.phase_one_copied_bits)
+            .ok_or(WritableConstructionSettlementFailure::PostcommitInvariant)?;
+        dispatch::binary::charge_selected_writable_copy_reductions(self, copied_bits);
+        Ok(())
+    }
+
+    /// Stream every ordered postappend put and settle its one-shot terminal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_writable_construction_postappend(
+        &mut self,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        request: &WritableConstructionSettlementRequest,
+    ) -> Result<WritableConstructionPostAppendOutcome, WritableConstructionSettlementFailure> {
+        dispatch::binary::finish_selected_writable_construction(self, terms, request)
+    }
+
+    /// Prepare the exact EEP-54 terminal retained by a failed writable build.
+    ///
+    /// The rewritten entry destination is republished before any fallible
+    /// exception planning. The failure holder, its unpublished writer, and
+    /// every arbitrary offender root remain resident until exception install
+    /// succeeds or a terminal containment path explicitly retires them.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn request_writable_construction_exception_materialization(
+        &mut self,
+        request: &WritableConstructionSettlementRequest,
+    ) -> Result<InterpError, WritableConstructionSettlementFailure> {
+        let (generation, failure, destination, restored_destination, selection) = {
+            let holder = self
+                .resident_writable_construction
+                .as_ref()
+                .ok_or(WritableConstructionSettlementFailure::StaleRequest)?;
+            if holder.generation != request.generation
+                || holder.resume_ip != request.resume_ip
+                || holder.live != request.live
+                || holder.fail != Label::NO_FAIL
+                || self.ip != request.resume_ip
+            {
+                return Err(WritableConstructionSettlementFailure::StaleRequest);
+            }
+            let failure = match holder.stage {
+                ResidentWritableConstructionStage::PreAppendFailure { failure }
+                | ResidentWritableConstructionStage::PostAppendFailure { failure } => failure,
+                _ => return Err(WritableConstructionSettlementFailure::StaleRequest),
+            };
+            let restored_destination =
+                holder
+                    .roots
+                    .get(holder.destination_root_ordinal)
+                    .copied()
+                    .ok_or(WritableConstructionSettlementFailure::PostcommitInvariant)?;
+            let selection = match failure.offender {
+                ResidentWritableFailureOffender::ResolvedSmall(value) => (
+                    ResidentExceptionRootSelection::writable_construction_resolved(
+                        holder.generation,
+                    ),
+                    0,
+                    Some(value),
+                ),
+                ResidentWritableFailureOffender::Operand(index) => {
+                    match holder.operands.get(index) {
+                        Some(ResidentWritableOperandLocus::Resident(root_ordinal)) => (
+                            ResidentExceptionRootSelection::writable_construction_root(
+                                holder.generation,
+                                *root_ordinal,
+                            ),
+                            1,
+                            None,
+                        ),
+                        Some(ResidentWritableOperandLocus::Activated) => {
+                            let dreamvm_ir::Instruction::BsCreateBin { segments, .. } = holder
+                                .owner
+                                .module()
+                                .instructions
+                                .get(holder.resume_ip)
+                                .ok_or(WritableConstructionSettlementFailure::StaleRequest)?
+                            else {
+                                return Err(WritableConstructionSettlementFailure::StaleRequest);
+                            };
+                            let mut operand_ordinal = 0usize;
+                            let mut activated = None;
+                            for segment in segments {
+                                visit_resident_writable_segment_operands(segment, |operand| {
+                                    if operand_ordinal == index {
+                                        activated = match operand {
+                                            Operand::Literal(value) => Some(**value),
+                                            Operand::Register(_) => None,
+                                        };
+                                    }
+                                    operand_ordinal = operand_ordinal.saturating_add(1);
+                                });
+                            }
+                            let value = activated
+                                .ok_or(WritableConstructionSettlementFailure::StaleRequest)?;
+                            (
+                                ResidentExceptionRootSelection::writable_construction_activated(
+                                    holder.generation,
+                                    holder.owner.shared_dispatch_borrow(),
+                                    value,
+                                ),
+                                1,
+                                None,
+                            )
+                        }
+                        None => return Err(WritableConstructionSettlementFailure::StaleRequest),
+                    }
+                }
+            };
+            (
+                holder.generation,
+                failure,
+                holder.dst,
+                restored_destination,
+                selection,
+            )
+        };
+
+        *self.prepared_operand_destination_slot(destination) = restored_destination;
+
+        let (roots, root_count, resolved_small) = selection;
+        let segment = i64::try_from(failure.segment)
+            .map_err(|_| WritableConstructionSettlementFailure::PostcommitInvariant)?;
+        let plan = PreparedTermBuildPlan::build(root_count, move |builder, root_cohort| {
+            let offender = match resolved_small {
+                Some(value) => builder.small(value)?,
+                None => builder.existing(
+                    root_cohort
+                        .get(0)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?,
+            };
+            let reason = builder.atom(Atom::known(if failure.system_limit {
+                "system_limit"
+            } else {
+                "badarg"
+            }))?;
+            let segment = builder.small(segment)?;
+            let type_atom = builder.atom(Atom::known(failure.type_atom))?;
+            let error_atom = builder.atom(Atom::known(failure.error_atom))?;
+            let cause = builder.tuple(&[segment, type_atom, error_atom, offender])?;
+            let format = builder.atom(Atom::known("format_bs_fail"))?;
+            let module = builder.atom(Atom::known("erl_erts_errors"))?;
+            let error_info = builder.ordered_atom_map(&[
+                (Atom::known("cause"), cause),
+                (Atom::known("function"), format),
+                (Atom::known("module"), module),
+            ])?;
+            let roles = builder.tuple(&[reason, error_info])?;
+            builder.select_result(roles)
+        })
+        .map_err(|failure| match failure {
+            RegionSetTermBuildRejection::Allocation => {
+                WritableConstructionSettlementFailure::Allocation
+            }
+            _ => WritableConstructionSettlementFailure::HeapInstall,
+        })?;
+        debug_assert_eq!(roots.writable_construction_generation(), Some(generation));
+        self.request_resident_exception_materialization(
+            roots,
+            plan,
+            ResidentExceptionInstallMetadata::binary_construction_failure(failure.system_limit),
+        )
+        .map_err(|_| WritableConstructionSettlementFailure::HeapInstall)
+    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     fn publish_prepared_operand(
         &mut self,
@@ -21557,6 +22608,26 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 return Err(ResidentExceptionMaterializationFailure::StaleRequest);
             }
         }
+        let retire_writable_construction = roots.writable_construction_generation();
+        if let Some(expected) = retire_writable_construction {
+            let holder = self
+                .resident_writable_construction
+                .as_ref()
+                .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
+            if holder.generation != expected
+                || holder.fail != Label::NO_FAIL
+                || !matches!(
+                    holder.stage,
+                    ResidentWritableConstructionStage::PreAppendFailure { .. }
+                        | ResidentWritableConstructionStage::PostAppendFailure { .. }
+                )
+                || roots
+                    .writable_construction_root_ordinal()
+                    .is_some_and(|ordinal| ordinal >= holder.roots.len())
+            {
+                return Err(ResidentExceptionMaterializationFailure::StaleRequest);
+            }
+        }
         let generation = self
             .next_resident_exception_generation
             .ok_or(ResidentExceptionMaterializationFailure::GenerationExhausted)?;
@@ -21569,6 +22640,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 generation,
                 resume_ip: self.ip,
                 retire_get_map_elements,
+                retire_writable_construction,
+                retry_writable_initialization: false,
             });
         Ok(InterpError::ResidentExceptionMaterializationRequested {
             request: ResidentExceptionMaterializationRequest {
@@ -21577,6 +22650,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 roots: Some(roots),
                 metadata: Some(metadata),
                 plan: Some(plan),
+                retry_writable_initialization: false,
                 _thread_bound: core::marker::PhantomData,
             },
         })
@@ -21990,6 +23064,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
         if pending.generation != request.generation
             || pending.resume_ip != request.resume_ip
+            || pending.retry_writable_initialization != request.retry_writable_initialization
             || self.exception.is_some()
         {
             return Err(ResidentExceptionMaterializationFailure::StaleRequest);
@@ -22028,6 +23103,88 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 self.resident_get_map_elements = None;
             }
         }
+        if let Some(generation) = pending.retire_writable_construction
+            && self
+                .resident_writable_construction
+                .as_ref()
+                .is_some_and(|holder| holder.generation == generation)
+        {
+            let holder = self
+                .resident_writable_construction
+                .as_ref()
+                .expect("the validated writable exception holder remains present");
+            let destination = holder.dst;
+            let restored = holder
+                .roots
+                .get(holder.destination_root_ordinal)
+                .copied()
+                .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
+            *self.prepared_operand_destination_slot(destination) = restored;
+            self.resident_writable_construction = None;
+        }
+        Ok(())
+    }
+
+    /// Withdraw one retryable writable exception request without retiring it.
+    ///
+    /// The request's semantic plan was consumed by the rejected heap attempt,
+    /// but the durable writable failure still owns every input required to
+    /// rebuild that plan. Clearing only this pending generation lets the
+    /// scheduler retry exception construction without replaying phase one or
+    /// any ordered put.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn retry_writable_exception_materialization(
+        &mut self,
+        request: ResidentExceptionMaterializationRequest,
+    ) -> Result<(), ResidentExceptionMaterializationFailure> {
+        self.validate_resident_exception_materialization(&request)?;
+        let pending = self
+            .pending_resident_exception_materialization
+            .take()
+            .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
+        let generation = pending
+            .retire_writable_construction
+            .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
+        let holder = self
+            .resident_writable_construction
+            .as_ref()
+            .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
+        if holder.generation != generation
+            || !matches!(
+                holder.stage,
+                ResidentWritableConstructionStage::PreAppendFailure { .. }
+                    | ResidentWritableConstructionStage::PostAppendFailure { .. }
+            )
+        {
+            return Err(ResidentExceptionMaterializationFailure::StaleRequest);
+        }
+        Ok(())
+    }
+
+    /// Withdraw one retryable BsInit system-limit exception request.
+    ///
+    /// No writable accumulator exists on this path. Clearing only the exact
+    /// pending exception generation leaves the rootless initialization
+    /// request eligible to rebuild the same `system_limit` exception without
+    /// changing X0 or the instruction pointer.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn retry_writable_initialization_exception_materialization(
+        &mut self,
+        request: ResidentExceptionMaterializationRequest,
+    ) -> Result<(), ResidentExceptionMaterializationFailure> {
+        self.validate_resident_exception_materialization(&request)?;
+        let pending = self
+            .pending_resident_exception_materialization
+            .take()
+            .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
+        if !pending.retry_writable_initialization
+            || pending.retire_get_map_elements.is_some()
+            || pending.retire_writable_construction.is_some()
+        {
+            return Err(ResidentExceptionMaterializationFailure::StaleRequest);
+        }
         Ok(())
     }
 
@@ -22052,6 +23209,25 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             {
                 self.resident_get_map_elements = None;
             }
+        }
+        if let Some(generation) = pending.retire_writable_construction
+            && self
+                .resident_writable_construction
+                .as_ref()
+                .is_some_and(|holder| holder.generation == generation)
+        {
+            let holder = self
+                .resident_writable_construction
+                .as_ref()
+                .expect("the validated writable exception holder remains present");
+            let destination = holder.dst;
+            let restored = holder
+                .roots
+                .get(holder.destination_root_ordinal)
+                .copied()
+                .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
+            *self.prepared_operand_destination_slot(destination) = restored;
+            self.resident_writable_construction = None;
         }
         self.install_resident_exception(exception);
         Ok(())
@@ -24705,6 +25881,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     );
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
+                if let Some(holder) = self.resident_writable_construction.as_mut() {
+                    for root in &mut holder.roots {
+                        visit(
+                            InterpreterExecutionRootRole::ResidentWritableConstruction,
+                            root,
+                        );
+                    }
+                    visit(
+                        InterpreterExecutionRootRole::ResidentWritableConstruction,
+                        &mut holder.phase_one_writer,
+                    );
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
                 if let Some(holder) = self.resident_put_record.as_mut() {
                     for slot in &mut holder.values {
                         visit(InterpreterExecutionRootRole::ResidentPutRecord, slot);
@@ -24911,6 +26100,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 .and_then(|holder| holder.resident_source.as_ref())
                                 .is_some(),
                         );
+                    counts[InterpreterExecutionRootRole::ResidentWritableConstruction as usize] =
+                        self.resident_writable_construction
+                            .as_ref()
+                            .map_or(0, |holder| holder.roots.len() + 1);
                     counts[InterpreterExecutionRootRole::ResidentPutRecord as usize] = self
                         .resident_put_record
                         .as_ref()
@@ -24965,6 +26158,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 );
                 #[cfg(feature = "term-heap-kernel-migration")]
                 assert!(
+                    self.resident_writable_construction.is_none(),
+                    "hibernate root scope excludes writable construction"
+                );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                assert!(
                     self.resident_module_info.is_none(),
                     "hibernate root scope excludes module-info materialization"
                 );
@@ -25014,6 +26212,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[must_use]
     pub fn suspended_execution_root_extents(&self) -> (usize, usize) {
         (self.x_regs.len(), self.y_stack.len())
+    }
+
+    /// Exact initialized Y-frame extent retained by the current instruction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn initialized_y_root_extent(&self) -> usize {
+        self.y_top
     }
 
     /// Number of value roots retained by staged exception trace events.
@@ -33060,10 +34266,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             Instruction::BsCreateBin {
                 fail,
+                live,
                 dst,
                 segments,
                 ..
-            } => self.op_bs_create_bin(fail, dst, segments, module),
+            } => self.op_bs_create_bin(fail, live, dst, segments, module),
 
             Instruction::BsSkipBits2 {
                 fail,
@@ -54762,16 +55969,200 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// construct a binary from a typed segment list (OTP 25+ opcode).
     /// Opcode helper for [`Instruction::BsCreateBin`].
     #[allow(clippy::ptr_arg)]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_admit_writable_construction(
+        &mut self,
+        fail: Label,
+        live: u32,
+        destination: Register,
+        segments: &[BsConstructSegment],
+    ) -> Result<DispatchStep, InterpError> {
+        if self.process.resident_writable_construction.is_some() {
+            return Err(WritableConstructionSettlementFailure::StaleRequest.into());
+        }
+        let live = usize::try_from(live)
+            .map_err(|_| WritableConstructionSettlementFailure::RootInventory)?;
+        if live > self.process.x_regs.len() {
+            return Err(WritableConstructionSettlementFailure::RootInventory.into());
+        }
+        let destination_slot = self.process.reserve_operand_destination(destination)?;
+        let operand_count = segments.iter().try_fold(0usize, |count, segment| {
+            let additional = match segment {
+                BsConstructSegment::Integer { .. } | BsConstructSegment::Float { .. } => 2,
+                BsConstructSegment::Binary { size, .. } => 1 + usize::from(size.is_some()),
+                BsConstructSegment::Utf8 { .. }
+                | BsConstructSegment::Utf16 { .. }
+                | BsConstructSegment::Utf32 { .. }
+                | BsConstructSegment::Append { .. } => 1,
+                BsConstructSegment::String { .. } => 0,
+            };
+            count.checked_add(additional)
+        });
+        let Some(operand_count) = operand_count else {
+            return Err(WritableConstructionSettlementFailure::Allocation.into());
+        };
+        let mut register_coordinates = Vec::new();
+        register_coordinates
+            .try_reserve_exact(operand_count)
+            .map_err(|_| WritableConstructionSettlementFailure::Allocation)?;
+        for segment in segments {
+            visit_resident_writable_segment_operands(segment, |operand| {
+                if let Operand::Register(register) = operand
+                    && !register_coordinates.contains(register)
+                {
+                    register_coordinates.push(*register);
+                }
+            });
+        }
+        let destination_root_ordinal = match register_coordinates
+            .iter()
+            .position(|coordinate| *coordinate == destination)
+        {
+            Some(ordinal) => ordinal,
+            None => {
+                register_coordinates
+                    .try_reserve_exact(1)
+                    .map_err(|_| WritableConstructionSettlementFailure::Allocation)?;
+                let ordinal = register_coordinates.len();
+                register_coordinates.push(destination);
+                ordinal
+            }
+        };
+        let resident_root_count = register_coordinates.len();
+        let mut roots = Vec::new();
+        roots
+            .try_reserve_exact(resident_root_count)
+            .map_err(|_| WritableConstructionSettlementFailure::Allocation)?;
+        for register in &register_coordinates {
+            let value = match register {
+                Register::X(index) => self
+                    .process
+                    .x_regs
+                    .get(usize::from(*index))
+                    .copied()
+                    .unwrap_or(self.process.nil_word),
+                Register::Y(index) => {
+                    let logical = usize::from(*index);
+                    if logical >= self.process.y_top {
+                        return Err(InterpError::RegisterOutOfBounds { reg: *register });
+                    }
+                    self.process.y_stack[self.process.y_top - 1 - logical]
+                }
+            };
+            roots.push(value);
+        }
+        let mut operands = Vec::new();
+        operands
+            .try_reserve_exact(operand_count)
+            .map_err(|_| WritableConstructionSettlementFailure::Allocation)?;
+        for segment in segments {
+            visit_resident_writable_segment_operands(segment, |operand| {
+                operands.push(match operand {
+                    Operand::Literal(_) => ResidentWritableOperandLocus::Activated,
+                    Operand::Register(register) => ResidentWritableOperandLocus::Resident(
+                        register_coordinates
+                            .iter()
+                            .position(|coordinate| coordinate == register)
+                            .expect("every register operand was pre-counted exactly"),
+                    ),
+                });
+            });
+        }
+        if operands.len() != operand_count
+            || operands.capacity() != operand_count
+            || roots.len() != resident_root_count
+            || roots.capacity() != resident_root_count
+        {
+            return Err(WritableConstructionSettlementFailure::Allocation.into());
+        }
+        let generation = self
+            .process
+            .next_writable_construction_generation
+            .ok_or(WritableConstructionSettlementFailure::Allocation)?;
+        let resume_ip = self.process.ip;
+        let utf_sizing = self
+            .proc_ctx
+            .as_deref()
+            .map(|ctx| {
+                let process_limit = ctx.resident_ops.process_limit();
+                let port_limit = ctx
+                    .port_table
+                    .as_deref()
+                    .map(dreamvm_port::PortTable::max_ports)
+                    .unwrap_or(dreamvm_port::PortTable::DEFAULT_MAX_PORTS);
+                dispatch::binary::OtpUtfSizingContext::from_limits(process_limit, port_limit)
+            })
+            .unwrap_or_else(dispatch::binary::OtpUtfSizingContext::otp_defaults);
+        self.process.resident_writable_construction = Some(ResidentWritableConstructionHolder {
+            generation,
+            resume_ip,
+            owner: self.cur_module.owner().dispatch_borrow(),
+            fail,
+            destination,
+            dst: destination_slot,
+            live,
+            utf_sizing,
+            destination_root_ordinal,
+            operands: operands.into_boxed_slice(),
+            roots: roots.into_boxed_slice(),
+            phase_one_writer: self.process.nil_word,
+            stage: ResidentWritableConstructionStage::Admitted,
+        });
+        self.process.next_writable_construction_generation = generation
+            .get()
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new);
+        Err(InterpError::WritableConstructionSettlementRequested {
+            request: WritableConstructionSettlementRequest {
+                generation,
+                resume_ip,
+                live,
+                _thread_bound: core::marker::PhantomData,
+            },
+        })
+    }
+
+    #[allow(clippy::ptr_arg)]
     fn op_bs_create_bin(
         &mut self,
         fail: &Label,
+        live: &u32,
         dst: &Register,
         segments: &Vec<BsConstructSegment>,
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
-        let _ = module;
-        dispatch::binary::create_bin(self.process, &self.cur_module, *fail, *dst, segments)?;
-        Ok(DispatchStep::Continue)
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let _ = module;
+            return self.selected_admit_writable_construction(*fail, *live, *dst, segments);
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let _ = (module, live);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let utf_sizing = self
+                .proc_ctx
+                .as_deref()
+                .map(|ctx| {
+                    let process_limit = ctx.resident_ops.process_limit();
+                    let port_limit = ctx
+                        .port_table
+                        .as_deref()
+                        .map(dreamvm_port::PortTable::max_ports)
+                        .unwrap_or(dreamvm_port::PortTable::DEFAULT_MAX_PORTS);
+                    dispatch::binary::OtpUtfSizingContext::from_limits(process_limit, port_limit)
+                })
+                .unwrap_or_else(dispatch::binary::OtpUtfSizingContext::otp_defaults);
+            dispatch::binary::create_bin(
+                self.process,
+                &self.cur_module,
+                *fail,
+                *dst,
+                segments,
+                utf_sizing,
+            )?;
+            Ok(DispatchStep::Continue)
+        }
     }
 
     /// bs_skip_bits2 {fail, ms, size, unit} -- legacy skip-bits opcode
@@ -55019,14 +56410,44 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 
-    /// bs_init_writable -- replace X(0) with an empty binary. The size
-    /// hint X(0) previously held is discarded; DREAM's immutable binary
-    /// representation can't use it.
+    /// bs_init_writable replaces X(0) with an empty active-writable binary.
+    /// A nonnegative OTP i60 in X(0) selects the retained byte capacity;
+    /// every other value takes OTP's 1024-byte fallback. The logical value is
+    /// empty while later private appends can continue the same writable
+    /// descriptor and allocation.
     /// Opcode helper for [`Instruction::BsInitWritable`].
     fn op_bs_init_writable(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        dispatch::binary::init_writable(self.process)?;
-        Ok(DispatchStep::Continue)
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let terms = self
+                .proc_ctx
+                .as_deref()
+                .and_then(|ctx| ctx.term_context)
+                .ok_or(InterpError::MissingLexicalTermLender)?;
+            let x0 = self
+                .process
+                .x_regs
+                .first()
+                .copied()
+                .ok_or(WritableInitializationFailure::StaleRequest)?;
+            let small = with_selected_resident_term(terms, x0, |value| Ok(value.as_small()))
+                .map_err(|()| InterpError::MalformedLexicalOperand)?;
+            let capacity = dispatch::binary::writable_initial_capacity(small);
+            let request = WritableInitializationRequest {
+                resume_ip: self.process.ip,
+                capacity,
+                x_extent: self.process.x_regs.len(),
+                y_extent: self.process.y_top,
+                _thread_bound: core::marker::PhantomData,
+            };
+            return Err(InterpError::WritableInitializationRequested { request });
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            dispatch::binary::init_writable(self.process)?;
+            Ok(DispatchStep::Continue)
+        }
     }
 
     /// G1 type-test extensions
@@ -76964,10 +78385,10 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // bs_init_writable -- X(0) must come back as an empty binary regardless
-    // of what the size hint was. DREAM's binary representation is immutable;
-    // the writable-binary optimisation collapses into copy-on-append so the
-    // size hint is intentionally ignored.
+    // bs_init_writable returns X(0) as an empty binary whose active
+    // writable allocation retains either the exact OTP i60 hint or OTP's
+    // 1024-byte fallback. The retained capacity is observable and lets the
+    // following private append continue the same descriptor.
     // -----------------------------------------------------------------------
 
     fn bs_init_writable_module() -> DreamModule {
@@ -76989,7 +78410,7 @@ mod tests {
         let module = bs_init_writable_module();
         let bif_table = BifTable::new();
         let mut process = make_process();
-        // X(0) carries an arbitrary size hint -- the implementation must
+        // X(0) carries an arbitrary size hint. The implementation must
         // overwrite it with an empty binary regardless of the value.
         process.x_regs[0] = Term::from(1024i64);
         process.ip = 0;
@@ -76999,6 +78420,11 @@ mod tests {
             process.x_regs[0],
             Term::binary(Vec::new()),
             "X(0) must be an empty binary after bs_init_writable"
+        );
+        assert_eq!(
+            process.x_regs[0].binary_referenced_byte_size(),
+            Some(1024),
+            "the empty accumulator must retain the accepted capacity hint"
         );
     }
 
@@ -77011,10 +78437,10 @@ mod tests {
         let module = bs_init_writable_module();
         let bif_table = BifTable::new();
 
-        for hint in [
-            Term::from(-1i64),
-            Term::from(0i64),
-            Term::binary(b"not-an-int".to_vec()),
+        for (hint, retained_capacity) in [
+            (Term::from(-1i64), 1024),
+            (Term::from(0i64), 0),
+            (Term::binary(b"not-an-int".to_vec()), 1024),
         ] {
             let mut process = make_process();
             process.x_regs[0] = hint.clone();
@@ -77028,6 +78454,11 @@ mod tests {
                 process.x_regs[0],
                 Term::binary(Vec::new()),
                 "X(0) must be empty binary after bs_init_writable (hint {hint:?})"
+            );
+            assert_eq!(
+                process.x_regs[0].binary_referenced_byte_size(),
+                Some(retained_capacity),
+                "the accumulator must retain the exact hint policy for {hint:?}"
             );
         }
     }
@@ -79309,6 +80740,363 @@ mod tests {
             }
             other => panic!("is_loaded must be {{file, cover_compiled}} (atoms), got {other:?}"),
         }
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    fn writable_phase_one_test_holder(
+        leading_append: WritableConstructionLeadingAppend,
+        segments: Vec<BsConstructSegment>,
+        source_bits: u64,
+        tail_bits: u64,
+        phase_one_copied_bits: u64,
+    ) -> (Process, WritableConstructionSettlementRequest) {
+        let segment_count = segments.len();
+        let module = Arc::new(minimal_module(vec![Instruction::BsCreateBin {
+            fail: Label::NO_FAIL,
+            alloc: 0,
+            live: 0,
+            unit: 1,
+            dst: Register::X(0),
+            segments,
+        }]));
+        let owner = ExecutionModuleOwner::direct(module);
+        let mut process = make_process();
+        let nil = process.nil_word;
+        if process.x_regs.is_empty() {
+            process.x_regs.push(nil);
+        } else {
+            process.x_regs[0] = nil;
+        }
+        let placeholder = OwnedBitstringBytes::try_from_vec(
+            vec![0; usize::try_from(tail_bits).unwrap().div_ceil(8)],
+            tail_bits,
+        )
+        .unwrap();
+        process.resident_writable_construction = Some(ResidentWritableConstructionHolder {
+            generation: core::num::NonZeroU64::MIN,
+            resume_ip: 0,
+            owner: owner.dispatch_borrow(),
+            fail: Label::NO_FAIL,
+            destination: Register::X(0),
+            dst: ResidentOperandDestination::X {
+                index: 0,
+                required_len: 1,
+            },
+            live: 0,
+            utf_sizing: dispatch::binary::OtpUtfSizingContext::otp_defaults(),
+            destination_root_ordinal: 0,
+            operands: match leading_append {
+                WritableConstructionLeadingAppend::Activated { .. } => {
+                    Box::new([ResidentWritableOperandLocus::Activated])
+                }
+                WritableConstructionLeadingAppend::Resident { .. }
+                | WritableConstructionLeadingAppend::None => Box::new([]),
+            },
+            roots: Box::new([nil]),
+            phase_one_writer: nil,
+            stage: ResidentWritableConstructionStage::SizedReady {
+                leading_append,
+                source_bits,
+                tail_bits,
+                placeholder: Some(placeholder),
+                builder: BinaryBuilder::try_with_bit_capacity(usize::try_from(tail_bits).unwrap())
+                    .unwrap(),
+                resolved_bits: vec![None; segment_count],
+                next_segment: usize::from(!matches!(
+                    leading_append,
+                    WritableConstructionLeadingAppend::None
+                )),
+                next_operand: usize::from(!matches!(
+                    leading_append,
+                    WritableConstructionLeadingAppend::None
+                )),
+                phase_one_copied_bits,
+            },
+        });
+        (
+            process,
+            WritableConstructionSettlementRequest {
+                generation: core::num::NonZeroU64::MIN,
+                resume_ip: 0,
+                live: 0,
+                _thread_bound: core::marker::PhantomData,
+            },
+        )
+    }
+
+    /// An inventory/allocation rejection occurs after `take` but before writer
+    /// publication. Restoring the payload makes the exact same request
+    /// takeable again, and a later commit charges its phase-one copy exactly
+    /// once. A duplicate commit cannot charge or publish a second time.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[test]
+    fn writable_phase_one_reject_restore_retry_success_charges_once() {
+        let (mut process, request) = writable_phase_one_test_holder(
+            WritableConstructionLeadingAppend::None,
+            vec![BsConstructSegment::String {
+                seg: 0,
+                bytes: vec![0],
+            }],
+            0,
+            8,
+            8 * 1024,
+        );
+        let original_ip = process.ip;
+        let original_dst = process.x_regs[0];
+        let original_fcalls = process.fcalls;
+
+        let rejected = process
+            .take_writable_construction_phase_one(&request)
+            .unwrap();
+        assert!(matches!(
+            process
+                .resident_writable_construction
+                .as_ref()
+                .unwrap()
+                .stage,
+            ResidentWritableConstructionStage::SizedReady {
+                placeholder: None,
+                ..
+            }
+        ));
+        process
+            .restore_writable_construction_phase_one(&request, rejected)
+            .unwrap();
+        assert_eq!(process.ip, original_ip);
+        assert_eq!(process.x_regs[0], original_dst);
+        assert_eq!(process.fcalls, original_fcalls);
+        assert!(matches!(
+            process
+                .resident_writable_construction
+                .as_ref()
+                .unwrap()
+                .stage,
+            ResidentWritableConstructionStage::SizedReady {
+                placeholder: Some(_),
+                ..
+            }
+        ));
+
+        let mut committed = process
+            .take_writable_construction_phase_one(&request)
+            .unwrap();
+        committed.placeholder = None;
+        process
+            .commit_writable_construction_phase_one(&request, committed, 8 * 1024, false)
+            .unwrap();
+        assert_eq!(process.fcalls, original_fcalls - 2);
+        assert!(matches!(
+            process
+                .resident_writable_construction
+                .as_ref()
+                .unwrap()
+                .stage,
+            ResidentWritableConstructionStage::PostAppend { .. }
+        ));
+
+        let duplicate = WritableConstructionPhaseOne {
+            leading_append: WritableConstructionLeadingAppend::None,
+            activated_source: None,
+            source_bits: 0,
+            tail_bits: 8,
+            placeholder: None,
+            phase_one_copied_bits: 8 * 1024,
+            finish: WritableConstructionFinishDisposition::FreshOrdinary,
+        };
+        assert_eq!(
+            process.commit_writable_construction_phase_one(&request, duplicate, 8 * 1024, false,),
+            Err(WritableConstructionSettlementFailure::StaleRequest)
+        );
+        assert_eq!(process.fcalls, original_fcalls - 2);
+    }
+
+    /// Checked-zero activated append reconstructs its immutable owner recipe
+    /// after a prepublication import allocation failure. No payload copy,
+    /// writer, destination, IP, or reduction charge appears on either take.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[test]
+    fn activated_checked_zero_import_reject_restores_exact_recipe() {
+        let append = BsConstructSegment::Append {
+            seg: 0,
+            value: Operand::Literal(Box::new(ModuleValue::Nil)),
+            unit: 1,
+            private: false,
+        };
+        let (mut process, request) = writable_phase_one_test_holder(
+            WritableConstructionLeadingAppend::Activated {
+                mode: RegionSetWritableAppendMode::Checked,
+            },
+            vec![append],
+            8,
+            0,
+            0,
+        );
+        let original_ip = process.ip;
+        let original_dst = process.x_regs[0];
+        let original_fcalls = process.fcalls;
+        let rejected = process
+            .take_writable_construction_phase_one(&request)
+            .unwrap();
+        assert_eq!(rejected.tail_bits, 0);
+        assert_eq!(rejected.phase_one_copied_bits, 0);
+        assert_eq!(
+            rejected.finish,
+            WritableConstructionFinishDisposition::CheckedZeroIdentity
+        );
+        assert!(matches!(
+            rejected
+                .activated_source
+                .as_ref()
+                .map(|source| &source.value),
+            Some(ModuleValue::Nil)
+        ));
+        process
+            .restore_writable_construction_phase_one(&request, rejected)
+            .unwrap();
+        let retry = process
+            .take_writable_construction_phase_one(&request)
+            .unwrap();
+        assert_eq!(retry.phase_one_copied_bits, 0);
+        assert!(matches!(
+            retry.activated_source.as_ref().map(|source| &source.value),
+            Some(ModuleValue::Nil)
+        ));
+        assert_eq!(process.ip, original_ip);
+        assert_eq!(process.x_regs[0], original_dst);
+        assert_eq!(process.fcalls, original_fcalls);
+        assert_eq!(
+            process
+                .resident_writable_construction
+                .as_ref()
+                .unwrap()
+                .phase_one_writer,
+            process.nil_word
+        );
+    }
+
+    /// A lower resident append limit rejection becomes the exact reversible
+    /// leading-segment semantic failure after its tail is restored.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[test]
+    fn resident_append_system_limit_records_exact_preappend_cause() {
+        let append = BsConstructSegment::Append {
+            seg: 17,
+            value: Operand::Register(Register::X(0)),
+            unit: 8,
+            private: false,
+        };
+        let (mut process, request) = writable_phase_one_test_holder(
+            WritableConstructionLeadingAppend::Resident {
+                source_root_ordinal: 0,
+                mode: RegionSetWritableAppendMode::Checked,
+            },
+            vec![append],
+            8,
+            8,
+            0,
+        );
+        process
+            .record_writable_append_system_limit(&request)
+            .unwrap();
+        let ResidentWritableConstructionStage::PreAppendFailure { failure } = &process
+            .resident_writable_construction
+            .as_ref()
+            .unwrap()
+            .stage
+        else {
+            panic!("append limit must become a semantic preappend failure")
+        };
+        assert_eq!(failure.segment, 17);
+        assert_eq!(failure.type_atom, "binary");
+        assert_eq!(failure.error_atom, "size");
+        assert!(failure.system_limit);
+        assert!(matches!(
+            failure.offender,
+            ResidentWritableFailureOffender::Operand(0)
+        ));
+    }
+
+    /// A retryable exception allocation clears only the pending exception
+    /// generation. The durable postappend failure retains its writer, dst,
+    /// instruction position, and one-shot reductions until the same EEP-54
+    /// terminal succeeds and retires the holder.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[test]
+    fn writable_postappend_exception_retry_preserves_holder_then_retires_once() {
+        let (mut process, request) = writable_phase_one_test_holder(
+            WritableConstructionLeadingAppend::None,
+            vec![BsConstructSegment::String {
+                seg: 9,
+                bytes: vec![0],
+            }],
+            0,
+            8,
+            0,
+        );
+        let failure = ResidentWritableBuildFailure {
+            segment: 9,
+            type_atom: "float",
+            error_atom: "invalid",
+            offender: ResidentWritableFailureOffender::ResolvedSmall(24),
+            system_limit: false,
+        };
+        let original_ip = process.ip;
+        let original_dst = process.x_regs[0];
+        let original_fcalls = process.fcalls;
+        let original_writer = process
+            .resident_writable_construction
+            .as_ref()
+            .unwrap()
+            .phase_one_writer;
+        process
+            .resident_writable_construction
+            .as_mut()
+            .unwrap()
+            .stage = ResidentWritableConstructionStage::PostAppendFailure { failure };
+
+        let first = process
+            .request_writable_construction_exception_materialization(&request)
+            .unwrap();
+        let InterpError::ResidentExceptionMaterializationRequested { request: first } = first
+        else {
+            panic!("the durable failure must request resident EEP-54 materialization")
+        };
+        process
+            .retry_writable_exception_materialization(first)
+            .unwrap();
+        assert!(process.pending_resident_exception_materialization.is_none());
+        let holder = process.resident_writable_construction.as_ref().unwrap();
+        assert_eq!(holder.phase_one_writer, original_writer);
+        let ResidentWritableConstructionStage::PostAppendFailure {
+            failure: retained_failure,
+        } = &holder.stage
+        else {
+            panic!("retry must retain the durable postappend failure")
+        };
+        assert_eq!(*retained_failure, failure);
+        assert_eq!(process.ip, original_ip);
+        assert_eq!(process.x_regs[0], original_dst);
+        assert_eq!(process.fcalls, original_fcalls);
+
+        let second = process
+            .request_writable_construction_exception_materialization(&request)
+            .unwrap();
+        let InterpError::ResidentExceptionMaterializationRequested { request: second } = second
+        else {
+            panic!("the retry must rebuild only the same resident exception")
+        };
+        let (second, _roots, _plan, metadata) = second.into_term_build_parts();
+        let nil = process.nil_word;
+        let exception =
+            metadata.finish_installed([nil; dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY], nil);
+        process
+            .finish_resident_exception_materialization(second, exception)
+            .unwrap();
+        assert!(process.resident_writable_construction.is_none());
+        assert!(process.exception.is_some());
+        assert_eq!(process.ip, original_ip);
+        assert_eq!(process.x_regs[0], original_dst);
+        assert_eq!(process.fcalls, original_fcalls);
     }
 
     // Valid plural loads are scheduler-owned CodeService operations. The

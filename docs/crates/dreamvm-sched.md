@@ -2036,6 +2036,39 @@ inbox, timer wheel, and startup cleanup mint sealed authorities only after an
 exhaustive owner-shape classification, so a new field cannot bypass the
 inventory through a bare nested borrow.
 
+Writable construction is a staged running transaction within that inventory.
+Its X extent is exactly the instruction's exclusive `live` prefix and its Y
+extent is the interpreter's initialized frame. A separate holder category
+contains deduplicated operand roots, the entry destination even when it lies
+outside `live`, and one unpublished phase-one writer. Local holder ordinals are
+translated through the category range before the lower append installer runs.
+The writer root is published before copied-bit reductions are applied.
+
+Reversible sizing, root scratch, and host allocation may retry with the same
+request and instruction pointer. Deterministic inventory or schema rejection
+is fatal rather than a retry loop. After phase one, the scheduler runs the
+ordered tail walker without yielding. A successful binary put charges its
+copied bits immediately. Failure-label settlement restores the rewritten
+entry destination, retires the writer, and jumps without raising. Success
+finishes the tail, applies fresh or writable disposition, then publishes the
+destination and next instruction.
+
+The no-fail terminal preserves the failed segment and offender in the holder
+while it builds the EEP-54 exception. A transient exception allocation clears
+only that pending exception attempt and parks a distinct exception-only task;
+the append and completed puts are never replayed or charged again. Successful
+exception installation republishes the rewritten destination after any heap
+movement and retires the writer immediately before ordinary unwind. Fatal
+abort performs the same destination restoration before dropping the holder.
+
+Writable initialization is a separate rootless request. It freezes full X and
+initialized Y extents, retries only scratch or host allocation, and publishes
+X0 after the active accumulator is installed. Capacity rejection constructs a
+catchable `system_limit` exception under a dedicated retry purpose. If that
+exception allocation rejects, the scheduler retains the original
+initialization request and retries exception construction without allocating a
+writer or changing X0 or the instruction pointer.
+
 Selected module metadata reflection uses that same running inventory. A
 withdrawn run lease admits the private module-info result holder, imports the
 exact activated Attr and CInf roles when needed, and builds the enclosing

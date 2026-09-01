@@ -12,17 +12,20 @@ compatibility matrix and the relevant crate's current-capability documentation.
 
 OTP pin: **29.0.5**.
 
-> **Two intentional deviations**, both where OTP crashes rather than answering.
+> **Three crash-avoidance deviations**, all where OTP crashes rather than answering.
 > `socket:ioctl(S, sifflags, _, Flags)` with a flag map OTP cannot encode
 > segfaults OTP 29.0.5; DREAM returns the `{error, {invalid, {ioctl_flag, _}}}`
 > that OTP's own encoder built and stays up. `ssl:update_keys/2` on a TLS 1.2 socket: OTP
 > 29.0.5 crashes the caller (no version guard; a gen_statem exit) even though
 > the BIF is documented TLS-1.3-only. DREAM returns a clean
-> `{error, not_supported}` and keeps the connection usable, favouring
-> resilience over bug-for-bug replication of an upstream crash. The deviation
-> is differential-locked
-> (`ssl_update_keys_diff::update_keys_tls12_dream_declines_gracefully_where_otp_crashes`),
-> recorded in `upstream-issues.md`, and reversible pre-1.0. See
+> `{error, not_supported}` and keeps the connection usable. A hand-assembled
+> `bs_init_writable` with a valid OTP-small hint above DREAM's binary limit
+> enters OTP's fatal binary allocator; DREAM raises catchable
+> `error:system_limit` before allocating. These choices favour
+> resilience over bug-for-bug replication of an upstream crash. The strongest
+> safe evidence for each deviation is named below; the fatal huge-allocation
+> case is source-locked rather than executed against OTP. All remain
+> reversible pre-1.0. See
 > [Intentional deviations](#intentional-deviations) below.
 
 ## Taxonomy
@@ -117,7 +120,6 @@ flagged inside a row is tracked in `backlog.md`.
 | A send's four reductions land in the process's own reduction counter, where OTP hides them | `dreamvm-bif-erlang` `SEND_COST`, `dreamvm-sched` `run_loop` reduction fold | OTP charges a send through `ERTS_VBUMP_REDS(p, 4)` in `erl_send` (`bif.c`), which BOTH `!` and `erlang:send/2` reach, and it is not confined to the options-carrying `send/3`. `ERTS_VBUMP_REDS` (`bif.h`) does two things: it subtracts 4 from `p->fcalls`, shortening the slot, and it adds 4 to `erts_proc_sched_data(p)->virtual_reds`. Every reduction *readout* subtracts `virtual_reds` back out: `erts_current_reductions` returns `REDS_IN(c_p) - reds_left - virtual_reds` (`beam_common.c`) and schedule-out folds `actual_reds = context_reds - reds - esdp->virtual_reds` (`erl_process.c`). So the four shorten the slot but are invisible to `process_info(P, reductions)` and `statistics(reductions)`. Measured as marginal reductions per loop iteration at N=1000, `P ! M` and `erlang:send(P, M)` both cost 2.0 on OTP: one for the BIF call, one for the loop's tail call, zero for the send itself. DREAM has no virtual-reductions concept: `SEND_COST = 4` is charged straight into the tally, so the operator form costs 5 and the BIF form 6. | `SEND_COST = 4` is correct as a *budget* charge and must stay; the gap is the missing virtual-reduction split, not the constant. Closing it means a per-slot virtual-reduction accumulator alongside `fcalls` that the `spent` fold in `dreamvm-sched`'s `run_loop` subtracts, mirroring `esdp->virtual_reds`. OTP applies the same split at two other sites, `erl_proc_sig_queue.c`'s signal handling on behalf of another process and `erl_gc.c`'s abandon-heap path; ordinary GC cost is NOT virtual and DREAM's GC charge is already right. Pinned by `send_costs_match_otp_operator_and_bif_forms` in `dreamvm-interp`. |
 | `erlang:iolist_size/1` walks the whole structure without yielding | `dreamvm-bif-erlang` `bif_iolist_size` | The BIF walks the entire iolist and calls `charge_iolist_walk` only *after* it finishes, so the walk is uninterruptible however large the argument. Measured at 48 to 58 seconds inside one BIF call on `binary_SUITE`'s `t_iolist_size_shallow_trapping`. OTP yields every `ERTS_IOLIST_SIZE_YIELDS_COUNT_PER_RED` cells (`erts/emulator/beam/erl_iolist.c`). | A single call monopolises its scheduler for the better part of a minute, which starves every other process on that scheduler and reads downstream as an unrelated timeout. The mechanism to fix it already exists in this repo with two precedents: `NativeOutcome::Yielding`, used by `checksum.rs` and `binary_mod.rs`, so this is a gap with an in-tree pattern rather than a new capability. |
 | Map iteration over a large map is quadratic | `dreamvm-term` map comparison, `imbl` HAMT iteration | With the GC's from-space quadratic fixed, `binary_SUITE`'s `t2b_deterministic` still pins a thread at 100% CPU and 3.29 GB. Profiled with matching symbols on the pinned thread: 77.3% `imbl::nodes::hamt::Iter::next`, 9.6% `compare_fast_path`, 7.6% `tagged::view`, 3.9% `compare_terms_iterative`. That is a HAMT walk with term comparison inside it, on a map of 1,000,000 entries. | Distinct from the GC defect it was hiding behind, and it survives that fix, so it needs its own isolation: the profile names the shape (a walk per comparison) but not yet the call site that drives it. `term_to_binary` on 1,000,000-key maps was separately measured at 1.8 to 13.4 seconds and is bounded, so the encoder is not the quadratic term. |
-| Appending to a binary in a loop is quadratic | `dreamvm-term` binary storage, `dreamvm-interp` bit-syntax append | C BEAM's writable-binary optimisation grows a private over-allocated buffer in place, so repeated `<<Acc/binary, Chunk>>` is amortised constant per append. DREAM copies the whole accumulator TWICE per append. Measured with `app(N, Acc) -> app(N - 1, <<Acc/binary, 0:128>>)`: OTP 29.0.5 is flat at 0 to 1 ms from N = 16,384 through N = 131,072, where DREAM runs 85, 285, 1,126 and 8,132 ms across the same four sizes. | Accumulating a binary in a loop is an everyday Erlang idiom, not a corner case, so the blast radius is far wider than the three `zlib_SUITE` rows that exposed it (those cases time out inside the suite's own `gen_determ_rand_bytes/1`, never reaching a `zlib` call). The compiler flavour is NOT the missing piece, which is what makes the row closable: exporting the accumulator function forces the plain `append` segment and keeping it local yields `bs_init_writable` plus `private_append`, and DREAM runs the two within 20% of each other (81, 277, 1,090, 6,714 ms for `private_append`) because both copy the same two times. `dispatch::binary::init_writable` and `BinaryBuilder::from_vec` both claim O(total) for the hot loop, but the claim dies in the term layer: `tagged::into_owned` renders a `Boxed::Binary` as `ReprOwned::Binary(bytes.as_slice().to_vec())`, and `Term::binary` copies that `Vec` back into a fresh `Arc<[u8]>`, so the O(1) `Vec` move between them is bracketed by two O(accumulator) copies. 96.8% of the run's P-core cycles land on one libc `memcpy` address, and the predicted 16*N^2 = 275 GB copied at N = 131,072 matches the measured wall at ordinary single-threaded memcpy bandwidth. The observable to fix against is `binary:referenced_byte_size/1`, which OTP answers from the writable allocation's `orig_size` (`erts/emulator/beam/erl_bif_binary.c`): a 16,000-byte accumulator reports 18,400 on OTP and 16,000 here, so OTP's over-allocation is already a visible divergence and `BinaryData`'s existing (backing, offset, len) window can carry it without changing the `Arc<[u8]>` payload the B5 binary lease models. |
 | `rand`'s documented plug-in algorithm protocol is unsupported in both directions | `dreamvm-bif-erlang` `rand` intercepts | DREAM's native `rand` publishes a handler map carrying no function fields, and refuses a foreign one. Both halves bite. `rand:shuffle/1,2` matches `#{bits := _, next := _}` and so has no clause against the published map, and `crypto:rand_seed_alg/1,2`, which is literally `rand:seed(rand_seed_alg_s(Alg, Seed))`, raises `badarg` out of `crypto.erl:2318` because the foreign map is declined. | Ten of the sixteen remaining `rand_SUITE` rows are this one item, so it is the cluster's largest remaining piece rather than a tail. It wants a recorded decision before code, because the two ways out differ in kind: publish a complete handler map, or decline the generic entry points so that upstream `rand.erl` runs its own implementation. Separately, `rand:jump/0,1` is unimplemented for the three sixteen-word ring algorithms (`exs1024s`, `exs1024`, `exro928ss`) and raises `badarg`; that was previously mis-recorded as working. |
 | A native-spawn reply never pokes the scheduler, so a parked caller waits for a backstop | `dreamvm-sched` `native_spawn_host.rs`, `dreamvm_mod::spawn_native` | Found by auditing every trap-completion producer for a wake, after one wedge turned out not to be a missing wake at all. The reply is filled by `out_tx.send(reply)` at `native_spawn_host.rs:535`, but `spawn_child_tx` is a bare `mpsc::Sender` with no paired notify, unlike `HostOpSender`. `resume_completed_traps` polls with a noop waker, so the oneshot's own waker is inert too: nothing wakes a parked scheduler when the reply lands. | Latent rather than currently failing, which is exactly why it is worth recording: a missing poke is silent until something happens to be parked at that moment. Fix shape is known: hand `SchedulerNativeSpawner` the scheduler's `socket_delivery_notify` registry **at construction**, because it is built off-slot and `current_or_fallback()` would resolve to the wrong, empty registry. Publishing before finishing is what makes a wake actionable; a poke fired from inside a worker whose result is still pending only makes the scheduler re-park. |
 | Three wake seams the trap-completion audit could not clear | `dreamvm-sched`, `dreamvm-host-runtime` | Recorded so the audit's negative space is not mistaken for a clean bill. (1) `lifecycle::set_net_ticktime`: the host-runtime path answers through `HostOpSender` and pokes, but the `dreamvm_internal` BIF awaits the oneshot from `net_ticktime_state.request` directly, and that filler could not be traced to a poke. (2) `HostOpSender::without_wake_in_domain` deliberately does not poke, with five production call sites in `dreamvm-host-runtime` justified in prose as "a synchronous driver that never parks"; that claim is **unverified**. (3) `dist_inbox_notify` is consumed only by the daemon's idle select, and neither `do_park_until_next_timer` nor `do_park_for_io` arms it. | Everything else in the audit is positively accounted for: the `native_trap` future and blocking arms both poke before the task finishes, the port crate pokes via `data_notify`, `sibling_ack_trap` pokes through `try_route_cross_sched` on both branches, the fiber registry is self-driven, and the io-request traps have no cross-thread producer. Also noted while auditing: a **panicking** producer never reaches `store_and_wake` and resolves through the `Dead` arm only at the next backstop park, which is bounded rather than a hang. |
@@ -238,10 +240,12 @@ Not parity gaps, but durable ownership boundaries:
 ### Intentional deviations: DREAM diverges deliberately
 
 BEAM-compat is the rule; these are the consciously-chosen exceptions where DREAM
-does not match OTP because OTP's behaviour is a bug, not intended semantics. Each
-deviation is documented in code, differential-locked to pin it, and reported
-upstream. Recorded here rather than decided silently: they touch the BEAM-compat
-non-negotiable. None of them changes a result OTP actually returns.
+does not match OTP because OTP's behaviour is a bug, not intended semantics.
+Each deviation is documented in code and carries the strongest safe executable
+or source evidence available for its shape. Reportable upstream defects are
+tracked in `upstream-issues.md`. Recorded here rather than decided silently:
+they touch the BEAM-compat non-negotiable. None of them changes a result OTP
+actually returns.
 
 - Term copying preserves internal sharing. OTP's `copy_struct` unfolds a
   shared graph into a tree, so a term crossing into another process, an ETS
@@ -278,6 +282,18 @@ non-negotiable. None of them changes a result OTP actually returns.
   `ssl_update_keys_diff::update_keys_tls12_dream_declines_gracefully_where_otp_crashes`
   pins it; recorded in `upstream-issues.md`. Reversible pre-1.0 if the
   maintainer prefers strict bug-for-bug.
+
+- A valid OTP-small `bs_init_writable` hint above DREAM's binary limit. OTP
+  29.0.5 passes the value directly to `erts_bin_nrml_alloc`, whose rejection
+  invokes `erts_alloc_enomem` instead of raising a BEAM exception. DREAM checks
+  its 2^45-byte writable-binary limit first and raises catchable
+  `error:system_limit` with the opcode's top frame, leaving X0 and the
+  instruction pointer unchanged until exception installation commits. The
+  real differential deliberately uses bounded hints because asking OTP to
+  allocate tens of terabytes risks killing the child or host. The selected
+  writable source guard pins the capacity classification and exception-only
+  allocation retry; `dream_binary_append_growth_diff` pins bounded hint and
+  OTP-small fallback behavior on both engines.
 
 ### Open work and follow-ons
 

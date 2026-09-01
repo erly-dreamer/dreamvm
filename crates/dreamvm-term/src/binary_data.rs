@@ -16,6 +16,9 @@ pub(crate) const ON_HEAP_BINARY_LIMIT: usize = 64;
 
 type BinaryMatchParts = (BinaryStorage, usize, usize);
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+const LEGACY_WRITER_OFFSET_FLAG: usize = 1 << (usize::BITS - 1);
+
 /// One whole-byte binary value over immutable shared storage.
 #[derive(Clone)]
 pub(crate) struct BinaryData {
@@ -63,6 +66,9 @@ impl BinaryData {
         debug_assert!(byte_len <= backing.len());
         Self {
             backing,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            byte_offset: LEGACY_WRITER_OFFSET_FLAG,
+            #[cfg(feature = "term-heap-kernel-migration")]
             byte_offset: 0,
             byte_len,
         }
@@ -105,7 +111,7 @@ impl BinaryData {
         Some(Self {
             backing: self.backing.clone(),
             byte_offset: self
-                .byte_offset
+                .value_byte_offset()
                 .checked_add(offset)
                 .expect("validated binary subrange offset must not overflow"),
             byte_len: len,
@@ -149,11 +155,11 @@ impl BinaryData {
 
     #[inline]
     pub(crate) fn as_slice(&self) -> &[u8] {
-        let range_end = self
-            .byte_offset
+        let byte_offset = self.value_byte_offset();
+        let range_end = byte_offset
             .checked_add(self.byte_len)
             .expect("binary window invariant must not overflow");
-        &self.backing.as_slice()[self.byte_offset..range_end]
+        &self.backing.as_slice()[byte_offset..range_end]
     }
 
     #[inline]
@@ -173,7 +179,35 @@ impl BinaryData {
 
     #[inline]
     pub(crate) fn match_parts(&self) -> BinaryMatchParts {
-        (self.backing.clone(), self.byte_offset, self.byte_len)
+        (
+            self.backing.clone(),
+            self.value_byte_offset(),
+            self.byte_len,
+        )
+    }
+
+    /// Whether this value is the cloneable wrapper for one raw current writer.
+    ///
+    /// Derived sub-binaries deliberately clear this qualification even for a
+    /// full-range window. OTP represents them as volatile `ErlSubBits`: they
+    /// retain the BinRef cohort for reads and diagnostics but never inherit
+    /// append authority from the source `ProcBin`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[inline]
+    pub(crate) fn is_legacy_writer_qualified(&self) -> bool {
+        self.byte_offset & LEGACY_WRITER_OFFSET_FLAG != 0
+    }
+
+    #[inline]
+    fn value_byte_offset(&self) -> usize {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            self.byte_offset & !LEGACY_WRITER_OFFSET_FLAG
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.byte_offset
+        }
     }
 
     #[inline]

@@ -17,6 +17,7 @@ use dreamvm_interp::{
     ResidentReceiveRemovalRequest, ResidentStatelessBifRequest, SelectValMaterializationRequest,
     SelectedCallTraceEmissionRequest, SelectedSendRequest, SelectedTracePatternSourceRequest,
     TupleElementProjectionRequest, UpdateRecordMaterializationRequest,
+    WritableConstructionSettlementRequest, WritableInitializationRequest,
 };
 use dreamvm_interp::{ProcessImpl, SchedulingPolicy};
 use dreamvm_term::Pid;
@@ -46,6 +47,9 @@ pub(crate) enum PendingResidentMaterialization {
     PutRecord(PutRecordMaterializationRequest),
     ModuleInfo(ModuleInfoMaterializationRequest),
     StatelessBif(ResidentStatelessBifRequest),
+    WritableConstruction(WritableConstructionSettlementRequest),
+    WritableConstructionException(WritableConstructionSettlementRequest),
+    WritableInitialization(WritableInitializationRequest),
     DistSpawn(PendingResidentDistSpawn),
     TracePatternSource(SelectedTracePatternSourceRequest),
     CallTrace(SelectedCallTraceEmissionRequest),

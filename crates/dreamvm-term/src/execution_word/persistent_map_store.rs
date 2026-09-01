@@ -38,6 +38,8 @@ use crate::otp_hamt::{
     PreplannedRow, ValueIdentity,
 };
 use crate::vm_identity::ValidatedLocalIdentityPayload;
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::{BinaryBuilder, BuildError, BuildFlags, ValueFail};
 use crate::{FunKind, ResourceRef};
 
 use super::fragment_lifecycle::{
@@ -56,8 +58,8 @@ use super::structural_fragment::{
 };
 use super::{
     DecodedFragmentStorageWord, FragmentObjectShape, FragmentStorageWord, FragmentStorageWordError,
-    LexicalFconvF64, LexicalFunctionArityArgument, LexicalTermClass, ObjectKind, SMALL_MAX,
-    SMALL_MIN, UniqueFragmentIdentity,
+    LexicalFconvF64, LexicalFunctionArityArgument, LexicalTermClass, ObjectKind, OtpUtfSizingRole,
+    SMALL_MAX, SMALL_MIN, UniqueFragmentIdentity,
 };
 
 mod semantic_kernel;
@@ -1853,6 +1855,143 @@ impl SemanticBinary<'_> {
     }
 }
 
+/// Copy one qualified semantic binary into exact MSB-first host bytes.
+///
+/// Binary construction uses this only before an irreversible writable append.
+/// The allocation is therefore retryable, while the resulting typed bytes can
+/// survive the later stopped transaction without retaining a storage borrow.
+pub(super) fn copy_semantic_binary(
+    binary: SemanticBinary<'_>,
+) -> Result<(Vec<u8>, u64), PersistentMapRejection> {
+    let bit_len = binary.bit_len();
+    let byte_len =
+        usize::try_from(bit_len.div_ceil(8)).map_err(|_| PersistentMapRejection::Storage {
+            stage: "binary-construction semantic extent",
+        })?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(byte_len)
+        .map_err(|_| PersistentMapRejection::Storage {
+            stage: "binary-construction semantic bytes",
+        })?;
+    bytes.resize(byte_len, 0);
+    let mut start = 0_u64;
+    while start < bit_len {
+        let (chunk, width) = binary
+            .chunk_bits(start)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        for offset in 0..u64::from(width) {
+            let absolute = start
+                .checked_add(offset)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let index = usize::try_from(absolute / 8)
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+            let shift = 7 - (absolute % 8);
+            let bit = ((chunk >> (63 - offset)) & 1) as u8;
+            bytes[index] |= bit << shift;
+        }
+        start = start
+            .checked_add(u64::from(width))
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+    }
+    Ok((bytes, bit_len))
+}
+
+/// Project only the exact bit extent of one semantic binary.
+///
+/// Writable construction uses this during its sizing pass. No payload byte,
+/// owner capability, or storage coordinate crosses the projection boundary.
+pub(super) fn lexical_binary_bit_len<Source>(
+    source: &Source,
+) -> Result<Option<u64>, PersistentMapRejection>
+where
+    Source: ExactMapKeySemanticSource,
+{
+    Ok(match source.root_value()? {
+        SemanticValue::Scalar(SemanticScalar::Binary(binary)) => Some(binary.bit_len()),
+        _ => None,
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(super) fn lexical_push_binary<Source>(
+    source: &Source,
+    builder: &mut BinaryBuilder,
+    size_bits: Option<usize>,
+    unit: u32,
+) -> Result<Result<u64, BuildError>, PersistentMapRejection>
+where
+    Source: ExactMapKeySemanticSource,
+{
+    let SemanticValue::Scalar(SemanticScalar::Binary(binary)) = source.root_value()? else {
+        return Ok(Err(BuildError::Badarg(ValueFail::Type)));
+    };
+    Ok(
+        builder.push_selected_semantic_bitstring(binary.bit_len(), size_bits, unit, |start| {
+            binary.chunk_bits(start)
+        }),
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(super) fn lexical_push_integer<Source>(
+    source: &Source,
+    builder: &mut BinaryBuilder,
+    num_bits: usize,
+    flags: BuildFlags,
+) -> Result<Result<(), BuildError>, PersistentMapRejection>
+where
+    Source: ExactMapKeySemanticSource,
+{
+    Ok(match source.root_value()? {
+        SemanticValue::Scalar(SemanticScalar::Small(value)) => builder.push_selected_integer_limbs(
+            Some(value.value()),
+            value.value() < 0,
+            0,
+            |_| None,
+            num_bits,
+            flags,
+        ),
+        SemanticValue::Scalar(SemanticScalar::BigInt(value)) => builder
+            .push_selected_integer_limbs(
+                None,
+                value.negative(),
+                value.limb_count(),
+                |index| value.limb(index),
+                num_bits,
+                flags,
+            ),
+        _ => Err(BuildError::Badarg(ValueFail::Type)),
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(super) fn lexical_push_float<Source>(
+    source: &Source,
+    builder: &mut BinaryBuilder,
+    num_bits: usize,
+    flags: BuildFlags,
+) -> Result<Result<(), BuildError>, PersistentMapRejection>
+where
+    Source: ExactMapKeySemanticSource,
+{
+    if !matches!(num_bits, 16 | 32 | 64) {
+        return Ok(Err(BuildError::Badarg(ValueFail::Invalid)));
+    }
+    let value = match source.root_value()? {
+        SemanticValue::Scalar(SemanticScalar::Small(value)) => value.value() as f64,
+        SemanticValue::Scalar(SemanticScalar::BigInt(value)) => {
+            let Some(value) = value.to_f64() else {
+                return Ok(Err(BuildError::Badarg(ValueFail::NoFloat)));
+            };
+            value
+        }
+        SemanticValue::Scalar(SemanticScalar::Float(value)) => f64::from_bits(value.0),
+        _ => return Ok(Err(BuildError::Badarg(ValueFail::Type))),
+    };
+    Ok(builder.push_selected_float_value(value, num_bits, flags))
+}
+
 fn compare_binary_bits(left: SemanticBinary<'_>, right: SemanticBinary<'_>) -> Ordering {
     let shared = left.bit_len().min(right.bit_len());
     let mut start = 0_u64;
@@ -2333,6 +2472,46 @@ where
                 LexicalTermClass::Map { pairs: pair_count }
             }
         },
+    })
+}
+
+pub(super) fn lexical_otp_utf_sizing_role<Source>(
+    source: &Source,
+) -> Result<OtpUtfSizingRole, PersistentMapRejection>
+where
+    Source: ExactMapKeySemanticSource,
+{
+    let scalar = match source.root_value()? {
+        SemanticValue::Scalar(scalar) => scalar,
+        SemanticValue::Object(_) => return Ok(OtpUtfSizingRole::High),
+    };
+    Ok(match scalar {
+        SemanticScalar::Small(value) => OtpUtfSizingRole::Small(value.value()),
+        SemanticScalar::Atom(name) => OtpUtfSizingRole::Atom(
+            Atom::from_utf8(name.as_bytes())
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,
+        ),
+        SemanticScalar::Nil => OtpUtfSizingRole::Nil,
+        SemanticScalar::LocalIdentity(identity) => match identity {
+            SemanticLocalIdentity::Pid { id, serial } => {
+                OtpUtfSizingRole::InternalPid { id, serial }
+            }
+            SemanticLocalIdentity::Port { id } => OtpUtfSizingRole::InternalPort { id },
+            SemanticLocalIdentity::Ref { .. } => OtpUtfSizingRole::High,
+        },
+        SemanticScalar::CanonicalIdentity(identity) if identity.internal => match identity.value {
+            SemanticLocalIdentity::Pid { id, serial } => {
+                OtpUtfSizingRole::InternalPid { id, serial }
+            }
+            SemanticLocalIdentity::Port { id } => OtpUtfSizingRole::InternalPort { id },
+            SemanticLocalIdentity::Ref { .. } => OtpUtfSizingRole::High,
+        },
+        SemanticScalar::BigInt(_)
+        | SemanticScalar::Float(_)
+        | SemanticScalar::ExternalIdentity(_)
+        | SemanticScalar::CanonicalIdentity(_)
+        | SemanticScalar::Resource(_)
+        | SemanticScalar::Binary(_) => OtpUtfSizingRole::High,
     })
 }
 

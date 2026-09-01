@@ -913,6 +913,35 @@ restore the original cursor and branch to the instruction's fail label; they do
 not leave a partially consumed context. Size overflow and malformed operands
 must retain OTP's `badarg` versus `system_limit` distinction.
 
+Selected `bs_init_writable` and `bs_create_bin` hand the scheduler move-only
+settlement requests instead of adapting resident words back to `Term`.
+`bs_create_bin` snapshots the instruction's exact `live` X prefix, the full
+initialized Y frame, every distinct operand coordinate, and the entry
+destination. Its reversible sizing pass validates every size before append
+qualification and reserves the complete tail without reading later put
+values. Phase one then installs the unpublished writer and charges append-copy
+reductions. Ordered phase-two callbacks validate and write each put directly
+into that reserved tail without allocation; every successful binary put is
+charged before the next segment.
+
+A later put failure keeps the committed append effects but leaves the
+destination and instruction pointer unchanged. A failure label restores the
+rewritten destination snapshot and branches without constructing an
+exception. The no-fail form retains the exact resident root, activated
+literal, or resolved scalar offender for EEP-54 materialization. Allocation
+retry rebuilds only that exception and never replays phase one or a successful
+put. Checked zero append still walks all zero-sized validators and returns the
+exact source; private zero follows the writable lifecycle. A construction with
+no append finalizes as an ordinary exact-extent binary, not a continuing
+writable accumulator.
+
+Selected `bs_init_writable` carries no term roots. It freezes the running root
+extents and publishes X0 plus the next instruction only after its writable
+allocation commits. Host allocation retries at the same instruction. A hint
+outside the nonnegative OTP-small range falls back to 1024 bytes, while a hint
+above DREAM's binary limit enters the catchable `system_limit` exception path
+without allocating a writer.
+
 Native-record construction is also shared with the JIT. `classify_record_id`,
 `build_created_record`, and `build_updated_record` operate on already-resolved
 definitions or instances. Module visibility and definition lookup stay with the

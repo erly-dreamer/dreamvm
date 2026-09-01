@@ -7,10 +7,16 @@ use std::sync::Arc;
 
 use erly_etf::{BigInt as EtfBigInt, NativeRecord, NewFun, Sign as EtfSign, Term as EtfTerm};
 use erly_symbols::Atom;
+use num_bigint::{BigInt as NumBigInt, Sign as NumBigIntSign};
 
 use crate::binary_storage::BinaryStorage;
 use crate::vm_identity::IdentityClassificationError;
-use crate::{AtomIndex, Pid, Port, Ref, VmIdentityDomain, atom_registry};
+use crate::{
+    AtomIndex, OtpUtfSizingRole, OwnedBitstringBytes, Pid, Port, Ref, RegionSetNumber,
+    VmIdentityDomain, atom_registry,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::{BinaryBuilder, BuildError, BuildFlags};
 
 use super::super::fragment_lifecycle::{
     ModuleLiteralImportPreparationRejection, ModuleLiteralManifestEntry,
@@ -21,9 +27,13 @@ use super::super::persistent_map_store::{
     CanonicalSmall, ExactMapKeySemanticSource, ModuleLiteralMapRepresentation,
     PersistentMapRejection, PersistentMapStore, PersistentSemanticForest,
     PersistentSemanticForestRoot, PreparedSemanticObject, SemanticObjectHeader, SemanticScalar,
-    SemanticValue, lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64,
-    lexical_function_arity_argument, lexical_is_tagged_tuple, lexical_term_class,
-    prepare_module_literal_fragment_map_schedule,
+    SemanticValue, copy_semantic_binary, lexical_binary_bit_len, lexical_callable_arity,
+    lexical_exact_f64, lexical_fconv_f64, lexical_function_arity_argument, lexical_is_tagged_tuple,
+    lexical_otp_utf_sizing_role, lexical_term_class, prepare_module_literal_fragment_map_schedule,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+use super::super::persistent_map_store::{
+    lexical_push_binary, lexical_push_float, lexical_push_integer,
 };
 use super::super::{
     BINARY_WINDOW_INLINE, BINARY_WINDOW_LEASED, ExecutionWordError, FragmentBigIntSign,
@@ -513,6 +523,13 @@ impl ActivatedModuleLiteralTermRef<'_> {
         lexical_term_class(self).map_err(map_semantic_projection_rejection)
     }
 
+    /// Project the exact OTP lexical role used by UTF construction sizing.
+    pub fn otp_utf_sizing_role(
+        &self,
+    ) -> Result<OtpUtfSizingRole, RegionSetTermProjectionRejection> {
+        lexical_otp_utf_sizing_role(self).map_err(map_semantic_projection_rejection)
+    }
+
     /// Test one tuple's exact arity and leading canonical atom.
     pub fn is_tagged_tuple(
         &self,
@@ -556,6 +573,122 @@ impl ActivatedModuleLiteralTermRef<'_> {
                 _ => None,
             },
         )
+    }
+
+    /// Project one activated numeric literal into host-owned scalar state.
+    ///
+    /// Binary construction performs this fallible allocation before a leading
+    /// writable append becomes observable. The owned result retains no module
+    /// storage coordinate or activation borrow.
+    pub fn as_number(&self) -> Result<Option<RegionSetNumber>, RegionSetTermProjectionRejection> {
+        let value = self
+            .root_value()
+            .map_err(map_semantic_projection_rejection)?;
+        Ok(match value {
+            SemanticValue::Scalar(SemanticScalar::Small(value)) => {
+                Some(RegionSetNumber::Small(value.value()))
+            }
+            SemanticValue::Scalar(SemanticScalar::Float(value)) => {
+                Some(RegionSetNumber::Float(f64::from_bits(value.0)))
+            }
+            SemanticValue::Scalar(SemanticScalar::BigInt(value)) => {
+                let digit_count = value
+                    .limb_count()
+                    .checked_mul(2)
+                    .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+                let mut digits = Vec::new();
+                digits
+                    .try_reserve_exact(digit_count)
+                    .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                for index in 0..value.limb_count() {
+                    let limb = value
+                        .limb(index)
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    digits.push(limb as u32);
+                    digits.push((limb >> 32) as u32);
+                }
+                while digits.last() == Some(&0) {
+                    digits.pop();
+                }
+                let sign = if value.negative() {
+                    NumBigIntSign::Minus
+                } else {
+                    NumBigIntSign::Plus
+                };
+                Some(RegionSetNumber::BigInt(NumBigInt::from_slice(
+                    sign, &digits,
+                )))
+            }
+            SemanticValue::Scalar(
+                SemanticScalar::Atom(_)
+                | SemanticScalar::LocalIdentity(_)
+                | SemanticScalar::ExternalIdentity(_)
+                | SemanticScalar::CanonicalIdentity(_)
+                | SemanticScalar::Resource(_)
+                | SemanticScalar::Binary(_)
+                | SemanticScalar::Nil,
+            )
+            | SemanticValue::Object(_) => None,
+        })
+    }
+
+    /// Copy one activated binary or bitstring for binary construction.
+    pub fn owned_bitstring_bytes(
+        &self,
+    ) -> Result<Option<OwnedBitstringBytes>, RegionSetTermProjectionRejection> {
+        let SemanticValue::Scalar(SemanticScalar::Binary(binary)) = self
+            .root_value()
+            .map_err(map_semantic_projection_rejection)?
+        else {
+            return Ok(None);
+        };
+        let (bytes, bit_len) =
+            copy_semantic_binary(binary).map_err(map_semantic_projection_rejection)?;
+        OwnedBitstringBytes::try_from_vec(bytes, bit_len)
+            .map(Some)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
+    }
+
+    /// Return the exact bit extent of one activated binary or bitstring.
+    ///
+    /// The immutable literal owner remains private and no payload bytes are
+    /// copied during writable-construction sizing.
+    pub fn bitstring_bit_len(&self) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
+        lexical_binary_bit_len(self).map_err(map_semantic_projection_rejection)
+    }
+
+    /// Stream one activated literal bitstring prefix into reserved tail bytes.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn push_bitstring_into(
+        &self,
+        builder: &mut BinaryBuilder,
+        size_bits: Option<usize>,
+        unit: u32,
+    ) -> Result<Result<u64, BuildError>, RegionSetTermProjectionRejection> {
+        lexical_push_binary(self, builder, size_bits, unit)
+            .map_err(map_semantic_projection_rejection)
+    }
+
+    /// Stream one activated literal integer into reserved tail bytes.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn push_integer_into(
+        &self,
+        builder: &mut BinaryBuilder,
+        bits: usize,
+        flags: BuildFlags,
+    ) -> Result<Result<(), BuildError>, RegionSetTermProjectionRejection> {
+        lexical_push_integer(self, builder, bits, flags).map_err(map_semantic_projection_rejection)
+    }
+
+    /// Stream one activated literal number as a float into reserved tail bytes.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn push_float_into(
+        &self,
+        builder: &mut BinaryBuilder,
+        bits: usize,
+        flags: BuildFlags,
+    ) -> Result<Result<(), BuildError>, RegionSetTermProjectionRejection> {
+        lexical_push_float(self, builder, bits, flags).map_err(map_semantic_projection_rejection)
     }
 
     /// Compare one atom with a borrowed canonical spelling.

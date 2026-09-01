@@ -59,6 +59,18 @@ pub enum LexicalTermClass {
     Binary { bit_len: u64 },
 }
 
+/// OTP lexical role used only by the `bs_create_bin` UTF sizing pass.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OtpUtfSizingRole {
+    Small(i64),
+    Atom(erly_symbols::Atom),
+    Nil,
+    InternalPid { id: u32, serial: u32 },
+    InternalPort { id: u64 },
+    High,
+}
+
 /// Allocation-free result of the BEAM numeric to floating-point projection.
 ///
 /// The badarith arm is semantic, not a storage rejection. It lets a lexical
@@ -130,8 +142,8 @@ pub use region_set::{
     PreparedOwnedTermTermBuild, PreparedTermBuild, PreparedTermBuildPlan,
     RecoverableOwnedTermTermBuildPreparationFailure, RecoverablePreparedOwnedTermTermBuild,
     RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection,
-    RegionSetCollectionCommit, RegionSetCollectionKind, RegionSetCollectionRejection,
-    RegionSetCollectionReport, RegionSetDetachedMailboxCohort,
+    RegionSetBinarySizeInteger, RegionSetCollectionCommit, RegionSetCollectionKind,
+    RegionSetCollectionRejection, RegionSetCollectionReport, RegionSetDetachedMailboxCohort,
     RegionSetDetachedMailboxInstallCommit, RegionSetDetachedMessageCommit,
     RegionSetDetachedTermDetachRejection, RegionSetDetachedTermInstallCommit,
     RegionSetFragmentDetachCommit, RegionSetFragmentDetachRejection, RegionSetFragmentDetachReport,
@@ -151,6 +163,10 @@ pub use region_set::{
     RegionSetTermWalkEvent, RegionSetTermWalkVisit, TermBuildAtomResolver,
     TermBuildPlanPreparationRejection, TermBuildRoot, TermBuildRootCohort, TermBuildRootMap,
     TermBuildRootMapRejection, TermBuilder,
+};
+pub use region_set::{
+    RegionSetWritableAppendCommit, RegionSetWritableAppendFailure, RegionSetWritableAppendMode,
+    RegionSetWritableAppendRejection, RegionSetWritableTailFinishRejection,
 };
 pub use structural_fragment::{
     FragmentBackingRejection, FragmentBackingV1, FragmentBigIntSign,
@@ -177,6 +193,7 @@ const WORD_BYTES: u64 = 8;
 pub(super) const BINARY_WINDOW_INLINE: u64 = 0x4249_4e41_5259_0001;
 pub(super) const BINARY_WINDOW_LEASED: u64 = 0x4249_4e41_5259_0002;
 pub(super) const BINARY_WINDOW_ALIAS: u64 = 0x4249_4e41_5259_0003;
+pub(super) const BINARY_WINDOW_ACTIVE_WRITABLE: u64 = 0x4249_4e41_5259_0004;
 
 const SPECIAL_NIL: u64 = 0;
 const SPECIAL_NON_VALUE: u64 = 1;

@@ -908,6 +908,36 @@ implementer, and include the audit question, mechanism, mitigation, and test.
 
 ## Probing a binary accumulator through a fun
 
+### UTF-8 sizing differs between OTP's JIT and emulator loops
+
+- **Audit:** when a binary-construction differential puts an invalid UTF value
+  after a leading append, does the reference engine use the ordinary JIT, and
+  does the test pin whether the append happened before the error? Disassembling
+  the BEAM is necessary: a source expression can otherwise be prevalidated or
+  lowered to another instruction and make the capacity observation
+  meaningless.
+- **What bit us:** the pinned OTP 29 x86 JIT validates a UTF-8 operand while it
+  sizes `bs_create_bin`. A non-small value, surrogate, negative integer, or
+  codepoint above `16#10ffff` jumps to the error path before the leading append
+  retires or grows its writable source
+  (`erts/emulator/beam/jit/x86/instr_bs.cpp`, `size utf8`). The emulator loop
+  instead compares the unsigned raw `Eterm`, deliberately computes a nonsense
+  width for an invalid operand, performs the append, and rejects the value in
+  the put pass (`erts/emulator/beam/emu/bs_instrs.tab`, `BSC_UTF8`). UTF-16
+  retains that raw-word sizing behavior in both paths. A probe containing a
+  leading append, a fixed pad, and an invalid UTF segment therefore leaves the
+  source capacity unchanged for UTF-8 under the JIT, while UTF-16 can expose a
+  two-byte or four-byte growth bucket before raising `badarg`.
+- **Mitigation:** pin the runtime actually shipped by the supported OTP. The
+  binary-append differential disassembles its probe and requires genuine
+  leading-append `bs_create_bin` functions before comparing capacity. It
+  asserts pre-append rejection for invalid UTF-8 and raw-word phase-one effects
+  for invalid UTF-16 under explicit process and port table limits. Do not infer
+  one UTF instruction's ordering from another, and do not inspect DREAM's raw
+  tag bits to emulate OTP sizing.
+- **Test:** `dream_binary_append_growth_diff` carries the structural opcode
+  check, the invalid UTF matrix, and the pinned capacity verdicts.
+
 ### A binary-accumulator function reached via a fun stalls `erl -eval`
 
 - **Audit:** when a differential probe measures a

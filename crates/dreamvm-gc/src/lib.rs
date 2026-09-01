@@ -137,10 +137,9 @@ pub use heap::{
     ProcessDetachedTermDetachFailure, ProcessOwnedTermCohortDetachFailure,
     ProcessOwnedTermDetachFailure, ProcessOwnedTermFanoutDetachFailure,
     ProcessOwnedTupleElementDetachFailure, ProcessRecoverableOwnedTermBuildFailure,
-    ProcessRecoverableOwnedTermInstallFailure,
-    ProcessRegionCollectionFailure, ProcessRegionFragmentInstallCommit,
-    ProcessRegionFragmentInstallPreparationFailure, ProcessRegionFragmentInstaller,
-    ProcessRegionModuleLiteralBatchInstallCommit,
+    ProcessRecoverableOwnedTermInstallFailure, ProcessRegionCollectionFailure,
+    ProcessRegionFragmentInstallCommit, ProcessRegionFragmentInstallPreparationFailure,
+    ProcessRegionFragmentInstaller, ProcessRegionModuleLiteralBatchInstallCommit,
     ProcessRegionModuleLiteralBatchInstallPreparationFailure,
     ProcessRegionModuleLiteralBatchInstaller, ProcessRegionModuleLiteralTermBuildCommit,
     ProcessRegionModuleLiteralTermBuildInstaller,
@@ -153,9 +152,11 @@ pub use heap::{
     ProcessRegionOwnedTermTermBuildPreparationFailure, ProcessRegionPersistentMapPairFailure,
     ProcessRegionPersistentMapSnapshotStep, ProcessRegionRecoverableOwnedTermTermBuildInstaller,
     ProcessRegionRootAdmission, ProcessRegionTermBuildCommit,
-    ProcessRegionTermBuildPreparationFailure, ProcessRegionTermBuilder, ProcessTermScope,
-    RegionSetGcCommit, ReplacementOwnerExitFanoutFailure, ReplacementOwnerExitFanoutRejection,
-    fanout_replacement_owner_exit_reason,
+    ProcessRegionTermBuildPreparationFailure, ProcessRegionTermBuilder,
+    ProcessRegionWritableAppendCommit, ProcessRegionWritableAppendFailure,
+    ProcessRegionWritableAppendInstaller, ProcessRegionWritableAppendPreparationFailure,
+    ProcessTermScope, RegionSetGcCommit, ReplacementOwnerExitFanoutFailure,
+    ReplacementOwnerExitFanoutRejection, fanout_replacement_owner_exit_reason,
 };
 
 /// Restores process-arena and allocation-pressure thread-local state on drop.

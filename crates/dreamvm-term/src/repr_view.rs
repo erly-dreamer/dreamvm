@@ -425,6 +425,24 @@ impl Term {
             push_heap_word_children(term, &mut pending);
         }
     }
+
+    /// Retire every raw writable leaf before this value crosses an owner.
+    ///
+    /// OTP's `copy_struct` pins recursively, including binaries nested under
+    /// tuple, list, map, fun, and native-record containers. The ordinary raw
+    /// representation clones those containers structurally, so the pin walk
+    /// must cover the same transitive closure before any clone becomes
+    /// externally visible.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub(crate) fn pin_legacy_writables_for_escape(&self) {
+        let mut pending = SmallVec::<[&Term; 8]>::new();
+        pending.push(self);
+
+        while let Some(term) = pending.pop() {
+            term.pin_legacy_writable_leaf_for_escape();
+            push_heap_word_children(term, &mut pending);
+        }
+    }
 }
 
 /// Add every structural child of `term` to the flat-size worklist.
