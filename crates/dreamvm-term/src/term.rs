@@ -2897,6 +2897,19 @@ impl Term {
     fn cmp_with_exact(&self, other: &Self, exact: bool) -> Ordering {
         compare_terms_iterative(self, other, exact)
     }
+
+    /// Compare two literal map keys in OTP loader order.
+    ///
+    /// This is a purpose-only projection for the BEAM loader's
+    /// `map_key_sort` transform. Two root atoms compare by their runtime atom
+    /// registry indices. Every other root uses OTP exact ordering, including
+    /// the physical key-tuple and value-array comparison leaked by nested flat
+    /// maps. General [`Ord`] and user-visible map enumeration deliberately do
+    /// not use this storage-sensitive order.
+    #[doc(hidden)]
+    pub fn cmp_otp_loader_map_key(&self, other: &Self) -> Ordering {
+        compare_otp_loader_map_key(self, other)
+    }
 }
 
 /// A HAMT's associations in ascending key term order, the order BEAM both
@@ -3443,6 +3456,631 @@ fn compare_terms_iterative(left: &Term, right: &Term, exact: bool) -> Ordering {
     }
 
     Ordering::Equal
+}
+
+/// One map's pairs plus its virtual OTP loader order.
+///
+/// DREAM keeps flat maps in user-visible term order. OTP keeps the physical
+/// key tuple in `erts_cmp_flatmap_keys` order instead. The loader comparator
+/// derives that physical schedule without changing either map.
+struct OtpLoaderMapPairs<'a> {
+    pairs: Box<[(&'a Term, &'a Term)]>,
+    order: Box<[usize]>,
+    scratch: Box<[usize]>,
+    sort: OtpLoaderMapPairSort,
+}
+
+#[derive(Clone, Copy)]
+enum OtpLoaderMapPairSort {
+    FlatPhysical,
+    HamtMinimumKey,
+}
+
+impl<'a> OtpLoaderMapPairs<'a> {
+    fn new(term: &'a Term) -> Self {
+        let (pairs, sort): (Box<[(&'a Term, &'a Term)]>, OtpLoaderMapPairSort) = match term.view() {
+            ReprView::Map(map) => (
+                map.as_slice()
+                    .iter()
+                    .map(|(key, value)| (key, value))
+                    .collect(),
+                OtpLoaderMapPairSort::FlatPhysical,
+            ),
+            ReprView::HamtMap(map) => (map.iter().collect(), OtpLoaderMapPairSort::HamtMinimumKey),
+            _ => unreachable!("map pair schedule requires a map"),
+        };
+        let order = (0..pairs.len()).collect::<Vec<_>>().into_boxed_slice();
+        let scratch = vec![0; pairs.len()].into_boxed_slice();
+        Self {
+            pairs,
+            order,
+            scratch,
+            sort,
+        }
+    }
+
+    fn key(&self, position: usize) -> &'a Term {
+        self.pairs[self.order[position]].0
+    }
+
+    fn value(&self, position: usize) -> &'a Term {
+        self.pairs[self.order[position]].1
+    }
+}
+
+struct OtpLoaderMapCompare<'a> {
+    left: OtpLoaderMapPairs<'a>,
+    right: OtpLoaderMapPairs<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum OtpLoaderMapSide {
+    Left,
+    Right,
+}
+
+/// One suspended operation in the storage-sensitive loader comparator.
+///
+/// Map schedule derivation is part of this explicit stack. A nested map key
+/// therefore adds work items rather than another Rust call frame.
+enum OtpLoaderCompareTask<'a> {
+    LoaderKey(&'a Term, &'a Term),
+    Exact(&'a Term, &'a Term),
+    Elements {
+        left: &'a [Term],
+        right: &'a [Term],
+        index: usize,
+    },
+    ElementsAfter {
+        left: &'a [Term],
+        right: &'a [Term],
+        index: usize,
+    },
+    ConsAfterHead {
+        left_tail: &'a Term,
+        right_tail: &'a Term,
+    },
+    RecordKeys {
+        left: &'a [(AtomIndex, Term)],
+        right: &'a [(AtomIndex, Term)],
+        index: usize,
+    },
+    RecordValues {
+        left: &'a [(AtomIndex, Term)],
+        right: &'a [(AtomIndex, Term)],
+        index: usize,
+    },
+    RecordValueAfter {
+        left: &'a [(AtomIndex, Term)],
+        right: &'a [(AtomIndex, Term)],
+        index: usize,
+    },
+    MapSchedule {
+        map: Box<OtpLoaderMapCompare<'a>>,
+        side: OtpLoaderMapSide,
+    },
+    MapSort {
+        map: Box<OtpLoaderMapCompare<'a>>,
+        side: OtpLoaderMapSide,
+        next: usize,
+        position: usize,
+    },
+    MapMergePass {
+        map: Box<OtpLoaderMapCompare<'a>>,
+        side: OtpLoaderMapSide,
+        width: usize,
+        start: usize,
+    },
+    MapMerge {
+        map: Box<OtpLoaderMapCompare<'a>>,
+        side: OtpLoaderMapSide,
+        width: usize,
+        start: usize,
+        middle: usize,
+        end: usize,
+        left: usize,
+        right: usize,
+        output: usize,
+    },
+    MapMergeAfter {
+        map: Box<OtpLoaderMapCompare<'a>>,
+        side: OtpLoaderMapSide,
+        width: usize,
+        start: usize,
+        middle: usize,
+        end: usize,
+        left: usize,
+        right: usize,
+        output: usize,
+    },
+    MapSortAfter {
+        map: Box<OtpLoaderMapCompare<'a>>,
+        side: OtpLoaderMapSide,
+        next: usize,
+        position: usize,
+    },
+    MapKeys {
+        map: Box<OtpLoaderMapCompare<'a>>,
+        index: usize,
+    },
+    MapKeyAfter {
+        map: Box<OtpLoaderMapCompare<'a>>,
+        index: usize,
+    },
+    MapValues {
+        map: Box<OtpLoaderMapCompare<'a>>,
+        index: usize,
+    },
+    MapValueAfter {
+        map: Box<OtpLoaderMapCompare<'a>>,
+        index: usize,
+    },
+}
+
+fn compare_otp_loader_map_key(left: &Term, right: &Term) -> Ordering {
+    compare_otp_loader_terms(OtpLoaderCompareTask::LoaderKey(left, right))
+}
+
+fn compare_otp_loader_terms<'a>(initial: OtpLoaderCompareTask<'a>) -> Ordering {
+    let mut pending = SmallVec::<[OtpLoaderCompareTask<'a>; 8]>::new();
+    pending.push(initial);
+    let mut result = Ordering::Equal;
+
+    while let Some(task) = pending.pop() {
+        match task {
+            OtpLoaderCompareTask::LoaderKey(left, right) => match (left.view(), right.view()) {
+                (ReprView::Atom(left), ReprView::Atom(right)) => {
+                    result = left.index().cmp(&right.index());
+                }
+                _ => pending.push(OtpLoaderCompareTask::Exact(left, right)),
+            },
+            OtpLoaderCompareTask::Exact(left, right) => {
+                if left.has_same_tagged_word(right) {
+                    result = Ordering::Equal;
+                    continue;
+                }
+                match (left.view(), right.view()) {
+                    (ReprView::Tuple(left), ReprView::Tuple(right)) => {
+                        result = left.len().cmp(&right.len());
+                        if result == Ordering::Equal {
+                            pending.push(OtpLoaderCompareTask::Elements {
+                                left,
+                                right,
+                                index: 0,
+                            });
+                        }
+                    }
+                    (
+                        ReprView::Cons(left_head, left_tail),
+                        ReprView::Cons(right_head, right_tail),
+                    ) => {
+                        pending.push(OtpLoaderCompareTask::ConsAfterHead {
+                            left_tail,
+                            right_tail,
+                        });
+                        pending.push(OtpLoaderCompareTask::Exact(left_head, right_head));
+                    }
+                    (ReprView::Map(left_map), ReprView::Map(right_map)) => {
+                        result = left_map.len().cmp(&right_map.len());
+                        if result == Ordering::Equal && !left_map.is_empty() {
+                            let map = Box::new(OtpLoaderMapCompare {
+                                left: OtpLoaderMapPairs::new(left),
+                                right: OtpLoaderMapPairs::new(right),
+                            });
+                            pending.push(OtpLoaderCompareTask::MapSchedule {
+                                map,
+                                side: OtpLoaderMapSide::Left,
+                            });
+                        }
+                    }
+                    (ReprView::HamtMap(left_map), ReprView::HamtMap(right_map)) => {
+                        result = left_map.len().cmp(&right_map.len());
+                        if result == Ordering::Equal && !left_map.is_empty() {
+                            let map = Box::new(OtpLoaderMapCompare {
+                                left: OtpLoaderMapPairs::new(left),
+                                right: OtpLoaderMapPairs::new(right),
+                            });
+                            pending.push(OtpLoaderCompareTask::MapSchedule {
+                                map,
+                                side: OtpLoaderMapSide::Left,
+                            });
+                        }
+                    }
+                    (ReprView::Map(left_map), ReprView::HamtMap(right_map)) => {
+                        result = left_map.len().cmp(&right_map.len());
+                        if result == Ordering::Equal {
+                            result = compare_terms_iterative(left, right, true);
+                        }
+                    }
+                    (ReprView::HamtMap(left_map), ReprView::Map(right_map)) => {
+                        result = left_map.len().cmp(&right_map.len());
+                        if result == Ordering::Equal {
+                            result = compare_terms_iterative(left, right, true);
+                        }
+                    }
+                    (ReprView::Fun(left), ReprView::Fun(right)) => {
+                        result = match (left.kind, right.kind) {
+                            (FunKind::Local, FunKind::Local) => left
+                                .module
+                                .cmp(&right.module)
+                                .then_with(|| left.index.cmp(&right.index))
+                                .then_with(|| left.old_uniq.cmp(&right.old_uniq))
+                                .then_with(|| left.env.len().cmp(&right.env.len())),
+                            (FunKind::External, FunKind::External) => left
+                                .module
+                                .cmp(&right.module)
+                                .then_with(|| left.function.cmp(&right.function))
+                                .then_with(|| left.arity.cmp(&right.arity)),
+                            (FunKind::Local, FunKind::External) => Ordering::Less,
+                            (FunKind::External, FunKind::Local) => Ordering::Greater,
+                        };
+                        if result == Ordering::Equal && left.kind == FunKind::Local {
+                            pending.push(OtpLoaderCompareTask::Elements {
+                                left: &left.env,
+                                right: &right.env,
+                                index: 0,
+                            });
+                        }
+                    }
+                    (ReprView::NativeRecord(left), ReprView::NativeRecord(right)) => {
+                        result = left
+                            .module
+                            .cmp(&right.module)
+                            .then_with(|| left.name.cmp(&right.name))
+                            .then_with(|| left.is_exported.cmp(&right.is_exported))
+                            .then_with(|| left.fields.len().cmp(&right.fields.len()));
+                        if result == Ordering::Equal {
+                            pending.push(OtpLoaderCompareTask::RecordKeys {
+                                left: &left.fields,
+                                right: &right.fields,
+                                index: 0,
+                            });
+                        }
+                    }
+                    _ => result = compare_terms_iterative(left, right, true),
+                }
+            }
+            OtpLoaderCompareTask::Elements { left, right, index } => {
+                if index == left.len() {
+                    result = Ordering::Equal;
+                } else {
+                    pending.push(OtpLoaderCompareTask::ElementsAfter { left, right, index });
+                    pending.push(OtpLoaderCompareTask::Exact(&left[index], &right[index]));
+                }
+            }
+            OtpLoaderCompareTask::ElementsAfter { left, right, index } => {
+                if result == Ordering::Equal {
+                    pending.push(OtpLoaderCompareTask::Elements {
+                        left,
+                        right,
+                        index: index + 1,
+                    });
+                }
+            }
+            OtpLoaderCompareTask::ConsAfterHead {
+                left_tail,
+                right_tail,
+            } => {
+                if result == Ordering::Equal {
+                    pending.push(OtpLoaderCompareTask::Exact(left_tail, right_tail));
+                }
+            }
+            OtpLoaderCompareTask::RecordKeys { left, right, index } => {
+                if index == left.len() {
+                    pending.push(OtpLoaderCompareTask::RecordValues {
+                        left,
+                        right,
+                        index: 0,
+                    });
+                } else {
+                    result = left[index].0.cmp(&right[index].0);
+                    if result == Ordering::Equal {
+                        pending.push(OtpLoaderCompareTask::RecordKeys {
+                            left,
+                            right,
+                            index: index + 1,
+                        });
+                    }
+                }
+            }
+            OtpLoaderCompareTask::RecordValues { left, right, index } => {
+                if index == left.len() {
+                    result = Ordering::Equal;
+                } else {
+                    pending.push(OtpLoaderCompareTask::RecordValueAfter { left, right, index });
+                    pending.push(OtpLoaderCompareTask::Exact(&left[index].1, &right[index].1));
+                }
+            }
+            OtpLoaderCompareTask::RecordValueAfter { left, right, index } => {
+                if result == Ordering::Equal {
+                    pending.push(OtpLoaderCompareTask::RecordValues {
+                        left,
+                        right,
+                        index: index + 1,
+                    });
+                }
+            }
+            OtpLoaderCompareTask::MapSchedule { map, side } => {
+                let sort = match side {
+                    OtpLoaderMapSide::Left => map.left.sort,
+                    OtpLoaderMapSide::Right => map.right.sort,
+                };
+                match sort {
+                    OtpLoaderMapPairSort::FlatPhysical => {
+                        pending.push(OtpLoaderCompareTask::MapSort {
+                            map,
+                            side,
+                            next: 1,
+                            position: 1,
+                        });
+                    }
+                    OtpLoaderMapPairSort::HamtMinimumKey => {
+                        pending.push(OtpLoaderCompareTask::MapMergePass {
+                            map,
+                            side,
+                            width: 1,
+                            start: 0,
+                        });
+                    }
+                }
+            }
+            OtpLoaderCompareTask::MapSort {
+                map,
+                side,
+                next,
+                position,
+            } => {
+                let len = match side {
+                    OtpLoaderMapSide::Left => map.left.order.len(),
+                    OtpLoaderMapSide::Right => map.right.order.len(),
+                };
+                if next == len {
+                    match side {
+                        OtpLoaderMapSide::Left => {
+                            pending.push(OtpLoaderCompareTask::MapSchedule {
+                                map,
+                                side: OtpLoaderMapSide::Right,
+                            });
+                        }
+                        OtpLoaderMapSide::Right => {
+                            pending.push(OtpLoaderCompareTask::MapKeys { map, index: 0 });
+                        }
+                    }
+                } else if position == 0 {
+                    pending.push(OtpLoaderCompareTask::MapSort {
+                        map,
+                        side,
+                        next: next + 1,
+                        position: next + 1,
+                    });
+                } else {
+                    let pairs = match side {
+                        OtpLoaderMapSide::Left => &map.left,
+                        OtpLoaderMapSide::Right => &map.right,
+                    };
+                    let current = pairs.key(position);
+                    let prior = pairs.key(position - 1);
+                    let sort = pairs.sort;
+                    pending.push(OtpLoaderCompareTask::MapSortAfter {
+                        map,
+                        side,
+                        next,
+                        position,
+                    });
+                    match sort {
+                        OtpLoaderMapPairSort::FlatPhysical => {
+                            pending.push(OtpLoaderCompareTask::LoaderKey(current, prior));
+                        }
+                        OtpLoaderMapPairSort::HamtMinimumKey => {
+                            pending.push(OtpLoaderCompareTask::Exact(current, prior));
+                        }
+                    }
+                }
+            }
+            OtpLoaderCompareTask::MapSortAfter {
+                mut map,
+                side,
+                next,
+                position,
+            } => {
+                if result == Ordering::Less {
+                    let order = match side {
+                        OtpLoaderMapSide::Left => &mut map.left.order,
+                        OtpLoaderMapSide::Right => &mut map.right.order,
+                    };
+                    order.swap(position, position - 1);
+                    pending.push(OtpLoaderCompareTask::MapSort {
+                        map,
+                        side,
+                        next,
+                        position: position - 1,
+                    });
+                } else {
+                    pending.push(OtpLoaderCompareTask::MapSort {
+                        map,
+                        side,
+                        next: next + 1,
+                        position: next + 1,
+                    });
+                }
+            }
+            OtpLoaderCompareTask::MapMergePass {
+                mut map,
+                side,
+                width,
+                start,
+            } => {
+                let pairs = match side {
+                    OtpLoaderMapSide::Left => &mut map.left,
+                    OtpLoaderMapSide::Right => &mut map.right,
+                };
+                let len = pairs.order.len();
+                if width >= len {
+                    match side {
+                        OtpLoaderMapSide::Left => {
+                            pending.push(OtpLoaderCompareTask::MapSchedule {
+                                map,
+                                side: OtpLoaderMapSide::Right,
+                            });
+                        }
+                        OtpLoaderMapSide::Right => {
+                            pending.push(OtpLoaderCompareTask::MapKeys { map, index: 0 });
+                        }
+                    }
+                } else if start >= len {
+                    std::mem::swap(&mut pairs.order, &mut pairs.scratch);
+                    pending.push(OtpLoaderCompareTask::MapMergePass {
+                        map,
+                        side,
+                        width: width.saturating_mul(2),
+                        start: 0,
+                    });
+                } else {
+                    let middle = start.saturating_add(width).min(len);
+                    let end = middle.saturating_add(width).min(len);
+                    pending.push(OtpLoaderCompareTask::MapMerge {
+                        map,
+                        side,
+                        width,
+                        start,
+                        middle,
+                        end,
+                        left: start,
+                        right: middle,
+                        output: start,
+                    });
+                }
+            }
+            OtpLoaderCompareTask::MapMerge {
+                mut map,
+                side,
+                width,
+                start,
+                middle,
+                end,
+                left,
+                right,
+                output,
+            } => {
+                if output == end {
+                    pending.push(OtpLoaderCompareTask::MapMergePass {
+                        map,
+                        side,
+                        width,
+                        start: end,
+                    });
+                    continue;
+                }
+
+                let pairs = match side {
+                    OtpLoaderMapSide::Left => &mut map.left,
+                    OtpLoaderMapSide::Right => &mut map.right,
+                };
+                if left == middle || right == end {
+                    let (chosen, next_left, next_right) = if left == middle {
+                        (right, left, right + 1)
+                    } else {
+                        (left, left + 1, right)
+                    };
+                    pairs.scratch[output] = pairs.order[chosen];
+                    pending.push(OtpLoaderCompareTask::MapMerge {
+                        map,
+                        side,
+                        width,
+                        start,
+                        middle,
+                        end,
+                        left: next_left,
+                        right: next_right,
+                        output: output + 1,
+                    });
+                } else {
+                    let left_key = pairs.pairs[pairs.order[left]].0;
+                    let right_key = pairs.pairs[pairs.order[right]].0;
+                    pending.push(OtpLoaderCompareTask::MapMergeAfter {
+                        map,
+                        side,
+                        width,
+                        start,
+                        middle,
+                        end,
+                        left,
+                        right,
+                        output,
+                    });
+                    pending.push(OtpLoaderCompareTask::Exact(left_key, right_key));
+                }
+            }
+            OtpLoaderCompareTask::MapMergeAfter {
+                mut map,
+                side,
+                width,
+                start,
+                middle,
+                end,
+                left,
+                right,
+                output,
+            } => {
+                let pairs = match side {
+                    OtpLoaderMapSide::Left => &mut map.left,
+                    OtpLoaderMapSide::Right => &mut map.right,
+                };
+                let take_left = result != Ordering::Greater;
+                let chosen = if take_left { left } else { right };
+                pairs.scratch[output] = pairs.order[chosen];
+                pending.push(OtpLoaderCompareTask::MapMerge {
+                    map,
+                    side,
+                    width,
+                    start,
+                    middle,
+                    end,
+                    left: left + usize::from(take_left),
+                    right: right + usize::from(!take_left),
+                    output: output + 1,
+                });
+            }
+            OtpLoaderCompareTask::MapKeys { map, index } => {
+                if index == map.left.order.len() {
+                    pending.push(OtpLoaderCompareTask::MapValues { map, index: 0 });
+                } else {
+                    let left = map.left.key(index);
+                    let right = map.right.key(index);
+                    pending.push(OtpLoaderCompareTask::MapKeyAfter { map, index });
+                    pending.push(OtpLoaderCompareTask::Exact(left, right));
+                }
+            }
+            OtpLoaderCompareTask::MapKeyAfter { map, index } => {
+                if result == Ordering::Equal {
+                    pending.push(OtpLoaderCompareTask::MapKeys {
+                        map,
+                        index: index + 1,
+                    });
+                }
+            }
+            OtpLoaderCompareTask::MapValues { map, index } => {
+                if index == map.left.order.len() {
+                    result = Ordering::Equal;
+                } else {
+                    let left = map.left.value(index);
+                    let right = map.right.value(index);
+                    pending.push(OtpLoaderCompareTask::MapValueAfter { map, index });
+                    pending.push(OtpLoaderCompareTask::Exact(left, right));
+                }
+            }
+            OtpLoaderCompareTask::MapValueAfter { map, index } => {
+                if result == Ordering::Equal {
+                    pending.push(OtpLoaderCompareTask::MapValues {
+                        map,
+                        index: index + 1,
+                    });
+                }
+            }
+        }
+    }
+
+    result
 }
 
 fn schedule_map_comparison<'a>(
@@ -4408,6 +5046,196 @@ mod deep_format_tests {
         assert_eq!(format!("{term:#}"), "{1,[2]}");
         assert_eq!(format!("{term:>20}"), "{1,[2]}");
         assert_eq!(format!("{term:#?}"), "Tuple([Int(1), [Int(2)]])");
+    }
+}
+
+#[cfg(test)]
+mod loader_map_key_order_tests {
+    use super::*;
+
+    fn reverse_lexical_runtime_atoms(tag: &str) -> (Term, Term) {
+        let suffix = std::process::id();
+        let later = Term::atom(
+            format!("zz_loader_map_key_{tag}_{suffix}")
+                .parse()
+                .expect("valid atom"),
+        );
+        let earlier = Term::atom(
+            format!("aa_loader_map_key_{tag}_{suffix}")
+                .parse()
+                .expect("valid atom"),
+        );
+        let (ReprView::Atom(later_index), ReprView::Atom(earlier_index)) =
+            (later.view(), earlier.view())
+        else {
+            panic!("atom constructors must return atoms");
+        };
+        assert!(later_index.index() < earlier_index.index());
+        assert_eq!(later.cmp(&earlier), Ordering::Greater);
+        (later, earlier)
+    }
+
+    fn flat_map_witness(tag: &str) -> (Term, Term) {
+        let (later, earlier) = reverse_lexical_runtime_atoms(tag);
+        let left = Term::map_from_pairs(vec![
+            (earlier.clone(), Term::int(1)),
+            (later.clone(), Term::int(9)),
+        ]);
+        let right = Term::map_from_pairs(vec![(earlier, Term::int(2)), (later, Term::int(1))]);
+        (left, right)
+    }
+
+    #[test]
+    fn loader_root_atoms_follow_runtime_indices() {
+        let (later, earlier) = reverse_lexical_runtime_atoms("root");
+        assert_eq!(later.cmp_otp_loader_map_key(&earlier), Ordering::Less);
+    }
+
+    #[test]
+    fn loader_nested_flat_map_uses_physical_key_tuple_then_values() {
+        let (left, right) = flat_map_witness("flat");
+        assert_eq!(left.cmp(&right), Ordering::Less);
+        assert_eq!(left.cmp_otp_loader_map_key(&right), Ordering::Greater);
+    }
+
+    #[test]
+    fn loader_nested_map_law_threads_through_tuples_and_lists() {
+        let (left, right) = flat_map_witness("compound");
+        let left_tuple = Term::tuple(vec![Term::int(0), left.clone()]);
+        let right_tuple = Term::tuple(vec![Term::int(0), right.clone()]);
+        assert_eq!(
+            left_tuple.cmp_otp_loader_map_key(&right_tuple),
+            Ordering::Greater
+        );
+
+        let left_list = Term::cons(left, Term::nil());
+        let right_list = Term::cons(right, Term::nil());
+        assert_eq!(
+            left_list.cmp_otp_loader_map_key(&right_list),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn loader_fallback_uses_exact_mixed_number_order_at_depth() {
+        let integer_tuple = Term::tuple(vec![Term::int(2)]);
+        let float_tuple = Term::tuple(vec![Term::float(1.5)]);
+        assert_eq!(
+            integer_tuple.cmp_otp_loader_map_key(&float_tuple),
+            Ordering::Less
+        );
+
+        let integer_list = Term::cons(Term::int(2), Term::nil());
+        let float_list = Term::cons(Term::float(1.5), Term::nil());
+        assert_eq!(
+            integer_list.cmp_otp_loader_map_key(&float_list),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn loader_hamt_verdict_uses_raw_exact_minimum_key() {
+        let (later, earlier) = reverse_lexical_runtime_atoms("hamt");
+        let suffix = std::process::id();
+        let mut left_pairs = Vec::with_capacity(33);
+        let mut right_pairs = Vec::with_capacity(33);
+        left_pairs.push((earlier.clone(), Term::int(1)));
+        right_pairs.push((earlier, Term::int(2)));
+        left_pairs.push((later.clone(), Term::int(9)));
+        right_pairs.push((later, Term::int(1)));
+        for index in 0..31 {
+            let key = Term::atom(
+                format!("mm_loader_map_key_hamt_{suffix}_{index:02}")
+                    .parse()
+                    .expect("valid atom"),
+            );
+            left_pairs.push((key.clone(), Term::int(index)));
+            right_pairs.push((key, Term::int(index)));
+        }
+        let left = Term::map_from_pairs(left_pairs);
+        let right = Term::map_from_pairs(right_pairs);
+        assert!(matches!(left.view(), ReprView::HamtMap(_)));
+        assert!(matches!(right.view(), ReprView::HamtMap(_)));
+        assert_eq!(left.cmp_otp_loader_map_key(&right), Ordering::Less);
+    }
+
+    #[test]
+    fn loader_equal_flat_and_retained_hamt_use_semantic_containment() {
+        let large = Term::map_from_pairs(
+            (0..=32)
+                .map(|key| (Term::int(key), Term::int(key)))
+                .collect(),
+        );
+        let hamt = large
+            .hamt_map_without(&Term::int(32))
+            .expect("large map stays a HAMT after removal");
+        let flat = Term::map_from_pairs(
+            (0..32)
+                .map(|key| (Term::int(key), Term::int(key)))
+                .collect(),
+        );
+
+        assert!(matches!(hamt.view(), ReprView::HamtMap(_)));
+        assert!(matches!(flat.view(), ReprView::Map(_)));
+        assert_eq!(flat.cmp_otp_loader_map_key(&hamt), Ordering::Equal);
+        assert_eq!(hamt.cmp_otp_loader_map_key(&flat), Ordering::Equal);
+    }
+
+    #[test]
+    fn loader_nested_map_comparison_uses_bounded_native_stack() {
+        std::thread::Builder::new()
+            .name("loader-map-key-deep".into())
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let mut left = Term::int(0);
+                let mut right = Term::int(1);
+                for index in 0..4_096 {
+                    match index % 3 {
+                        0 => {
+                            left = Term::map_from_pairs(vec![
+                                (Term::int(0), left),
+                                (Term::int(1), Term::nil()),
+                            ]);
+                            right = Term::map_from_pairs(vec![
+                                (Term::int(0), right),
+                                (Term::int(1), Term::nil()),
+                            ]);
+                        }
+                        1 => {
+                            left = Term::tuple(vec![left]);
+                            right = Term::tuple(vec![right]);
+                        }
+                        _ => {
+                            left = Term::cons(left, Term::nil());
+                            right = Term::cons(right, Term::nil());
+                        }
+                    }
+                }
+                assert_eq!(left.cmp_otp_loader_map_key(&right), Ordering::Less);
+            })
+            .expect("spawn deep loader-key comparison")
+            .join()
+            .expect("loader-key comparison must not overflow or panic");
+    }
+
+    #[test]
+    fn loader_equal_distinct_tuples_use_bounded_native_stack() {
+        std::thread::Builder::new()
+            .name("loader-map-key-equal-deep".into())
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let mut left = Term::int(0);
+                let mut right = Term::int(0);
+                for _ in 0..8_192 {
+                    left = Term::tuple(vec![left]);
+                    right = Term::tuple(vec![right]);
+                }
+                assert!(!left.has_same_tagged_word(&right));
+                assert_eq!(left.cmp_otp_loader_map_key(&right), Ordering::Equal);
+            })
+            .expect("spawn deep equal loader-key comparison")
+            .join()
+            .expect("equal loader-key comparison must not overflow or panic");
     }
 }
 

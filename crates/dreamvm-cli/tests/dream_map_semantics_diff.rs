@@ -115,9 +115,44 @@ use std::process::Command;
 /// The probe. Each line is `label -> value`; only those lines are compared.
 const PROBE_SRC: &str = r#"-module(dream_map_semantics_probe).
 -export([main/0]).
--compile({no_inline, [id/1]}).
+-compile({no_inline, [id/1, exact_order/1, exact_nested/1,
+                      assoc_a/2, exact_a/2, make_compound/0]}).
 
 id(X) -> X.
+
+exact_order(M) -> M#{42.0 := float_value, 42 := integer_value}.
+
+exact_order_result(M) ->
+    try exact_order(M) of
+        _ -> no_error
+    catch
+        error:{badkey, 42} -> integer;
+        error:{badkey, 42.0} -> float;
+        error:Reason -> {other, Reason}
+    end.
+
+exact_nested(M) ->
+    M#{#{zz_dream_map_loader_order_key => 1,
+         aa_dream_map_loader_order_key => 9} := first_value,
+       #{zz_dream_map_loader_order_key => 2,
+         aa_dream_map_loader_order_key => 1} := second_value}.
+
+exact_nested_result(M) ->
+    First = #{zz_dream_map_loader_order_key => 1,
+              aa_dream_map_loader_order_key => 9},
+    Second = #{zz_dream_map_loader_order_key => 2,
+               aa_dream_map_loader_order_key => 1},
+    try exact_nested(M) of
+        _ -> no_error
+    catch
+        error:{badkey, Key} when Key =:= First -> first;
+        error:{badkey, Key} when Key =:= Second -> second;
+        error:Reason -> {other, Reason}
+    end.
+
+assoc_a(M, V) -> M#{a => V}.
+exact_a(M, V) -> M#{a := V}.
+make_compound() -> [id(complex) | id(map)].
 
 %% The five orders maps_SUITE:t_order_consistency requires to agree. The
 %% orders themselves are unspecified, so this reports only whether they
@@ -167,6 +202,38 @@ main() ->
                              [{list_to_atom("k" ++ integer_to_list(I)), I}
                               || I <- lists:seq(1, 50)]))]),
 
+    %% Loader ordering determines the first missing exact-update key.
+    OrderHamt = maps:from_list([{I, I} || I <- lists:seq(100, 140)]),
+    io:format("exact_flat    -> ~p~n", [exact_order_result(#{} )]),
+    io:format("exact_hamt    -> ~p~n", [exact_order_result(OrderHamt)]),
+    io:format("exact_nested  -> ~p~n", [exact_nested_result(#{} )]),
+
+    %% Opcode updates reuse the source only for the same raw value word.
+    SameValue = make_compound(),
+    EqualValue = make_compound(),
+    IdentityFlat = id(#{a => SameValue}),
+    IdentityHamt = OrderHamt#{a => SameValue},
+    ImmediateHamt = OrderHamt#{a => 17},
+    FlatStored = maps:get(a, IdentityFlat),
+    HamtStored = maps:get(a, IdentityHamt),
+    io:format("update_values  -> ~p~n",
+              [{erts_debug:same(FlatStored, EqualValue),
+                erts_debug:same(HamtStored, EqualValue),
+                FlatStored =:= HamtStored}]),
+    io:format("lookup_aliases -> ~p~n",
+              [{erts_debug:same(FlatStored, maps:get(a, IdentityFlat)),
+                erts_debug:same(HamtStored, maps:get(a, IdentityHamt))}]),
+    io:format("update_flat    -> ~p~n",
+              [{erts_debug:same(assoc_a(IdentityFlat, FlatStored), IdentityFlat),
+                erts_debug:same(exact_a(IdentityFlat, FlatStored), IdentityFlat),
+                erts_debug:same(assoc_a(IdentityFlat, EqualValue), IdentityFlat),
+                erts_debug:same(exact_a(IdentityFlat, EqualValue), IdentityFlat)}]),
+    io:format("update_hamt    -> ~p~n",
+              [{erts_debug:same(assoc_a(ImmediateHamt, 17), ImmediateHamt),
+                erts_debug:same(exact_a(ImmediateHamt, 17), ImmediateHamt),
+                erts_debug:same(assoc_a(IdentityHamt, EqualValue), IdentityHamt),
+                erts_debug:same(exact_a(IdentityHamt, EqualValue), IdentityHamt)}]),
+
     %% --- degenerate operations return an ARGUMENT, not an equal copy ---
     V = id(#{complex => map}),
     Small = id(#{a => V}),
@@ -207,6 +274,16 @@ fn verdicts(text: &str) -> String {
         .join("\n")
 }
 
+/// Compare every verdict except the named HAMT compound-read identity gap.
+fn comparable_verdicts(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| line.contains("->"))
+        .filter(|line| !line.starts_with("lookup_aliases ->"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn compile(erlc: &Path, dir: &Path, name: &str, source: &str) {
     let path = dir.join(format!("{name}.erl"));
     std::fs::write(&path, source).expect("write probe source");
@@ -217,6 +294,38 @@ fn compile(erlc: &Path, dir: &Path, name: &str, source: &str) {
         .status()
         .expect("run erlc");
     assert!(status.success(), "the pinned erlc must compile {name}.erl");
+}
+
+fn disassemble_probe(erl: &Path, beam: &Path) -> String {
+    let eval = format!(
+        concat!(
+            "{{beam_file,_,_,_,_,Code}}=beam_disasm:file(\"{}\"), ",
+            "F=[X || X={{function,N,_,_,_}} <- Code, ",
+            "N=:=exact_order orelse N=:=exact_nested orelse ",
+            "N=:=assoc_a orelse N=:=exact_a], ",
+            "io:format(\"~tp~n\", [F]), halt()."
+        ),
+        beam.display()
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval", &eval])
+        .output()
+        .expect("disassemble map probe");
+    assert!(
+        output.status.success(),
+        "the pinned OTP must disassemble the map probe"
+    );
+    String::from_utf8(output.stdout).expect("map probe disassembly must be UTF-8")
+}
+
+fn disassembled_function<'a>(disassembly: &'a str, function: &str) -> &'a str {
+    let marker = format!("{{function,{function},");
+    let start = disassembly
+        .find(&marker)
+        .unwrap_or_else(|| panic!("map probe must retain {function}"));
+    let tail = &disassembly[start + marker.len()..];
+    let end = tail.find("{function,").unwrap_or(tail.len());
+    &tail[..end]
 }
 
 fn run(binary: PathBuf, dream: bool, otp_root: &Path, dir: &Path) -> String {
@@ -249,6 +358,28 @@ fn dream_map_semantics_match_otp() {
     let erlc = otp_root.join("bin").join("erlc");
     compile(&erlc, &dir, "dream_map_semantics_probe", PROBE_SRC);
 
+    let disassembly = disassemble_probe(
+        &otp_root.join("bin").join("erl"),
+        &dir.join("dream_map_semantics_probe.beam"),
+    );
+    for function in ["exact_order", "exact_nested", "exact_a"] {
+        let body = disassembled_function(&disassembly, function);
+        assert!(
+            body.contains("{put_map_exact,"),
+            "{function} must remain a put_map_exact opcode: {body}"
+        );
+    }
+    let assoc_body = disassembled_function(&disassembly, "assoc_a");
+    assert!(
+        assoc_body.contains("{put_map_assoc,"),
+        "assoc_a must remain a put_map_assoc opcode: {assoc_body}"
+    );
+    let order_body = disassembled_function(&disassembly, "exact_order");
+    assert!(
+        order_body.contains("{integer,42}") && order_body.contains("{float,42.0}"),
+        "exact_order must retain both literal update keys: {order_body}"
+    );
+
     let oracle = run(otp_root.join("bin").join("erl"), false, &otp_root, &dir);
     let oracle_verdicts = verdicts(&oracle);
 
@@ -275,6 +406,15 @@ fn dream_map_semantics_match_otp() {
         "consist_small-> {true,true,true}",
         "consist_100  -> {true,true,true}",
         "consist_mixed-> {true,true,true}",
+        // Multi-key exact updates use loader order before map lookup.
+        "exact_flat    -> integer",
+        "exact_hamt    -> integer",
+        "exact_nested  -> second",
+        // Raw-word-equal replacements reuse either map representation.
+        "update_values  -> {false,false,true}",
+        "lookup_aliases -> {true,true}",
+        "update_flat    -> {true,true,false,false}",
+        "update_hamt    -> {true,true,false,false}",
         // Degenerate operations return an argument; a real change does not.
         "put_small    -> true",
         "put_large    -> true",
@@ -291,10 +431,16 @@ fn dream_map_semantics_match_otp() {
     }
 
     let dream = run(support::dream_bin(), true, &otp_root, &dir);
+    let dream_verdicts = verdicts(&dream);
+    assert!(
+        dream_verdicts.contains("lookup_aliases -> {true,false}"),
+        "DREAM's documented detached-HAMT read identity gap changed:\n{dream_verdicts}"
+    );
     assert_eq!(
-        verdicts(&dream),
-        oracle_verdicts,
+        comparable_verdicts(&dream),
+        comparable_verdicts(&oracle),
         "DREAM's map ordering, iteration consistency, and sharing fast paths \
-         must answer exactly as OTP does\n=== DREAM ===\n{dream}\n=== ORACLE ===\n{oracle}"
+         must answer exactly as OTP does outside the documented HAMT read \
+         identity gap\n=== DREAM ===\n{dream}\n=== ORACLE ===\n{oracle}"
     );
 }

@@ -40,6 +40,69 @@ fn flat_map_position(entries: &[(Term, Term)], key: &Term) -> Option<usize> {
     entries.iter().position(|(candidate, _)| candidate == key)
 }
 
+/// Compare update keys in the physical order selected by OTP's loader.
+///
+/// `beam_load_map_key_sort` orders two atoms by their runtime atom-table
+/// index. Every other pair uses exact term ordering. The distinction matters
+/// for the first missing key reported by `put_map_exact`, even though general
+/// BEAM term comparison orders atoms by name.
+#[inline]
+fn otp_flatmap_update_key_cmp(left: &Term, right: &Term) -> std::cmp::Ordering {
+    left.cmp_otp_loader_map_key(right)
+}
+
+/// Return the execution order for one validated map-update pair list.
+///
+/// OTP sorts a multi-pair list only when every key is literal. The validator
+/// permits a register key only for the single-pair form. Stable sorting keeps
+/// input order among equal keys, so malformed constructed IR still contains
+/// duplicate updates by applying the rightmost value last.
+fn otp_map_update_pair_order<P: SchedulingPolicy>(
+    process: &ProcessImpl<P>,
+    module: &DreamModule,
+    pairs: &[(Operand, Operand)],
+) -> Result<SmallVec<[usize; 8]>, InterpError> {
+    let mut order: SmallVec<[usize; 8]> = (0..pairs.len()).collect();
+    if pairs.len() <= 1
+        || !pairs
+            .iter()
+            .all(|(key, _)| matches!(key, Operand::Literal(_)))
+    {
+        return Ok(order);
+    }
+
+    let keys: SmallVec<[Term; 8]> = pairs
+        .iter()
+        .map(|(key, _)| eval_operand(key, process, module))
+        .collect::<Result<_, _>>()?;
+    order.sort_by(|left, right| otp_flatmap_update_key_cmp(&keys[*left], &keys[*right]));
+    Ok(order)
+}
+
+/// Whether the effective rightmost updates preserve every source value word.
+///
+/// Validated BEAM map-update lists have unique keys. The reverse duplicate
+/// scan is bounded containment for directly constructed malformed IR and
+/// ensures its final rightmost value controls the no-op decision.
+fn hamt_updates_preserve_existing_words<'a>(
+    updates: &[(Term, Term)],
+    mut existing_value: impl FnMut(&Term) -> Option<&'a Term>,
+) -> bool {
+    updates
+        .iter()
+        .enumerate()
+        .rev()
+        .all(|(index, (key, value))| {
+            if updates[index + 1..]
+                .iter()
+                .any(|(later_key, _)| later_key == key)
+            {
+                return true;
+            }
+            existing_value(key).is_some_and(|existing| existing.has_same_tagged_word(value))
+        })
+}
+
 /// get_map_elements {fail, src, pairs} -- ordered map lookup with sequential
 /// binding. Each `(key, dst)` is resolved and published before the next pair;
 /// a later miss therefore preserves the earlier writes. On a non-map src or a
@@ -239,7 +302,9 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
                         .saturating_mul(std::mem::size_of::<(Term, Term)>()),
                 );
             }
-            for (k_op, v_op) in pairs {
+            let pair_order = otp_map_update_pair_order(process, module, pairs)?;
+            for pair_index in pair_order {
+                let (k_op, v_op) = &pairs[pair_index];
                 let k = eval_operand(k_op, process, module)?;
                 let v = eval_operand(v_op, process, module)?;
                 if let Some(index) = flat_map_position(entries, &k) {
@@ -271,6 +336,20 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
                 } else {
                     unique_insertions.push((key, value));
                 }
+            }
+
+            if unique_insertions.is_empty()
+                && replacements.iter().enumerate().all(|(index, replacement)| {
+                    replacement
+                        .as_ref()
+                        .is_none_or(|value| entries[index].1.has_same_tagged_word(value))
+                })
+            {
+                store_register(dst, src_val.clone(), process)?;
+                process.ip += 1;
+                #[cfg(feature = "test-observability")]
+                observation.complete();
+                return Ok(());
             }
 
             // Locate each absent key against the original stored order. The
@@ -328,7 +407,7 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
             #[cfg(feature = "test-observability")]
             observation.complete();
         }
-        ReprView::HamtMap(_hamt) => {
+        ReprView::HamtMap(hamt) => {
             // Large map: HAMT -- each insert is O(log n); no sort or rebuild
             // required. The term service structurally shares the source's
             // already-detached interiors and applies the updates.
@@ -348,26 +427,37 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
                 MapUpdateBackend::Interpreter,
                 MapUpdateOperation::Assoc,
                 MapUpdateSource::Hamt,
-                _hamt.len(),
+                hamt.len(),
                 pairs.len(),
             );
             let mut updates = Vec::with_capacity(pairs.len());
             #[cfg(feature = "test-observability")]
             observation.record_scratch(
                 usize::from(updates.capacity() != 0),
-                updates.capacity().saturating_mul(std::mem::size_of::<(
-                    dreamvm_term::OffHeapTerm,
-                    dreamvm_term::OffHeapTerm,
-                )>()),
+                updates
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(Term, Term)>()),
             );
-            for (k_op, v_op) in pairs {
+            let pair_order = otp_map_update_pair_order(process, module, pairs)?;
+            for pair_index in pair_order {
+                let (k_op, v_op) = &pairs[pair_index];
                 let k = eval_operand(k_op, process, module)?;
                 let v = eval_operand(v_op, process, module)?;
-                updates.push((
-                    dreamvm_term::OffHeapTerm::detach(&k),
-                    dreamvm_term::OffHeapTerm::detach(&v),
-                ));
+                updates.push((k, v));
             }
+            if hamt_updates_preserve_existing_words(&updates, |key| hamt.get(key)) {
+                store_register(dst, src_val.clone(), process)?;
+                process.ip += 1;
+                #[cfg(feature = "test-observability")]
+                observation.complete();
+                return Ok(());
+            }
+            let updates = updates.into_iter().map(|(key, value)| {
+                (
+                    dreamvm_term::OffHeapTerm::detach(&key),
+                    dreamvm_term::OffHeapTerm::detach(&value),
+                )
+            });
             let new_map = src_val
                 .hamt_map_with_updates(updates)
                 .expect("matched HAMT map");
@@ -443,7 +533,9 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
                     .saturating_mul(std::mem::size_of::<(usize, Term)>()),
             );
             let mut missing_key: Option<Term> = None;
-            for (k_op, v_op) in pairs {
+            let pair_order = otp_map_update_pair_order(process, module, pairs)?;
+            for pair_index in pair_order {
+                let (k_op, v_op) = &pairs[pair_index];
                 let k = eval_operand(k_op, process, module)?;
                 let v = eval_operand(v_op, process, module)?;
                 if let Some(index) = flat_map_position(entries, &k) {
@@ -468,6 +560,26 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
                 #[cfg(feature = "test-observability")]
                 observation.fail();
             } else {
+                let unchanged = resolved.iter().enumerate().rev().all(
+                    |(resolved_index, (entry_index, value))| {
+                        if resolved[resolved_index + 1..]
+                            .iter()
+                            .any(|(later_index, _)| later_index == entry_index)
+                        {
+                            true
+                        } else {
+                            entries[*entry_index].1.has_same_tagged_word(value)
+                        }
+                    },
+                );
+                if unchanged {
+                    store_register(dst, src_val.clone(), process)?;
+                    process.ip += 1;
+                    #[cfg(feature = "test-observability")]
+                    observation.complete();
+                    return Ok(());
+                }
+
                 let mut merged = entries.to_vec();
                 #[cfg(feature = "test-observability")]
                 observation.record_output_builder(
@@ -508,7 +620,9 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
                     .saturating_mul(std::mem::size_of::<(Term, Term)>()),
             );
             let mut missing_key: Option<Term> = None;
-            for (k_op, v_op) in pairs {
+            let pair_order = otp_map_update_pair_order(process, module, pairs)?;
+            for pair_index in pair_order {
+                let (k_op, v_op) = &pairs[pair_index];
                 let k = eval_operand(k_op, process, module)?;
                 let v = eval_operand(v_op, process, module)?;
                 if hamt.contains_key(&k) {
@@ -531,6 +645,14 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
                 #[cfg(feature = "test-observability")]
                 observation.fail();
             } else {
+                if hamt_updates_preserve_existing_words(&resolved, |key| hamt.get(key)) {
+                    store_register(dst, src_val.clone(), process)?;
+                    process.ip += 1;
+                    #[cfg(feature = "test-observability")]
+                    observation.complete();
+                    return Ok(());
+                }
+
                 // Off-heap ONLY the freshly-inserted pairs, not the whole map
                 // (the cloned source's interiors are already off-heap). See
                 // `put_map_assoc`'s HAMT arm: re-off-heaping the whole map per
@@ -593,7 +715,7 @@ mod tests {
     //! all-or-nothing.
 
     use dreamvm_ir::{DreamModule, Label, Operand, Register};
-    use dreamvm_term::{AtomIndex, ReprView, Term};
+    use dreamvm_term::{AtomIndex, ReprOwned, ReprView, SortedMap, Term};
 
     macro_rules! lit {
         ($term:expr) => {
@@ -603,7 +725,8 @@ mod tests {
 
     use crate::Process;
     use crate::dispatch::maps::{
-        flat_map_position, get_map_elements, has_map_fields, put_map_assoc, put_map_exact,
+        flat_map_position, get_map_elements, has_map_fields, otp_flatmap_update_key_cmp,
+        put_map_assoc, put_map_exact,
     };
 
     /// Build a minimal `DreamModule` with no instructions and no label offsets.
@@ -630,12 +753,122 @@ mod tests {
         Term::map_from_pairs(pairs)
     }
 
+    #[derive(Clone, Copy)]
+    enum UpdateOperation {
+        Assoc,
+        Exact,
+    }
+
+    fn map_with_compound_zero_value(hamt: bool) -> Term {
+        let entry_count = if hamt { 33 } else { 2 };
+        Term::map_from_pairs(
+            (0..entry_count)
+                .map(|key| {
+                    let value = if key == 0 {
+                        Term::cons(Term::int(7), Term::nil())
+                    } else {
+                        Term::int(key * 10)
+                    };
+                    (Term::int(key), value)
+                })
+                .collect(),
+        )
+    }
+
+    fn zero_value(map: &Term) -> Term {
+        match map.view() {
+            ReprView::Map(entries) => entries
+                .as_slice()
+                .iter()
+                .find_map(|(key, value)| (key == &Term::int(0)).then(|| value.clone()))
+                .expect("flat map has key zero"),
+            ReprView::HamtMap(hamt) => hamt.get(&Term::int(0)).cloned().expect("HAMT has key zero"),
+            other => panic!("expected map, got {other:?}"),
+        }
+    }
+
+    fn run_update(source: &Term, key: i64, values: &[Term], operation: UpdateOperation) -> Term {
+        let mut proc = make_proc();
+        proc.x_regs[1] = source.clone();
+        proc.x_regs[15] = Term::int(key);
+        let pairs: Vec<_> = values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let register = Register::X(u16::try_from(index + 2).expect("test register"));
+                proc.x_regs[index + 2] = value.clone();
+                (
+                    Operand::Register(Register::X(15)),
+                    Operand::Register(register),
+                )
+            })
+            .collect();
+        let module = empty_module();
+        match operation {
+            UpdateOperation::Assoc => put_map_assoc(
+                &mut proc,
+                &module,
+                Label::NO_FAIL,
+                &Operand::Register(Register::X(1)),
+                Register::X(0),
+                &pairs,
+            ),
+            UpdateOperation::Exact => put_map_exact(
+                &mut proc,
+                &module,
+                Label::NO_FAIL,
+                &Operand::Register(Register::X(1)),
+                Register::X(0),
+                &pairs,
+            ),
+        }
+        .expect("map update succeeds");
+        proc.x_regs[0].clone()
+    }
+
     /// Verify the result is a HamtMap (not silently downgraded to SortedMap).
     fn assert_is_hamt(t: &Term) {
         assert!(
             matches!(t.view(), ReprView::HamtMap(_)),
             "expected HamtMap, got {:?}",
             t
+        );
+    }
+
+    #[test]
+    fn loader_update_order_prefers_integer_before_equal_float() {
+        assert_eq!(
+            otp_flatmap_update_key_cmp(&Term::int(42), &Term::float(42.0)),
+            std::cmp::Ordering::Less
+        );
+    }
+
+    #[test]
+    fn loader_update_order_uses_runtime_atom_indices() {
+        let suffix = std::process::id();
+        let lexically_later = Term::atom(
+            format!("zz_map_update_runtime_order_{suffix}")
+                .parse()
+                .expect("valid atom"),
+        );
+        let lexically_earlier = Term::atom(
+            format!("aa_map_update_runtime_order_{suffix}")
+                .parse()
+                .expect("valid atom"),
+        );
+        assert_eq!(
+            lexically_later.cmp(&lexically_earlier),
+            std::cmp::Ordering::Greater
+        );
+        let (ReprView::Atom(later), ReprView::Atom(earlier)) =
+            (lexically_later.view(), lexically_earlier.view())
+        else {
+            panic!("atom constructors must return atoms");
+        };
+        assert!(later.index() < earlier.index());
+        assert_eq!(
+            otp_flatmap_update_key_cmp(&lexically_later, &lexically_earlier),
+            std::cmp::Ordering::Less
         );
     }
 
@@ -851,6 +1084,72 @@ mod tests {
                 (Term::int(6), Term::int(60)),
             ]
         );
+    }
+
+    #[test]
+    fn map_update_same_word_values_return_exact_flat_and_hamt_sources() {
+        for hamt in [false, true] {
+            for operation in [UpdateOperation::Assoc, UpdateOperation::Exact] {
+                let source = map_with_compound_zero_value(hamt);
+                let existing = zero_value(&source);
+                let result = run_update(&source, 0, &[existing], operation);
+
+                assert!(result.has_same_tagged_word(&source));
+            }
+        }
+    }
+
+    #[test]
+    fn map_update_equal_distinct_values_rebuild_flat_and_hamt_sources() {
+        for hamt in [false, true] {
+            for operation in [UpdateOperation::Assoc, UpdateOperation::Exact] {
+                let source = map_with_compound_zero_value(hamt);
+                let existing = zero_value(&source);
+                let replacement = Term::cons(Term::int(7), Term::nil());
+                assert_eq!(replacement, existing);
+                assert!(!replacement.has_same_tagged_word(&existing));
+
+                let result = run_update(&source, 0, &[replacement], operation);
+
+                assert_eq!(result, source);
+                assert!(!result.has_same_tagged_word(&source));
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_duplicate_rightmost_value_controls_map_update_identity() {
+        for hamt in [false, true] {
+            for operation in [UpdateOperation::Assoc, UpdateOperation::Exact] {
+                let source = map_with_compound_zero_value(hamt);
+                let existing = zero_value(&source);
+                let changed = Term::cons(Term::int(8), Term::nil());
+                let result = run_update(&source, 0, &[changed, existing], operation);
+
+                assert!(result.has_same_tagged_word(&source));
+            }
+        }
+    }
+
+    #[test]
+    fn flat_exact_noop_supports_public_wide_flat_representation() {
+        let source = Term::from_repr_owned(ReprOwned::Map(SortedMap::new(
+            (0..40)
+                .map(|key| {
+                    let value = Term::tuple(vec![Term::int(key)]);
+                    (Term::int(key), value)
+                })
+                .collect(),
+        )));
+        let ReprView::Map(entries) = source.view() else {
+            panic!("public ReprOwned map stays flat");
+        };
+        assert_eq!(entries.len(), 40);
+        let existing = entries.as_slice()[32].1.clone();
+
+        let result = run_update(&source, 32, &[existing], UpdateOperation::Exact);
+
+        assert!(result.has_same_tagged_word(&source));
     }
 
     // --- put_map_exact ----------------------------------------------------------
