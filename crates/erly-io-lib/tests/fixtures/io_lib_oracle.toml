@@ -996,6 +996,34 @@ output_hex = "23506F72743C302E313135323932313530343630363834363937353E"
 args_etf_hex = "8378770D6E6F6E6F6465406E6F686F73740FFFFFFFFFFFFFFF00000000"
 
 [[entry]]
+description = "write: local reference includes channel and reverses words"
+kind = "write"
+format = "-"
+output_hex = "235265663C302E31312E31302E393E"
+args_etf_hex = "835A0003770D6E6F6E6F6465406E6F686F737400000000000000090000000A0000000B"
+
+[[entry]]
+description = "p: local reference includes channel and reverses words"
+kind = "format"
+format = "~p"
+output_hex = "235265663C302E31312E31302E393E"
+args_etf_hex = "836C000000015A0003770D6E6F6E6F6465406E6F686F737400000000000000090000000A0000000B6A"
+
+[[entry]]
+description = "w: local reference includes channel and reverses words"
+kind = "format"
+format = "~w"
+output_hex = "235265663C302E31312E31302E393E"
+args_etf_hex = "836C000000015A0003770D6E6F6E6F6465406E6F686F737400000000000000090000000A0000000B6A"
+
+[[entry]]
+description = "p: local pid port and reference tuple"
+kind = "format"
+format = "~p"
+output_hex = "7B3C302E372E303E2C23506F72743C302E383E2C235265663C302E31312E31302E393E7D"
+args_etf_hex = "836C00000001680358770D6E6F6E6F6465406E6F686F737400000007000000000000000078770D6E6F6E6F6465406E6F686F73740000000000000008000000005A0003770D6E6F6E6F6465406E6F686F737400000000000000090000000A0000000B6A"
+
+[[entry]]
 description = "tc: unicode codepoint not masked"
 kind = "format"
 format = "~tc"

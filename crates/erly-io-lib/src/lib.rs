@@ -56,6 +56,11 @@
 //!   their recursively cloned nodes and owned byte payloads. Exceeding the
 //!   bound returns [`IoLibError::RenderedOutputLimitExceeded`] before a
 //!   repeated arbitrary pad term is cloned.
+//! - [`format_with_node_channels`](fn@format_with_node_channels): as
+//!   [`format()`], but a runtime-owned resolver supplies the current-node
+//!   channel `0` and each remote node's dist-table atom index. This makes
+//!   nested pid, port, and reference text exact. An unknown node returns
+//!   [`IoLibError::MissingIdentityNodeChannel`].
 //! - [`format_with_printable_range`](fn@format_with_printable_range): as
 //!   [`format()`], but the caller supplies the host [`PrintableRange`]
 //!   (`io:printable_range/0`, set by the `+pc` emulator flag) that the
@@ -63,6 +68,8 @@
 //! - [`write`](fn@write): `io_lib:write/1`. Canonical non-pretty term
 //!   rendering (lists always render as `[..]`, with no printable-string
 //!   detection). Unlimited compound traversal is stack-safe.
+//! - [`write_with_node_channels`](fn@write_with_node_channels): the runtime-
+//!   aware `write` form with the same exact identity-channel contract.
 //! - [`write_limited`](fn@write_limited): `io_lib:write/2`. Depth-limited
 //!   `write`. A negative depth selects the same stack-safe unlimited path;
 //!   non-negative depths retain OTP's explicit countdown and `...`
@@ -85,10 +92,11 @@
 //!
 //! Two `io_lib` features are out of scope: the `~p`/`~P` multi-line
 //! column-breaking layout (only the single-line form is rendered), and
-//! `chars_limit` soft truncation. Pids, ports, and references render in
-//! OTP shape but their textual form depends on runtime state a sans-io
-//! crate does not have, so their node-index fields can differ from a live
-//! VM.
+//! `chars_limit` soft truncation. The context-free `format` and `write`
+//! surfaces cannot recover runtime identity channels: pid and port text uses
+//! the creation as a stable marker, while reference text keeps erly-etf's
+//! channel-free ID-word debug form. Use the context-bearing entry points when
+//! output must match a live VM.
 
 mod error;
 mod float;
@@ -101,6 +109,7 @@ pub use error::IoLibError;
 // `IoLibError::WrongArgumentType` carries a `TermDescription`.
 pub use erly_etf::{Term, TermDescription};
 pub use format::{
-    format, format_chardata, format_chardata_with_printable_range, format_with_printable_range,
+    format, format_chardata, format_chardata_with_printable_range, format_with_node_channels,
+    format_with_printable_range,
 };
-pub use write::{PrintableRange, write, write_limited};
+pub use write::{PrintableRange, write, write_limited, write_with_node_channels};

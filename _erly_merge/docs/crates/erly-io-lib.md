@@ -47,6 +47,11 @@ A single sans-io crate exposing:
   `format`, but the caller supplies the host `PrintableRange`
   (`io:printable_range/0`, set by the `+pc` emulator flag) that
   the `t`-modified `~tp`/`~tP` controls consult.
+- `format_with_node_channels(format, args, resolver)` -- as `format`, but the
+  embedding runtime resolves every nested pid, port, and reference node to
+  its live dist-table channel. The current node resolves to `0`; a remote node
+  resolves to its append-only atom-table index. An unknown node returns
+  `MissingIdentityNodeChannel` rather than fabricating a channel.
 - `format_chardata(format, args) -> Result<Term, IoLibError>` and
   `format_chardata_with_printable_range(format, args, range)` -- the
   OTP-boundary form for group-leader hosts. Returns a flattened proper
@@ -73,6 +78,9 @@ A single sans-io crate exposing:
   canonical non-pretty term rendering (`~w` form), no depth limit.
   Compound traversal is stack-safe even for adversarially deep valid
   terms.
+- `write_with_node_channels(term, resolver)` -- the runtime-aware `write`
+  form with the same exact identity-channel and typed-rejection contract as
+  `format_with_node_channels`.
 - `write_limited(term: &Term, depth: i32) -> String` --
   `io_lib:write/2`: depth-limited `~w` form. `depth < 0` means
   unlimited and takes the same stack-safe path as `write`; `depth == 0`
@@ -92,7 +100,8 @@ A single sans-io crate exposing:
   not an `io_lib` rejection, and callers needing OTP's raw chardata use
   `format_chardata`. `InvalidOutputChardata { value: Term }` serves the same
   role for an arbitrary pad term that was emitted but cannot form a Rust
-  `String`.
+  `String`. `MissingIdentityNodeChannel { node }` reports a node that a
+  runtime-aware formatter could not map to its live channel.
 
 `~w` and `~p` render all seventeen `Term` variants: the three
 integer shapes (`SmallInteger`, `Integer`, `BigInt`), `Float`,
@@ -101,14 +110,15 @@ integer shapes (`SmallInteger`, `Integer`, `BigInt`), `Float`,
 `NativeRecord`, `Pid`, `Port`, `Reference`, `Export`, and
 `NewFun`. See `write.rs::write_term` for the full dispatch.
 
-Pids and ports render in OTP's field shape -- `<0.42.0>` and
-`#Port<0.3>`, three fields and two. The leading field is the
-rendering runtime's dist-table index for the originating node
-(`pid_channel_no` / `port_channel_no`), which the term does not
-carry; the renderer substitutes the creation. A term from an
-undistributed node carries creation `0`, so it renders exactly as
-OTP renders it; a term from a distributed node diverges in that one
-field. Only the reproducible case is oracle-covered.
+OTP's pid, port, and reference forms begin with the rendering runtime's
+dist-table channel: `<0.42.0>`, `#Port<0.3>`, and `#Ref<0.11.10.9>`.
+Reference words follow the channel from highest index to lowest. ETF carries
+the canonical node and creation but not this channel. The context-bearing
+entry points therefore ask the embedding runtime to resolve the current node
+to `0` and a remote node to its append-only atom-table index. They reject an
+unknown node. The context-free entry points remain useful for diagnostics but
+do not claim exact remote identity text: pids and ports use creation as a
+stable marker, and references keep their channel-free ID-word debug form.
 
 ### Control sequences (full set from io_lib_format.erl)
 
@@ -301,7 +311,7 @@ spell something they were given (enforced by
 
 ## Test strategy
 
-**`tests/api.rs`** (37 tests). Per-control-sequence and per-API-entry
+**`tests/api.rs`** (39 tests). Per-control-sequence and per-API-entry
 happy-path tests for `format`, `write`, and `write_limited`. Covers
 all implemented directive groups plus error paths for malformed
 format strings, argument count/type mismatches, unsupported
@@ -326,7 +336,7 @@ because the whole risk in that pair is drawing the line one case
 wide.
 
 **`tests/oracle.rs`** (1 test, ADR 0008 differential oracle). Loads
-`tests/fixtures/io_lib_oracle.toml` (184 entries) and feeds each
+`tests/fixtures/io_lib_oracle.toml` (188 entries) and feeds each
 captured scenario through the pure renderers, asserting byte-for-byte text or
 term-for-term flattened-chardata equality with the OTP-produced reference
 output. Runs by default
@@ -339,7 +349,9 @@ dynamic pad terms (including flattened nested/empty list pads), `*` precision
 char (`~5..0s`), bit-binary rendering via `~w`/`~p`, local-port
 rendering via `write`/`~w`/`~p`, the field-width-against-precision
 cases that neighbour `FieldWidthBelowPrecision`, and the
-shortest-round-trip float path behind `~w`/`~p`/`write` -- the
+local-reference channel and word order, the mixed local
+pid/port/reference tuple, and the shortest-round-trip float path behind
+`~w`/`~p`/`write` -- the
 fixed-vs-scientific notation boundaries, negative zero, and the
 subnormal and finite extremes. Fixed-precision float rows cover
 half-up ties, carry across the decimal point and whole mantissa, and

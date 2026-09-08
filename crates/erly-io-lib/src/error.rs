@@ -76,6 +76,19 @@ pub enum IoLibError {
         value: Term,
     },
 
+    /// Runtime-aware identity rendering could not resolve a node to its
+    /// dist-table channel.
+    ///
+    /// ETF carries the canonical node name but not the rendering runtime's
+    /// channel number. The context-bearing formatting APIs reject the render
+    /// when their resolver does not know that node instead of substituting a
+    /// plausible but incorrect channel.
+    #[error("identity node `{node}` has no runtime channel")]
+    MissingIdentityNodeChannel {
+        /// The canonical node name that the resolver did not recognize.
+        node: String,
+    },
+
     /// A numeric modifier (field width / precision via `*`, or an explicit
     /// `~Nc` repeat count) required an integer argument but got another type.
     #[error("modifier `*` requires an integer argument, got {got}")]

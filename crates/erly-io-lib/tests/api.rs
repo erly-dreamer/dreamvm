@@ -1,5 +1,5 @@
 use erly_etf::{BitBinary, EtfFloat, Term};
-use erly_io_lib::{format, format_chardata, write};
+use erly_io_lib::{format, format_chardata, format_with_node_channels, write};
 
 fn f(v: f64) -> Term {
     Term::Float(EtfFloat::try_from(v).unwrap())
@@ -1250,6 +1250,40 @@ fn ports_render_with_two_fields() {
         "#Port<0.1152921504606846975>"
     );
     assert_eq!(write(&port(u64::MAX, 0)), "#Port<0.18446744073709551615>");
+}
+
+#[test]
+fn local_identities_render_with_otp_channels_and_reference_word_order() {
+    let node = erly_symbols::Atom::known("nonode@nohost");
+    let identities = Term::Tuple(vec![
+        Term::Pid(erly_symbols::Pid::new(node.clone(), 7, 0, 0)),
+        Term::Port(erly_symbols::Port::new(node.clone(), 8, 0)),
+        Term::Reference(erly_symbols::Ref::new(node, 0, &[9, 10, 11]).unwrap()),
+    ]);
+
+    assert_eq!(
+        format_with_node_channels("~p", &[identities], |node| {
+            assert_eq!(node, "nonode@nohost");
+            Some(0)
+        })
+        .unwrap(),
+        "{<0.7.0>,#Port<0.8>,#Ref<0.11.10.9>}"
+    );
+}
+
+#[test]
+fn runtime_identity_rendering_rejects_an_unknown_nested_node() {
+    let reference = Term::Reference(
+        erly_symbols::Ref::new(erly_symbols::Atom::known("remote@host"), 0, &[1]).unwrap(),
+    );
+    let nested = Term::Tuple(vec![Term::Tuple(vec![reference])]);
+
+    assert_eq!(
+        format_with_node_channels("~p", &[nested], |_| None),
+        Err(erly_io_lib::IoLibError::MissingIdentityNodeChannel {
+            node: "remote@host".to_owned(),
+        })
+    );
 }
 
 #[test]

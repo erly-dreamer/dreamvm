@@ -17,11 +17,11 @@
 # Adding an input here, then running `cargo xtask gen-io-lib-oracle`, is the
 # only sanctioned way to grow the committed oracle. See ADR 0008.
 #
-# References and pids are absent, and only local ports appear: the leading
-# field of each of those textual forms is the rendering runtime's dist-table
-# index for the originating node, which is not carried in the term (see the
-# crate scope doc). A port from an undistributed node pins at index 0 and is
-# fully reproducible; a distributed-node one is not.
+# Only local pids, ports, and references appear: the leading field of each
+# textual form is the rendering runtime's dist-table index for the originating
+# node, which is not carried in the term (see the crate scope doc). Values from
+# an undistributed node pin that index at 0 and are fully reproducible;
+# distributed-node values are not.
 
 # ---------------------------------------------------------------------------
 # Literal text and ~~ / ~n
@@ -938,6 +938,34 @@ description = "write: local port at the largest id OTP accepts"
 kind = "write"
 format = "-"
 args_source = "binary_to_term(<<131, 120, 119, 13, \"nonode@nohost\", 1152921504606846975:64, 0:32>>)"
+
+# ---------------------------------------------------------------------------
+# Local identities
+# ---------------------------------------------------------------------------
+
+[[input]]
+description = "write: local reference includes channel and reverses words"
+kind = "write"
+format = "-"
+args_source = "list_to_ref(\"#Ref<0.11.10.9>\")"
+
+[[input]]
+description = "p: local reference includes channel and reverses words"
+kind = "format"
+format = "~p"
+args_source = "[list_to_ref(\"#Ref<0.11.10.9>\")]"
+
+[[input]]
+description = "w: local reference includes channel and reverses words"
+kind = "format"
+format = "~w"
+args_source = "[list_to_ref(\"#Ref<0.11.10.9>\")]"
+
+[[input]]
+description = "p: local pid port and reference tuple"
+kind = "format"
+format = "~p"
+args_source = "[{list_to_pid(\"<0.7.0>\"), list_to_port(\"#Port<0.8>\"), list_to_ref(\"#Ref<0.11.10.9>\")}]"
 
 # ---------------------------------------------------------------------------
 # t (unicode) modifier

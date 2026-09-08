@@ -3,10 +3,10 @@
 //! For each entry in `tests/fixtures/io_lib_oracle.toml`:
 //!   1. Decode `args_etf_hex` into the exact `Term` values OTP rendered.
 //!   2. For "format": split the decoded list into the argument slice and run
-//!      `erly_io_lib::format(format, &args)`.
+//!      `erly_io_lib::format_with_node_channels(format, &args, ...)`.
 //!      For "format_chardata": run `erly_io_lib::format_chardata` and compare
 //!      its flattened chardata term.
-//!      For "write": run `erly_io_lib::write(&term)`.
+//!      For "write": run `erly_io_lib::write_with_node_channels(&term, ...)`.
 //!   3. Assert the UTF-8 bytes of text output, or the ETF encoding of flattened
 //!      chardata output, equals the committed `output_hex` byte-for-byte.
 //!
@@ -74,7 +74,10 @@ fn io_lib_differential_oracle() {
         let got: Vec<u8> = match e.kind.as_str() {
             "format" => {
                 let args = list_to_args(decoded);
-                match erly_io_lib::format(&e.format, &args) {
+                match erly_io_lib::format_with_node_channels(&e.format, &args, |node| {
+                    assert_eq!(node, "nonode@nohost");
+                    Some(0)
+                }) {
                     Ok(s) => s.into_bytes(),
                     Err(err) => {
                         failures.push(format!(
@@ -98,7 +101,12 @@ fn io_lib_differential_oracle() {
                     }
                 }
             }
-            "write" => erly_io_lib::write(&decoded).into_bytes(),
+            "write" => erly_io_lib::write_with_node_channels(&decoded, |node| {
+                assert_eq!(node, "nonode@nohost");
+                Some(0)
+            })
+            .expect("oracle identity nodes have an exact runtime channel")
+            .into_bytes(),
             other => panic!("unknown oracle kind {other:?} for {:?}", e.description),
         };
 

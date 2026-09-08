@@ -45,11 +45,16 @@ pub enum PrintableRange {
 }
 
 /// Rendering mode selector.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Mode {
+pub(crate) type NodeChannelResolver<'a> = &'a dyn Fn(&str) -> Option<u32>;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Mode<'a> {
     /// `~w` / `io_lib:write`: no string detection. `sort_map_keys` is the
     /// `k` modifier (`maps_order => ordered`).
-    Write { sort_map_keys: bool },
+    Write {
+        sort_map_keys: bool,
+        node_channel: Option<NodeChannelResolver<'a>>,
+    },
     /// `~p`: printable lists/binaries render as strings; `strings`
     /// controls whether detection is enabled (the `l` modifier disables it);
     /// `list_range` is the *effective* range for printable-list detection
@@ -59,15 +64,28 @@ pub(crate) enum Mode {
         strings: bool,
         list_range: PrintableRange,
         sort_map_keys: bool,
+        node_channel: Option<NodeChannelResolver<'a>>,
     },
 }
 
-impl Mode {
+impl Mode<'_> {
     /// Whether map entries render sorted by key (the `k` modifier).
     fn sort_map_keys(self) -> bool {
         match self {
-            Mode::Write { sort_map_keys } => sort_map_keys,
+            Mode::Write { sort_map_keys, .. } => sort_map_keys,
             Mode::Print { sort_map_keys, .. } => sort_map_keys,
+        }
+    }
+
+    fn node_channel(self, node: &str) -> Result<Option<u32>, crate::IoLibError> {
+        match self {
+            Mode::Write { node_channel, .. } | Mode::Print { node_channel, .. } => node_channel
+                .map(|resolve| {
+                    resolve(node).ok_or_else(|| crate::IoLibError::MissingIdentityNodeChannel {
+                        node: node.to_owned(),
+                    })
+                })
+                .transpose(),
         }
     }
 }
@@ -75,6 +93,23 @@ impl Mode {
 /// Render a term with no depth limit in write mode (`io_lib:write/1`).
 pub fn write(term: &Term) -> String {
     write_limited(term, -1)
+}
+
+/// Render a term in `io_lib:write/1` form with runtime identity channels.
+///
+/// `node_channel` receives each pid, port, or reference's canonical node name
+/// and returns the rendering runtime's dist-table channel: `0` for the current
+/// node and that node's atom index for a remote node.
+///
+/// # Errors
+///
+/// Returns [`crate::IoLibError::MissingIdentityNodeChannel`] when the resolver
+/// returns `None` for an identity node.
+pub fn write_with_node_channels(
+    term: &Term,
+    node_channel: impl Fn(&str) -> Option<u32>,
+) -> Result<String, crate::IoLibError> {
+    write_mode_with_node_channels(term, -1, false, Some(&node_channel))
 }
 
 /// Render a term with a depth limit in write mode (`io_lib:write/2`).
@@ -92,13 +127,31 @@ pub fn write_limited(term: &Term, depth: i32) -> String {
 /// this with `sort_map_keys = false` (the OTP default, `Term::Map`
 /// iteration order).
 pub(crate) fn write_mode(term: &Term, depth: i32, sort_map_keys: bool) -> String {
+    write_mode_with_node_channels(term, depth, sort_map_keys, None)
+        .expect("context-free rendering cannot reject an identity node")
+}
+
+pub(crate) fn write_mode_with_node_channels(
+    term: &Term,
+    depth: i32,
+    sort_map_keys: bool,
+    node_channel: Option<NodeChannelResolver<'_>>,
+) -> Result<String, crate::IoLibError> {
     let mut out = String::new();
     if depth == 0 {
         out.push_str("...");
-        return out;
+        return Ok(out);
     }
-    write_term(&mut out, term, depth, Mode::Write { sort_map_keys });
-    out
+    write_term(
+        &mut out,
+        term,
+        depth,
+        Mode::Write {
+            sort_map_keys,
+            node_channel,
+        },
+    )?;
+    Ok(out)
 }
 
 /// Entry point used by the `~p` directive. Single-line pretty form.
@@ -118,10 +171,23 @@ pub(crate) fn print_single_line(
     sort_map_keys: bool,
     range: PrintableRange,
 ) -> String {
+    print_single_line_with_node_channels(term, depth, strings, unicode, sort_map_keys, range, None)
+        .expect("context-free rendering cannot reject an identity node")
+}
+
+pub(crate) fn print_single_line_with_node_channels(
+    term: &Term,
+    depth: i32,
+    strings: bool,
+    unicode: bool,
+    sort_map_keys: bool,
+    range: PrintableRange,
+    node_channel: Option<NodeChannelResolver<'_>>,
+) -> Result<String, crate::IoLibError> {
     let mut out = String::new();
     if depth == 0 {
         out.push_str("...");
-        return out;
+        return Ok(out);
     }
     let list_range = if unicode && matches!(range, PrintableRange::Unicode) {
         PrintableRange::Unicode
@@ -136,23 +202,34 @@ pub(crate) fn print_single_line(
             strings,
             list_range,
             sort_map_keys,
+            node_channel,
         },
-    );
-    out
+    )?;
+    Ok(out)
 }
 
 /// Dispatch between unlimited iterative rendering and caller-bounded depth.
-fn write_term(out: &mut String, term: &Term, depth: i32, mode: Mode) {
+fn write_term(
+    out: &mut String,
+    term: &Term,
+    depth: i32,
+    mode: Mode<'_>,
+) -> Result<(), crate::IoLibError> {
     if depth < 0 {
-        write_term_unlimited(out, term, mode);
+        write_term_unlimited(out, term, mode)
     } else {
-        write_term_bounded(out, term, depth, mode);
+        write_term_bounded(out, term, depth, mode)
     }
 }
 
-fn write_term_bounded(out: &mut String, term: &Term, depth: i32, mode: Mode) {
-    if write_leaf(out, term, depth, mode) {
-        return;
+fn write_term_bounded(
+    out: &mut String,
+    term: &Term,
+    depth: i32,
+    mode: Mode<'_>,
+) -> Result<(), crate::IoLibError> {
+    if write_leaf(out, term, depth, mode)? {
+        return Ok(());
     }
 
     match term {
@@ -164,7 +241,12 @@ fn write_term_bounded(out: &mut String, term: &Term, depth: i32, mode: Mode) {
     }
 }
 
-fn write_leaf(out: &mut String, term: &Term, depth: i32, mode: Mode) -> bool {
+fn write_leaf(
+    out: &mut String,
+    term: &Term,
+    depth: i32,
+    mode: Mode<'_>,
+) -> Result<bool, crate::IoLibError> {
     match term {
         Term::SmallInteger(v) => push_i64(out, i64::from(*v)),
         Term::Integer(v) => push_i64(out, i64::from(*v)),
@@ -179,27 +261,36 @@ fn write_leaf(out: &mut String, term: &Term, depth: i32, mode: Mode) -> bool {
         // `NewFun`) carry their whole identity in the Term and render
         // byte-faithfully -- see their arms below.
         //
-        // Pids and ports share one unreproducible field and one shape rule.
+        // Pids, ports, and references share one unreproducible field and one
+        // shape rule.
         //
         // The leading field is the *dist-table index* the rendering runtime
-        // holds for the originating node (`pid_channel_no` / `port_channel_no`,
+        // holds for the originating node (`pid_channel_no` /
+        // `port_channel_no` / `ref_channel_no`,
         // `erl_node_container_utils.h`): `0` for the local node, a non-zero
         // insertion-ordered value for a remote one. That index is runtime
         // state, not wire state -- a sans-io renderer holding only the Term
-        // cannot compute it. We substitute the creation: `0` (the
-        // local-encoding fast path an undistributed node emits, ADR 0012)
-        // renders as `0` and is byte-faithful; any other creation renders as
-        // itself, a stable non-zero marker that is *not* OTP's index. A term
-        // from a distributed node therefore diverges in this field -- those
-        // stay excluded from the differential oracle.
+        // cannot compute it. The context-bearing APIs require a runtime
+        // resolver and reject an unknown node. The context-free APIs use the
+        // creation as a stable pid/port marker and retain erly-etf's
+        // channel-free reference debug form; neither claims exact remote
+        // identity text.
         //
         // The *shape* is not optional and is what these arms pin: OTP always
-        // prints three fields for a pid (`<0.42.0>`, never `<42.0>`) and two
-        // for a port (`#Port<0.3>`, never `#Port<3>`).
+        // prints three fields for a pid (`<0.42.0>`, never `<42.0>`), two for
+        // a port (`#Port<0.3>`, never `#Port<3>`), and, when a runtime channel
+        // is supplied, a reference channel before its highest-to-lowest ID
+        // words (`#Ref<0.11.10.9>`).
         Term::Pid(p) => {
             // `erl_printf_term.c` PID_DEF: channel, `.`, number, `.`, serial.
             out.push('<');
-            push_u64(out, u64::from(p.creation()));
+            push_u64(
+                out,
+                u64::from(
+                    mode.node_channel(p.node().as_str())?
+                        .unwrap_or_else(|| p.creation()),
+                ),
+            );
             out.push('.');
             push_u64(out, u64::from(p.id()));
             out.push('.');
@@ -211,18 +302,38 @@ fn write_leaf(out: &mut String, term: &Term, depth: i32, mode: Mode) -> bool {
             // goes through `PRINT_UWORD64`, so it is unsigned 64-bit -- an id
             // past `i64::MAX` must not render as a negative number.
             out.push_str("#Port<");
-            push_u64(out, u64::from(p.creation()));
+            push_u64(
+                out,
+                u64::from(
+                    mode.node_channel(p.node().as_str())?
+                        .unwrap_or_else(|| p.creation()),
+                ),
+            );
             out.push('.');
             push_u64(out, p.id());
             out.push('>');
         }
         Term::Reference(r) => {
+            // `erl_printf_term.c` REF_DEF: channel, followed by reference
+            // words from the highest index down to zero. As for pids and
+            // ports above, the sans-io term cannot recover a remote node's
+            // dist-table index. The context-bearing formatter supplies that
+            // index; the context-free surface keeps its documented
+            // channel-free ID-word debug form.
             out.push_str("#Ref<");
-            for (i, id) in r.ids().iter().enumerate() {
-                if i > 0 {
+            if let Some(channel) = mode.node_channel(r.node().as_str())? {
+                push_u64(out, u64::from(channel));
+                for id in r.ids().iter().rev() {
                     out.push('.');
+                    push_u64(out, u64::from(*id));
                 }
-                push_i64(out, i64::from(*id));
+            } else {
+                for (index, id) in r.ids().iter().enumerate() {
+                    if index != 0 {
+                        out.push('.');
+                    }
+                    push_i64(out, i64::from(*id));
+                }
             }
             out.push('>');
         }
@@ -251,9 +362,11 @@ fn write_leaf(out: &mut String, term: &Term, depth: i32, mode: Mode) -> bool {
             push_i64(out, i64::from(nf.old_uniq));
             out.push('>');
         }
-        Term::List { .. } | Term::Tuple(_) | Term::Map(_) | Term::NativeRecord(_) => return false,
+        Term::List { .. } | Term::Tuple(_) | Term::Map(_) | Term::NativeRecord(_) => {
+            return Ok(false);
+        }
     }
-    true
+    Ok(true)
 }
 
 enum RenderFrame<'a> {
@@ -398,19 +511,23 @@ impl<'a> RenderFrame<'a> {
     }
 }
 
-fn write_term_unlimited(out: &mut String, root: &Term, mode: Mode) {
-    if write_leaf(out, root, -1, mode) {
-        return;
+fn write_term_unlimited(
+    out: &mut String,
+    root: &Term,
+    mode: Mode<'_>,
+) -> Result<(), crate::IoLibError> {
+    if write_leaf(out, root, -1, mode)? {
+        return Ok(());
     }
 
     let Some(mut active) = begin_unlimited_compound(out, root, mode) else {
-        return;
+        return Ok(());
     };
     let mut parents = Vec::new();
 
     loop {
         if let Some(child) = active.next_child(out) {
-            if !write_leaf(out, child, -1, mode)
+            if !write_leaf(out, child, -1, mode)?
                 && let Some(child_frame) = begin_unlimited_compound(out, child, mode)
             {
                 parents.push(active);
@@ -419,7 +536,7 @@ fn write_term_unlimited(out: &mut String, root: &Term, mode: Mode) {
         } else if let Some(parent) = parents.pop() {
             active = parent;
         } else {
-            return;
+            return Ok(());
         }
     }
 }
@@ -427,7 +544,7 @@ fn write_term_unlimited(out: &mut String, root: &Term, mode: Mode) {
 fn begin_unlimited_compound<'a>(
     out: &mut String,
     term: &'a Term,
-    mode: Mode,
+    mode: Mode<'_>,
 ) -> Option<RenderFrame<'a>> {
     match term {
         Term::Tuple(elements) => {
@@ -493,10 +610,16 @@ fn begin_unlimited_compound<'a>(
     }
 }
 
-fn write_list(out: &mut String, elements: &[Term], tail: &Term, depth: i32, mode: Mode) {
+fn write_list(
+    out: &mut String,
+    elements: &[Term],
+    tail: &Term,
+    depth: i32,
+    mode: Mode<'_>,
+) -> Result<(), crate::IoLibError> {
     if depth == 1 {
         out.push_str("[...]");
-        return;
+        return Ok(());
     }
 
     // Print mode: printable-list detection. OTP's pretty path only treats a
@@ -510,7 +633,7 @@ fn write_list(out: &mut String, elements: &[Term], tail: &Term, depth: i32, mode
         && elements_are_printable(elements, list_range)
     {
         write_quoted_terms(out, elements);
-        return;
+        return Ok(());
     }
 
     out.push('[');
@@ -520,12 +643,12 @@ fn write_list(out: &mut String, elements: &[Term], tail: &Term, depth: i32, mode
             // OTP's write_tail prints "|..." when depth runs out mid-list.
             out.push_str("|...");
             out.push(']');
-            return;
+            return Ok(());
         }
         if i > 0 {
             out.push(',');
         }
-        write_term(out, el, d - 1, mode);
+        write_term(out, el, d - 1, mode)?;
         d -= 1;
     }
     // Improper tail.
@@ -534,20 +657,26 @@ fn write_list(out: &mut String, elements: &[Term], tail: &Term, depth: i32, mode
             out.push_str("|...");
         } else {
             out.push('|');
-            write_term(out, tail, d - 1, mode);
+            write_term(out, tail, d - 1, mode)?;
         }
     }
     out.push(']');
+    Ok(())
 }
 
-fn write_tuple(out: &mut String, elems: &[Term], depth: i32, mode: Mode) {
+fn write_tuple(
+    out: &mut String,
+    elems: &[Term],
+    depth: i32,
+    mode: Mode<'_>,
+) -> Result<(), crate::IoLibError> {
     if elems.is_empty() {
         out.push_str("{}");
-        return;
+        return Ok(());
     }
     if depth == 1 {
         out.push_str("{...}");
-        return;
+        return Ok(());
     }
     out.push('{');
     let mut d = depth;
@@ -555,31 +684,36 @@ fn write_tuple(out: &mut String, elems: &[Term], depth: i32, mode: Mode) {
         if d == 1 {
             out.push_str(",...");
             out.push('}');
-            return;
+            return Ok(());
         }
         if i > 0 {
             out.push(',');
         }
-        write_term(out, el, d - 1, mode);
+        write_term(out, el, d - 1, mode)?;
         d -= 1;
     }
     out.push('}');
+    Ok(())
 }
 
-fn write_map(out: &mut String, pairs: &[(Term, Term)], depth: i32, mode: Mode) {
+fn write_map(
+    out: &mut String,
+    pairs: &[(Term, Term)],
+    depth: i32,
+    mode: Mode<'_>,
+) -> Result<(), crate::IoLibError> {
     if matches!(mode, Mode::Print { .. }) {
-        write_print_map(out, pairs, depth, mode);
-        return;
+        return write_print_map(out, pairs, depth, mode);
     }
 
     if pairs.is_empty() {
         out.push_str("#{}");
-        return;
+        return Ok(());
     }
     if depth == 1 {
         // OTP write_map: `write_map(_, 1, ...) -> "#{}"`.
         out.push_str("#{}");
-        return;
+        return Ok(());
     }
     // Mirrors OTP's write_map/4 + write_map_body/5:
     // - D0 = D - 1 is the depth at which each key/value is rendered.
@@ -603,9 +737,9 @@ fn write_map(out: &mut String, pairs: &[(Term, Term)], depth: i32, mode: Mode) {
     };
     out.push_str("#{");
     let (first, rest) = ordered.split_first().expect("non-empty checked above");
-    write_term(out, &first.0, d0, mode);
+    write_term(out, &first.0, d0, mode)?;
     out.push_str(" => ");
-    write_term(out, &first.1, d0, mode);
+    write_term(out, &first.1, d0, mode)?;
     let mut d = d0;
     for entry in rest {
         if d == 1 {
@@ -614,12 +748,12 @@ fn write_map(out: &mut String, pairs: &[(Term, Term)], depth: i32, mode: Mode) {
             // emitted regardless of whether more pairs remain.
             out.push_str(",...");
             out.push('}');
-            return;
+            return Ok(());
         }
         out.push(',');
-        write_term(out, &entry.0, d0, mode);
+        write_term(out, &entry.0, d0, mode)?;
         out.push_str(" => ");
-        write_term(out, &entry.1, d0, mode);
+        write_term(out, &entry.1, d0, mode)?;
         d -= 1;
     }
     // OTP write_map_body checks D == 1 before maps:next/1, so ",...}" is
@@ -629,6 +763,7 @@ fn write_map(out: &mut String, pairs: &[(Term, Term)], depth: i32, mode: Mode) {
         out.push_str(",...");
     }
     out.push('}');
+    Ok(())
 }
 
 /// `io_lib_pretty:print_length_map/7` and `print_length_map_pairs/8`.
@@ -637,7 +772,12 @@ fn write_map(out: &mut String, pairs: &[(Term, Term)], depth: i32, mode: Mode) {
 /// checked for exhaustion before the depth countdown. A one-pair map at
 /// depth 2 is therefore complete, while a second pair at that same depth is
 /// replaced by `...`.
-fn write_print_map(out: &mut String, pairs: &[(Term, Term)], depth: i32, mode: Mode) {
+fn write_print_map(
+    out: &mut String,
+    pairs: &[(Term, Term)],
+    depth: i32,
+    mode: Mode<'_>,
+) -> Result<(), crate::IoLibError> {
     out.push_str("#{");
     let entries = MapEntries::new(pairs, mode.sort_map_keys());
     let child_depth = depth - 1;
@@ -647,27 +787,32 @@ fn write_print_map(out: &mut String, pairs: &[(Term, Term)], depth: i32, mode: M
     loop {
         let Some((key, value)) = entries.get(index) else {
             out.push('}');
-            return;
+            return Ok(());
         };
         if remaining == 1 {
             if index != 0 {
                 out.push(',');
             }
             out.push_str("...}");
-            return;
+            return Ok(());
         }
         if index != 0 {
             out.push(',');
         }
-        write_term(out, key, child_depth, mode);
+        write_term(out, key, child_depth, mode)?;
         out.push_str(" => ");
-        write_term(out, value, child_depth, mode);
+        write_term(out, value, child_depth, mode)?;
         index += 1;
         remaining -= 1;
     }
 }
 
-fn write_native_record(out: &mut String, rec: &erly_etf::NativeRecord, depth: i32, mode: Mode) {
+fn write_native_record(
+    out: &mut String,
+    rec: &erly_etf::NativeRecord,
+    depth: i32,
+    mode: Mode<'_>,
+) -> Result<(), crate::IoLibError> {
     out.push('#');
     erly_symbols::push_atom_name(out, rec.module.as_str());
     out.push(':');
@@ -675,7 +820,7 @@ fn write_native_record(out: &mut String, rec: &erly_etf::NativeRecord, depth: i3
     out.push('{');
     if depth == 1 {
         out.push_str("...}");
-        return;
+        return Ok(());
     }
     for (i, (field, value)) in rec.fields.iter().enumerate() {
         if i > 0 {
@@ -683,9 +828,10 @@ fn write_native_record(out: &mut String, rec: &erly_etf::NativeRecord, depth: i3
         }
         erly_symbols::push_atom_name(out, field.as_str());
         out.push_str(" = ");
-        write_term(out, value, depth - 1, mode);
+        write_term(out, value, depth - 1, mode)?;
     }
     out.push('}');
+    Ok(())
 }
 
 /// OTP `io_lib_pretty`'s `?CHARS`: printable binary bytes made visible by
@@ -693,7 +839,7 @@ fn write_native_record(out: &mut String, rec: &erly_etf::NativeRecord, depth: i3
 const PRINTABLE_BINARY_BYTES_PER_DEPTH: usize = 4;
 
 /// `io_lib:write_binary/3` (write mode) and the printable-binary `~p` path.
-fn write_binary(out: &mut String, bytes: &[u8], depth: i32, mode: Mode) {
+fn write_binary(out: &mut String, bytes: &[u8], depth: i32, mode: Mode<'_>) {
     out.push_str("<<");
     if depth == 1 && !bytes.is_empty() {
         out.push_str("...>>");
@@ -979,7 +1125,7 @@ fn push_u64(out: &mut String, v: u64) {
 #[cfg(test)]
 mod tests {
     use erly_etf::{NewFun, Term};
-    use erly_symbols::{Atom, Pid};
+    use erly_symbols::{Atom, Pid, Ref};
 
     use super::{PrintableRange, bigint_decimal, print_single_line, write};
 
@@ -1034,6 +1180,45 @@ mod tests {
         assert!(s.starts_with('<') && s.ends_with('>'), "{s}");
         assert_eq!(s.matches('.').count(), 2, "three fields: {s}");
         assert!(!s.starts_with("<5."), "node-idx field must precede id: {s}");
+    }
+
+    #[test]
+    fn resolved_references_render_channel_then_reversed_unsigned_words() {
+        let current = Atom::known("current@host");
+        let remote = Atom::known("remote@host");
+        let channel = |node: &str| match node {
+            "current@host" => Some(0),
+            "remote@host" => Some(73),
+            other => panic!("unexpected identity node {other}"),
+        };
+
+        for (reference, expected) in [
+            (Ref::new(current.clone(), 4, &[9]).unwrap(), "#Ref<0.9>"),
+            (
+                Ref::new(remote.clone(), 0, &[9, 0, u32::MAX]).unwrap(),
+                "#Ref<73.4294967295.0.9>",
+            ),
+            (
+                Ref::new(remote, 0, &[0, 1, 0, u32::MAX, 0]).unwrap(),
+                "#Ref<73.0.4294967295.0.1.0>",
+            ),
+        ] {
+            let reference = Term::Reference(reference);
+            assert_eq!(
+                super::write_with_node_channels(&reference, channel).unwrap(),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn context_free_reference_does_not_claim_a_runtime_channel() {
+        let reference = Term::Reference(Ref::new(node(), 0, &[9, 10, 11]).unwrap());
+        assert_eq!(write(&reference), "#Ref<9.10.11>");
+        assert_eq!(
+            print_single_line(&reference, -1, true, false, false, PrintableRange::Latin1),
+            "#Ref<9.10.11>"
+        );
     }
 
     fn local_new_fun(module: &str, old_index: i32, old_uniq: i32) -> Term {

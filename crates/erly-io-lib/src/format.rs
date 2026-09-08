@@ -14,7 +14,7 @@ use erly_etf::Term;
 
 use crate::error::IoLibError;
 use crate::float;
-use crate::write::{self, PrintableRange};
+use crate::write::{self, NodeChannelResolver, PrintableRange};
 
 /// Cumulative allocation bound for one rendered output.
 const MAX_RENDERED_OUTPUT_UNITS: usize = 16 * 1024 * 1024;
@@ -77,6 +77,28 @@ pub fn format(format: &str, args: &[Term]) -> Result<String, IoLibError> {
     format_with_printable_range(format, args, PrintableRange::Latin1)
 }
 
+/// Render `format` with the runtime channel number for every identity node.
+///
+/// OTP prints the current node as channel `0` and a remote node as its
+/// dist-table atom index. Neither value is part of ETF identity data, so a
+/// runtime that owns that table supplies it through `node_channel`. The
+/// callback receives the canonical node name and returns `None` when the node
+/// has no channel in that runtime. Pids, ports, and references at any nesting
+/// depth use the callback.
+///
+/// # Errors
+///
+/// Returns an [`IoLibError`] under the same conditions as [`format()`], or
+/// [`IoLibError::MissingIdentityNodeChannel`] when the resolver returns
+/// `None` for a node reached anywhere in the rendered term graph.
+pub fn format_with_node_channels(
+    format: &str,
+    args: &[Term],
+    node_channel: impl Fn(&str) -> Option<u32>,
+) -> Result<String, IoLibError> {
+    render_chardata(format, args, PrintableRange::Latin1, Some(&node_channel))?.into_string()
+}
+
 /// Render `format` to flattened OTP chardata.
 ///
 /// Unlike the owned-`String` [`format()`] convenience surface, this preserves
@@ -105,7 +127,7 @@ pub fn format_with_printable_range(
     args: &[Term],
     range: PrintableRange,
 ) -> Result<String, IoLibError> {
-    render_chardata(format, args, range)?.into_string()
+    render_chardata(format, args, range, None)?.into_string()
 }
 
 /// Render `format` to flattened OTP chardata with an explicit host printable
@@ -119,13 +141,14 @@ pub fn format_chardata_with_printable_range(
     args: &[Term],
     range: PrintableRange,
 ) -> Result<Term, IoLibError> {
-    render_chardata(format, args, range)?.into_term()
+    render_chardata(format, args, range, None)?.into_term()
 }
 
 fn render_chardata(
     format: &str,
     args: &[Term],
     range: PrintableRange,
+    node_channel: Option<NodeChannelResolver<'_>>,
 ) -> Result<RenderedChardata, IoLibError> {
     let bytes = format.as_bytes();
     let mut out = RenderedChardata::default();
@@ -151,7 +174,7 @@ fn render_chardata(
         i += 1; // consume `~`
         let (spec, next_i) = collect_cseq(format, i, args, &mut arg_idx, cseq_start)?;
         i = next_i;
-        render_control(&mut out, &spec, args, &mut arg_idx, range)?;
+        render_control(&mut out, &spec, args, &mut arg_idx, range, node_channel)?;
         out.check_limit()?;
     }
 
@@ -790,6 +813,7 @@ fn render_control(
     args: &[Term],
     arg_idx: &mut usize,
     range: PrintableRange,
+    node_channel: Option<NodeChannelResolver<'_>>,
 ) -> Result<(), IoLibError> {
     let c = spec.control;
     match c {
@@ -825,7 +849,12 @@ fn render_control(
         }
         'w' => {
             let arg = take_arg(args, arg_idx, 'w')?;
-            let s = write::write_mode(arg, -1, spec.map_sort);
+            let s = match node_channel {
+                None => write::write_mode(arg, -1, spec.map_sort),
+                Some(resolve) => {
+                    write::write_mode_with_node_channels(arg, -1, spec.map_sort, Some(resolve))?
+                }
+            };
             push_term_field(out, &s, spec)?;
         }
         'W' => {
@@ -836,13 +865,35 @@ fn render_control(
                 control: 'W',
                 value: dv,
             })?;
-            let s = write::write_mode(arg, depth, spec.map_sort);
+            let s = match node_channel {
+                None => write::write_mode(arg, depth, spec.map_sort),
+                Some(resolve) => {
+                    write::write_mode_with_node_channels(arg, depth, spec.map_sort, Some(resolve))?
+                }
+            };
             push_term_field(out, &s, spec)?;
         }
         'p' => {
             let arg = take_arg(args, arg_idx, 'p')?;
-            let s =
-                write::print_single_line(arg, -1, spec.strings, spec.unicode, spec.map_sort, range);
+            let s = match node_channel {
+                None => write::print_single_line(
+                    arg,
+                    -1,
+                    spec.strings,
+                    spec.unicode,
+                    spec.map_sort,
+                    range,
+                ),
+                Some(resolve) => write::print_single_line_with_node_channels(
+                    arg,
+                    -1,
+                    spec.strings,
+                    spec.unicode,
+                    spec.map_sort,
+                    range,
+                    Some(resolve),
+                )?,
+            };
             push_term_field(out, &s, spec)?;
         }
         'P' => {
@@ -853,14 +904,25 @@ fn render_control(
                 control: 'P',
                 value: dv,
             })?;
-            let s = write::print_single_line(
-                arg,
-                depth,
-                spec.strings,
-                spec.unicode,
-                spec.map_sort,
-                range,
-            );
+            let s = match node_channel {
+                None => write::print_single_line(
+                    arg,
+                    depth,
+                    spec.strings,
+                    spec.unicode,
+                    spec.map_sort,
+                    range,
+                ),
+                Some(resolve) => write::print_single_line_with_node_channels(
+                    arg,
+                    depth,
+                    spec.strings,
+                    spec.unicode,
+                    spec.map_sort,
+                    range,
+                    Some(resolve),
+                )?,
+            };
             push_term_field(out, &s, spec)?;
         }
         'e' => {
