@@ -42,8 +42,8 @@ use dreamvm_gc::{ProcessDetachedIoReplyShape, ProcessDetachedMessageRootBatch};
 use dreamvm_term::{AtomIndex, Pid, Port as DreamPort, Ref as DreamRef, VmIdentityDomain};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
-    DetachedTerm, ExecutionWord, OwnedTerm, OwnedTermCohort, RegionSetOwnerBuildRejection,
-    SchedulerTermLease,
+    DetachedTerm, ExecutionWord, OwnedTerm, PreparedTermBuildPlan, RegionSetOwnerBuildRejection,
+    RegionSetTermBuildRejection, SchedulerTermLease,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
@@ -65,8 +65,9 @@ use crate::inbox::ResidentRootlessStagedFrontPreparation;
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::inbox::{
     PreparedResidentInboxPublication, PreparedResidentSignalPublication,
-    PreparedSchedulerResidentInboxPostcommitPublication, ResidentInboxPublicationPreparationError,
-    ResidentSeqTraceToken, ResidentSignalPublicationPreparationError,
+    PreparedSchedulerResidentInboxPostcommitPublication, ResidentInboxMsgToken,
+    ResidentInboxPublicationPreparationError, ResidentSeqTraceToken,
+    ResidentSignalFoldPublicationReservation, ResidentSignalPublicationPreparationError,
     ResidentSignalPublicationRecipe, ResidentStagedMessage,
     SchedulerResidentInboxPostcommitPublication,
 };
@@ -404,6 +405,7 @@ pub enum FiberPark {
     /// is empty (or the shared deadline fires -- the remaining `pending` then all
     /// fail). Replies are held detached off-heap so they survive the multi-slot
     /// gather regardless of GC.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     MultiCall {
         /// Input servers in caller order. Repeated pids retain separate slots.
         servers: Vec<Pid>,
@@ -589,6 +591,7 @@ impl FiberPark {
             Self::Deliver(delivery) => {
                 let _: &FiberDeliver = delivery;
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::MultiCall {
                 servers,
                 pending,
@@ -600,14 +603,8 @@ impl FiberPark {
             } => {
                 let _: &Vec<Pid> = servers;
                 let _: &Vec<(usize, DreamRef, Pid)> = pending;
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &Vec<(usize, dreamvm_term::OffHeapTerm)> = replies;
-                #[cfg(feature = "term-heap-kernel-migration")]
-                let _: &Vec<(usize, OwnedTerm)> = replies;
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &Vec<(usize, dreamvm_term::OffHeapTerm)> = server_down;
-                #[cfg(feature = "term-heap-kernel-migration")]
-                let _: &Vec<(usize, OwnedTerm)> = server_down;
                 let _: &Vec<usize> = unroutable;
                 let _: &Vec<usize> = timed_out;
                 let _: &Option<u64> = deadline_abs;
@@ -3765,6 +3762,7 @@ impl<V> RefRegistryMap<V> {
         &self.domain
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn try_reserve(
         &mut self,
         additional: usize,
@@ -4122,6 +4120,7 @@ impl<V> PortRegistryMap<V> {
         }
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn try_reserve(
         &mut self,
         additional: usize,
@@ -4177,6 +4176,7 @@ impl PortRegistrySet {
         Self(PortRegistryMap::new(domain))
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn try_reserve(
         &mut self,
         additional: usize,
@@ -4202,6 +4202,109 @@ impl PortRegistrySet {
 
     pub fn iter(&self) -> impl Iterator<Item = &DreamPort> {
         self.0.iter().map(|(port, ())| port)
+    }
+}
+
+/// Exact process-local generation of one selected signal-fold transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct ResidentSignalFoldRequest {
+    generation: core::num::NonZeroU64,
+}
+
+/// Admission result for the next arrival-ordered selected signal fold.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ResidentSignalFoldAdmission {
+    /// The next signal is rootless control work handled synchronously.
+    NotFront,
+    /// The original signal is rooted in the process holder and its exact inbox
+    /// position now contains the matching rootless placeholder.
+    Accepted(ResidentSignalFoldRequest),
+    /// Cold-state allocation or generation reservation must be retried.
+    Retry,
+}
+
+/// Rootless semantic view of one retained selected signal.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ResidentSignalFoldSnapshot {
+    Exit {
+        from: Pid,
+        reason: ResidentSignalFoldReason,
+        link_exit: bool,
+        normal_kills: bool,
+        has_trace_token: bool,
+        alias_priority: bool,
+    },
+    PortExit {
+        from: DreamPort,
+        reason: ResidentSignalFoldReason,
+    },
+    Down {
+        ref_id: DreamRef,
+        object: crate::MonitorObject,
+        tagged: bool,
+    },
+    AliasMessage {
+        alias: DreamRef,
+        priority: bool,
+    },
+}
+
+/// Rootless exit-reason class retained by a signal-fold snapshot.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ResidentSignalFoldReason {
+    Normal,
+    SystemLimit,
+    Kill,
+    Abnormal,
+}
+
+/// One bounded message plan whose local roots are exactly the signal-fold
+/// category in holder traversal order.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ResidentSignalFoldMessagePlan {
+    plan: PreparedTermBuildPlan,
+    root_count: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSignalFoldMessagePlan {
+    #[doc(hidden)]
+    pub fn into_parts(self) -> (PreparedTermBuildPlan, usize) {
+        (self.plan, self.root_count)
+    }
+}
+
+/// Original signal retained while its exact inbox slot contains a rootless
+/// generation marker.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ResidentSignalFoldHolder {
+    request: ResidentSignalFoldRequest,
+    signal: Signal,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSignalFoldHolder {
+    fn root_count(&self) -> usize {
+        let mut count = 0usize;
+        self.signal.execution_root_count(|_| {
+            count = count
+                .checked_add(1)
+                .expect("signal-fold root count overflowed");
+        });
+        count
+    }
+
+    fn visit_roots_mut<'roots>(&'roots mut self, mut visit: impl FnMut(&'roots mut ExecutionWord)) {
+        self.signal.visit_execution_roots_mut(|_, slot| visit(slot));
     }
 }
 
@@ -4236,6 +4339,31 @@ pub struct ProcessRareState {
     /// VM defaults stay in the shared table store. Keeping only an actual
     /// constraint here leaves the common process's cold-state box unallocated.
     pub(crate) pending_work_limits: Option<PendingWorkLimits>,
+    /// Monotonic generation for process-owned bounded send detach slots.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    resident_send_detach_generation: u64,
+    /// Exact bounded send detach retained while its upper holder is rootless.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    resident_send_detach: Option<(
+        crate::ResidentSendSourceDetachRequest,
+        crate::ResidentSendSourceDetachSession,
+    )>,
+    /// Monotonic generation for the distinct native-mailbox detach slot.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    resident_native_mailbox_detach_generation: u64,
+    /// Bounded current-message detach whose inbox candidate remains installed.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    resident_native_mailbox_detach: Option<(
+        crate::ResidentNativeMailboxDetachRequest,
+        crate::ResidentNativeMailboxDetachSession,
+    )>,
+    /// Monotonic generation for the arrival-ordered selected signal fold.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    resident_signal_fold_generation: u64,
+    /// Exact signal removed from its inbox box while a rootless marker keeps
+    /// the original arrival position occupied.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    resident_signal_fold: Option<ResidentSignalFoldHolder>,
     /// Messages already forwarded out of the VM inbox but not yet received by
     /// this native process body's async or thread execution home.
     pub native_pending_messages: Option<PendingMessageTracker>,
@@ -4488,6 +4616,18 @@ impl ProcessRareState {
             seq_trace_clock,
             seq_trace_lastcnt,
             pending_work_limits,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_send_detach_generation,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_send_detach,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_native_mailbox_detach_generation,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_native_mailbox_detach,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_signal_fold_generation,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_signal_fold,
             native_pending_messages,
             deferred_message_builders,
             next_deferred_message_id,
@@ -4531,6 +4671,24 @@ impl ProcessRareState {
         let _: &i64 = seq_trace_clock;
         let _: &i64 = seq_trace_lastcnt;
         let _: &Option<PendingWorkLimits> = pending_work_limits;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &u64 = resident_send_detach_generation;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<(
+            crate::ResidentSendSourceDetachRequest,
+            crate::ResidentSendSourceDetachSession,
+        )> = resident_send_detach;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &u64 = resident_native_mailbox_detach_generation;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<(
+            crate::ResidentNativeMailboxDetachRequest,
+            crate::ResidentNativeMailboxDetachSession,
+        )> = resident_native_mailbox_detach;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &u64 = resident_signal_fold_generation;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<ResidentSignalFoldHolder> = resident_signal_fold;
         let _: &Option<PendingMessageTracker> = native_pending_messages;
         let _: &HashMap<u64, Box<dyn DeferredMessageBuilder>> = deferred_message_builders;
         let _: &u64 = next_deferred_message_id;
@@ -4622,6 +4780,18 @@ impl ProcessRareState {
             seq_trace_clock: 0,
             seq_trace_lastcnt: 0,
             pending_work_limits: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_send_detach_generation: 0,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_send_detach: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_native_mailbox_detach_generation: 0,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_native_mailbox_detach: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_signal_fold_generation: 0,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_signal_fold: None,
             native_pending_messages: None,
             deferred_message_builders: HashMap::new(),
             next_deferred_message_id: 0,
@@ -5134,11 +5304,17 @@ pub enum ProcessExecutionRootKind {
     PendingOwnerExitReason,
     /// Imported source for one taskless selected introspection request.
     ResidentIntrospectSource,
+    /// Source roots retained by one process-owned bounded send detach.
+    ResidentProcessSendDetach,
+    /// Payload and label roots retained by one bounded current-message take.
+    ResidentNativeMailboxDetach,
+    /// Roots retained by one arrival-ordered selected signal fold.
+    ResidentSignalFold,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessExecutionRootKind {
-    const COUNT: usize = 18;
+    const COUNT: usize = 21;
 
     const fn ordinal(self) -> usize {
         match self {
@@ -5160,6 +5336,9 @@ impl ProcessExecutionRootKind {
             Self::IoOption => 15,
             Self::PendingOwnerExitReason => 16,
             Self::ResidentIntrospectSource => 17,
+            Self::ResidentProcessSendDetach => 18,
+            Self::ResidentNativeMailboxDetach => 19,
+            Self::ResidentSignalFold => 20,
         }
     }
 }
@@ -5455,6 +5634,20 @@ pub(crate) struct PreparedResidentSeqTraceExit {
     clock: i64,
 }
 
+/// One selected send token prepared without advancing process state.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PreparedResidentSeqTraceSend {
+    token: ResidentSeqTraceToken,
+    clock: i64,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentSeqTraceSend {
+    pub(crate) fn fanout_parts(&self) -> (ExecutionWord, crate::inbox::ResidentSeqTraceMetadata) {
+        self.token.fanout_parts()
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentSeqTraceExit {
     pub(crate) fn fanout_parts(&self) -> (ExecutionWord, crate::inbox::ResidentSeqTraceMetadata) {
@@ -5464,6 +5657,22 @@ impl PreparedResidentSeqTraceExit {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl Process {
+    /// Count the resident mailbox root words charged beside selected heap use.
+    ///
+    /// The selected inbox keeps every message payload in the process RegionSet
+    /// and exposes no owning-term iterator. The physical heap observation
+    /// already accounts for each payload graph; this projection contributes
+    /// the one root word per queued payload used by the prospective-block
+    /// max-heap check without exposing inbox entries or execution words.
+    #[doc(hidden)]
+    pub fn selected_mailbox_root_words(&self) -> usize {
+        if self.flags.message_queue_data_off_heap {
+            0
+        } else {
+            self.inbox.resident_root_counts().0
+        }
+    }
+
     /// Capture the process-control half of one selected process-info answer.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -6097,6 +6306,24 @@ impl Process {
                 ProcessExecutionRootKind::ResidentIntrospectSource,
                 usize::from(rare.resident_introspect_source.is_some()),
             );
+            counts.set(
+                ProcessExecutionRootKind::ResidentProcessSendDetach,
+                rare.resident_send_detach
+                    .as_ref()
+                    .map_or(0, |(_, detach)| detach.root_count()),
+            );
+            counts.set(
+                ProcessExecutionRootKind::ResidentNativeMailboxDetach,
+                rare.resident_native_mailbox_detach
+                    .as_ref()
+                    .map_or(0, |(_, detach)| detach.root_count()),
+            );
+            counts.set(
+                ProcessExecutionRootKind::ResidentSignalFold,
+                rare.resident_signal_fold
+                    .as_ref()
+                    .map_or(0, ResidentSignalFoldHolder::root_count),
+            );
         }
         counts.set(
             ProcessExecutionRootKind::PendingOwnerExitReason,
@@ -6145,6 +6372,668 @@ impl Process {
         Ok(output)
     }
 
+    /// Snapshot one selected send token without committing its clock.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_resident_seq_trace_for_bounded_send(
+        &self,
+    ) -> Option<PreparedResidentSeqTraceSend> {
+        let token = self.flags.seq_trace_token.as_ref()?;
+        let sender = self.pid.clone();
+        let (prior_clock, lastcnt) = self.rare_opt().map_or((0, 0), |rare| {
+            (rare.seq_trace_clock, rare.seq_trace_lastcnt)
+        });
+        let clock = prior_clock.saturating_add(1);
+        Some(PreparedResidentSeqTraceSend {
+            token: token.prepared_for_send(sender, clock, lastcnt),
+            clock,
+        })
+    }
+
+    /// Commit a bounded send token after every immutable source role exists.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_resident_seq_trace_for_bounded_send(
+        &mut self,
+        prepared: PreparedResidentSeqTraceSend,
+    ) {
+        self.rare_mut().seq_trace_clock = prepared.clock;
+        self.flags.seq_trace_token = Some(prepared.token);
+    }
+
+    /// Reserve one fresh process-owned bounded send-detach generation.
+    ///
+    /// The cold box is installed before any move-only source enters the
+    /// process. A later source-preparation refusal therefore returns that
+    /// source to its upper holder without needing to roll back allocation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_resident_send_source_detach_slot(
+        &mut self,
+    ) -> Result<crate::ResidentSendSourceDetachRequest, ()> {
+        if self.rare.is_none() {
+            self.rare =
+                Some(ProcessRareStateBox::try_new(self.identity_domain.clone()).map_err(|_| ())?);
+        }
+        let rare = self
+            .rare
+            .as_deref_mut()
+            .expect("one successful send-detach reservation installs cold state");
+        if rare.resident_send_detach.is_some() {
+            return Err(());
+        }
+        rare.resident_send_detach_generation = rare
+            .resident_send_detach_generation
+            .checked_add(1)
+            .ok_or(())?;
+        let generation = core::num::NonZeroU64::new(rare.resident_send_detach_generation)
+            .expect("one incremented send-detach generation is nonzero");
+        Ok(crate::ResidentSendSourceDetachRequest { generation })
+    }
+
+    /// Install one prepared bounded send detach into its reserved generation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn install_resident_send_source_detach(
+        &mut self,
+        request: crate::ResidentSendSourceDetachRequest,
+        detach: crate::ResidentSendSourceDetachSession,
+    ) {
+        let rare = self
+            .rare
+            .as_deref_mut()
+            .expect("one prepared send detach retains its cold-state slot");
+        assert_eq!(
+            rare.resident_send_detach_generation,
+            request.generation.get(),
+            "one bounded send detach installs only into its minted generation"
+        );
+        assert!(
+            rare.resident_send_detach.is_none(),
+            "one process owns at most one bounded send detach"
+        );
+        rare.resident_send_detach = Some((request, detach));
+    }
+
+    /// Whether the exact process-owned bounded send detach remains installed.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn resident_send_source_detach_installed(
+        &self,
+        request: crate::ResidentSendSourceDetachRequest,
+    ) -> bool {
+        self.rare_opt().is_some_and(|rare| {
+            rare.resident_send_detach
+                .as_ref()
+                .is_some_and(|(installed, _)| *installed == request)
+        })
+    }
+
+    /// Borrow the exact process-owned bounded send detach for one operation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_resident_send_source_detach_mut<R>(
+        &mut self,
+        request: crate::ResidentSendSourceDetachRequest,
+        use_detach: impl FnOnce(&mut crate::ResidentSendSourceDetachSession) -> R,
+    ) -> Result<R, ()> {
+        let (installed, detach) = self
+            .rare
+            .as_deref_mut()
+            .and_then(|rare| rare.resident_send_detach.as_mut())
+            .ok_or(())?;
+        if *installed != request {
+            return Err(());
+        }
+        Ok(use_detach(detach))
+    }
+
+    /// Take the exact process-owned bounded send detach for one terminal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_resident_send_source_detach(
+        &mut self,
+        request: crate::ResidentSendSourceDetachRequest,
+    ) -> Result<crate::ResidentSendSourceDetachSession, ()> {
+        let rare = self.rare.as_deref_mut().ok_or(())?;
+        if rare
+            .resident_send_detach
+            .as_ref()
+            .is_none_or(|(installed, _)| *installed != request)
+        {
+            return Err(());
+        }
+        Ok(rare
+            .resident_send_detach
+            .take()
+            .expect("one validated send detach remains installed")
+            .1)
+    }
+
+    /// Cancel and retire the exact process-owned bounded send detach.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn cancel_resident_send_source_detach(
+        &mut self,
+        request: crate::ResidentSendSourceDetachRequest,
+    ) -> bool {
+        self.take_resident_send_source_detach(request).is_ok()
+    }
+
+    /// Reserve one distinct bounded native-mailbox detach generation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_resident_native_mailbox_detach_slot(
+        &mut self,
+    ) -> Result<crate::ResidentNativeMailboxDetachRequest, crate::ResidentNativeMailboxTakeFailure>
+    {
+        if self.rare.is_none() {
+            self.rare = Some(
+                ProcessRareStateBox::try_new(self.identity_domain.clone())
+                    .map_err(crate::ResidentNativeMailboxTakeFailure::ColdState)?,
+            );
+        }
+        let rare = self
+            .rare
+            .as_deref_mut()
+            .expect("one successful mailbox-detach reservation installs cold state");
+        if rare.resident_native_mailbox_detach.is_some() {
+            return Err(crate::ResidentNativeMailboxTakeFailure::SlotOccupied);
+        }
+        rare.resident_native_mailbox_detach_generation = rare
+            .resident_native_mailbox_detach_generation
+            .checked_add(1)
+            .ok_or(crate::ResidentNativeMailboxTakeFailure::StaleCandidate)?;
+        let generation = core::num::NonZeroU64::new(rare.resident_native_mailbox_detach_generation)
+            .expect("one incremented native-mailbox detach generation is nonzero");
+        Ok(crate::ResidentNativeMailboxDetachRequest { generation })
+    }
+
+    /// Install one bounded current-message detach into its minted generation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn install_resident_native_mailbox_detach(
+        &mut self,
+        request: crate::ResidentNativeMailboxDetachRequest,
+        detach: crate::ResidentNativeMailboxDetachSession,
+    ) {
+        let rare = self
+            .rare
+            .as_deref_mut()
+            .expect("one native-mailbox detach retains its cold-state slot");
+        assert_eq!(
+            rare.resident_native_mailbox_detach_generation,
+            request.generation.get(),
+            "one native-mailbox detach installs only into its minted generation"
+        );
+        assert!(
+            rare.resident_native_mailbox_detach.is_none(),
+            "one process owns at most one native-mailbox detach"
+        );
+        rare.resident_native_mailbox_detach = Some((request, detach));
+    }
+
+    /// Return the exact installed current-message detach generation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn resident_native_mailbox_detach_request(
+        &self,
+    ) -> Option<crate::ResidentNativeMailboxDetachRequest> {
+        self.rare_opt()
+            .and_then(|rare| rare.resident_native_mailbox_detach.as_ref())
+            .map(|(request, _)| *request)
+    }
+
+    /// Borrow one exact current-message detach for a bounded lower operation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_resident_native_mailbox_detach_mut<R>(
+        &mut self,
+        request: crate::ResidentNativeMailboxDetachRequest,
+        use_detach: impl FnOnce(&mut crate::ResidentNativeMailboxDetachSession) -> R,
+    ) -> Result<R, crate::ResidentNativeMailboxTakeFailure> {
+        let (installed, detach) = self
+            .rare
+            .as_deref_mut()
+            .and_then(|rare| rare.resident_native_mailbox_detach.as_mut())
+            .ok_or(crate::ResidentNativeMailboxTakeFailure::StaleCandidate)?;
+        if *installed != request {
+            return Err(crate::ResidentNativeMailboxTakeFailure::StaleCandidate);
+        }
+        Ok(use_detach(detach))
+    }
+
+    /// Take the exact ready current-message detach for its one terminal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_resident_native_mailbox_detach(
+        &mut self,
+        request: crate::ResidentNativeMailboxDetachRequest,
+    ) -> Result<crate::ResidentNativeMailboxDetachSession, crate::ResidentNativeMailboxTakeFailure>
+    {
+        let rare = self
+            .rare
+            .as_deref_mut()
+            .ok_or(crate::ResidentNativeMailboxTakeFailure::StaleCandidate)?;
+        if rare
+            .resident_native_mailbox_detach
+            .as_ref()
+            .is_none_or(|(installed, _)| *installed != request)
+        {
+            return Err(crate::ResidentNativeMailboxTakeFailure::StaleCandidate);
+        }
+        Ok(rare
+            .resident_native_mailbox_detach
+            .take()
+            .expect("one validated native-mailbox detach remains installed")
+            .1)
+    }
+
+    /// Cancel one exact current-message detach without touching its candidate.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn cancel_resident_native_mailbox_detach(
+        &mut self,
+        request: crate::ResidentNativeMailboxDetachRequest,
+    ) -> bool {
+        self.take_resident_native_mailbox_detach(request).is_ok()
+    }
+
+    /// Move the next term-bearing ordinary signal into the process-owned fold
+    /// holder while leaving a rootless marker at its exact arrival position.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn admit_next_resident_signal_fold(&mut self) -> ResidentSignalFoldAdmission {
+        if let Some(request) = self
+            .rare_opt()
+            .and_then(|rare| rare.resident_signal_fold.as_ref())
+            .map(|holder| holder.request)
+        {
+            return if self.inbox.next_resident_signal_fold_placeholder() == Some(request.generation)
+            {
+                ResidentSignalFoldAdmission::Accepted(request)
+            } else {
+                ResidentSignalFoldAdmission::Retry
+            };
+        }
+        if !self.inbox.next_signal_is_resident_fold_candidate() {
+            return ResidentSignalFoldAdmission::NotFront;
+        }
+        if self.rare.is_none() {
+            let Ok(rare) = ProcessRareStateBox::try_new(self.identity_domain.clone()) else {
+                return ResidentSignalFoldAdmission::Retry;
+            };
+            self.rare = Some(rare);
+        }
+        let rare = self
+            .rare
+            .as_deref_mut()
+            .expect("one successful signal-fold preflight installs cold state");
+        let Some(next_generation) = rare.resident_signal_fold_generation.checked_add(1) else {
+            return ResidentSignalFoldAdmission::Retry;
+        };
+        let generation = core::num::NonZeroU64::new(next_generation)
+            .expect("one incremented signal-fold generation is nonzero");
+        let Some(signal) = self
+            .inbox
+            .install_resident_signal_fold_placeholder(generation)
+        else {
+            return ResidentSignalFoldAdmission::NotFront;
+        };
+        let request = ResidentSignalFoldRequest { generation };
+        rare.resident_signal_fold_generation = next_generation;
+        rare.resident_signal_fold = Some(ResidentSignalFoldHolder { request, signal });
+        ResidentSignalFoldAdmission::Accepted(request)
+    }
+
+    /// Return the exact installed selected signal-fold generation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn resident_signal_fold_request(&self) -> Option<ResidentSignalFoldRequest> {
+        self.rare_opt()
+            .and_then(|rare| rare.resident_signal_fold.as_ref())
+            .map(|holder| holder.request)
+    }
+
+    /// Borrow the original signal retained by one exact fold generation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_resident_signal_fold<R>(
+        &self,
+        request: ResidentSignalFoldRequest,
+        use_signal: impl FnOnce(&Signal) -> R,
+    ) -> Result<R, ()> {
+        let holder = self
+            .rare_opt()
+            .and_then(|rare| rare.resident_signal_fold.as_ref())
+            .filter(|holder| holder.request == request)
+            .ok_or(())?;
+        Ok(use_signal(&holder.signal))
+    }
+
+    /// Project the identity-only decision data of one retained signal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_signal_fold_snapshot(
+        &self,
+        request: ResidentSignalFoldRequest,
+    ) -> Result<ResidentSignalFoldSnapshot, ()> {
+        self.with_resident_signal_fold(request, |signal| match signal {
+            Signal::Exit {
+                from,
+                reason,
+                link_exit,
+                normal_kills,
+                trace_token,
+                priority,
+            } => ResidentSignalFoldSnapshot::Exit {
+                from: from.clone(),
+                reason: match reason {
+                    ExitReason::Normal => ResidentSignalFoldReason::Normal,
+                    ExitReason::SystemLimit => ResidentSignalFoldReason::SystemLimit,
+                    ExitReason::Kill => ResidentSignalFoldReason::Kill,
+                    ExitReason::Abnormal(_) => ResidentSignalFoldReason::Abnormal,
+                },
+                link_exit: *link_exit,
+                normal_kills: *normal_kills,
+                has_trace_token: trace_token.is_some(),
+                alias_priority: *priority,
+            },
+            Signal::PortExit { from, reason } => ResidentSignalFoldSnapshot::PortExit {
+                from: from.clone(),
+                reason: match reason {
+                    ExitReason::Normal => ResidentSignalFoldReason::Normal,
+                    ExitReason::SystemLimit => ResidentSignalFoldReason::SystemLimit,
+                    ExitReason::Kill => ResidentSignalFoldReason::Kill,
+                    ExitReason::Abnormal(_) => ResidentSignalFoldReason::Abnormal,
+                },
+            },
+            Signal::Down {
+                ref_id,
+                object,
+                reason: _,
+                tag,
+            } => ResidentSignalFoldSnapshot::Down {
+                ref_id: ref_id.clone(),
+                object: object.clone(),
+                tagged: tag.is_some(),
+            },
+            Signal::AliasMsg {
+                alias, priority, ..
+            } => ResidentSignalFoldSnapshot::AliasMessage {
+                alias: alias.clone(),
+                priority: *priority,
+            },
+            _ => unreachable!("one signal-fold holder retains a classified signal"),
+        })
+    }
+
+    /// Prepare the canonical mailbox tuple for one converting signal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_resident_signal_fold_message(
+        &self,
+        request: ResidentSignalFoldRequest,
+    ) -> Result<ResidentSignalFoldMessagePlan, ()> {
+        let snapshot = self.resident_signal_fold_snapshot(request)?;
+        let (root_count, plan) = match snapshot {
+            ResidentSignalFoldSnapshot::Down {
+                ref_id,
+                object,
+                tagged,
+            } => {
+                let root_count = 1 + usize::from(tagged);
+                let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
+                    let tag = if tagged {
+                        builder.existing(
+                            roots
+                                .get(0)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?
+                    } else {
+                        builder.atom(erly_symbols::Atom::known("DOWN"))?
+                    };
+                    let reference = builder.reference(ref_id)?;
+                    let process = builder.atom(erly_symbols::Atom::known("process"))?;
+                    let object = match object {
+                        crate::MonitorObject::Pid(pid) => builder.pid(pid)?,
+                        crate::MonitorObject::Name { name, node } => {
+                            let name = builder.atom(name.atom().clone())?;
+                            let node = builder.atom(node.atom().clone())?;
+                            builder.tuple(&[name, node])?
+                        }
+                    };
+                    let reason = builder.existing(
+                        roots
+                            .get(usize::from(tagged))
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let message = builder.tuple(&[tag, reference, process, object, reason])?;
+                    let output = builder.tuple(&[message])?;
+                    builder.select_result(output)
+                })
+                .map_err(|_| ())?;
+                (root_count, plan)
+            }
+            ResidentSignalFoldSnapshot::Exit {
+                from,
+                reason,
+                has_trace_token,
+                ..
+            } => {
+                let root_count = usize::from(reason == ResidentSignalFoldReason::Abnormal)
+                    + usize::from(has_trace_token);
+                let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
+                    let tag = builder.atom(erly_symbols::Atom::known("EXIT"))?;
+                    let from = builder.pid(from)?;
+                    let reason = match reason {
+                        ResidentSignalFoldReason::Normal => {
+                            builder.atom(erly_symbols::Atom::known("normal"))?
+                        }
+                        ResidentSignalFoldReason::SystemLimit => {
+                            builder.atom(erly_symbols::Atom::known("system_limit"))?
+                        }
+                        ResidentSignalFoldReason::Kill => {
+                            builder.atom(erly_symbols::Atom::known("kill"))?
+                        }
+                        ResidentSignalFoldReason::Abnormal => builder.existing(
+                            roots
+                                .get(0)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?,
+                    };
+                    let message = builder.tuple(&[tag, from, reason])?;
+                    let output = builder.tuple(&[message])?;
+                    builder.select_result(output)
+                })
+                .map_err(|_| ())?;
+                (root_count, plan)
+            }
+            ResidentSignalFoldSnapshot::PortExit { from, reason } => {
+                let root_count = usize::from(reason == ResidentSignalFoldReason::Abnormal);
+                let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
+                    let tag = builder.atom(erly_symbols::Atom::known("EXIT"))?;
+                    let from = builder.port(from)?;
+                    let reason = match reason {
+                        ResidentSignalFoldReason::Normal => {
+                            builder.atom(erly_symbols::Atom::known("normal"))?
+                        }
+                        ResidentSignalFoldReason::SystemLimit => {
+                            builder.atom(erly_symbols::Atom::known("system_limit"))?
+                        }
+                        ResidentSignalFoldReason::Kill => {
+                            builder.atom(erly_symbols::Atom::known("killed"))?
+                        }
+                        ResidentSignalFoldReason::Abnormal => builder.existing(
+                            roots
+                                .get(0)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?,
+                    };
+                    let message = builder.tuple(&[tag, from, reason])?;
+                    let output = builder.tuple(&[message])?;
+                    builder.select_result(output)
+                })
+                .map_err(|_| ())?;
+                (root_count, plan)
+            }
+            ResidentSignalFoldSnapshot::AliasMessage { .. } => {
+                let root_count =
+                    self.with_resident_signal_fold(request, |signal| match signal {
+                        Signal::AliasMsg { token, .. } => {
+                            1 + usize::from(matches!(token, ResidentInboxMsgToken::Token(_)))
+                        }
+                        _ => unreachable!(),
+                    })?;
+                let plan = PreparedTermBuildPlan::build(root_count, |builder, roots| {
+                    let message = builder.existing(
+                        roots
+                            .get(0)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let output = builder.tuple(&[message])?;
+                    builder.select_result(output)
+                })
+                .map_err(|_| ())?;
+                (root_count, plan)
+            }
+        };
+        Ok(ResidentSignalFoldMessagePlan { plan, root_count })
+    }
+
+    /// Cancel one exact signal fold and restore the original signal in place.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn cancel_resident_signal_fold(&mut self, request: ResidentSignalFoldRequest) -> bool {
+        let Some(rare) = self.rare.as_deref_mut() else {
+            return false;
+        };
+        if rare
+            .resident_signal_fold
+            .as_ref()
+            .is_none_or(|holder| holder.request != request)
+        {
+            return false;
+        }
+        let holder = rare
+            .resident_signal_fold
+            .take()
+            .expect("one validated signal-fold holder remains installed");
+        self.inbox
+            .restore_resident_signal_fold_placeholder(request.generation, holder.signal)
+            .unwrap_or_else(|_| panic!("one signal-fold cancellation retains its placeholder"));
+        true
+    }
+
+    /// Reserve one exact message terminal for the retained signal fold.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn reserve_resident_signal_fold_publication(
+        &mut self,
+        request: ResidentSignalFoldRequest,
+        priority: bool,
+        monitor_ref: Option<DreamRef>,
+    ) -> Result<ResidentSignalFoldPublicationReservation, ()> {
+        let root_count = self
+            .rare_opt()
+            .and_then(|rare| rare.resident_signal_fold.as_ref())
+            .filter(|holder| holder.request == request)
+            .map(|holder| match &holder.signal {
+                Signal::Exit { trace_token, .. } => 1 + usize::from(trace_token.is_some()),
+                Signal::AliasMsg { token, .. } => match token {
+                    ResidentInboxMsgToken::Token(_) => 2,
+                    ResidentInboxMsgToken::Undefined
+                    | ResidentInboxMsgToken::Nil
+                    | ResidentInboxMsgToken::MonitorDown(_) => 1,
+                },
+                Signal::Down { .. } | Signal::PortExit { .. } => 1,
+                _ => 0,
+            })
+            .ok_or(())?;
+        self.inbox.reserve_resident_signal_fold_publication(
+            request.generation,
+            priority,
+            root_count,
+            monitor_ref,
+        )
+    }
+
+    /// Cancel one unchanged message terminal reservation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn cancel_resident_signal_fold_publication(
+        &mut self,
+        reservation: ResidentSignalFoldPublicationReservation,
+    ) -> bool {
+        self.inbox
+            .cancel_resident_signal_fold_publication(reservation)
+            .is_ok()
+    }
+
+    /// Publish one built signal-fold message and retire the original signal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn publish_resident_signal_fold(
+        &mut self,
+        request: ResidentSignalFoldRequest,
+        reservation: ResidentSignalFoldPublicationReservation,
+        message: ExecutionWord,
+    ) {
+        let rare = self
+            .rare
+            .as_deref_mut()
+            .expect("one signal-fold terminal retains cold state");
+        assert!(
+            rare.resident_signal_fold
+                .as_ref()
+                .is_some_and(|holder| holder.request == request)
+        );
+        let holder = rare
+            .resident_signal_fold
+            .take()
+            .expect("one validated signal-fold terminal retains its source");
+        let token = match holder.signal {
+            Signal::Exit { trace_token, .. } => {
+                trace_token.map_or(ResidentInboxMsgToken::Nil, ResidentInboxMsgToken::Token)
+            }
+            Signal::PortExit { .. } => ResidentInboxMsgToken::Nil,
+            Signal::Down { .. } => ResidentInboxMsgToken::Undefined,
+            Signal::AliasMsg { token, .. } => token,
+            _ => unreachable!("only a converting signal reserves message publication"),
+        };
+        self.inbox
+            .publish_resident_signal_fold(reservation, message, token);
+    }
+
+    /// Remove one non-converting signal-fold marker and return its source.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_discarded_resident_signal_fold(
+        &mut self,
+        request: ResidentSignalFoldRequest,
+    ) -> Result<Signal, ()> {
+        let rare = self.rare.as_deref_mut().ok_or(())?;
+        if rare
+            .resident_signal_fold
+            .as_ref()
+            .is_none_or(|holder| holder.request != request)
+        {
+            return Err(());
+        }
+        if !self
+            .inbox
+            .discard_resident_signal_fold_placeholder(request.generation)
+        {
+            return Err(());
+        }
+        Ok(rare
+            .resident_signal_fold
+            .take()
+            .expect("one discarded signal fold retains its source")
+            .signal)
+    }
+
     /// Prepare one selected exit trace token without advancing process state.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn prepare_resident_seq_trace_for_exit(
@@ -6183,9 +7072,9 @@ impl Process {
     /// an internal holder-classification invariant violation.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn visit_execution_roots_mut(
-        &mut self,
-        mut visit: impl for<'slot> FnMut(ProcessExecutionRootKind, &'slot mut ExecutionWord),
+    pub fn visit_execution_roots_mut<'roots>(
+        &'roots mut self,
+        mut visit: impl FnMut(ProcessExecutionRootKind, &'roots mut ExecutionWord),
     ) -> ProcessSelectedExecutionRootCensus {
         let expected = self.execution_root_counts();
         let inbox = &mut self.inbox;
@@ -6228,6 +7117,24 @@ impl Process {
             if let Some(source) = rare.resident_introspect_source.as_mut() {
                 visit(ProcessExecutionRootKind::ResidentIntrospectSource, source);
                 visited.increment(ProcessExecutionRootKind::ResidentIntrospectSource);
+            }
+            if let Some((_, detach)) = rare.resident_send_detach.as_mut() {
+                detach.visit_roots_mut(|slot| {
+                    visit(ProcessExecutionRootKind::ResidentProcessSendDetach, slot);
+                    visited.increment(ProcessExecutionRootKind::ResidentProcessSendDetach);
+                });
+            }
+            if let Some((_, detach)) = rare.resident_native_mailbox_detach.as_mut() {
+                detach.visit_roots_mut(|slot| {
+                    visit(ProcessExecutionRootKind::ResidentNativeMailboxDetach, slot);
+                    visited.increment(ProcessExecutionRootKind::ResidentNativeMailboxDetach);
+                });
+            }
+            if let Some(holder) = rare.resident_signal_fold.as_mut() {
+                holder.visit_roots_mut(|slot| {
+                    visit(ProcessExecutionRootKind::ResidentSignalFold, slot);
+                    visited.increment(ProcessExecutionRootKind::ResidentSignalFold);
+                });
             }
             for request in &mut rare.pending_system_gc {
                 visit(
@@ -8510,6 +9417,8 @@ mod migration_tests {
     use core::convert::Infallible;
 
     use super::*;
+    use crate::ProcessTermContext;
+    use dreamvm_term::OwnedTermCohort;
 
     fn publish_signal_recipe(
         process: &mut Process,
@@ -8557,6 +9466,153 @@ mod migration_tests {
         let admission = Process::new_in_term_domain(domain, pid, SpawnOpts::default(), &lease)
             .expect("the matching scheduler lease admits one process");
         (admission, lease, term_owner, runtime_owner)
+    }
+
+    #[test]
+    fn signal_fold_retry_keeps_the_source_rooted_while_direct_kill_preempts() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let from = process.pid.clone();
+        let reason = dreamvm_term::execution_word_proof()
+            .small(73)
+            .expect("one abnormal reason word");
+        process.push_signal(Signal::Exit {
+            from: from.clone(),
+            reason: ExitReason::Abnormal(ResidentSignalRoot::unpublished(reason)),
+            link_exit: true,
+            normal_kills: false,
+            trace_token: None,
+            priority: false,
+        });
+        let ResidentSignalFoldAdmission::Accepted(request) =
+            process.admit_next_resident_signal_fold()
+        else {
+            panic!("the front abnormal exit is admitted into the owner fold")
+        };
+        assert_eq!(
+            process
+                .execution_root_counts()
+                .get(ProcessExecutionRootKind::ResidentSignalFold),
+            1
+        );
+
+        process.push_signal(Signal::Exit {
+            from,
+            reason: ExitReason::Kill,
+            link_exit: false,
+            normal_kills: false,
+            trace_token: None,
+            priority: false,
+        });
+        assert_eq!(
+            process.admit_next_resident_signal_fold(),
+            ResidentSignalFoldAdmission::Retry,
+            "direct kill preempts without withdrawing the ordinary marker"
+        );
+        assert!(matches!(
+            process.pop_high_prio_signal(),
+            Some(Signal::Exit {
+                reason: ExitReason::Kill,
+                link_exit: false,
+                ..
+            })
+        ));
+        assert!(process.cancel_resident_signal_fold(request));
+        assert!(matches!(
+            process.next_signal(),
+            Some(Signal::Exit {
+                reason: ExitReason::Abnormal(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn signal_fold_publication_retires_the_marker_and_keeps_later_signal_order() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let from = process.pid.clone();
+        let reason = dreamvm_term::execution_word_proof()
+            .small(81)
+            .expect("one abnormal reason word");
+        process.push_signal(Signal::Exit {
+            from: from.clone(),
+            reason: ExitReason::Abnormal(ResidentSignalRoot::unpublished(reason)),
+            link_exit: false,
+            normal_kills: false,
+            trace_token: None,
+            priority: false,
+        });
+        process.push_signal(Signal::Link { from: from.clone() });
+        let ResidentSignalFoldAdmission::Accepted(request) =
+            process.admit_next_resident_signal_fold()
+        else {
+            panic!("the front abnormal exit is admitted into the owner fold")
+        };
+        let reservation = process
+            .reserve_resident_signal_fold_publication(request, false, None)
+            .expect("one exact ordinary publication reservation");
+        let message = dreamvm_term::execution_word_proof()
+            .small(99)
+            .expect("one built message word");
+        process.publish_resident_signal_fold(request, reservation, message);
+
+        let counts = process.execution_root_counts();
+        assert_eq!(counts.get(ProcessExecutionRootKind::ResidentSignalFold), 0);
+        assert_eq!(counts.get(ProcessExecutionRootKind::InboxMessage), 1);
+        assert!(matches!(process.next_signal(), Some(Signal::Link { from: peer }) if peer == from));
+    }
+
+    #[test]
+    fn bounded_send_detach_slot_is_generation_bound_and_cancelled_exactly() {
+        let mut fixture = process_admission();
+        let (admission, lease, _, _) = &mut fixture;
+        let request = admission
+            .process
+            .prepare_resident_send_source_detach_slot()
+            .expect("the fresh process reserves one detach generation");
+        let source = OwnedTerm::portable_small(47).expect("one small integer is portable");
+        let detach = admission.heap.with_term_scope(|mut scope| {
+            ProcessTermContext::new(&mut scope)
+                .start_owned_resident_send_source_detach(&admission.process, lease, source, 0)
+                .expect("a tokenless owned payload needs no resident roots")
+        });
+        assert_eq!(detach.root_count(), 0);
+        admission
+            .process
+            .install_resident_send_source_detach(request, detach);
+        assert!(
+            admission
+                .process
+                .resident_send_source_detach_installed(request)
+        );
+        assert!(
+            admission
+                .process
+                .prepare_resident_send_source_detach_slot()
+                .is_err()
+        );
+
+        assert!(
+            admission
+                .process
+                .cancel_resident_send_source_detach(request)
+        );
+        assert!(
+            !admission
+                .process
+                .resident_send_source_detach_installed(request)
+        );
+        assert!(
+            !admission
+                .process
+                .cancel_resident_send_source_detach(request)
+        );
+        let next = admission
+            .process
+            .prepare_resident_send_source_detach_slot()
+            .expect("the retired slot mints a later generation");
+        assert_ne!(request, next);
     }
 
     #[test]

@@ -180,6 +180,15 @@ impl SelectedEtfTermBuildRecipe {
     /// Every visited term and retained scalar byte is charged before the
     /// recipe is published. On failure the caller still owns the exact source
     /// tree unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SelectedEtfTermBuildRecipeFailure::Capacity`] when allocation
+    /// fails or the source exceeds the term or scalar-byte envelope. Invalid
+    /// canonical identities return
+    /// [`SelectedEtfTermBuildRecipeFailure::Identity`], while a local fun whose
+    /// creator cannot be normalized for the receiving VM returns
+    /// [`SelectedEtfTermBuildRecipeFailure::LocalIdentity`].
     pub fn from_structurally_validated(
         source: &Term,
         identity_domain: &VmIdentityDomain,
@@ -442,6 +451,11 @@ impl SelectedEtfTermBuildRecipe {
     }
 
     /// Visit canonical atoms in ETF decode order for prepublication admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error produced by `visit` and does not visit any
+    /// later atom.
     pub fn try_for_each_atom<E>(
         &self,
         mut visit: impl FnMut(&Atom) -> Result<(), E>,
@@ -453,6 +467,11 @@ impl SelectedEtfTermBuildRecipe {
     }
 
     /// Build the destination-local semantic plan without borrowing an owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RegionSetTermBuildRejection`] when the destination plan
+    /// cannot represent or allocate the recipe's value.
     pub fn prepare_plan(&self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
         PreparedTermBuildPlan::build(0, |builder, roots| {
             debug_assert!(roots.is_empty());
@@ -467,6 +486,11 @@ impl SelectedEtfTermBuildRecipe {
     /// terminal unpacks its children into the reserved payload and label slots
     /// before publishing either slot. Neither recipe is consumed, so a
     /// prepublication rejection leaves the durable distribution front exact.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RegionSetTermBuildRejection`] when the destination plan
+    /// cannot represent or allocate either value or their private pair.
     pub fn prepare_mailbox_payload_and_label_plan(
         &self,
         label: &Self,
@@ -566,9 +590,7 @@ impl SelectedEtfTermBuildRecipe {
                     fields
                         .try_reserve_exact(field_names.len())
                         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                    for (field_name, field_value) in
-                        field_names.iter().zip(field_values.into_iter())
-                    {
+                    for (field_name, field_value) in field_names.iter().zip(field_values) {
                         fields.push((builder.atom(field_name.clone())?, field_value));
                     }
                     builder.native_record(module, name, *is_exported, &fields)?

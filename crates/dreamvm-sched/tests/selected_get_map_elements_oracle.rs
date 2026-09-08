@@ -164,7 +164,7 @@ fn default_get_map_elements_matches_pinned_otp() {
             &mut harness,
             SEQUENTIAL_FIXTURE,
             "success",
-            &[sequential.clone()],
+            std::slice::from_ref(&sequential),
         ),
         Term::tuple2(Term::int(10), Term::int(20)),
     );

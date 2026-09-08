@@ -83,8 +83,8 @@ pub use dreamvm_term::{AtomIndex, ReprView, Term};
 /// Heap-independent value returned by the low-level execution facade.
 ///
 /// Default builds retain the legacy [`Term`] result. The selected term kernel
-/// returns an exact immutable [`dreamvm_term::OwnedTerm`] owner after scheduler
-/// teardown, so no resident execution word escapes the call.
+/// returns an exact immutable heap-independent owner after scheduler teardown,
+/// so no resident execution word escapes the call.
 pub type VmRunValue = dreamvm_sched::SchedulerRunValue;
 
 /// Reviewed BIF-cost replacements embedded in production executables.
@@ -679,6 +679,13 @@ impl SchedulerSeed {
     }
 
     /// Build a persistent scheduler with an explicitly owned BEAM environment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the seed's portable module batch cannot be activated. The
+    /// public [`SchedulerSeed`] surface cannot add portable module input, so
+    /// rejection indicates an internal scheduler-construction invariant
+    /// violation.
     #[must_use]
     pub fn build_persistent_scheduler_with_environment(
         &self,

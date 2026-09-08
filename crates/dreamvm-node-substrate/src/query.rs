@@ -18,7 +18,9 @@
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
-use dreamvm_term::{OffHeapTerm, Pid as DreamPid};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::OffHeapTerm;
+use dreamvm_term::Pid as DreamPid;
 use erly_symbols::{Atom, NodeName};
 
 use crate::{HostOp, HostOpSender, SendDest};
@@ -783,8 +785,12 @@ pub enum SubstrateQuery {
         caller: DreamPid,
         /// The local destination process.
         target: DreamPid,
-        /// Detached message crossing from the dirty worker.
+        /// Detached message crossing from the legacy dirty worker.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         msg: OffHeapTerm,
+        /// Source-free selected call-arena root crossing from the dirty worker.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        msg: dreamvm_nif::SelectedEncodeSource,
         /// `true` when delivery was admitted and committed.
         reply: Sender<bool>,
     },

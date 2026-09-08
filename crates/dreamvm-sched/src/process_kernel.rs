@@ -30,21 +30,33 @@ use dreamvm_node_substrate::{
     SupervisedHostTaskRole,
 };
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-use dreamvm_node_substrate::{OffVmCallSource, SelectedOffVmCallSealFailure};
+use dreamvm_node_substrate::{
+    OffVmCallSource, SelectedHostSendSource, SelectedOffVmCallSealFailure,
+};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_process::MsgToken;
 #[cfg(feature = "beam")]
 use dreamvm_process::ProcessStateRootAuthorities;
 #[cfg(test)]
 use dreamvm_process::ProcessTable;
 #[cfg(feature = "beam")]
 use dreamvm_process::ResidentCallbackBackend;
+use dreamvm_process::signal_queue::Signal;
 #[cfg(feature = "beam")]
 use dreamvm_process::signal_queue::SystemTaskKind;
-use dreamvm_process::signal_queue::{Signal, down_message_with_object};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_process::signal_queue::down_message_with_object;
 use dreamvm_process::{
     CurrentResident, LocalPidKey, ResidentCallbacks, ResidentOps, ResidentSemanticCallbacks,
 };
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{
-    ExitReason, ExitStatusReason, MonitorRef, MsgToken, NameRegError, PendingWorkDefaultsStore,
+    DirectoryGeneration, DistSendTarget, OffVmRemoteAction, OffVmRemoteChannelTarget,
+    PendingOffVmRemoteChannelMonitor, ResidentOwnedSendPayload,
+    SelectedMonitoredChannelAliasAdmissionFailure,
+};
+use dreamvm_process::{
+    ExitReason, ExitStatusReason, MonitorRef, NameRegError, PendingWorkDefaultsStore,
     PendingWorkLimits, PreparedReceiveTrace, ProcessLimit, ProcessServices, ProcessState,
     ProcessStatus, RegName, ResidentCloseClaim, ResidentMessageAdmission, ResidentOwner,
     ResidentRetirement, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
@@ -54,13 +66,8 @@ use dreamvm_process::{MailboxAwaitResolution, MailboxAwaitState};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::{
     PrevalidatedResidentStagedPublication, ResidentInboxPublicationInstallFailure,
-    SchedulerResidentInboxPostcommitPublication,
-};
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-use dreamvm_process::{
-    DistSendTarget, OffVmRemoteAction, OffVmRemoteChannelTarget,
-    PendingOffVmRemoteChannelMonitor, ResidentOwnedSendPayload,
-    SelectedMonitoredChannelAliasAdmissionFailure,
+    ResidentSignalFoldAdmission, ResidentSignalFoldReason, ResidentSignalFoldRequest,
+    ResidentSignalFoldSnapshot, SchedulerResidentInboxPostcommitPublication,
 };
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{ResidentRootlessStagedFrontPreparation, StagedEntry};
@@ -105,7 +112,9 @@ use crate::resident_store::{
 #[cfg(feature = "beam")]
 use crate::resident_store::{BeamResidentStoreRootAuthority, TasklessResidentStoreRootAuthority};
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-use crate::root_inventory::{DeferredMessageSliceOutcome, RustHostRootInventory};
+use crate::root_inventory::{
+    DeferredMessageSliceOutcome, ResidentSignalFoldSliceOutcome, RustHostRootInventory,
+};
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use crate::root_inventory::{HibernateRootInventory, RunningRootInventory};
 #[cfg(feature = "beam")]
@@ -140,6 +149,29 @@ enum PendingSelectedOffVmCallState {
     Build {
         owned: Vec<OwnedTerm>,
         plan: PreparedTermBuildPlan,
+    },
+    Owned(OwnedTerm),
+}
+
+/// One selected fire-and-forget send retained at the HostOp FIFO cutoff.
+///
+/// Each state transition consumes its predecessor. Allocation pressure
+/// restores the exact current state, so semantic encoding, owner construction,
+/// and destination publication are each performed at most once.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct PendingSelectedOffVmSend {
+    from: DreamPid,
+    dest: SendDest,
+    state: PendingSelectedOffVmSendState,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum PendingSelectedOffVmSendState {
+    Semantic(SelectedHostSendSource),
+    Build {
+        owned: Vec<OwnedTerm>,
+        plan: PreparedTermBuildPlan,
+        retirement_incident: bool,
     },
     Owned(OwnedTerm),
 }
@@ -204,11 +236,69 @@ pub(crate) enum RunningResidentMaterialization<Request, Failure> {
     Fatal(Failure),
 }
 
+/// Result of one stopped selected child activation attempt.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum SelectedPendingBeamActivation {
+    /// Argument import, private task installation, directory publication, and
+    /// initial run-lane publication all completed in that order.
+    Activated { retirement_incident: bool },
+    /// No heap, resident, directory, or queue publication changed.
+    Retry,
+    /// The candidate no longer names the exact pending child front.
+    Stale,
+    /// A structurally invalid source was consumed and the taskless child must
+    /// close through the ordinary selected exit path.
+    Fatal,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum SelectedPendingBeamBuild {
+    Ready {
+        interp: dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        retirement_incident: bool,
+    },
+    Retry,
+    Fatal,
+}
+
+/// Result of building one selected pre-activation child exit reason.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum SelectedPendingBeamExit {
+    Ready {
+        reason: ExitReason,
+        retirement_incident: bool,
+    },
+    Retry,
+    Stale,
+    Fatal,
+}
+
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum RunningGetMapElementsSettlement {
     Installed,
     Retry,
     Fatal(dreamvm_interp::GetMapElementsSettlementFailure),
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum RunningMapUpdateSettlement {
+    Continue,
+    Completed,
+    Retry { allocation_retry: bool },
+    ExceptionFatal(dreamvm_interp::ResidentExceptionMaterializationFailure),
+    Fatal(dreamvm_interp::MapUpdateSettlementFailure),
+}
+
+/// Scheduler settlement for one selected Rustler module initialization.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum RunningResidentNifInitSettlement {
+    Installed,
+    Retry {
+        request: dreamvm_interp::ResidentNifInitRequest,
+        allocation_retry: bool,
+    },
+    Send(crate::task::PendingResidentSend),
+    Fatal(dreamvm_interp::ResidentNifInitFailure),
 }
 
 /// Outcome of one selected writable-construction phase-one attempt.
@@ -328,7 +418,10 @@ pub(crate) enum RunningResidentInetControlSettlement {
 pub(crate) enum RustHostResidentSendPreflightOutcome {
     Ready(crate::task::PendingResidentSendPreflight),
     Retry(crate::task::PendingResidentSendTarget),
-    Fatal(dreamvm_interp::SelectedSendFailure),
+    Fatal {
+        target: crate::task::PendingResidentSendTarget,
+        failure: dreamvm_interp::SelectedSendFailure,
+    },
 }
 
 /// Result of one task-independent Rust-host send settlement pass.
@@ -392,6 +485,10 @@ enum EitherRustHostSource {
         source: dreamvm_term::OwnedTerm,
         retirement_incident: bool,
     },
+    Detaching {
+        request: dreamvm_process::ResidentSendSourceDetachRequest,
+        retirement_incident: bool,
+    },
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -419,6 +516,21 @@ impl EitherRustHostSource {
                 source,
                 retirement_incident,
             },
+            Self::Detaching {
+                request,
+                retirement_incident,
+            } => crate::host_attachment::PendingSelectedRustHostSendState::Detaching {
+                preflight,
+                request,
+                retirement_incident,
+            },
+        }
+    }
+
+    fn detach_request(&self) -> Option<dreamvm_process::ResidentSendSourceDetachRequest> {
+        match self {
+            Self::Detaching { request, .. } => Some(*request),
+            Self::Build { .. } | Self::Owned { .. } => None,
         }
     }
 }
@@ -507,6 +619,34 @@ pub(crate) enum RunningResidentFiberRelationshipSettlement {
 enum SelectedFiberRelationshipPreparationFailure {
     Retry,
     Fatal,
+}
+
+/// Result of applying one arrival-ordered selected signal under its resident
+/// owner. A retry leaves the original signal rooted behind its exact marker.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum SelectedSignalFoldService {
+    Absent,
+    Retry,
+    Progressed,
+    Exited,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum PreparedSelectedReplyDemonitor {
+    Local {
+        reference: DreamRef,
+        target: DreamPid,
+    },
+    Sibling {
+        reference: DreamRef,
+        target: DreamPid,
+        delivery: dreamvm_process::PreparedResidentSignalDelivery,
+    },
+    Remote {
+        reference: DreamRef,
+        target: DreamPid,
+        admission: dreamvm_process::PreparedSelectedDistDemonitorAdmission,
+    },
 }
 
 /// One bounded selected fiber timer-arm pass.
@@ -1186,6 +1326,20 @@ impl ResidentAccess<'_> {
         }
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn visit_residents_with_heap_observation(
+        &self,
+        visit: impl for<'resident> FnMut(
+            &'resident dreamvm_process::Process,
+            Option<dreamvm_process::ProcessHeapObservation>,
+        ),
+    ) {
+        match self {
+            Self::Current(lease) => lease.visit_residents_with_heap_observation(visit),
+            Self::Unleased(store) => store.visit_residents_with_heap_observation(visit),
+        }
+    }
+
     fn queue_wakeup(&mut self, pid: DreamPid) {
         match self {
             Self::Current(lease) => lease.queue_wakeup(pid),
@@ -1537,6 +1691,78 @@ fn selected_port_charlist<'build>(
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn selected_existing_build_root<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    roots: dreamvm_term::TermBuildRootCohort<'build>,
+    ordinal: usize,
+) -> Result<dreamvm_term::BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    builder.existing(
+        roots
+            .get(ordinal)
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+    )
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn selected_port_info_value<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    snapshot: &dreamvm_port::ResidentPortInfoSnapshot,
+    registered_name: Option<&dreamvm_term::AtomIndex>,
+    monitored_by: &[DreamPid],
+    item: dreamvm_port::ResidentPortInfoItem,
+) -> Result<dreamvm_term::BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    use dreamvm_port::ResidentPortInfoItem;
+
+    Ok(match item {
+        ResidentPortInfoItem::Connected => builder.pid(snapshot.owner.clone())?,
+        ResidentPortInfoItem::Id => builder.small(snapshot.id.id() as i64)?,
+        ResidentPortInfoItem::Name => selected_port_charlist(
+            builder,
+            snapshot
+                .name
+                .as_deref()
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+        )?,
+        ResidentPortInfoItem::OsPid => match snapshot.os_pid {
+            Some(pid) => builder.small(i64::from(pid))?,
+            None => builder.atom(erly_symbols::Atom::known("undefined"))?,
+        },
+        ResidentPortInfoItem::RegisteredName => match registered_name {
+            Some(name) => builder.atom(name.atom().clone())?,
+            None => builder.nil()?,
+        },
+        ResidentPortInfoItem::Links => {
+            let mut list = builder.nil()?;
+            if snapshot.owner_linked {
+                let owner = builder.pid(snapshot.owner.clone())?;
+                list = builder.cons(owner, list)?;
+            }
+            list
+        }
+        ResidentPortInfoItem::Monitors => builder.nil()?,
+        ResidentPortInfoItem::MonitoredBy => {
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(monitored_by.len())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            for observer in monitored_by {
+                values.push(builder.pid(observer.clone())?);
+            }
+            selected_introspect_list(builder, &values)?
+        }
+        ResidentPortInfoItem::Input => builder.small(snapshot.input_bytes as i64)?,
+        ResidentPortInfoItem::Output => builder.small(snapshot.output_bytes as i64)?,
+        ResidentPortInfoItem::Memory => {
+            let name_len = snapshot.name.as_ref().map_or(0, String::len);
+            builder.small(48_i64.saturating_add(name_len as i64))?
+        }
+        ResidentPortInfoItem::QueueSize => builder.small(snapshot.queue_bytes as i64)?,
+        ResidentPortInfoItem::Parallelism => builder.atom(erly_symbols::Atom::known("false"))?,
+        ResidentPortInfoItem::Locking => builder.atom(erly_symbols::Atom::known("port_level"))?,
+    })
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn selected_port_info_term_plan(
     snapshot: Option<dreamvm_port::ResidentPortInfoSnapshot>,
     item: Option<dreamvm_port::ResidentPortInfoItem>,
@@ -1555,66 +1781,14 @@ fn selected_port_info_term_plan(
             return builder.select_result(undefined);
         };
 
-        let build_value = |builder: &mut dreamvm_term::TermBuilder<'_>, item| {
-            Ok(match item {
-                ResidentPortInfoItem::Connected => builder.pid(snapshot.owner.clone())?,
-                ResidentPortInfoItem::Id => builder.small(snapshot.id.id() as i64)?,
-                ResidentPortInfoItem::Name => selected_port_charlist(
-                    builder,
-                    snapshot
-                        .name
-                        .as_deref()
-                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                )?,
-                ResidentPortInfoItem::OsPid => match snapshot.os_pid {
-                    Some(pid) => builder.small(i64::from(pid))?,
-                    None => builder.atom(erly_symbols::Atom::known("undefined"))?,
-                },
-                ResidentPortInfoItem::RegisteredName => match registered_name.as_ref() {
-                    Some(name) => builder.atom(name.atom().clone())?,
-                    None => builder.nil()?,
-                },
-                ResidentPortInfoItem::Links => {
-                    let values = if snapshot.owner_linked {
-                        [Some(builder.pid(snapshot.owner.clone())?)]
-                    } else {
-                        [None]
-                    };
-                    let mut list = builder.nil()?;
-                    if let Some(owner) = values[0] {
-                        list = builder.cons(owner, list)?;
-                    }
-                    list
-                }
-                ResidentPortInfoItem::Monitors => builder.nil()?,
-                ResidentPortInfoItem::MonitoredBy => {
-                    let mut values = Vec::new();
-                    values
-                        .try_reserve_exact(monitored_by.len())
-                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                    for observer in &monitored_by {
-                        values.push(builder.pid(observer.clone())?);
-                    }
-                    selected_introspect_list(builder, &values)?
-                }
-                ResidentPortInfoItem::Input => builder.small(snapshot.input_bytes as i64)?,
-                ResidentPortInfoItem::Output => builder.small(snapshot.output_bytes as i64)?,
-                ResidentPortInfoItem::Memory => {
-                    let name_len = snapshot.name.as_ref().map_or(0, String::len);
-                    builder.small(48_i64.saturating_add(name_len as i64))?
-                }
-                ResidentPortInfoItem::QueueSize => builder.small(snapshot.queue_bytes as i64)?,
-                ResidentPortInfoItem::Parallelism => {
-                    builder.atom(erly_symbols::Atom::known("false"))?
-                }
-                ResidentPortInfoItem::Locking => {
-                    builder.atom(erly_symbols::Atom::known("port_level"))?
-                }
-            })
-        };
-
         if let Some(item) = item {
-            let value = build_value(builder, item)?;
+            let value = selected_port_info_value(
+                builder,
+                snapshot,
+                registered_name.as_ref(),
+                &monitored_by,
+                item,
+            )?;
             if matches!(item, ResidentPortInfoItem::RegisteredName) && registered_name.is_none() {
                 return builder.select_result(value);
             }
@@ -1666,7 +1840,13 @@ fn selected_port_info_term_plan(
                 ResidentPortInfoItem::OsPid => "os_pid",
                 _ => unreachable!("the default selected port-info cohort is fixed"),
             }))?;
-            let value = build_value(builder, item)?;
+            let value = selected_port_info_value(
+                builder,
+                snapshot,
+                registered_name.as_ref(),
+                &monitored_by,
+                item,
+            )?;
             pairs.push(builder.tuple(&[key, value])?);
         }
         let list = selected_introspect_list(builder, &pairs)?;
@@ -1869,13 +2049,6 @@ fn prepare_selected_introspect_plan(
             matches!(key, SelectedIntrospectParsedKey::Atom(name) if name.as_str() == "messages")
         });
     let plan = PreparedTermBuildPlan::build(pin_count, move |builder, roots| {
-        let existing = |builder: &mut dreamvm_term::TermBuilder<'_>, ordinal| {
-            builder.existing(
-                roots
-                    .get(ordinal)
-                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-            )
-        };
         let mut results = Vec::new();
         results
             .try_reserve_exact(keys.len())
@@ -1883,7 +2056,7 @@ fn prepare_selected_introspect_plan(
         for (key_index, key) in keys.iter().enumerate() {
             let (key_term, value, omit) = match key {
                 SelectedIntrospectParsedKey::DictionaryLookup { key_pin, .. } => {
-                    let lookup = existing(builder, *key_pin)?;
+                    let lookup = selected_existing_build_root(builder, roots, *key_pin)?;
                     let tag = builder.atom(erly_symbols::Atom::known("dictionary"))?;
                     let key_term = builder.tuple(&[tag, lookup])?;
                     let value = match execution
@@ -1892,7 +2065,7 @@ fn prepare_selected_introspect_plan(
                         .copied()
                         .flatten()
                     {
-                        Some(ordinal) => existing(builder, ordinal)?,
+                        Some(ordinal) => selected_existing_build_root(builder, roots, ordinal)?,
                         None => builder.atom(erly_symbols::Atom::known("undefined"))?,
                     };
                     (key_term, value, false)
@@ -1911,7 +2084,9 @@ fn prepare_selected_introspect_plan(
                                 .try_reserve_exact(message_pins.len())
                                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
                             for ordinal in &message_pins {
-                                values.push(existing(builder, *ordinal)?);
+                                values.push(selected_existing_build_root(
+                                    builder, roots, *ordinal,
+                                )?);
                             }
                             selected_introspect_list(builder, &values)?
                         }
@@ -2020,8 +2195,8 @@ fn prepare_selected_introspect_plan(
                             let mut values = Vec::new();
                             values.try_reserve_exact(execution.dictionary.len()).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
                             for (key, value) in &execution.dictionary {
-                                let key = existing(builder, *key)?;
-                                let value = existing(builder, *value)?;
+                                let key = selected_existing_build_root(builder, roots, *key)?;
+                                let value = selected_existing_build_root(builder, roots, *value)?;
                                 values.push(builder.tuple(&[key, value])?);
                             }
                             selected_introspect_list(builder, &values)?
@@ -2070,7 +2245,11 @@ fn prepare_selected_introspect_plan(
                         "sequential_trace_token" => match &seq_trace {
                             Some(token) => {
                                 let flags = builder.signed_integer(token.flags)?;
-                                let label = existing(builder, token.label_pin)?;
+                                let label = selected_existing_build_root(
+                                    builder,
+                                    roots,
+                                    token.label_pin,
+                                )?;
                                 let serial = builder.signed_integer(token.serial)?;
                                 let sender = builder.pid(token.sender.clone())?;
                                 let last_count = builder.signed_integer(token.last_count)?;
@@ -2091,7 +2270,9 @@ fn prepare_selected_introspect_plan(
                         },
                         "async_dist" => selected_introspect_bool(builder, process.async_dist)?,
                         "label" => match execution.label_pin {
-                            Some(ordinal) => existing(builder, ordinal)?,
+                            Some(ordinal) => {
+                                selected_existing_build_root(builder, roots, ordinal)?
+                            }
                             None => builder.atom(erly_symbols::Atom::known("undefined"))?,
                         },
                         "priority_messages" => selected_introspect_bool(builder, false)?,
@@ -2330,9 +2511,11 @@ impl ResidentCallbackContext<'_, '_> {
                 registered_names: Self::registered_names,
                 resolve_alias: Self::resolve_alias,
                 is_priority_alias: Self::is_priority_alias,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 stage_prepared_nif_send_trace: Self::stage_prepared_nif_send_trace,
                 record_dist_spawn_cleanup: Self::record_dist_spawn_cleanup,
                 inbox_directory_installed: Self::inbox_directory_installed,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 route_cross_sched: Self::route_cross_sched,
                 resident_pids: Self::resident_pids,
                 resident_count: Self::resident_count,
@@ -2365,27 +2548,43 @@ impl ResidentCallbackContext<'_, '_> {
                 insert_alias: Self::insert_alias,
                 insert_priority_alias: Self::insert_priority_alias,
                 remove_alias: Self::remove_alias,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 deliver_send: Self::deliver_send,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 deliver_send_prio: Self::deliver_send_prio,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 send: Self::send,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 deliver_routed: Self::deliver_routed,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 deliver_external: Self::deliver_external,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 deliver_exit_reset: Self::deliver_exit_reset,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 try_deliver_local_pid_user_fast: Self::try_deliver_local_pid_user_fast,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 prepare_nif_send: Self::prepare_nif_send,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 prepare_nif_callback_send: Self::prepare_nif_callback_send,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 commit_nif_send: Self::commit_nif_send,
                 publish_runtime_mailbox: Self::publish_runtime_mailbox,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 try_spawn_beam_from: Self::try_spawn_beam_from,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 try_spawn_beam_link: Self::try_spawn_beam_link,
                 link: Self::link,
                 unlink: Self::unlink,
                 mark_link_priority: Self::mark_link_priority,
                 monitor: Self::monitor,
                 mark_monitor_priority: Self::mark_monitor_priority,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 demonitor: Self::demonitor,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 demonitor_without_pid: Self::demonitor_without_pid,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 flush_down: Self::flush_down,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 deliver_immediate_named_down: Self::deliver_immediate_named_down,
                 suspend_target: Self::suspend_target,
                 resume_target: Self::resume_target,
@@ -2393,10 +2592,15 @@ impl ResidentCallbackContext<'_, '_> {
                 take_dist_spawn_reply_state: Self::take_dist_spawn_reply_state,
                 queue_dist_spawn_request: Self::queue_dist_spawn_request,
                 cancel_queued_dist_spawn_request: Self::cancel_queued_dist_spawn_request,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 clear_all_seq_trace_tokens: Self::clear_all_seq_trace_tokens,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 ingest: Self::ingest,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 seal_ingress_and_ingest: Self::seal_ingress_and_ingest,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 ingest_and_has_signals: Self::ingest_and_has_signals,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 sweep_self_mailbox: Self::sweep_self_mailbox,
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 push_pending_introspect: Self::push_pending_introspect,
@@ -2407,13 +2611,17 @@ impl ResidentCallbackContext<'_, '_> {
                 publish_process_liveness_reply: Self::publish_process_liveness_reply,
                 #[cfg(feature = "term-heap-kernel-migration")]
                 request_internal_system_code_check: Self::request_internal_system_code_check,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                publish_hard_purge_kills: Self::publish_hard_purge_kills,
                 insert_monitor_tag: Self::insert_monitor_tag,
                 take_monitor_tag: Self::take_monitor_tag,
                 take_monitor_tag_of: Self::take_monitor_tag_of,
                 remove_monitor_tag: Self::remove_monitor_tag,
                 subscribe_signal: Self::subscribe_signal,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 arm_native_timer: Self::arm_native_timer,
                 access_native_timer: Self::access_native_timer,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 deliver_port_badsig: Self::deliver_port_badsig,
                 cancel_receive_timer_ref: Self::cancel_receive_timer_ref,
                 prepare_receive_trace: Self::prepare_receive_trace,
@@ -2433,7 +2641,9 @@ impl ResidentCallbackContext<'_, '_> {
                 queue_dist_exit: Self::queue_dist_exit,
                 queue_dist_relationship_noproc: Self::queue_dist_relationship_noproc,
                 access_local_timer: Self::access_local_timer,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 start_timer: Self::start_timer,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 start_timer_abs: Self::start_timer_abs,
             },
         );
@@ -2706,7 +2916,20 @@ impl ResidentCallbackContext<'_, '_> {
         if self.read_process(signal.target(), |process| process.is_some()) {
             return false;
         }
-        self.state.try_route_nonresident_cross_sched(signal)
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        return self.state.try_route_nonresident_cross_sched(signal);
+
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let target = signal.target();
+            let Some(home) = self.state.coordination_owner_home(target) else {
+                return false;
+            };
+            if self.state.cross_sched_home() == Some(home) {
+                return false;
+            }
+            self.state.route_control_to_home(home, signal)
+        }
     }
 
     fn process_summary(&self, pid: &DreamPid) -> Option<dreamvm_bif_traits::ProcessSummary> {
@@ -2801,6 +3024,7 @@ impl ResidentCallbackContext<'_, '_> {
         self.state.is_priority_alias(alias)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn stage_prepared_nif_send_trace(
         &self,
         prepared: &dreamvm_process::PreparedNifSend,
@@ -2854,6 +3078,7 @@ impl ResidentCallbackContext<'_, '_> {
             .cancel_queued_dist_spawn_request(requester, request_ref)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn clear_all_seq_trace_tokens(&mut self) {
         for pid in self.resident_pids() {
             self.write_process(&pid, |process| {
@@ -2865,12 +3090,14 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn fold_staged(&mut self, pid: &DreamPid, staged: Vec<dreamvm_process::StagedEntry>) {
         for entry in staged {
             self.fold_staged_entry(pid, entry);
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn fold_staged_entry(&mut self, pid: &DreamPid, entry: dreamvm_process::StagedEntry) {
         match entry {
             dreamvm_process::StagedEntry::Message {
@@ -2894,6 +3121,7 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn ingest(&mut self, pid: &DreamPid) {
         let Some(staged) = self.write_process(pid, |process| {
             process.map(|process| process.inbox.take_staged())
@@ -2903,6 +3131,7 @@ impl ResidentCallbackContext<'_, '_> {
         self.fold_staged(pid, staged);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn seal_ingress_and_ingest(&mut self, pid: &DreamPid) -> bool {
         let Some(staged) = self.write_process(pid, |process| {
             process.map(|process| process.close_inbox_and_take_staged())
@@ -2913,6 +3142,7 @@ impl ResidentCallbackContext<'_, '_> {
         true
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn ingest_and_has_signals(
         &mut self,
         pid: &DreamPid,
@@ -2924,6 +3154,7 @@ impl ResidentCallbackContext<'_, '_> {
         })
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn sweep_self_mailbox(
         &mut self,
         pid: &DreamPid,
@@ -3113,6 +3344,48 @@ impl ResidentCallbackContext<'_, '_> {
         dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, request)
             .map_err(|_| ())?;
         Ok(wait)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn publish_hard_purge_kills(&mut self, residents: &[DreamPid]) -> Result<bool, ()> {
+        let from = DreamPid::external(erly_symbols::Pid::new(
+            erly_symbols::Atom::known("nonode@nohost"),
+            0,
+            0,
+            0,
+        ));
+        let mut deliveries = Vec::new();
+        deliveries
+            .try_reserve_exact(residents.len())
+            .map_err(|_| ())?;
+        for resident in residents {
+            if resident
+                .local_parts(self.context.state.identity_domain())
+                .is_none()
+            {
+                continue;
+            }
+            let Some(route) = self
+                .context
+                .state
+                .prepare_resident_delivery_route(resident)?
+            else {
+                continue;
+            };
+            deliveries.push(route.prepare_hard_purge_kill(from.clone())?);
+        }
+        let mut retirement_incident = false;
+        for delivery in deliveries {
+            if dreamvm_process::commit_prepared_resident_signal_delivery(
+                &mut self.context,
+                delivery,
+            )
+            .is_err()
+            {
+                retirement_incident = true;
+            }
+        }
+        Ok(retirement_incident)
     }
 
     fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
@@ -3450,6 +3723,7 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn admit_resident_message(
         &mut self,
         target: &DreamPid,
@@ -3524,6 +3798,7 @@ impl ResidentCallbackContext<'_, '_> {
             })
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn finish_resident_delivery(
         &mut self,
         outcome: ResidentDeliveryOutcome,
@@ -3669,6 +3944,7 @@ impl ResidentCallbackContext<'_, '_> {
     /// Only a genuinely parked receiver is woken: a resident already runnable
     /// picks the message up at its next signal drain, and nominating it would
     /// hand the scheduler an entry whose wake is a no-op.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn wake_external_delivery(&mut self, target: &DreamPid) {
         let Some(kind) = self
             .residents
@@ -3709,6 +3985,7 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_local_pid_routed(
         &mut self,
         target: DreamPid,
@@ -3745,6 +4022,7 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_alias_routed(
         &mut self,
         owner: DreamPid,
@@ -3823,6 +4101,7 @@ impl ResidentCallbackContext<'_, '_> {
             .then_some(owner)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_send(
         &mut self,
         caller: &DreamPid,
@@ -3833,6 +4112,7 @@ impl ResidentCallbackContext<'_, '_> {
         self.deliver_send_prio(caller, destination, message, wake_target, false)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_send_prio(
         &mut self,
         caller: &DreamPid,
@@ -3945,6 +4225,7 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn send(&mut self, target: &DreamPid, message: Term) -> bool {
         let Some(outcome) =
             self.admit_resident_message(target, &message, MsgToken::Undefined, false, false)
@@ -3957,6 +4238,7 @@ impl ResidentCallbackContext<'_, '_> {
         true
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_external(&mut self, target: &DreamPid, message: Term) -> bool {
         let Some(outcome) =
             self.admit_resident_message(target, &message, MsgToken::Undefined, false, true)
@@ -3967,16 +4249,19 @@ impl ResidentCallbackContext<'_, '_> {
         true
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_routed(&mut self, target: &DreamPid, message: Term) -> bool {
         self.deliver_local_pid_routed(target.clone(), &message, MsgToken::Undefined, true, false)
             .is_some()
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_exit_reset(&mut self, target: &DreamPid, message: Term) -> Option<DreamPid> {
         let outcome = self.admit_resident_message(target, &message, MsgToken::Nil, false, false)?;
         Some(self.finish_resident_delivery(outcome, &message))
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn try_deliver_local_pid_user_fast(
         &mut self,
         caller: &DreamPid,
@@ -4037,6 +4322,7 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn prepare_nif_send(
         &mut self,
         caller: &DreamPid,
@@ -4071,6 +4357,7 @@ impl ResidentCallbackContext<'_, '_> {
         self.state.prepare_nonresident_nif_send(target)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn prepare_nif_callback_send(
         &mut self,
         target: &DreamPid,
@@ -4102,6 +4389,7 @@ impl ResidentCallbackContext<'_, '_> {
             .publish_runtime_mailbox(self.state, pid, reservation)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn commit_nif_send(&mut self, prepared: dreamvm_process::PreparedNifSend, message: &Term) {
         if let Some(target) = prepared.resident_target().cloned() {
             let outcome = self
@@ -4113,6 +4401,7 @@ impl ResidentCallbackContext<'_, '_> {
         self.state.commit_nonresident_nif_send(prepared, message);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn try_spawn_beam_from(
         &mut self,
         parent: &DreamPid,
@@ -4132,6 +4421,7 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn try_spawn_beam_link(
         &mut self,
         parent: &DreamPid,
@@ -4386,6 +4676,7 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn demonitor(
         &mut self,
         observer: &DreamPid,
@@ -4551,6 +4842,7 @@ impl ResidentCallbackContext<'_, '_> {
         accepted
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn demonitor_without_pid(
         &mut self,
         observer: &DreamPid,
@@ -4601,6 +4893,7 @@ impl ResidentCallbackContext<'_, '_> {
         accepted
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn flush_down(&mut self, observer: &DreamPid, monitor_ref: &DreamRef) {
         if monitor_ref
             .local_parts(self.state.identity_domain())
@@ -4616,6 +4909,7 @@ impl ResidentCallbackContext<'_, '_> {
         });
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_immediate_named_down(
         &mut self,
         observer: &DreamPid,
@@ -4791,6 +5085,7 @@ impl ResidentCallbackContext<'_, '_> {
         self.state.subscribe_signal(pid, signal);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn arm_native_timer(
         &mut self,
         destination: &Term,
@@ -4806,6 +5101,7 @@ impl ResidentCallbackContext<'_, '_> {
         self.state.access_native_timer(timer_ref, cancel)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_port_badsig(
         &mut self,
         port: &dreamvm_term::Port,
@@ -4830,6 +5126,7 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn trace_message_enqueued(&mut self, target: &DreamPid, message: &Term) {
         let Some(hook) = self.state.receive_trace_hook() else {
             return;
@@ -4938,6 +5235,7 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn start_timer(
         &mut self,
         now: u64,
@@ -4951,6 +5249,7 @@ impl ResidentCallbackContext<'_, '_> {
             .start(now, delay, destination, message, delivery)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn start_timer_abs(
         &mut self,
         deadline: u64,
@@ -5075,10 +5374,12 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         Self::target_is_home_local(self, target)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn try_route_cross_sched(&self, signal: CrossSchedSignal) -> bool {
         Self::route_cross_sched(self, signal)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_send(
         &mut self,
         caller: &DreamPid,
@@ -5089,14 +5390,17 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         Self::deliver_send(self, caller, to, msg, wake_target_on_success)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn ingest(&mut self, pid: &DreamPid) {
         Self::ingest(self, pid);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn close_inbox_and_ingest(&mut self, pid: &DreamPid) -> bool {
         Self::seal_ingress_and_ingest(self, pid)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn trace_message_enqueued(&mut self, target: &DreamPid, msg: &Term) {
         Self::trace_message_enqueued(self, target, msg);
     }
@@ -5163,6 +5467,7 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
             .pending_pids(crate::resident_store::PendingResidentKind::Spawn)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn route_local_delivery(
         &mut self,
         target: DreamPid,
@@ -5178,6 +5483,7 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         Self::publish_pending_trap(self, pid)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn admit_boundary_beam_child(
         &mut self,
         opts: SpawnOpts,
@@ -5209,10 +5515,12 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
             .insert_monitor_tag_of(observer, monitor_ref, tag);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_external(&mut self, target: &DreamPid, msg: Term) -> bool {
         Self::deliver_external(self, target, msg)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn send_msg_token_prio(
         &mut self,
         target: &DreamPid,
@@ -5227,6 +5535,7 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         true
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_external_user(
         &mut self,
         target: &DreamPid,
@@ -5244,6 +5553,7 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         true
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_external_alias(
         &mut self,
         alias: &DreamRef,
@@ -5699,7 +6009,10 @@ impl NativeFiber {
             #[cfg(test)]
                 terminal_drop_probe: _terminal_drop_probe,
         } = self;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         resume.visit_term_roots_mut(|_slot| {});
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &mut dreamvm_fiber::Resume = resume;
         let _: fn(&NativeFiberPark) = NativeFiberPark::assert_gc_field_contract;
     }
 }
@@ -6736,49 +7049,49 @@ fn install_and_publish_running_resident_inbox<'roots>(
                 let inventory = inventory.admit(admission)?;
                 let (roots, zero_roots) = inventory.into_process_region_install_parts();
                 retained_zero_roots = Some(zero_roots);
-                Ok(roots)
+                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
             }),
         PrevalidatedResidentStagedPublication::Signal(publication) => publication
             .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
                 let inventory = inventory.admit(admission)?;
                 let (roots, zero_roots) = inventory.into_process_region_install_parts();
                 retained_zero_roots = Some(zero_roots);
-                Ok(roots)
+                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
             }),
         PrevalidatedResidentStagedPublication::Identity(publication) => publication
             .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
                 let inventory = inventory.admit(admission)?;
                 let (roots, zero_roots) = inventory.into_process_region_install_parts();
                 retained_zero_roots = Some(zero_roots);
-                Ok(roots)
+                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
             }),
         PrevalidatedResidentStagedPublication::SystemTaskReply(publication) => publication
             .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
                 let inventory = inventory.admit(admission)?;
                 let (roots, zero_roots) = inventory.into_process_region_install_parts();
                 retained_zero_roots = Some(zero_roots);
-                Ok(roots)
+                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
             }),
         PrevalidatedResidentStagedPublication::CallTrace(publication) => publication
             .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
                 let inventory = inventory.admit(admission)?;
                 let (roots, zero_roots) = inventory.into_process_region_install_parts();
                 retained_zero_roots = Some(zero_roots);
-                Ok(roots)
+                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
             }),
         PrevalidatedResidentStagedPublication::ExitTrace(publication) => publication
             .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
                 let inventory = inventory.admit(admission)?;
                 let (roots, zero_roots) = inventory.into_process_region_install_parts();
                 retained_zero_roots = Some(zero_roots);
-                Ok(roots)
+                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
             }),
         PrevalidatedResidentStagedPublication::SeqTraceReceive(publication) => publication
             .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
                 let inventory = inventory.admit(admission)?;
                 let (roots, zero_roots) = inventory.into_process_region_install_parts();
                 retained_zero_roots = Some(zero_roots);
-                Ok(roots)
+                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
             }),
         PrevalidatedResidentStagedPublication::SystemTaskRequest { .. } => {
             unreachable!("the selected request fallback separates before installation")
@@ -6851,13 +7164,13 @@ fn install_selected_owned_mailbox_message<'roots>(
     let prepared = heap_scope.prepare_same_vm_owned_term_import_batch_install(
         term_lease,
         vec![message],
-        |atom| atom_table.intern(atom.as_str()),
+        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
         output,
         |admission| {
             let inventory = inventory.admit(admission)?;
             let (roots, zero_roots) = inventory.into_process_region_install_parts();
             retained_zero_roots = Some(zero_roots);
-            Ok(roots)
+            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
         },
     );
     let prepared = match prepared {
@@ -6901,12 +7214,12 @@ fn install_selected_built_mailbox_message<'roots>(
         term_lease,
         plan,
         root_map,
-        |atom| atom_table.intern(atom.as_str()),
+        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
         |admission| {
             let inventory = inventory.admit(admission)?;
             let (roots, zero_roots) = inventory.into_process_region_install_parts();
             retained_zero_roots = Some(zero_roots);
-            Ok::<_, dreamvm_term::RegionRootValidationRejection>(roots)
+            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
         },
     );
     let prepared = match prepared {
@@ -6918,7 +7231,9 @@ fn install_selected_built_mailbox_message<'roots>(
             return Err(ResidentMailboxPublicationFailure::ImportPreparation);
         }
         Err(
-            PreparationFailure::TermDomain(_) | PreparationFailure::RootScratchAllocationFailure,
+            PreparationFailure::TermDomain(_)
+            | PreparationFailure::Pins(_)
+            | PreparationFailure::RootScratchAllocationFailure,
         ) => return Err(ResidentMailboxPublicationFailure::HeapInstall),
     };
     let retained_zero_roots = retained_zero_roots
@@ -6959,12 +7274,12 @@ fn install_selected_built_mailbox_pair<'roots>(
         term_lease,
         plan,
         root_map,
-        |atom| atom_table.intern(atom.as_str()),
+        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
         |admission| {
             let inventory = inventory.admit(admission)?;
             let (roots, zero_roots) = inventory.into_process_region_install_parts();
             retained_zero_roots = Some(zero_roots);
-            Ok::<_, dreamvm_term::RegionRootValidationRejection>(roots)
+            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
         },
     );
     let prepared = match prepared {
@@ -6976,7 +7291,9 @@ fn install_selected_built_mailbox_pair<'roots>(
             return Err(ResidentMailboxPublicationFailure::ImportPreparation);
         }
         Err(
-            PreparationFailure::TermDomain(_) | PreparationFailure::RootScratchAllocationFailure,
+            PreparationFailure::TermDomain(_)
+            | PreparationFailure::Pins(_)
+            | PreparationFailure::RootScratchAllocationFailure,
         ) => return Err(ResidentMailboxPublicationFailure::HeapInstall),
     };
     let retained_zero_roots = retained_zero_roots
@@ -7010,12 +7327,12 @@ fn install_selected_owned_built_mailbox_message<'roots>(
         term_lease,
         owned,
         plan,
-        |atom| atom_table.intern(atom.as_str()),
+        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
         |admission| {
             let inventory = inventory.admit(admission)?;
             let (roots, zero_roots) = inventory.into_process_region_install_parts();
             retained_zero_roots = Some(zero_roots);
-            Ok(roots)
+            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
         },
     );
     let prepared = match prepared {
@@ -9186,6 +9503,7 @@ impl PreparedResidentTerminal {
     /// Select one ordinary exit before the common relationship walk claims the
     /// directory close. The host callback observes `Exiting`; a deferred host
     /// leaves the lease armed for an ordinary parked disposition.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn select_exit(
         &mut self,
         lease: &mut RunLease<'_>,
@@ -9257,6 +9575,7 @@ impl PreparedResidentTerminal {
     }
 
     /// Resume a previously deferred host terminal without calling it again.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn select_deferred_completion(
         &mut self,
         lease: &mut RunLease<'_>,
@@ -9274,6 +9593,7 @@ impl PreparedResidentTerminal {
     }
 
     /// Select completion of a callback-owned or previously deferred terminal.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn select_completion(
         &mut self,
         lease: &mut RunLease<'_>,
@@ -9348,6 +9668,7 @@ impl PreparedResidentTerminal {
     }
 
     /// Select startup cleanup for VM halt without running a host callback.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn select_halt(
         &mut self,
         lease: &mut RunLease<'_>,
@@ -9355,6 +9676,7 @@ impl PreparedResidentTerminal {
         self.select_startup(lease, ExitReason::Normal)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn select_startup(
         &mut self,
         lease: &mut RunLease<'_>,
@@ -9370,7 +9692,7 @@ impl PreparedResidentTerminal {
         Ok(())
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     fn select_active_exit(
         &mut self,
         resident: &mut ActiveBeamResidentScope<'_>,
@@ -9440,7 +9762,7 @@ impl PreparedResidentTerminal {
         Ok(reason)
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     fn select_active_halt(
         &mut self,
         resident: &mut ActiveBeamResidentScope<'_>,
@@ -9448,7 +9770,7 @@ impl PreparedResidentTerminal {
         self.select_active_startup(resident, ExitReason::Normal)
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     fn select_active_startup(
         &mut self,
         resident: &mut ActiveBeamResidentScope<'_>,
@@ -9655,6 +9977,7 @@ impl NativeOwnerAbsence<'_> {
         let _: &NativeFiberRegistry = fibers;
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn reborrow(&self) -> NativeOwnerAbsence<'_> {
         NativeOwnerAbsence {
             host_attachments: self.host_attachments,
@@ -9785,6 +10108,146 @@ pub(crate) struct ActiveBeamKernelScope<'scope> {
     resident: ActiveBeamKernelResidentScope<'scope>,
 }
 
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct ResidentNifInitTimeslice<'borrow> {
+    interp: &'borrow mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl dreamvm_resources::NativeLoadTimeslice for ResidentNifInitTimeslice<'_> {
+    fn consume_timeslice(&mut self, percent: i32) -> bool {
+        let reductions = 40u32.saturating_mul(percent.clamp(1, 100) as u32);
+        self.interp.charge_resident_nif_init_reductions(reductions);
+        self.interp.fcalls <= 0
+    }
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct ResidentNifInitProcessEnv<'borrow, 'scope> {
+    caller: dreamvm_term::Pid,
+    resident: &'borrow mut ActiveBeamKernelResidentScope<'scope>,
+    effects: Vec<dreamvm_interp::ResidentNifInitEffect>,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl ResidentNifInitProcessEnv<'_, '_> {
+    fn into_effects(self) -> Vec<dreamvm_interp::ResidentNifInitEffect> {
+        self.effects
+    }
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl dreamvm_bif_traits::NifReferenceMint for ResidentNifInitProcessEnv<'_, '_> {
+    fn make_ref(&mut self) -> dreamvm_term::Ref {
+        self.resident.services().mint_ref()
+    }
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl dreamvm_bif_traits::NifExternalTermDecoder for ResidentNifInitProcessEnv<'_, '_> {
+    fn decode_nif_external_term(
+        &mut self,
+        _data: &[u8],
+        _safe: bool,
+    ) -> Option<(dreamvm_term::Term, usize)> {
+        None
+    }
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl dreamvm_bif_traits::NifLoadProcessEnv for ResidentNifInitProcessEnv<'_, '_> {
+    fn self_pid(&self) -> dreamvm_term::Pid {
+        self.caller.clone()
+    }
+
+    fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
+        self.resident.services().local_pid_domain()
+    }
+
+    fn intern_atom(&mut self, name: &str) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
+        self.resident
+            .context
+            .state
+            .atom_table()
+            .intern(name)
+            .map(dreamvm_term::Term::atom_indexed)
+            .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
+    }
+
+    fn intern_atom_latin1(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<erly_symbols::Atom, dreamvm_error::Exception> {
+        self.resident
+            .context
+            .state
+            .atom_table()
+            .intern_latin1(bytes)
+            .map(|atom| atom.atom().clone())
+            .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
+    }
+
+    fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
+        self.resident
+            .context
+            .state
+            .atom_table()
+            .existing_latin1(bytes)
+            .map(|atom| atom.atom().clone())
+    }
+
+    fn canonical_local_pid(&mut self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
+        self.resident.services().canonical_local_pid(pid)
+    }
+
+    fn is_process_alive(&mut self, pid: &dreamvm_term::Pid) -> bool {
+        self.resident.context.is_alive_observed(pid)
+    }
+
+    fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
+        let name = self
+            .resident
+            .context
+            .state
+            .atom_table()
+            .existing(name.as_str())?;
+        match self.resident.services().whereis_name(&name) {
+            Some(dreamvm_process::RegName::Pid(pid)) => {
+                self.resident.services().canonical_local_pid(&pid)
+            }
+            Some(dreamvm_process::RegName::Port(_)) | None => None,
+        }
+    }
+
+    fn nif_send(&mut self, _target: &dreamvm_term::Pid, _msg: dreamvm_term::Term) -> bool {
+        false
+    }
+
+    fn nif_send_selected(
+        &mut self,
+        target: &dreamvm_term::Pid,
+        source: std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>,
+    ) -> bool {
+        if self
+            .resident
+            .services()
+            .canonical_local_pid(target)
+            .is_none()
+            || !self.resident.context.is_alive_observed(target)
+            || self.resident.process().has_pending_fatal_exit()
+            || self.effects.try_reserve(1).is_err()
+        {
+            return false;
+        }
+        self.effects
+            .push(dreamvm_interp::ResidentNifInitEffect::new(
+                target.clone(),
+                source,
+            ));
+        true
+    }
+}
+
 #[cfg(feature = "beam")]
 impl<'scope> ActiveBeamKernelScope<'scope> {
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -9826,6 +10289,8 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
     resource_owners: &'scope ResourceOwnerRegistry,
     #[cfg(feature = "term-heap-kernel-migration")]
     vm_registries: Option<&'scope dreamvm_bif_erlang::VmRegistries>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    persistent_term_table: Option<&'scope dreamvm_persistent_term::PersistentTermTable>,
     terminal: &'scope mut Option<PreparedBeamTerminal>,
 }
 
@@ -9846,7 +10311,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     pub(crate) fn resume_running_yielding_bif(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'scope>,
     ) -> Result<RunningYieldingSlice, dreamvm_error::YieldingResumeFailure> {
         let mut continuation = task.interp.take_resident_yielding_continuation()?;
         let (step, terminal) = {
@@ -10003,9 +10468,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .process_mut()
                     .inbox
                     .cancel_message_insertion(reservation);
-                if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    drop(owned)
-                })) {
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(owned)))
+                {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
                 return RunningResidentMaterialization::Fatal(
@@ -10014,7 +10479,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             let atom_table = self.context.state.arc_atom_table();
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-            let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+            let root_plan =
+                RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
             let installed = self.with_running_root_inventory(
                 task,
                 x_extent,
@@ -10048,21 +10514,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .inbox
                 .publish_reserved_messages(reservation, output, None);
             return if retirement_incident {
-                RunningResidentMaterialization::Fatal(
-                    ResidentStatelessBifFailure::TerminalInstall,
-                )
+                RunningResidentMaterialization::Fatal(ResidentStatelessBifFailure::TerminalInstall)
             } else {
                 RunningResidentMaterialization::Installed
             };
         }
-        if self
-            .process()
-            .rare_opt()
-            .is_some_and(|rare| {
-                rare.dist_spawn_reply_state
-                    .contains_key(&publication.request_ref)
-            })
-        {
+        if self.process().rare_opt().is_some_and(|rare| {
+            rare.dist_spawn_reply_state
+                .contains_key(&publication.request_ref)
+        }) {
             return RunningResidentMaterialization::Fatal(ResidentStatelessBifFailure::Dispatch);
         }
         if self
@@ -10110,11 +10570,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let (args, options, reply_tag, monitor_tag, retirement_incident) = roles.into_parts();
         if retirement_incident {
-            if let Err(incident) =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    drop((args, options, reply_tag, monitor_tag));
-                }))
-            {
+            if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop((args, options, reply_tag, monitor_tag));
+            })) {
                 crate::host_attachment::retire_panic_contained(incident);
             }
             return RunningResidentMaterialization::Fatal(
@@ -10440,6 +10898,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             fibers,
             resource_owners: _,
             vm_registries: _,
+            persistent_term_table: _,
             terminal: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
@@ -10496,6 +10955,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             fibers,
             resource_owners: _,
             vm_registries: _,
+            persistent_term_table: _,
             terminal: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
@@ -10531,8 +10991,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             };
             let publication = transaction.take_publication();
-            let x_extent = task.interp.x_regs.len();
-            let y_extent = task.interp.y_stack.len();
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let plan = RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
             let authorities = BeamResidentRootAuthorities {
                 state: context.state.gc_root_authorities(),
@@ -10931,12 +11390,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     term_lease,
                     &mut owned,
                     &mut plan,
-                    |atom| atom_table.intern(atom.as_str()),
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                     |admission| {
                         let inventory = inventory.admit(admission)?;
                         let (roots, zero_roots) = inventory.into_process_region_install_parts();
                         retained_zero_roots = Some(zero_roots);
-                        Ok(roots)
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                     },
                 );
                 let installer = match installer {
@@ -11088,12 +11547,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     source,
                     retirement_incident: false,
                 } => RunningResidentFiberResolverSettlement::Retry(
-                    PendingResidentFiberResolver::from_parts(
-                        module,
-                        None,
-                        Some(source),
-                        operation,
-                    ),
+                    PendingResidentFiberResolver::from_parts(module, None, Some(source), operation),
                 ),
                 RunningNativeEncodeBuild::Ready {
                     source,
@@ -11173,16 +11627,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 RunningNativeEncodeBuild::Ready {
                     source,
                     retirement_incident: false,
-                } => RunningResidentFiberResolverSettlement::Ready(
-                    PreparedResidentFiberResolver {
-                        module,
-                        name,
-                        operation: PreparedResidentFiberResolverOperation::Call {
-                            request: source,
-                            deadline_ms,
-                        },
+                } => RunningResidentFiberResolverSettlement::Ready(PreparedResidentFiberResolver {
+                    module,
+                    name,
+                    operation: PreparedResidentFiberResolverOperation::Call {
+                        request: source,
+                        deadline_ms,
                     },
-                ),
+                }),
                 RunningNativeEncodeBuild::Ready {
                     source,
                     retirement_incident: true,
@@ -12143,7 +12595,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     None => None,
                     Some((message, token)) => {
                         match dreamvm_bif_erlang::seq_trace::prepare_selected_send_event(
-                            vm.as_ref(),
+                            vm,
                             trace_target,
                             message,
                             token,
@@ -12502,7 +12954,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             PendingResidentFiberGenCallTarget::RemoteName { node, .. }
                 if self.context.state.has_distribution_identity()
-                    && !self.context.state.is_local_node(node.atom()) => {}
+                    && !self.context.state.is_local_node(node.as_atom()) => {}
             PendingResidentFiberGenCallTarget::Unsupported
             | PendingResidentFiberGenCallTarget::RemoteName { .. } => {
                 if let Some(incident) = retire_selected_send_values(source) {
@@ -12798,7 +13250,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let observer = self.process().pid.clone();
         let dist_target = DistMonitorTarget::Name {
-            node: node.atom().clone(),
+            node: node.as_atom().clone(),
             name: name.clone(),
         };
         let monitor = match self
@@ -12862,7 +13314,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let retry_name = name.clone();
         let retry_node = node.clone();
         let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
-        let node = dreamvm_term::AtomIndex::pack(node.atom().clone(), 0, 0);
+        let node = dreamvm_term::AtomIndex::pack(node.as_atom().clone(), 0, 0);
         let server = FiberCallTarget::RemoteName {
             name: name.clone(),
             node: node.clone(),
@@ -13201,8 +13653,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use crate::task::{PendingResidentSendCompletion, PendingResidentSendPreflight};
         use dreamvm_interp::SelectedSendFailure as Failure;
 
+        let target = crate::task::PendingResidentSendTarget::from(target);
         let Some(vm) = self.vm_registries.as_deref() else {
-            return RustHostResidentSendPreflightOutcome::Fatal(Failure::ProgramGeneration);
+            return RustHostResidentSendPreflightOutcome::Fatal {
+                target,
+                failure: Failure::ProgramGeneration,
+            };
         };
         let provider_generation = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
         let sender = self.process().pid.clone();
@@ -13214,19 +13670,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dreamvm_trace::registry::SelectedMessageTraceClass::Send,
         );
         if routes.iter().any(|route| route.program.is_some()) {
-            return RustHostResidentSendPreflightOutcome::Fatal(Failure::UnsupportedPattern);
+            return RustHostResidentSendPreflightOutcome::Fatal {
+                target,
+                failure: Failure::UnsupportedPattern,
+            };
         }
         if routes
             .iter()
             .any(|route| route.generation != provider_generation)
         {
-            return RustHostResidentSendPreflightOutcome::Fatal(Failure::ProgramGeneration);
+            return RustHostResidentSendPreflightOutcome::Fatal {
+                target,
+                failure: Failure::ProgramGeneration,
+            };
         }
         let mut ordinary = Vec::new();
         if ordinary.try_reserve_exact(routes.len()).is_err() {
-            return RustHostResidentSendPreflightOutcome::Retry(target.into());
+            return RustHostResidentSendPreflightOutcome::Retry(target);
         }
-        let prepared = match self.prepare_selected_send_destination(&sender, target.into()) {
+        let prepared = match self.prepare_selected_send_destination(&sender, target) {
             Ok(prepared) => prepared,
             Err(target) => return RustHostResidentSendPreflightOutcome::Retry(target),
         };
@@ -13268,8 +13730,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return RunningResidentInetControlSettlement::SignalFirst(pending);
         }
         if pending.forward.is_none() {
-            let x_extent = task.interp.x_regs.len();
-            let y_extent = task.interp.y_stack.len();
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
                 RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
             let identity_domain = self.identity_domain().clone();
@@ -13456,6 +13917,412 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         self.process_mut().status = ProcessStatus::TrapWaiting;
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn rollback_running_resident_nif_init(
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        code_server: &std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
+        request: &dreamvm_interp::ResidentNifInitRequest,
+        failure: dreamvm_interp::ResidentNifInitFailure,
+    ) -> RunningResidentNifInitSettlement {
+        if let Ok((attempt, _receipt)) = task.interp.abort_resident_nif_init(request) {
+            let mut server = match code_server.lock() {
+                Ok(server) => server,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let _ = server.finalize_module_nif_load(attempt, None);
+        }
+        RunningResidentNifInitSettlement::Fatal(failure)
+    }
+
+    /// Advance one selected Rustler module initialization without replaying
+    /// either the calling opcode or its linked callback.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn settle_running_resident_nif_init(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        code_server: &std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
+        request: dreamvm_interp::ResidentNifInitRequest,
+    ) -> RunningResidentNifInitSettlement {
+        use crate::root_inventory::{
+            RunningResidentNifInitDetachOutcome as DetachOutcome,
+            RunningResidentNifInitPreparationFailure as PreparationFailure,
+        };
+        use dreamvm_bif_traits::{
+            NifLoadTermDocumentCapacityRequest as CapacityRequest,
+            NifLoadTermDocumentProgress as DocumentProgress,
+        };
+        use dreamvm_interp::{ResidentNifInitFailure as Failure, ResidentNifInitProgressStage};
+
+        let stage = match task.interp.resident_nif_init_progress_stage(&request) {
+            Ok(stage) => stage,
+            Err(failure) => return RunningResidentNifInitSettlement::Fatal(failure),
+        };
+        match stage {
+            ResidentNifInitProgressStage::AwaitingDetach
+            | ResidentNifInitProgressStage::Detaching => {
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
+                let progress = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        inventory.advance_resident_nif_init_detach(
+                            &term_context,
+                            term_lease,
+                            &request,
+                        )
+                    },
+                );
+                match progress {
+                    Ok(Ok(DetachOutcome::Retry { work_charged }))
+                    | Ok(Ok(DetachOutcome::DocumentReady { work_charged })) => {
+                        task.interp.charge_resident_nif_init_reductions(
+                            u32::try_from(work_charged).unwrap_or(u32::MAX),
+                        );
+                        RunningResidentNifInitSettlement::Retry {
+                            request,
+                            allocation_retry: false,
+                        }
+                    }
+                    Ok(Err(PreparationFailure::Request(failure))) => {
+                        Self::rollback_running_resident_nif_init(
+                            task,
+                            code_server,
+                            &request,
+                            failure,
+                        )
+                    }
+                    Ok(Err(PreparationFailure::Source(_))) => {
+                        Self::rollback_running_resident_nif_init(
+                            task,
+                            code_server,
+                            &request,
+                            Failure::Detach,
+                        )
+                    }
+                    Err(_) => Self::rollback_running_resident_nif_init(
+                        task,
+                        code_server,
+                        &request,
+                        Failure::RootInventory,
+                    ),
+                }
+            }
+            ResidentNifInitProgressStage::BuildingDocument => {
+                let session = match task
+                    .interp
+                    .take_resident_nif_init_document_session(&request)
+                {
+                    Ok(Some(session)) => session,
+                    Ok(None) => {
+                        return Self::rollback_running_resident_nif_init(
+                            task,
+                            code_server,
+                            &request,
+                            Failure::InvalidStage,
+                        );
+                    }
+                    Err(failure) => {
+                        return Self::rollback_running_resident_nif_init(
+                            task,
+                            code_server,
+                            &request,
+                            failure,
+                        );
+                    }
+                };
+                match session.resume(64) {
+                    DocumentProgress::Pending {
+                        session,
+                        work_charged,
+                    } => {
+                        task.interp.charge_resident_nif_init_reductions(
+                            u32::try_from(work_charged).unwrap_or(u32::MAX),
+                        );
+                        if let Err(failure) = task
+                            .interp
+                            .restore_resident_nif_init_document_session(&request, session)
+                        {
+                            return Self::rollback_running_resident_nif_init(
+                                task,
+                                code_server,
+                                &request,
+                                failure,
+                            );
+                        }
+                        RunningResidentNifInitSettlement::Retry {
+                            request,
+                            allocation_retry: false,
+                        }
+                    }
+                    DocumentProgress::NeedCapacity {
+                        session,
+                        request: capacity,
+                        work_charged,
+                    } => {
+                        task.interp.charge_resident_nif_init_reductions(
+                            u32::try_from(work_charged).unwrap_or(u32::MAX),
+                        );
+                        let (session, allocation_retry) = match capacity {
+                            CapacityRequest::CursorWork(required) => {
+                                match session.reserve_cursor_capacity(required) {
+                                    Ok(session) => (session, false),
+                                    Err(failure) => (failure.session, true),
+                                }
+                            }
+                            CapacityRequest::DocumentWork(_) => (session, true),
+                        };
+                        if let Err(failure) = task
+                            .interp
+                            .restore_resident_nif_init_document_session(&request, session)
+                        {
+                            return Self::rollback_running_resident_nif_init(
+                                task,
+                                code_server,
+                                &request,
+                                failure,
+                            );
+                        }
+                        RunningResidentNifInitSettlement::Retry {
+                            request,
+                            allocation_retry,
+                        }
+                    }
+                    DocumentProgress::Ready {
+                        source,
+                        document,
+                        work_charged,
+                    } => {
+                        task.interp.charge_resident_nif_init_reductions(
+                            u32::try_from(work_charged).unwrap_or(u32::MAX),
+                        );
+                        if let Err(failure) = task
+                            .interp
+                            .finish_resident_nif_init_document(&request, source, document)
+                        {
+                            return Self::rollback_running_resident_nif_init(
+                                task,
+                                code_server,
+                                &request,
+                                failure,
+                            );
+                        }
+                        RunningResidentNifInitSettlement::Retry {
+                            request,
+                            allocation_retry: false,
+                        }
+                    }
+                    DocumentProgress::Failed {
+                        source,
+                        work_charged,
+                        ..
+                    } => {
+                        task.interp.charge_resident_nif_init_reductions(
+                            u32::try_from(work_charged).unwrap_or(u32::MAX),
+                        );
+                        drop(source);
+                        Self::rollback_running_resident_nif_init(
+                            task,
+                            code_server,
+                            &request,
+                            Failure::Document,
+                        )
+                    }
+                }
+            }
+            ResidentNifInitProgressStage::CallbackReady => {
+                let callback = match task.interp.take_resident_nif_init_callback(&request) {
+                    Ok(Some(callback)) => callback,
+                    Ok(None) => {
+                        return Self::rollback_running_resident_nif_init(
+                            task,
+                            code_server,
+                            &request,
+                            Failure::InvalidStage,
+                        );
+                    }
+                    Err(failure) => {
+                        return Self::rollback_running_resident_nif_init(
+                            task,
+                            code_server,
+                            &request,
+                            failure,
+                        );
+                    }
+                };
+                let dreamvm_interp::ResidentNifInitCallback {
+                    callback,
+                    source,
+                    document,
+                    module,
+                    native_impl,
+                } = callback;
+                let mut transaction =
+                    dreamvm_resources::NativeResourceTransaction::new(module, native_impl);
+                let registration_ready = transaction.register_collected().is_ok();
+                let domain = match code_server.lock() {
+                    Ok(server) => server.native_resource_domain(),
+                    Err(_) => {
+                        return Self::rollback_running_resident_nif_init(
+                            task,
+                            code_server,
+                            &request,
+                            Failure::Finalization,
+                        );
+                    }
+                };
+                let accepted = if registration_ready {
+                    match callback {
+                        None => true,
+                        Some(callback) => {
+                            let caller = self.process().pid.clone();
+                            let mut timeslice = ResidentNifInitTimeslice {
+                                interp: &mut task.interp,
+                            };
+                            let mut env = ResidentNifInitProcessEnv {
+                                caller,
+                                resident: self,
+                                effects: Vec::new(),
+                            };
+                            let accepted = callback(
+                                &mut transaction,
+                                &domain,
+                                &mut timeslice,
+                                &mut env,
+                                document,
+                            );
+                            let effects = env.into_effects();
+                            if accepted {
+                                if let Err(failure) = task.interp.finish_resident_nif_init_callback(
+                                    &request,
+                                    source,
+                                    transaction,
+                                    effects,
+                                ) {
+                                    return Self::rollback_running_resident_nif_init(
+                                        task,
+                                        code_server,
+                                        &request,
+                                        failure,
+                                    );
+                                }
+                                return RunningResidentNifInitSettlement::Retry {
+                                    request,
+                                    allocation_retry: false,
+                                };
+                            }
+                            drop(effects);
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                if accepted {
+                    if let Err(failure) = task.interp.finish_resident_nif_init_callback(
+                        &request,
+                        source,
+                        transaction,
+                        Vec::new(),
+                    ) {
+                        return Self::rollback_running_resident_nif_init(
+                            task,
+                            code_server,
+                            &request,
+                            failure,
+                        );
+                    }
+                    return RunningResidentNifInitSettlement::Retry {
+                        request,
+                        allocation_retry: false,
+                    };
+                }
+                drop(source);
+                let (attempt, receipt) = match task.interp.abort_resident_nif_init(&request) {
+                    Ok(aborted) => aborted,
+                    Err(failure) => return RunningResidentNifInitSettlement::Fatal(failure),
+                };
+                let finalized = code_server.lock().ok().is_some_and(|mut server| {
+                    server.finalize_module_nif_load(attempt, None).is_ok()
+                });
+                match task
+                    .interp
+                    .install_resident_nif_init_result(receipt, false, finalized)
+                {
+                    Ok(()) => RunningResidentNifInitSettlement::Installed,
+                    Err(failure) => RunningResidentNifInitSettlement::Fatal(failure),
+                }
+            }
+            ResidentNifInitProgressStage::CallbackComplete => {
+                match task.interp.take_resident_nif_init_effect(&request) {
+                    Ok(Some(effect)) => {
+                        let (target, source) = effect.into_parts();
+                        return match crate::task::PendingResidentSend::nif_init(
+                            target,
+                            source,
+                            request,
+                            std::sync::Arc::clone(code_server),
+                        ) {
+                            Ok(pending) => RunningResidentNifInitSettlement::Send(pending),
+                            Err(request) => Self::rollback_running_resident_nif_init(
+                                task,
+                                code_server,
+                                &request,
+                                Failure::Document,
+                            ),
+                        };
+                    }
+                    Ok(None) => {}
+                    Err(failure) => {
+                        return Self::rollback_running_resident_nif_init(
+                            task,
+                            code_server,
+                            &request,
+                            failure,
+                        );
+                    }
+                }
+                let terminal = match task.interp.take_resident_nif_init_terminal(&request) {
+                    Ok(Some(terminal)) => terminal,
+                    Ok(None) => {
+                        return Self::rollback_running_resident_nif_init(
+                            task,
+                            code_server,
+                            &request,
+                            Failure::InvalidStage,
+                        );
+                    }
+                    Err(failure) => {
+                        return Self::rollback_running_resident_nif_init(
+                            task,
+                            code_server,
+                            &request,
+                            failure,
+                        );
+                    }
+                };
+                let (attempt, transaction, receipt) = terminal.into_parts();
+                let finalized = code_server.lock().ok().is_some_and(|mut server| {
+                    server
+                        .finalize_module_nif_load(attempt, Some(transaction.finish()))
+                        .is_ok()
+                });
+                match task
+                    .interp
+                    .install_resident_nif_init_result(receipt, true, finalized)
+                {
+                    Ok(()) => RunningResidentNifInitSettlement::Installed,
+                    Err(failure) => RunningResidentNifInitSettlement::Fatal(failure),
+                }
+            }
+        }
+    }
+
     /// Settle one selected BEAM or native send in OTP publication order.
     ///
     /// Target liveness is frozen before source detach. Every ordinary trace,
@@ -13469,7 +14336,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        pending: crate::task::PendingResidentSend,
+        mut pending: crate::task::PendingResidentSend,
     ) -> RunningResidentSendSettlement {
         use crate::task::{
             PendingResidentOrdinarySendTrace, PendingResidentSend, PendingResidentSendPayload,
@@ -13478,10 +14345,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::SelectedSendFailure as Failure;
         use dreamvm_process::{ResidentSendTraceOperation, ResidentSendTraceTarget};
 
-        let vm = match self.vm_registries.as_deref() {
+        let vm_registries = match self.vm_registries.clone() {
             Some(vm) => vm,
-            None => return RunningResidentSendSettlement::Fatal(Failure::ProgramGeneration),
+            None => {
+                let failure = self.abort_pending_nif_init_send(
+                    task,
+                    &mut pending,
+                    Failure::ProgramGeneration,
+                );
+                return RunningResidentSendSettlement::Fatal(failure);
+            }
         };
+        let vm = vm_registries;
         let current_provider_generation =
             dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
 
@@ -13537,13 +14412,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let root_plan =
                     RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
                 let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
-                let sources = self.with_running_root_inventory(
+                let detach = self.with_running_root_inventory(
                     task,
                     x_extent,
                     y_extent,
                     root_plan,
                     |term_lease, inventory| {
-                        inventory.prepare_exact_resident_send_sources(
+                        inventory.advance_exact_resident_send_source_detach(
                             &term_context,
                             term_lease,
                             &request,
@@ -13551,8 +14426,33 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         )
                     },
                 );
-                let sources = match sources {
-                    Ok(Ok(sources)) => sources,
+                let sources = match detach {
+                    Ok(Ok(crate::root_inventory::RunningResidentSendDetachOutcome::Ready {
+                        work_charged,
+                        sources,
+                    })) => {
+                        task.interp.charge_selected_send_detach_reductions(
+                            u32::try_from(work_charged).unwrap_or(u32::MAX),
+                        );
+                        sources
+                    }
+                    Ok(Ok(crate::root_inventory::RunningResidentSendDetachOutcome::Retry {
+                        work_charged,
+                    })) => {
+                        task.interp.charge_selected_send_detach_reductions(
+                            u32::try_from(work_charged).unwrap_or(u32::MAX),
+                        );
+                        return RunningResidentSendSettlement::Retry(
+                            PendingResidentSend::BeamPreparing {
+                                request,
+                                destination,
+                                trace_target,
+                                operation,
+                                routes,
+                                ordinary,
+                            },
+                        );
+                    }
                     Ok(Err(
                         crate::root_inventory::RunningResidentSendPreparationFailure::Request(
                             failure,
@@ -13654,10 +14554,95 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     payload,
                 }
             }
+            PendingResidentSend::RuntimeDebuggerUnprepared { request } => {
+                let target = match task.interp.runtime_debugger_send_target(&request) {
+                    Ok(target) => target,
+                    Err(failure) => return RunningResidentSendSettlement::Fatal(failure),
+                };
+                let sender = self.process().pid.clone();
+                let PreparedSelectedSendDestination {
+                    destination,
+                    trace_target,
+                    operation,
+                } = match self.prepare_selected_send_destination(
+                    &sender,
+                    crate::task::PendingResidentSendTarget::Pid(target),
+                ) {
+                    Ok(prepared) => prepared,
+                    Err(_) => {
+                        return RunningResidentSendSettlement::Retry(
+                            PendingResidentSend::RuntimeDebuggerUnprepared { request },
+                        );
+                    }
+                };
+                if matches!(
+                    destination,
+                    crate::task::PendingResidentSendDestination::Dead
+                ) {
+                    let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
+                    return match task.interp.complete_runtime_debugger_send(
+                        request,
+                        false,
+                        &terms,
+                        self.context.state.atom_table(),
+                    ) {
+                        Ok(()) => RunningResidentSendSettlement::Installed(
+                            crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
+                        ),
+                        Err(failure) => RunningResidentSendSettlement::Fatal(failure),
+                    };
+                }
+                let (flags, tracer) = (
+                    self.process().flags.effective_trace_flags(),
+                    self.process().flags.tracer.clone(),
+                );
+                let routes = dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
+                    vm,
+                    &sender,
+                    tracer.as_ref(),
+                    flags,
+                    dreamvm_trace::registry::SelectedMessageTraceClass::Send,
+                );
+                if routes.iter().any(|route| route.program.is_some()) {
+                    let failure = task
+                        .interp
+                        .abort_runtime_debugger_send(&request)
+                        .err()
+                        .unwrap_or(Failure::UnsupportedPattern);
+                    return RunningResidentSendSettlement::Fatal(failure);
+                }
+                if routes
+                    .iter()
+                    .any(|route| route.generation != current_provider_generation)
+                {
+                    let failure = task
+                        .interp
+                        .abort_runtime_debugger_send(&request)
+                        .err()
+                        .unwrap_or(Failure::ProgramGeneration);
+                    return RunningResidentSendSettlement::Fatal(failure);
+                }
+                let mut ordinary = Vec::new();
+                if ordinary.try_reserve_exact(routes.len()).is_err() {
+                    return RunningResidentSendSettlement::Retry(
+                        PendingResidentSend::RuntimeDebuggerUnprepared { request },
+                    );
+                }
+                PendingResidentSend::RuntimeDebuggerPreparing {
+                    request,
+                    destination,
+                    trace_target,
+                    operation,
+                    provider_generation: current_provider_generation,
+                    routes,
+                    ordinary,
+                }
+            }
+            preparing @ PendingResidentSend::RuntimeDebuggerPreparing { .. } => preparing,
             PendingResidentSend::NativeUnprepared {
                 target,
                 source,
-                completion,
+                mut completion,
             } => {
                 let sender = self.process().pid.clone();
                 let (flags, tracer) = (
@@ -13672,13 +14657,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     dreamvm_trace::registry::SelectedMessageTraceClass::Send,
                 );
                 if routes.iter().any(|route| route.program.is_some()) {
-                    return RunningResidentSendSettlement::Fatal(Failure::UnsupportedPattern);
+                    let failure = self.abort_selected_send_completion(
+                        task,
+                        &mut completion,
+                        Failure::UnsupportedPattern,
+                    );
+                    return RunningResidentSendSettlement::Fatal(failure);
                 }
                 if routes
                     .iter()
                     .any(|route| route.generation != current_provider_generation)
                 {
-                    return RunningResidentSendSettlement::Fatal(Failure::ProgramGeneration);
+                    let failure = self.abort_selected_send_completion(
+                        task,
+                        &mut completion,
+                        Failure::ProgramGeneration,
+                    );
+                    return RunningResidentSendSettlement::Fatal(failure);
                 }
                 let mut ordinary = Vec::new();
                 if ordinary.try_reserve_exact(routes.len()).is_err() {
@@ -13706,6 +14701,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         );
                     }
                 };
+                let admitted = !matches!(
+                    destination,
+                    crate::task::PendingResidentSendDestination::Dead
+                );
+                completion.set_rustler_nif_admitted(admitted);
+                if !admitted && completion.complete_rustler_nif() {
+                    drop(source);
+                    return RunningResidentSendSettlement::Installed(
+                        crate::task::PendingResidentSendOutcome::RustlerNifComplete,
+                    );
+                }
                 PendingResidentSend::NativePreparing {
                     destination,
                     trace_target,
@@ -13724,12 +14730,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let pending = match pending {
             PendingResidentSend::SourcesPrepared {
-                preflight,
+                mut preflight,
                 sources,
                 retirement_incident,
             } => {
                 let crate::task::PendingResidentSendPreflight {
-                    completion,
+                    mut completion,
                     destination,
                     trace_target,
                     operation,
@@ -13739,16 +14745,28 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 } = preflight;
                 if retirement_incident {
                     drop(sources);
-                    return RunningResidentSendSettlement::Fatal(Failure::Publication);
+                    let failure = self.abort_selected_send_completion(
+                        task,
+                        &mut completion,
+                        Failure::Publication,
+                    );
+                    return RunningResidentSendSettlement::Fatal(failure);
                 }
                 if provider_generation != current_provider_generation {
                     drop(sources);
-                    return RunningResidentSendSettlement::Fatal(Failure::ProgramGeneration);
+                    let failure = self.abort_selected_send_completion(
+                        task,
+                        &mut completion,
+                        Failure::ProgramGeneration,
+                    );
+                    return RunningResidentSendSettlement::Fatal(failure);
                 }
                 let (payload_message, ordinary_messages, seq_trace_event) = sources.into_parts();
                 if ordinary_messages.len() != routes.len() {
                     drop((payload_message, ordinary_messages, seq_trace_event));
-                    return RunningResidentSendSettlement::Fatal(Failure::Detach);
+                    let failure =
+                        self.abort_selected_send_completion(task, &mut completion, Failure::Detach);
+                    return RunningResidentSendSettlement::Fatal(failure);
                 }
                 let sender = self.process().pid.clone();
                 for (route, ordinary_message) in routes.into_iter().zip(ordinary_messages) {
@@ -13768,9 +14786,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     seq_trace_event,
                                     ordinary,
                                 ));
-                                return RunningResidentSendSettlement::Fatal(
+                                let failure = self.abort_selected_send_completion(
+                                    task,
+                                    &mut completion,
                                     Failure::UnsupportedPattern,
                                 );
+                                return RunningResidentSendSettlement::Fatal(failure);
                             }
                         };
                     ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe });
@@ -13790,7 +14811,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             Ok(None) => None,
                             Err((message_source, token_source)) => {
                                 drop((message_source, token_source, payload_message, ordinary));
-                                return RunningResidentSendSettlement::Fatal(Failure::Detach);
+                                let failure = self.abort_selected_send_completion(
+                                    task,
+                                    &mut completion,
+                                    Failure::Detach,
+                                );
+                                return RunningResidentSendSettlement::Fatal(failure);
                             }
                         }
                     }
@@ -13803,6 +14829,120 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     payload: destination.bind_payload(payload_message),
                 }
             }
+            PendingResidentSend::RuntimeDebuggerPreparing {
+                request,
+                destination,
+                trace_target,
+                operation,
+                provider_generation,
+                routes,
+                mut ordinary,
+            } => {
+                if provider_generation != current_provider_generation {
+                    let failure = task
+                        .interp
+                        .abort_runtime_debugger_send(&request)
+                        .err()
+                        .unwrap_or(Failure::ProgramGeneration);
+                    return RunningResidentSendSettlement::Fatal(failure);
+                }
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
+                let sources = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        inventory.prepare_exact_runtime_debugger_send_sources(
+                            &term_context,
+                            term_lease,
+                            &request,
+                            routes.len(),
+                        )
+                    },
+                );
+                let sources = match sources {
+                    Ok(Ok(sources)) => sources,
+                    Ok(Err(
+                        crate::root_inventory::RunningResidentSendPreparationFailure::Request(
+                            failure,
+                        ),
+                    )) => return RunningResidentSendSettlement::Fatal(failure),
+                    Ok(Err(
+                        crate::root_inventory::RunningResidentSendPreparationFailure::Source(
+                            dreamvm_process::ResidentSendSourcePreparationFailure::Storage,
+                        ),
+                    ))
+                    | Err(_) => {
+                        return RunningResidentSendSettlement::Retry(
+                            PendingResidentSend::RuntimeDebuggerPreparing {
+                                request,
+                                destination,
+                                trace_target,
+                                operation,
+                                provider_generation,
+                                routes,
+                                ordinary,
+                            },
+                        );
+                    }
+                    Ok(Err(
+                        crate::root_inventory::RunningResidentSendPreparationFailure::Source(_),
+                    )) => {
+                        let failure = task
+                            .interp
+                            .abort_runtime_debugger_send(&request)
+                            .err()
+                            .unwrap_or(Failure::Detach);
+                        return RunningResidentSendSettlement::Fatal(failure);
+                    }
+                };
+                let (payload_message, ordinary_messages, seq_trace_event) = sources.into_parts();
+                if ordinary_messages.len() != routes.len() || seq_trace_event.is_some() {
+                    drop((payload_message, ordinary_messages, seq_trace_event));
+                    let failure = task
+                        .interp
+                        .abort_runtime_debugger_send(&request)
+                        .err()
+                        .unwrap_or(Failure::Detach);
+                    return RunningResidentSendSettlement::Fatal(failure);
+                }
+                let sender = self.process().pid.clone();
+                for (route, ordinary_message) in routes.into_iter().zip(ordinary_messages) {
+                    let (tracer, recipe) =
+                        match dreamvm_bif_erlang::trace::prepare_unconditional_selected_send_event(
+                            route,
+                            ordinary_message,
+                            &sender,
+                            trace_target.clone(),
+                            operation,
+                        ) {
+                            Ok(prepared) => prepared,
+                            Err((_route, rejected_message)) => {
+                                drop((rejected_message, payload_message, ordinary));
+                                let failure = task
+                                    .interp
+                                    .abort_runtime_debugger_send(&request)
+                                    .err()
+                                    .unwrap_or(Failure::UnsupportedPattern);
+                                return RunningResidentSendSettlement::Fatal(failure);
+                            }
+                        };
+                    ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe });
+                }
+                PendingResidentSend::Prepared {
+                    completion: crate::task::PendingResidentSendCompletion::RuntimeDebugger(
+                        request,
+                    ),
+                    provider_generation,
+                    ordinary,
+                    seq_trace: None,
+                    payload: destination.bind_payload(payload_message),
+                }
+            }
             PendingResidentSend::NativePreparing {
                 destination,
                 trace_target,
@@ -13811,10 +14951,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 routes,
                 mut ordinary,
                 source,
-                completion,
+                mut completion,
             } => {
                 if provider_generation != current_provider_generation {
-                    return RunningResidentSendSettlement::Fatal(Failure::ProgramGeneration);
+                    let failure = self.abort_selected_send_completion(
+                        task,
+                        &mut completion,
+                        Failure::ProgramGeneration,
+                    );
+                    return RunningResidentSendSettlement::Fatal(failure);
                 }
                 let source = match self.build_running_native_send_source(task, heap_scope, source) {
                     RunningNativeEncodeBuild::Ready {
@@ -13826,7 +14971,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         retirement_incident: true,
                     } => {
                         drop(source);
-                        return RunningResidentSendSettlement::Fatal(Failure::Publication);
+                        let failure = self.abort_selected_send_completion(
+                            task,
+                            &mut completion,
+                            Failure::Publication,
+                        );
+                        return RunningResidentSendSettlement::Fatal(failure);
                     }
                     RunningNativeEncodeBuild::Retry(source) => {
                         return RunningResidentSendSettlement::Retry(
@@ -13843,25 +14993,42 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         );
                     }
                     RunningNativeEncodeBuild::Fatal => {
-                        return RunningResidentSendSettlement::Fatal(Failure::Detach);
+                        let failure = self.abort_selected_send_completion(
+                            task,
+                            &mut completion,
+                            Failure::Detach,
+                        );
+                        return RunningResidentSendSettlement::Fatal(failure);
                     }
                 };
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan =
                     RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
                 let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
+                let rustler_nif = matches!(
+                    &completion,
+                    crate::task::PendingResidentSendCompletion::RustlerNif { .. }
+                );
                 let sources = self.with_running_root_inventory(
                     task,
                     x_extent,
                     y_extent,
                     root_plan,
                     |term_lease, inventory| {
-                        inventory.prepare_owned_resident_send_sources(
-                            &term_context,
-                            term_lease,
-                            source,
-                            routes.len(),
-                        )
+                        if rustler_nif {
+                            inventory.prepare_owned_resident_nif_send_sources(
+                                &term_context,
+                                source,
+                                routes.len(),
+                            )
+                        } else {
+                            inventory.prepare_owned_resident_send_sources(
+                                &term_context,
+                                term_lease,
+                                source,
+                                routes.len(),
+                            )
+                        }
                     },
                 );
                 let sources = match sources {
@@ -13886,18 +15053,32 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 )
                             }
                             dreamvm_process::ResidentSendSourcePreparationFailure::Cohort(_) => {
-                                RunningResidentSendSettlement::Fatal(Failure::Detach)
+                                let failure = self.abort_selected_send_completion(
+                                    task,
+                                    &mut completion,
+                                    Failure::Detach,
+                                );
+                                RunningResidentSendSettlement::Fatal(failure)
                             }
                         };
                     }
                     Err(_) => {
-                        return RunningResidentSendSettlement::Fatal(Failure::Detach);
+                        let failure = self.abort_selected_send_completion(
+                            task,
+                            &mut completion,
+                            Failure::Detach,
+                        );
+                        return RunningResidentSendSettlement::Fatal(failure);
                     }
                 };
                 let (payload_message, ordinary_messages, seq_trace_event) = sources.into_parts();
-                if ordinary_messages.len() != routes.len() {
+                if ordinary_messages.len() != routes.len()
+                    || (rustler_nif && seq_trace_event.is_some())
+                {
                     drop((payload_message, ordinary_messages, seq_trace_event));
-                    return RunningResidentSendSettlement::Fatal(Failure::Detach);
+                    let failure =
+                        self.abort_selected_send_completion(task, &mut completion, Failure::Detach);
+                    return RunningResidentSendSettlement::Fatal(failure);
                 }
                 let sender = self.process().pid.clone();
                 for (route, ordinary_message) in routes.into_iter().zip(ordinary_messages) {
@@ -13917,9 +15098,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     seq_trace_event,
                                     ordinary,
                                 ));
-                                return RunningResidentSendSettlement::Fatal(
+                                let failure = self.abort_selected_send_completion(
+                                    task,
+                                    &mut completion,
                                     Failure::UnsupportedPattern,
                                 );
+                                return RunningResidentSendSettlement::Fatal(failure);
                             }
                         };
                     ordinary.push(PendingResidentOrdinarySendTrace::Recipe { tracer, recipe });
@@ -13939,7 +15123,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             Ok(None) => None,
                             Err((message_source, token_source)) => {
                                 drop((message_source, token_source, payload_message, ordinary));
-                                return RunningResidentSendSettlement::Fatal(Failure::Detach);
+                                let failure = self.abort_selected_send_completion(
+                                    task,
+                                    &mut completion,
+                                    Failure::Detach,
+                                );
+                                return RunningResidentSendSettlement::Fatal(failure);
                             }
                         }
                     }
@@ -13958,7 +15147,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
 
         let PendingResidentSend::Prepared {
-            completion,
+            mut completion,
             provider_generation,
             mut ordinary,
             mut seq_trace,
@@ -13968,13 +15157,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             unreachable!("one selected send is prepared before destination settlement")
         };
         if provider_generation != current_provider_generation {
-            return RunningResidentSendSettlement::Fatal(Failure::ProgramGeneration);
+            let failure = self.abort_selected_send_completion(
+                task,
+                &mut completion,
+                Failure::ProgramGeneration,
+            );
+            return RunningResidentSendSettlement::Fatal(failure);
         }
         if let crate::task::PendingResidentSendCompletion::Beam(request) = &completion
             && let Err(failure) = task
                 .interp
                 .validate_selected_send_provider(request, current_provider_generation)
         {
+            return RunningResidentSendSettlement::Fatal(failure);
+        }
+        if let crate::task::PendingResidentSendCompletion::RuntimeDebugger(request) = &completion
+            && let Err(failure) = task.interp.runtime_debugger_send_target(request)
+        {
+            let failure = self.abort_selected_send_completion(task, &mut completion, failure);
             return RunningResidentSendSettlement::Fatal(failure);
         }
         for index in 0..ordinary.len() {
@@ -14110,6 +15310,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         self.finish_prepared_selected_send(
             task,
+            heap_scope,
             completion,
             provider_generation,
             ordinary,
@@ -14512,6 +15713,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     fn finish_prepared_selected_send(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         mut completion: crate::task::PendingResidentSendCompletion,
         expected_provider_generation: u64,
         ordinary: Vec<crate::task::PendingResidentOrdinarySendTrace>,
@@ -14547,6 +15749,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             && let Err(failure) = task
                 .interp
                 .validate_selected_send_provider(request, provider_generation)
+        {
+            let failure = self.abort_selected_send_completion(task, &mut completion, failure);
+            return RunningResidentSendSettlement::Fatal(failure);
+        }
+        if let crate::task::PendingResidentSendCompletion::RuntimeDebugger(request) = &completion
+            && let Err(failure) = task.interp.runtime_debugger_send_target(request)
         {
             let failure = self.abort_selected_send_completion(task, &mut completion, failure);
             return RunningResidentSendSettlement::Fatal(failure);
@@ -14673,6 +15881,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err(failure) => RunningResidentSendSettlement::Fatal(failure),
                 }
             }
+            crate::task::PendingResidentSendCompletion::RuntimeDebugger(request) => {
+                let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
+                match task.interp.complete_runtime_debugger_send(
+                    request,
+                    true,
+                    &terms,
+                    self.context.state.atom_table(),
+                ) {
+                    Ok(()) => RunningResidentSendSettlement::Installed(
+                        crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
+                    ),
+                    Err(failure) => RunningResidentSendSettlement::Fatal(failure),
+                }
+            }
             crate::task::PendingResidentSendCompletion::NativeFiber(completion) => {
                 match finish_selected_native_fiber_send(completion) {
                     Ok(outcome) => RunningResidentSendSettlement::Installed(
@@ -14689,6 +15911,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     crate::task::PendingResidentSendOutcome::RustHostComplete,
                 )
             }
+            mut rustler @ crate::task::PendingResidentSendCompletion::RustlerNif { .. } => {
+                debug_assert!(rustler.complete_rustler_nif());
+                RunningResidentSendSettlement::Installed(
+                    crate::task::PendingResidentSendOutcome::RustlerNifComplete,
+                )
+            }
+            crate::task::PendingResidentSendCompletion::NifInit {
+                mut request,
+                code_server: _,
+            } => RunningResidentSendSettlement::Installed(
+                crate::task::PendingResidentSendOutcome::NifInitContinue(
+                    request
+                        .take()
+                        .expect("one completed NIF-init send retains its continuation"),
+                ),
+            ),
             crate::task::PendingResidentSendCompletion::InetControl(pending) => {
                 RunningResidentSendSettlement::Installed(
                     crate::task::PendingResidentSendOutcome::InetControl(pending),
@@ -14748,7 +15986,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 PendingNativeFiberSendContinuation::EffectDone,
             )
             | PendingResidentSendCompletion::Beam(_)
+            | PendingResidentSendCompletion::RuntimeDebugger(_)
             | PendingResidentSendCompletion::RustHost
+            | PendingResidentSendCompletion::RustlerNif { .. }
+            | PendingResidentSendCompletion::NifInit { .. }
             | PendingResidentSendCompletion::InetControl(_) => {
                 SelectedNativeFiberPrepublication::Continue
             }
@@ -14907,6 +16148,47 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn rollback_nif_init_send_completion(
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        completion: &mut crate::task::PendingResidentSendCompletion,
+    ) {
+        let Some((request, code_server)) = completion.take_nif_init() else {
+            return;
+        };
+        let Ok((attempt, _receipt)) = task.interp.abort_resident_nif_init(&request) else {
+            return;
+        };
+        let mut server = match code_server.lock() {
+            Ok(server) => server,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let _ = server.finalize_module_nif_load(attempt, None);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn abort_pending_nif_init_send(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        pending: &mut crate::task::PendingResidentSend,
+        failure: dreamvm_interp::SelectedSendFailure,
+    ) -> dreamvm_interp::SelectedSendFailure {
+        let completion = match pending {
+            crate::task::PendingResidentSend::NativeUnprepared { completion, .. }
+            | crate::task::PendingResidentSend::NativePreparing { completion, .. }
+            | crate::task::PendingResidentSend::Prepared { completion, .. } => completion,
+            crate::task::PendingResidentSend::SourcesPrepared { preflight, .. } => {
+                &mut preflight.completion
+            }
+            crate::task::PendingResidentSend::BeamUnprepared { .. }
+            | crate::task::PendingResidentSend::BeamPreparing { .. }
+            | crate::task::PendingResidentSend::RuntimeDebuggerUnprepared { .. }
+            | crate::task::PendingResidentSend::RuntimeDebuggerPreparing { .. } => return failure,
+        };
+        Self::rollback_nif_init_send_completion(task, completion);
+        failure
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn abort_selected_send_completion(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -14917,6 +16199,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             crate::task::PendingResidentSendCompletion::Beam(request) => task
                 .interp
                 .abort_selected_send(request)
+                .err()
+                .unwrap_or(failure),
+            crate::task::PendingResidentSendCompletion::RuntimeDebugger(request) => task
+                .interp
+                .abort_runtime_debugger_send(request)
                 .err()
                 .unwrap_or(failure),
             crate::task::PendingResidentSendCompletion::NativeFiber(completion) => {
@@ -14960,6 +16247,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             crate::task::PendingResidentSendCompletion::RustHost
             | crate::task::PendingResidentSendCompletion::InetControl(_) => failure,
+            crate::task::PendingResidentSendCompletion::RustlerNif { .. } => {
+                completion.reject_rustler_nif();
+                failure
+            }
+            crate::task::PendingResidentSendCompletion::NifInit { .. } => {
+                Self::rollback_nif_init_send_completion(task, completion);
+                failure
+            }
         }
     }
 
@@ -15244,8 +16539,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         };
                     }
 
-                    let x_extent = task.interp.x_regs.len();
-                    let y_extent = task.interp.y_stack.len();
+                    let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                     let root_plan =
                         RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
                     let identity_domain = self.identity_domain().clone();
@@ -15796,7 +17090,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         term_lease,
                         plan,
                         root_map,
-                        |atom| atom_table.intern(atom.as_str()),
+                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                         |admission| {
                             let inventory = inventory
                                 .admit(admission)
@@ -15851,60 +17145,64 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
                 RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-            self.with_running_root_inventory(
-                task,
-                x_extent,
-                y_extent,
-                root_plan,
-                |term_lease, inventory| {
-                    let literals =
-                        request
-                            .prepare_literal_batch(term_lease)
-                            .map_err(|rejection| {
-                                match rejection {
+            let built = self
+                .with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let literals =
+                            request
+                                .prepare_literal_batch(term_lease)
+                                .map_err(|rejection| {
+                                    match rejection {
                             dreamvm_term::ModuleLiteralValueBatchPreparationRejection::Storage => {
                                 OperandMaterializationFailure::RootInventory
                             }
                             _ => OperandMaterializationFailure::ActivatedLiteralUnavailable,
                         }
-                            })?;
-                    let mut retained_zero_roots = None;
-                    let prepared = heap_scope.prepare_same_vm_module_literal_batch_install(
-                        term_lease,
-                        literals,
-                        |admission| {
-                            let inventory = inventory.admit(admission)?;
-                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                            retained_zero_roots = Some(zero_roots);
-                            Ok(roots)
-                        },
-                    );
-                    let prepared = match prepared {
-                        Ok(prepared) => prepared,
-                        Err(PreparationFailure::Inventory(_)) => {
-                            return Err(OperandMaterializationFailure::RootInventory);
-                        }
-                        Err(PreparationFailure::Literal(_)) => {
-                            return Err(OperandMaterializationFailure::ActivatedLiteralUnavailable);
-                        }
-                        Err(PreparationFailure::RootScratchAllocationFailure) => {
-                            return Err(OperandMaterializationFailure::RootInventory);
-                        }
-                        Err(PreparationFailure::TermDomain(_)) => {
-                            return Err(OperandMaterializationFailure::HeapInstall);
-                        }
-                    };
-                    let retained_zero_roots = retained_zero_roots
-                        .expect("a prepared operand transaction admitted its root inventory");
-                    let commit = prepared
-                        .install()
-                        .map_err(|_| OperandMaterializationFailure::HeapInstall)?;
-                    let (built, _report, _retirement_incident) = commit.into_parts();
-                    drop(retained_zero_roots);
-                    Ok::<_, OperandMaterializationFailure>(built)
-                },
-            )
-            .map_err(|_| OperandMaterializationFailure::RootInventory)??;
+                                })?;
+                        let mut retained_zero_roots = None;
+                        let prepared = heap_scope.prepare_same_vm_module_literal_batch_install(
+                            term_lease,
+                            literals,
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                            },
+                        );
+                        let prepared = match prepared {
+                            Ok(prepared) => prepared,
+                            Err(PreparationFailure::Inventory(_)) => {
+                                return Err(OperandMaterializationFailure::RootInventory);
+                            }
+                            Err(PreparationFailure::Literal(_)) => {
+                                return Err(
+                                    OperandMaterializationFailure::ActivatedLiteralUnavailable,
+                                );
+                            }
+                            Err(PreparationFailure::RootScratchAllocationFailure) => {
+                                return Err(OperandMaterializationFailure::RootInventory);
+                            }
+                            Err(PreparationFailure::TermDomain(_)) => {
+                                return Err(OperandMaterializationFailure::HeapInstall);
+                            }
+                        };
+                        let retained_zero_roots = retained_zero_roots
+                            .expect("a prepared operand transaction admitted its root inventory");
+                        let commit = prepared
+                            .install()
+                            .map_err(|_| OperandMaterializationFailure::HeapInstall)?;
+                        let (built, _report, _retirement_incident) = commit.into_parts();
+                        drop(retained_zero_roots);
+                        Ok::<_, OperandMaterializationFailure>(built)
+                    },
+                )
+                .map_err(|_| OperandMaterializationFailure::RootInventory)??;
             Ok::<_, OperandMaterializationFailure>((prepared_target, built))
         })();
 
@@ -15975,7 +17273,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 let (roots, zero_roots) =
                                     inventory.into_process_region_install_parts();
                                 retained_zero_roots = Some(zero_roots);
-                                Ok(roots)
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                             },
                         );
                         let prepared = match prepared {
@@ -16094,7 +17392,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 let (roots, zero_roots) =
                                     inventory.into_process_region_install_parts();
                                 retained_zero_roots = Some(zero_roots);
-                                Ok(roots)
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                             },
                         );
                         let prepared = match prepared {
@@ -16161,6 +17459,487 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    /// Drive one interpreter-owned map-update semantic action.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn settle_running_map_update(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: dreamvm_interp::MapUpdateSettlementRequest,
+    ) -> RunningMapUpdateSettlement {
+        use dreamvm_interp::{
+            MapUpdateSettlementAction as Action, MapUpdateSettlementFailure as Failure,
+        };
+
+        let action = {
+            let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
+            let lease = self.context.state.term_domain_lease();
+            task.interp
+                .start_or_resume_map_update_settlement(&request, &term_context, lease)
+        };
+        let action = match action {
+            Ok(action) => action,
+            Err(Failure::Allocation) => {
+                return RunningMapUpdateSettlement::Retry {
+                    allocation_retry: true,
+                };
+            }
+            Err(failure) => {
+                return match task.interp.abort_map_update_settlement(request) {
+                    Ok(()) => RunningMapUpdateSettlement::Fatal(failure),
+                    Err(abort) => RunningMapUpdateSettlement::Fatal(abort),
+                };
+            }
+        };
+        match action {
+            Action::Service { allocation_retry } => {
+                RunningMapUpdateSettlement::Retry { allocation_retry }
+            }
+            Action::QueryReady => match task.interp.finish_map_update_settlement(&request) {
+                Ok(()) => RunningMapUpdateSettlement::Completed,
+                Err(failure) => {
+                    let failure = match task.interp.abort_map_update_settlement(request) {
+                        Ok(()) => failure,
+                        Err(abort) => abort,
+                    };
+                    RunningMapUpdateSettlement::Fatal(failure)
+                }
+            },
+            Action::BadKey | Action::BadMap => {
+                match task.interp.settle_map_update_failure(&request) {
+                    Ok(dreamvm_interp::MapUpdateFailureSettlement::Branched) => {
+                        RunningMapUpdateSettlement::Completed
+                    }
+                    Ok(dreamvm_interp::MapUpdateFailureSettlement::RetryAllocation) => {
+                        RunningMapUpdateSettlement::Retry {
+                            allocation_retry: true,
+                        }
+                    }
+                    Ok(dreamvm_interp::MapUpdateFailureSettlement::Exception(exception)) => {
+                        match self.install_running_resident_exception_materialization(
+                            task, heap_scope, exception,
+                        ) {
+                            RunningResidentExceptionMaterialization::Installed => {
+                                RunningMapUpdateSettlement::Completed
+                            }
+                            RunningResidentExceptionMaterialization::Retry => {
+                                RunningMapUpdateSettlement::Retry {
+                                    allocation_retry: true,
+                                }
+                            }
+                            RunningResidentExceptionMaterialization::Fatal(failure) => {
+                                RunningMapUpdateSettlement::ExceptionFatal(failure)
+                            }
+                        }
+                    }
+                    Err(failure) => {
+                        let failure = match task.interp.abort_map_update_settlement(request) {
+                            Ok(()) => failure,
+                            Err(abort) => abort,
+                        };
+                        RunningMapUpdateSettlement::Fatal(failure)
+                    }
+                }
+            }
+            Action::NeedPointInstall {
+                selection,
+                current_map_role,
+                key_role,
+                value_role,
+                hash,
+                route,
+                promotion,
+            } => {
+                use dreamvm_gc::ProcessRegionMapUpdatePointFailure as PointFailure;
+                use dreamvm_term::RegionSetMapUpdatePointRejection as PointRejection;
+
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let mut promotion_slot = Some(promotion);
+                let installed = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let promotion = promotion_slot
+                            .take()
+                            .expect("one map point inventory consumes its promotion once");
+                        inventory.install_map_update_point(
+                            heap_scope,
+                            term_lease,
+                            request.update_generation(),
+                            current_map_role,
+                            key_role,
+                            value_role,
+                            hash,
+                            route,
+                            promotion,
+                        )
+                    },
+                );
+                enum PointAttempt {
+                    Committed(dreamvm_gc::ProcessRegionMapUpdatePointCommit),
+                    Retry(Option<dreamvm_term::PreparedMapUpdateFlatPromotion>),
+                    Fatal(
+                        Failure,
+                        Option<dreamvm_term::PreparedMapUpdateFlatPromotion>,
+                    ),
+                }
+                let attempt = match installed {
+                    Ok(Ok(commit)) => PointAttempt::Committed(commit),
+                    Ok(Err(PointFailure::RootScratchAllocationFailure { promotion })) => {
+                        PointAttempt::Retry(promotion)
+                    }
+                    Ok(Err(PointFailure::Prepare {
+                        rejection: PointRejection::Allocation,
+                        promotion,
+                    })) => PointAttempt::Retry(promotion),
+                    Ok(Err(PointFailure::Install(mut failure)))
+                        if failure.rejection == PointRejection::Allocation =>
+                    {
+                        PointAttempt::Retry(failure.receipt.take_flat_promotion())
+                    }
+                    Ok(Err(failure)) => match failure {
+                        PointFailure::TermDomain { promotion, .. } => {
+                            PointAttempt::Fatal(Failure::StaleRequest, promotion)
+                        }
+                        PointFailure::Inventory { promotion, .. }
+                        | PointFailure::CommitInvariant { promotion } => {
+                            PointAttempt::Fatal(Failure::RootInventory, promotion)
+                        }
+                        PointFailure::RootScratchAllocationFailure { .. } => {
+                            unreachable!("root scratch allocation settled in the retry arm")
+                        }
+                        PointFailure::Prepare { promotion, .. } => {
+                            PointAttempt::Fatal(Failure::StaleRequest, promotion)
+                        }
+                        PointFailure::Install(mut failure) => PointAttempt::Fatal(
+                            Failure::StaleRequest,
+                            failure.receipt.take_flat_promotion(),
+                        ),
+                    },
+                    Err(_) => PointAttempt::Fatal(
+                        Failure::RootInventory,
+                        promotion_slot
+                            .take()
+                            .expect("a refused outer inventory did not consume promotion"),
+                    ),
+                };
+                let commit =
+                    match attempt {
+                        PointAttempt::Committed(commit) => commit,
+                        PointAttempt::Retry(promotion) => {
+                            if let Some(promotion) = promotion {
+                                if let Err(failure) = task.interp.restore_map_update_flat_promotion(
+                                    &request, selection, promotion,
+                                ) {
+                                    let failure =
+                                        match task.interp.abort_map_update_settlement(request) {
+                                            Ok(()) => failure,
+                                            Err(abort) => abort,
+                                        };
+                                    return RunningMapUpdateSettlement::Fatal(failure);
+                                }
+                            }
+                            return RunningMapUpdateSettlement::Retry {
+                                allocation_retry: true,
+                            };
+                        }
+                        PointAttempt::Fatal(failure, promotion) => {
+                            if let Some(promotion) = promotion {
+                                if let Err(restore) = task.interp.restore_map_update_flat_promotion(
+                                    &request, selection, promotion,
+                                ) {
+                                    let restore =
+                                        match task.interp.abort_map_update_settlement(request) {
+                                            Ok(()) => restore,
+                                            Err(abort) => abort,
+                                        };
+                                    return RunningMapUpdateSettlement::Fatal(restore);
+                                }
+                            }
+                            let failure = match task.interp.abort_map_update_settlement(request) {
+                                Ok(()) => failure,
+                                Err(abort) => abort,
+                            };
+                            return RunningMapUpdateSettlement::Fatal(failure);
+                        }
+                    };
+                if commit.retirement_incident {
+                    let failure = match task.interp.abort_map_update_settlement(request) {
+                        Ok(()) => Failure::InvalidInstruction,
+                        Err(abort) => abort,
+                    };
+                    return RunningMapUpdateSettlement::Fatal(failure);
+                }
+                match task
+                    .interp
+                    .finish_map_update_point_install(&request, selection)
+                {
+                    Ok(true) => match task.interp.finish_map_update_settlement(&request) {
+                        Ok(()) => RunningMapUpdateSettlement::Completed,
+                        Err(failure) => {
+                            let failure = match task.interp.abort_map_update_settlement(request) {
+                                Ok(()) => failure,
+                                Err(abort) => abort,
+                            };
+                            RunningMapUpdateSettlement::Fatal(failure)
+                        }
+                    },
+                    Ok(false) => RunningMapUpdateSettlement::Continue,
+                    Err(failure) => {
+                        let failure = match task.interp.abort_map_update_settlement(request) {
+                            Ok(()) => failure,
+                            Err(abort) => abort,
+                        };
+                        RunningMapUpdateSettlement::Fatal(failure)
+                    }
+                }
+            }
+            Action::NeedActivatedOperand {
+                mut admission,
+                literals,
+            } => {
+                use dreamvm_gc::ProcessRegionModuleLiteralBatchInstallPreparationFailure as PreparationFailure;
+                use dreamvm_term::{
+                    ModuleLiteralValueBatchPreparationRejection, RegionSetFragmentInstallRejection,
+                };
+
+                enum AttemptFailure {
+                    Retry,
+                    Fatal(Failure),
+                }
+
+                if !admission.begin_fulfillment() {
+                    let failure = match task.interp.abort_map_update_settlement(request) {
+                        Ok(()) => Failure::StaleRequest,
+                        Err(abort) => abort,
+                    };
+                    return RunningMapUpdateSettlement::Fatal(failure);
+                }
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let installed = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let mut retained_zero_roots = None;
+                        let prepared = heap_scope.prepare_same_vm_module_literal_batch_install(
+                            term_lease,
+                            literals,
+                            |owner_admission| {
+                                let inventory = inventory.admit(owner_admission)?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                            },
+                        );
+                        let prepared = match prepared {
+                            Ok(prepared) => prepared,
+                            Err(PreparationFailure::RootScratchAllocationFailure)
+                            | Err(PreparationFailure::Literal(
+                                ModuleLiteralValueBatchPreparationRejection::Storage,
+                            )) => return Err(AttemptFailure::Retry),
+                            Err(PreparationFailure::Inventory(_)) => {
+                                return Err(AttemptFailure::Fatal(Failure::RootInventory));
+                            }
+                            Err(
+                                PreparationFailure::Literal(_) | PreparationFailure::TermDomain(_),
+                            ) => {
+                                return Err(AttemptFailure::Fatal(Failure::InvalidInstruction));
+                            }
+                        };
+                        let retained_zero_roots = retained_zero_roots.expect(
+                            "an activated map-source install admitted its complete inventory",
+                        );
+                        let commit = prepared.install().map_err(|failure| {
+                            if !failure.retirement_incident
+                                && matches!(
+                                    failure.rejection,
+                                    RegionSetFragmentInstallRejection::AllocationFailure
+                                )
+                            {
+                                AttemptFailure::Retry
+                            } else {
+                                AttemptFailure::Fatal(Failure::InvalidInstruction)
+                            }
+                        })?;
+                        let (built, _report, retirement_incident) = commit.into_parts();
+                        drop(retained_zero_roots);
+                        if retirement_incident {
+                            return Err(AttemptFailure::Fatal(Failure::InvalidInstruction));
+                        }
+                        let mut values = built.into_values();
+                        let built = values
+                            .next()
+                            .ok_or(AttemptFailure::Fatal(Failure::InvalidInstruction))?;
+                        if values.next().is_some() {
+                            return Err(AttemptFailure::Fatal(Failure::InvalidInstruction));
+                        }
+                        Ok::<_, AttemptFailure>(built)
+                    },
+                );
+                match installed {
+                    Ok(Ok(built)) => match task
+                        .interp
+                        .finish_map_update_activated_operand_admission(admission, built)
+                    {
+                        Ok(()) => RunningMapUpdateSettlement::Continue,
+                        Err(failure) => {
+                            let failure = match task.interp.abort_map_update_settlement(request) {
+                                Ok(()) => failure,
+                                Err(abort) => abort,
+                            };
+                            RunningMapUpdateSettlement::Fatal(failure)
+                        }
+                    },
+                    Ok(Err(attempt)) => {
+                        admission.restore_unfulfilled();
+                        match attempt {
+                            AttemptFailure::Retry => match task
+                                .interp
+                                .cancel_map_update_activated_operand_admission(admission)
+                            {
+                                Ok(()) => RunningMapUpdateSettlement::Retry {
+                                    allocation_retry: true,
+                                },
+                                Err(failure) => {
+                                    let failure =
+                                        match task.interp.abort_map_update_settlement(request) {
+                                            Ok(()) => failure,
+                                            Err(abort) => abort,
+                                        };
+                                    RunningMapUpdateSettlement::Fatal(failure)
+                                }
+                            },
+                            AttemptFailure::Fatal(failure) => {
+                                let failure = match task
+                                    .interp
+                                    .cancel_map_update_activated_operand_admission(admission)
+                                {
+                                    Ok(()) => failure,
+                                    Err(cancel) => cancel,
+                                };
+                                let failure = match task.interp.abort_map_update_settlement(request)
+                                {
+                                    Ok(()) => failure,
+                                    Err(abort) => abort,
+                                };
+                                RunningMapUpdateSettlement::Fatal(failure)
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        admission.restore_unfulfilled();
+                        let failure = match task
+                            .interp
+                            .cancel_map_update_activated_operand_admission(admission)
+                        {
+                            Ok(()) => Failure::RootInventory,
+                            Err(cancel) => cancel,
+                        };
+                        let failure = match task.interp.abort_map_update_settlement(request) {
+                            Ok(()) => failure,
+                            Err(abort) => abort,
+                        };
+                        RunningMapUpdateSettlement::Fatal(failure)
+                    }
+                }
+            }
+            Action::NeedResidentSemanticRoot { mut admission } => {
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let fulfilled = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        inventory.fulfill_map_update_semantic_root(
+                            heap_scope,
+                            term_lease,
+                            &mut admission,
+                        )
+                    },
+                );
+                match fulfilled {
+                    Ok(Ok(())) => match task
+                        .interp
+                        .finish_map_update_semantic_root_admission(admission)
+                    {
+                        Ok(_) => RunningMapUpdateSettlement::Continue,
+                        Err(failure) => {
+                            let failure = match task.interp.abort_map_update_settlement(request) {
+                                Ok(()) => failure,
+                                Err(abort) => abort,
+                            };
+                            RunningMapUpdateSettlement::Fatal(failure)
+                        }
+                    },
+                    Ok(Err(dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
+                        dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
+                    ))) => match task
+                        .interp
+                        .cancel_map_update_semantic_root_admission(admission)
+                    {
+                        Ok(()) => RunningMapUpdateSettlement::Retry {
+                            allocation_retry: true,
+                        },
+                        Err(failure) => {
+                            let failure = match task.interp.abort_map_update_settlement(request) {
+                                Ok(()) => failure,
+                                Err(abort) => abort,
+                            };
+                            RunningMapUpdateSettlement::Fatal(failure)
+                        }
+                    },
+                    Ok(Err(fused_failure)) => {
+                        let fused_failure = match fused_failure {
+                            dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::TermDomain(_)
+                            | dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
+                                dreamvm_term::PreparedMapUpdateSemanticPlanRejection::TermDomain(_)
+                                | dreamvm_term::PreparedMapUpdateSemanticPlanRejection::MapRoot
+                                | dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Candidate,
+                            ) => Failure::InvalidInstruction,
+                            dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Inventory(_)
+                            | dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::RootOrdinal => {
+                                Failure::RootInventory
+                            }
+                            dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
+                                dreamvm_term::PreparedMapUpdateSemanticPlanRejection::SourceChanged
+                                | dreamvm_term::PreparedMapUpdateSemanticPlanRejection::RoleMismatch
+                                | dreamvm_term::PreparedMapUpdateSemanticPlanRejection::PlanIdentityMismatch
+                                | dreamvm_term::PreparedMapUpdateSemanticPlanRejection::BindingExpired,
+                            ) => Failure::StaleRequest,
+                            dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
+                                dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
+                            ) => unreachable!("allocation rejection settled in the retry arm"),
+                        };
+                        let failure = match task.interp.abort_map_update_settlement(request) {
+                            Ok(()) => fused_failure,
+                            Err(abort) => abort,
+                        };
+                        RunningMapUpdateSettlement::Fatal(failure)
+                    }
+                    Err(_) => {
+                        let failure = match task.interp.abort_map_update_settlement(request) {
+                            Ok(()) => Failure::InvalidInstruction,
+                            Err(abort) => abort,
+                        };
+                        RunningMapUpdateSettlement::Fatal(failure)
+                    }
+                }
+            }
+        }
+    }
+
     /// Install and publish the current GetMapElements pair.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn install_running_get_map_elements_settlement(
@@ -16170,7 +17949,385 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         request: dreamvm_interp::GetMapElementsSettlementRequest,
     ) -> RunningGetMapElementsSettlement {
         use dreamvm_gc::ProcessRegionPersistentMapPairFailure as InstallFailure;
-        use dreamvm_interp::GetMapElementsSettlementFailure as Failure;
+        use dreamvm_interp::{
+            GetMapElementsSettlementAction as Action, GetMapElementsSettlementFailure as Failure,
+        };
+
+        let action = {
+            let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
+            let lease = self.context.state.term_domain_lease();
+            task.interp
+                .start_or_resume_get_map_elements_settlement(&request, &term_context, lease)
+        };
+        let action = match action {
+            Ok(action) => action,
+            Err(Failure::Allocation | Failure::RootInventory) => {
+                return RunningGetMapElementsSettlement::Retry;
+            }
+            Err(failure) => {
+                return match task.interp.abort_get_map_elements_settlement(request) {
+                    Ok(()) => RunningGetMapElementsSettlement::Fatal(failure),
+                    Err(abort) => RunningGetMapElementsSettlement::Fatal(abort),
+                };
+            }
+        };
+        match action {
+            Action::Service { .. } => return RunningGetMapElementsSettlement::Retry,
+            Action::Missing => {
+                return match task.interp.settle_get_map_elements_failure(&request) {
+                    Ok(dreamvm_interp::GetMapElementsFailureSettlement::Branched) => {
+                        RunningGetMapElementsSettlement::Installed
+                    }
+                    Ok(dreamvm_interp::GetMapElementsFailureSettlement::RetryAllocation) => {
+                        RunningGetMapElementsSettlement::Retry
+                    }
+                    Ok(dreamvm_interp::GetMapElementsFailureSettlement::Exception(exception)) => {
+                        match self.install_running_resident_exception_materialization(
+                            task, heap_scope, exception,
+                        ) {
+                            RunningResidentExceptionMaterialization::Installed => {
+                                RunningGetMapElementsSettlement::Installed
+                            }
+                            RunningResidentExceptionMaterialization::Retry => {
+                                RunningGetMapElementsSettlement::Retry
+                            }
+                            RunningResidentExceptionMaterialization::Fatal(_) => {
+                                RunningGetMapElementsSettlement::Fatal(Failure::HeapInstall)
+                            }
+                        }
+                    }
+                    Err(failure) => {
+                        let failure = match task.interp.abort_get_map_elements_settlement(request) {
+                            Ok(()) => failure,
+                            Err(abort) => abort,
+                        };
+                        RunningGetMapElementsSettlement::Fatal(failure)
+                    }
+                };
+            }
+            Action::NeedResidentSemanticRoot { mut admission } => {
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let fulfilled = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        inventory.fulfill_get_map_elements_semantic_root(
+                            heap_scope,
+                            term_lease,
+                            &mut admission,
+                        )
+                    },
+                );
+                return match fulfilled {
+                    Ok(Ok(())) => match task
+                        .interp
+                        .finish_get_map_elements_semantic_root_admission(admission)
+                    {
+                        Ok(()) => RunningGetMapElementsSettlement::Installed,
+                        Err(failure) => RunningGetMapElementsSettlement::Fatal(failure),
+                    },
+                    Ok(Err(dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
+                        dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
+                    ))) => match task
+                        .interp
+                        .cancel_get_map_elements_semantic_root_admission(admission)
+                    {
+                        Ok(()) => RunningGetMapElementsSettlement::Retry,
+                        Err(failure) => RunningGetMapElementsSettlement::Fatal(failure),
+                    },
+                    Ok(Err(_)) | Err(_) => {
+                        let failure = match task
+                            .interp
+                            .cancel_get_map_elements_semantic_root_admission(admission)
+                        {
+                            Ok(()) => Failure::RootInventory,
+                            Err(cancel) => cancel,
+                        };
+                        RunningGetMapElementsSettlement::Fatal(failure)
+                    }
+                };
+            }
+            Action::Completed => {
+                return match task.interp.finish_has_map_fields_settlement(request) {
+                    Ok(()) => RunningGetMapElementsSettlement::Installed,
+                    Err(failure) => RunningGetMapElementsSettlement::Fatal(failure),
+                };
+            }
+            Action::BifBoolean(value) => {
+                let atom = match self.context.state.atom_table().intern(if value {
+                    "true"
+                } else {
+                    "false"
+                }) {
+                    Ok(atom) => atom,
+                    Err(_) => {
+                        return match task.interp.abort_get_map_elements_settlement(request) {
+                            Ok(()) => RunningGetMapElementsSettlement::Fatal(Failure::HeapInstall),
+                            Err(failure) => RunningGetMapElementsSettlement::Fatal(failure),
+                        };
+                    }
+                };
+                let result = match heap_scope.atom(&atom) {
+                    Ok(result) => result,
+                    Err(_) => {
+                        return match task.interp.abort_get_map_elements_settlement(request) {
+                            Ok(()) => RunningGetMapElementsSettlement::Fatal(Failure::HeapInstall),
+                            Err(failure) => RunningGetMapElementsSettlement::Fatal(failure),
+                        };
+                    }
+                };
+                return match task
+                    .interp
+                    .finish_map_query_bif_boolean_settlement(request, result)
+                {
+                    Ok(()) => RunningGetMapElementsSettlement::Installed,
+                    Err(failure) => RunningGetMapElementsSettlement::Fatal(failure),
+                };
+            }
+            Action::BifAtom(name) => {
+                let atom = match self.context.state.atom_table().intern(name) {
+                    Ok(atom) => atom,
+                    Err(_) => {
+                        return match task.interp.abort_get_map_elements_settlement(request) {
+                            Ok(()) => RunningGetMapElementsSettlement::Fatal(Failure::HeapInstall),
+                            Err(failure) => RunningGetMapElementsSettlement::Fatal(failure),
+                        };
+                    }
+                };
+                let result = match heap_scope.atom(&atom) {
+                    Ok(result) => result,
+                    Err(_) => {
+                        return match task.interp.abort_get_map_elements_settlement(request) {
+                            Ok(()) => RunningGetMapElementsSettlement::Fatal(Failure::HeapInstall),
+                            Err(failure) => RunningGetMapElementsSettlement::Fatal(failure),
+                        };
+                    }
+                };
+                return match task
+                    .interp
+                    .finish_map_query_bif_missing_atom_settlement(request, result)
+                {
+                    Ok(()) => RunningGetMapElementsSettlement::Installed,
+                    Err(failure) => RunningGetMapElementsSettlement::Fatal(failure),
+                };
+            }
+            Action::BifResidentDefault => {
+                return match task
+                    .interp
+                    .finish_map_query_bif_resident_default_settlement(request)
+                {
+                    Ok(()) => RunningGetMapElementsSettlement::Installed,
+                    Err(failure) => RunningGetMapElementsSettlement::Fatal(failure),
+                };
+            }
+            Action::BifActivatedDefault { literals } => {
+                use dreamvm_gc::ProcessRegionModuleLiteralBatchInstallPreparationFailure as PreparationFailure;
+
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let installed = self
+                    .with_running_root_inventory(
+                        task,
+                        x_extent,
+                        y_extent,
+                        root_plan,
+                        |term_lease, inventory| {
+                            let mut retained_zero_roots = None;
+                            let prepared = heap_scope.prepare_same_vm_module_literal_batch_install(
+                                term_lease,
+                                literals,
+                                |admission| {
+                                    let inventory = inventory.admit(admission)?;
+                                    let (roots, zero_roots) =
+                                        inventory.into_process_region_install_parts();
+                                    retained_zero_roots = Some(zero_roots);
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                                },
+                            );
+                            let prepared = match prepared {
+                                Ok(prepared) => prepared,
+                                Err(PreparationFailure::RootScratchAllocationFailure)
+                                | Err(PreparationFailure::Literal(
+                                    dreamvm_term::ModuleLiteralValueBatchPreparationRejection::Storage,
+                                )) => return Err(Failure::Allocation),
+                                Err(PreparationFailure::Inventory(_)) => {
+                                    return Err(Failure::RootInventory);
+                                }
+                                Err(PreparationFailure::Literal(_))
+                                | Err(PreparationFailure::TermDomain(_)) => {
+                                    return Err(Failure::HeapInstall);
+                                }
+                            };
+                            let retained_zero_roots = retained_zero_roots.expect(
+                                "an activated map default admitted its complete inventory",
+                            );
+                            let commit = prepared.install().map_err(|failure| {
+                                if !failure.retirement_incident
+                                    && matches!(
+                                        failure.rejection,
+                                        dreamvm_term::RegionSetFragmentInstallRejection::AllocationFailure
+                                    )
+                                {
+                                    Failure::Allocation
+                                } else {
+                                    Failure::HeapInstall
+                                }
+                            })?;
+                            let (built, _report, retirement_incident) = commit.into_parts();
+                            drop(retained_zero_roots);
+                            if retirement_incident {
+                                return Err(Failure::HeapInstall);
+                            }
+                            Ok::<_, Failure>(built)
+                        },
+                    )
+                    .map_err(|_| Failure::RootInventory)
+                    .and_then(core::convert::identity);
+                return match installed {
+                    Ok(results) => match task
+                        .interp
+                        .finish_map_query_bif_activated_default_settlement(request, results)
+                    {
+                        Ok(()) => RunningGetMapElementsSettlement::Installed,
+                        Err(failure) => RunningGetMapElementsSettlement::Fatal(failure),
+                    },
+                    Err(Failure::Allocation) => RunningGetMapElementsSettlement::Retry,
+                    Err(failure) => {
+                        let failure = match task.interp.abort_get_map_elements_settlement(request) {
+                            Ok(()) => failure,
+                            Err(abort) => abort,
+                        };
+                        RunningGetMapElementsSettlement::Fatal(failure)
+                    }
+                };
+            }
+            Action::BifFindWrap => {
+                use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+
+                let plan = match dreamvm_term::PreparedTermBuildPlan::build(1, |builder, roots| {
+                    let value =
+                        builder.existing(roots.get(0).ok_or(
+                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                        )?)?;
+                    let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                    let result = builder.tuple(&[ok, value])?;
+                    builder.select_result(result)
+                }) {
+                    Ok(plan) => plan,
+                    Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
+                        return RunningGetMapElementsSettlement::Retry;
+                    }
+                    Err(_) => {
+                        return match task.interp.abort_get_map_elements_settlement(request) {
+                            Ok(()) => RunningGetMapElementsSettlement::Fatal(Failure::HeapInstall),
+                            Err(failure) => RunningGetMapElementsSettlement::Fatal(failure),
+                        };
+                    }
+                };
+                let local = match task.interp.map_query_bif_find_result_root_ordinal(&request) {
+                    Ok(local) => local,
+                    Err(failure) => return RunningGetMapElementsSettlement::Fatal(failure),
+                };
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let root_map = match root_plan.map_query_result_term_build_root_map(local) {
+                    Ok(root_map) => root_map,
+                    Err(crate::root_inventory::MapQueryTermBuildRootMapRejection::Allocation) => {
+                        return RunningGetMapElementsSettlement::Retry;
+                    }
+                    Err(_) => {
+                        return match task.interp.abort_get_map_elements_settlement(request) {
+                            Ok(()) => {
+                                RunningGetMapElementsSettlement::Fatal(Failure::RootInventory)
+                            }
+                            Err(failure) => RunningGetMapElementsSettlement::Fatal(failure),
+                        };
+                    }
+                };
+                let atom_table = self.context.state.arc_atom_table();
+                let built = self
+                    .with_running_root_inventory(
+                        task,
+                        x_extent,
+                        y_extent,
+                        root_plan,
+                        |term_lease, inventory| {
+                            let mut retained_zero_roots = None;
+                            let prepared = heap_scope.prepare_term_build(
+                                term_lease,
+                                plan,
+                                root_map,
+                                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                                |admission| {
+                                    let inventory = inventory.admit(admission)?;
+                                    let (roots, zero_roots) =
+                                        inventory.into_process_region_install_parts();
+                                    retained_zero_roots = Some(zero_roots);
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
+                                        roots,
+                                    )
+                                },
+                            );
+                            let prepared = match prepared {
+                                Ok(prepared) => prepared,
+                                Err(PreparationFailure::RootScratchAllocationFailure)
+                                | Err(PreparationFailure::Plan(
+                                    dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
+                                )) => return Err(Failure::Allocation),
+                                Err(PreparationFailure::Inventory(_)) => {
+                                    return Err(Failure::RootInventory);
+                                }
+                                Err(PreparationFailure::Plan(_))
+                                | Err(PreparationFailure::TermDomain(_))
+                                | Err(PreparationFailure::Pins(_)) => {
+                                    return Err(Failure::HeapInstall);
+                                }
+                            };
+                            let retained_zero_roots = retained_zero_roots
+                                .expect("a maps:find result admitted its complete inventory");
+                            let commit = prepared.build().map_err(|rejection| match rejection {
+                                dreamvm_term::RegionSetTermBuildRejection::Allocation => {
+                                    Failure::Allocation
+                                }
+                                _ => Failure::HeapInstall,
+                            })?;
+                            let (built, _objects, _words, retirement_incident) =
+                                commit.into_parts();
+                            drop(retained_zero_roots);
+                            if retirement_incident {
+                                return Err(Failure::HeapInstall);
+                            }
+                            Ok::<_, Failure>(built)
+                        },
+                    )
+                    .map_err(|_| Failure::RootInventory)
+                    .and_then(core::convert::identity);
+                return match built {
+                    Ok(results) => match task
+                        .interp
+                        .finish_map_query_bif_find_wrap_settlement(request, results)
+                    {
+                        Ok(()) => RunningGetMapElementsSettlement::Installed,
+                        Err(failure) => RunningGetMapElementsSettlement::Fatal(failure),
+                    },
+                    Err(Failure::Allocation) => RunningGetMapElementsSettlement::Retry,
+                    Err(failure) => {
+                        let failure = match task.interp.abort_get_map_elements_settlement(request) {
+                            Ok(()) => failure,
+                            Err(abort) => abort,
+                        };
+                        RunningGetMapElementsSettlement::Fatal(failure)
+                    }
+                };
+            }
+            Action::Ready => {}
+        }
 
         let transaction = (|| {
             let selection = task.interp.take_get_map_elements_selection(&request)?;
@@ -16190,12 +18347,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         term_lease,
                         selection,
                         &capability,
-                        |atom| atom_table.intern(atom.as_str()),
+                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                         |admission| {
                             let inventory = inventory.admit(admission)?;
                             let (roots, zero_roots) = inventory.into_process_region_install_parts();
                             retained_zero_roots = Some(zero_roots);
-                            Ok(roots)
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                         },
                     );
                     let installed = installed.map_err(|rejection| match rejection {
@@ -16336,7 +18493,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 let (roots, zero_roots) =
                                     inventory.into_process_region_install_parts();
                                 retained_zero_roots = Some(zero_roots);
-                                Ok(roots)
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                             },
                         );
                         let prepared = match prepared {
@@ -16412,7 +18569,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     let (roots, zero_roots) =
                                         inventory.into_process_region_install_parts();
                                     retained_zero_roots = Some(zero_roots);
-                                    Ok(roots)
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                                 },
                             );
                         let prepared = match prepared {
@@ -16526,13 +18683,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             term_lease,
                             plan,
                             root_map,
-                            |atom| atom_table.intern(atom.as_str()),
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                             |admission| {
                                 let inventory = inventory.admit(admission)?;
                                 let (roots, zero_roots) =
                                     inventory.into_process_region_install_parts();
                                 retained_zero_roots = Some(zero_roots);
-                                Ok(roots)
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                             },
                         );
                         let prepared = match prepared {
@@ -16731,12 +18888,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         term_lease,
                         plan,
                         root_map,
-                        |atom| atom_table.intern(atom.as_str()),
+                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                         |admission| {
                             let inventory = inventory.admit(admission)?;
                             let (roots, zero_roots) = inventory.into_process_region_install_parts();
                             retained_zero_roots = Some(zero_roots);
-                            Ok(roots)
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                         },
                     );
                     let prepared = match prepared {
@@ -16748,7 +18905,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return Err(Failure::Allocation);
                         }
                         Err(PreparationFailure::Plan(
-                            dreamvm_term::RegionSetTermBuildRejection::Allocation,
+                            dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
                         )) => return Err(Failure::Allocation),
                         Err(PreparationFailure::Plan(_))
                         | Err(PreparationFailure::TermDomain(_))
@@ -16995,13 +19152,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             literals,
                             plan,
                             root_map,
-                            |atom| atom_table.intern(atom.as_str()),
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                             |admission| {
                                 let inventory = inventory.admit(admission)?;
                                 let (roots, zero_roots) =
                                     inventory.into_process_region_install_parts();
                                 retained_zero_roots = Some(zero_roots);
-                                Ok(roots)
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                             },
                         );
                         let prepared = match prepared {
@@ -17098,13 +19255,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             term_lease,
                             plan,
                             root_map,
-                            |atom| atom_table.intern(atom.as_str()),
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                             |admission| {
                                 let inventory = inventory.admit(admission)?;
                                 let (roots, zero_roots) =
                                     inventory.into_process_region_install_parts();
                                 retained_zero_roots = Some(zero_roots);
-                                Ok(roots)
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                             },
                         );
                         let prepared = match prepared {
@@ -17152,6 +19309,1140 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Ok(()) => RunningResidentMaterialization::Fatal(failure),
                 Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
             },
+        }
+    }
+
+    /// Settle one selected persistent-term call without exposing resident words.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_running_persistent_term_settlement(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: dreamvm_interp::ResidentPersistentTermRequest,
+    ) -> RunningResidentMaterialization<
+        dreamvm_interp::ResidentPersistentTermRequest,
+        dreamvm_interp::ResidentPersistentTermFailure,
+    > {
+        use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_interp::{
+            ResidentPersistentTermAction as Action, ResidentPersistentTermFailure as Failure,
+            ResidentPersistentTermOperation as Operation, ResidentPersistentTermPointSources,
+        };
+
+        let action = match task
+            .interp
+            .start_or_resume_persistent_term_settlement(&request)
+        {
+            Ok(action) => action,
+            Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+        };
+        let abort = |task: &mut crate::Task<crate::LatencyPolicy>, request, failure| match task
+            .interp
+            .abort_persistent_term_settlement(request)
+        {
+            Ok(()) => RunningResidentMaterialization::Fatal(failure),
+            Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
+        };
+        match action {
+            Action::Detach { argument, word } => {
+                let source = match self.detach_running_owned_term(task, heap_scope, word) {
+                    Ok(source) => source,
+                    Err(RunningOwnedTermDetachFailure::RootInventory) => {
+                        return RunningResidentMaterialization::Retry(request);
+                    }
+                    Err(RunningOwnedTermDetachFailure::Detach(_)) => {
+                        return abort(task, request, Failure::Detach);
+                    }
+                };
+                match task
+                    .interp
+                    .install_persistent_term_source(&request, argument, source)
+                {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err((failure, source)) => {
+                        drop(source);
+                        abort(task, request, failure)
+                    }
+                }
+            }
+            Action::Point => {
+                let atom_table = self.context.state.arc_atom_table();
+                let scalar_atom = match request.operation() {
+                    Operation::Put | Operation::PutNew => atom_table.intern("ok"),
+                    Operation::Erase => atom_table.intern("false"),
+                    _ => atom_table.intern("undefined"),
+                };
+                let scalar_atom = match scalar_atom {
+                    Ok(atom) => atom,
+                    Err(_) => return abort(task, request, Failure::HeapInstall),
+                };
+                let scalar = match heap_scope.atom(&scalar_atom) {
+                    Ok(word) => word,
+                    Err(_) => return abort(task, request, Failure::HeapInstall),
+                };
+                let erase_true = if request.operation() == Operation::Erase {
+                    let true_atom = match atom_table.intern("true") {
+                        Ok(atom) => atom,
+                        Err(_) => return abort(task, request, Failure::HeapInstall),
+                    };
+                    match heap_scope.atom(&true_atom) {
+                        Ok(word) => Some(word),
+                        Err(_) => return abort(task, request, Failure::HeapInstall),
+                    }
+                } else {
+                    None
+                };
+                let sources = match task.interp.take_persistent_term_point_sources(&request) {
+                    Ok(sources) => sources,
+                    Err(failure) => return abort(task, request, failure),
+                };
+                let Some(table) = self.persistent_term_table else {
+                    return abort(task, request, Failure::StaleRequest);
+                };
+                match sources.operation {
+                    Operation::Get | Operation::GetDefault => match table.lookup(sources.key) {
+                        Ok(Some(result)) => match task
+                            .interp
+                            .install_persistent_term_owned_result(&request, result)
+                        {
+                            Ok(()) => RunningResidentMaterialization::Installed,
+                            Err((failure, result)) => {
+                                drop(result);
+                                abort(task, request, failure)
+                            }
+                        },
+                        Ok(None) if sources.operation == Operation::GetDefault => {
+                            let result = match task.interp.persistent_term_default_word(&request) {
+                                Ok(result) => result,
+                                Err(failure) => return abort(task, request, failure),
+                            };
+                            match task.interp.finish_persistent_term_result(&request, result) {
+                                Ok(()) => RunningResidentMaterialization::Installed,
+                                Err(failure) => abort(task, request, failure),
+                            }
+                        }
+                        Ok(None) => match task.interp.finish_persistent_term_badarg(&request) {
+                            Ok(()) => RunningResidentMaterialization::Installed,
+                            Err(failure) => abort(task, request, failure),
+                        },
+                        Err(failure) => {
+                            let (key, rejection) = failure.into_parts();
+                            let sources = ResidentPersistentTermPointSources {
+                                operation: sources.operation,
+                                key,
+                                value: None,
+                            };
+                            if rejection.is_allocation()
+                                && task
+                                    .interp
+                                    .restore_persistent_term_point_sources(&request, sources)
+                                    .is_ok()
+                            {
+                                RunningResidentMaterialization::Retry(request)
+                            } else {
+                                abort(task, request, Failure::Table)
+                            }
+                        }
+                    },
+                    Operation::Put | Operation::PutNew => {
+                        let value = sources.value.expect("a put retains its value");
+                        let outcome = if sources.operation == Operation::Put {
+                            table.put(sources.key, value).map(|()| true)
+                        } else {
+                            table.put_new(sources.key, value).map(|outcome| {
+                                !matches!(
+                                    outcome,
+                                    dreamvm_persistent_term::ResidentPutNewOutcome::AlreadyPresentDifferent
+                                )
+                            })
+                        };
+                        match outcome {
+                            Ok(true) => {
+                                match task.interp.finish_persistent_term_result(&request, scalar) {
+                                    Ok(()) => RunningResidentMaterialization::Installed,
+                                    Err(failure) => abort(task, request, failure),
+                                }
+                            }
+                            Ok(false) => {
+                                match task.interp.finish_persistent_term_badarg(&request) {
+                                    Ok(()) => RunningResidentMaterialization::Installed,
+                                    Err(failure) => abort(task, request, failure),
+                                }
+                            }
+                            Err(failure) => {
+                                let (key, value, rejection) = failure.into_parts();
+                                let sources = ResidentPersistentTermPointSources {
+                                    operation: sources.operation,
+                                    key,
+                                    value: Some(value),
+                                };
+                                if rejection.is_allocation()
+                                    && task
+                                        .interp
+                                        .restore_persistent_term_point_sources(&request, sources)
+                                        .is_ok()
+                                {
+                                    RunningResidentMaterialization::Retry(request)
+                                } else {
+                                    abort(task, request, Failure::Table)
+                                }
+                            }
+                        }
+                    }
+                    Operation::Erase => match table.erase(sources.key) {
+                        Ok(removed) => {
+                            let result = if removed {
+                                erase_true.expect("erase prebuilds its true result before commit")
+                            } else {
+                                scalar
+                            };
+                            match task.interp.finish_persistent_term_result(&request, result) {
+                                Ok(()) => RunningResidentMaterialization::Installed,
+                                Err(failure) => abort(task, request, failure),
+                            }
+                        }
+                        Err(failure) => {
+                            let (key, rejection) = failure.into_parts();
+                            let sources = ResidentPersistentTermPointSources {
+                                operation: sources.operation,
+                                key,
+                                value: None,
+                            };
+                            if rejection.is_allocation()
+                                && task
+                                    .interp
+                                    .restore_persistent_term_point_sources(&request, sources)
+                                    .is_ok()
+                            {
+                                RunningResidentMaterialization::Retry(request)
+                            } else {
+                                abort(task, request, Failure::Table)
+                            }
+                        }
+                    },
+                    Operation::GetAll | Operation::Info => {
+                        abort(task, request, Failure::StaleRequest)
+                    }
+                }
+            }
+            Action::StartSnapshot => {
+                let Some(table) = self.persistent_term_table else {
+                    return abort(task, request, Failure::StaleRequest);
+                };
+                let cursor = table.begin_snapshot();
+                match task
+                    .interp
+                    .install_persistent_term_snapshot(&request, cursor)
+                {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err((Failure::Allocation, cursor)) => {
+                        drop(cursor);
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Err((failure, cursor)) => {
+                        drop(cursor);
+                        abort(task, request, failure)
+                    }
+                }
+            }
+            Action::AdvanceSnapshot => {
+                match task.interp.advance_persistent_term_snapshot(&request) {
+                    Ok(_) => RunningResidentMaterialization::Installed,
+                    Err(Failure::Allocation) => RunningResidentMaterialization::Retry(request),
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
+            Action::StartInfo => {
+                let Some(table) = self.persistent_term_table else {
+                    return abort(task, request, Failure::StaleRequest);
+                };
+                let cursor = table.begin_info();
+                match task.interp.install_persistent_term_info(&request, cursor) {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err((failure, cursor)) => {
+                        drop(cursor);
+                        abort(task, request, failure)
+                    }
+                }
+            }
+            Action::AdvanceInfo => match task.interp.advance_persistent_term_info(&request, 64) {
+                Ok((_ready, work)) => {
+                    task.interp.charge_persistent_term_work(work);
+                    RunningResidentMaterialization::Installed
+                }
+                Err(Failure::Allocation) => RunningResidentMaterialization::Retry(request),
+                Err(failure) => abort(task, request, failure),
+            },
+            Action::Import => {
+                let (owned, plan) = match task.interp.take_persistent_term_import(&request) {
+                    Ok(recipe) => recipe,
+                    Err(Failure::Allocation) => {
+                        return RunningResidentMaterialization::Retry(request);
+                    }
+                    Err(failure) => return abort(task, request, failure),
+                };
+                let mut owned = Some(owned);
+                let mut plan = Some(plan);
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let atom_table = self.context.state.arc_atom_table();
+                let attempt = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let mut retained_zero_roots = None;
+                        let installer = heap_scope.prepare_guarded_owned_term_term_build(
+                            term_lease,
+                            &mut owned,
+                            &mut plan,
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                            },
+                        );
+                        let installer = match installer {
+                            Ok(installer) => installer,
+                            Err(
+                                PreparationFailure::Inventory(_)
+                                | PreparationFailure::RootScratchAllocationFailure,
+                            ) => {
+                                return Err(Failure::RootInventory);
+                            }
+                            Err(PreparationFailure::Build(rejection)) => {
+                                let allocation = matches!(
+                                    rejection,
+                                    dreamvm_term::OwnedTermTermBuildPreparationRejection::OwnedTerm(
+                                        dreamvm_term::OwnedTermImportBatchPreparationRejection::Storage,
+                                    ) | dreamvm_term::OwnedTermTermBuildPreparationRejection::Plan(
+                                        dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
+                                    )
+                                );
+                                return Err(if allocation {
+                                    Failure::Allocation
+                                } else {
+                                    Failure::Build
+                                });
+                            }
+                            Err(PreparationFailure::TermDomain(_)) => {
+                                return Err(Failure::HeapInstall);
+                            }
+                        };
+                        let retained_zero_roots = retained_zero_roots
+                            .expect("a persistent-term import admitted every running root");
+                        let commit = installer.install_recoverable().map_err(|failure| {
+                            let retryable = !failure.failure.retirement_incident
+                                && matches!(
+                                    failure.failure.rejection,
+                                    dreamvm_term::RegionSetFragmentInstallRejection::AllocationFailure
+                                );
+                            owned = Some(failure.owned);
+                            plan = Some(failure.plan);
+                            if retryable {
+                                Failure::Allocation
+                            } else {
+                                Failure::HeapInstall
+                            }
+                        })?;
+                        let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                        drop(retained_zero_roots);
+                        if retirement_incident {
+                            return Err(Failure::HeapInstall);
+                        }
+                        Ok(built)
+                    },
+                );
+                match attempt {
+                    Ok(Ok(built)) => {
+                        let mut result = heap_scope.nil();
+                        built.publish_into(&mut result);
+                        match task.interp.finish_persistent_term_result(&request, result) {
+                            Ok(()) => RunningResidentMaterialization::Installed,
+                            Err(failure) => abort(task, request, failure),
+                        }
+                    }
+                    Ok(Err(Failure::RootInventory | Failure::Allocation)) | Err(_) => {
+                        let owned = owned.take().expect("a retry retains its owned roles");
+                        let plan = plan.take().expect("a retry retains its build plan");
+                        match task
+                            .interp
+                            .restore_persistent_term_import(&request, owned, plan)
+                        {
+                            Ok(()) => RunningResidentMaterialization::Retry(request),
+                            Err((owned, plan)) => {
+                                drop((owned, plan));
+                                abort(task, request, Failure::RootInventory)
+                            }
+                        }
+                    }
+                    Ok(Err(failure)) => abort(task, request, failure),
+                }
+            }
+            Action::Ready | Action::Badarg => RunningResidentMaterialization::Installed,
+        }
+    }
+
+    /// Settle one selected ETS lookup or membership without exposing roots.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_running_ets_settlement(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: dreamvm_interp::ResidentEtsRequest,
+    ) -> RunningResidentMaterialization<
+        dreamvm_interp::ResidentEtsRequest,
+        dreamvm_interp::ResidentEtsFailure,
+    > {
+        use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_interp::{ResidentEtsAction as Action, ResidentEtsFailure as Failure};
+
+        let action = match task.interp.start_or_resume_ets_settlement(&request) {
+            Ok(action) => action,
+            Err(Failure::Allocation | Failure::RootInventory) => {
+                return RunningResidentMaterialization::Retry(request);
+            }
+            Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+        };
+        let abort = |task: &mut crate::Task<crate::LatencyPolicy>, request, failure| match task
+            .interp
+            .abort_ets_settlement(request)
+        {
+            Ok(()) => RunningResidentMaterialization::Fatal(failure),
+            Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
+        };
+        match action {
+            Action::BuildInfo => {
+                use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as BuildFailure;
+
+                let plan = match task.interp.ets_info_build_plan(&request) {
+                    Ok(plan) => plan,
+                    Err(Failure::Allocation | Failure::RootInventory) => {
+                        return RunningResidentMaterialization::Retry(request);
+                    }
+                    Err(failure) => return abort(task, request, failure),
+                };
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let root_map = match root_plan.terminal_term_build_root_map() {
+                    Ok(root_map) => root_map,
+                    Err(_) => return RunningResidentMaterialization::Retry(request),
+                };
+                let atom_table = self.context.state.arc_atom_table();
+                let attempt = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let mut retained_zero_roots = None;
+                        let prepared = heap_scope.prepare_term_build(
+                            term_lease,
+                            plan,
+                            root_map,
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                            },
+                        );
+                        let prepared = match prepared {
+                            Ok(prepared) => prepared,
+                            Err(BuildFailure::Inventory(_)) => {
+                                return Err(Failure::RootInventory);
+                            }
+                            Err(BuildFailure::RootScratchAllocationFailure)
+                            | Err(BuildFailure::Plan(
+                                dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
+                            )) => return Err(Failure::Allocation),
+                            Err(
+                                BuildFailure::TermDomain(_)
+                                | BuildFailure::Pins(_)
+                                | BuildFailure::Plan(_),
+                            ) => return Err(Failure::HeapInstall),
+                        };
+                        let retained_zero_roots = retained_zero_roots
+                            .expect("an ETS info/2 build admitted every running root");
+                        let commit = prepared.build().map_err(|rejection| match rejection {
+                            dreamvm_term::RegionSetTermBuildRejection::Allocation => {
+                                Failure::Allocation
+                            }
+                            _ => Failure::HeapInstall,
+                        })?;
+                        let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                        drop(retained_zero_roots);
+                        if retirement_incident {
+                            return Err(Failure::HeapInstall);
+                        }
+                        Ok(built)
+                    },
+                );
+                match attempt {
+                    Ok(Ok(built)) => {
+                        let mut result = heap_scope.nil();
+                        built.publish_into(&mut result);
+                        match task.interp.finish_ets_info(&request, result) {
+                            Ok(()) => RunningResidentMaterialization::Installed,
+                            Err(failure) => abort(task, request, failure),
+                        }
+                    }
+                    Ok(Err(Failure::Allocation | Failure::RootInventory)) | Err(_) => {
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Ok(Err(failure)) => abort(task, request, failure),
+                }
+            }
+            Action::BeginInfoBinary => {
+                let tail = heap_scope.nil();
+                match task.interp.begin_ets_info_binary(&request, tail) {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err(Failure::Allocation | Failure::RootInventory) => {
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
+            Action::AdvanceInfoBinary => match task.interp.advance_ets_info_binary(&request) {
+                Ok(work_charged) => {
+                    task.interp
+                        .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                    RunningResidentMaterialization::Installed
+                }
+                Err(Failure::Allocation | Failure::RootInventory) => {
+                    RunningResidentMaterialization::Retry(request)
+                }
+                Err(failure) => abort(task, request, failure),
+            },
+            Action::BuildInfoBinaryItem => {
+                use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as BuildFailure;
+
+                let (tail, plan) = match task.interp.take_ets_info_binary_build(&request) {
+                    Ok(build) => build,
+                    Err(Failure::Allocation | Failure::RootInventory) => {
+                        return RunningResidentMaterialization::Retry(request);
+                    }
+                    Err(failure) => return abort(task, request, failure),
+                };
+                let pin = match heap_scope.with_term_ref(tail, |tail| {
+                    dreamvm_gc::ProcessTermScope::pin_term_ref(&tail)
+                }) {
+                    Ok(Ok(pin)) => pin,
+                    Ok(Err(_)) | Err(_) => return abort(task, request, Failure::Projection),
+                };
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let atom_table = self.context.state.arc_atom_table();
+                let attempt = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let mut retained_zero_roots = None;
+                        let prepared = heap_scope.prepare_term_build_with_pins(
+                            term_lease,
+                            plan,
+                            vec![pin],
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                            },
+                        );
+                        let prepared = match prepared {
+                            Ok(prepared) => prepared,
+                            Err(BuildFailure::Inventory(_)) => {
+                                return Err(Failure::RootInventory);
+                            }
+                            Err(BuildFailure::RootScratchAllocationFailure)
+                            | Err(BuildFailure::Plan(
+                                dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
+                            )) => return Err(Failure::Allocation),
+                            Err(
+                                BuildFailure::TermDomain(_)
+                                | BuildFailure::Pins(_)
+                                | BuildFailure::Plan(_),
+                            ) => return Err(Failure::HeapInstall),
+                        };
+                        let retained_zero_roots = retained_zero_roots
+                            .expect("an ETS binary-info cell build admitted every running root");
+                        let commit = prepared.build().map_err(|rejection| match rejection {
+                            dreamvm_term::RegionSetTermBuildRejection::Allocation => {
+                                Failure::Allocation
+                            }
+                            _ => Failure::HeapInstall,
+                        })?;
+                        let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                        drop(retained_zero_roots);
+                        if retirement_incident {
+                            return Err(Failure::HeapInstall);
+                        }
+                        Ok(built)
+                    },
+                );
+                match attempt {
+                    Ok(Ok(built)) => {
+                        let mut result = heap_scope.nil();
+                        built.publish_into(&mut result);
+                        match task.interp.finish_ets_info_binary_item(&request, result) {
+                            Ok(()) => {
+                                task.interp.charge_reductions(1);
+                                RunningResidentMaterialization::Installed
+                            }
+                            Err(failure) => abort(task, request, failure),
+                        }
+                    }
+                    Ok(Err(Failure::Allocation | Failure::RootInventory)) | Err(_) => {
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Ok(Err(failure)) => abort(task, request, failure),
+                }
+            }
+            Action::FinishInfoBinary => match task.interp.finish_ets_info_binary(&request) {
+                Ok(()) => RunningResidentMaterialization::Installed,
+                Err(failure) => abort(task, request, failure),
+            },
+            Action::BeginAll => {
+                let tail = heap_scope.nil();
+                match task.interp.begin_ets_all(&request, tail) {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err(Failure::Allocation | Failure::RootInventory) => {
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
+            Action::BuildAllItem => {
+                use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as BuildFailure;
+
+                let (tail, plan) = match task.interp.take_ets_all_build(&request) {
+                    Ok(build) => build,
+                    Err(Failure::Allocation | Failure::RootInventory) => {
+                        return RunningResidentMaterialization::Retry(request);
+                    }
+                    Err(failure) => return abort(task, request, failure),
+                };
+                let pin = match heap_scope.with_term_ref(tail, |tail| {
+                    dreamvm_gc::ProcessTermScope::pin_term_ref(&tail)
+                }) {
+                    Ok(Ok(pin)) => pin,
+                    Ok(Err(_)) | Err(_) => return abort(task, request, Failure::Projection),
+                };
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let atom_table = self.context.state.arc_atom_table();
+                let attempt = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let mut retained_zero_roots = None;
+                        let prepared = heap_scope.prepare_term_build_with_pins(
+                            term_lease,
+                            plan,
+                            vec![pin],
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                            },
+                        );
+                        let prepared = match prepared {
+                            Ok(prepared) => prepared,
+                            Err(BuildFailure::Inventory(_)) => {
+                                return Err(Failure::RootInventory);
+                            }
+                            Err(BuildFailure::RootScratchAllocationFailure)
+                            | Err(BuildFailure::Plan(
+                                dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
+                            )) => return Err(Failure::Allocation),
+                            Err(
+                                BuildFailure::TermDomain(_)
+                                | BuildFailure::Pins(_)
+                                | BuildFailure::Plan(_),
+                            ) => return Err(Failure::HeapInstall),
+                        };
+                        let retained_zero_roots = retained_zero_roots
+                            .expect("an ETS all/0 cell build admitted every running root");
+                        let commit = prepared.build().map_err(|rejection| match rejection {
+                            dreamvm_term::RegionSetTermBuildRejection::Allocation => {
+                                Failure::Allocation
+                            }
+                            _ => Failure::HeapInstall,
+                        })?;
+                        let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                        drop(retained_zero_roots);
+                        if retirement_incident {
+                            return Err(Failure::HeapInstall);
+                        }
+                        Ok(built)
+                    },
+                );
+                match attempt {
+                    Ok(Ok(built)) => {
+                        let mut result = heap_scope.nil();
+                        built.publish_into(&mut result);
+                        match task.interp.finish_ets_all_item(&request, result) {
+                            Ok(()) => {
+                                task.interp.charge_reductions(1);
+                                RunningResidentMaterialization::Installed
+                            }
+                            Err(failure) => abort(task, request, failure),
+                        }
+                    }
+                    Ok(Err(Failure::Allocation | Failure::RootInventory)) | Err(_) => {
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Ok(Err(failure)) => abort(task, request, failure),
+                }
+            }
+            Action::FinishAll => match task.interp.finish_ets_all(&request) {
+                Ok(()) => RunningResidentMaterialization::Installed,
+                Err(failure) => abort(task, request, failure),
+            },
+            Action::ProjectHeirData => {
+                let (mut cursor, option_ordinal) =
+                    match task.interp.ets_heir_data_projection(&request) {
+                        Ok(projection) => projection,
+                        Err(failure) => return abort(task, request, failure),
+                    };
+                let mut option = heap_scope.nil();
+                for _ in 0..=option_ordinal {
+                    match heap_scope.project_list_cell_into(&mut cursor, &mut option) {
+                        Ok(dreamvm_term::RegionSetResidentListCell::Cons) => {}
+                        Ok(dreamvm_term::RegionSetResidentListCell::Nil)
+                        | Ok(dreamvm_term::RegionSetResidentListCell::Improper) => {
+                            return abort(task, request, Failure::Projection);
+                        }
+                        Err(_) => return abort(task, request, Failure::Projection),
+                    }
+                }
+                let mut data = heap_scope.nil();
+                match heap_scope.project_tuple_element_into(option, 2, &mut data) {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => return abort(task, request, Failure::Projection),
+                }
+                match task.interp.finish_ets_heir_data_projection(&request, data) {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
+            Action::DetachHeirData => {
+                let source = match task.interp.ets_heir_data_source(&request) {
+                    Ok(source) => source,
+                    Err(failure) => return abort(task, request, failure),
+                };
+                let owned = match self.detach_running_owned_term(task, heap_scope, source) {
+                    Ok(owned) => owned,
+                    Err(RunningOwnedTermDetachFailure::RootInventory) => {
+                        return RunningResidentMaterialization::Retry(request);
+                    }
+                    Err(RunningOwnedTermDetachFailure::Detach(_)) => {
+                        return abort(task, request, Failure::HeapInstall);
+                    }
+                };
+                match task.interp.finish_ets_heir_data_detach(&request, owned) {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err((failure, owned)) => {
+                        drop(owned);
+                        abort(task, request, failure)
+                    }
+                }
+            }
+            Action::PrepareCreate => match task.interp.prepare_ets_create(&request) {
+                Ok(()) => RunningResidentMaterialization::Installed,
+                Err(Failure::Allocation | Failure::RootInventory) => {
+                    RunningResidentMaterialization::Retry(request)
+                }
+                Err(failure) => abort(task, request, failure),
+            },
+            Action::BuildCreateResult => {
+                use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as BuildFailure;
+
+                let plan = match task.interp.take_ets_create_build(&request) {
+                    Ok(plan) => plan,
+                    Err(Failure::Allocation | Failure::RootInventory) => {
+                        return RunningResidentMaterialization::Retry(request);
+                    }
+                    Err(failure) => return abort(task, request, failure),
+                };
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let atom_table = self.context.state.arc_atom_table();
+                let attempt = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let mut retained_zero_roots = None;
+                        let prepared = heap_scope.prepare_term_build_with_pins(
+                            term_lease,
+                            plan,
+                            Vec::new(),
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                            },
+                        );
+                        let prepared = match prepared {
+                            Ok(prepared) => prepared,
+                            Err(BuildFailure::Inventory(_)) => {
+                                return Err(Failure::RootInventory);
+                            }
+                            Err(BuildFailure::RootScratchAllocationFailure)
+                            | Err(BuildFailure::Plan(
+                                dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
+                            )) => return Err(Failure::Allocation),
+                            Err(
+                                BuildFailure::TermDomain(_)
+                                | BuildFailure::Pins(_)
+                                | BuildFailure::Plan(_),
+                            ) => return Err(Failure::HeapInstall),
+                        };
+                        let retained_zero_roots = retained_zero_roots
+                            .expect("an ETS handle build admitted every running root");
+                        let commit = prepared.build().map_err(|rejection| match rejection {
+                            dreamvm_term::RegionSetTermBuildRejection::Allocation => {
+                                Failure::Allocation
+                            }
+                            _ => Failure::HeapInstall,
+                        })?;
+                        let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                        drop(retained_zero_roots);
+                        if retirement_incident {
+                            return Err(Failure::HeapInstall);
+                        }
+                        Ok(built)
+                    },
+                );
+                match attempt {
+                    Ok(Ok(built)) => {
+                        let mut result = heap_scope.nil();
+                        built.publish_into(&mut result);
+                        match task.interp.finish_ets_create_build(&request, result) {
+                            Ok(()) => RunningResidentMaterialization::Installed,
+                            Err(failure) => abort(task, request, failure),
+                        }
+                    }
+                    Ok(Err(Failure::Allocation | Failure::RootInventory)) | Err(_) => {
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Ok(Err(failure)) => abort(task, request, failure),
+                }
+            }
+            Action::CommitCreate => match task.interp.commit_ets_create(&request) {
+                Ok(()) => RunningResidentMaterialization::Installed,
+                Err(Failure::Allocation | Failure::RootInventory) => {
+                    RunningResidentMaterialization::Retry(request)
+                }
+                Err(failure) => abort(task, request, failure),
+            },
+            Action::CommitDeleteTable => {
+                let atom_table = self.context.state.arc_atom_table();
+                let true_atom = match atom_table.intern("true") {
+                    Ok(atom) => atom,
+                    Err(_) => return RunningResidentMaterialization::Retry(request),
+                };
+                let result = match heap_scope.atom(&true_atom) {
+                    Ok(result) => result,
+                    Err(_) => return RunningResidentMaterialization::Retry(request),
+                };
+                match task.interp.commit_ets_delete_table(&request) {
+                    Ok(()) => match task.interp.finish_ets_result(&request, result) {
+                        Ok(()) => RunningResidentMaterialization::Installed,
+                        Err(failure) => abort(task, request, failure),
+                    },
+                    Err(Failure::Allocation | Failure::RootInventory | Failure::Retry) => {
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
+            Action::BeginFold => match task.interp.begin_ets_fold(&request) {
+                Ok(()) => RunningResidentMaterialization::Installed,
+                Err(Failure::Allocation | Failure::RootInventory) => {
+                    RunningResidentMaterialization::Retry(request)
+                }
+                Err(failure) => abort(task, request, failure),
+            },
+            Action::AdvanceFold => match task.interp.advance_ets_fold(&request) {
+                Ok(_) => RunningResidentMaterialization::Installed,
+                Err(Failure::Allocation | Failure::RootInventory) => {
+                    RunningResidentMaterialization::Retry(request)
+                }
+                Err(failure) => abort(task, request, failure),
+            },
+            Action::ProjectInsertKey => {
+                let (tuple, index) = match task.interp.ets_insert_key_projection(&request) {
+                    Ok(projection) => projection,
+                    Err(failure) => return abort(task, request, failure),
+                };
+                let mut key = heap_scope.nil();
+                let projected = match heap_scope.project_tuple_element_into(tuple, index, &mut key)
+                {
+                    Ok(projected) => projected,
+                    Err(_) => return abort(task, request, Failure::Projection),
+                };
+                match task
+                    .interp
+                    .finish_ets_insert_key_projection(&request, projected.then_some(key))
+                {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
+            action @ (Action::DetachInsertKey | Action::DetachInsertObject) => {
+                let key = matches!(action, Action::DetachInsertKey);
+                let source = match task.interp.ets_insert_source_word(&request, key) {
+                    Ok(source) => source,
+                    Err(failure) => return abort(task, request, failure),
+                };
+                let owned = match self.detach_running_owned_term(task, heap_scope, source) {
+                    Ok(owned) => owned,
+                    Err(RunningOwnedTermDetachFailure::RootInventory) => {
+                        return RunningResidentMaterialization::Retry(request);
+                    }
+                    Err(RunningOwnedTermDetachFailure::Detach(_)) => {
+                        return abort(task, request, Failure::HeapInstall);
+                    }
+                };
+                match task.interp.install_ets_insert_source(&request, key, owned) {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err((failure, owned)) => {
+                        drop(owned);
+                        abort(task, request, failure)
+                    }
+                }
+            }
+            Action::CommitInsert => {
+                let atom_table = self.context.state.arc_atom_table();
+                let true_atom = match atom_table.intern("true") {
+                    Ok(atom) => atom,
+                    Err(_) => return RunningResidentMaterialization::Retry(request),
+                };
+                let result = match heap_scope.atom(&true_atom) {
+                    Ok(result) => result,
+                    Err(_) => return RunningResidentMaterialization::Retry(request),
+                };
+                match task.interp.commit_ets_insert(&request) {
+                    Ok(true) => match task.interp.finish_ets_result(&request, result) {
+                        Ok(()) => RunningResidentMaterialization::Installed,
+                        Err(failure) => abort(task, request, failure),
+                    },
+                    Ok(false) => abort(task, request, Failure::Table),
+                    Err(Failure::Retry | Failure::Allocation | Failure::RootInventory) => {
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
+            Action::CommitDelete => {
+                let atom_table = self.context.state.arc_atom_table();
+                let true_atom = match atom_table.intern("true") {
+                    Ok(atom) => atom,
+                    Err(_) => return RunningResidentMaterialization::Retry(request),
+                };
+                let result = match heap_scope.atom(&true_atom) {
+                    Ok(result) => result,
+                    Err(_) => return RunningResidentMaterialization::Retry(request),
+                };
+                match task.interp.commit_ets_delete(&request) {
+                    Ok(true) => match task.interp.finish_ets_result(&request, result) {
+                        Ok(()) => RunningResidentMaterialization::Installed,
+                        Err(failure) => abort(task, request, failure),
+                    },
+                    Ok(false) => abort(task, request, Failure::Table),
+                    Err(Failure::Retry | Failure::Allocation | Failure::RootInventory) => {
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
+            Action::CommitTake => match task.interp.commit_ets_take(&request) {
+                Ok(()) => RunningResidentMaterialization::Installed,
+                Err(Failure::Retry | Failure::Allocation | Failure::RootInventory) => {
+                    RunningResidentMaterialization::Retry(request)
+                }
+                Err(failure) => abort(task, request, failure),
+            },
+            Action::AdvanceLookup => match task.interp.advance_ets_lookup(&request) {
+                Ok(_) => RunningResidentMaterialization::Installed,
+                Err(Failure::Allocation | Failure::RootInventory) => {
+                    RunningResidentMaterialization::Retry(request)
+                }
+                Err(failure) => abort(task, request, failure),
+            },
+            Action::LookupMissing => {
+                let result = heap_scope.nil();
+                match task.interp.finish_ets_result(&request, result) {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
+            Action::LookupElementDefault(result) => {
+                match task.interp.finish_ets_result(&request, result) {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
+            Action::Boolean(value) => {
+                let atom_table = self.context.state.arc_atom_table();
+                let name = if value { "true" } else { "false" };
+                let result_atom = match atom_table.intern(name) {
+                    Ok(atom) => atom,
+                    Err(_) => return abort(task, request, Failure::HeapInstall),
+                };
+                let result = match heap_scope.atom(&result_atom) {
+                    Ok(result) => result,
+                    Err(_) => return abort(task, request, Failure::HeapInstall),
+                };
+                match task.interp.finish_ets_result(&request, result) {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
+            action @ (Action::ImportCandidate | Action::ImportResult) => {
+                let candidate = matches!(action, Action::ImportCandidate);
+                let (owned, plan) = match task.interp.take_ets_import(&request, candidate) {
+                    Ok(recipe) => recipe,
+                    Err(Failure::Allocation | Failure::RootInventory) => {
+                        return RunningResidentMaterialization::Retry(request);
+                    }
+                    Err(failure) => return abort(task, request, failure),
+                };
+                let mut owned = Some(owned);
+                let mut plan = Some(plan);
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let atom_table = self.context.state.arc_atom_table();
+                let attempt = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let mut retained_zero_roots = None;
+                        let installer = heap_scope.prepare_guarded_owned_term_term_build(
+                            term_lease,
+                            &mut owned,
+                            &mut plan,
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                            },
+                        );
+                        let installer = match installer {
+                            Ok(installer) => installer,
+                            Err(
+                                PreparationFailure::Inventory(_)
+                                | PreparationFailure::RootScratchAllocationFailure,
+                            ) => return Err(Failure::RootInventory),
+                            Err(PreparationFailure::Build(rejection)) => {
+                                let allocation = matches!(
+                                    rejection,
+                                    dreamvm_term::OwnedTermTermBuildPreparationRejection::OwnedTerm(
+                                        dreamvm_term::OwnedTermImportBatchPreparationRejection::Storage,
+                                    ) | dreamvm_term::OwnedTermTermBuildPreparationRejection::Plan(
+                                        dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
+                                    )
+                                );
+                                return Err(if allocation {
+                                    Failure::Allocation
+                                } else {
+                                    Failure::Projection
+                                });
+                            }
+                            Err(PreparationFailure::TermDomain(_)) => {
+                                return Err(Failure::HeapInstall);
+                            }
+                        };
+                        let retained_zero_roots = retained_zero_roots
+                            .expect("an ETS import admitted every running root");
+                        let commit = installer.install_recoverable().map_err(|failure| {
+                            let retryable = !failure.failure.retirement_incident
+                                && matches!(
+                                    failure.failure.rejection,
+                                    dreamvm_term::RegionSetFragmentInstallRejection::AllocationFailure
+                                );
+                            owned = Some(failure.owned);
+                            plan = Some(failure.plan);
+                            if retryable {
+                                Failure::Allocation
+                            } else {
+                                Failure::HeapInstall
+                            }
+                        })?;
+                        let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                        drop(retained_zero_roots);
+                        if retirement_incident {
+                            return Err(Failure::HeapInstall);
+                        }
+                        Ok(built)
+                    },
+                );
+                match attempt {
+                    Ok(Ok(built)) => {
+                        let mut result = heap_scope.nil();
+                        built.publish_into(&mut result);
+                        let finished = if candidate {
+                            task.interp.finish_ets_candidate_import(&request, result)
+                        } else {
+                            task.interp.finish_ets_import_result(&request, result)
+                        };
+                        match finished {
+                            Ok(()) => RunningResidentMaterialization::Installed,
+                            Err(failure) => abort(task, request, failure),
+                        }
+                    }
+                    Ok(Err(Failure::RootInventory | Failure::Allocation)) | Err(_) => {
+                        let owned = owned.take().expect("an ETS retry retains its owned roles");
+                        let plan = plan.take().expect("an ETS retry retains its build plan");
+                        match task
+                            .interp
+                            .restore_ets_import(&request, candidate, owned, plan)
+                        {
+                            Ok(()) => RunningResidentMaterialization::Retry(request),
+                            Err((owned, plan)) => {
+                                drop((owned, plan));
+                                abort(task, request, Failure::RootInventory)
+                            }
+                        }
+                    }
+                    Ok(Err(failure)) => abort(task, request, failure),
+                }
+            }
+            Action::Ready | Action::Badarg | Action::SystemLimit => {
+                RunningResidentMaterialization::Installed
+            }
         }
     }
 
@@ -17205,7 +20496,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 let (roots, zero_roots) =
                                     inventory.into_process_region_install_parts();
                                 retained_zero_roots = Some(zero_roots);
-                                Ok(roots)
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                             },
                         );
                         let prepared = match prepared {
@@ -17314,13 +20605,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             literals,
                             plan,
                             root_map,
-                            |atom| atom_table.intern(atom.as_str()),
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                             |admission| {
                                 let inventory = inventory.admit(admission)?;
                                 let (roots, zero_roots) =
                                     inventory.into_process_region_install_parts();
                                 retained_zero_roots = Some(zero_roots);
-                                Ok(roots)
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                             },
                         );
                         let prepared = match prepared {
@@ -17406,63 +20697,65 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
                 RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-            self.with_running_root_inventory(
-                task,
-                x_extent,
-                y_extent,
-                root_plan,
-                |term_lease, inventory| {
-                    let literals =
-                        request
-                            .prepare_literal_batch(term_lease)
-                            .map_err(|rejection| {
-                                match rejection {
+            let built = self
+                .with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        let literals =
+                            request
+                                .prepare_literal_batch(term_lease)
+                                .map_err(|rejection| {
+                                    match rejection {
                             dreamvm_term::ModuleLiteralValueBatchPreparationRejection::Storage => {
                                 ModuleInfoMaterializationFailure::RootInventory
                             }
                             _ => ModuleInfoMaterializationFailure::HeapInstall,
                         }
-                            })?;
-                    let mut retained_zero_roots = None;
-                    let prepared = heap_scope.prepare_same_vm_module_literal_term_build(
-                        term_lease,
-                        literals,
-                        plan,
-                        |atom| atom_table.intern(atom.as_str()),
-                        |admission| {
-                            let inventory = inventory.admit(admission)?;
-                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                            retained_zero_roots = Some(zero_roots);
-                            Ok(roots)
-                        },
-                    );
-                    let prepared = match prepared {
-                        Ok(prepared) => prepared,
-                        Err(PreparationFailure::Inventory(_)) => {
-                            return Err(ModuleInfoMaterializationFailure::RootInventory);
-                        }
-                        Err(PreparationFailure::Build(_)) => {
-                            return Err(ModuleInfoMaterializationFailure::BuildPlan);
-                        }
-                        Err(PreparationFailure::RootScratchAllocationFailure) => {
-                            return Err(ModuleInfoMaterializationFailure::RootInventory);
-                        }
-                        Err(PreparationFailure::TermDomain(_)) => {
-                            return Err(ModuleInfoMaterializationFailure::HeapInstall);
-                        }
-                    };
-                    let retained_zero_roots = retained_zero_roots
-                        .expect("a prepared module-info transaction admitted its inventory");
-                    let commit = prepared
-                        .install()
-                        .map_err(|_| ModuleInfoMaterializationFailure::HeapInstall)?;
-                    let (built, _report, _objects, _words, _retirement_incident) =
-                        commit.into_parts();
-                    drop(retained_zero_roots);
-                    Ok::<_, ModuleInfoMaterializationFailure>(built)
-                },
-            )
-            .map_err(|_| ModuleInfoMaterializationFailure::RootInventory)??;
+                                })?;
+                        let mut retained_zero_roots = None;
+                        let prepared = heap_scope.prepare_same_vm_module_literal_term_build(
+                            term_lease,
+                            literals,
+                            plan,
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, zero_roots) =
+                                    inventory.into_process_region_install_parts();
+                                retained_zero_roots = Some(zero_roots);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                            },
+                        );
+                        let prepared = match prepared {
+                            Ok(prepared) => prepared,
+                            Err(PreparationFailure::Inventory(_)) => {
+                                return Err(ModuleInfoMaterializationFailure::RootInventory);
+                            }
+                            Err(PreparationFailure::Build(_)) => {
+                                return Err(ModuleInfoMaterializationFailure::BuildPlan);
+                            }
+                            Err(PreparationFailure::RootScratchAllocationFailure) => {
+                                return Err(ModuleInfoMaterializationFailure::RootInventory);
+                            }
+                            Err(PreparationFailure::TermDomain(_)) => {
+                                return Err(ModuleInfoMaterializationFailure::HeapInstall);
+                            }
+                        };
+                        let retained_zero_roots = retained_zero_roots
+                            .expect("a prepared module-info transaction admitted its inventory");
+                        let commit = prepared
+                            .install()
+                            .map_err(|_| ModuleInfoMaterializationFailure::HeapInstall)?;
+                        let (built, _report, _objects, _words, _retirement_incident) =
+                            commit.into_parts();
+                        drop(retained_zero_roots);
+                        Ok::<_, ModuleInfoMaterializationFailure>(built)
+                    },
+                )
+                .map_err(|_| ModuleInfoMaterializationFailure::RootInventory)??;
             Ok::<_, ModuleInfoMaterializationFailure>((prepared_target, built))
         })();
 
@@ -17540,12 +20833,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         term_lease,
                         vec![source],
                         plan,
-                        |atom| atom_table.intern(atom.as_str()),
+                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                         |admission| {
                             let inventory = inventory.admit(admission)?;
                             let (roots, zero_roots) = inventory.into_process_region_install_parts();
                             retained_zero_roots = Some(zero_roots);
-                            Ok(roots)
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                         },
                     );
                     let prepared = match prepared {
@@ -17613,12 +20906,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     term_lease,
                     plan,
                     pins,
-                    |atom| atom_table.intern(atom.as_str()),
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                     |admission| {
                         let inventory = inventory.admit(admission)?;
                         let (roots, zero_roots) = inventory.into_process_region_install_parts();
                         retained_zero_roots = Some(zero_roots);
-                        Ok(roots)
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                     },
                 );
                 let prepared = match prepared {
@@ -17692,12 +20985,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     term_lease,
                     owned,
                     plan,
-                    |atom| atom_table.intern(atom.as_str()),
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                     |admission| {
                         let inventory = inventory.admit(admission)?;
                         let (roots, zero_roots) = inventory.into_process_region_install_parts();
                         retained_zero_roots = Some(zero_roots);
-                        Ok(roots)
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                     },
                 );
                 let prepared = match prepared {
@@ -17717,8 +21010,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .install()
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 let (built, _objects, _words, retirement_incident) = commit.into_parts();
-                if let Some(payload) = retirement_incident {
-                    crate::host_attachment::retire_panic_contained(payload);
+                if retirement_incident {
+                    return Err(ResidentStatelessBifFailure::TerminalInstall);
                 }
                 drop(retained_zero_roots);
                 Ok(built)
@@ -17747,18 +21040,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let atom_table = self.context.state.arc_atom_table();
         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
         let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        let source = task
+            .interp
+            .prepare_direct_port_argument_detach(request, data_argument)?;
         self.with_running_root_inventory(
             task,
             x_extent,
             y_extent,
             root_plan,
             |term_lease, inventory| {
-                let source = task.interp.detach_direct_port_argument(
-                    request,
-                    heap_scope,
-                    term_lease,
-                    data_argument,
-                )?;
+                let source = source.detach(heap_scope, term_lease)?;
                 let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     dreamvm_port::decode_owned_port_iodata(source)
                 }));
@@ -17799,12 +21090,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     term_lease,
                     plan,
                     Vec::new(),
-                    |atom| atom_table.intern(atom.as_str()),
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                     |admission| {
                         let inventory = inventory.admit(admission)?;
                         let (roots, zero_roots) = inventory.into_process_region_install_parts();
                         retained_zero_roots = Some(zero_roots);
-                        Ok(roots)
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                     },
                 );
                 let prepared = match prepared {
@@ -17825,8 +21116,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .build()
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 let (built, _objects, _words, retirement_incident) = commit.into_parts();
-                if let Some(payload) = retirement_incident {
-                    crate::host_attachment::retire_panic_contained(payload);
+                if retirement_incident {
+                    return Err(ResidentStatelessBifFailure::TerminalInstall);
                 }
                 drop(retained_zero_roots);
                 Ok(built)
@@ -17854,23 +21145,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
         let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        let data_source = task
+            .interp
+            .prepare_direct_port_argument_detach(request, data_argument)?;
+        let options_source = options_argument
+            .map(|argument| {
+                task.interp
+                    .prepare_direct_port_argument_detach(request, argument)
+            })
+            .transpose()?;
         self.with_running_root_inventory(
             task,
             x_extent,
             y_extent,
             root_plan,
             |term_lease, _inventory| {
-                let data_source = task.interp.detach_direct_port_argument(
-                    request,
-                    heap_scope,
-                    term_lease,
-                    data_argument,
-                )?;
-                let options_source = options_argument
-                    .map(|argument| {
-                        task.interp
-                            .detach_direct_port_argument(request, heap_scope, term_lease, argument)
-                    })
+                let data_source = data_source.detach(heap_scope, term_lease)?;
+                let options_source = options_source
+                    .map(|source| source.detach(heap_scope, term_lease))
                     .transpose()?;
 
                 let decode = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -17922,38 +21214,45 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
         let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        let options_source = options_argument
+            .map(|argument| {
+                task.interp
+                    .prepare_direct_port_argument_detach(request, argument)
+            })
+            .transpose()?;
+        let data_source = matches!(operation, dreamvm_port::ResidentPortBang::Command { .. })
+            .then(|| {
+                task.interp
+                    .prepare_direct_port_argument_detach(request, message_argument)
+            })
+            .transpose()?;
+        let return_source = match return_role {
+            dreamvm_port::ResidentPortReturnRole::Argument(index) => Some(
+                task.interp
+                    .prepare_direct_port_argument_detach(request, usize::from(index))?,
+            ),
+            dreamvm_port::ResidentPortReturnRole::Atom
+            | dreamvm_port::ResidentPortReturnRole::True
+            | dreamvm_port::ResidentPortReturnRole::False => None,
+        };
         self.with_running_root_inventory(
             task,
             x_extent,
             y_extent,
             root_plan,
             |term_lease, _inventory| {
-                let options = options_argument
-                    .map(|argument| {
-                        task.interp
-                            .detach_direct_port_argument(request, heap_scope, term_lease, argument)
-                    })
+                let options = options_source
+                    .map(|source| source.detach(heap_scope, term_lease))
                     .transpose()?;
-                let data = if matches!(operation, dreamvm_port::ResidentPortBang::Command { .. }) {
-                    Some(task.interp.detach_direct_port_tuple_path(
-                        request,
-                        heap_scope,
-                        term_lease,
-                        message_argument,
-                        &[1, 1],
-                    )?)
-                } else {
-                    None
-                };
+                let data = data_source
+                    .map(|source| source.detach_tuple_path(heap_scope, term_lease, &[1, 1]))
+                    .transpose()?;
                 let return_source = match return_role {
-                    dreamvm_port::ResidentPortReturnRole::Argument(index) => {
+                    dreamvm_port::ResidentPortReturnRole::Argument(_) => {
                         Some(dreamvm_port::SelectedPortWriteReturn::Owned(
-                            task.interp.detach_direct_port_argument(
-                                request,
-                                heap_scope,
-                                term_lease,
-                                usize::from(index),
-                            )?,
+                            return_source
+                                .ok_or(ResidentStatelessBifFailure::StaleRequest)?
+                                .detach(heap_scope, term_lease)?,
                         ))
                     }
                     dreamvm_port::ResidentPortReturnRole::Atom => {
@@ -18018,12 +21317,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     term_lease,
                     plan,
                     pins,
-                    |atom| atom_table.intern(atom.as_str()),
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                     |admission| {
                         let inventory = inventory.admit(admission)?;
                         let (roots, zero_roots) = inventory.into_process_region_install_parts();
                         retained_zero_roots = Some(zero_roots);
-                        Ok(roots)
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                     },
                 );
                 let prepared = match prepared {
@@ -18188,7 +21487,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     let (roots, zero_roots) =
                                         inventory.into_process_region_install_parts();
                                     retained_zero_roots = Some(zero_roots);
-                                    Ok(roots)
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                                 },
                             );
                             let prepared = match prepared {
@@ -18241,6 +21540,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     terminal,
                     mut retained_pins,
                 } => match terminal {
+                    ResidentStatelessBifStagedTerminal::GuardFailed => task
+                        .interp
+                        .finish_resident_stateless_bif_guard_failure(target),
                     ResidentStatelessBifStagedTerminal::ReturnArgument(index) => task
                         .interp
                         .finish_resident_stateless_bif_return_argument(target, index),
@@ -18293,8 +21595,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let built = self.build_running_resident_stateless_term(
                             task, heap_scope, plan, selected,
                         )?;
-                        task.interp
-                            .finish_resident_stateless_bif_return_build(target, built)
+                        if request.target() == dreamvm_interp::ResidentBifTarget::BinaryMatch {
+                            task.interp
+                                .finish_resident_binary_match_build(target, heap_scope, built)
+                        } else {
+                            task.interp
+                                .finish_resident_stateless_bif_return_build(target, built)
+                        }
                     }
                     ResidentStatelessBifStagedTerminal::Exception { spec, value } => {
                         if request.has_failure_branch() {
@@ -18307,6 +21614,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             dreamvm_interp::ResidentBifTarget::InitGetArgument
                             | dreamvm_interp::ResidentBifTarget::SystemInfoSequentialTracer
                             | dreamvm_interp::ResidentBifTarget::NetKernelStartStopResult
+                            | dreamvm_interp::ResidentBifTarget::CompatibilityBuild
+                            | dreamvm_interp::ResidentBifTarget::RuntimeDebuggerNotify
+                            | dreamvm_interp::ResidentBifTarget::MakeFun3
+                            | dreamvm_interp::ResidentBifTarget::DataConstruction
+                            | dreamvm_interp::ResidentBifTarget::BinaryMatch
                             | dreamvm_interp::ResidentBifTarget::ReleaseInstallMismatch
                             | dreamvm_interp::ResidentBifTarget::ErlDebuggerBreakpointVerdict
                             | dreamvm_interp::ResidentBifTarget::ErlDebuggerRerouteArgs => {
@@ -18319,25 +21631,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let (entry_module, entry_function, entry_arity) =
                             (entry.module, entry.function, entry.arity);
                         let reason = match spec {
-                            dreamvm_bif_traits::selected::ExceptionSpec::Badarg => ("badarg", 3),
-                            dreamvm_bif_traits::selected::ExceptionSpec::Badarith => {
-                                ("badarith", 4)
-                            }
-                            dreamvm_bif_traits::selected::ExceptionSpec::FunctionClause => {
+                            dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3),
+                            dreamvm_bif_traits::ExceptionSpec::Badarith => ("badarith", 4),
+                            dreamvm_bif_traits::ExceptionSpec::FunctionClause => {
                                 ("function_clause", 6)
                             }
-                            dreamvm_bif_traits::selected::ExceptionSpec::SystemLimit => {
-                                ("system_limit", 15)
-                            }
-                            dreamvm_bif_traits::selected::ExceptionSpec::RustPanic => {
-                                ("rust_panic", 0)
-                            }
-                            dreamvm_bif_traits::selected::ExceptionSpec::CaseClause => {
-                                ("case_clause", 7)
-                            }
-                            dreamvm_bif_traits::selected::ExceptionSpec::PgNotLocal => {
-                                ("nolocal", 3)
-                            }
+                            dreamvm_bif_traits::ExceptionSpec::SystemLimit => ("system_limit", 15),
+                            dreamvm_bif_traits::ExceptionSpec::RustPanic => ("rust_panic", 0),
+                            dreamvm_bif_traits::ExceptionSpec::CaseClause => ("case_clause", 7),
+                            dreamvm_bif_traits::ExceptionSpec::PgNotLocal => ("nolocal", 3),
                         };
                         let mut selected = Vec::new();
                         selected
@@ -18362,23 +21664,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let arity = entry_arity as usize;
                         let plan =
                             PreparedTermBuildPlan::build(selected.len(), move |builder, roots| {
-                                let existing =
-                                    |builder: &mut dreamvm_term::TermBuilder<'_>, ordinal| {
-                                        builder.existing(
-                                            roots.get(ordinal).ok_or(
-                                                RegionSetTermBuildRejection::InvalidBuiltTerm,
-                                            )?,
-                                        )
-                                    };
                                 let mut args = builder.nil()?;
                                 for ordinal in (0..arity).rev() {
-                                    let argument = existing(builder, ordinal)?;
+                                    let argument =
+                                        selected_existing_build_root(builder, roots, ordinal)?;
                                     args = builder.cons(argument, args)?;
                                 }
                                 let tag = builder.atom(erly_symbols::Atom::known(reason.0))?;
                                 let reason = match case_role {
                                     Some(role) => {
-                                        let value = existing(builder, role)?;
+                                        let value =
+                                            selected_existing_build_root(builder, roots, role)?;
                                         builder.tuple(&[tag, value])?
                                     }
                                     None => tag,
@@ -18516,6 +21812,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
 
                 let prepared_terminal = match terminal {
+                    ResidentStatelessBifStagedTerminal::GuardFailed => {
+                        PreparedDirectTerminal::GuardFailed
+                    }
                     ResidentStatelessBifStagedTerminal::ReturnArgument(index) => {
                         PreparedDirectTerminal::ReturnArgument(index)
                     }
@@ -18582,27 +21881,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .entry_view(call.bif().slot())
                                 .ok_or(ResidentStatelessBifFailure::Dispatch)?;
                             let reason = match spec {
-                                dreamvm_bif_traits::selected::ExceptionSpec::Badarg => {
-                                    ("badarg", 3)
-                                }
-                                dreamvm_bif_traits::selected::ExceptionSpec::Badarith => {
-                                    ("badarith", 4)
-                                }
-                                dreamvm_bif_traits::selected::ExceptionSpec::FunctionClause => {
+                                dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3),
+                                dreamvm_bif_traits::ExceptionSpec::Badarith => ("badarith", 4),
+                                dreamvm_bif_traits::ExceptionSpec::FunctionClause => {
                                     ("function_clause", 6)
                                 }
-                                dreamvm_bif_traits::selected::ExceptionSpec::SystemLimit => {
+                                dreamvm_bif_traits::ExceptionSpec::SystemLimit => {
                                     ("system_limit", 15)
                                 }
-                                dreamvm_bif_traits::selected::ExceptionSpec::RustPanic => {
-                                    ("rust_panic", 0)
-                                }
-                                dreamvm_bif_traits::selected::ExceptionSpec::CaseClause => {
-                                    ("case_clause", 7)
-                                }
-                                dreamvm_bif_traits::selected::ExceptionSpec::PgNotLocal => {
-                                    ("nolocal", 3)
-                                }
+                                dreamvm_bif_traits::ExceptionSpec::RustPanic => ("rust_panic", 0),
+                                dreamvm_bif_traits::ExceptionSpec::CaseClause => ("case_clause", 7),
+                                dreamvm_bif_traits::ExceptionSpec::PgNotLocal => ("nolocal", 3),
                             };
                             let mut selected = Vec::new();
                             selected
@@ -18630,21 +21919,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             let plan = PreparedTermBuildPlan::build(
                                 selected.len(),
                                 move |builder, roots| {
-                                    let existing =
-                                        |builder: &mut dreamvm_term::TermBuilder<'_>, ordinal| {
-                                            builder.existing(roots.get(ordinal).ok_or(
-                                                RegionSetTermBuildRejection::InvalidBuiltTerm,
-                                            )?)
-                                        };
                                     let mut args = builder.nil()?;
                                     for ordinal in (0..arity).rev() {
-                                        let argument = existing(builder, ordinal)?;
+                                        let argument =
+                                            selected_existing_build_root(builder, roots, ordinal)?;
                                         args = builder.cons(argument, args)?;
                                     }
                                     let tag = builder.atom(erly_symbols::Atom::known(reason.0))?;
                                     let reason = match case_role {
                                         Some(role) => {
-                                            let value = existing(builder, role)?;
+                                            let value =
+                                                selected_existing_build_root(builder, roots, role)?;
                                             builder.tuple(&[tag, value])?
                                         }
                                         None => tag,
@@ -18764,6 +22049,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan =
                     RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let name = task
+                    .interp
+                    .prepare_direct_port_argument_detach(pending_request.as_ref(), name_argument)?;
+                let options = task.interp.prepare_direct_port_argument_detach(
+                    pending_request.as_ref(),
+                    options_argument,
+                )?;
                 let (prepared_open, built) = self
                     .with_running_root_inventory(
                         task,
@@ -18771,18 +22063,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         y_extent,
                         root_plan,
                         |term_lease, inventory| {
-                            let name = task.interp.detach_direct_port_argument(
-                                pending_request.as_ref(),
-                                heap_scope,
-                                term_lease,
-                                name_argument,
-                            )?;
-                            let options = task.interp.detach_direct_port_argument(
-                                pending_request.as_ref(),
-                                heap_scope,
-                                term_lease,
-                                options_argument,
-                            )?;
+                            let name = name.detach(heap_scope, term_lease)?;
+                            let options = options.detach(heap_scope, term_lease)?;
                             let target =
                                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     dreamvm_port::decode_owned_port_open(name, options)
@@ -18824,13 +22106,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 term_lease,
                                 plan,
                                 Vec::new(),
-                                |atom| atom_table.intern(atom.as_str()),
+                                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                                 |admission| {
                                     let inventory = inventory.admit(admission)?;
                                     let (roots, zero_roots) =
                                         inventory.into_process_region_install_parts();
                                     retained_zero_roots = Some(zero_roots);
-                                    Ok(roots)
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
+                                        roots,
+                                    )
                                 },
                             );
                             let prepared = match prepared {
@@ -18854,8 +22138,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                             let (built, _objects, _words, retirement_incident) =
                                 commit.into_parts();
-                            if let Some(payload) = retirement_incident {
-                                crate::host_attachment::retire_panic_contained(payload);
+                            if retirement_incident {
+                                return Err(ResidentStatelessBifFailure::TerminalInstall);
                             }
                             drop(retained_zero_roots);
                             Ok((prepared_open, built))
@@ -21363,7 +24647,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Fatal(ResidentExceptionMaterializationFailure),
         }
 
+        let retains_get_map_elements = request.retains_get_map_elements();
         let retains_writable = request.retains_writable_construction();
+        let retains_map_update = request.retains_map_update();
         let retries_writable_initialization = request.retries_writable_initialization();
         let (request, root_selection, plan, metadata) = request.into_term_build_parts();
         let atom_table = self.context.state.arc_atom_table();
@@ -21379,12 +24665,33 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
                 RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-            self.with_running_root_inventory(
+            let built = self.with_running_root_inventory(
                 task,
                 x_extent,
                 y_extent,
                 root_plan,
                 |term_lease, inventory| {
+                    let map_query_root_map = if root_selection
+                        .map_query_bif_resident_roles()
+                        .is_some()
+                    {
+                        Some(
+                            root_plan
+                                .resident_exception_term_build_root_map(&root_selection)
+                                .map_err(|failure| match failure {
+                                    crate::root_inventory::ResidentExceptionTermBuildRootMapRejection::Allocation => {
+                                        AttemptFailure::Retry(
+                                            ResidentExceptionMaterializationFailure::RootInventory,
+                                        )
+                                    }
+                                    _ => AttemptFailure::Fatal(
+                                        ResidentExceptionMaterializationFailure::RootInventory,
+                                    ),
+                                })?,
+                        )
+                    } else {
+                        None
+                    };
                     let literals = root_selection
                         .prepare_activated_literal_batch(term_lease)
                         .map_err(|rejection| match rejection {
@@ -21399,19 +24706,40 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         })?;
                     let mut retained_zero_roots = None;
                     let built = if let Some(literals) = literals {
-                        let prepared = heap_scope.prepare_same_vm_module_literal_term_build(
-                            term_lease,
-                            literals,
-                            plan,
-                            |atom| atom_table.intern(atom.as_str()),
-                            |admission| {
-                                let inventory = inventory.admit(admission)?;
-                                let (roots, zero_roots) =
-                                    inventory.into_process_region_install_parts();
-                                retained_zero_roots = Some(zero_roots);
-                                Ok(roots)
-                            },
-                        );
+                        let prepared = if let Some(root_map) = map_query_root_map {
+                            heap_scope.prepare_same_vm_native_record_term_build(
+                                term_lease,
+                                literals,
+                                plan,
+                                root_map,
+                                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                                |admission| {
+                                    let inventory = inventory.admit(admission)?;
+                                    let (roots, zero_roots) =
+                                        inventory.into_process_region_install_parts();
+                                    retained_zero_roots = Some(zero_roots);
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
+                                        roots,
+                                    )
+                                },
+                            )
+                        } else {
+                            heap_scope.prepare_same_vm_module_literal_term_build(
+                                term_lease,
+                                literals,
+                                plan,
+                                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                                |admission| {
+                                    let inventory = inventory.admit(admission)?;
+                                    let (roots, zero_roots) =
+                                        inventory.into_process_region_install_parts();
+                                    retained_zero_roots = Some(zero_roots);
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
+                                        roots,
+                                    )
+                                },
+                            )
+                        };
                         let prepared = match prepared {
                             Ok(prepared) => prepared,
                             Err(LiteralPreparationFailure::Inventory(_)) => {
@@ -21469,7 +24797,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         built
                     } else {
                         let root_map = root_plan
-                            .resident_exception_term_build_root_map(root_selection)
+                            .resident_exception_term_build_root_map(&root_selection)
                             .map_err(|failure| match failure {
                                 crate::root_inventory::ResidentExceptionTermBuildRootMapRejection::Allocation => {
                                     AttemptFailure::Retry(
@@ -21484,13 +24812,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             term_lease,
                             plan,
                             root_map,
-                            |atom| atom_table.intern(atom.as_str()),
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                             |admission| {
                                 let inventory = inventory.admit(admission)?;
                                 let (roots, zero_roots) =
                                     inventory.into_process_region_install_parts();
                                 retained_zero_roots = Some(zero_roots);
-                                Ok(roots)
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                             },
                         );
                         let prepared = match prepared {
@@ -21651,9 +24979,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Ok(()) => RunningResidentExceptionMaterialization::Installed,
                 Err(failure) => RunningResidentExceptionMaterialization::Fatal(failure),
             },
+            Err(AttemptFailure::Retry(_failure)) if retains_get_map_elements => match task
+                .interp
+                .retry_get_map_elements_exception_materialization(request)
+            {
+                Ok(()) => RunningResidentExceptionMaterialization::Retry,
+                Err(retry_failure) => RunningResidentExceptionMaterialization::Fatal(retry_failure),
+            },
             Err(AttemptFailure::Retry(_failure)) if retains_writable => match task
                 .interp
                 .retry_writable_exception_materialization(request)
+            {
+                Ok(()) => RunningResidentExceptionMaterialization::Retry,
+                Err(retry_failure) => RunningResidentExceptionMaterialization::Fatal(retry_failure),
+            },
+            Err(AttemptFailure::Retry(_failure)) if retains_map_update => match task
+                .interp
+                .retry_map_update_exception_materialization(request)
             {
                 Ok(()) => RunningResidentExceptionMaterialization::Retry,
                 Err(retry_failure) => RunningResidentExceptionMaterialization::Fatal(retry_failure),
@@ -21723,12 +25065,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         term_lease,
                         plan,
                         root_map,
-                        |atom| atom_table.intern(atom.as_str()),
+                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                         |admission| {
                             let inventory = inventory.admit(admission)?;
                             let (roots, zero_roots) = inventory.into_process_region_install_parts();
                             retained_zero_roots = Some(zero_roots);
-                            Ok(roots)
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                         },
                     );
                     let prepared = match prepared {
@@ -21967,6 +25309,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             fibers,
             resource_owners: _,
             vm_registries: _,
+            persistent_term_table: _,
             terminal: _,
         } = self;
         let ResidentAccess::Current(resident) = &mut context.residents else {
@@ -22320,7 +25663,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let ResidentAccess::Current(resident) = &mut self.context.residents else {
                 unreachable!("an active BEAM terminal owns its current resident")
             };
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             prepared.select_active_halt(resident)?;
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                if !resident.select_ready_startup_terminal() {
+                    return Err(ResidentTerminalPrepareError::StartupOwnedReasonRequired);
+                }
+                prepared.startup_selected = true;
+            }
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         {
@@ -22370,12 +25721,20 @@ impl RunningYieldingResumeDestination<'_, '_> {
         plan: PreparedTermBuildPlan,
         local_roots: &[dreamvm_error::YieldingRootId],
     ) -> Result<dreamvm_gc::ProcessBuiltTerm, dreamvm_error::YieldingResumeFailure> {
-        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
-
         let ordinals = self
             .task
             .interp
             .resident_yielding_root_category_ordinals(local_roots)?;
+        self.build_plan_from_yielding_category_ordinals(plan, ordinals)
+    }
+
+    fn build_plan_from_yielding_category_ordinals(
+        &mut self,
+        plan: PreparedTermBuildPlan,
+        ordinals: Box<[usize]>,
+    ) -> Result<dreamvm_gc::ProcessBuiltTerm, dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+
         let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
         let root_plan = RootCountPlan::running(
             self.resident.process(),
@@ -22399,12 +25758,12 @@ impl RunningYieldingResumeDestination<'_, '_> {
                         term_lease,
                         plan,
                         root_map,
-                        |atom| atom_table.intern(atom.as_str()),
+                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                         |admission| {
                             let inventory = inventory.admit(admission)?;
                             let (roots, zero_roots) = inventory.into_process_region_install_parts();
                             retained_zero_roots = Some(zero_roots);
-                            Ok(roots)
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                         },
                     );
                     let prepared = match prepared {
@@ -22443,7 +25802,7 @@ impl RunningYieldingResumeDestination<'_, '_> {
         let mut installed = [owner_nil; dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY];
         let term_count = metadata.term_count();
         self.heap_scope
-            .unpack_built_tuple_into(built, &mut installed[..term_count])
+            .unpack_built_tuple_into_slice(built, &mut installed[..term_count])
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
         let exception = metadata.finish_installed(installed, owner_nil);
         self.task.interp.install_resident_exception(exception);
@@ -22504,6 +25863,168 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         self.task
             .interp
             .resident_yielding_roots_equal(self.heap_scope, left, right, relation)
+    }
+
+    fn advance_semantic_pair(
+        &mut self,
+        left: dreamvm_error::YieldingRootId,
+        right: dreamvm_error::YieldingRootId,
+        purpose: dreamvm_error::YieldingSemanticPurpose,
+        work_budget: u32,
+    ) -> Result<dreamvm_error::YieldingSemanticStep, dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_term::PreparedMapUpdateCandidateSemanticProgress as Progress;
+
+        let pending = |work_charged: usize| {
+            Ok(dreamvm_error::YieldingSemanticStep::Pending {
+                reductions: u32::try_from(work_charged).unwrap_or(u32::MAX).max(1),
+            })
+        };
+        let progress = {
+            let term_context = dreamvm_process::ProcessTermContext::new(self.heap_scope);
+            let lease = self.resident.context.state.term_domain_lease();
+            self.task
+                .interp
+                .start_or_resume_resident_yielding_semantic_pair(
+                    &term_context,
+                    lease,
+                    left,
+                    right,
+                    purpose,
+                    usize::try_from(work_budget.max(1)).unwrap_or(1).min(64),
+                )?
+        };
+        match progress {
+            Progress::Pending { work_charged } => pending(work_charged),
+            Progress::NeedPairCapacity { work_charged, .. } => {
+                match self.task.interp.reserve_resident_yielding_semantic_pair(
+                    dreamvm_interp::YieldingSemanticPairReservation::Pair,
+                ) {
+                    Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
+                        pending(work_charged)
+                    }
+                    Err(failure) => Err(failure),
+                }
+            }
+            Progress::NeedBindingCapacity { work_charged, .. } => {
+                match self.task.interp.reserve_resident_yielding_semantic_pair(
+                    dreamvm_interp::YieldingSemanticPairReservation::Binding,
+                ) {
+                    Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
+                        pending(work_charged)
+                    }
+                    Err(failure) => Err(failure),
+                }
+            }
+            Progress::NeedResidentIdentityCapacity { work_charged } => {
+                match self.task.interp.reserve_resident_yielding_semantic_pair(
+                    dreamvm_interp::YieldingSemanticPairReservation::ResidentIdentity,
+                ) {
+                    Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
+                        pending(work_charged)
+                    }
+                    Err(failure) => Err(failure),
+                }
+            }
+            Progress::NeedHybridScheduleCapacity { work_charged } => {
+                match self.task.interp.reserve_resident_yielding_semantic_pair(
+                    dreamvm_interp::YieldingSemanticPairReservation::Schedule,
+                ) {
+                    Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
+                        pending(work_charged)
+                    }
+                    Err(failure) => Err(failure),
+                }
+            }
+            Progress::NeedResidentSemanticRoot { work_charged, need } => {
+                let mut admission = self
+                    .task
+                    .interp
+                    .prepare_resident_yielding_semantic_pair_root(need)?;
+                let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
+                let root_plan = RootCountPlan::running(
+                    self.resident.process(),
+                    &self.task.interp,
+                    x_extent,
+                    y_extent,
+                );
+                let fulfilled = self.resident.with_running_root_inventory(
+                    self.task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        inventory.fulfill_yielding_semantic_pair_root(
+                            self.heap_scope,
+                            term_lease,
+                            &mut admission,
+                        )
+                    },
+                );
+                match fulfilled {
+                    Ok(Ok(())) => self
+                        .task
+                        .interp
+                        .finish_resident_yielding_semantic_pair_root(admission)?,
+                    Ok(Err(dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
+                        dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
+                    ))) => self
+                        .task
+                        .interp
+                        .cancel_resident_yielding_semantic_pair_root(admission)?,
+                    Ok(Err(_)) | Err(_) => {
+                        self.task
+                            .interp
+                            .cancel_resident_yielding_semantic_pair_root(admission)?;
+                        return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
+                    }
+                }
+                pending(work_charged)
+            }
+            Progress::RetireDuplicateResidentRoot {
+                work_charged,
+                duplicate_role,
+                canonical_role,
+            } => {
+                self.task
+                    .interp
+                    .retire_resident_yielding_semantic_pair_duplicate_root(
+                        duplicate_role,
+                        canonical_role,
+                    )?;
+                pending(work_charged)
+            }
+            Progress::Ready {
+                work_charged,
+                equal,
+            } => {
+                if purpose == dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder {
+                    return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+                }
+                self.task.interp.finish_resident_yielding_semantic_pair()?;
+                Ok(dreamvm_error::YieldingSemanticStep::Ready {
+                    result: dreamvm_error::YieldingSemanticResult::Equality(equal),
+                    reductions: u32::try_from(work_charged).unwrap_or(u32::MAX),
+                })
+            }
+            Progress::ReadyOrder {
+                work_charged,
+                order,
+            } => {
+                if purpose != dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder {
+                    return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+                }
+                self.task.interp.finish_resident_yielding_semantic_pair()?;
+                Ok(dreamvm_error::YieldingSemanticStep::Ready {
+                    result: dreamvm_error::YieldingSemanticResult::Ordering(order),
+                    reductions: u32::try_from(work_charged).unwrap_or(u32::MAX),
+                })
+            }
+            Progress::NeedHashCapacity { .. }
+            | Progress::ReadyHash { .. }
+            | Progress::ReadyMembership { .. } => {
+                Err(dreamvm_error::YieldingResumeFailure::BackendInvariant)
+            }
+        }
     }
 
     fn root_hash(
@@ -22634,11 +26155,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 y_extent,
                 root_plan,
                 |term_lease, inventory| {
-                    inventory.take_owned_yielding_roots(
-                        self.heap_scope,
-                        term_lease,
-                        roots,
-                    )
+                    inventory.take_owned_yielding_roots(self.heap_scope, term_lease, roots)
                 },
             )
             .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?
@@ -22649,10 +26166,268 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         snapshot: dreamvm_error::YieldingMapSnapshotId,
         accumulator: dreamvm_error::YieldingRootId,
     ) -> Result<dreamvm_error::YieldingMapSnapshotStep, dreamvm_error::YieldingResumeFailure> {
+        if !self
+            .task
+            .interp
+            .resident_yielding_map_snapshot_is_ready(snapshot)?
+        {
+            let progress = {
+                let term_context = dreamvm_process::ProcessTermContext::new(self.heap_scope);
+                let lease = self.resident.context.state.term_domain_lease();
+                self.task
+                    .interp
+                    .start_or_resume_resident_yielding_map_snapshot(
+                        &term_context,
+                        lease,
+                        snapshot,
+                        64,
+                    )?
+            };
+            use dreamvm_term::PreparedResidentMapSnapshotProgress as Progress;
+            let pending = |reductions: usize| {
+                Ok(dreamvm_error::YieldingMapSnapshotStep::Pending {
+                    reductions: reductions.max(1),
+                })
+            };
+            match progress {
+                Progress::Pending { work_charged } => return pending(work_charged),
+                Progress::NeedPairCapacity { work_charged, .. } => {
+                    match self.task.interp.reserve_resident_yielding_map_snapshot(
+                        snapshot,
+                        dreamvm_interp::YieldingMapSnapshotReservation::Pair,
+                    ) {
+                        Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
+                            return pending(work_charged);
+                        }
+                        Err(failure) => return Err(failure),
+                    }
+                }
+                Progress::NeedBindingCapacity { work_charged, .. } => {
+                    match self.task.interp.reserve_resident_yielding_map_snapshot(
+                        snapshot,
+                        dreamvm_interp::YieldingMapSnapshotReservation::Binding,
+                    ) {
+                        Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
+                            return pending(work_charged);
+                        }
+                        Err(failure) => return Err(failure),
+                    }
+                }
+                Progress::NeedResidentIdentityCapacity { work_charged } => {
+                    match self.task.interp.reserve_resident_yielding_map_snapshot(
+                        snapshot,
+                        dreamvm_interp::YieldingMapSnapshotReservation::ResidentIdentity,
+                    ) {
+                        Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
+                            return pending(work_charged);
+                        }
+                        Err(failure) => return Err(failure),
+                    }
+                }
+                Progress::NeedScheduleCapacity { work_charged } => {
+                    match self.task.interp.reserve_resident_yielding_map_snapshot(
+                        snapshot,
+                        dreamvm_interp::YieldingMapSnapshotReservation::Schedule,
+                    ) {
+                        Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
+                            return pending(work_charged);
+                        }
+                        Err(failure) => return Err(failure),
+                    }
+                }
+                Progress::NeedResidentSemanticRoot { work_charged, need } => {
+                    let mut admission = self
+                        .task
+                        .interp
+                        .prepare_resident_yielding_map_snapshot_semantic_root(snapshot, need)?;
+                    let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
+                    let root_plan = RootCountPlan::running(
+                        self.resident.process(),
+                        &self.task.interp,
+                        x_extent,
+                        y_extent,
+                    );
+                    let fulfilled = self.resident.with_running_root_inventory(
+                        self.task,
+                        x_extent,
+                        y_extent,
+                        root_plan,
+                        |term_lease, inventory| {
+                            inventory.fulfill_yielding_map_snapshot_semantic_root(
+                                self.heap_scope,
+                                term_lease,
+                                &mut admission,
+                            )
+                        },
+                    );
+                    match fulfilled {
+                        Ok(Ok(())) => self
+                            .task
+                            .interp
+                            .finish_resident_yielding_map_snapshot_semantic_root(admission)?,
+                        Ok(Err(
+                            dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
+                                dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
+                            ),
+                        )) => {
+                            self.task
+                                .interp
+                                .cancel_resident_yielding_map_snapshot_semantic_root(admission)?;
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            self.task
+                                .interp
+                                .cancel_resident_yielding_map_snapshot_semantic_root(admission)?;
+                            return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
+                        }
+                    }
+                    return pending(work_charged);
+                }
+                Progress::RetireDuplicateResidentRoot {
+                    work_charged,
+                    duplicate_role,
+                    canonical_role,
+                } => {
+                    self.task
+                        .interp
+                        .retire_resident_yielding_map_snapshot_duplicate_root(
+                            snapshot,
+                            duplicate_role,
+                            canonical_role,
+                        )?;
+                    return pending(work_charged);
+                }
+                Progress::Ready { work_charged, .. } => return pending(work_charged),
+                Progress::End { work_charged: _ } => {
+                    self.task
+                        .interp
+                        .retire_resident_yielding_map_snapshot(snapshot);
+                    return Ok(dreamvm_error::YieldingMapSnapshotStep::End);
+                }
+            }
+        }
         let prepared = self
             .task
             .interp
             .prepare_resident_yielding_map_snapshot_step(snapshot, accumulator)?;
+        if prepared.entry().base_checkpoint().is_none() {
+            let accumulator_ordinal = self
+                .task
+                .interp
+                .resident_yielding_root_category_ordinals(&[prepared.accumulator_root()])?[0];
+            let mut ordinals = Vec::new();
+            let role_count = match prepared.role() {
+                dreamvm_error::YieldingMapSnapshotRole::Association => 3,
+                dreamvm_error::YieldingMapSnapshotRole::Key
+                | dreamvm_error::YieldingMapSnapshotRole::Value => 2,
+            };
+            ordinals
+                .try_reserve_exact(role_count)
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+            match prepared.role() {
+                dreamvm_error::YieldingMapSnapshotRole::Association => {
+                    let key = prepared
+                        .entry()
+                        .key_role()
+                        .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+                    let value = prepared
+                        .entry()
+                        .value_role()
+                        .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+                    ordinals.push(
+                        self.task
+                            .interp
+                            .resident_yielding_map_snapshot_semantic_category_ordinal(
+                                snapshot, key,
+                            )?,
+                    );
+                    ordinals.push(
+                        self.task
+                            .interp
+                            .resident_yielding_map_snapshot_semantic_category_ordinal(
+                                snapshot, value,
+                            )?,
+                    );
+                }
+                dreamvm_error::YieldingMapSnapshotRole::Key => {
+                    let key = prepared
+                        .entry()
+                        .key_role()
+                        .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+                    ordinals.push(
+                        self.task
+                            .interp
+                            .resident_yielding_map_snapshot_semantic_category_ordinal(
+                                snapshot, key,
+                            )?,
+                    );
+                }
+                dreamvm_error::YieldingMapSnapshotRole::Value => {
+                    let value = prepared
+                        .entry()
+                        .value_role()
+                        .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+                    ordinals.push(
+                        self.task
+                            .interp
+                            .resident_yielding_map_snapshot_semantic_category_ordinal(
+                                snapshot, value,
+                            )?,
+                    );
+                }
+            }
+            ordinals.push(accumulator_ordinal);
+            if ordinals.len() != role_count || ordinals.capacity() != role_count {
+                return Err(dreamvm_error::YieldingResumeFailure::Allocation);
+            }
+            let output_role = prepared.role();
+            let plan = PreparedTermBuildPlan::build(role_count, move |builder, roots| {
+                let accumulator = builder.existing(
+                    roots
+                        .last()
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let item = match output_role {
+                    dreamvm_error::YieldingMapSnapshotRole::Association => {
+                        let key = builder.existing(
+                            roots
+                                .first()
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?;
+                        let value = builder.existing(
+                            roots
+                                .get(1)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?;
+                        builder.tuple(&[key, value])?
+                    }
+                    dreamvm_error::YieldingMapSnapshotRole::Key
+                    | dreamvm_error::YieldingMapSnapshotRole::Value => builder.existing(
+                        roots
+                            .first()
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?,
+                };
+                let output = builder.cons(item, accumulator)?;
+                builder.select_result(output)
+            })
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+            let built =
+                self.build_plan_from_yielding_category_ordinals(plan, ordinals.into_boxed_slice())?;
+            let has_more = prepared.has_more();
+            let snapshot = prepared.snapshot();
+            let checkpoint = prepared.checkpoint();
+            self.task
+                .interp
+                .resident_yielding_map_snapshot_result_partition(prepared, checkpoint)
+                .publish(built);
+            if !has_more {
+                self.task
+                    .interp
+                    .retire_resident_yielding_map_snapshot(snapshot);
+            }
+            return Ok(dreamvm_error::YieldingMapSnapshotStep::Advanced { has_more });
+        }
         let local = self
             .task
             .interp
@@ -22673,14 +26448,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         let accumulator = root_plan
             .yielding_bif_complete_ordinal(local[1])
             .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?;
-        let direction = match prepared.direction() {
-            dreamvm_error::YieldingMapSnapshotDirection::Forward => {
-                dreamvm_term::RegionSetPersistentMapSnapshotDirection::Forward
-            }
-            dreamvm_error::YieldingMapSnapshotDirection::Reverse => {
-                dreamvm_term::RegionSetPersistentMapSnapshotDirection::Reverse
-            }
-        };
+        let direction = dreamvm_term::RegionSetPersistentMapSnapshotDirection::Forward;
         let role = match prepared.role() {
             dreamvm_error::YieldingMapSnapshotRole::Association => {
                 dreamvm_term::RegionSetPersistentMapSnapshotRole::Association
@@ -22693,7 +26461,6 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             }
         };
         let atom_table = self.resident.context.state.arc_atom_table();
-        let mut retained_zero_roots = None;
         let step = self
             .resident
             .with_running_root_inventory(
@@ -22702,47 +26469,49 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 y_extent,
                 root_plan,
                 |term_lease, inventory| {
-                    self.heap_scope.install_persistent_map_snapshot_step(
+                    let mut retained_zero_roots = None;
+                    let step = self.heap_scope.install_persistent_map_snapshot_step(
                         term_lease,
                         map,
                         accumulator,
-                        prepared.checkpoint(),
+                        prepared
+                            .entry()
+                            .base_checkpoint()
+                            .expect("the Store output arm owns one base checkpoint"),
                         direction,
                         role,
-                        |atom| atom_table.intern(atom.as_str()),
+                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                         |admission| {
                             let inventory = inventory.admit(admission)?;
                             let (roots, zero_roots) = inventory.into_process_region_install_parts();
                             retained_zero_roots = Some(zero_roots);
-                            Ok(roots)
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                         },
-                    )
+                    );
+                    drop(retained_zero_roots);
+                    step
                 },
             )
             .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
-        let retained_zero_roots =
-            retained_zero_roots.ok_or(dreamvm_error::YieldingResumeFailure::RootInventory)?;
         match step {
             dreamvm_gc::ProcessRegionPersistentMapSnapshotStep::End => {
-                drop(retained_zero_roots);
                 self.task
                     .interp
                     .retire_resident_yielding_map_snapshot(prepared.snapshot());
                 Ok(dreamvm_error::YieldingMapSnapshotStep::End)
             }
             dreamvm_gc::ProcessRegionPersistentMapSnapshotStep::Advanced {
-                commit,
                 next_checkpoint,
-                has_more,
+                has_more: _,
+                retirement_incident: _,
             } => {
                 let snapshot = prepared.snapshot();
-                let (built, _objects, _words, _retirement_incident) = commit.into_parts();
+                let has_more = prepared.has_more();
                 self.task
                     .interp
                     .resident_yielding_map_snapshot_result_partition(prepared, next_checkpoint)
-                    .publish(built);
-                drop(retained_zero_roots);
+                    .publish_committed();
                 if !has_more {
                     self.task
                         .interp
@@ -23117,6 +26886,8 @@ pub struct ProcessKernel {
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pending_selected_off_vm_call: Option<PendingSelectedOffVmCall>,
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pending_selected_off_vm_send: Option<PendingSelectedOffVmSend>,
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pending_selected_off_vm_eval: Option<PendingSelectedOffVmEval>,
     query_tx: std::sync::mpsc::Sender<SubstrateQuery>,
     query_rx: std::sync::mpsc::Receiver<SubstrateQuery>,
@@ -23149,6 +26920,9 @@ pub struct ProcessKernel {
     /// Exact VM trace registries used by selected terminal route snapshots.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     vm_registries: Option<Arc<dreamvm_bif_erlang::VmRegistries>>,
+    /// VM-wide selected persistent-term owner used by stopped settlements.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    persistent_term_table: Option<Arc<dreamvm_persistent_term::PersistentTermTable>>,
 }
 
 #[cfg(feature = "beam")]
@@ -23486,6 +27260,8 @@ impl ProcessKernel {
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
                 pending_selected_off_vm_call: _,
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                pending_selected_off_vm_send: _,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
                 pending_selected_off_vm_eval: _,
             query_tx: _,
             query_rx: _,
@@ -23508,6 +27284,8 @@ impl ProcessKernel {
                 gc_accounting: _,
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
             vm_registries,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            persistent_term_table,
         } = self;
         residents.claim_current_thread()?;
         let Some(mut lease) = residents.dequeue()? else {
@@ -23538,6 +27316,8 @@ impl ProcessKernel {
                         resource_owners: resource_owner_registry,
                         #[cfg(feature = "term-heap-kernel-migration")]
                         vm_registries: vm_registries.as_deref(),
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        persistent_term_table: persistent_term_table.as_deref(),
                         terminal: &mut terminal,
                     },
                 })
@@ -23734,7 +27514,10 @@ impl ProcessKernel {
         };
         let updated = lease
             .with_active_beam(|scope| {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let (task, _store_roots, mut resident) = scope.into_parts();
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let (task, _heap_scope, _store_roots, mut resident) = scope.into_parts();
                 task.interp.failed_autoload = failed;
                 resident.process_mut().status = ProcessStatus::Runnable;
             })
@@ -24029,6 +27812,8 @@ impl ProcessKernel {
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
                 pending_selected_off_vm_call: _pending_selected_off_vm_call,
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                pending_selected_off_vm_send: _pending_selected_off_vm_send,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
                 pending_selected_off_vm_eval: _pending_selected_off_vm_eval,
             query_tx: _query_tx,
             query_rx: _query_rx,
@@ -24046,6 +27831,10 @@ impl ProcessKernel {
             reply_scope: _reply_scope,
             resource_owner_registry: _resource_owner_registry,
             gc_accounting: _gc_accounting,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                vm_registries: _vm_registries,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                persistent_term_table: _persistent_term_table,
         } = self;
         #[cfg(test)]
         {
@@ -24103,6 +27892,7 @@ impl ProcessKernel {
             pending_quiescence_acks: _,
             pending_selected_timer_delivery: _,
             pending_selected_off_vm_call: _,
+            pending_selected_off_vm_send: _,
             pending_selected_off_vm_eval: _,
             query_tx: _,
             query_rx: _,
@@ -24121,6 +27911,7 @@ impl ProcessKernel {
             resource_owner_registry: _,
             gc_accounting: _,
             vm_registries: _,
+            persistent_term_table: _,
         } = self;
         #[cfg(test)]
         {
@@ -24162,7 +27953,8 @@ impl ProcessKernel {
         };
         use crate::root_inventory::{
             RootCountPlan, RootScope, RustHostOwnedBuildOutcome,
-            RustHostOwnedBuildPostcommitFailure, RustHostRootInventory,
+            RustHostOwnedBuildPostcommitFailure, RustHostResidentSendDetachOutcome,
+            RustHostRootInventory,
         };
         use dreamvm_interp::SelectedSendFailure as Failure;
 
@@ -24192,6 +27984,17 @@ impl ProcessKernel {
                     retirement_incident,
                 },
             ),
+            PendingSelectedRustHostSendState::Detaching {
+                preflight,
+                request,
+                retirement_incident,
+            } => (
+                preflight,
+                EitherRustHostSource::Detaching {
+                    request,
+                    retirement_incident,
+                },
+            ),
             other => {
                 let pending = PendingSelectedRustHostSend::from_state(other);
                 let incident = pending.retire_with_incident();
@@ -24202,6 +28005,7 @@ impl ProcessKernel {
                 };
             }
         };
+        let installed_detach = source_state.detach_request();
         let ordinary_trace_count = preflight.ordinary_trace_count();
         let atom_table = Arc::clone(&self.atom_table);
         let (state_owner, residents, native_owner) = match self
@@ -24209,6 +28013,11 @@ impl ProcessKernel {
         {
             Ok(parts) => parts,
             Err(_) => {
+                if let Some(request) = installed_detach {
+                    let _ = self.with_resident_mut(pid, |process| {
+                        process.cancel_resident_send_source_detach(request)
+                    });
+                }
                 let pending =
                     PendingSelectedRustHostSend::from_state(source_state.with_preflight(preflight));
                 let incident = pending.retire_with_incident();
@@ -24228,6 +28037,11 @@ impl ProcessKernel {
             .lease_pid(pid)
             .expect("an exact RustHost attachment retains its resident")
         else {
+            if let Some(request) = installed_detach {
+                let _ = residents.with_resident_mut(pid, |process| {
+                    process.cancel_resident_send_source_detach(request)
+                });
+            }
             let pending =
                 PendingSelectedRustHostSend::from_state(source_state.with_preflight(preflight));
             let incident = pending.retire_with_incident();
@@ -24239,7 +28053,7 @@ impl ProcessKernel {
         };
         let term_lease = state_owner.term_domain_lease();
         let prepared = lease.with_rust_host_gc_scope(key, |process, mut heap_scope, mut store| {
-            let (source, retirement_incident) = match source_state {
+            let start = match source_state {
                 EitherRustHostSource::Build {
                     owned,
                     plan,
@@ -24300,6 +28114,65 @@ impl ProcessKernel {
                     source,
                     retirement_incident,
                 } => (source, retirement_incident),
+                EitherRustHostSource::Detaching {
+                    request,
+                    retirement_incident,
+                } => {
+                    let term_context = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
+                    let root_plan = RootCountPlan::rust_host(process);
+                    let authorities = RustHostResidentRootAuthorities {
+                        state: state_owner.gc_root_authorities(),
+                        store: store.reborrow(),
+                    };
+                    let scope =
+                        RootScope::split_rust_host(process, authorities, native_owner.reborrow());
+                    let inventory = RustHostRootInventory::new(scope, root_plan);
+                    return match inventory.advance_owned_send_source_detach(
+                        &term_context,
+                        term_lease,
+                        request,
+                    ) {
+                        Ok(RustHostResidentSendDetachOutcome::Retry { work_charged: _ }) => {
+                            RustHostSourceBuildPass::Retry(
+                                PendingSelectedRustHostSendState::Detaching {
+                                    preflight,
+                                    request,
+                                    retirement_incident,
+                                },
+                            )
+                        }
+                        Ok(RustHostResidentSendDetachOutcome::Ready {
+                            work_charged: _,
+                            sources,
+                        }) => RustHostSourceBuildPass::Ready(
+                            crate::task::PendingResidentSend::rust_host_prepared(
+                                preflight,
+                                sources,
+                                retirement_incident,
+                            ),
+                        ),
+                        Err(failure)
+                            if failure.is_allocation_retry()
+                                && process.resident_send_source_detach_installed(request) =>
+                        {
+                            RustHostSourceBuildPass::Retry(
+                                PendingSelectedRustHostSendState::Detaching {
+                                    preflight,
+                                    request,
+                                    retirement_incident,
+                                },
+                            )
+                        }
+                        Err(_) => {
+                            let _ = process.cancel_resident_send_source_detach(request);
+                            RustHostSourceBuildPass::Fatal {
+                                failure: Failure::Detach,
+                                retirement_incident,
+                                incident: None,
+                            }
+                        }
+                    };
+                }
             };
 
             let term_context = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
@@ -24310,25 +28183,33 @@ impl ProcessKernel {
             };
             let scope = RootScope::split_rust_host(process, authorities, native_owner.reborrow());
             let inventory = RustHostRootInventory::new(scope, root_plan);
-            match inventory.prepare_owned_send_sources(
+            match inventory.start_owned_send_source_detach(
                 &term_context,
                 term_lease,
-                source,
+                start.0,
                 ordinary_trace_count,
             ) {
-                Ok(sources) => RustHostSourceBuildPass::Ready(
-                    crate::task::PendingResidentSend::rust_host_prepared(
+                Ok(request) => {
+                    RustHostSourceBuildPass::Retry(PendingSelectedRustHostSendState::Detaching {
                         preflight,
-                        sources,
-                        retirement_incident,
-                    ),
-                ),
-                Err(failure) => {
+                        request,
+                        retirement_incident: start.1,
+                    })
+                }
+                Err(failure) if failure.failure.is_allocation_retry() => {
                     RustHostSourceBuildPass::Retry(PendingSelectedRustHostSendState::Owned {
                         preflight,
                         source: failure.source,
-                        retirement_incident,
+                        retirement_incident: start.1,
                     })
+                }
+                Err(failure) => {
+                    drop(failure.source);
+                    RustHostSourceBuildPass::Fatal {
+                        failure: Failure::Detach,
+                        retirement_incident: start.1,
+                        incident: None,
+                    }
                 }
             }
         });
@@ -24349,11 +28230,18 @@ impl ProcessKernel {
                 retirement_incident,
                 incident,
             },
-            Err(_) => RustHostSendSourceSettlement::Fatal {
-                failure: Failure::StaleRequest,
-                retirement_incident: false,
-                incident: None,
-            },
+            Err(_) => {
+                if let Some(request) = installed_detach {
+                    let _ = residents.with_resident_mut(pid, |process| {
+                        process.cancel_resident_send_source_detach(request)
+                    });
+                }
+                RustHostSendSourceSettlement::Fatal {
+                    failure: Failure::StaleRequest,
+                    retirement_incident: false,
+                    incident: None,
+                }
+            }
         }
     }
 
@@ -24407,10 +28295,7 @@ impl ProcessKernel {
                     source,
                     retirement_incident,
                 } => {
-                    let had_retirement_incident = retirement_incident.is_some();
-                    if let Some(incident) = retirement_incident {
-                        crate::host_attachment::retire_panic_contained(incident);
-                    }
+                    let had_retirement_incident = retirement_incident;
                     RustHostExitSourceBuildPass::Ready {
                         source,
                         retirement_incident: prior_retirement_incident || had_retirement_incident,
@@ -24429,9 +28314,7 @@ impl ProcessKernel {
                     failure: _,
                     retirement_incident,
                 } => {
-                    if let Some(incident) = retirement_incident {
-                        crate::host_attachment::retire_panic_contained(incident);
-                    }
+                    let _ = retirement_incident;
                     RustHostExitSourceBuildPass::Fatal
                 }
             }
@@ -24517,8 +28400,8 @@ impl ProcessKernel {
                                     }
                                 };
                                 let publication = transaction.take_publication();
-                                let x_extent = task.interp.x_regs.len();
-                                let y_extent = task.interp.y_stack.len();
+                                let (x_extent, y_extent) =
+                                    task.interp.suspended_execution_root_extents();
                                 let plan = RootCountPlan::running(
                                     resident.process(),
                                     &task.interp,
@@ -24933,6 +28816,311 @@ impl ProcessKernel {
         self.publish_selected_mailbox_payload(target, payload, token, priority, wake_target)
     }
 
+    /// Publish one heap-independent cross-scheduler exit through the exact
+    /// destination signal recipe authority.
+    ///
+    /// The caller retains the queued source and passes a clone here. Every
+    /// capacity rejection therefore precedes publication and can retry the
+    /// same FIFO head. Scalar `normal` and `kill` reasons need no root role;
+    /// every other reason enters the destination inventory exactly once.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_cross_sched_exit(
+        &mut self,
+        target: &DreamPid,
+        from: &DreamPid,
+        reason: OwnedTerm,
+        link_exit: bool,
+        priority: bool,
+    ) -> SelectedInboundExitPublication {
+        let route = match self.state.prepare_resident_delivery_route(target) {
+            Ok(Some(route)) => route,
+            Ok(None) => {
+                return SelectedInboundExitPublication::Settled {
+                    retirement_incident: false,
+                    incident: None,
+                };
+            }
+            Err(()) => return SelectedInboundExitPublication::Retry,
+        };
+        let reason_kind = match reason.as_portable_atom().map(|atom| atom.as_str()) {
+            Some("normal") => dreamvm_process::SelectedInboundDistExitReasonKind::Normal,
+            Some("kill") => dreamvm_process::SelectedInboundDistExitReasonKind::Kill,
+            _ => dreamvm_process::SelectedInboundDistExitReasonKind::Abnormal,
+        };
+        let role_count = usize::from(
+            reason_kind == dreamvm_process::SelectedInboundDistExitReasonKind::Abnormal,
+        );
+        let mut roots = Vec::new();
+        if roots.try_reserve_exact(role_count).is_err() || roots.capacity() != role_count {
+            return SelectedInboundExitPublication::Retry;
+        }
+        if role_count != 0 {
+            roots.push(reason);
+        }
+        let recipe = match if priority {
+            debug_assert!(!link_exit, "a priority alias exit is direct");
+            dreamvm_process::ResidentSignalPublicationRecipe::selected_inbound_dist_alias_exit(
+                from.clone(),
+                reason_kind,
+                roots,
+                None,
+                true,
+            )
+        } else {
+            dreamvm_process::ResidentSignalPublicationRecipe::selected_inbound_dist_exit(
+                from.clone(),
+                reason_kind,
+                roots,
+                None,
+                link_exit,
+            )
+        } {
+            Ok(recipe) => recipe,
+            Err(rejection) => {
+                let incident = retire_selected_send_values((route, rejection.into_draft()));
+                return SelectedInboundExitPublication::Fatal {
+                    retirement_incident: false,
+                    incident,
+                };
+            }
+        };
+        let delivery = match route.prepare_signal_recipe_recover(recipe) {
+            Ok(delivery) => delivery,
+            Err((route, recipe)) => {
+                let incident = retire_selected_send_values((route, recipe));
+                if incident.is_some() {
+                    return SelectedInboundExitPublication::Fatal {
+                        retirement_incident: false,
+                        incident,
+                    };
+                }
+                return SelectedInboundExitPublication::Retry;
+            }
+        };
+        let mut context = ResidentCallbackContext {
+            state: &mut self.state,
+            residents: ResidentAccess::Unleased(&mut self.residents),
+            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        };
+        let incident =
+            dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery).err();
+        SelectedInboundExitPublication::Settled {
+            retirement_incident: false,
+            incident,
+        }
+    }
+
+    /// Publish one cross-scheduler DOWN from an immutable reason owner.
+    ///
+    /// The watcher-side origin requalifies the exact visible monitor object.
+    /// A custom monitor tag is removed only after route and root storage are
+    /// prepared, and is restored if signal-batch admission rejects.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_cross_sched_monitor_down(
+        &mut self,
+        target: &DreamPid,
+        ref_: &DreamRef,
+        object: &dreamvm_resources::CrossSchedMonitorObject,
+        reason: OwnedTerm,
+    ) -> SelectedInboundMonitorExitPublication {
+        let origin = self
+            .with_resident(target, |process| {
+                let rare = process.rare_opt()?;
+                Some((
+                    rare.monitors_out.get(ref_)?.clone(),
+                    rare.selected_monitor_tags.contains_key(ref_),
+                ))
+            })
+            .flatten();
+        let Some((origin, tagged)) = origin else {
+            return SelectedInboundMonitorExitPublication::Settled {
+                retirement_incident: false,
+                incident: None,
+            };
+        };
+        let object = match (origin, object) {
+            (
+                dreamvm_process::OutgoingMonitorTarget::Pid(stored),
+                dreamvm_resources::CrossSchedMonitorObject::Pid(expected),
+            ) if &stored == expected => dreamvm_process::signal_queue::MonitorObject::Pid(stored),
+            (
+                dreamvm_process::OutgoingMonitorTarget::Name { name, node, .. },
+                dreamvm_resources::CrossSchedMonitorObject::Name {
+                    name: expected_name,
+                    node: expected_node,
+                },
+            ) if &name == expected_name && &node == expected_node => {
+                dreamvm_process::signal_queue::MonitorObject::Name { name, node }
+            }
+            _ => {
+                return SelectedInboundMonitorExitPublication::Settled {
+                    retirement_incident: false,
+                    incident: None,
+                };
+            }
+        };
+        let route = match self.state.prepare_resident_delivery_route(target) {
+            Ok(Some(route)) => route,
+            Ok(None) => {
+                return SelectedInboundMonitorExitPublication::Settled {
+                    retirement_incident: false,
+                    incident: None,
+                };
+            }
+            Err(()) => return SelectedInboundMonitorExitPublication::Retry,
+        };
+        let root_count = 1 + usize::from(tagged);
+        let mut roots = Vec::new();
+        if roots.try_reserve_exact(root_count).is_err() || roots.capacity() != root_count {
+            return SelectedInboundMonitorExitPublication::Retry;
+        }
+        let cohort = if tagged {
+            None
+        } else {
+            match dreamvm_term::OwnedTermCohort::reserve_exact_storage(1) {
+                Ok(roots) => Some(roots),
+                Err(_) => return SelectedInboundMonitorExitPublication::Retry,
+            }
+        };
+        let recipe = if tagged {
+            let tag = self
+                .with_resident_mut(target, |process| {
+                    process.rare_opt_mut()?.selected_monitor_tags.remove(ref_)
+                })
+                .flatten();
+            let Some(tag) = tag else {
+                let incident = retire_selected_send_values((route, reason));
+                return SelectedInboundMonitorExitPublication::Fatal {
+                    retirement_incident: false,
+                    incident,
+                };
+            };
+            roots.push(tag);
+            roots.push(reason);
+            dreamvm_process::ResidentSignalPublicationRecipe::tagged_down(
+                ref_.clone(),
+                object,
+                roots,
+            )
+            .expect("one tagged monitor completion retains tag then reason")
+        } else {
+            let mut roots = cohort.expect("one untagged DOWN reserves exact cohort storage");
+            roots.push(reason);
+            let roots = dreamvm_term::OwnedTermCohort::from_preallocated(roots)
+                .expect("one preallocated monitor reason forms one exact cohort");
+            dreamvm_process::ResidentSignalPublicationRecipe::down(ref_.clone(), object, roots)
+                .expect("one monitor completion retains one exact reason owner")
+        };
+        let delivery = match route.prepare_signal_recipe_recover(recipe) {
+            Ok(delivery) => delivery,
+            Err((route, recipe)) => {
+                if tagged {
+                    let (tag, reason) = recipe
+                        .into_tagged_down_sources()
+                        .expect("one rejected tagged DOWN retains its exact two roles");
+                    let restored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.with_resident_mut(target, |process| {
+                            process
+                                .rare_mut()
+                                .selected_monitor_tags
+                                .insert(ref_.clone(), tag)
+                        })
+                    }));
+                    drop(route);
+                    let mut incident = retire_selected_send_values(reason);
+                    let restored_exact = match restored {
+                        Ok(Some(None)) => true,
+                        Ok(Some(Some(replaced))) => {
+                            if let Some(later) = retire_selected_send_values(replaced) {
+                                if incident.is_none() {
+                                    incident = Some(later);
+                                } else {
+                                    crate::host_attachment::retire_panic_contained(later);
+                                }
+                            }
+                            false
+                        }
+                        Ok(None) => false,
+                        Err(later) => {
+                            if incident.is_none() {
+                                incident = Some(later);
+                            } else {
+                                crate::host_attachment::retire_panic_contained(later);
+                            }
+                            false
+                        }
+                    };
+                    if restored_exact && incident.is_none() {
+                        return SelectedInboundMonitorExitPublication::Retry;
+                    }
+                    return SelectedInboundMonitorExitPublication::Fatal {
+                        retirement_incident: false,
+                        incident,
+                    };
+                }
+                let incident = retire_selected_send_values((route, recipe));
+                if incident.is_none() {
+                    return SelectedInboundMonitorExitPublication::Retry;
+                }
+                return SelectedInboundMonitorExitPublication::Fatal {
+                    retirement_incident: false,
+                    incident,
+                };
+            }
+        };
+        let mut context = ResidentCallbackContext {
+            state: &mut self.state,
+            residents: ResidentAccess::Unleased(&mut self.residents),
+            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        };
+        let incident =
+            dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery).err();
+        SelectedInboundMonitorExitPublication::Settled {
+            retirement_incident: false,
+            incident,
+        }
+    }
+
+    /// Publish one local cross-scheduler monitor or its immediate `noproc`
+    /// DOWN through allocation-complete resident recipes.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_cross_sched_monitor(
+        &mut self,
+        target: &DreamPid,
+        watcher: &DreamPid,
+        ref_: &DreamRef,
+        registered_name: Option<AtomIndex>,
+    ) -> Result<SelectedInboundRelationshipPublication, SelectedInboundMonitorExitPublication> {
+        let route = match self.state.prepare_resident_delivery_route(target) {
+            Ok(Some(route)) => route,
+            Ok(None) => {
+                let object = match registered_name {
+                    Some(name) => dreamvm_resources::CrossSchedMonitorObject::Name {
+                        name,
+                        node: AtomIndex::pack(self.state.local_node(), 0, 0),
+                    },
+                    None => dreamvm_resources::CrossSchedMonitorObject::Pid(target.clone()),
+                };
+                return Err(self.publish_selected_cross_sched_monitor_down(
+                    watcher,
+                    ref_,
+                    &object,
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc")),
+                ));
+            }
+            Err(()) => return Ok(SelectedInboundRelationshipPublication::Retry),
+        };
+        let delivery = match route.prepare_process_monitor_with_name(
+            ref_.clone(),
+            watcher.clone(),
+            registered_name,
+        ) {
+            Ok(delivery) => Some(delivery),
+            Err(()) => return Ok(SelectedInboundRelationshipPublication::Retry),
+        };
+        Ok(self.commit_selected_dist_relationship_delivery(delivery))
+    }
+
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn build_selected_inbound_exit_role(
         &self,
@@ -24952,7 +29140,7 @@ impl ProcessKernel {
         dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
             self.state.term_domain_lease(),
             plan,
-            |atom| self.atom_table.intern(atom.as_str()),
+            |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
         )
         .map_err(|failure| match failure {
             BuildFailure::Owner(RegionSetOwnerBuildRejection::AllocationFailure)
@@ -25890,7 +30078,7 @@ impl ProcessKernel {
         let built = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
             self.state.term_domain_lease(),
             plan,
-            |atom| self.atom_table.intern(atom.as_str()),
+            |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
         );
         let (owned, retirement_incident) = match built {
             Ok(ready) => ready,
@@ -26344,8 +30532,7 @@ impl ProcessKernel {
                 } = reply_state;
                 role_storage.push(reply_tag);
                 let mut owned = Some(role_storage);
-                let x_extent = task.interp.x_regs.len();
-                let y_extent = task.interp.y_stack.len();
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan =
                     RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
                 let authorities = BeamResidentRootAuthorities {
@@ -26367,12 +30554,12 @@ impl ProcessKernel {
                     &term_lease,
                     &mut owned,
                     &mut plan,
-                    |atom| atom_table.intern(atom.as_str()),
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                     |admission| {
                         let inventory = inventory.admit(admission)?;
                         let (roots, zero_roots) = inventory.into_process_region_install_parts();
                         retained_zero_roots = Some(zero_roots);
-                        Ok(roots)
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                     },
                 );
                 let installer = match installer {
@@ -26688,8 +30875,7 @@ impl ProcessKernel {
                             .map_err(|_| ResidentMailboxPublicationFailure::Reservation)?;
 
                         let target = resident.process().pid.clone();
-                        let x_extent = task.interp.x_regs.len();
-                        let y_extent = task.interp.y_stack.len();
+                        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                         let plan = RootCountPlan::running(
                             resident.process(),
                             &task.interp,
@@ -26949,8 +31135,7 @@ impl ProcessKernel {
                         false,
                     ));
                 }
-                let x_extent = task.interp.x_regs.len();
-                let y_extent = task.interp.y_stack.len();
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan =
                     RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
                 let authorities = BeamResidentRootAuthorities {
@@ -27069,8 +31254,7 @@ impl ProcessKernel {
                         false,
                     ));
                 }
-                let x_extent = task.interp.x_regs.len();
-                let y_extent = task.interp.y_stack.len();
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan =
                     RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
                 let authorities = BeamResidentRootAuthorities {
@@ -27092,7 +31276,7 @@ impl ProcessKernel {
                     term_lease,
                     vec![owned],
                     plan,
-                    |atom| atom_table.intern(atom.as_str()),
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                     |admission| {
                         let inventory = inventory.admit(admission).map_err(|_| ())?;
                         let (roots, zero_roots) = inventory.into_process_region_install_parts();
@@ -27252,12 +31436,12 @@ impl ProcessKernel {
                 term_lease,
                 plan,
                 root_map,
-                |atom| atom_table.intern(atom.as_str()),
+                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                 |admission| {
                     let inventory = inventory.admit(admission)?;
                     let (roots, zero_roots) = inventory.into_process_region_install_parts();
                     retained_zero_roots = Some(zero_roots);
-                    Ok(roots)
+                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                 },
             );
             let prepared = match prepared {
@@ -27390,12 +31574,12 @@ impl ProcessKernel {
                 term_lease,
                 plan,
                 root_map,
-                |atom| atom_table.intern(atom.as_str()),
+                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                 |admission| {
                     let inventory = inventory.admit(admission)?;
                     let (roots, zero_roots) = inventory.into_process_region_install_parts();
                     retained_zero_roots = Some(zero_roots);
-                    Ok(roots)
+                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                 },
             );
             let prepared = match prepared {
@@ -27521,13 +31705,13 @@ impl ProcessKernel {
             let prepared = heap_scope.prepare_same_vm_owned_term_cohort_install(
                 term_lease,
                 terms,
-                |atom| atom_table.intern(atom.as_str()),
+                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                 &mut outputs[..term_count],
                 |admission| {
                     let inventory = inventory.admit(admission)?;
                     let (roots, zero_roots) = inventory.into_process_region_install_parts();
                     retained_zero_roots = Some(zero_roots);
-                    Ok(roots)
+                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                 },
             );
             let prepared = match prepared {
@@ -27736,6 +31920,8 @@ impl ProcessKernel {
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
             pending_selected_off_vm_call: None,
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            pending_selected_off_vm_send: None,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
             pending_selected_off_vm_eval: None,
             query_tx,
             query_rx,
@@ -27758,6 +31944,8 @@ impl ProcessKernel {
             gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
             vm_registries: None,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            persistent_term_table: None,
         }
     }
 
@@ -27796,6 +31984,24 @@ impl ProcessKernel {
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn set_vm_registries(&mut self, registries: Arc<dreamvm_bif_erlang::VmRegistries>) {
         self.vm_registries = Some(registries);
+    }
+
+    #[cfg(all(
+        feature = "beam",
+        feature = "term-heap-kernel-migration",
+        feature = "fault-inject"
+    ))]
+    pub(crate) fn clear_vm_registries_for_nif_init_send_fault(&mut self) {
+        self.vm_registries = None;
+    }
+
+    /// Install the VM-wide selected persistent-term table.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn set_persistent_term_table(
+        &mut self,
+        table: Arc<dreamvm_persistent_term::PersistentTermTable>,
+    ) {
+        self.persistent_term_table = Some(table);
     }
 
     /// Use the owner registry shared by every scheduler in this VM.
@@ -28076,9 +32282,18 @@ impl ProcessKernel {
                     return Err(error);
                 }
             };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if let Err(error) = prepared.select_halt(&mut lease) {
             lease.finish_parked();
             return Err(error);
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            if !lease.select_ready_startup_terminal() {
+                lease.finish_parked();
+                return Err(ResidentTerminalPrepareError::StartupOwnedReasonRequired);
+            }
+            prepared.startup_selected = true;
         }
         lease.finish_parked();
         Ok(ResidentTerminalStart::Ready(SelectedResidentTerminal {
@@ -30297,7 +34512,7 @@ impl ProcessKernel {
                 self.state.term_domain_lease(),
                 owned,
                 plan,
-                |atom: &erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+                |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
             ) {
                 Ok((stacktrace, retirement_incident)) => {
                     if retirement_incident {
@@ -30368,7 +34583,7 @@ impl ProcessKernel {
             self.state.term_domain_lease(),
             owned,
             plan,
-            |atom: &erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+            |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
         ) {
             Ok((argument, retirement_incident)) => {
                 if retirement_incident {
@@ -30454,6 +34669,220 @@ impl ProcessKernel {
         self.pending_selected_off_vm_eval.is_some()
     }
 
+    /// Retain one selected fire-and-forget send at the HostOp FIFO cutoff.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn accept_selected_off_vm_send(
+        &mut self,
+        from: DreamPid,
+        dest: SendDest,
+        source: SelectedHostSendSource,
+    ) {
+        if from.local_parts(self.state().identity_domain()).is_none()
+            || self.selected_host_op_cutoff_active()
+        {
+            if let Some(incident) = source.retire_with_incident() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return;
+        }
+        self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
+            from,
+            dest,
+            state: PendingSelectedOffVmSendState::Semantic(source),
+        });
+    }
+
+    /// Advance one bounded selected fire-and-forget send state transition.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn drive_selected_off_vm_send(&mut self) -> bool {
+        let Some(mut pending) = self.pending_selected_off_vm_send.take() else {
+            return false;
+        };
+        pending.state = match pending.state {
+            PendingSelectedOffVmSendState::Semantic(mut source) => match source.prepare() {
+                dreamvm_node_substrate::SelectedHostSendPreparation::Ready {
+                    owned,
+                    plan,
+                    retirement_incident,
+                } => PendingSelectedOffVmSendState::Build {
+                    owned,
+                    plan,
+                    retirement_incident,
+                },
+                dreamvm_node_substrate::SelectedHostSendPreparation::Retry => {
+                    PendingSelectedOffVmSendState::Semantic(source)
+                }
+                dreamvm_node_substrate::SelectedHostSendPreparation::Fatal { incident } => {
+                    if let Some(incident) = incident {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return true;
+                }
+            },
+            PendingSelectedOffVmSendState::Build {
+                owned,
+                plan,
+                retirement_incident,
+            } => match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                self.state.term_domain_lease(),
+                owned,
+                plan,
+                |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+            ) {
+                Ok((message, build_retirement_incident)) => {
+                    if retirement_incident || build_retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::off_vm_send",
+                            "selected send source retirement contained a panic"
+                        );
+                    }
+                    PendingSelectedOffVmSendState::Owned(message)
+                }
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                    PendingSelectedOffVmSendState::Build {
+                        owned,
+                        plan,
+                        retirement_incident,
+                    }
+                }
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                    retirement_incident: build_retirement_incident,
+                }) => {
+                    if retirement_incident || build_retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::off_vm_send",
+                            "selected send owner construction contained a panic"
+                        );
+                    }
+                    return true;
+                }
+            },
+            PendingSelectedOffVmSendState::Owned(message) => {
+                return self.settle_selected_off_vm_send(pending.from, pending.dest, message);
+            }
+        };
+        self.pending_selected_off_vm_send = Some(pending);
+        true
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn settle_selected_off_vm_send(
+        &mut self,
+        from: DreamPid,
+        dest: SendDest,
+        message: OwnedTerm,
+    ) -> bool {
+        match dest {
+            SendDest::LocalPid(target) => {
+                self.settle_selected_off_vm_local_send(from, target, message)
+            }
+            SendDest::LocalName(name) => {
+                let target = self
+                    .state()
+                    .whereis_name(&AtomIndex::pack(name.clone(), 0, 0))
+                    .and_then(|target| match target {
+                        RegName::Pid(pid) => Some(pid),
+                        RegName::Port(_) => None,
+                    });
+                match target {
+                    Some(target) => self.settle_selected_off_vm_local_send(from, target, message),
+                    None => true,
+                }
+            }
+            SendDest::LocalAliasRef { alias_ref } => {
+                let target = self.state().resolve_alias(&alias_ref);
+                match target {
+                    Some(target) => self.settle_selected_off_vm_local_send(from, target, message),
+                    None => true,
+                }
+            }
+            SendDest::RemotePid(target) => self.settle_selected_off_vm_remote_send(
+                from,
+                SendDest::RemotePid(target.clone()),
+                DistSendTarget::Pid(target),
+                message,
+            ),
+            SendDest::RemoteName { node, name } => {
+                let node_atom: erly_symbols::Atom = node
+                    .as_str()
+                    .parse()
+                    .expect("a validated node name always fits in a BEAM atom");
+                let wire_name = self.state().intern_atom_for_dist(&name);
+                let wire_node = self.state().intern_atom_for_dist(&node_atom);
+                self.settle_selected_off_vm_remote_send(
+                    from,
+                    SendDest::RemoteName { node, name },
+                    DistSendTarget::RegName {
+                        name: wire_name,
+                        node: wire_node,
+                    },
+                    message,
+                )
+            }
+            SendDest::AliasRef { alias_ref } => self.settle_selected_off_vm_remote_send(
+                from,
+                SendDest::AliasRef {
+                    alias_ref: alias_ref.clone(),
+                },
+                DistSendTarget::AliasRef {
+                    alias: alias_ref,
+                    priority: false,
+                },
+                message,
+            ),
+        }
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn settle_selected_off_vm_local_send(
+        &mut self,
+        from: DreamPid,
+        target: DreamPid,
+        message: OwnedTerm,
+    ) -> bool {
+        let envelope = OwnedMessageEnvelope::new(message.clone(), StagedToken::Reset, false);
+        match self.publish_selected_message_envelope(&target, envelope, true) {
+            Ok(_) => true,
+            Err(_) => {
+                self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
+                    from,
+                    dest: SendDest::LocalPid(target),
+                    state: PendingSelectedOffVmSendState::Owned(message),
+                });
+                true
+            }
+        }
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn settle_selected_off_vm_remote_send(
+        &mut self,
+        from: DreamPid,
+        dest: SendDest,
+        target: DistSendTarget,
+        message: OwnedTerm,
+    ) -> bool {
+        match self
+            .state_mut()
+            .prepare_owned_dist_send(target, from.clone())
+        {
+            Ok(admission) => {
+                self.state_mut().commit_owned_dist_send(
+                    admission,
+                    ResidentOwnedSendPayload::from_owned_message(message),
+                );
+            }
+            Err(()) => {
+                self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
+                    from,
+                    dest,
+                    state: PendingSelectedOffVmSendState::Owned(message),
+                });
+            }
+        }
+        true
+    }
+
     /// Retain one selected call at the HostOp FIFO cutoff.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn accept_selected_off_vm_call(
@@ -30505,7 +34934,7 @@ impl ProcessKernel {
                     self.state.term_domain_lease(),
                     owned,
                     plan,
-                    |atom: &erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+                    |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
                 ) {
                     Ok((message, retirement_incident)) => {
                         if retirement_incident {
@@ -31254,6 +35683,7 @@ impl ProcessKernel {
     /// Mark a callback-requested hosted exit before applying its cleanup
     /// effects. The drive task is already running `terminate`, so this path
     /// does not send a second terminal event.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn mark_hosted_exit(&mut self, pid: &DreamPid, reason: &ExitReason) {
         self.residents
             .claim_current_thread()
@@ -31572,6 +36002,7 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
             {
                 self.pending_selected_off_vm_call.is_some()
+                    || self.pending_selected_off_vm_send.is_some()
                     || self.pending_selected_off_vm_eval.is_some()
             }
             #[cfg(not(feature = "beam"))]
@@ -31591,7 +36022,10 @@ impl ProcessKernel {
         use dreamvm_interp::SelectedSendFailure as Failure;
 
         let Some(vm) = self.vm_registries.as_deref() else {
-            return RustHostResidentSendPreflightOutcome::Fatal(Failure::ProgramGeneration);
+            return RustHostResidentSendPreflightOutcome::Fatal {
+                target,
+                failure: Failure::ProgramGeneration,
+            };
         };
         let Some((sender, tracer, trace_flags)) = self.with_resident(pid, |process| {
             (
@@ -31600,7 +36034,10 @@ impl ProcessKernel {
                 process.flags.effective_trace_flags(),
             )
         }) else {
-            return RustHostResidentSendPreflightOutcome::Fatal(Failure::StaleRequest);
+            return RustHostResidentSendPreflightOutcome::Fatal {
+                target,
+                failure: Failure::StaleRequest,
+            };
         };
         let provider_generation = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
         let routes = dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
@@ -31611,13 +36048,19 @@ impl ProcessKernel {
             dreamvm_trace::registry::SelectedMessageTraceClass::Send,
         );
         if routes.iter().any(|route| route.program.is_some()) {
-            return RustHostResidentSendPreflightOutcome::Fatal(Failure::UnsupportedPattern);
+            return RustHostResidentSendPreflightOutcome::Fatal {
+                target,
+                failure: Failure::UnsupportedPattern,
+            };
         }
         if routes
             .iter()
             .any(|route| route.generation != provider_generation)
         {
-            return RustHostResidentSendPreflightOutcome::Fatal(Failure::ProgramGeneration);
+            return RustHostResidentSendPreflightOutcome::Fatal {
+                target,
+                failure: Failure::ProgramGeneration,
+            };
         }
         let mut ordinary = Vec::new();
         if ordinary.try_reserve_exact(routes.len()).is_err() {
@@ -31873,7 +36316,7 @@ impl ProcessKernel {
                     RustHostResidentSendPreflightOutcome::Retry(target) => {
                         PendingSelectedRustHostSendState::Unprepared { target, source }
                     }
-                    RustHostResidentSendPreflightOutcome::Fatal(failure) => {
+                    RustHostResidentSendPreflightOutcome::Fatal { target, failure } => {
                         let pending = PendingSelectedRustHostSend::from_state(
                             PendingSelectedRustHostSendState::Unprepared { target, source },
                         );
@@ -31967,7 +36410,8 @@ impl ProcessKernel {
                 }
             },
             build @ (PendingSelectedRustHostSendState::Build { .. }
-            | PendingSelectedRustHostSendState::Owned { .. }) => {
+            | PendingSelectedRustHostSendState::Owned { .. }
+            | PendingSelectedRustHostSendState::Detaching { .. }) => {
                 let pending = PendingSelectedRustHostSend::from_state(build);
                 match self.prepare_rust_host_selected_send_source(&pid, directory, key, pending) {
                     RustHostSendSourceSettlement::Ready(pending) => {
@@ -32047,17 +36491,25 @@ impl ProcessKernel {
         key: HostAttachmentKey,
         pending: crate::host_attachment::PendingSelectedRustHostSend,
     ) -> RustHostSelectedSendDrive {
+        let detach_request = pending.detach_request();
         match self
             .host_attachments
             .restore_selected_send(&pid, directory, key, pending)
         {
             Ok(()) => RustHostSelectedSendDrive::Retry,
-            Err(pending) => Self::fatal_rust_host_selected_send(
-                pending,
-                dreamvm_interp::SelectedSendFailure::StaleRequest,
-                false,
-                None,
-            ),
+            Err(pending) => {
+                if let Some(request) = detach_request {
+                    let _ = self.with_resident_mut(&pid, |process| {
+                        process.cancel_resident_send_source_detach(request)
+                    });
+                }
+                Self::fatal_rust_host_selected_send(
+                    pending,
+                    dreamvm_interp::SelectedSendFailure::StaleRequest,
+                    false,
+                    None,
+                )
+            }
         }
     }
 
@@ -32144,22 +36596,20 @@ impl ProcessKernel {
                 PendingResidentSendTarget::Pid(pid)
             }
             SendDest::LocalName(name) => {
-                let Some(RegName::Pid(target)) = self
-                    .state()
-                    .whereis_name(&AtomIndex::pack(name.clone(), 0, 0))
+                let Some(RegName::Pid(target)) =
+                    self.state()
+                        .whereis_name(&AtomIndex::pack(name.clone(), 0, 0))
                 else {
                     drop(source);
                     return;
                 };
                 PendingResidentSendTarget::Registered { name, target }
             }
-            SendDest::RemoteName { node, name } => {
-                PendingResidentSendTarget::RemoteRegistered {
-                    name: AtomIndex::pack(name, 0, 0),
-                    node: AtomIndex::pack(node.atom().clone(), 0, 0),
-                    reply_ref: None,
-                }
-            }
+            SendDest::RemoteName { node, name } => PendingResidentSendTarget::RemoteRegistered {
+                name: AtomIndex::pack(name, 0, 0),
+                node: AtomIndex::pack(node.as_atom().clone(), 0, 0),
+                reply_ref: None,
+            },
             SendDest::AliasRef { alias_ref } | SendDest::LocalAliasRef { alias_ref } => {
                 PendingResidentSendTarget::Alias(alias_ref)
             }
@@ -32318,6 +36768,11 @@ impl ProcessKernel {
             loop {
                 let mut round_progressed = false;
                 #[cfg(feature = "beam")]
+                if self.drive_selected_off_vm_send() {
+                    progressed = true;
+                    round_progressed = true;
+                }
+                #[cfg(feature = "beam")]
                 if self.drive_selected_off_vm_call() {
                     progressed = true;
                     round_progressed = true;
@@ -32396,7 +36851,18 @@ impl ProcessKernel {
                 self.send(from, SendDest::LocalPid(to), msg.into_term())
             }
             HostOp::Send { from, dest, msg } => self.send(from, dest, msg.into_term()),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::OffVmSend { from, dest, msg } => self.off_vm_send(from, dest, msg.into_term()),
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            HostOp::OffVmSendSource { from, dest, source } => {
+                self.accept_selected_off_vm_send(from, dest, source)
+            }
+            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            HostOp::OffVmSendSource { source, .. } => {
+                if let Some(incident) = source.retire_with_incident() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
             HostOp::LargestProcessMemory { requester, tag } => {
                 let message = self.largest_local_process_memory_message(tag.into_term());
                 self.send(requester.clone(), SendDest::LocalPid(requester), message);
@@ -33024,16 +37490,101 @@ impl ProcessKernel {
     pub(crate) fn largest_local_process_memory(&self) -> Option<(DreamPid, usize)> {
         self.resident_pids()
             .into_iter()
-            .filter_map(|pid| {
-                self.with_resident(&pid, |process| {
-                    (process.pid.clone(), process.memory_bytes())
-                })
-            })
+            .filter_map(|pid| self.process_memory_bytes(&pid).map(|bytes| (pid, bytes)))
             .max_by(|(left_pid, left_bytes), (right_pid, right_bytes)| {
                 left_bytes.cmp(right_bytes).then_with(|| {
                     (right_pid.id(), right_pid.serial()).cmp(&(left_pid.id(), left_pid.serial()))
                 })
             })
+    }
+
+    /// Admit one source-free Rustler NIF send onto its parked caller's exact
+    /// running-owner transaction.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn admit_rustler_nif_send(
+        &mut self,
+        caller: DreamPid,
+        target: DreamPid,
+        source: dreamvm_nif::SelectedEncodeSource,
+        reply: std::sync::mpsc::Sender<bool>,
+    ) -> bool {
+        let local = self.services.identity_domain().clone();
+        let parked = caller.local_parts(&local).is_some()
+            && target.local_parts(&local).is_some()
+            && self.with_resident(&caller, |process| {
+                process.status == ProcessStatus::TrapWaiting && process.pending_trap.is_some()
+            }) == Some(true)
+            && self.with_beam_task(&caller, |task| {
+                task.pending_resident_materialization.is_none()
+            }) == Some(true);
+        if !parked {
+            drop(source);
+            let _ = reply.send(false);
+            return false;
+        }
+
+        let recipe = match source.seal() {
+            Ok(recipe) => recipe,
+            Err(failure) => {
+                drop(failure);
+                let _ = reply.send(false);
+                return false;
+            }
+        };
+        let mut pending = Some(crate::task::PendingResidentSend::rustler_nif(
+            target, recipe, reply,
+        ));
+        let installed = self.with_beam_task_mut(&caller, |task| {
+            if task.pending_resident_materialization.is_some() {
+                return false;
+            }
+            task.pending_resident_materialization =
+                Some(crate::task::PendingResidentMaterialization::Send(
+                    pending
+                        .take()
+                        .expect("one Rustler NIF query owns one pending send"),
+                ));
+            true
+        }) == Some(true);
+        if !installed {
+            pending
+                .take()
+                .expect("a rejected Rustler NIF admission retains its send")
+                .reject_rustler_nif();
+            return false;
+        }
+
+        let scheduled = self.with_rescheduled_resident_mut(&caller, |process| {
+            if process.status != ProcessStatus::TrapWaiting || process.pending_trap.is_none() {
+                return false;
+            }
+            process.status = ProcessStatus::Runnable;
+            true
+        }) == Some(true);
+        if !scheduled {
+            let restored = self
+                .with_beam_task_mut(&caller, |task| task.pending_resident_materialization.take())
+                .flatten();
+            if let Some(crate::task::PendingResidentMaterialization::Send(pending)) = restored {
+                pending.reject_rustler_nif();
+            }
+            return false;
+        }
+        self.queue_wakeup(caller);
+        true
+    }
+
+    fn process_memory_bytes(&self, pid: &DreamPid) -> Option<usize> {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let heap = self.residents.process_heap_observation(pid).ok()??;
+            return self.with_resident(pid, |process| {
+                heap.heap_bytes
+                    .saturating_add(process.inbox.message_len().saturating_mul(8))
+            });
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        self.with_resident(pid, dreamvm_process::Process::memory_bytes)
     }
 
     fn send(&mut self, from: DreamPid, dest: SendDest, msg: Term) {
@@ -33095,21 +37646,25 @@ impl ProcessKernel {
                     msg,
                     reply,
                 } => {
-                    #[cfg(feature = "beam")]
-                    let delivered = self.with_resident_ops(|residents| {
-                        dreamvm_bif_erlang::trace::execute_nif_send(
-                            residents,
-                            &caller,
-                            &target,
-                            msg.into_term(),
-                        )
-                    });
+                    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                    self.admit_rustler_nif_send(caller, target, msg, reply);
+                    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
+                    {
+                        let delivered = self.with_resident_ops(|residents| {
+                            dreamvm_bif_erlang::trace::execute_nif_send(
+                                residents,
+                                &caller,
+                                &target,
+                                msg.into_term(),
+                            )
+                        });
+                        let _ = reply.send(delivered);
+                    }
                     #[cfg(not(feature = "beam"))]
-                    let delivered = {
+                    {
                         let _ = (caller, target, msg);
-                        false
-                    };
-                    let _ = reply.send(delivered);
+                        let _ = reply.send(false);
+                    }
                 }
                 SubstrateQuery::IsProcessAlive { pid, reply } => {
                     let alive = pid.local_parts(self.services.identity_domain()).is_some()
@@ -33149,8 +37704,7 @@ impl ProcessKernel {
                         aggregation.unavailable();
                         continue;
                     };
-                    let bytes =
-                        self.with_resident(&pid_key, dreamvm_process::Process::memory_bytes);
+                    let bytes = self.process_memory_bytes(&pid_key);
                     aggregation.contribute(pid, bytes);
                 }
                 SubstrateQuery::KillProcess { pid, reply } => {
@@ -33533,10 +38087,7 @@ impl ProcessKernel {
     }
 
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-    fn drive_selected_deferred_message(
-        &mut self,
-        pid: &DreamPid,
-    ) -> DeferredMessageSliceOutcome {
+    fn drive_selected_deferred_message(&mut self, pid: &DreamPid) -> DeferredMessageSliceOutcome {
         let Some(kind) = self.resident_execution_kind(pid) else {
             return DeferredMessageSliceOutcome::Absent;
         };
@@ -33670,6 +38221,529 @@ impl ProcessKernel {
         }
     }
 
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn drive_selected_signal_fold_message(
+        &mut self,
+        pid: &DreamPid,
+        request: ResidentSignalFoldRequest,
+        priority: bool,
+        monitor_ref: Option<DreamRef>,
+    ) -> ResidentSignalFoldSliceOutcome {
+        let Some(kind) = self.resident_execution_kind(pid) else {
+            return ResidentSignalFoldSliceOutcome::Absent;
+        };
+        let Some(message_plan) = self
+            .with_resident(pid, |process| {
+                process.prepare_resident_signal_fold_message(request)
+            })
+            .and_then(Result::ok)
+        else {
+            return ResidentSignalFoldSliceOutcome::Retry;
+        };
+        let atom_table = Arc::clone(&self.atom_table);
+        match kind {
+            ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless => {
+                let Ok((state, residents, absence)) = self.split_resident_gc_owner(pid) else {
+                    return ResidentSignalFoldSliceOutcome::Retry;
+                };
+                let Some(mut lease) = residents
+                    .lease_pid(pid)
+                    .expect("a classified signal-fold owner retains Store authority")
+                else {
+                    return ResidentSignalFoldSliceOutcome::Absent;
+                };
+                let term_lease = state.term_domain_lease();
+                let outcome = match kind {
+                    ResidentExecutionKind::Beam => lease
+                        .with_active_beam(|scope| {
+                            let (task, mut heap_scope, mut store_roots, mut resident) =
+                                scope.into_parts();
+                            let (x_extent, y_extent) =
+                                task.interp.suspended_execution_root_extents();
+                            let root_plan = RootCountPlan::running(
+                                resident.process(),
+                                &task.interp,
+                                x_extent,
+                                y_extent,
+                            );
+                            let authorities = BeamResidentRootAuthorities {
+                                state: state.gc_root_authorities(),
+                                store: store_roots.reborrow(),
+                            };
+                            let mut task_roots = task.split_gc_roots();
+                            let scope = RootScope::split_running(
+                                resident.process_mut(),
+                                &mut task_roots,
+                                TaskNativeOwnerAuthority {
+                                    absence: absence.reborrow(),
+                                },
+                                x_extent,
+                                y_extent,
+                                authorities,
+                            );
+                            RunningRootInventory::new(scope, root_plan)
+                                .drive_resident_signal_fold_slice(
+                                    &mut heap_scope,
+                                    term_lease,
+                                    &atom_table,
+                                    request,
+                                    message_plan,
+                                    priority,
+                                    monitor_ref,
+                                )
+                        })
+                        .expect("the classified BEAM signal-fold owner retains its task"),
+                    ResidentExecutionKind::Taskless => lease
+                        .with_taskless_gc_scope(|process, mut heap_scope, mut store_roots| {
+                            let root_plan = RootCountPlan::taskless(process);
+                            let authorities = TasklessResidentRootAuthorities {
+                                state: state.gc_root_authorities(),
+                                store: store_roots.reborrow(),
+                            };
+                            let scope = RootScope::split_taskless(
+                                process,
+                                authorities,
+                                TasklessNativeOwnerAuthority { absence },
+                            );
+                            RunningRootInventory::new(scope, root_plan)
+                                .drive_resident_signal_fold_slice(
+                                    &mut heap_scope,
+                                    term_lease,
+                                    &atom_table,
+                                    request,
+                                    message_plan,
+                                    priority,
+                                    monitor_ref,
+                                )
+                        })
+                        .unwrap_or(ResidentSignalFoldSliceOutcome::Retry),
+                    _ => unreachable!(),
+                };
+                let _ = lease.restore_origin();
+                outcome
+            }
+            ResidentExecutionKind::RustHost => {
+                let Some((directory, key)) = self.host_attachments.active_identity(pid) else {
+                    return ResidentSignalFoldSliceOutcome::Retry;
+                };
+                let Ok((state, residents, native_owner)) =
+                    self.split_rust_host_gc_owner(pid, directory)
+                else {
+                    return ResidentSignalFoldSliceOutcome::Retry;
+                };
+                let Some(mut lease) = residents
+                    .lease_pid(pid)
+                    .expect("an active RustHost signal-fold owner retains Store authority")
+                else {
+                    return ResidentSignalFoldSliceOutcome::Absent;
+                };
+                let term_lease = state.term_domain_lease();
+                let outcome = lease
+                    .with_rust_host_gc_scope(key, |process, mut heap_scope, mut store_roots| {
+                        let root_plan = RootCountPlan::rust_host(process);
+                        let authorities = RustHostResidentRootAuthorities {
+                            state: state.gc_root_authorities(),
+                            store: store_roots.reborrow(),
+                        };
+                        let scope = RootScope::split_rust_host(process, authorities, native_owner);
+                        RustHostRootInventory::new(scope, root_plan)
+                            .drive_resident_signal_fold_slice(
+                                &mut heap_scope,
+                                term_lease,
+                                &atom_table,
+                                request,
+                                message_plan,
+                                priority,
+                                monitor_ref,
+                            )
+                    })
+                    .unwrap_or(ResidentSignalFoldSliceOutcome::Retry);
+                let _ = lease.restore_origin();
+                outcome
+            }
+            ResidentExecutionKind::PendingSpawn | ResidentExecutionKind::Fiber => {
+                ResidentSignalFoldSliceOutcome::Retry
+            }
+        }
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn prepare_selected_reply_demonitor(
+        &mut self,
+        owner: &DreamPid,
+        alias: &DreamRef,
+    ) -> Result<Option<PreparedSelectedReplyDemonitor>, ()> {
+        let Some((reference, target)) = self
+            .with_resident(owner, |process| {
+                let rare = process.rare_opt()?;
+                let (reference, _) = rare.alias_monitors_out.iter().find(|(reference, mode)| {
+                    *reference == alias
+                        && matches!(mode, dreamvm_process::AliasMonitorMode::ReplyDemonitor)
+                })?;
+                let target = rare.monitors_out.get(reference)?.process_pid()?.clone();
+                Some((reference.clone(), target))
+            })
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        if target.local_parts(self.state().identity_domain()).is_none() {
+            let pending = dreamvm_process::PendingDistDemonitor {
+                watcher: owner.clone(),
+                target: dreamvm_process::DistMonitorTarget::Pid(target.clone()),
+                ref_: reference.clone(),
+            };
+            let admission = self
+                .state_mut()
+                .prepare_selected_dist_demonitor(pending)
+                .map_err(|_| ())?;
+            return Ok(Some(PreparedSelectedReplyDemonitor::Remote {
+                reference,
+                target,
+                admission,
+            }));
+        }
+        if self.with_resident(&target, |_| true).unwrap_or(false) {
+            return Ok(Some(PreparedSelectedReplyDemonitor::Local {
+                reference,
+                target,
+            }));
+        }
+        let route = self
+            .state()
+            .prepare_resident_delivery_route(&target)?
+            .ok_or(())?;
+        let delivery = route
+            .prepare_process_demonitor(reference.clone())
+            .map_err(|_| ())?;
+        Ok(Some(PreparedSelectedReplyDemonitor::Sibling {
+            reference,
+            target,
+            delivery,
+        }))
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn commit_selected_reply_demonitor(
+        &mut self,
+        owner: &DreamPid,
+        alias: &DreamRef,
+        prepared: PreparedSelectedReplyDemonitor,
+    ) -> Result<(), crate::host_attachment::HostPanic> {
+        let (reference, target) = match prepared {
+            PreparedSelectedReplyDemonitor::Local { reference, target } => {
+                self.with_resident_mut(&target, |process| {
+                    process.remove_incoming_monitor(&reference);
+                });
+                (reference, target)
+            }
+            PreparedSelectedReplyDemonitor::Sibling {
+                reference,
+                target,
+                delivery,
+            } => {
+                self.with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                })?;
+                (reference, target)
+            }
+            PreparedSelectedReplyDemonitor::Remote {
+                reference,
+                target,
+                admission,
+            } => {
+                self.state_mut().commit_selected_dist_demonitor(admission);
+                (reference, target)
+            }
+        };
+        let removed = self
+            .with_resident_mut(owner, |process| {
+                let rare = process.rare_mut();
+                let target_matches = rare
+                    .monitors_out
+                    .get(&reference)
+                    .and_then(dreamvm_process::OutgoingMonitorTarget::process_pid)
+                    == Some(&target);
+                if target_matches {
+                    rare.monitors_out.remove(&reference);
+                    rare.priority_monitors_out.remove(&reference);
+                    rare.alias_monitors_out.remove(&reference);
+                }
+                target_matches
+            })
+            .unwrap_or(false);
+        assert!(removed, "a prepared reply-demonitor retains its origin");
+        let _ = self.with_resident_owner(|resident_owner| {
+            ResidentOwner::take_monitor_tag(resident_owner, owner, &reference)
+        });
+        self.state_mut().remove_alias(alias);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn drive_next_selected_signal_fold(
+        &mut self,
+        pid: &DreamPid,
+        resident_pid: &DreamPid,
+    ) -> SelectedSignalFoldService {
+        // Direct kill is the only out-of-band signal. It must preempt an
+        // already-installed ordinary marker without disturbing that marker.
+        if self
+            .with_resident(pid, |process| process.inbox.has_high_priority_signal())
+            .unwrap_or(false)
+        {
+            return SelectedSignalFoldService::Absent;
+        }
+        let admission = self
+            .with_resident_mut(
+                pid,
+                dreamvm_process::Process::admit_next_resident_signal_fold,
+            )
+            .unwrap_or(ResidentSignalFoldAdmission::NotFront);
+        let request = match admission {
+            ResidentSignalFoldAdmission::NotFront => return SelectedSignalFoldService::Absent,
+            ResidentSignalFoldAdmission::Retry => return SelectedSignalFoldService::Retry,
+            ResidentSignalFoldAdmission::Accepted(request) => request,
+        };
+        let Some(snapshot) = self
+            .with_resident(pid, |process| {
+                process.resident_signal_fold_snapshot(request)
+            })
+            .and_then(Result::ok)
+        else {
+            return SelectedSignalFoldService::Retry;
+        };
+
+        match snapshot {
+            ResidentSignalFoldSnapshot::Down { ref_id, .. } => {
+                let Some((still_subscribed, priority, deactivate_alias)) =
+                    self.with_resident(pid, |process| {
+                        let Some(rare) = process.rare_opt() else {
+                            return (false, false, false);
+                        };
+                        (
+                            rare.monitors_out.contains_key(&ref_id),
+                            rare.priority_monitors_out.contains(&ref_id),
+                            rare.alias_monitors_out.contains_key(&ref_id),
+                        )
+                    })
+                else {
+                    return SelectedSignalFoldService::Retry;
+                };
+                if !still_subscribed {
+                    let _ = self.with_resident_mut(pid, |process| {
+                        process.take_discarded_resident_signal_fold(request)
+                    });
+                    return SelectedSignalFoldService::Progressed;
+                }
+                match self.drive_selected_signal_fold_message(
+                    pid,
+                    request,
+                    priority,
+                    Some(ref_id.clone()),
+                ) {
+                    ResidentSignalFoldSliceOutcome::Absent
+                    | ResidentSignalFoldSliceOutcome::Retry => SelectedSignalFoldService::Retry,
+                    ResidentSignalFoldSliceOutcome::Installed {
+                        retirement_incident,
+                    } => {
+                        let removed_alias = self
+                            .with_resident_mut(pid, |process| {
+                                let rare = process.rare_mut();
+                                rare.monitors_out.remove(&ref_id);
+                                rare.priority_monitors_out.remove(&ref_id);
+                                rare.alias_monitors_out.remove(&ref_id).is_some()
+                            })
+                            .unwrap_or(false);
+                        if deactivate_alias || removed_alias {
+                            self.state_mut().remove_alias(&ref_id);
+                        }
+                        if retirement_incident {
+                            self.exit_process(resident_pid, ExitReason::SystemLimit);
+                            SelectedSignalFoldService::Exited
+                        } else {
+                            SelectedSignalFoldService::Progressed
+                        }
+                    }
+                }
+            }
+            ResidentSignalFoldSnapshot::Exit {
+                from,
+                reason,
+                link_exit,
+                normal_kills,
+                alias_priority,
+                ..
+            } => {
+                if from.local_parts(self.state().identity_domain()).is_none() {
+                    let _ = self.with_resident_mut(pid, |process| {
+                        process.take_discarded_resident_signal_fold(request)
+                    });
+                    return SelectedSignalFoldService::Progressed;
+                }
+                let Some((trap_exit, active_link, link_priority)) =
+                    self.with_resident(pid, |process| {
+                        let active_link = if link_exit {
+                            process.rare_opt().is_some_and(|rare| {
+                                rare.links.contains(&from)
+                                    && !rare.links_unlinking.contains_key(&from)
+                            })
+                        } else {
+                            true
+                        };
+                        let link_priority = link_exit
+                            && process
+                                .rare_opt()
+                                .is_some_and(|rare| rare.priority_links.contains(&from));
+                        (process.flags.trap_exit, active_link, link_priority)
+                    })
+                else {
+                    return SelectedSignalFoldService::Retry;
+                };
+                if !active_link {
+                    let _ = self.with_resident_mut(pid, |process| {
+                        process.take_discarded_resident_signal_fold(request)
+                    });
+                    self.with_resident_mut(pid, |process| {
+                        let rare = process.rare_mut();
+                        rare.links.remove(&from);
+                        rare.priority_links.remove(&from);
+                        rare.links_unlinking.remove(&from);
+                    });
+                    return SelectedSignalFoldService::Progressed;
+                }
+                let direct_kill = reason == ResidentSignalFoldReason::Kill && !link_exit;
+                let convert = trap_exit && !direct_kill;
+                if convert {
+                    match self.drive_selected_signal_fold_message(
+                        pid,
+                        request,
+                        link_priority || alias_priority,
+                        None,
+                    ) {
+                        ResidentSignalFoldSliceOutcome::Absent
+                        | ResidentSignalFoldSliceOutcome::Retry => SelectedSignalFoldService::Retry,
+                        ResidentSignalFoldSliceOutcome::Installed {
+                            retirement_incident,
+                        } => {
+                            if link_exit {
+                                self.with_resident_mut(pid, |process| {
+                                    let rare = process.rare_mut();
+                                    rare.links.remove(&from);
+                                    rare.priority_links.remove(&from);
+                                });
+                            }
+                            if retirement_incident {
+                                self.exit_process(resident_pid, ExitReason::SystemLimit);
+                                SelectedSignalFoldService::Exited
+                            } else {
+                                SelectedSignalFoldService::Progressed
+                            }
+                        }
+                    }
+                } else if reason == ResidentSignalFoldReason::Normal && !normal_kills {
+                    let _ = self.with_resident_mut(pid, |process| {
+                        process.take_discarded_resident_signal_fold(request)
+                    });
+                    SelectedSignalFoldService::Progressed
+                } else {
+                    let source = self
+                        .with_resident_mut(pid, |process| {
+                            process.take_discarded_resident_signal_fold(request)
+                        })
+                        .and_then(Result::ok);
+                    if link_exit {
+                        self.with_resident_mut(pid, |process| {
+                            let rare = process.rare_mut();
+                            rare.links.remove(&from);
+                            rare.priority_links.remove(&from);
+                        });
+                    }
+                    let Some(Signal::Exit { reason, .. }) = source else {
+                        return SelectedSignalFoldService::Retry;
+                    };
+                    self.exit_process(resident_pid, reason);
+                    SelectedSignalFoldService::Exited
+                }
+            }
+            ResidentSignalFoldSnapshot::PortExit { reason, .. } => {
+                let trapping = self
+                    .with_resident(pid, |process| process.flags.trap_exit)
+                    .unwrap_or(false);
+                if trapping {
+                    match self.drive_selected_signal_fold_message(pid, request, false, None) {
+                        ResidentSignalFoldSliceOutcome::Absent
+                        | ResidentSignalFoldSliceOutcome::Retry => SelectedSignalFoldService::Retry,
+                        ResidentSignalFoldSliceOutcome::Installed {
+                            retirement_incident,
+                        } => {
+                            if retirement_incident {
+                                self.exit_process(resident_pid, ExitReason::SystemLimit);
+                                SelectedSignalFoldService::Exited
+                            } else {
+                                SelectedSignalFoldService::Progressed
+                            }
+                        }
+                    }
+                } else if reason == ResidentSignalFoldReason::Normal {
+                    let _ = self.with_resident_mut(pid, |process| {
+                        process.take_discarded_resident_signal_fold(request)
+                    });
+                    SelectedSignalFoldService::Progressed
+                } else {
+                    let source = self
+                        .with_resident_mut(pid, |process| {
+                            process.take_discarded_resident_signal_fold(request)
+                        })
+                        .and_then(Result::ok);
+                    let Some(Signal::PortExit { reason, .. }) = source else {
+                        return SelectedSignalFoldService::Retry;
+                    };
+                    self.exit_process(resident_pid, reason);
+                    SelectedSignalFoldService::Exited
+                }
+            }
+            ResidentSignalFoldSnapshot::AliasMessage { alias, priority } => {
+                if self.state().resolve_alias(&alias).as_ref() != Some(resident_pid) {
+                    let _ = self.with_resident_mut(pid, |process| {
+                        process.take_discarded_resident_signal_fold(request)
+                    });
+                    return SelectedSignalFoldService::Progressed;
+                }
+                let reply_demonitor = match self.prepare_selected_reply_demonitor(pid, &alias) {
+                    Ok(reply_demonitor) => reply_demonitor,
+                    Err(()) => return SelectedSignalFoldService::Retry,
+                };
+                let priority = priority && self.state().is_priority_alias(&alias);
+                match self.drive_selected_signal_fold_message(pid, request, priority, None) {
+                    ResidentSignalFoldSliceOutcome::Absent
+                    | ResidentSignalFoldSliceOutcome::Retry => SelectedSignalFoldService::Retry,
+                    ResidentSignalFoldSliceOutcome::Installed {
+                        retirement_incident,
+                    } => {
+                        if let Some(reply_demonitor) = reply_demonitor
+                            && let Err(incident) =
+                                self.commit_selected_reply_demonitor(pid, &alias, reply_demonitor)
+                        {
+                            self.exit_process_with_contained_incident(
+                                resident_pid,
+                                ExitReason::SystemLimit,
+                                incident,
+                            );
+                            return SelectedSignalFoldService::Exited;
+                        }
+                        if retirement_incident {
+                            self.exit_process(resident_pid, ExitReason::SystemLimit);
+                            SelectedSignalFoldService::Exited
+                        } else {
+                            SelectedSignalFoldService::Progressed
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Install one parsed active-HTTP delivery on its exact destination owner.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn install_selected_http_delivery(
@@ -33679,78 +38753,92 @@ impl ProcessKernel {
         socket: dreamvm_term::ResourceRef,
         kind: dreamvm_resources::socket_delivery::SocketKind,
         emit_passive: bool,
-    ) -> bool {
+    ) -> SelectedSocketDataAdmission {
         let Some(owner_kind) = self.resident_execution_kind(pid) else {
-            return false;
+            return SelectedSocketDataAdmission::Absent;
         };
-        let install = |process: &mut dreamvm_process::Process,
-                       nil: ExecutionWord,
-                       parsed,
-                       socket| {
-            let builder = dreamvm_resources::http_delivery::SelectedDeferredHttpMessageBuilder::try_new(
-                parsed,
-                socket,
-                kind,
-                emit_passive,
-                nil,
-            )
-            .unwrap_or_else(|_| panic!("active HTTP builder scratch allocation failed"));
-            process
-                .try_push_selected_deferred_message_builder(Box::new(builder))
-                .unwrap_or_else(|_| panic!("active HTTP placeholder allocation failed"));
-        };
-        match owner_kind {
+        let install =
+            |process: &mut dreamvm_process::Process, nil: ExecutionWord, parsed, socket| {
+                let Ok(builder) =
+                    dreamvm_resources::http_delivery::SelectedDeferredHttpMessageBuilder::try_new(
+                        parsed,
+                        socket,
+                        kind,
+                        emit_passive,
+                        nil,
+                    )
+                else {
+                    return false;
+                };
+                process
+                    .try_push_selected_deferred_message_builder(Box::new(builder))
+                    .is_ok()
+            };
+        let admitted = match owner_kind {
             ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless => {
                 let Ok((_state, residents, _absence)) = self.split_resident_gc_owner(pid) else {
-                    return false;
+                    return SelectedSocketDataAdmission::Retry;
                 };
                 let Some(mut lease) = residents
                     .lease_pid(pid)
                     .expect("a classified HTTP destination retains Store authority")
                 else {
-                    return false;
+                    return SelectedSocketDataAdmission::Retry;
                 };
-                let installed = match owner_kind {
+                let admitted = match owner_kind {
                     ResidentExecutionKind::Beam => lease
                         .with_active_beam(|scope| {
                             let (_task, heap_scope, _store, mut resident) = scope.into_parts();
-                            install(resident.process_mut(), heap_scope.nil(), parsed, socket);
+                            install(resident.process_mut(), heap_scope.nil(), parsed, socket)
                         })
-                        .is_ok(),
+                        .ok(),
                     ResidentExecutionKind::Taskless => lease
                         .with_taskless_gc_scope(|process, heap_scope, _store| {
-                            install(process, heap_scope.nil(), parsed, socket);
+                            install(process, heap_scope.nil(), parsed, socket)
                         })
-                        .is_ok(),
+                        .ok(),
                     _ => unreachable!(),
                 };
                 let _ = lease.restore_origin();
-                installed
+                let Some(admitted) = admitted else {
+                    return SelectedSocketDataAdmission::Retry;
+                };
+                admitted
             }
             ResidentExecutionKind::RustHost => {
                 let Some((directory, key)) = self.host_attachments.active_identity(pid) else {
-                    return false;
+                    return SelectedSocketDataAdmission::Retry;
                 };
                 let Ok((_state, residents, _native_owner)) =
                     self.split_rust_host_gc_owner(pid, directory)
                 else {
-                    return false;
+                    return SelectedSocketDataAdmission::Retry;
                 };
                 let Some(mut lease) = residents
                     .lease_pid(pid)
                     .expect("an active HTTP RustHost retains Store authority")
                 else {
-                    return false;
+                    return SelectedSocketDataAdmission::Retry;
                 };
-                let installed = lease
+                let admitted = lease
                     .with_rust_host_gc_scope(key, |process, heap_scope, _store| {
-                        install(process, heap_scope.nil(), parsed, socket);
+                        install(process, heap_scope.nil(), parsed, socket)
                     })
-                    .is_ok();
+                    .ok();
                 let _ = lease.restore_origin();
-                installed
+                let Some(admitted) = admitted else {
+                    return SelectedSocketDataAdmission::Retry;
+                };
+                admitted
             }
-            ResidentExecutionKind::PendingSpawn | ResidentExecutionKind::Fiber => false,
+            ResidentExecutionKind::PendingSpawn | ResidentExecutionKind::Fiber => {
+                return SelectedSocketDataAdmission::Retry;
+            }
+        };
+        if admitted {
+            SelectedSocketDataAdmission::Installed
+        } else {
+            SelectedSocketDataAdmission::Retry
         }
     }
 
@@ -33834,7 +38922,9 @@ impl ProcessKernel {
             let builder = builder
                 .take()
                 .expect("one selected socket admission visits one destination");
-            process.try_push_selected_deferred_message_builder(builder).is_ok()
+            process
+                .try_push_selected_deferred_message_builder(builder)
+                .is_ok()
         };
         let admitted = match owner_kind {
             ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless => {
@@ -33974,10 +39064,9 @@ impl ProcessKernel {
                             self.with_resident_mut(pid, |process| {
                                 process.reductions =
                                     process.reductions.saturating_add(u64::from(reductions));
-                                process.inbox.restore_signal_in_place(
-                                    index,
-                                    Signal::DeferredMessage { id },
-                                );
+                                process
+                                    .inbox
+                                    .restore_signal_in_place(index, Signal::DeferredMessage { id });
                             });
                             break;
                         }
@@ -33991,9 +39080,9 @@ impl ProcessKernel {
                                 process.reductions =
                                     process.reductions.saturating_add(u64::from(reductions));
                                 process.finish_deferred_message_builder(id);
-                                process.inbox.convert_signal_in_place_many(
-                                    index, messages, off_heap,
-                                );
+                                process
+                                    .inbox
+                                    .convert_signal_in_place_many(index, messages, off_heap);
                             });
                             for message in &traces {
                                 self.with_resident_ops(|residents| {
@@ -34108,10 +39197,9 @@ impl ProcessKernel {
                     unreachable!("internal purge fanout carries only code checks")
                 };
                 progressed = true;
-                let publication = dreamvm_process::commit_prepared_resident_signal_delivery(
-                    &mut self.context,
-                    reply,
-                );
+                let publication = self.with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, reply)
+                });
                 if let Err(incident) = publication {
                     self.exit_process_with_contained_incident(
                         &resident_pid,
@@ -34132,9 +39220,22 @@ impl ProcessKernel {
                     .with_resident_mut(pid, |process| {
                         process.try_reserve_selected_process_monitor_target(has_registered_name)
                     })
-                    .is_none_or(Result::is_err)
+                    .is_none_or(|reservation| reservation.is_err())
             {
                 break;
+            }
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            match self.drive_next_selected_signal_fold(pid, &resident_pid) {
+                SelectedSignalFoldService::Absent => {}
+                SelectedSignalFoldService::Retry => break,
+                SelectedSignalFoldService::Progressed => {
+                    progressed = true;
+                    continue;
+                }
+                SelectedSignalFoldService::Exited => {
+                    progressed = true;
+                    break;
+                }
             }
             let signal = self
                 .with_resident_mut(pid, dreamvm_process::Process::next_signal)
@@ -34142,6 +39243,7 @@ impl ProcessKernel {
             let Some(signal) = signal else { break };
             progressed = true;
             match signal {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 Signal::Down {
                     ref_id,
                     object,
@@ -34193,6 +39295,7 @@ impl ProcessKernel {
                         });
                     }
                 }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 Signal::Exit {
                     from,
                     reason,
@@ -34283,6 +39386,7 @@ impl ProcessKernel {
                         self.exit_process(&resident_pid, cascade_reason);
                     }
                 }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 Signal::PortExit { from, reason } => {
                     let reason_term = reason.term_clone(&self.atom_table);
                     let trapping = self
@@ -34305,6 +39409,24 @@ impl ProcessKernel {
                     } else if !reason.is_normal() {
                         self.exit_process(&resident_pid, reason);
                     }
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Signal::Exit {
+                    reason, link_exit, ..
+                } => {
+                    assert!(
+                        reason.is_kill() && !link_exit,
+                        "only direct kill bypasses the selected arrival-ordered fold"
+                    );
+                    self.exit_process(&resident_pid, reason);
+                    break;
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Signal::Down { .. }
+                | Signal::PortExit { .. }
+                | Signal::AliasMsg { .. }
+                | Signal::ResidentSignalFold { .. } => {
+                    unreachable!("selected term-bearing signals are retained by the owner fold")
                 }
                 Signal::Monitor {
                     ref_id,
@@ -34521,6 +39643,7 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
     ) -> SelectedSystemTaskService {
+        let gc_accounting = Arc::clone(&self.gc_accounting);
         let Ok((state, residents, mut absence)) = self.split_resident_gc_owner(pid) else {
             return SelectedSystemTaskService::Retry;
         };
@@ -34636,9 +39759,13 @@ impl ProcessKernel {
                         kind,
                         |admission| {
                             let inventory = inventory.admit(admission)?;
-                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                            let (roots, zero_roots, post_collection) =
+                                inventory.into_process_region_collection_parts();
                             retained_zero_roots = Some(zero_roots);
-                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                roots,
+                                post_collection,
+                            ))
                         },
                     ) {
                         Ok(commit) => commit,
@@ -34671,7 +39798,7 @@ impl ProcessKernel {
             return SelectedSystemTaskService::Retry;
         };
         if let Some(stats) = stats {
-            self.gc_accounting.record(&stats);
+            gc_accounting.record(&stats);
         }
         let mut context = ResidentCallbackContext {
             state,
@@ -34823,7 +39950,7 @@ impl ProcessKernel {
                             term_lease,
                             vec![source],
                             import_plan,
-                            |atom| atom_table.intern(atom.as_str()),
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                             |admission| {
                                 let inventory = inventory.admit(admission).map_err(|_| ())?;
                                 let (roots, zero_roots) =
@@ -34929,7 +40056,7 @@ impl ProcessKernel {
                         term_lease,
                         build_plan,
                         pins,
-                        |atom| atom_table.intern(atom.as_str()),
+                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                         |admission| {
                             let inventory = inventory.admit(admission).map_err(|_| ())?;
                             let (roots, zero_roots) = inventory.into_process_region_install_parts();
@@ -35054,8 +40181,8 @@ impl ProcessKernel {
                         task.interp
                             .begin_resident_introspect_source(heap_scope.nil())
                             .map_err(|_| SelectedIntrospectTargetBuildFailure::Fatal)?;
-                        let x_extent = task.interp.x_regs.len();
-                        let y_extent = task.interp.y_stack.len();
+                        let (x_extent, y_extent) =
+                            task.interp.suspended_execution_root_extents();
                         let plan = RootCountPlan::running(
                             resident.process(),
                             &task.interp,
@@ -35083,7 +40210,7 @@ impl ProcessKernel {
                             term_lease,
                             vec![source],
                             import_plan,
-                            |atom| atom_table.intern(atom.as_str()),
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                             |admission| {
                                 let inventory = inventory.admit(admission).map_err(|_| ())?;
                                 let (roots, zero_roots) =
@@ -35170,8 +40297,7 @@ impl ProcessKernel {
                         pins.len(),
                     )
                     .map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
-                    let x_extent = task.interp.x_regs.len();
-                    let y_extent = task.interp.y_stack.len();
+                    let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                     let plan = RootCountPlan::running(
                         resident.process(),
                         &task.interp,
@@ -35199,7 +40325,7 @@ impl ProcessKernel {
                         term_lease,
                         build_plan,
                         pins,
-                        |atom| atom_table.intern(atom.as_str()),
+                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                         |admission| {
                             let inventory = inventory.admit(admission).map_err(|_| ())?;
                             let (roots, zero_roots) = inventory.into_process_region_install_parts();
@@ -35287,8 +40413,7 @@ impl ProcessKernel {
                 let (task, store, mut resident) = scope.into_parts();
                 let requested_mode = resident.process_mut().take_gc_request()?;
                 debug_assert_eq!(requested_mode, mode);
-                let x_extent = task.interp.x_regs.len();
-                let y_extent = task.interp.y_stack.len();
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan =
                     RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
                 let root_authorities = BeamResidentRootAuthorities {
@@ -35366,8 +40491,7 @@ impl ProcessKernel {
                 let (task, mut heap_scope, store, mut resident) = scope.into_parts();
                 let requested_mode = resident.process_mut().take_gc_request()?;
                 debug_assert_eq!(requested_mode, mode);
-                let x_extent = task.interp.x_regs.len();
-                let y_extent = task.interp.y_stack.len();
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan =
                     RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
                 let root_authorities = BeamResidentRootAuthorities {
@@ -35398,9 +40522,13 @@ impl ProcessKernel {
                     kind,
                     |admission| {
                         let inventory = inventory.admit(admission)?;
-                        let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                        let (roots, zero_roots, post_collection) =
+                            inventory.into_process_region_collection_parts();
                         retained_zero_roots = Some(zero_roots);
-                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                            roots,
+                            post_collection,
+                        ))
                     },
                 ) {
                     Ok(commit) => commit,
@@ -35466,8 +40594,7 @@ impl ProcessKernel {
                 let mut roots = Vec::new();
                 roots.try_reserve_exact(pending.len()).ok()?;
                 roots.extend(pending.iter().map(|request| request.request_id));
-                let x_extent = task.interp.x_regs.len();
-                let y_extent = task.interp.y_stack.len();
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan =
                     RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
                 let root_authorities = BeamResidentRootAuthorities {
@@ -35637,8 +40764,7 @@ impl ProcessKernel {
                 let mut roots = Vec::new();
                 roots.try_reserve_exact(pending.len()).ok()?;
                 roots.extend(pending.iter().map(|request| request.request_id));
-                let x_extent = task.interp.x_regs.len();
-                let y_extent = task.interp.y_stack.len();
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan =
                     RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
                 let root_authorities = BeamResidentRootAuthorities {
@@ -35905,18 +41031,405 @@ impl ProcessKernel {
         self.residents.beam_task_count()
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn activate_pending_beam(
         &mut self,
         pid: &DreamPid,
         task: Task<LatencyPolicy>,
         publish_external: impl FnOnce(&ProcessStatus),
     ) -> bool {
-        let activated = self
-            .residents
+        self.residents
             .activate_pending_beam(pid, task, publish_external)
-            .unwrap_or(false);
-        activated
+            .unwrap_or(false)
+    }
+
+    /// Import one exact selected MFA intent into its unpublished child heap,
+    /// seat its task, then publish the already-prepared external activation.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn activate_selected_pending_beam(
+        &mut self,
+        pid: &DreamPid,
+        expected_module: &AtomIndex,
+        expected_function: &AtomIndex,
+        expected_arity: usize,
+        module: Arc<dreamvm_code_server::ActivatedExecutionModule>,
+        entry_ip: usize,
+        plan: PreparedTermBuildPlan,
+        publish_external: impl FnOnce(&ProcessStatus),
+    ) -> SelectedPendingBeamActivation {
+        use dreamvm_gc::{
+            ProcessRecoverableOwnedTermInstallFailure,
+            ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure,
+        };
+
+        let (state, residents, absence) = match self.split_resident_gc_owner(pid) {
+            Ok(parts) => parts,
+            Err(_) => return SelectedPendingBeamActivation::Stale,
+        };
+        let term_lease = state.term_domain_lease();
+        let state_roots = state.gc_root_authorities();
+        let atom_table = state.arc_atom_table();
+        let Some(mut lease) = residents.lease_pid(pid).ok().flatten() else {
+            return SelectedPendingBeamActivation::Stale;
+        };
+        if lease.execution_kind() != ResidentExecutionKind::PendingSpawn {
+            let _ = lease.restore_origin();
+            return SelectedPendingBeamActivation::Stale;
+        }
+        let mut claim = lease
+            .claim_pending_beam_intent()
+            .expect("an exact pending-spawn lease claims its current FIFO front");
+        let intent = claim.take_intent();
+        let dreamvm_process::SpawnIntent::Mfa {
+            module: intent_module,
+            function: intent_function,
+            args,
+        } = intent
+        else {
+            claim.restore_intent(intent);
+            drop(claim);
+            let _ = lease.restore_origin();
+            return SelectedPendingBeamActivation::Stale;
+        };
+        if &intent_module != expected_module
+            || &intent_function != expected_function
+            || args.len() != expected_arity
+        {
+            claim.restore_intent(dreamvm_process::SpawnIntent::Mfa {
+                module: intent_module,
+                function: intent_function,
+                args,
+            });
+            drop(claim);
+            let _ = lease.restore_origin();
+            return SelectedPendingBeamActivation::Stale;
+        }
+        let restored_status = claim.process().status.clone();
+        if !matches!(
+            restored_status,
+            ProcessStatus::Created | ProcessStatus::Runnable | ProcessStatus::Suspended
+        ) || claim.process().spawn_intent.is_some()
+        {
+            claim.restore_intent(dreamvm_process::SpawnIntent::Mfa {
+                module: intent_module,
+                function: intent_function,
+                args,
+            });
+            drop(claim);
+            let _ = lease.restore_origin();
+            return SelectedPendingBeamActivation::Stale;
+        }
+
+        let mut owned = Some(args);
+        let mut plan = Some(plan);
+        let build = claim.with_heap_scope(|process, mut heap_scope, store| {
+            let Some(mut interp) =
+                dreamvm_interp::ProcessImpl::<crate::LatencyPolicy>::prepare_selected_spawn_in_term_scope(
+                    pid.clone(),
+                    &heap_scope,
+                    expected_arity,
+                )
+            else {
+                return SelectedPendingBeamBuild::Retry;
+            };
+            let root_plan = RootCountPlan::taskless(process);
+            let authorities = TasklessResidentRootAuthorities {
+                state: state_roots,
+                store,
+            };
+            let scope = RootScope::split_taskless(
+                process,
+                authorities,
+                TasklessNativeOwnerAuthority { absence },
+            );
+            let inventory = RunningRootInventory::new(scope, root_plan);
+            let mut retained_zero_roots = None;
+            let installer = heap_scope.prepare_guarded_owned_term_term_build(
+                &term_lease,
+                &mut owned,
+                &mut plan,
+                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                |admission| {
+                    let inventory = inventory.admit(admission)?;
+                    let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                    retained_zero_roots = Some(zero_roots);
+                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                },
+            );
+            let installer = match installer {
+                Ok(installer) => installer,
+                Err(
+                    PreparationFailure::Inventory(_)
+                    | PreparationFailure::RootScratchAllocationFailure,
+                ) => return SelectedPendingBeamBuild::Retry,
+                Err(PreparationFailure::TermDomain(_) | PreparationFailure::Build(_)) => {
+                    return SelectedPendingBeamBuild::Fatal;
+                }
+            };
+            let commit = match installer.install_recoverable() {
+                Ok(commit) => commit,
+                Err(ProcessRecoverableOwnedTermInstallFailure {
+                    owned: retry_owned,
+                    plan: retry_plan,
+                    failure: _,
+                }) => {
+                    owned = Some(retry_owned);
+                    plan = Some(retry_plan);
+                    return SelectedPendingBeamBuild::Retry;
+                }
+            };
+            let (built, _objects, _words, retirement_incident) = commit.into_parts();
+            let projection = interp
+                .with_selected_spawn_argument_slots(expected_arity, |slots| {
+                    heap_scope.unpack_built_tuple_into_slice(built, slots)
+                })
+                .expect("selected spawn register capacity was reserved before source transit");
+            drop(retained_zero_roots);
+            if projection.is_err() {
+                return SelectedPendingBeamBuild::Fatal;
+            }
+            interp.ip = entry_ip;
+            SelectedPendingBeamBuild::Ready {
+                interp,
+                retirement_incident,
+            }
+        });
+
+        match build {
+            SelectedPendingBeamBuild::Retry => {
+                let args = owned.expect("a retry retains every selected spawn argument");
+                drop(plan);
+                claim.restore_intent(dreamvm_process::SpawnIntent::Mfa {
+                    module: intent_module,
+                    function: intent_function,
+                    args,
+                });
+                drop(claim);
+                let _ = lease.restore_origin();
+                SelectedPendingBeamActivation::Retry
+            }
+            SelectedPendingBeamBuild::Fatal => {
+                drop(owned);
+                drop(plan);
+                claim.commit_taskless();
+                lease.finish_parked();
+                SelectedPendingBeamActivation::Fatal
+            }
+            SelectedPendingBeamBuild::Ready {
+                interp,
+                retirement_incident,
+            } => {
+                debug_assert!(owned.is_none());
+                debug_assert!(plan.is_none());
+                let arity = u32::try_from(expected_arity)
+                    .expect("a loaded BEAM arity fits the bytecode arity field");
+                if claim.process().initial_call.is_none() {
+                    claim.process_mut().initial_call =
+                        Some((intent_module, intent_function, arity));
+                }
+                claim.process_mut().status = if restored_status == ProcessStatus::Suspended {
+                    ProcessStatus::Suspended
+                } else {
+                    ProcessStatus::Runnable
+                };
+                let task = Task::new(pid.clone(), interp, module);
+                claim.commit(task);
+                publish_external(&lease.process().status);
+                if lease.process().status == ProcessStatus::Suspended {
+                    lease.finish_parked();
+                } else {
+                    let _ = lease.finish_queued(true);
+                }
+                SelectedPendingBeamActivation::Activated {
+                    retirement_incident,
+                }
+            }
+        }
+    }
+
+    /// Import one exact terminal spawn source and seal its OTP-shaped reason
+    /// before the taskless child enters ordinary owner-exit selection.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn build_selected_pending_beam_exit(
+        &mut self,
+        pid: &DreamPid,
+        expected: &crate::resident_store::PendingBeamIntentHeader,
+        plan: PreparedTermBuildPlan,
+    ) -> SelectedPendingBeamExit {
+        use dreamvm_gc::{
+            ProcessRecoverableOwnedTermInstallFailure,
+            ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure,
+        };
+
+        let expected_roots = match expected {
+            crate::resident_store::PendingBeamIntentHeader::Mfa { arity, .. } => *arity,
+            crate::resident_store::PendingBeamIntentHeader::BadArityFun
+            | crate::resident_store::PendingBeamIntentHeader::BadFunTuple => 1,
+        };
+        let mut source = Vec::new();
+        if source.try_reserve_exact(expected_roots).is_err() || source.capacity() != expected_roots
+        {
+            return SelectedPendingBeamExit::Retry;
+        }
+
+        let (state, residents, absence) = match self.split_resident_gc_owner(pid) {
+            Ok(parts) => parts,
+            Err(_) => return SelectedPendingBeamExit::Stale,
+        };
+        let term_lease = state.term_domain_lease();
+        let state_roots = state.gc_root_authorities();
+        let atom_table = state.arc_atom_table();
+        let Some(mut lease) = residents.lease_pid(pid).ok().flatten() else {
+            return SelectedPendingBeamExit::Stale;
+        };
+        if lease.execution_kind() != ResidentExecutionKind::PendingSpawn {
+            let _ = lease.restore_origin();
+            return SelectedPendingBeamExit::Stale;
+        }
+        let mut claim = lease
+            .claim_pending_beam_intent()
+            .expect("an exact pending-spawn lease claims its current FIFO front");
+        let intent = claim.take_intent();
+        let matches_expected = match (&intent, expected) {
+            (
+                dreamvm_process::SpawnIntent::Mfa {
+                    module,
+                    function,
+                    args,
+                },
+                crate::resident_store::PendingBeamIntentHeader::Mfa {
+                    module: expected_module,
+                    function: expected_function,
+                    arity,
+                },
+            ) => module == expected_module && function == expected_function && args.len() == *arity,
+            (
+                dreamvm_process::SpawnIntent::BadArityFun { .. },
+                crate::resident_store::PendingBeamIntentHeader::BadArityFun,
+            )
+            | (
+                dreamvm_process::SpawnIntent::BadFunTuple { .. },
+                crate::resident_store::PendingBeamIntentHeader::BadFunTuple,
+            ) => true,
+            _ => false,
+        };
+        if !matches_expected {
+            claim.restore_intent(intent);
+            drop(claim);
+            let _ = lease.restore_origin();
+            return SelectedPendingBeamExit::Stale;
+        }
+        match intent {
+            dreamvm_process::SpawnIntent::Mfa { args, .. } => source.extend(args),
+            dreamvm_process::SpawnIntent::BadArityFun { closure } => source.push(closure),
+            dreamvm_process::SpawnIntent::BadFunTuple { tuple } => source.push(tuple),
+        }
+        let mut owned = Some(source);
+        let mut plan = Some(plan);
+        let built = claim.with_heap_scope(|process, mut heap_scope, store| {
+            let root_plan = RootCountPlan::taskless(process);
+            let authorities = TasklessResidentRootAuthorities {
+                state: state_roots,
+                store,
+            };
+            let scope = RootScope::split_taskless(
+                process,
+                authorities,
+                TasklessNativeOwnerAuthority { absence },
+            );
+            let inventory = RunningRootInventory::new(scope, root_plan);
+            let mut retained_zero_roots = None;
+            let installer = heap_scope.prepare_guarded_owned_term_term_build(
+                &term_lease,
+                &mut owned,
+                &mut plan,
+                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                |admission| {
+                    let inventory = inventory.admit(admission)?;
+                    let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                    retained_zero_roots = Some(zero_roots);
+                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                },
+            );
+            let installer = match installer {
+                Ok(installer) => installer,
+                Err(
+                    PreparationFailure::Inventory(_)
+                    | PreparationFailure::RootScratchAllocationFailure,
+                ) => return Ok(None),
+                Err(PreparationFailure::TermDomain(_) | PreparationFailure::Build(_)) => {
+                    return Err(());
+                }
+            };
+            let commit = match installer.install_recoverable() {
+                Ok(commit) => commit,
+                Err(ProcessRecoverableOwnedTermInstallFailure {
+                    owned: retry_owned,
+                    plan: retry_plan,
+                    failure: _,
+                }) => {
+                    owned = Some(retry_owned);
+                    plan = Some(retry_plan);
+                    return Ok(None);
+                }
+            };
+            let (built, _objects, _words, retirement_incident) = commit.into_parts();
+            let reason = ExitReason::from_selected_spawn_build(&heap_scope, built);
+            drop(retained_zero_roots);
+            Ok(Some((reason, retirement_incident)))
+        });
+
+        match built {
+            Ok(None) => {
+                let source = owned.expect("a retry retains every selected terminal source");
+                drop(plan);
+                let restored = match expected {
+                    crate::resident_store::PendingBeamIntentHeader::Mfa {
+                        module,
+                        function,
+                        ..
+                    } => dreamvm_process::SpawnIntent::Mfa {
+                        module: module.clone(),
+                        function: function.clone(),
+                        args: source,
+                    },
+                    crate::resident_store::PendingBeamIntentHeader::BadArityFun => {
+                        let mut source = source.into_iter();
+                        let closure = source.next().expect("badarity retry retains its closure");
+                        debug_assert!(source.next().is_none());
+                        dreamvm_process::SpawnIntent::BadArityFun { closure }
+                    }
+                    crate::resident_store::PendingBeamIntentHeader::BadFunTuple => {
+                        let mut source = source.into_iter();
+                        let tuple = source.next().expect("badfun retry retains its tuple");
+                        debug_assert!(source.next().is_none());
+                        dreamvm_process::SpawnIntent::BadFunTuple { tuple }
+                    }
+                };
+                claim.restore_intent(restored);
+                drop(claim);
+                let _ = lease.restore_origin();
+                SelectedPendingBeamExit::Retry
+            }
+            Err(()) => {
+                drop(owned);
+                drop(plan);
+                claim.commit_taskless();
+                lease.finish_parked();
+                SelectedPendingBeamExit::Fatal
+            }
+            Ok(Some((reason, retirement_incident))) => {
+                debug_assert!(owned.is_none());
+                debug_assert!(plan.is_none());
+                claim.commit_taskless();
+                lease.finish_parked();
+                SelectedPendingBeamExit::Ready {
+                    reason,
+                    retirement_incident,
+                }
+            }
+        }
     }
 
     /// The exact resident PID this owner holds for `pid`, if it holds one.
@@ -35933,7 +41446,7 @@ impl ProcessKernel {
     }
 
     /// Clone the entry intent retained by one exact pending BEAM resident.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn pending_beam_intent(
         &self,
         pid: &DreamPid,
@@ -36154,9 +41667,7 @@ impl ProcessKernel {
         sender: &DreamPid,
         dist_port: &dreamvm_term::Port,
     ) -> Result<(), ()> {
-        self.with_resident_owner(|owner| {
-            owner.settle_selected_dist_port_suspend(sender, dist_port)
-        })
+        self.with_resident_owner(|owner| owner.settle_selected_dist_port_suspend(sender, dist_port))
     }
 
     /// Snapshot this scheduler's exact busy-dist resume cohort.
@@ -36165,9 +41676,7 @@ impl ProcessKernel {
         &mut self,
         dist_port: &dreamvm_term::Port,
     ) -> Result<Vec<DreamPid>, ()> {
-        self.with_resident_owner(|owner| {
-            owner.try_snapshot_selected_dist_port_parked(dist_port)
-        })
+        self.with_resident_owner(|owner| owner.try_snapshot_selected_dist_port_parked(dist_port))
     }
 
     /// Settle one sender retained by the selected busy-dist resume cursor.
@@ -36231,9 +41740,27 @@ impl ProcessKernel {
     }
 
     /// Drain the published spawn-intent candidates.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn pids_with_spawn_intents(&mut self) -> Vec<DreamPid> {
         self.with_resident_owner(|owner| ResidentOwner::pids_with_spawn_intents(owner))
+    }
+
+    /// Observe the exact selected spawn FIFO front without moving its owned
+    /// operand roles.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn pending_beam_intent_front(
+        &self,
+    ) -> Option<(DreamPid, crate::resident_store::PendingBeamIntentHeader)> {
+        self.residents.pending_beam_intent_front()
+    }
+
+    /// Hand the exact selected spawn FIFO front to the asynchronous module
+    /// loader while the resident retains its move-only intent.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn defer_pending_beam_intent_front(&mut self, pid: &DreamPid) -> bool {
+        self.residents
+            .defer_pending_beam_intent_front(pid)
+            .unwrap_or(false)
     }
 
     /// Re-publish one pending child after an asynchronous module-load terminal.
@@ -36567,6 +42094,7 @@ impl ProcessKernel {
         let fibers = &mut self.fibers;
         let resource_owners = &self.resource_owner_registry;
         let vm_registries = self.vm_registries.as_deref();
+        let persistent_term_table = self.persistent_term_table.as_deref();
         let mut terminal = None;
         let driven = lease.with_active_beam(|scope| {
             let (task, mut heap_scope, store_roots, resident) = scope.into_parts();
@@ -36586,6 +42114,7 @@ impl ProcessKernel {
                 fibers,
                 resource_owners,
                 vm_registries,
+                persistent_term_table,
                 terminal: &mut terminal,
             };
             resident.drive_selected_fiber_receive(task, &mut heap_scope, now_ms)
@@ -36743,6 +42272,7 @@ impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn resident_snapshot(&self) -> Vec<dreamvm_process::ProcessSnapshot> {
         let mut snapshots = Vec::with_capacity(self.residents.resident_count());
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.residents.visit_residents(|process| {
             let state = match &process.status {
                 ProcessStatus::Created => "Created",
@@ -36778,6 +42308,43 @@ impl ProcessKernel {
                 stack_heap_words: (process.heap.young_len() + process.heap.old_len()) as u64,
             });
         });
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.residents
+            .visit_residents_with_heap_observation(|process, heap| {
+                let state = match &process.status {
+                    ProcessStatus::Created => "Created",
+                    ProcessStatus::Runnable => "Runnable",
+                    ProcessStatus::Running => "Running",
+                    ProcessStatus::Waiting => "Waiting",
+                    ProcessStatus::TrapWaiting => "TrapWaiting",
+                    ProcessStatus::Hibernated => "Hibernated",
+                    ProcessStatus::Suspended => "Suspended",
+                    ProcessStatus::Exiting(_) => "Exiting",
+                    ProcessStatus::Exited => "Exited",
+                };
+                snapshots.push(dreamvm_process::ProcessSnapshot {
+                    pid: process.pid.to_string(),
+                    registered_name: self
+                        .state
+                        .registered_name(&process.pid)
+                        .map(|name| name.as_str().to_owned()),
+                    state: state.to_owned(),
+                    message_queue_len: process.inbox.message_len() as u64,
+                    spawned_as: process
+                        .initial_call
+                        .as_ref()
+                        .map(|(module, function, arity)| {
+                            format!(
+                                "{}:{}/{}",
+                                module.atom().as_str(),
+                                function.atom().as_str(),
+                                arity
+                            )
+                        }),
+                    reductions: process.reductions,
+                    stack_heap_words: heap.map_or(0, |heap| heap.live_words as u64),
+                });
+            });
         snapshots
     }
 
@@ -37071,7 +42638,25 @@ impl ProcessKernel {
             return Ok(None);
         };
         let driven = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            lease.with_exact_resident(|resident| {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let driven = lease.with_exact_resident(|resident, mut heap_scope| {
+                let term_context = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
+                let mut context = ResidentCallbackContext {
+                    state: &mut self.state,
+                    residents: ResidentAccess::Current(resident),
+                    current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                };
+                let value = ResidentOps::with_callbacks_with_current_heap(
+                    &mut context,
+                    &ResidentCallbackContext::CALLBACKS,
+                    CurrentResident::new(pid, &current_key),
+                    &term_context,
+                    run,
+                );
+                (value, context.current_disposition.get())
+            });
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            let driven = lease.with_exact_resident(|resident| {
                 let mut context = ResidentCallbackContext {
                     state: &mut self.state,
                     residents: ResidentAccess::Current(resident),
@@ -37084,7 +42669,8 @@ impl ProcessKernel {
                     run,
                 );
                 (value, context.current_disposition.get())
-            })
+            });
+            driven
         }));
         let (value, disposition) = match driven {
             Ok(value) => value,
@@ -37286,11 +42872,19 @@ impl ProcessKernel {
         let mut process_count = 0usize;
         let mut total_heap_words = 0usize;
         let mut total_message_queue_len = 0usize;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.residents.visit_residents(|process| {
             process_count += 1;
             total_heap_words += process.heap.young_len() + process.heap.old_len();
             total_message_queue_len += process.inbox.message_len();
         });
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.residents
+            .visit_residents_with_heap_observation(|process, heap| {
+                process_count += 1;
+                total_heap_words += heap.map_or(0, |heap| heap.live_words);
+                total_message_queue_len += process.inbox.message_len();
+            });
         dreamvm_bif_traits::MemoryStats {
             process_count,
             total_heap_words,
@@ -37313,7 +42907,19 @@ impl ProcessKernel {
         if self.contains_resident(&target) {
             return false;
         }
-        self.state.try_route_nonresident_cross_sched(signal)
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        return self.state.try_route_nonresident_cross_sched(signal);
+
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let Some(home) = self.state.coordination_owner_home(&target) else {
+                return false;
+            };
+            if self.state.cross_sched_home() == Some(home) {
+                return false;
+            }
+            self.state.route_control_to_home(home, signal)
+        }
     }
 
     /// Drive installed Rust hosts and report each host's work to `observe`.
@@ -38546,7 +44152,10 @@ impl Default for ProcessKernel {
 #[cfg(test)]
 mod tests {
     use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, normal_result_term};
-    use dreamvm_messaging::{ProcessEffectError, Request};
+    use dreamvm_messaging::ProcessEffectError;
+    #[cfg(not(feature = "beam"))]
+    use dreamvm_messaging::Request;
+    #[cfg(not(feature = "beam"))]
     use dreamvm_nif::{Decode, Encode};
     use dreamvm_node_substrate::{ProcessEffectAck, ResidentHostOp};
     use dreamvm_process::SpawnOpts;
@@ -38559,7 +44168,6 @@ mod tests {
     #[cfg(feature = "beam")]
     use dreamvm_interp::ProcessImpl as InterpreterProcess;
     #[cfg(feature = "beam")]
-
     fn claimed_kernel() -> ProcessKernel {
         let mut kernel = ProcessKernel::new();
         kernel
@@ -38875,12 +44483,7 @@ mod tests {
         let (target, source) = reply
             .into_unscoped_node_reply_source(29_i64)
             .expect("the unscoped reply retains one semantic source");
-        kernel.accept_selected_rust_host_reply_source(
-            pid.clone(),
-            directory,
-            target,
-            source,
-        );
+        kernel.accept_selected_rust_host_reply_source(pid.clone(), directory, target, source);
         assert!(kernel.selected_host_op_cutoff_active());
 
         // No VM registry authority makes destination preflight terminal. The
@@ -44196,14 +49799,17 @@ mod tests {
         assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
 
+    #[cfg(not(feature = "beam"))]
     #[derive(Encode)]
     #[term(tuple)]
     struct MultiPing(u32);
 
+    #[cfg(not(feature = "beam"))]
     #[derive(Decode, Encode)]
     #[term(tuple)]
     struct MultiPong(u32);
 
+    #[cfg(not(feature = "beam"))]
     impl Request for MultiPing {
         type Reply = MultiPong;
     }

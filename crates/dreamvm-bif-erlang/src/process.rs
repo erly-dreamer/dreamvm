@@ -48,9 +48,8 @@ use dreamvm_error::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
-    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
-    YieldingListCell, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
-    YieldingRootSeed,
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
+    YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
 // Cross-module `wants_process` shims (io / rand / trace / binary_to_term /
 // system_flag) are no longer imported here: the `#[bif]` macro now emits their
@@ -66,8 +65,8 @@ use dreamvm_process::{
 use dreamvm_process::{NodeTypeOpt, ProcessPriority, SpawnOpts};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::{
-    ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedIntrospectRequest,
-    SelectedProcessBifFn, SelectedProcessBifRegistration, SelectedDistSpawnTicketProducer,
+    ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedDistSpawnTicketProducer,
+    SelectedIntrospectRequest, SelectedProcessBifFn, SelectedProcessBifRegistration,
 };
 #[cfg(test)]
 use dreamvm_process::{ProcessTable, Signal};
@@ -8084,9 +8083,8 @@ fn bif_erts_internal_dist_spawn_request_4_selected<'call>(
             return call
                 .return_atom(args, Atom::known("badarg"))
                 .unwrap_or_else(|_| {
-                    call.raise(ExceptionSpec::SystemLimit).expect(
-                        "a rejected dist-spawn badarg return leaves the terminal available",
-                    )
+                    call.raise(ExceptionSpec::SystemLimit)
+                        .expect("a rejected dist-spawn badarg return leaves the terminal available")
                 });
         }
         Ok(Err(_)) | Err(_) => {
@@ -8135,19 +8133,15 @@ fn bif_erts_internal_dist_spawn_request_4_selected<'call>(
                 .expect("a rejected spawn tag projection leaves the exception terminal available");
         }
     };
-    let admission = match process.select_dist_spawn_request(
-        target_node,
-        module,
-        function,
-        spawn_request_tag,
-    ) {
-        Ok(admission) => admission,
-        Err(()) => {
-            return call
-                .raise(ExceptionSpec::RustPanic)
-                .expect("a rejected dist-spawn effect leaves the exception terminal available");
-        }
-    };
+    let admission =
+        match process.select_dist_spawn_request(target_node, module, function, spawn_request_tag) {
+            Ok(admission) => admission,
+            Err(()) => {
+                return call.raise(ExceptionSpec::RustPanic).expect(
+                    "a rejected dist-spawn effect leaves the exception terminal available",
+                );
+            }
+        };
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(SelectedDistSpawnSeed::start(
         admission.producer,
         admission.request_ref,
@@ -8455,11 +8449,8 @@ impl SelectedDistSpawnContinuation {
             debug_assert!(roots.is_empty());
             let reference = builder.reference(request_ref)?;
             if return_tuple {
-                let monitor = builder.atom(Atom::known(if has_monitor {
-                    "true"
-                } else {
-                    "false"
-                }))?;
+                let monitor =
+                    builder.atom(Atom::known(if has_monitor { "true" } else { "false" }))?;
                 let result = builder.tuple(&[reference, monitor])?;
                 builder.select_result(result)
             } else {
@@ -8527,8 +8518,7 @@ impl YieldingBifContinuation for SelectedDistSpawnContinuation {
                                 continue;
                             }
                             YieldingListCell::Improper => {
-                                return self
-                                    .semantic_badarg(context, (work as u32).div_ceil(16));
+                                return self.semantic_badarg(context, (work as u32).div_ceil(16));
                             }
                             YieldingListCell::Cons { .. } => unreachable!(),
                         }
@@ -8656,16 +8646,8 @@ impl YieldingBifContinuation for SelectedDistSpawnContinuation {
                                         self.set_monitor_tag(context, value)?;
                                     } else if Self::atom_is(context, key, "alias")?
                                         && (Self::atom_is(context, value, "demonitor")?
-                                            || Self::atom_is(
-                                                context,
-                                                value,
-                                                "reply_demonitor",
-                                            )?
-                                            || Self::atom_is(
-                                                context,
-                                                value,
-                                                "explicit_unalias",
-                                            )?)
+                                            || Self::atom_is(context, value, "reply_demonitor")?
+                                            || Self::atom_is(context, value, "explicit_unalias")?)
                                     {
                                         context.release_root(value)?;
                                     } else {
@@ -8679,23 +8661,21 @@ impl YieldingBifContinuation for SelectedDistSpawnContinuation {
                         }
                     }
                 }
-                SelectedDistSpawnPhase::Reverse => {
-                    match context.pop_list_root(self.options)? {
-                        YieldingListCell::Cons { head } => {
-                            Self::prepend_root(context, self.wire_options, head)?;
-                            context.release_root(head)?;
-                            work += 1;
-                        }
-                        YieldingListCell::Nil => {
-                            context.release_root(self.options)?;
-                            context.release_root(self.reversed_options)?;
-                            self.phase = SelectedDistSpawnPhase::Finish;
-                        }
-                        YieldingListCell::Improper => {
-                            return Err(YieldingResumeFailure::BackendInvariant);
-                        }
+                SelectedDistSpawnPhase::Reverse => match context.pop_list_root(self.options)? {
+                    YieldingListCell::Cons { head } => {
+                        Self::prepend_root(context, self.wire_options, head)?;
+                        context.release_root(head)?;
+                        work += 1;
                     }
-                }
+                    YieldingListCell::Nil => {
+                        context.release_root(self.options)?;
+                        context.release_root(self.reversed_options)?;
+                        self.phase = SelectedDistSpawnPhase::Finish;
+                    }
+                    YieldingListCell::Improper => {
+                        return Err(YieldingResumeFailure::BackendInvariant);
+                    }
+                },
                 SelectedDistSpawnPhase::Finish => {
                     return self.finish(context, (work as u32).div_ceil(16));
                 }

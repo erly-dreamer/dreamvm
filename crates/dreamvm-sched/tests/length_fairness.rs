@@ -24,7 +24,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::ActivatedExecutionModule;
-use dreamvm_ir::{DreamModule, lower};
+use dreamvm_ir::lower;
 use dreamvm_process::{ExitReason, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::Term;

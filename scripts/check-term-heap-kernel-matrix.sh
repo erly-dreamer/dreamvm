@@ -186,6 +186,21 @@ cargo test -p dreamvm-sched --no-default-features \
     --features term-heap-kernel-migration --lib \
     root_inventory::tests::dynamic_native_roots_reject_before_enumeration_or_mutation \
     -- --exact
+# Exercise the real scheduler boundaries that exist only in the selected term
+# composition. The crate-level feature gate on the map-update oracle otherwise
+# makes an ordinary workspace test invocation report a misleading zero tests.
+require_and_run_exact_test \
+    selected_map_update_gc_oracle \
+    selected_map_update_flat_promotion_and_gc_match_pinned_otp \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_map_update_gc_oracle
+require_and_run_exact_test \
+    selected_get_map_elements_oracle \
+    selected_get_map_elements_matches_pinned_otp \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_get_map_elements_oracle
 cargo test -p dreamvm-gc --no-default-features \
     --features term-heap-kernel-migration --lib execution_word_proof
 cargo test -p dreamvm-gc --no-default-features \

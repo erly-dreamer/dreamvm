@@ -62,11 +62,13 @@ pub(crate) struct PendingSelectedInetControlQuiescence {
 }
 
 /// Phase gate for the live-registry drain that follows reader quiescence.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Default)]
 pub(crate) struct SelectedInetControlDeliveryBarrier {
     fresh_socket_drain_started: bool,
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedInetControlDeliveryBarrier {
     pub(crate) fn begin_ordinary_pass(&mut self, retained_suffix: bool) {
         if !retained_suffix {
@@ -91,7 +93,7 @@ impl SelectedInetControlDeliveryBarrier {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod selected_inet_control_barrier_tests {
     use super::SelectedInetControlDeliveryBarrier;
 

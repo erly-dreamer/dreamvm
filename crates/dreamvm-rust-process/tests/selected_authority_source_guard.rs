@@ -89,24 +89,64 @@ fn selected_spawn_publishes_only_after_native_candidate_preparation() {
 }
 
 #[test]
-fn process_terminal_retains_words_and_live_token_inside_the_process_layer() {
-    let inbox = workspace_source("crates/dreamvm-process/src/inbox.rs");
-    let terminal = between(
-        &inbox,
-        "pub(crate) fn try_take_current_resident_message<R, E>(",
-        "\n    /// Remove the current candidate message",
-    );
-    assert!(terminal.contains("let mut detached = detach(payload, live_label)?;"));
-    assert!(terminal.contains("let disposition = install(token, &mut detached);"));
-    assert!(
-        terminal
-            .find("detach(payload, live_label)?")
-            .expect("detach")
-            < terminal.find(".remove(index)").expect("remove")
-    );
-    assert!(!terminal.contains("-> ResidentInboxMsgToken"));
+fn process_terminal_retains_a_bounded_generation_until_ready() {
+    let process = workspace_source("crates/dreamvm-process/src/process.rs");
+    for required in [
+        "resident_native_mailbox_detach_generation: u64",
+        "resident_native_mailbox_detach: Option<(\n        crate::ResidentNativeMailboxDetachRequest,",
+        "pub fn prepare_resident_native_mailbox_detach_slot(",
+        "pub fn with_resident_native_mailbox_detach_mut<R>(",
+        "pub fn take_resident_native_mailbox_detach(",
+        "pub fn cancel_resident_native_mailbox_detach(",
+        "ProcessExecutionRootKind::ResidentNativeMailboxDetach",
+    ] {
+        assert!(
+            process.contains(required),
+            "missing bounded slot law: {required}"
+        );
+    }
 
     let resident_ops = workspace_source("crates/dreamvm-process/src/resident_ops.rs");
+    let terminal = between(
+        &resident_ops,
+        "fn take_native_mailbox_message_owned_from(",
+        "\n\nimpl<'a> ResidentOps<'a>",
+    );
+    for required in [
+        "start_owned_term_cohort_detach",
+        "install_resident_native_mailbox_detach",
+        "ResidentNativeMailboxTakeFailure::Pending",
+        "refresh_owned_term_cohort_detach_after_collection",
+        "advance_owned_term_cohort_detach",
+        "NeedCapacity",
+        "NeedResidentSemanticRoot",
+        "take_resident_native_mailbox_detach(request)",
+        "finish_owned_term_cohort_detach",
+        "commit_resident_receive_candidate(candidate)",
+    ] {
+        assert!(
+            terminal.contains(required),
+            "missing bounded terminal law: {required}"
+        );
+    }
+    let take = terminal
+        .find("take_resident_native_mailbox_detach(request)")
+        .expect("ready takes the exact generation");
+    let finish = terminal[take..]
+        .find("finish_owned_term_cohort_detach")
+        .map(|offset| take + offset)
+        .expect("ready finishes the retained cohort");
+    let commit = terminal[finish..]
+        .find("commit_resident_receive_candidate(candidate)")
+        .map(|offset| finish + offset)
+        .expect("ready commits the exact inbox candidate");
+    assert!(take < finish && finish < commit);
+    assert!(resident_ops.contains("retain_or_cancel_native_mailbox_detach_failure"));
+
+    let inbox = workspace_source("crates/dreamvm-process/src/inbox.rs");
+    assert!(!inbox.contains("try_take_current_resident_message"));
+    assert!(!inbox.contains("ResidentNativeReceiveTokenDisposition"));
+
     let public_terminal = between(
         &resident_ops,
         "pub fn take_native_mailbox_message_owned(",

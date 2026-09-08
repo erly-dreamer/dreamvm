@@ -128,8 +128,6 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     p
 }
 
-/// Atom-lowering adapter for the scheduler's own atom table.
-
 /// Outcome of driving the entry process to a terminal state.
 #[derive(Debug)]
 enum Outcome {

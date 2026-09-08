@@ -305,31 +305,30 @@ impl SelectedDistSpawnTicket {
             retirement_incident,
         } = self;
         let outcome = match state.try_borrow_mut() {
-            Ok(mut state) => match std::mem::replace(
-                &mut *state,
-                SelectedDistSpawnTicketState::Canceled,
-            ) {
-                SelectedDistSpawnTicketState::Ready(ready) => SelectedDistSpawnTicketOutcome::Ready(
-                    SelectedDistSpawnPublication {
-                        target_node,
-                        from,
-                        group_leader,
-                        module,
-                        function,
-                        request_ref,
-                        spawn_request_tag,
-                        ready,
-                    },
-                ),
-                SelectedDistSpawnTicketState::Canceled => {
-                    SelectedDistSpawnTicketOutcome::Canceled {
-                        retirement_incident: retirement_incident.get(),
+            Ok(mut state) => {
+                match std::mem::replace(&mut *state, SelectedDistSpawnTicketState::Canceled) {
+                    SelectedDistSpawnTicketState::Ready(ready) => {
+                        SelectedDistSpawnTicketOutcome::Ready(SelectedDistSpawnPublication {
+                            target_node,
+                            from,
+                            group_leader,
+                            module,
+                            function,
+                            request_ref,
+                            spawn_request_tag,
+                            ready,
+                        })
+                    }
+                    SelectedDistSpawnTicketState::Canceled => {
+                        SelectedDistSpawnTicketOutcome::Canceled {
+                            retirement_incident: retirement_incident.get(),
+                        }
+                    }
+                    SelectedDistSpawnTicketState::Parsing => {
+                        SelectedDistSpawnTicketOutcome::Pending
                     }
                 }
-                SelectedDistSpawnTicketState::Parsing => {
-                    SelectedDistSpawnTicketOutcome::Pending
-                }
-            },
+            }
             Err(_) => SelectedDistSpawnTicketOutcome::Pending,
         };
         outcome
@@ -419,6 +418,7 @@ impl ProcessBifIndex {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
 trait SelectedProcessBifResidents {
     fn local_node(&self) -> erly_symbols::Atom;
     fn current_pid(&self) -> Option<&Pid>;
@@ -427,6 +427,7 @@ trait SelectedProcessBifResidents {
     fn group_leader(&self, pid: &Pid) -> Option<Pid>;
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedProcessBifResidents for ResidentOps<'_> {
     fn local_node(&self) -> erly_symbols::Atom {
         ResidentOps::local_node(self)

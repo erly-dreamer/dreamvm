@@ -63,6 +63,17 @@
 //! invalidating table data, and keeps a later table mutation from changing an
 //! earlier read.
 //!
+//! Resident execution preserves the same rule with a stopped, root-inventoried
+//! transaction. Point lookup, element lookup, membership, key deletion, and
+//! `take/2` borrow a version-qualified route. Element lookup selects the field
+//! from each table-owned object without exposing the object owner, and retains
+//! the `lookup_element/4` default as a process root until the result commits.
+//! `take/2` retains the imported result list until its exact bucket removal
+//! commits, so retry cannot expose either half of the operation. Set and
+//! ordered-set insertion detach the tuple key and object before preparing an
+//! unpublished replacement. Publication is one generation-checked commit; an
+//! allocation refusal or stale generation cannot expose a partial update.
+//!
 //! # Main entry points
 //!
 //! - [`EtsRegistry`] owns the per-VM table directory: creation, lookup by id
@@ -90,14 +101,18 @@
 //! every other ETS operation; the registry's numeric [`TableId`] never crosses
 //! the BEAM boundary.
 //! Public table arguments accept a named-table atom or an ETS magic-reference
-//! tid. In particular, `ets:info/1,2` returns `undefined` for a missing name or
-//! stale ETS tid but raises `badarg` for ordinary references and other term
-//! shapes. Hash-backed `next`/`prev` navigation also requires its anchor to be
+//! tid. Ordinary `ets:info/1,2` items return `undefined` for a missing name or
+//! stale ETS tid but raise `badarg` for ordinary references and other term
+//! shapes. OTP dispatches the diagnostic `binary` item before that ordinary
+//! lookup, so `ets:info(Missing, binary)` raises `badarg`. Hash-backed
+//! `next`/`prev` navigation also requires its anchor to be
 //! present; ordered tables accept a missing anchor and search by term order.
 //! `ets:info(T, stats)` returns the OTP eight-field hash-statistics shape using
 //! DREAM's open-addressed backend geometry, while ordered tables return
-//! `false`. `ets:info(T, binary)` walks table-owned terms and describes every
-//! retained large binary root, including shared sub-binary allocations.
+//! `false`. `ets:info(T, binary)` freezes one table publication, walks its
+//! table-owned terms in bounded slices, and describes every retained large
+//! binary occurrence, including repeated aliases of one shared sub-binary
+//! allocation. Inline binaries do not have a refcounted owner and are omitted.
 //! The exported internal protocol used by stdlib is native too:
 //! `internal_request_all/0` returns a fresh ref and queues the scheduler-count
 //! `{Ref, Tables}` replies, while `internal_delete_all/2` and
@@ -126,6 +141,12 @@ mod ordered_tree;
 mod owner_exit;
 mod registry;
 #[cfg(feature = "term-heap-kernel-migration")]
+mod selected_ordered_store;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod selected_registry;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod selected_store;
+#[cfg(feature = "term-heap-kernel-migration")]
 mod selected_trace_match;
 mod table;
 
@@ -146,6 +167,37 @@ pub use owner_exit::EtsOwnerExitHook;
 // `Tab2FileMeta` is `EtsRegistry::tab2file_meta`'s return type.
 pub use registry::{
     EtsRegistry, EtsTableSnapshot, Tab2FileMeta, TableId, parse_table_options, resume_ets_fold,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use selected_ordered_store::{
+    ResidentEtsOrderedCandidate, ResidentEtsOrderedCommitFailure, ResidentEtsOrderedCommitOutcome,
+    ResidentEtsOrderedMissingRoute, ResidentEtsOrderedMutationKind, ResidentEtsOrderedObjectCursor,
+    ResidentEtsOrderedPrepareFailure, ResidentEtsOrderedPreparedVersion,
+    ResidentEtsOrderedQueryRoute, ResidentEtsOrderedQueryStep, ResidentEtsOrderedRejection,
+    ResidentEtsOrderedRouteFailure, ResidentEtsOrderedSelectedRoute,
+    ResidentEtsOrderedSnapshotCursor, ResidentEtsOrderedStoreVersion, ResidentEtsOrderedTable,
+    ResidentEtsOrderedTableMutation, ResidentEtsOrderedTablePrepareFailure,
+    ResidentEtsOrderedTableQueryStep, ResidentEtsOrderedTableRouteFailure,
+    ResidentEtsOrderedTableSnapshot,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use selected_registry::{
+    ResidentEtsBinaryInfoCursor, ResidentEtsBinaryInfoProgress, ResidentEtsBinaryInfoRejection,
+    ResidentEtsCreateCommitFailure, ResidentEtsCreateFailure, ResidentEtsCreateOptions,
+    ResidentEtsCreatePreparationFailure, ResidentEtsCreateRequest, ResidentEtsDeleteFailure,
+    ResidentEtsDeleteReceipt, ResidentEtsDirectorySnapshot, ResidentEtsDirectorySnapshotFailure,
+    ResidentEtsInfoItem, ResidentEtsInfoSnapshot, ResidentEtsInfoStatistics, ResidentEtsInfoValue,
+    ResidentEtsPreparedCreate, ResidentEtsPublicHandle, ResidentEtsRegistry, ResidentEtsTable,
+    ResidentEtsTableLookup, ResidentEtsTid, ResidentEtsTidClass,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use selected_store::{
+    ResidentEtsHashCommitFailure, ResidentEtsHashCommitOutcome, ResidentEtsHashMutationKind,
+    ResidentEtsHashPreparedTableMutation, ResidentEtsHashTable, ResidentEtsHashTablePrepareFailure,
+    ResidentEtsHashTableQueryRoute, ResidentEtsHashTableRemovalFailure,
+    ResidentEtsHashTableSelectedRoute, ResidentEtsHashTableSnapshot, ResidentEtsSetCommitFailure,
+    ResidentEtsSetCommitOutcome, ResidentEtsSetCommitRejection, ResidentEtsSetMutationKind,
+    ResidentEtsSetPreparedMutation, ResidentEtsSetTable, ResidentEtsSetTableSnapshot,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use selected_trace_match::{

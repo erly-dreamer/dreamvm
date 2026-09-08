@@ -294,7 +294,9 @@ pub use process::{MailboxAwaitResolution, MailboxAwaitState, MsgToken, SeqTraceT
 #[doc(hidden)]
 pub use process::{
     ProcessAdmission, ProcessExecutionRootCounts, ProcessExecutionRootKind,
-    ProcessSelectedExecutionRootCensus, SelectedProcessInfoSnapshot, SelectedProcessInfoStatus,
+    ProcessSelectedExecutionRootCensus, ResidentSignalFoldAdmission, ResidentSignalFoldMessagePlan,
+    ResidentSignalFoldReason, ResidentSignalFoldRequest, ResidentSignalFoldSnapshot,
+    SelectedProcessInfoSnapshot, SelectedProcessInfoStatus,
 };
 #[doc(hidden)]
 pub use process::{ProcessHeapObservation, ProcessRareState};
@@ -306,11 +308,11 @@ pub use process::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use process_bif::{
-    ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedIntrospectRequest,
-    SelectedDistSpawnAdmission, SelectedDistSpawnOwnedRoles, SelectedDistSpawnPublication,
-    SelectedDistSpawnReady, SelectedDistSpawnTicket, SelectedDistSpawnTicketOutcome,
-    SelectedDistSpawnTicketProducer,
-    SelectedProcessBifEffect, SelectedProcessBifFn, SelectedProcessBifRegistration,
+    ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedDistSpawnAdmission,
+    SelectedDistSpawnOwnedRoles, SelectedDistSpawnPublication, SelectedDistSpawnReady,
+    SelectedDistSpawnTicket, SelectedDistSpawnTicketOutcome, SelectedDistSpawnTicketProducer,
+    SelectedIntrospectRequest, SelectedProcessBifEffect, SelectedProcessBifFn,
+    SelectedProcessBifRegistration,
 };
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 
@@ -345,17 +347,15 @@ pub use resident_ops::ProcessTermContext;
 pub use resident_ops::ResidentInfoSnapshot;
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
+pub use resident_ops::ResidentWritableAppendFailure;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
 pub use resident_ops::SelectedInternalSystemTaskAdmission;
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use resident_ops::SelectedIntrospectSignalAdmission;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use resident_ops::{AliasReceiveSnapshot, ResidentExitSignalOutcome};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[doc(hidden)]
-pub use resident_ops::{
-    NativeSpawnAuthority, NativeSpawnerCallback as ResidentNativeSpawnerCallback,
-};
 pub use resident_ops::{
     AtomTable as ResidentAtomTableCallback, CurrentResident,
     ExportLookupCallback as ResidentExportLookupCallback,
@@ -368,6 +368,11 @@ pub use resident_ops::{
     VisitProcessByKeyMut as ResidentVisitProcessByKeyMut,
     VisitProcessMut as ResidentVisitProcessMut,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[doc(hidden)]
+pub use resident_ops::{
+    NativeSpawnAuthority, NativeSpawnerCallback as ResidentNativeSpawnerCallback,
+};
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use resident_ops::{
@@ -375,14 +380,18 @@ pub use resident_ops::{
     ResidentFiberReceiveMatchKind, ResidentFiberReceivePreparation,
     ResidentFiberReceivePreparationFailure, ResidentFiberReceiveSelection,
     ResidentOwnedSendSourcePreparationFailure, ResidentReceiveRemovalPreparationFailure,
-    ResidentSendSourcePreparationFailure, ResidentSendSources,
+    ResidentSendSourceDetachProgress, ResidentSendSourceDetachRequest,
+    ResidentSendSourceDetachSession, ResidentSendSourcePreparationFailure, ResidentSendSources,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub use resident_ops::ResidentWritableAppendFailure;
+pub use resident_ops::{ResidentHibernate3ArgumentFailure, ResidentHibernate3ArgumentShape};
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub use resident_ops::{ResidentHibernate3ArgumentFailure, ResidentHibernate3ArgumentShape};
+pub use resident_ops::{
+    ResidentInetControlMailboxPreparation, ResidentInetControlMailboxPreparationFailure,
+    ResidentNativeMailboxDetachRequest, ResidentNativeMailboxDetachSession,
+};
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use resident_ops::{ResidentNativeMailboxTakeFailure, ResidentNativeMailboxTermScope};
@@ -453,12 +462,11 @@ pub use table::{
     PreparedSelectedChannelMonitorDown, PreparedSelectedDistDemonitorAdmission,
     PreparedSelectedDistLinkAdmission, PreparedSelectedDistMonitorAdmission,
     PreparedSelectedDistSpawnLateReply, PreparedSelectedDistSpawnReply,
-    PreparedSelectedDistUnlinkAdmission, SelectedDistSpawnReplyAdmission,
-    PreparedSelectedOwnerExit, SelectedExitTraceRequest,
-    SelectedFiberEvalFreshRootAuthority, SelectedFiberResolverFreshRootAuthority,
-    SelectedInboundAliasExitTarget,
-    SelectedMonitoredChannelAliasAdmissionFailure,
-    SelectedOwnerExitDetachRequest, SelectedOwnerExitDetachedTerms, SelectedOwnerExitPrepareError,
+    PreparedSelectedDistUnlinkAdmission, PreparedSelectedOwnerExit,
+    SelectedDistSpawnReplyAdmission, SelectedExitTraceRequest, SelectedFiberEvalFreshRootAuthority,
+    SelectedFiberResolverFreshRootAuthority, SelectedInboundAliasExitTarget,
+    SelectedMonitoredChannelAliasAdmissionFailure, SelectedOwnerExitDetachRequest,
+    SelectedOwnerExitDetachedTerms, SelectedOwnerExitPrepareError,
     SelectedOwnerExitReasonReplacementFailure, SelectedOwnerExitSupplementalRoles,
     SelectedRustHostAttachmentReason, SelectedRustHostCallbackReason, SelectedStartupCloseReason,
     commit_prepared_resident_port_exit, commit_prepared_resident_signal_delivery,

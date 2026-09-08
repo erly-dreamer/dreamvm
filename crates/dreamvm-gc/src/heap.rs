@@ -620,23 +620,26 @@ use dreamvm_term::{
     OwnedTermImportBatchPreparationRejection, OwnedTermInstallPreparationRejection,
     OwnedTermPublicationRejection, OwnedTermTermBuildPreparationRejection,
     PortableImmediateRejection, PreparedGetMapElementsSelectionBatch,
+    PreparedMapUpdateCandidateSemanticWorkspace, PreparedMapUpdateResidentSemanticRootNeed,
     PreparedModuleLiteralTermBuild, PreparedModuleLiteralValueBatch, PreparedOwnedTerm,
     PreparedOwnedTermCohort, PreparedOwnedTermImportBatch, PreparedOwnedTermTermBuild,
     PreparedTermBuild, PreparedTermBuildPlan, RegionRootLocus, RegionRootScanIdentity,
     RegionRootValidationRejection, RegionSetCollectionKind, RegionSetCollectionRejection,
     RegionSetDetachedMailboxCohort, RegionSetDetachedMessageCommit,
-    RegionSetDetachedTermDetachRejection, RegionSetFragmentDetachRejection,
-    RegionSetFragmentDetachReport, RegionSetFragmentInstallFailure, RegionSetFragmentInstallReport,
-    RegionSetFragmentInstallVHeapBase, RegionSetModuleLiteralTermBuildCommit,
-    RegionSetOwnedTermTermBuildCommit, RegionSetOwner, RegionSetOwnerBuildRejection,
-    RegionSetPersistentMapPairFailure, RegionSetPersistentMapSnapshotCheckpoint,
-    RegionSetPersistentMapSnapshotDirection, RegionSetPersistentMapSnapshotRole,
-    RegionSetPersistentMapSnapshotStep, RegionSetPinnedTerm, RegionSetPinnedTermBatchRejection,
-    RegionSetResidentListCell, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
-    RegionSetTermRef, RegionSetTermRefRejection, RegionSetWritableAppendMode,
-    RegionSetWritableAppendRejection, RegionSetWritableTailFinishRejection, SchedulerTermLease,
-    SealedUniqueFragment, TermBuildAtomResolver, TermBuildPlanPreparationRejection,
-    TermBuildRootMap, TermBuildRootMapRejection, TermDomainClockRejection,
+    RegionSetDetachedTermDetachRejection, RegionSetFragmentDetachCapacityNeed,
+    RegionSetFragmentDetachProgress, RegionSetFragmentDetachRejection,
+    RegionSetFragmentDetachReport, RegionSetFragmentDetachSession, RegionSetFragmentInstallFailure,
+    RegionSetFragmentInstallReport, RegionSetFragmentInstallVHeapBase,
+    RegionSetModuleLiteralTermBuildCommit, RegionSetOwnedTermTermBuildCommit, RegionSetOwner,
+    RegionSetOwnerBuildRejection, RegionSetPersistentMapPairFailure,
+    RegionSetPersistentMapSnapshotCheckpoint, RegionSetPersistentMapSnapshotDirection,
+    RegionSetPersistentMapSnapshotRole, RegionSetPersistentMapSnapshotStep, RegionSetPinnedTerm,
+    RegionSetPinnedTermBatchRejection, RegionSetResidentListCell, RegionSetTermBuildRejection,
+    RegionSetTermProjectionRejection, RegionSetTermRef, RegionSetTermRefRejection,
+    RegionSetWritableAppendMode, RegionSetWritableAppendRejection,
+    RegionSetWritableTailFinishRejection, SchedulerTermLease, SealedUniqueFragment,
+    TermBuildAtomResolver, TermBuildPlanPreparationRejection, TermBuildRootMap,
+    TermBuildRootMapRejection, TermDomainClockRejection,
 };
 
 /// Irreversible production RegionSet collection outcome.
@@ -944,6 +947,57 @@ pub enum ProcessOwnedTermCohortDetachFailure {
     Cohort(OwnedTermCohortRejection),
 }
 
+/// One bounded step of a process-owned cohort detach.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum ProcessOwnedTermCohortDetachProgress {
+    /// One charged semantic unit completed without publication.
+    Pending { work_charged: usize },
+    /// The unchanged lower continuation needs one exact capacity family.
+    NeedCapacity {
+        work_charged: usize,
+        need: RegionSetFragmentDetachCapacityNeed,
+    },
+    /// One rooted Hybrid descendant needs an inventoried placeholder or fill.
+    NeedResidentSemanticRoot {
+        work_charged: usize,
+        need: PreparedMapUpdateResidentSemanticRootNeed,
+        placeholder_prepared: bool,
+    },
+    /// A completed logical entry needs allocation-only retry.
+    NeedEntryAllocation { work_charged: usize },
+    /// Every logical compound root is ready for one final cohort publication.
+    Ready { work_charged: usize },
+}
+
+/// Move-only process owner for one bounded immutable cohort detach.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ProcessOwnedTermCohortDetachSession {
+    roles: Vec<ProcessOwnedTermCohortProjection>,
+    outputs: Vec<OwnedTerm>,
+    compound_count: usize,
+    detach: Option<RegionSetFragmentDetachSession>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessOwnedTermCohortDetachSession {
+    /// Visit every source root retained by the suspended lower transaction.
+    pub fn visit_roots_mut<'roots>(&'roots mut self, visit: impl FnMut(&'roots mut ExecutionWord)) {
+        if let Some(detach) = &mut self.detach {
+            detach.visit_roots_mut(visit);
+        }
+    }
+
+    /// Exact number of roots exposed by [`Self::visit_roots_mut`].
+    #[must_use]
+    pub fn root_count(&self) -> usize {
+        self.detach
+            .as_ref()
+            .map_or(0, RegionSetFragmentDetachSession::root_count)
+    }
+}
+
 /// Why one preallocated owner-exit fanout could not detach its source roles.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
@@ -1232,7 +1286,10 @@ impl ProcessTermScope<'_> {
         kind: RegionSetCollectionKind,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
-        ) -> Result<Rootset<'roots>, InventoryError>,
+        ) -> Result<
+            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
+            InventoryError,
+        >,
     ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
         self.heap
             .collect_with_region_root_inventory(lease, kind, build)
@@ -1349,6 +1406,586 @@ impl ProcessTermScope<'_> {
         )
     }
 
+    /// Start or resume one operand-local exact semantic hash.
+    #[doc(hidden)]
+    pub fn start_or_resume_lexical_semantic_hash(
+        &mut self,
+        workspace: &mut dreamvm_term::PreparedLexicalSemanticWorkspace,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        operand: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedLexicalSemanticWorkspaceProgress,
+        dreamvm_term::PreparedLexicalSemanticWorkspaceFailure,
+    > {
+        self.heap.region_set.start_or_resume_lexical_semantic_hash(
+            workspace,
+            capability,
+            operand,
+            work_budget,
+        )
+    }
+
+    /// Retain the payload-owner-free semantic plan for one current map update.
+    #[doc(hidden)]
+    pub fn prepare_map_update_semantic_plan_receipt(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    > {
+        self.heap
+            .region_set
+            .prepare_map_update_semantic_plan_receipt(lease, source, update_generation, source_role)
+    }
+
+    /// Classify one current resident map source.
+    #[doc(hidden)]
+    pub fn map_update_source_kind(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateSourceKind,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    > {
+        self.heap.region_set.map_update_source_kind(lease, source)
+    }
+
+    /// Return one current resident Flat map's exact pair count.
+    #[doc(hidden)]
+    pub fn map_update_flat_pair_count(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+    ) -> Result<usize, dreamvm_term::PreparedMapUpdateSemanticPlanRejection> {
+        self.heap
+            .region_set
+            .map_update_flat_pair_count(lease, source)
+    }
+
+    /// Prepare a Flat point-order key root under the current owner.
+    #[doc(hidden)]
+    pub fn prepare_map_update_flat_key_root_need(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        source_role: usize,
+        source: ExecutionWord,
+        pair: usize,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    > {
+        self.heap.region_set.prepare_map_update_flat_key_root_need(
+            lease,
+            update_generation,
+            source_role,
+            source,
+            pair,
+            workspace,
+        )
+    }
+
+    /// Count one exact overlay-first candidate route under this owner.
+    #[doc(hidden)]
+    pub fn map_update_candidate_count(
+        &mut self,
+        lease: &SchedulerTermLease,
+        receipt: &dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+    ) -> Result<usize, dreamvm_term::PreparedMapUpdateSemanticPlanRejection> {
+        self.heap.region_set.map_update_candidate_count(
+            lease,
+            receipt,
+            source,
+            update_generation,
+            source_role,
+            hash,
+        )
+    }
+
+    /// Report exact overlay and immutable-base route counts.
+    #[doc(hidden)]
+    pub fn map_update_candidate_route_report(
+        &mut self,
+        lease: &SchedulerTermLease,
+        receipt: &dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateRouteReport,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    > {
+        self.heap.region_set.map_update_candidate_route_report(
+            lease,
+            receipt,
+            source,
+            update_generation,
+            source_role,
+            hash,
+        )
+    }
+
+    /// Prepare one source-free current-overlay candidate-root need.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_map_update_resident_semantic_root_need(
+        &mut self,
+        lease: &SchedulerTermLease,
+        receipt: &dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+        candidate: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    > {
+        self.heap
+            .region_set
+            .prepare_map_update_resident_semantic_root_need(
+                lease,
+                receipt,
+                source,
+                update_generation,
+                source_role,
+                hash,
+                candidate,
+            )
+    }
+
+    /// Resume one bounded selected map-update collision comparison.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn start_or_resume_map_update_candidate_equality(
+        &mut self,
+        lease: &SchedulerTermLease,
+        receipt: &dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+        candidate: usize,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        resident_roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        incoming: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        incoming_role: Option<usize>,
+        resident_candidate: Option<ExecutionWord>,
+        resident_candidate_role: Option<usize>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.heap
+            .region_set
+            .start_or_resume_map_update_candidate_equality(
+                lease,
+                receipt,
+                source,
+                update_generation,
+                source_role,
+                hash,
+                candidate,
+                workspace,
+                Some(resident_roots),
+                capability,
+                incoming,
+                incoming_role,
+                resident_candidate,
+                resident_candidate_role,
+                work_budget,
+            )
+    }
+
+    /// Resume one bounded rooted map-update operand hash.
+    #[doc(hidden)]
+    pub fn start_or_resume_map_update_rooted_hash(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        root_role: usize,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.heap.region_set.start_or_resume_map_update_rooted_hash(
+            lease,
+            update_generation,
+            root_role,
+            roots,
+            workspace,
+            capability,
+            work_budget,
+        )
+    }
+
+    /// Resume one bounded pair over exact map-update operand loci.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn start_or_resume_map_update_semantic_pair(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        purpose: dreamvm_term::PreparedLexicalSemanticPurpose,
+        left: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        left_resident_role: Option<usize>,
+        left_activated_ordinal: Option<usize>,
+        right: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        right_resident_role: Option<usize>,
+        right_activated_ordinal: Option<usize>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.heap
+            .region_set
+            .start_or_resume_map_update_semantic_pair(
+                lease,
+                update_generation,
+                workspace,
+                roots,
+                capability,
+                purpose,
+                left,
+                left_resident_role,
+                left_activated_ordinal,
+                right,
+                right_resident_role,
+                right_activated_ordinal,
+                work_budget,
+            )
+    }
+
+    /// Advance one bounded process-resident map snapshot schedule.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn start_or_resume_resident_map_snapshot(
+        &mut self,
+        lease: &SchedulerTermLease,
+        snapshot_generation: u64,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        source_role: usize,
+        position: usize,
+        direction: dreamvm_term::RegionSetPersistentMapSnapshotDirection,
+        role: dreamvm_term::RegionSetPersistentMapSnapshotRole,
+        order: dreamvm_term::PreparedResidentMapSnapshotOrder,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedResidentMapSnapshotProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.heap.region_set.start_or_resume_resident_map_snapshot(
+            lease,
+            snapshot_generation,
+            workspace,
+            roots,
+            capability,
+            source_role,
+            position,
+            direction,
+            role,
+            order,
+            work_budget,
+        )
+    }
+
+    /// Reproject one completed rooted GetMapElements selection.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn finish_map_update_get_map_elements_selection(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        map: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        map_resident_role: Option<usize>,
+        map_activated_ordinal: Option<usize>,
+    ) -> Result<
+        dreamvm_term::PreparedGetMapElementsSelectionBatch,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.heap
+            .region_set
+            .finish_map_update_get_map_elements_selection(
+                lease,
+                update_generation,
+                workspace,
+                roots,
+                capability,
+                map,
+                map_resident_role,
+                map_activated_ordinal,
+            )
+    }
+
+    /// Resume one bounded activated map-update operand hash.
+    #[doc(hidden)]
+    pub fn start_or_resume_map_update_activated_hash(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        activated_ordinal: usize,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        operand: &dreamvm_term::ActivatedModuleLiteralTermRef<'_>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.heap
+            .region_set
+            .start_or_resume_map_update_activated_hash(
+                lease,
+                update_generation,
+                activated_ordinal,
+                workspace,
+                capability,
+                operand,
+                work_budget,
+            )
+    }
+
+    /// Resolve one logical resident map child into an inventoried placeholder.
+    ///
+    /// The scheduler supplies the complete running rootset plus exact global
+    /// source and target ordinals. The source word is copied only inside this
+    /// stopped owner scope, and the term crate can publish the resolved child
+    /// only into the staged target slot. Neither word escapes this call.
+    #[doc(hidden)]
+    pub fn fulfill_map_update_resident_semantic_root<'roots, Retained, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        source_role: usize,
+        need: &PreparedMapUpdateResidentSemanticRootNeed,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (Rootset<'roots>, Retained, usize, usize),
+            InventoryError,
+        >,
+    ) -> Result<Retained, ProcessRegionMapUpdateSemanticRootFailure<InventoryError>> {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionMapUpdateSemanticRootFailure::TermDomain)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let (mut roots, retained, source_ordinal, target_ordinal) =
+            build(&mut admission).map_err(ProcessRegionMapUpdateSemanticRootFailure::Inventory)?;
+        drop(admission);
+        if source_ordinal == target_ordinal {
+            return Err(ProcessRegionMapUpdateSemanticRootFailure::RootOrdinal);
+        }
+        let source = roots
+            .copied_word(source_ordinal)
+            .ok_or(ProcessRegionMapUpdateSemanticRootFailure::RootOrdinal)?;
+        let target = roots
+            .slot_mut(target_ordinal)
+            .ok_or(ProcessRegionMapUpdateSemanticRootFailure::RootOrdinal)?;
+        self.heap
+            .region_set
+            .fulfill_map_update_resident_semantic_root(
+                lease,
+                source,
+                update_generation,
+                source_role,
+                need,
+                target,
+            )
+            .map_err(ProcessRegionMapUpdateSemanticRootFailure::Resolve)?;
+        drop(roots);
+        Ok(retained)
+    }
+
+    /// Install one logical map-update point through the complete rootset.
+    ///
+    /// Category ordinals are translated by the scheduler inventory closure.
+    /// This facade copies the exact root words, prepares and consumes the
+    /// source-free term receipt inside one stopped scope, then publishes the
+    /// rewritten slots and absolute binary virtual-heap totals together.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn install_map_update_point<'roots, Retained, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        hash: u64,
+        route: dreamvm_term::PreparedMapUpdatePointRoute,
+        promotion: Option<dreamvm_term::PreparedMapUpdateFlatPromotion>,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (Rootset<'roots>, Retained, usize, usize, usize),
+            InventoryError,
+        >,
+    ) -> Result<
+        (Retained, ProcessRegionMapUpdatePointCommit),
+        ProcessRegionMapUpdatePointFailure<InventoryError>,
+    > {
+        let identity = match self.heap.region_set.root_scan_identity(lease) {
+            Ok(identity) => identity,
+            Err(rejection) => {
+                return Err(ProcessRegionMapUpdatePointFailure::TermDomain {
+                    rejection,
+                    promotion,
+                });
+            }
+        };
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let (mut roots, retained, current_map_ordinal, key_ordinal, value_ordinal) =
+            match build(&mut admission) {
+                Ok(parts) => parts,
+                Err(rejection) => {
+                    return Err(ProcessRegionMapUpdatePointFailure::Inventory {
+                        rejection,
+                        promotion,
+                    });
+                }
+            };
+        drop(admission);
+        if current_map_ordinal == key_ordinal || current_map_ordinal == value_ordinal {
+            return Err(ProcessRegionMapUpdatePointFailure::CommitInvariant { promotion });
+        }
+        let mut root_words = Vec::new();
+        if root_words.try_reserve_exact(roots.len()).is_err() {
+            return Err(
+                ProcessRegionMapUpdatePointFailure::RootScratchAllocationFailure { promotion },
+            );
+        }
+        root_words.extend(roots.iter().copied());
+        if root_words.capacity() != roots.len() {
+            return Err(
+                ProcessRegionMapUpdatePointFailure::RootScratchAllocationFailure { promotion },
+            );
+        }
+        if [current_map_ordinal, key_ordinal, value_ordinal]
+            .into_iter()
+            .any(|ordinal| ordinal >= root_words.len())
+        {
+            return Err(ProcessRegionMapUpdatePointFailure::CommitInvariant { promotion });
+        }
+        let current_map = root_words[current_map_ordinal];
+        let key = root_words[key_ordinal];
+        let value = root_words[value_ordinal];
+        let receipt = match self.heap.region_set.prepare_map_update_point_receipt(
+            lease,
+            update_generation,
+            current_map_ordinal,
+            current_map,
+            key_ordinal,
+            key,
+            value_ordinal,
+            value,
+            hash,
+            route,
+        ) {
+            Ok(receipt) => receipt,
+            Err(rejection) => {
+                return Err(ProcessRegionMapUpdatePointFailure::Prepare {
+                    rejection,
+                    promotion,
+                });
+            }
+        };
+        let commit = self
+            .heap
+            .region_set
+            .install_prepared_map_update_point_with_flat_promotion(
+                lease,
+                update_generation,
+                root_words.into_boxed_slice(),
+                receipt,
+                promotion,
+            )
+            .map_err(ProcessRegionMapUpdatePointFailure::Install)?;
+        let (rewritten_existing_roots, result_root_ordinal, changed, totals, retirement_incident) =
+            match commit {
+                dreamvm_term::RegionSetMapUpdatePointCommit::NoOp {
+                    rewritten_existing_roots,
+                    result_root_ordinal,
+                } => (
+                    rewritten_existing_roots,
+                    result_root_ordinal,
+                    false,
+                    None,
+                    false,
+                ),
+                dreamvm_term::RegionSetMapUpdatePointCommit::Changed {
+                    rewritten_existing_roots,
+                    result_root_ordinal,
+                    replacement_young_binary_words,
+                    replacement_old_binary_words,
+                    retirement_incident,
+                } => (
+                    rewritten_existing_roots,
+                    result_root_ordinal,
+                    true,
+                    Some((replacement_young_binary_words, replacement_old_binary_words)),
+                    retirement_incident,
+                ),
+            };
+        let returned_root_count = rewritten_existing_roots.len();
+        let admitted_root_count = roots.len();
+        if result_root_ordinal != current_map_ordinal || returned_root_count != admitted_root_count
+        {
+            return Err(ProcessRegionMapUpdatePointFailure::CommitInvariant { promotion: None });
+        }
+        for (slot, word) in roots
+            .slots_mut()
+            .zip(rewritten_existing_roots.iter().copied())
+        {
+            **slot = word;
+        }
+        if let Some((young, old)) = totals {
+            self.heap.bin_vheap = young;
+            self.heap.bin_old_vheap = old;
+        }
+        drop(roots);
+        Ok((
+            retained,
+            ProcessRegionMapUpdatePointCommit {
+                changed,
+                retirement_incident,
+            },
+        ))
+    }
+
     /// Complete one GetMapElements selection without retaining a pin across
     /// its yielding semantic slices.
     #[doc(hidden)]
@@ -1438,6 +2075,21 @@ impl ProcessTermScope<'_> {
             .project_owner_tuple_element_into(tuple, index, output_slot)
     }
 
+    /// Copy one resident fun's complete captured environment into pre-sized
+    /// caller-owned roots.
+    ///
+    /// A non-fun returns `Ok(false)`. Rejection and non-fun classification
+    /// leave every output slot unchanged.
+    pub fn project_fun_environment_into(
+        &mut self,
+        fun: ExecutionWord,
+        output_slots: &mut [ExecutionWord],
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.heap
+            .region_set
+            .project_owner_fun_environment_into(fun, output_slots)
+    }
+
     /// Copy named resident native-record fields into pre-reserved outputs.
     ///
     /// The owner validates the complete field cohort before changing any
@@ -1513,6 +2165,44 @@ impl ProcessTermScope<'_> {
             }
         }
         *output_slots = scratch;
+        Ok(())
+    }
+
+    /// Unpack one newly built tuple into a dynamic unpublished root suffix.
+    ///
+    /// The caller must keep the output suffix private until this method
+    /// succeeds. Shape and arity are validated before any slot changes. Once
+    /// validated, every indexed child is guaranteed by the sealed tuple
+    /// representation; a projection rejection is an invariant terminal, not
+    /// an allocation retry.
+    pub fn unpack_built_tuple_into_slice(
+        &mut self,
+        built: ProcessBuiltTerm,
+        output_slots: &mut [ExecutionWord],
+    ) -> Result<(), ProcessBuiltTupleProjectionRejection> {
+        let arity = self
+            .heap
+            .region_set
+            .with_owner_term_ref(built.word, |term| term.tuple_arity())
+            .map_err(ProcessBuiltTupleProjectionRejection::Source)?
+            .map_err(ProcessBuiltTupleProjectionRejection::Projection)?
+            .ok_or(ProcessBuiltTupleProjectionRejection::NotTuple)?;
+        if arity != output_slots.len() {
+            return Err(ProcessBuiltTupleProjectionRejection::Arity {
+                expected: output_slots.len(),
+                observed: arity,
+            });
+        }
+        for (index, slot) in output_slots.iter_mut().enumerate() {
+            if !self
+                .heap
+                .region_set
+                .project_owner_tuple_element_into(built.word, index, slot)
+                .map_err(ProcessBuiltTupleProjectionRejection::Projection)?
+            {
+                return Err(ProcessBuiltTupleProjectionRejection::NotTuple);
+            }
+        }
         Ok(())
     }
 
@@ -1667,6 +2357,266 @@ impl ProcessTermScope<'_> {
         }
         self.detach_owned_term(lease, child)
             .map_err(ProcessOwnedTupleElementDetachFailure::Detach)
+    }
+
+    /// Preadmit one exact ordered cohort for bounded immutable detachment.
+    #[doc(hidden)]
+    pub fn start_owned_term_cohort_detach(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+    ) -> Result<ProcessOwnedTermCohortDetachSession, ProcessOwnedTermCohortDetachFailure> {
+        if roots.is_empty() {
+            return Err(ProcessOwnedTermCohortDetachFailure::Empty);
+        }
+        let root_count = roots.len();
+        let mut roles = Vec::new();
+        roles
+            .try_reserve_exact(root_count)
+            .map_err(|_| ProcessOwnedTermCohortDetachFailure::Scratch)?;
+        let mut compound_roots = Vec::new();
+        compound_roots
+            .try_reserve_exact(root_count)
+            .map_err(|_| ProcessOwnedTermCohortDetachFailure::Scratch)?;
+        let outputs = OwnedTermCohort::reserve_exact_storage(root_count)
+            .map_err(ProcessOwnedTermCohortDetachFailure::Cohort)?;
+        for (index, root) in roots.iter().copied().enumerate() {
+            let projection = self
+                .heap
+                .region_set
+                .with_owner_term_ref(root, |term| {
+                    if let Some(value) = term.as_small() {
+                        return OwnedTerm::portable_small(value)
+                            .map(ProcessOwnedTermCohortProjection::Inline)
+                            .map_err(|rejection| {
+                                ProcessOwnedTermCohortDetachFailure::PortableImmediate {
+                                    index,
+                                    rejection,
+                                }
+                            });
+                    }
+                    if let Some(atom) = term.as_atom().map_err(|rejection| {
+                        ProcessOwnedTermCohortDetachFailure::Projection { index, rejection }
+                    })? {
+                        return Ok(ProcessOwnedTermCohortProjection::Inline(
+                            OwnedTerm::portable_atom(atom),
+                        ));
+                    }
+                    if term.is_nil() {
+                        return Ok(ProcessOwnedTermCohortProjection::Inline(
+                            OwnedTerm::portable_nil(),
+                        ));
+                    }
+                    Ok(ProcessOwnedTermCohortProjection::Compound)
+                })
+                .map_err(|rejection| ProcessOwnedTermCohortDetachFailure::Source {
+                    index,
+                    rejection,
+                })??;
+            if matches!(projection, ProcessOwnedTermCohortProjection::Compound) {
+                compound_roots.push(root);
+            }
+            roles.push(projection);
+        }
+        let compound_count = compound_roots.len();
+        let detach = if compound_roots.is_empty() {
+            None
+        } else {
+            Some(
+                self.heap
+                    .region_set
+                    .start_fragment_root_batch_detach(lease, &compound_roots)
+                    .map_err(ProcessOwnedTermCohortDetachFailure::Fragment)?,
+            )
+        };
+        Ok(ProcessOwnedTermCohortDetachSession {
+            roles,
+            outputs,
+            compound_count,
+            detach,
+        })
+    }
+
+    /// Advance at most one charged unit of a bounded cohort detach.
+    #[doc(hidden)]
+    pub fn advance_owned_term_cohort_detach(
+        &mut self,
+        lease: &SchedulerTermLease,
+        session: &mut ProcessOwnedTermCohortDetachSession,
+    ) -> Result<ProcessOwnedTermCohortDetachProgress, ProcessOwnedTermCohortDetachFailure> {
+        let Some(detach) = &mut session.detach else {
+            return Ok(ProcessOwnedTermCohortDetachProgress::Ready { work_charged: 0 });
+        };
+        self.heap
+            .region_set
+            .advance_fragment_root_batch_detach(lease, detach)
+            .map(|progress| match progress {
+                RegionSetFragmentDetachProgress::Pending { work_charged } => {
+                    ProcessOwnedTermCohortDetachProgress::Pending { work_charged }
+                }
+                RegionSetFragmentDetachProgress::NeedCapacity { work_charged, need } => {
+                    ProcessOwnedTermCohortDetachProgress::NeedCapacity { work_charged, need }
+                }
+                RegionSetFragmentDetachProgress::NeedResidentSemanticRoot {
+                    work_charged,
+                    need,
+                    placeholder_prepared,
+                } => ProcessOwnedTermCohortDetachProgress::NeedResidentSemanticRoot {
+                    work_charged,
+                    need,
+                    placeholder_prepared,
+                },
+                RegionSetFragmentDetachProgress::NeedEntryAllocation { work_charged } => {
+                    ProcessOwnedTermCohortDetachProgress::NeedEntryAllocation { work_charged }
+                }
+                RegionSetFragmentDetachProgress::Ready { work_charged } => {
+                    ProcessOwnedTermCohortDetachProgress::Ready { work_charged }
+                }
+            })
+            .map_err(ProcessOwnedTermCohortDetachFailure::Fragment)
+    }
+
+    /// Reserve the unchanged lower capacity Need without advancing it.
+    #[doc(hidden)]
+    pub fn reserve_owned_term_cohort_detach_capacity(
+        &mut self,
+        session: &mut ProcessOwnedTermCohortDetachSession,
+        need: RegionSetFragmentDetachCapacityNeed,
+    ) -> Result<(), ProcessOwnedTermCohortDetachFailure> {
+        let detach =
+            session
+                .detach
+                .as_mut()
+                .ok_or(ProcessOwnedTermCohortDetachFailure::Fragment(
+                    RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                ))?;
+        self.heap
+            .region_set
+            .try_reserve_fragment_root_batch_detach_capacity(detach, need)
+            .map_err(ProcessOwnedTermCohortDetachFailure::Fragment)
+    }
+
+    /// Add one nil placeholder for an unchanged resident semantic Need.
+    #[doc(hidden)]
+    pub fn prepare_owned_term_cohort_detach_semantic_root(
+        &mut self,
+        session: &mut ProcessOwnedTermCohortDetachSession,
+        need: &PreparedMapUpdateResidentSemanticRootNeed,
+    ) -> Result<(), ProcessOwnedTermCohortDetachFailure> {
+        let detach =
+            session
+                .detach
+                .as_mut()
+                .ok_or(ProcessOwnedTermCohortDetachFailure::Fragment(
+                    RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                ))?;
+        self.heap
+            .region_set
+            .prepare_fragment_root_batch_detach_semantic_root(detach, need)
+            .map_err(ProcessOwnedTermCohortDetachFailure::Fragment)
+    }
+
+    /// Fill and bind one already inventoried resident semantic placeholder.
+    #[doc(hidden)]
+    pub fn fulfill_owned_term_cohort_detach_semantic_root(
+        &mut self,
+        lease: &SchedulerTermLease,
+        session: &mut ProcessOwnedTermCohortDetachSession,
+        need: &PreparedMapUpdateResidentSemanticRootNeed,
+    ) -> Result<(), ProcessOwnedTermCohortDetachFailure> {
+        let detach =
+            session
+                .detach
+                .as_mut()
+                .ok_or(ProcessOwnedTermCohortDetachFailure::Fragment(
+                    RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                ))?;
+        self.heap
+            .region_set
+            .fulfill_fragment_root_batch_detach_semantic_root(lease, detach, need)
+            .map_err(ProcessOwnedTermCohortDetachFailure::Fragment)
+    }
+
+    /// Rebind every source-relative receipt after a complete collection.
+    #[doc(hidden)]
+    pub fn refresh_owned_term_cohort_detach_after_collection(
+        &mut self,
+        lease: &SchedulerTermLease,
+        session: &mut ProcessOwnedTermCohortDetachSession,
+    ) -> Result<usize, ProcessOwnedTermCohortDetachFailure> {
+        let Some(detach) = &mut session.detach else {
+            return Ok(0);
+        };
+        self.heap
+            .region_set
+            .refresh_fragment_root_batch_detach_after_collection(lease, detach)
+            .map_err(ProcessOwnedTermCohortDetachFailure::Fragment)
+    }
+
+    /// Consume one ready lower transaction into its exact ordered cohort.
+    #[doc(hidden)]
+    pub fn finish_owned_term_cohort_detach(
+        &mut self,
+        lease: &SchedulerTermLease,
+        session: ProcessOwnedTermCohortDetachSession,
+    ) -> Result<OwnedTermCohort, ProcessOwnedTermCohortDetachFailure> {
+        let ProcessOwnedTermCohortDetachSession {
+            roles,
+            mut outputs,
+            compound_count,
+            detach,
+        } = session;
+        let mut compounds = match detach {
+            None if compound_count == 0 => None,
+            None => {
+                return Err(ProcessOwnedTermCohortDetachFailure::RootCardinality {
+                    expected: compound_count,
+                    observed: 0,
+                });
+            }
+            Some(detach) => {
+                let detached = self
+                    .heap
+                    .region_set
+                    .finish_fragment_root_batch_detach(lease, detach)
+                    .map_err(ProcessOwnedTermCohortDetachFailure::Fragment)?;
+                let group = detached
+                    .fragment
+                    .into_owned_roots()
+                    .map_err(ProcessOwnedTermCohortDetachFailure::Publication)?;
+                let observed = group.len();
+                if observed != compound_count {
+                    return Err(ProcessOwnedTermCohortDetachFailure::RootCardinality {
+                        expected: compound_count,
+                        observed,
+                    });
+                }
+                Some(group.into_terms())
+            }
+        };
+        for role in roles {
+            outputs.push(match role {
+                ProcessOwnedTermCohortProjection::Inline(owned) => owned,
+                ProcessOwnedTermCohortProjection::Compound => compounds
+                    .as_mut()
+                    .and_then(Iterator::next)
+                    .ok_or(ProcessOwnedTermCohortDetachFailure::RootCardinality {
+                        expected: compound_count,
+                        observed: 0,
+                    })?,
+            });
+        }
+        if compounds
+            .as_mut()
+            .is_some_and(|terms| terms.next().is_some())
+        {
+            return Err(ProcessOwnedTermCohortDetachFailure::RootCardinality {
+                expected: compound_count,
+                observed: compound_count.saturating_add(1),
+            });
+        }
+        OwnedTermCohort::from_preallocated(outputs)
+            .map_err(ProcessOwnedTermCohortDetachFailure::Cohort)
     }
 
     /// Detach one ordered process-owned cohort into immutable ownership.
@@ -2576,18 +3526,14 @@ impl ProcessTermScope<'_> {
         self.heap.bin_old_vheap = commit.replacement_old_binary_words;
         self.heap.bin_old_vheap_sz = prior_bin_old_vheap_size;
         self.heap.min_bin_vheap_size = prior_min_bin_vheap_size;
+        *roots
+            .slot_mut(accumulator_root_ordinal)
+            .expect("a successful snapshot install validated its accumulator root") =
+            commit.exported_root;
         Ok(ProcessRegionPersistentMapSnapshotStep::Advanced {
-            commit: ProcessRegionTermBuildCommit {
-                built_result: ProcessBuiltTerm {
-                    word: commit.exported_root,
-                    _thread_bound: core::marker::PhantomData,
-                },
-                constructed_objects: commit.constructed_objects,
-                constructed_words: commit.constructed_words,
-                retirement_incident: commit.retirement_incident,
-            },
             next_checkpoint,
             has_more,
+            retirement_incident: commit.retirement_incident,
         })
     }
 
@@ -3225,6 +4171,354 @@ pub struct ProcessRegionRootAdmission<'scan> {
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
+/// One collection-only post-rewrite operation over verified root geometry.
+///
+/// The scheduler constructs this value from its sealed category ranges. It
+/// retains no root slot or RegionSet owner. The collector consumes it against
+/// the already rewritten word buffer before finalizing the pass accounting.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ProcessRegionPostCollection<'roots> {
+    map_update: Option<ProcessRegionMapUpdatePostCollection<'roots>>,
+    map_query: Option<ProcessRegionMapQueryPostCollection<'roots>>,
+    yielding_map_snapshots: Vec<ProcessRegionYieldingMapSnapshotPostCollection<'roots>>,
+    yielding_semantic_pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ProcessRegionMapUpdatePostCollection<'roots> {
+    update_generation: u64,
+    category_start: usize,
+    roots_len: usize,
+    semantic_roots_len: usize,
+    workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ProcessRegionMapQueryPostCollection<'roots> {
+    update_generation: u64,
+    category_start: usize,
+    roots_len: usize,
+    semantic_roots_len: usize,
+    workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+}
+
+/// One yielding snapshot workspace bound to exact `YieldingBif` category
+/// coordinates for allocation-free postcollection refresh.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ProcessRegionYieldingMapSnapshotPostCollection<'roots> {
+    snapshot_generation: u64,
+    source_category_ordinal: usize,
+    semantic_category_start: usize,
+    semantic_roots_len: usize,
+    workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+}
+
+/// One yielding semantic-pair workspace bound to `YieldingBif` coordinates.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ProcessRegionYieldingSemanticPairPostCollection<'roots> {
+    generation: u64,
+    left_category_ordinal: usize,
+    right_category_ordinal: usize,
+    semantic_category_start: usize,
+    semantic_roots_len: usize,
+    workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<'roots> ProcessRegionYieldingSemanticPairPostCollection<'roots> {
+    #[must_use]
+    pub fn new(
+        generation: u64,
+        left_category_ordinal: usize,
+        right_category_ordinal: usize,
+        semantic_category_start: usize,
+        semantic_roots_len: usize,
+        workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+    ) -> Self {
+        Self {
+            generation,
+            left_category_ordinal,
+            right_category_ordinal,
+            semantic_category_start,
+            semantic_roots_len,
+            workspace,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<'roots> ProcessRegionYieldingMapSnapshotPostCollection<'roots> {
+    #[must_use]
+    pub fn new(
+        snapshot_generation: u64,
+        source_category_ordinal: usize,
+        semantic_category_start: usize,
+        semantic_roots_len: usize,
+        workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+    ) -> Self {
+        Self {
+            snapshot_generation,
+            source_category_ordinal,
+            semantic_category_start,
+            semantic_roots_len,
+            workspace,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<'roots> ProcessRegionPostCollection<'roots> {
+    /// Construct an empty post-rewrite operation for a taskless or hibernate
+    /// inventory.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            map_update: None,
+            map_query: None,
+            yielding_map_snapshots: Vec::new(),
+            yielding_semantic_pair: None,
+        }
+    }
+
+    /// Bind one running map-update workspace to its verified category range.
+    #[must_use]
+    pub fn map_update(
+        update_generation: u64,
+        category_start: usize,
+        category_len: usize,
+        roots_len: usize,
+        semantic_roots_len: usize,
+        workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+    ) -> Self {
+        let expected = roots_len
+            .checked_add(semantic_roots_len)
+            .and_then(|count| count.checked_add(1))
+            .expect("map-update collection category length fits usize");
+        assert_eq!(
+            category_len, expected,
+            "map-update collection category matches holder root geometry"
+        );
+        Self {
+            map_update: Some(ProcessRegionMapUpdatePostCollection {
+                update_generation,
+                category_start,
+                roots_len,
+                semantic_roots_len,
+                workspace,
+            }),
+            map_query: None,
+            yielding_map_snapshots: Vec::new(),
+            yielding_semantic_pair: None,
+        }
+    }
+
+    /// Add one running resident map-query workspace to the collection hook.
+    #[must_use]
+    pub fn with_map_query(
+        mut self,
+        update_generation: u64,
+        category_start: usize,
+        category_len: usize,
+        roots_len: usize,
+        semantic_roots_len: usize,
+        workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+    ) -> Self {
+        let expected = roots_len
+            .checked_add(semantic_roots_len)
+            .expect("map-query collection category length fits usize");
+        assert_eq!(
+            category_len, expected,
+            "map-query collection category matches holder root geometry"
+        );
+        assert!(
+            self.map_query.is_none(),
+            "one process owns at most one resident map-query workspace"
+        );
+        self.map_query = Some(ProcessRegionMapQueryPostCollection {
+            update_generation,
+            category_start,
+            roots_len,
+            semantic_roots_len,
+            workspace,
+        });
+        self
+    }
+
+    /// Add every active yielding snapshot workspace under the verified
+    /// `YieldingBif` category geometry.
+    #[must_use]
+    pub fn with_yielding_map_snapshots(
+        mut self,
+        category_start: usize,
+        category_len: usize,
+        mut snapshots: Vec<ProcessRegionYieldingMapSnapshotPostCollection<'roots>>,
+    ) -> Self {
+        for snapshot in &mut snapshots {
+            assert!(
+                snapshot.source_category_ordinal < category_len,
+                "yielding snapshot source belongs to its category"
+            );
+            assert!(
+                snapshot
+                    .semantic_category_start
+                    .checked_add(snapshot.semantic_roots_len)
+                    .is_some_and(|end| end <= category_len),
+                "yielding snapshot semantic roots belong to its category"
+            );
+            snapshot.source_category_ordinal = category_start
+                .checked_add(snapshot.source_category_ordinal)
+                .expect("yielding snapshot source global ordinal fits usize");
+            snapshot.semantic_category_start = category_start
+                .checked_add(snapshot.semantic_category_start)
+                .expect("yielding snapshot semantic global ordinal fits usize");
+        }
+        assert!(
+            self.yielding_map_snapshots.is_empty(),
+            "yielding snapshot postcollection authority installs once"
+        );
+        self.yielding_map_snapshots = snapshots;
+        self
+    }
+
+    /// Add the active yielding semantic pair under verified category geometry.
+    #[must_use]
+    pub fn with_yielding_semantic_pair(
+        mut self,
+        category_start: usize,
+        category_len: usize,
+        mut pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
+    ) -> Self {
+        if let Some(pair) = pair.as_mut() {
+            assert!(pair.left_category_ordinal < category_len);
+            assert!(pair.right_category_ordinal < category_len);
+            assert!(
+                pair.semantic_category_start
+                    .checked_add(pair.semantic_roots_len)
+                    .is_some_and(|end| end <= category_len)
+            );
+            pair.left_category_ordinal = category_start
+                .checked_add(pair.left_category_ordinal)
+                .expect("yielding semantic left ordinal fits usize");
+            pair.right_category_ordinal = category_start
+                .checked_add(pair.right_category_ordinal)
+                .expect("yielding semantic right ordinal fits usize");
+            pair.semantic_category_start = category_start
+                .checked_add(pair.semantic_category_start)
+                .expect("yielding semantic root start fits usize");
+        }
+        assert!(self.yielding_semantic_pair.is_none());
+        self.yielding_semantic_pair = pair;
+        self
+    }
+
+    fn run(self, owner: &RegionSetOwner, lease: &SchedulerTermLease, rewritten: &[ExecutionWord]) {
+        if let Some(map_update) = self.map_update {
+            let category_len = map_update
+                .roots_len
+                .checked_add(map_update.semantic_roots_len)
+                .and_then(|count| count.checked_add(1))
+                .expect("map-update collection category length fits usize");
+            let category_end = map_update
+                .category_start
+                .checked_add(category_len)
+                .expect("map-update collection range end fits usize");
+            let category = rewritten
+                .get(map_update.category_start..category_end)
+                .expect("verified map-update category remains in rewritten roots");
+            let (roots, tail) = category.split_at(map_update.roots_len);
+            let (semantic_roots, result) = tail.split_at(map_update.semantic_roots_len);
+            assert_eq!(
+                result.len(),
+                1,
+                "map-update collection category retains one separate result slot"
+            );
+            owner
+                .refresh_map_update_candidate_semantics_after_collection(
+                    lease,
+                    map_update.update_generation,
+                    map_update.workspace,
+                    roots,
+                    semantic_roots,
+                )
+                .expect("postcollection map-update identity refresh is allocation-free");
+        }
+        if let Some(map_query) = self.map_query {
+            let category_len = map_query
+                .roots_len
+                .checked_add(map_query.semantic_roots_len)
+                .expect("map-query collection category length fits usize");
+            let category_end = map_query
+                .category_start
+                .checked_add(category_len)
+                .expect("map-query collection range end fits usize");
+            let category = rewritten
+                .get(map_query.category_start..category_end)
+                .expect("verified map-query category remains in rewritten roots");
+            let (roots, semantic_roots) = category.split_at(map_query.roots_len);
+            owner
+                .refresh_map_update_candidate_semantics_after_collection(
+                    lease,
+                    map_query.update_generation,
+                    map_query.workspace,
+                    roots,
+                    semantic_roots,
+                )
+                .expect("postcollection map-query identity refresh is allocation-free");
+        }
+        for snapshot in self.yielding_map_snapshots {
+            let source = rewritten
+                .get(snapshot.source_category_ordinal)
+                .copied()
+                .expect("verified yielding snapshot source remains in rewritten roots");
+            let semantic_end = snapshot
+                .semantic_category_start
+                .checked_add(snapshot.semantic_roots_len)
+                .expect("yielding snapshot semantic range fits usize");
+            let semantic_roots = rewritten
+                .get(snapshot.semantic_category_start..semantic_end)
+                .expect("verified yielding snapshot semantics remain in rewritten roots");
+            owner
+                .refresh_map_update_candidate_semantics_after_collection(
+                    lease,
+                    snapshot.snapshot_generation,
+                    snapshot.workspace,
+                    core::slice::from_ref(&source),
+                    semantic_roots,
+                )
+                .expect("postcollection yielding snapshot refresh is allocation-free");
+        }
+        if let Some(pair) = self.yielding_semantic_pair {
+            let left = rewritten
+                .get(pair.left_category_ordinal)
+                .copied()
+                .expect("verified yielding semantic left root remains rewritten");
+            let right = rewritten
+                .get(pair.right_category_ordinal)
+                .copied()
+                .expect("verified yielding semantic right root remains rewritten");
+            let semantic_end = pair
+                .semantic_category_start
+                .checked_add(pair.semantic_roots_len)
+                .expect("yielding semantic range fits usize");
+            let semantic_roots = rewritten
+                .get(pair.semantic_category_start..semantic_end)
+                .expect("verified yielding semantic roots remain rewritten");
+            owner
+                .refresh_map_update_candidate_semantics_after_collection(
+                    lease,
+                    pair.generation,
+                    pair.workspace,
+                    &[left, right],
+                    semantic_roots,
+                )
+                .expect("postcollection yielding semantic refresh is allocation-free");
+        }
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 #[allow(
     dead_code,
@@ -3427,6 +4721,62 @@ pub enum ProcessRegionPersistentMapPairFailure<InventoryError, ResolveError> {
     Install(RegionSetPersistentMapPairFailure<ResolveError>),
 }
 
+/// Failure before one dynamic map-semantic root joins its holder inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ProcessRegionMapUpdateSemanticRootFailure<InventoryError> {
+    /// The scheduler lease cannot operate on this process term domain.
+    TermDomain(TermDomainClockRejection),
+    /// The complete holder inventory could not be produced.
+    Inventory(InventoryError),
+    /// Source or placeholder ordinal lies outside the exact rootset.
+    RootOrdinal,
+    /// Current source, route, plan, or origin qualification changed.
+    Resolve(dreamvm_term::PreparedMapUpdateSemanticPlanRejection),
+}
+
+/// Failure before one logical map-update point joins the complete inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ProcessRegionMapUpdatePointFailure<InventoryError> {
+    /// The scheduler lease cannot operate on this process term domain.
+    TermDomain {
+        rejection: TermDomainClockRejection,
+        promotion: Option<dreamvm_term::PreparedMapUpdateFlatPromotion>,
+    },
+    /// The complete holder inventory could not be produced.
+    Inventory {
+        rejection: InventoryError,
+        promotion: Option<dreamvm_term::PreparedMapUpdateFlatPromotion>,
+    },
+    /// Exact complete-root scratch could not be reserved before mutation.
+    RootScratchAllocationFailure {
+        promotion: Option<dreamvm_term::PreparedMapUpdateFlatPromotion>,
+    },
+    /// Current roots no longer qualify the source-free logical point.
+    Prepare {
+        rejection: dreamvm_term::RegionSetMapUpdatePointRejection,
+        promotion: Option<dreamvm_term::PreparedMapUpdateFlatPromotion>,
+    },
+    /// The stopped RegionSet transaction rejected before publication.
+    Install(dreamvm_term::RegionSetMapUpdatePointFailure),
+    /// A private point commit returned an impossible result shape.
+    CommitInvariant {
+        promotion: Option<dreamvm_term::PreparedMapUpdateFlatPromotion>,
+    },
+}
+
+/// Postcommit status for one holder-private map-update result point.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessRegionMapUpdatePointCommit {
+    pub changed: bool,
+    pub retirement_incident: bool,
+}
+
 /// Opaque result and scalar progress from one persistent-map snapshot step.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -3434,9 +4784,9 @@ pub enum ProcessRegionPersistentMapPairFailure<InventoryError, ResolveError> {
 pub enum ProcessRegionPersistentMapSnapshotStep {
     End,
     Advanced {
-        commit: ProcessRegionTermBuildCommit,
         next_checkpoint: RegionSetPersistentMapSnapshotCheckpoint,
         has_more: bool,
+        retirement_incident: bool,
     },
 }
 
@@ -5455,6 +6805,7 @@ impl ProcessHeap {
         lease: &SchedulerTermLease,
         kind: RegionSetCollectionKind,
         roots: &mut Rootset<'_>,
+        post_collection: ProcessRegionPostCollection<'_>,
     ) -> Result<RegionSetGcCommit, RegionSetCollectionRejection> {
         let started = Instant::now();
         let young_before = self.region_set.young_word_len();
@@ -5468,9 +6819,10 @@ impl ProcessHeap {
         let commit = self
             .region_set
             .compact_stopped_roots(lease, kind, &mut words)?;
-        for (slot, word) in roots.slots_mut().zip(words) {
+        for (slot, word) in roots.slots_mut().zip(words.iter().copied()) {
             **slot = word;
         }
+        post_collection.run(&self.region_set, lease, &words);
         let report = commit.report;
         match kind {
             RegionSetCollectionKind::Minor => {
@@ -5550,7 +6902,10 @@ impl ProcessHeap {
         kind: RegionSetCollectionKind,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
-        ) -> Result<Rootset<'roots>, InventoryError>,
+        ) -> Result<
+            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
+            InventoryError,
+        >,
     ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
         let identity = self
             .region_set
@@ -5561,9 +6916,10 @@ impl ProcessHeap {
             identity,
             _thread_bound: core::marker::PhantomData,
         };
-        let mut roots = build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
+        let (mut roots, post_collection) =
+            build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
         drop(admission);
-        self.collect_region_set_roots(lease, kind, &mut roots)
+        self.collect_region_set_roots(lease, kind, &mut roots, post_collection)
             .map_err(ProcessRegionCollectionFailure::Collection)
     }
 

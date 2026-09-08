@@ -337,15 +337,14 @@ fn migration_mailbox_roots_and_io_replies_keep_one_typed_owner_surface() {
     assert!(residents.contains("pub fn detach_exact_current_preserving_message("));
     assert!(residents.contains("pub fn detach_exact_current_resetting_message("));
     assert!(!heap_detach.contains("MsgToken"));
-    for (method, expected_consumers) in [("stage_resident_signal_recipe", 3)] {
-        assert!(inbox.contains(&format!("pub(crate) fn {method}(")));
-        assert!(!inbox.contains(&format!("pub fn {method}(")));
-        assert_eq!(
-            rust_source_occurrences(&workspace_root(), &format!(".{method}(")),
-            expected_consumers,
-            "rooted staging stays crate-private at exact process and scheduler owners"
-        );
-    }
+    let method = "stage_resident_signal_recipe";
+    assert!(inbox.contains(&format!("pub(crate) fn {method}(")));
+    assert!(!inbox.contains(&format!("pub fn {method}(")));
+    assert_eq!(
+        rust_source_occurrences(&workspace_root(), &format!(".{method}(")),
+        3,
+        "rooted staging stays crate-private at exact process and scheduler owners"
+    );
     assert!(inbox.contains("fn stage_relationship_signal("));
     let relationship = function_body(&inbox, "fn stage_relationship_signal(");
     assert!(relationship.contains("StagedSignal::from_identity_signal(signal)"));

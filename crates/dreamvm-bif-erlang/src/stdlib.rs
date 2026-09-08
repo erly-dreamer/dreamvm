@@ -904,6 +904,7 @@ pub fn bif_is_map_key(key: Term, map: Term) -> Result<Term, Exception> {
 /// so `max(1, 1.0)` returns `1` -- numerically-equal numbers compare equal and
 /// OTP returns the FIRST argument. OTP source: `erl_bif_guard.c` `max_2`:
 /// `CMP_LT(A, B) ? B : A`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "max", arity = 2, cost = 1)]
 pub fn bif_max(a: Term, b: Term) -> Result<Term, Exception> {
     if a.cmp_arith(&b) == std::cmp::Ordering::Less {
@@ -911,6 +912,21 @@ pub fn bif_max(a: Term, b: Term) -> Result<Term, Exception> {
     } else {
         Ok(a)
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "max",
+    arity = 2,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_max_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(crate::cmp::start_maximum())
 }
 
 // ---------------------------------------------------------------------------
@@ -923,6 +939,7 @@ pub fn bif_max(a: Term, b: Term) -> Result<Term, Exception> {
 /// so `min(1, 1.0)` returns `1` -- numerically-equal numbers compare equal and
 /// OTP returns the FIRST argument. OTP source: `erl_bif_guard.c` `min_2`:
 /// `CMP_GT(A, B) ? B : A`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "min", arity = 2, cost = 1)]
 pub fn bif_min(a: Term, b: Term) -> Result<Term, Exception> {
     if a.cmp_arith(&b) == std::cmp::Ordering::Greater {
@@ -930,6 +947,21 @@ pub fn bif_min(a: Term, b: Term) -> Result<Term, Exception> {
     } else {
         Ok(a)
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "min",
+    arity = 2,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_min_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(crate::cmp::start_minimum())
 }
 
 // ---------------------------------------------------------------------------

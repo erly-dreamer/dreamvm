@@ -75,7 +75,7 @@ fn bif_table() -> BifTable {
     table
 }
 
-fn lower_fixture(name: &str, atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
+fn lower_fixture(name: &str, bifs: &BifTable) -> DreamModule {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
         .expect("committed fixture parses");
     lower(&repr, bifs).expect("committed fixture lowers")
@@ -84,8 +84,8 @@ fn lower_fixture(name: &str, atoms: &AtomTable, bifs: &BifTable) -> DreamModule 
 fn scheduler_and_driver() -> (Scheduler, Arc<ActivatedExecutionModule>) {
     let atoms = AtomTable::default();
     let bifs = bif_table();
-    let target = lower_fixture("native_ho_native_target", &atoms, &bifs);
-    let driver = lower_fixture("native_ho_native_callback", &atoms, &bifs);
+    let target = lower_fixture("native_ho_native_target", &bifs);
+    let driver = lower_fixture("native_ho_native_callback", &bifs);
     let mut scheduler = Scheduler::new(atoms, bifs);
     scheduler
         .activate_portable_module(Arc::new(target))

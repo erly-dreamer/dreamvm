@@ -89,8 +89,8 @@ fn inbox_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIn
         Instruction::CallExt {
             arity: 0,
             dest: ExtFunc {
-                module: erlang_idx.clone(),
-                function: gc_idx.clone(),
+                module: erlang_idx,
+                function: gc_idx,
                 arity: 0,
                 bif_slot: None,
             },

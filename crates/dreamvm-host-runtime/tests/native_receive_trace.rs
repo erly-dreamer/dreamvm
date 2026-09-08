@@ -45,7 +45,10 @@ fn scheduler_with_trace_fixture() -> Scheduler {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("trace_events"))
         .expect("parse trace_events fixture");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower trace_events fixture");
-    scheduler.register_module(Arc::new(module));
+    let activated = scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate trace fixture through the canonical module owner");
+    scheduler.register_module(activated);
     scheduler
 }
 

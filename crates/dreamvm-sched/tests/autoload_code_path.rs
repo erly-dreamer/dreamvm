@@ -59,8 +59,6 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
     );
 }
 
-/// Production lowering adapter: intern atoms into the VM's real atom table.
-
 fn unique_tmpdir(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     p.push(format!(

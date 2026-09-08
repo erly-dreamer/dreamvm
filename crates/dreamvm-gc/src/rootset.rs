@@ -143,6 +143,30 @@ impl<'a> Rootset<'a> {
         })
     }
 
+    /// Copy one selected execution word by its verified global ordinal.
+    ///
+    /// This purpose-private indexed projection keeps repeated stopped
+    /// descendant fulfillment O(1). The returned inert word grants no owner
+    /// or root authority and is requalified by the term operation before use.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn copied_word(&self, ordinal: usize) -> Option<RootWord> {
+        self.slots
+            .get(ordinal)
+            .and_then(Option::as_ref)
+            .map(|slot| **slot)
+    }
+
+    /// Lend one selected mutable slot by its verified global ordinal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn slot_mut(&mut self, ordinal: usize) -> Option<&mut RootWord> {
+        self.slots
+            .get_mut(ordinal)
+            .and_then(Option::as_mut)
+            .map(|slot| &mut **slot)
+    }
+
     /// Iterate the roots as the `&mut Term` slots they are.
     ///
     /// This is the in-place-rewrite interface the arena collector uses: after

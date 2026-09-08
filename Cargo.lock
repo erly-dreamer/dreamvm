@@ -2242,6 +2242,7 @@ name = "dreamvm-nif"
 version = "0.8.0-dev"
 dependencies = [
  "criterion",
+ "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-gc",
  "dreamvm-nif-derive",
@@ -2493,6 +2494,7 @@ dependencies = [
  "futures-util",
  "proptest",
  "rcgen",
+ "rustler",
  "rustls",
  "serde",
  "thiserror",

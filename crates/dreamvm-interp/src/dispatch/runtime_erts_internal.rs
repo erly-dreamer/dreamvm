@@ -340,44 +340,54 @@ pub(crate) fn dispatch_erts_internal_bif(
         //   `erts_internal_notify_breakpoint_hit_3` + `erts_send_debugger_event`;
         //   `erts/preloaded/src/erts_internal.erl` `breakpoint/4` (the caller).
         ("notify_breakpoint_hit", 3) => {
-            let caller_identity = caller_pid
-                .local_parts(ctx.services.identity_domain())
-                .map(|_| caller_pid.clone());
-            match dreamvm_bif_erlang::debugger::registered() {
-                Some((debugger_pid, _))
-                    if caller_identity
-                        .as_ref()
-                        .is_some_and(|caller| caller == &debugger_pid) =>
-                {
-                    // The debugger hit its own breakpoint: abort, do not suspend.
-                    Some(RuntimeBifResult::complete(Ok(atom("abort"))))
-                }
-                Some((debugger_pid, session)) if caller_identity.is_some() => {
-                    let event = Term::tuple(vec![
-                        atom("breakpoint"),
-                        Term::pid(caller_identity.expect("guarded above")),
-                        args[0].clone(), // {Module, Function, Arity}
-                        args[1].clone(), // Line
-                        args[2].clone(), // ResumeAction closure
-                    ]);
-                    let envelope = Term::tuple(vec![
-                        atom("debugger_event"),
-                        Term::int(session as i64),
-                        event,
-                    ]);
-                    let Some(_) = debugger_pid.local_parts(ctx.services.identity_domain()) else {
-                        return Some(RuntimeBifResult::complete(Ok(atom("noproc"))));
-                    };
-                    if ctx.resident_ops.send(&debugger_pid, envelope) {
-                        ctx.wakeups.push(crate::Wake::plain(debugger_pid));
-                        Some(RuntimeBifResult::complete(Ok(atom("ok"))))
-                    } else {
-                        // Debugger vanished between lookup and delivery.
-                        Some(RuntimeBifResult::complete(Ok(atom("noproc"))))
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                unreachable!(
+                    "selected runtime dispatch claims debugger delivery before raw-term decoding"
+                )
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let caller_identity = caller_pid
+                    .local_parts(ctx.services.identity_domain())
+                    .map(|_| caller_pid.clone());
+                match dreamvm_bif_erlang::debugger::registered() {
+                    Some((debugger_pid, _))
+                        if caller_identity
+                            .as_ref()
+                            .is_some_and(|caller| caller == &debugger_pid) =>
+                    {
+                        // The debugger hit its own breakpoint: abort, do not suspend.
+                        Some(RuntimeBifResult::complete(Ok(atom("abort"))))
                     }
+                    Some((debugger_pid, session)) if caller_identity.is_some() => {
+                        let event = Term::tuple(vec![
+                            atom("breakpoint"),
+                            Term::pid(caller_identity.expect("guarded above")),
+                            args[0].clone(), // {Module, Function, Arity}
+                            args[1].clone(), // Line
+                            args[2].clone(), // ResumeAction closure
+                        ]);
+                        let envelope = Term::tuple(vec![
+                            atom("debugger_event"),
+                            Term::int(session as i64),
+                            event,
+                        ]);
+                        let Some(_) = debugger_pid.local_parts(ctx.services.identity_domain())
+                        else {
+                            return Some(RuntimeBifResult::complete(Ok(atom("noproc"))));
+                        };
+                        if ctx.resident_ops.send(&debugger_pid, envelope) {
+                            ctx.wakeups.push(crate::Wake::plain(debugger_pid));
+                            Some(RuntimeBifResult::complete(Ok(atom("ok"))))
+                        } else {
+                            // Debugger vanished between lookup and delivery.
+                            Some(RuntimeBifResult::complete(Ok(atom("noproc"))))
+                        }
+                    }
+                    Some(_) => Some(RuntimeBifResult::complete(Ok(atom("noproc")))),
+                    None => Some(RuntimeBifResult::complete(Ok(atom("noproc")))),
                 }
-                Some(_) => Some(RuntimeBifResult::complete(Ok(atom("noproc")))),
-                None => Some(RuntimeBifResult::complete(Ok(atom("noproc")))),
             }
         }
 

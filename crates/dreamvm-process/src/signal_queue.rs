@@ -533,6 +533,16 @@ pub enum Signal {
     /// slot, preserving arrival order relative to later messages and signals.
     #[doc(hidden)]
     DeferredMessage { id: u64 },
+
+    /// Rootless arrival-order placeholder for one process-owned signal fold.
+    ///
+    /// The original signal and all of its resident roots live in the owning
+    /// process's cold signal-fold holder while this marker occupies the exact
+    /// inbox slot. A bounded owner turn either advances that holder or restores
+    /// the original signal without changing queue order.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    ResidentSignalFold { generation: core::num::NonZeroU64 },
 }
 
 /// Resident term roles retained by one accepted process signal.
@@ -679,6 +689,10 @@ impl Signal {
             Self::DeferredMessage { id } => {
                 let _: &u64 = id;
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ResidentSignalFold { generation } => {
+                let _: &core::num::NonZeroU64 = generation;
+            }
         }
         let _: fn(&ExitReason) = ExitReason::assert_gc_field_contract;
         #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -735,15 +749,16 @@ impl Signal {
             | Self::IntrospectRequest { .. }
             | Self::IntrospectReply { .. }
             | Self::InetControlOwnerGrant { .. }
-            | Self::DeferredMessage { .. } => {}
+            | Self::DeferredMessage { .. }
+            | Self::ResidentSignalFold { .. } => {}
         }
     }
 
     /// Visit every resident execution-word role owned by this signal.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn visit_execution_roots_mut(
-        &mut self,
-        mut visit: impl FnMut(SignalExecutionRootKind, &mut ExecutionWord),
+    pub(crate) fn visit_execution_roots_mut<'roots>(
+        &'roots mut self,
+        mut visit: impl FnMut(SignalExecutionRootKind, &'roots mut ExecutionWord),
     ) {
         match self {
             Self::Exit {
@@ -798,7 +813,8 @@ impl Signal {
             | Self::IntrospectRequest { .. }
             | Self::IntrospectReply { .. }
             | Self::InetControlOwnerGrant { .. }
-            | Self::DeferredMessage { .. } => {}
+            | Self::DeferredMessage { .. }
+            | Self::ResidentSignalFold { .. } => {}
         }
     }
 

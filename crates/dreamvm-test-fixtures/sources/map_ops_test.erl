@@ -8,6 +8,11 @@
     get_key/2,
     assoc_key/3,
     assoc_guarded/3,
+    flat_update_matrix/0,
+    flat_promote/3,
+    flat_gc_replace/2,
+    gc_overlay/2,
+    gc_requester/0,
     exact_key/3,
     check_map/1,
     call_assoc_key/3,
@@ -49,6 +54,69 @@ get_pair_guarded(Map, First, Second, Sentinel) ->
     end.
 
 id(Value) -> Value.
+
+%% Keep each update on a separate opcode across an identity call. The first
+%% update imports an activated Flat source, the next two operate on the
+%% resident Flat result, and the final missing key is later in the loader atom
+%% table but earlier in lexical atom order than the first source key.
+flat_update_matrix() ->
+    Base = id(#{
+        zz_map_loader_first => before,
+        aa_map_loader_second => 2,
+        mm_map_loader_third => 3
+    }),
+    Replaced = id(Base#{zz_map_loader_first := updated}),
+    Existing = maps:get(zz_map_loader_first, Replaced),
+    Same = id(Replaced#{zz_map_loader_first := Existing}),
+    Inserted = id(Same#{bb_map_loader_inserted => 4}),
+    {
+        map_size(Inserted),
+        maps:get(zz_map_loader_first, Inserted),
+        maps:get(aa_map_loader_second, Inserted),
+        maps:get(mm_map_loader_third, Inserted),
+        maps:get(bb_map_loader_inserted, Inserted)
+    }.
+
+%% The input is a resident 32-pair Flat map. The first missing assoc promotes
+%% it to a HAMT, and the second point update must find the independently
+%% allocated exact-equal compound key in that promoted result.
+flat_promote(Map, FirstKey, EqualKey) ->
+    Promoted = id(Map#{FirstKey => first}),
+    Updated = id(Promoted#{EqualKey => second}),
+    {second, map_size(Updated)}.
+
+%% A resident Flat map containing a compound Hybrid key forces bounded exact
+%% membership and ordering work. The selected scheduler oracle interrupts that
+%% work with major collections before the update may settle.
+flat_gc_replace(Map, EqualKey) ->
+    Updated = Map#{EqualKey => second},
+    #{EqualKey := Value} = Updated,
+    {Value, map_size(Updated)}.
+
+%% The identity call keeps the large literal as an activated HAMT source. The
+%% first update creates a resident overlay entry, and the second update must
+%% find the exact-equal independently allocated key through that overlay.
+gc_overlay(FirstKey, EqualKey) ->
+    Base = id(#{
+        0 => 0, 1 => 1, 2 => 2, 3 => 3, 4 => 4, 5 => 5,
+        6 => 6, 7 => 7, 8 => 8, 9 => 9, 10 => 10, 11 => 11,
+        12 => 12, 13 => 13, 14 => 14, 15 => 15, 16 => 16,
+        17 => 17, 18 => 18, 19 => 19, 20 => 20, 21 => 21,
+        22 => 22, 23 => 23, 24 => 24, 25 => 25, 26 => 26,
+        27 => 27, 28 => 28, 29 => 29, 30 => 30, 31 => 31,
+        32 => 32
+    }),
+    First = Base#{FirstKey => first},
+    Second = First#{EqualKey => second},
+    #{EqualKey := Value} = Second,
+    {Value, map_size(Second)}.
+
+%% Keep GC system-task replies in a separate mailbox so the scheduler oracle
+%% can prove that each requested collection completed before map settlement.
+gc_requester() ->
+    receive
+        stop -> ok
+    end.
 
 %% put_map_assoc: insert/update unconditionally
 assoc_key(Map, Key, Value) ->

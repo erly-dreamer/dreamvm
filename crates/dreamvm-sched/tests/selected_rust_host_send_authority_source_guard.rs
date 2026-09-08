@@ -411,3 +411,100 @@ fn resident_host_send_conserves_one_semantic_source_through_every_terminal() {
         assert!(!harness.contains("HostOp::Send"));
     }
 }
+
+#[test]
+fn rust_host_owned_send_detach_is_process_owned_bounded_and_one_shot() {
+    let process = source("../dreamvm-process/src/process.rs");
+    let resident = source("../dreamvm-process/src/resident_ops.rs");
+    let inventory = source("src/root_inventory.rs");
+    let attachments = source("src/host_attachment.rs");
+    let kernel = source("src/process_kernel.rs");
+
+    let cold = item_body(&process, "struct ProcessRareState");
+    assert!(cold.contains("resident_send_detach_generation: u64"));
+    assert!(cold.contains("ResidentSendSourceDetachRequest"));
+    assert!(cold.contains("ResidentSendSourceDetachSession"));
+    let slot = item_body(&process, "pub fn prepare_resident_send_source_detach_slot(");
+    assert!(slot.contains("checked_add(1)"));
+    assert!(slot.contains("resident_send_detach.is_some()"));
+    let cancel = item_body(&process, "pub fn cancel_resident_send_source_detach(");
+    assert!(cancel.contains("self.take_resident_send_source_detach(request).is_ok()"));
+    let roots = item_body(&process, "pub fn visit_execution_roots_mut<'roots>(");
+    assert!(roots.contains("rare.resident_send_detach.as_mut()"));
+    assert!(roots.contains("ProcessExecutionRootKind::ResidentProcessSendDetach"));
+
+    let owned = item_body(&resident, "pub fn start_owned_resident_send_source_detach(");
+    assert!(owned.contains("ResidentSendDetachPayload::Owned(source)"));
+    assert!(owned.contains("roots = [label, label]"));
+    assert!(owned.contains("prepared_token"));
+    let finish = item_body(
+        &resident,
+        "pub fn finish_exact_resident_send_source_detach(",
+    );
+    assert!(finish.contains("ResidentSendDetachPayload::Owned(source) => source"));
+    assert!(finish.contains("commit_resident_seq_trace_for_bounded_send"));
+
+    assert!(
+        inventory.contains(
+            "ResidentProcessSendDetach => (MutableSlots, \"resident_process_send_detach\")"
+        )
+    );
+    let advance = item_body(
+        &inventory,
+        "pub(crate) fn advance_owned_send_source_detach(",
+    );
+    let refresh = advance
+        .find("refresh_exact_resident_send_source_detach_after_collection(")
+        .expect("RustHost detach refreshes after collection");
+    let progress = advance
+        .find("advance_exact_resident_send_source_detach(term_lease, detach)")
+        .expect("RustHost detach advances only after refresh");
+    let take = advance
+        .find("take_resident_send_source_detach(request)")
+        .expect("ready RustHost detach takes its exact slot");
+    let finish = advance
+        .find("finish_exact_resident_send_source_detach(")
+        .expect("ready RustHost detach finishes its exact cohort");
+    assert!(refresh < progress && progress < take && take < finish);
+    for required in [
+        "ResidentSendSourceDetachProgress::NeedCapacity",
+        "reserve_exact_resident_send_source_detach_capacity(detach, need)",
+        "ResidentSendSourceDetachProgress::NeedResidentSemanticRoot",
+        "prepare_exact_resident_send_source_detach_semantic_root(",
+        "fulfill_exact_resident_send_source_detach_semantic_root(",
+        "RustHostResidentSendDetachOutcome::Retry",
+        "RustHostResidentSendDetachOutcome::Ready",
+    ] {
+        assert!(
+            advance.contains(required),
+            "RustHost detach omits {required}"
+        );
+    }
+
+    let pending = item_body(&attachments, "enum PendingSelectedRustHostSendState");
+    assert!(pending.contains("Detaching {"));
+    assert!(pending.contains("request: dreamvm_process::ResidentSendSourceDetachRequest"));
+    let prepare = item_body(&kernel, "fn prepare_rust_host_selected_send_source(");
+    assert!(prepare.contains("PendingSelectedRustHostSendState::Detaching"));
+    assert!(prepare.contains("start_owned_send_source_detach("));
+    assert!(prepare.contains("advance_owned_send_source_detach("));
+    assert!(prepare.contains("failure.is_allocation_retry()"));
+    assert!(prepare.contains("resident_send_source_detach_installed(request)"));
+    assert!(
+        prepare
+            .matches("cancel_resident_send_source_detach(request)")
+            .count()
+            >= 3
+    );
+    assert!(!prepare.contains("prepare_owned_send_sources("));
+
+    let drive = item_body(&kernel, "pub(crate) fn drive_rust_host_selected_send(");
+    assert!(drive.contains("PendingSelectedRustHostSendState::Detaching { .. }"));
+    let restore = item_body(&kernel, "fn restore_rust_host_selected_send(");
+    assert!(restore.contains("let detach_request = pending.detach_request()"));
+    assert!(restore.contains("cancel_resident_send_source_detach(request)"));
+
+    let nif = item_body(&kernel, "pub(crate) fn settle_running_selected_send(");
+    assert!(nif.contains("prepare_owned_resident_nif_send_sources("));
+    assert!(!nif.contains("start_owned_send_source_detach("));
+}

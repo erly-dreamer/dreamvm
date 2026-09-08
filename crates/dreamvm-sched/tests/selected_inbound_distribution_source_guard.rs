@@ -248,7 +248,10 @@ fn busy_dist_suspend_and_resume_use_one_prepared_durable_cursor() {
         "senders:",
         "next_sender:",
     ] {
-        assert!(cursor.contains(field), "missing resume cursor field: {field}");
+        assert!(
+            cursor.contains(field),
+            "missing resume cursor field: {field}"
+        );
     }
 
     let drain = include_str!("../src/run_loop/drain.rs");

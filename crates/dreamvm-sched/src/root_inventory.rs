@@ -11,17 +11,17 @@
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_gc::ProcessHeap;
-#[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_gc::ProcessRegionRootAdmission;
 use dreamvm_gc::Rootset;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_interp::PendingExceptionClassZeroRootAuthority;
+use dreamvm_gc::{ProcessRegionPostCollection, ProcessRegionRootAdmission};
 use dreamvm_interp::{
     HibernateContinuation, InterpreterExecutionRootCounts, InterpreterExecutionRootLifecycle,
     InterpreterExecutionRootRole, InterpreterRootAuthorities, LatencyPolicy,
     NativeStatepointRootAuthority, ParkedParentContinuationRootAuthority,
     Process as InterpreterProcess, PublicCallRootAuthority,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_interp::{MapUpdateSemanticRootAdmission, PendingExceptionClassZeroRootAuthority};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{
     DetachedProcessRootAuthority, Inbox, InboxFragmentRootAuthority, InboxRootKind,
@@ -37,7 +37,10 @@ use dreamvm_term::ExecutionWord as RootWord;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term as RootWord;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::{RegionRootValidationRejection, TermBuildRootMap, TermBuildRootMapRejection};
+use dreamvm_term::{
+    PreparedMapUpdateCandidateSemanticWorkspace, RegionRootValidationRejection, TermBuildRootMap,
+    TermBuildRootMapRejection,
+};
 use dreamvm_timer::TimerRootAuthority;
 
 use crate::process_kernel::{
@@ -129,16 +132,24 @@ define_root_categories! {
     ResidentOperand => (MutableSlots, "resident_operand"),
     ResidentSelectVal => (MutableSlots, "resident_select_val"),
     ResidentGetMapElementsSource => (MutableSlots, "resident_get_map_elements_source"),
+    ResidentMapUpdate => (MutableSlots, "resident_map_update"),
+    ResidentSendDetach => (MutableSlots, "resident_send_detach"),
+    ResidentNifInit => (MutableSlots, "resident_nif_init"),
+    ResidentEts => (MutableSlots, "resident_ets"),
     ResidentWritableConstruction => (MutableSlots, "resident_writable_construction"),
     ResidentPutRecord => (MutableSlots, "resident_put_record"),
     ResidentModuleInfo => (MutableSlots, "resident_module_info"),
     ResidentStatelessBif => (MutableSlots, "resident_stateless_bif"),
     ResidentIntrospectSource => (MutableSlots, "resident_introspect_source"),
+    ResidentProcessSendDetach => (MutableSlots, "resident_process_send_detach"),
+    ResidentNativeMailboxDetach => (MutableSlots, "resident_native_mailbox_detach"),
+    ResidentSignalFold => (MutableSlots, "resident_signal_fold"),
     ActiveSeqTraceLabel => (MutableSlots, "active_seq_trace_label"),
     InboxMessage => (MutableSlots, "inbox_message"),
     InboxSeqTraceLabel => (MutableSlots, "inbox_seq_trace_label"),
     InboxSignalExitReason => (MutableSlots, "inbox_signal_exit_reason"),
     InboxSignalSeqTraceLabel => (MutableSlots, "inbox_signal_seq_trace_label"),
+    InboxSignalDownTag => (MutableSlots, "inbox_signal_down_tag"),
     InboxSignalDownReason => (MutableSlots, "inbox_signal_down_reason"),
     InboxSignalSystemTaskRequestId => (MutableSlots, "inbox_signal_system_task_request_id"),
     PendingSystemGcRequestId => (MutableSlots, "pending_system_gc_request_id"),
@@ -478,6 +489,50 @@ struct InterpreterZeroRoots<'roots> {
     native_owner: TaskNativeOwnerAuthority<'roots>,
 }
 
+struct MapUpdatePostCollectionAuthority<'roots> {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    update_generation: u64,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    roots_len: usize,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    semantic_roots_len: usize,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    _marker: core::marker::PhantomData<&'roots mut ()>,
+}
+
+struct MapQueryPostCollectionAuthority<'roots> {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    update_generation: u64,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    roots_len: usize,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    semantic_roots_len: usize,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    _marker: core::marker::PhantomData<&'roots mut ()>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+type YieldingMapSnapshotPostCollectionAuthority<'roots> =
+    dreamvm_gc::ProcessRegionYieldingMapSnapshotPostCollection<'roots>;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+type YieldingSemanticPairPostCollectionAuthority<'roots> =
+    dreamvm_gc::ProcessRegionYieldingSemanticPairPostCollection<'roots>;
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+struct YieldingMapSnapshotPostCollectionAuthority<'roots> {
+    _marker: core::marker::PhantomData<&'roots mut ()>,
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+struct YieldingSemanticPairPostCollectionAuthority<'roots> {
+    _marker: core::marker::PhantomData<&'roots mut ()>,
+}
+
 /// Internal V1 subdivision of the native-statepoint root category.
 ///
 /// The current runtime reserves each subkind explicitly even though every arm
@@ -640,6 +695,15 @@ pub(crate) struct RetainedZeroRoots<'roots> {
     process: ProcessZeroRoots,
     execution: ExecutionZeroRoots<'roots>,
     table: TableZeroRoots<'roots>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    map_update_post_collection: Option<MapUpdatePostCollectionAuthority<'roots>>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    map_query_post_collection: Option<MapQueryPostCollectionAuthority<'roots>>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    yielding_map_snapshot_post_collection: Vec<YieldingMapSnapshotPostCollectionAuthority<'roots>>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    yielding_semantic_pair_post_collection:
+        Option<YieldingSemanticPairPostCollectionAuthority<'roots>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -701,7 +765,7 @@ impl RetainedZeroRoots<'_> {
         #[cfg(feature = "term-heap-kernel-migration")]
         {
             let ProcessZeroRoots { complete } = &self.process;
-            complete.retain();
+            complete.retain_selected();
         }
         categories.insert(RootCategory::OpaqueTrapCapture);
         categories.insert(RootCategory::OpaqueMailboxAwaitCapture);
@@ -1080,6 +1144,14 @@ pub(crate) enum ResidentExceptionTermBuildRootMapRejection {
     Map(TermBuildRootMapRejection),
 }
 
+/// Why one selected map-query result could not become a local build root.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum MapQueryTermBuildRootMapRejection {
+    RootOutOfRange,
+    Allocation,
+    Map(TermBuildRootMapRejection),
+}
+
 /// Why the complete exact resident-exception category could not become one
 /// local build-root cohort.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1252,7 +1324,7 @@ impl RootCountPlan {
                 RootLifecycle::Hibernate0,
                 ExecutionLifecycle::Hibernate0,
                 1,
-                interp.y_stack.len(),
+                interp.suspended_execution_root_extents().1,
             ),
             HibernateContinuation::ResumeMfa { arity, .. } => (
                 RootLifecycle::Hibernate3,
@@ -1322,7 +1394,7 @@ impl RootCountPlan {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn resident_exception_term_build_root_map(
         self,
-        selection: dreamvm_interp::ResidentExceptionRootSelection,
+        selection: &dreamvm_interp::ResidentExceptionRootSelection,
     ) -> Result<TermBuildRootMap, ResidentExceptionTermBuildRootMapRejection> {
         let register_ordinal = |register| {
             let (category, local) = match register {
@@ -1391,13 +1463,43 @@ impl RootCountPlan {
             )
             .map_err(ResidentExceptionTermBuildRootMapRejection::Map);
         }
-        if selection.get_map_elements_source_generation().is_some() {
+        if let Some(resident_roles) = selection.map_query_bif_resident_roles() {
             let selected = RootCategory::ResidentGetMapElementsSource;
-            if self.counts.get(selected) != 1 {
+            let available = self.counts.get(selected);
+            let start = self
+                .category_start(selected)
+                .ok_or(ResidentExceptionTermBuildRootMapRejection::Allocation)?;
+            let mut ordinals = Vec::new();
+            ordinals
+                .try_reserve_exact(resident_roles.len())
+                .map_err(|_| ResidentExceptionTermBuildRootMapRejection::Allocation)?;
+            if ordinals.capacity() != resident_roles.len() {
+                return Err(ResidentExceptionTermBuildRootMapRejection::Allocation);
+            }
+            for local in resident_roles {
+                if *local >= available {
+                    return Err(ResidentExceptionTermBuildRootMapRejection::RegisterOutOfRange);
+                }
+                ordinals.push(
+                    start
+                        .checked_add(*local)
+                        .ok_or(ResidentExceptionTermBuildRootMapRejection::Allocation)?,
+                );
+            }
+            return TermBuildRootMap::from_complete_inventory_ordinals(
+                self.capacity(),
+                ordinals.into_boxed_slice(),
+            )
+            .map_err(ResidentExceptionTermBuildRootMapRejection::Map);
+        }
+        if let Some(local) = selection.get_map_elements_source_root_ordinal() {
+            let selected = RootCategory::ResidentGetMapElementsSource;
+            if local >= self.counts.get(selected) {
                 return Err(ResidentExceptionTermBuildRootMapRejection::RegisterOutOfRange);
             }
             let ordinal = self
                 .category_start(selected)
+                .and_then(|start| start.checked_add(local))
                 .ok_or(ResidentExceptionTermBuildRootMapRejection::Allocation)?;
             let mut ordinals = Vec::new();
             ordinals
@@ -1413,14 +1515,38 @@ impl RootCountPlan {
             )
             .map_err(ResidentExceptionTermBuildRootMapRejection::Map);
         }
+        if selection.map_update_generation().is_some() {
+            let mut ordinals = Vec::new();
+            if let Some(local) = selection.map_update_root_ordinal() {
+                let selected = RootCategory::ResidentMapUpdate;
+                if local >= self.counts.get(selected) {
+                    return Err(ResidentExceptionTermBuildRootMapRejection::RegisterOutOfRange);
+                }
+                ordinals
+                    .try_reserve_exact(1)
+                    .map_err(|_| ResidentExceptionTermBuildRootMapRejection::Allocation)?;
+                if ordinals.capacity() != 1 {
+                    return Err(ResidentExceptionTermBuildRootMapRejection::Allocation);
+                }
+                let ordinal = self
+                    .category_start(selected)
+                    .ok_or(ResidentExceptionTermBuildRootMapRejection::Allocation)?
+                    .checked_add(local)
+                    .ok_or(ResidentExceptionTermBuildRootMapRejection::Allocation)?;
+                ordinals.push(ordinal);
+            }
+            return TermBuildRootMap::from_complete_inventory_ordinals(
+                self.capacity(),
+                ordinals.into_boxed_slice(),
+            )
+            .map_err(ResidentExceptionTermBuildRootMapRejection::Map);
+        }
         if selection.writable_construction_generation().is_some() {
             let mut ordinals = Vec::new();
             if let Some(local) = selection.writable_construction_root_ordinal() {
                 let selected = RootCategory::ResidentWritableConstruction;
                 if local >= self.counts.get(selected) {
-                    return Err(
-                        ResidentExceptionTermBuildRootMapRejection::RegisterOutOfRange,
-                    );
+                    return Err(ResidentExceptionTermBuildRootMapRejection::RegisterOutOfRange);
                 }
                 ordinals
                     .try_reserve_exact(1)
@@ -1459,6 +1585,37 @@ impl RootCountPlan {
         } else {
             Err(ResidentExceptionTermBuildRootMapRejection::RegisterOutOfRange)
         }
+    }
+
+    /// Map one holder-local selected map-query result into the complete
+    /// running inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn map_query_result_term_build_root_map(
+        self,
+        local: usize,
+    ) -> Result<TermBuildRootMap, MapQueryTermBuildRootMapRejection> {
+        let selected = RootCategory::ResidentGetMapElementsSource;
+        if local >= self.counts.get(selected) {
+            return Err(MapQueryTermBuildRootMapRejection::RootOutOfRange);
+        }
+        let complete = self
+            .category_start(selected)
+            .ok_or(MapQueryTermBuildRootMapRejection::Allocation)?
+            .checked_add(local)
+            .ok_or(MapQueryTermBuildRootMapRejection::Allocation)?;
+        let mut ordinals = Vec::new();
+        ordinals
+            .try_reserve_exact(1)
+            .map_err(|_| MapQueryTermBuildRootMapRejection::Allocation)?;
+        if ordinals.capacity() != 1 {
+            return Err(MapQueryTermBuildRootMapRejection::Allocation);
+        }
+        ordinals.push(complete);
+        TermBuildRootMap::from_complete_inventory_ordinals(
+            self.capacity(),
+            ordinals.into_boxed_slice(),
+        )
+        .map_err(MapQueryTermBuildRootMapRejection::Map)
     }
 
     /// Derive the local build-root map for the complete exact Exception
@@ -1655,6 +1812,37 @@ impl RootCountPlan {
         .map_err(DeferredMessageTermBuildRootMapRejection::Map)
     }
 
+    /// Bind the exact roots retained by the process-owned signal fold.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn resident_signal_fold_term_build_root_map(
+        self,
+        root_count: usize,
+    ) -> Result<TermBuildRootMap, DeferredMessageTermBuildRootMapRejection> {
+        let available = self.counts.get(RootCategory::ResidentSignalFold);
+        if root_count != available {
+            return Err(DeferredMessageTermBuildRootMapRejection::OrdinalOutOfRange);
+        }
+        let start = self
+            .category_start(RootCategory::ResidentSignalFold)
+            .ok_or(DeferredMessageTermBuildRootMapRejection::Allocation)?;
+        let mut ordinals = Vec::new();
+        ordinals
+            .try_reserve_exact(root_count)
+            .map_err(|_| DeferredMessageTermBuildRootMapRejection::Allocation)?;
+        for local in 0..root_count {
+            ordinals.push(
+                start
+                    .checked_add(local)
+                    .ok_or(DeferredMessageTermBuildRootMapRejection::Allocation)?,
+            );
+        }
+        TermBuildRootMap::from_complete_inventory_ordinals(
+            self.capacity(),
+            ordinals.into_boxed_slice(),
+        )
+        .map_err(DeferredMessageTermBuildRootMapRejection::Map)
+    }
+
     /// Translate continuation-local yielding-root ordinals into one exact
     /// term-build cohort inside the complete category-major inventory.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -1702,15 +1890,10 @@ impl RootCountPlan {
         self,
         ordinal: usize,
     ) -> Result<usize, WritableConstructionRootOrdinalRejection> {
-        let available = self
-            .counts
-            .get(RootCategory::ResidentWritableConstruction);
+        let available = self.counts.get(RootCategory::ResidentWritableConstruction);
         if ordinal >= available {
             return Err(
-                WritableConstructionRootOrdinalRejection::OrdinalOutOfRange {
-                    ordinal,
-                    available,
-                },
+                WritableConstructionRootOrdinalRejection::OrdinalOutOfRange { ordinal, available },
             );
         }
         self.category_start(RootCategory::ResidentWritableConstruction)
@@ -1858,6 +2041,18 @@ impl RootCountPlan {
                 RootCategory::ResidentGetMapElementsSource,
             ),
             (
+                InterpreterExecutionRootRole::ResidentMapUpdate,
+                RootCategory::ResidentMapUpdate,
+            ),
+            (
+                InterpreterExecutionRootRole::ResidentNifInit,
+                RootCategory::ResidentNifInit,
+            ),
+            (
+                InterpreterExecutionRootRole::ResidentEts,
+                RootCategory::ResidentEts,
+            ),
+            (
                 InterpreterExecutionRootRole::ResidentWritableConstruction,
                 RootCategory::ResidentWritableConstruction,
             ),
@@ -1909,6 +2104,10 @@ impl RootCountPlan {
                     RootCategory::InboxSignalSeqTraceLabel,
                 ),
                 (
+                    ProcessExecutionRootKind::InboxSignalDownTag,
+                    RootCategory::InboxSignalDownTag,
+                ),
+                (
                     ProcessExecutionRootKind::InboxSignalDownReason,
                     RootCategory::InboxSignalDownReason,
                 ),
@@ -1952,6 +2151,18 @@ impl RootCountPlan {
                 (
                     ProcessExecutionRootKind::ResidentIntrospectSource,
                     RootCategory::ResidentIntrospectSource,
+                ),
+                (
+                    ProcessExecutionRootKind::ResidentProcessSendDetach,
+                    RootCategory::ResidentProcessSendDetach,
+                ),
+                (
+                    ProcessExecutionRootKind::ResidentNativeMailboxDetach,
+                    RootCategory::ResidentNativeMailboxDetach,
+                ),
+                (
+                    ProcessExecutionRootKind::ResidentSignalFold,
+                    RootCategory::ResidentSignalFold,
                 ),
             ] {
                 self.counts.record_n(category, counts.get(kind));
@@ -2353,6 +2564,14 @@ pub(crate) enum DeferredMessageSliceOutcome {
     Installed { retirement_incident: bool },
 }
 
+/// Result of one bounded process-owned signal-fold message build.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum ResidentSignalFoldSliceOutcome {
+    Absent,
+    Retry,
+    Installed { retirement_incident: bool },
+}
+
 /// Unadmitted selected hibernate scope retained until the exact collection
 /// supplies its owner-bound root validator.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -2424,6 +2643,18 @@ pub(crate) struct RustHostOwnedSendPreparationFailure {
     pub(crate) failure: dreamvm_process::ResidentSendSourcePreparationFailure,
 }
 
+/// One bounded Rust-host send source step under its process-owned slot.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum RustHostResidentSendDetachOutcome {
+    Retry {
+        work_charged: usize,
+    },
+    Ready {
+        work_charged: usize,
+        sources: dreamvm_process::ResidentSendSources,
+    },
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 fn build_deferred_message_slice<'roots>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -2442,7 +2673,7 @@ fn build_deferred_message_slice<'roots>(
         term_lease,
         plan,
         root_map,
-        |atom| atom_table.intern(atom.as_str()),
+        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
         |admission| {
             let inventory = admit(admission).map_err(|_| ())?;
             let (roots, zero_roots) = inventory.into_process_region_install_parts();
@@ -2455,6 +2686,7 @@ fn build_deferred_message_slice<'roots>(
         Err(
             PreparationFailure::TermDomain(_)
             | PreparationFailure::Plan(_)
+            | PreparationFailure::Pins(_)
             | PreparationFailure::Inventory(_)
             | PreparationFailure::RootScratchAllocationFailure,
         ) => return Err(()),
@@ -2489,8 +2721,7 @@ fn drive_deferred_message_slice(
         return DeferredMessageSliceOutcome::Retry;
     };
     let (plan, local_roots, reductions, disposition) = prepared.into_parts();
-    let Ok(root_map) = root_plan
-        .deferred_message_term_build_root_map(builder_offset, local_roots)
+    let Ok(root_map) = root_plan.deferred_message_term_build_root_map(builder_offset, local_roots)
     else {
         return DeferredMessageSliceOutcome::Retry;
     };
@@ -2502,13 +2733,15 @@ fn drive_deferred_message_slice(
     };
     let mut publication = match message_count {
         None => None,
-        Some(message_count) => match process
-            .inbox
-            .reserve_deferred_message_publication(index, id, message_count)
-        {
-            Ok(publication) => Some(publication),
-            Err(()) => return DeferredMessageSliceOutcome::Retry,
-        },
+        Some(message_count) => {
+            match process
+                .inbox
+                .reserve_deferred_message_publication(index, id, message_count)
+            {
+                Ok(publication) => Some(publication),
+                Err(()) => return DeferredMessageSliceOutcome::Retry,
+            }
+        }
     };
     let build_scope = RootScope {
         process: ProcessRootScope {
@@ -2546,7 +2779,7 @@ fn drive_deferred_message_slice(
         dreamvm_error::DeferredMessageBuildDisposition::Complete { message_count } => {
             let mut messages = [heap_scope.nil(); 2];
             if heap_scope
-                .unpack_built_tuple_into(built, &mut messages[..message_count])
+                .unpack_built_tuple_into_slice(built, &mut messages[..message_count])
                 .is_err()
             {
                 panic!("a deferred-message plan selected its exact tuple arity");
@@ -2562,6 +2795,86 @@ fn drive_deferred_message_slice(
                 retirement_incident,
             }
         }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn drive_resident_signal_fold_slice<'roots>(
+    scope: RootScope<'roots>,
+    root_plan: RootCountPlan,
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    term_lease: &dreamvm_term::SchedulerTermLease,
+    atom_table: &dreamvm_atom_table::AtomTable,
+    request: dreamvm_process::ResidentSignalFoldRequest,
+    message_plan: dreamvm_process::ResidentSignalFoldMessagePlan,
+    priority: bool,
+    monitor_ref: Option<dreamvm_term::Ref>,
+) -> ResidentSignalFoldSliceOutcome {
+    let RootScope {
+        process,
+        execution,
+        table,
+    } = scope;
+    let ProcessRootScope { process } = process;
+    if process.resident_signal_fold_request() != Some(request) {
+        return ResidentSignalFoldSliceOutcome::Absent;
+    }
+    let mut publication =
+        match process.reserve_resident_signal_fold_publication(request, priority, monitor_ref) {
+            Ok(publication) => Some(publication),
+            Err(()) => return ResidentSignalFoldSliceOutcome::Retry,
+        };
+    let (plan, root_count) = message_plan.into_parts();
+    let Ok(root_map) = root_plan.resident_signal_fold_term_build_root_map(root_count) else {
+        let _ = process.cancel_resident_signal_fold_publication(
+            publication
+                .take()
+                .expect("one signal-fold map rejection retains its reservation"),
+        );
+        return ResidentSignalFoldSliceOutcome::Retry;
+    };
+    let build_scope = RootScope {
+        process: ProcessRootScope {
+            process: &mut *process,
+        },
+        execution,
+        table,
+    };
+    let built = build_deferred_message_slice(
+        heap_scope,
+        term_lease,
+        atom_table,
+        plan,
+        root_map,
+        |admission| RootInventory::admit(build_scope, root_plan, admission),
+    );
+    let (built, retirement_incident) = match built {
+        Ok(built) => built,
+        Err(()) => {
+            let _ = process.cancel_resident_signal_fold_publication(
+                publication
+                    .take()
+                    .expect("one failed signal-fold build retains its reservation"),
+            );
+            return ResidentSignalFoldSliceOutcome::Retry;
+        }
+    };
+    let mut message = [heap_scope.nil()];
+    if heap_scope
+        .unpack_built_tuple_into_slice(built, &mut message)
+        .is_err()
+    {
+        panic!("one signal-fold plan selects its single-message tuple");
+    }
+    process.publish_resident_signal_fold(
+        request,
+        publication
+            .take()
+            .expect("one completed signal fold retains its reservation"),
+        message[0],
+    );
+    ResidentSignalFoldSliceOutcome::Installed {
+        retirement_incident,
     }
 }
 
@@ -2597,6 +2910,29 @@ impl<'roots> RustHostRootInventory<'roots> {
         )
     }
 
+    /// Build one selected signal-fold message from its process-owned roots.
+    pub(crate) fn build_resident_signal_fold(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        atom_table: &dreamvm_atom_table::AtomTable,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        root_count: usize,
+    ) -> Result<(dreamvm_gc::ProcessBuiltTerm, bool), ()> {
+        let root_map = self
+            .plan
+            .resident_signal_fold_term_build_root_map(root_count)
+            .map_err(|_| ())?;
+        build_deferred_message_slice(
+            heap_scope,
+            term_lease,
+            atom_table,
+            plan,
+            root_map,
+            |admission| self.admit(admission),
+        )
+    }
+
     /// Drive one retained host-owned deferred-message placeholder.
     pub(crate) fn drive_deferred_message_slice(
         self,
@@ -2607,13 +2943,32 @@ impl<'roots> RustHostRootInventory<'roots> {
         id: u64,
     ) -> DeferredMessageSliceOutcome {
         drive_deferred_message_slice(
+            self.scope, self.plan, heap_scope, term_lease, atom_table, index, id,
+        )
+    }
+
+    /// Drive one host-owned signal-fold message under complete inventory.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn drive_resident_signal_fold_slice(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        atom_table: &dreamvm_atom_table::AtomTable,
+        request: dreamvm_process::ResidentSignalFoldRequest,
+        message_plan: dreamvm_process::ResidentSignalFoldMessagePlan,
+        priority: bool,
+        monitor_ref: Option<dreamvm_term::Ref>,
+    ) -> ResidentSignalFoldSliceOutcome {
+        drive_resident_signal_fold_slice(
             self.scope,
             self.plan,
             heap_scope,
             term_lease,
             atom_table,
-            index,
-            id,
+            request,
+            message_plan,
+            priority,
+            monitor_ref,
         )
     }
 
@@ -2638,7 +2993,7 @@ impl<'roots> RustHostRootInventory<'roots> {
             term_lease,
             &mut owned,
             &mut plan,
-            |atom| atom_table.intern(atom.as_str()),
+            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
             |admission| {
                 let inventory = self.admit(admission)?;
                 let (roots, zero_roots) = inventory.into_process_region_install_parts();
@@ -2711,14 +3066,20 @@ impl<'roots> RustHostRootInventory<'roots> {
         outcome
     }
 
-    /// Snapshot one built payload and the sender's live sequential-trace role.
-    pub(crate) fn prepare_owned_send_sources(
+    /// Install one already-owned send into a fresh process detach generation.
+    ///
+    /// The root plan deliberately describes the pre-install process. The
+    /// caller returns to the scheduler immediately after success so the next
+    /// pass recounts every root added by the lower transaction before any
+    /// progress or collection is permitted.
+    pub(crate) fn start_owned_send_source_detach(
         self,
         term_context: &dreamvm_process::ProcessTermContext<'_>,
         term_lease: &dreamvm_term::SchedulerTermLease,
         source: dreamvm_term::OwnedTerm,
         ordinary_trace_count: usize,
-    ) -> Result<dreamvm_process::ResidentSendSources, RustHostOwnedSendPreparationFailure> {
+    ) -> Result<dreamvm_process::ResidentSendSourceDetachRequest, RustHostOwnedSendPreparationFailure>
+    {
         let Self { scope, plan } = self;
         let RootScope {
             process,
@@ -2734,14 +3095,174 @@ impl<'roots> RustHostRootInventory<'roots> {
             RootCountPlan::rust_host(process),
             "a RustHost send terminal retains its complete process root plan"
         );
-        let result = term_context
-            .prepare_owned_resident_send_sources(process, term_lease, source, ordinary_trace_count)
+        let request = match process.prepare_resident_send_source_detach_slot() {
+            Ok(request) => request,
+            Err(()) => {
+                return Err(RustHostOwnedSendPreparationFailure {
+                    source,
+                    failure: dreamvm_process::ResidentSendSourcePreparationFailure::Storage,
+                });
+            }
+        };
+        let detach = term_context
+            .start_owned_resident_send_source_detach(
+                process,
+                term_lease,
+                source,
+                ordinary_trace_count,
+            )
             .map_err(|failure| {
                 let (source, failure) = failure.into_parts();
                 RustHostOwnedSendPreparationFailure { source, failure }
-            });
+            })?;
+        process.install_resident_send_source_detach(request, detach);
         drop((native_owner, table));
-        result
+        Ok(request)
+    }
+
+    /// Advance one installed process-owned Rust-host send detach.
+    pub(crate) fn advance_owned_send_source_detach(
+        self,
+        term_context: &dreamvm_process::ProcessTermContext<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        request: dreamvm_process::ResidentSendSourceDetachRequest,
+    ) -> Result<
+        RustHostResidentSendDetachOutcome,
+        dreamvm_process::ResidentSendSourcePreparationFailure,
+    > {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::RustHost { native_owner } = execution else {
+            unreachable!("a RustHost send detach requires its exact inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::rust_host(process),
+            "a RustHost send detach retains its complete process root plan"
+        );
+        if !process.resident_send_source_detach_installed(request) {
+            drop((native_owner, table));
+            return Err(
+                dreamvm_process::ResidentSendSourcePreparationFailure::Detach(
+                    dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                        dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                    ),
+                ),
+            );
+        }
+        let refresh_work = process
+            .with_resident_send_source_detach_mut(request, |detach| {
+                term_context
+                    .refresh_exact_resident_send_source_detach_after_collection(term_lease, detach)
+            })
+            .map_err(|_| {
+                dreamvm_process::ResidentSendSourcePreparationFailure::Detach(
+                    dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                        dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                    ),
+                )
+            })??;
+        let progress = process
+            .with_resident_send_source_detach_mut(request, |detach| {
+                term_context.advance_exact_resident_send_source_detach(term_lease, detach)
+            })
+            .map_err(|_| {
+                dreamvm_process::ResidentSendSourcePreparationFailure::Detach(
+                    dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                        dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                    ),
+                )
+            })??;
+        let charged = |work| {
+            refresh_work
+                .checked_add(work)
+                .expect("RustHost send detach charge fits usize")
+        };
+        let outcome = match progress {
+            dreamvm_process::ResidentSendSourceDetachProgress::Pending { work_charged }
+            | dreamvm_process::ResidentSendSourceDetachProgress::NeedEntryAllocation {
+                work_charged,
+            } => RustHostResidentSendDetachOutcome::Retry {
+                work_charged: charged(work_charged),
+            },
+            dreamvm_process::ResidentSendSourceDetachProgress::NeedCapacity {
+                work_charged,
+                need,
+            } => {
+                process
+                    .with_resident_send_source_detach_mut(request, |detach| {
+                        term_context
+                            .reserve_exact_resident_send_source_detach_capacity(detach, need)
+                    })
+                    .map_err(|_| {
+                        dreamvm_process::ResidentSendSourcePreparationFailure::Detach(
+                            dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                                dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                            ),
+                        )
+                    })??;
+                RustHostResidentSendDetachOutcome::Retry {
+                    work_charged: charged(work_charged),
+                }
+            }
+            dreamvm_process::ResidentSendSourceDetachProgress::NeedResidentSemanticRoot {
+                work_charged,
+                need,
+                placeholder_prepared,
+            } => {
+                process
+                    .with_resident_send_source_detach_mut(request, |detach| {
+                        if placeholder_prepared {
+                            term_context
+                                .fulfill_exact_resident_send_source_detach_semantic_root(
+                                    term_lease,
+                                    detach,
+                                    &need,
+                                )
+                        } else {
+                            term_context
+                                .prepare_exact_resident_send_source_detach_semantic_root(
+                                    detach,
+                                    &need,
+                                )
+                        }
+                    })
+                    .map_err(|_| {
+                        dreamvm_process::ResidentSendSourcePreparationFailure::Detach(
+                            dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                                dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                            ),
+                        )
+                    })??;
+                RustHostResidentSendDetachOutcome::Retry {
+                    work_charged: charged(work_charged),
+                }
+            }
+            dreamvm_process::ResidentSendSourceDetachProgress::Ready { work_charged } => {
+                let detach = process
+                    .take_resident_send_source_detach(request)
+                    .map_err(|_| {
+                        dreamvm_process::ResidentSendSourcePreparationFailure::Detach(
+                            dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                                dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                            ),
+                        )
+                    })?;
+                let sources = term_context
+                    .finish_exact_resident_send_source_detach(process, term_lease, detach)?;
+                RustHostResidentSendDetachOutcome::Ready {
+                    work_charged: charged(work_charged),
+                    sources,
+                }
+            }
+        };
+        drop((native_owner, table));
+        Ok(outcome)
     }
 }
 
@@ -2761,6 +3282,32 @@ pub(crate) enum RunningResidentSendPreparationFailure {
     Source(dreamvm_process::ResidentSendSourcePreparationFailure),
 }
 
+/// One bounded ordinary-send source step under the complete running holder.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum RunningResidentSendDetachOutcome {
+    Retry {
+        work_charged: usize,
+    },
+    Ready {
+        work_charged: usize,
+        sources: dreamvm_process::ResidentSendSources,
+    },
+}
+
+/// Why one complete running inventory could not advance Rustler load-info.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum RunningResidentNifInitPreparationFailure {
+    Request(dreamvm_interp::ResidentNifInitFailure),
+    Source(dreamvm_gc::ProcessOwnedTermCohortDetachFailure),
+}
+
+/// One bounded Rustler load-info detach step under its owning interpreter.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum RunningResidentNifInitDetachOutcome {
+    Retry { work_charged: usize },
+    DocumentReady { work_charged: usize },
+}
+
 /// Why the complete running inventory could not qualify one native send.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct RunningResidentOwnedSendPreparationFailure {
@@ -2772,6 +3319,253 @@ pub(crate) struct RunningResidentOwnedSendPreparationFailure {
 impl<'roots> RunningRootInventory<'roots> {
     pub(crate) fn new(scope: RootScope<'roots>, plan: RootCountPlan) -> Self {
         Self { scope, plan }
+    }
+
+    /// Fulfill one exact resident-map semantic placeholder under this
+    /// complete category partition.
+    ///
+    /// Raw global ordinals remain inside this typed join. The GC facade sees
+    /// only the source and target positions derived from the verified
+    /// `ResidentMapUpdate` range, and the term owner writes the target only
+    /// after revalidating the logical need.
+    pub(crate) fn fulfill_map_update_semantic_root(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        admission: &mut MapUpdateSemanticRootAdmission,
+    ) -> Result<
+        (),
+        dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure<RootInventoryAdmissionError>,
+    > {
+        if !admission.begin_fulfillment() {
+            return Err(dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::RootOrdinal);
+        }
+        let retained = heap_scope.fulfill_map_update_resident_semantic_root(
+            term_lease,
+            admission.update_generation(),
+            admission.source_role(),
+            admission.need(),
+            |owner_admission| {
+                let inventory = self.admit(owner_admission)?;
+                let source = inventory
+                    .category_global_ordinal(
+                        RootCategory::ResidentMapUpdate,
+                        admission.source_category_ordinal(),
+                    )
+                    .ok_or(RootInventoryAdmissionError::Inventory(RootInventoryError {
+                        segment: RootCountSegment::Category(RootCategory::ResidentMapUpdate),
+                        declared: admission.source_category_ordinal(),
+                        observed: inventory.ranges.ranges[RootCategory::ResidentMapUpdate.index()]
+                            .len,
+                    }))?;
+                let target = inventory
+                    .category_global_ordinal(
+                        RootCategory::ResidentMapUpdate,
+                        admission.target_category_ordinal(),
+                    )
+                    .ok_or(RootInventoryAdmissionError::Inventory(RootInventoryError {
+                        segment: RootCountSegment::Category(RootCategory::ResidentMapUpdate),
+                        declared: admission.target_category_ordinal(),
+                        observed: inventory.ranges.ranges[RootCategory::ResidentMapUpdate.index()]
+                            .len,
+                    }))?;
+                let (roots, zero) = inventory.into_process_region_install_parts();
+                Ok((roots, zero, source, target))
+            },
+        );
+        let retained = match retained {
+            Ok(retained) => retained,
+            Err(failure) => {
+                admission.restore_unfulfilled();
+                return Err(failure);
+            }
+        };
+        drop(retained);
+        admission.mark_fulfilled();
+        Ok(())
+    }
+
+    /// Fulfill one GetMapElements semantic placeholder under its category.
+    pub(crate) fn fulfill_get_map_elements_semantic_root(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        admission: &mut dreamvm_interp::GetMapElementsSemanticRootAdmission,
+    ) -> Result<
+        (),
+        dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure<RootInventoryAdmissionError>,
+    > {
+        if !admission.begin_fulfillment() {
+            return Err(dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::RootOrdinal);
+        }
+        let retained = heap_scope.fulfill_map_update_resident_semantic_root(
+            term_lease,
+            admission.update_generation(),
+            admission.source_role(),
+            admission.need(),
+            |owner_admission| {
+                let inventory = self.admit(owner_admission)?;
+                let category = RootCategory::ResidentGetMapElementsSource;
+                let source = inventory
+                    .category_global_ordinal(category, admission.source_category_ordinal())
+                    .ok_or(RootInventoryAdmissionError::Inventory(RootInventoryError {
+                        segment: RootCountSegment::Category(category),
+                        declared: admission.source_category_ordinal(),
+                        observed: inventory.ranges.ranges[category.index()].len,
+                    }))?;
+                let target = inventory
+                    .category_global_ordinal(category, admission.target_category_ordinal())
+                    .ok_or(RootInventoryAdmissionError::Inventory(RootInventoryError {
+                        segment: RootCountSegment::Category(category),
+                        declared: admission.target_category_ordinal(),
+                        observed: inventory.ranges.ranges[category.index()].len,
+                    }))?;
+                let (roots, zero) = inventory.into_process_region_install_parts();
+                Ok((roots, zero, source, target))
+            },
+        );
+        let retained = match retained {
+            Ok(retained) => retained,
+            Err(failure) => {
+                admission.restore_unfulfilled();
+                return Err(failure);
+            }
+        };
+        drop(retained);
+        admission.mark_fulfilled();
+        Ok(())
+    }
+
+    /// Fulfill one yielding-map snapshot semantic placeholder under its
+    /// verified `YieldingBif` category partition.
+    pub(crate) fn fulfill_yielding_map_snapshot_semantic_root(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        admission: &mut dreamvm_interp::YieldingMapSnapshotSemanticRootAdmission,
+    ) -> Result<
+        (),
+        dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure<RootInventoryAdmissionError>,
+    > {
+        let retained = heap_scope.fulfill_map_update_resident_semantic_root(
+            term_lease,
+            admission.generation(),
+            admission.source_role(),
+            admission.need(),
+            |owner_admission| {
+                let inventory = self.admit(owner_admission)?;
+                let category = RootCategory::YieldingBif;
+                let source = inventory
+                    .category_global_ordinal(category, admission.source_category_ordinal())
+                    .ok_or(RootInventoryAdmissionError::Inventory(RootInventoryError {
+                        segment: RootCountSegment::Category(category),
+                        declared: admission.source_category_ordinal(),
+                        observed: inventory.ranges.ranges[category.index()].len,
+                    }))?;
+                let target = inventory
+                    .category_global_ordinal(category, admission.target_category_ordinal())
+                    .ok_or(RootInventoryAdmissionError::Inventory(RootInventoryError {
+                        segment: RootCountSegment::Category(category),
+                        declared: admission.target_category_ordinal(),
+                        observed: inventory.ranges.ranges[category.index()].len,
+                    }))?;
+                let (roots, zero) = inventory.into_process_region_install_parts();
+                Ok((roots, zero, source, target))
+            },
+        )?;
+        drop(retained);
+        admission.mark_fulfilled();
+        Ok(())
+    }
+
+    /// Fulfill one yielding semantic-pair descendant under `YieldingBif`.
+    pub(crate) fn fulfill_yielding_semantic_pair_root(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        admission: &mut dreamvm_interp::YieldingSemanticPairRootAdmission,
+    ) -> Result<
+        (),
+        dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure<RootInventoryAdmissionError>,
+    > {
+        let retained = heap_scope.fulfill_map_update_resident_semantic_root(
+            term_lease,
+            admission.generation(),
+            admission.source_role(),
+            admission.need(),
+            |owner_admission| {
+                let inventory = self.admit(owner_admission)?;
+                let category = RootCategory::YieldingBif;
+                let source = inventory
+                    .category_global_ordinal(category, admission.source_category_ordinal())
+                    .ok_or(RootInventoryAdmissionError::Inventory(RootInventoryError {
+                        segment: RootCountSegment::Category(category),
+                        declared: admission.source_category_ordinal(),
+                        observed: inventory.ranges.ranges[category.index()].len,
+                    }))?;
+                let target = inventory
+                    .category_global_ordinal(category, admission.target_category_ordinal())
+                    .ok_or(RootInventoryAdmissionError::Inventory(RootInventoryError {
+                        segment: RootCountSegment::Category(category),
+                        declared: admission.target_category_ordinal(),
+                        observed: inventory.ranges.ranges[category.index()].len,
+                    }))?;
+                let (roots, zero) = inventory.into_process_region_install_parts();
+                Ok((roots, zero, source, target))
+            },
+        )?;
+        drop(retained);
+        admission.mark_fulfilled();
+        Ok(())
+    }
+
+    /// Install one holder-private map point under the complete inventory.
+    ///
+    /// All retained ordinals are local to `ResidentMapUpdate`. Translation to
+    /// raw global positions occurs only inside this typed stopped join.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn install_map_update_point(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        update_generation: u64,
+        current_map_category_ordinal: usize,
+        key_category_ordinal: usize,
+        value_category_ordinal: usize,
+        hash: u64,
+        route: dreamvm_term::PreparedMapUpdatePointRoute,
+        promotion: Option<dreamvm_term::PreparedMapUpdateFlatPromotion>,
+    ) -> Result<
+        dreamvm_gc::ProcessRegionMapUpdatePointCommit,
+        dreamvm_gc::ProcessRegionMapUpdatePointFailure<RootInventoryAdmissionError>,
+    > {
+        let (_, commit) = heap_scope.install_map_update_point(
+            term_lease,
+            update_generation,
+            hash,
+            route,
+            promotion,
+            |owner_admission| {
+                let inventory = self.admit(owner_admission)?;
+                let translate = |category_ordinal| {
+                    inventory
+                        .category_global_ordinal(RootCategory::ResidentMapUpdate, category_ordinal)
+                        .ok_or(RootInventoryAdmissionError::Inventory(RootInventoryError {
+                            segment: RootCountSegment::Category(RootCategory::ResidentMapUpdate),
+                            declared: category_ordinal,
+                            observed: inventory.ranges.ranges
+                                [RootCategory::ResidentMapUpdate.index()]
+                            .len,
+                        }))
+                };
+                let current = translate(current_map_category_ordinal)?;
+                let key = translate(key_category_ordinal)?;
+                let value = translate(value_category_ordinal)?;
+                let (roots, zero) = inventory.into_process_region_install_parts();
+                Ok((roots, zero, current, key, value))
+            },
+        )?;
+        Ok(commit)
     }
 
     /// Build one deferred-message slice under the complete running or
@@ -2794,6 +3588,29 @@ impl<'roots> RunningRootInventory<'roots> {
         )
     }
 
+    /// Build one selected signal-fold message from its process-owned roots.
+    pub(crate) fn build_resident_signal_fold(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        atom_table: &dreamvm_atom_table::AtomTable,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        root_count: usize,
+    ) -> Result<(dreamvm_gc::ProcessBuiltTerm, bool), ()> {
+        let root_map = self
+            .plan
+            .resident_signal_fold_term_build_root_map(root_count)
+            .map_err(|_| ())?;
+        build_deferred_message_slice(
+            heap_scope,
+            term_lease,
+            atom_table,
+            plan,
+            root_map,
+            |admission| self.admit(admission),
+        )
+    }
+
     /// Drive one retained running or taskless deferred-message placeholder.
     pub(crate) fn drive_deferred_message_slice(
         self,
@@ -2804,13 +3621,32 @@ impl<'roots> RunningRootInventory<'roots> {
         id: u64,
     ) -> DeferredMessageSliceOutcome {
         drive_deferred_message_slice(
+            self.scope, self.plan, heap_scope, term_lease, atom_table, index, id,
+        )
+    }
+
+    /// Drive one running or taskless signal-fold message under inventory.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn drive_resident_signal_fold_slice(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        atom_table: &dreamvm_atom_table::AtomTable,
+        request: dreamvm_process::ResidentSignalFoldRequest,
+        message_plan: dreamvm_process::ResidentSignalFoldMessagePlan,
+        priority: bool,
+        monitor_ref: Option<dreamvm_term::Ref>,
+    ) -> ResidentSignalFoldSliceOutcome {
+        drive_resident_signal_fold_slice(
             self.scope,
             self.plan,
             heap_scope,
             term_lease,
             atom_table,
-            index,
-            id,
+            request,
+            message_plan,
+            priority,
+            monitor_ref,
         )
     }
 
@@ -2848,11 +3684,7 @@ impl<'roots> RunningRootInventory<'roots> {
             RootCountPlan::running(process, interp, x_extent, y_extent),
             "a yielding detach retains its complete running root plan"
         );
-        let detached = interp.take_resident_yielding_owned_roots(
-            heap_scope,
-            term_lease,
-            roots,
-        );
+        let detached = interp.take_resident_yielding_owned_roots(heap_scope, term_lease, roots);
         drop((zero, table));
         detached
     }
@@ -2997,7 +3829,7 @@ impl<'roots> RunningRootInventory<'roots> {
             execution,
             table,
         } = scope;
-        let ExecutionRootSet::Running {
+        let ExecutionRoots::Running {
             interp,
             x_extent,
             y_extent,
@@ -3008,12 +3840,12 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process.process, interp, x_extent, y_extent),
             "an inet mailbox transfer retains its complete running root plan"
         );
 
         let result = term_context.prepare_next_exact_resident_inet_control_message(
-            process,
+            process.process,
             term_lease,
             source,
             identity_domain,
@@ -3066,6 +3898,320 @@ impl<'roots> RunningRootInventory<'roots> {
         result
     }
 
+    /// Advance one bounded BEAM-send source transaction without opcode replay.
+    pub(crate) fn advance_exact_resident_send_source_detach(
+        self,
+        term_context: &dreamvm_process::ProcessTermContext<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        request: &dreamvm_interp::SelectedSendRequest,
+        ordinary_trace_count: usize,
+    ) -> Result<RunningResidentSendDetachOutcome, RunningResidentSendPreparationFailure> {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a bounded selected send requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a bounded selected send retains its complete running root plan"
+        );
+
+        if !interp
+            .selected_send_detach_installed(request)
+            .map_err(RunningResidentSendPreparationFailure::Request)?
+        {
+            let message = interp
+                .selected_send_message_word(request)
+                .map_err(RunningResidentSendPreparationFailure::Request)?;
+            let detach = term_context
+                .start_exact_resident_send_source_detach(
+                    process,
+                    term_lease,
+                    message,
+                    ordinary_trace_count,
+                )
+                .map_err(RunningResidentSendPreparationFailure::Source)?;
+            interp
+                .install_selected_send_detach(request, detach)
+                .map_err(RunningResidentSendPreparationFailure::Request)?;
+            drop((zero, table));
+            return Ok(RunningResidentSendDetachOutcome::Retry { work_charged: 0 });
+        }
+
+        let refresh_work = interp
+            .with_selected_send_detach_mut(request, |detach| {
+                term_context
+                    .refresh_exact_resident_send_source_detach_after_collection(term_lease, detach)
+            })
+            .map_err(RunningResidentSendPreparationFailure::Request)?
+            .map_err(RunningResidentSendPreparationFailure::Source)?;
+        let progress = interp
+            .with_selected_send_detach_mut(request, |detach| {
+                term_context.advance_exact_resident_send_source_detach(term_lease, detach)
+            })
+            .map_err(RunningResidentSendPreparationFailure::Request)?
+            .map_err(RunningResidentSendPreparationFailure::Source)?;
+        let outcome = match progress {
+            dreamvm_process::ResidentSendSourceDetachProgress::Pending { work_charged }
+            | dreamvm_process::ResidentSendSourceDetachProgress::NeedEntryAllocation {
+                work_charged,
+            } => RunningResidentSendDetachOutcome::Retry {
+                work_charged: refresh_work
+                    .checked_add(work_charged)
+                    .expect("bounded send detach refresh charge fits usize"),
+            },
+            dreamvm_process::ResidentSendSourceDetachProgress::NeedCapacity {
+                work_charged,
+                need,
+            } => {
+                interp
+                    .with_selected_send_detach_mut(request, |detach| {
+                        term_context
+                            .reserve_exact_resident_send_source_detach_capacity(detach, need)
+                    })
+                    .map_err(RunningResidentSendPreparationFailure::Request)?
+                    .map_err(RunningResidentSendPreparationFailure::Source)?;
+                RunningResidentSendDetachOutcome::Retry {
+                    work_charged: refresh_work
+                        .checked_add(work_charged)
+                        .expect("bounded send detach capacity charge fits usize"),
+                }
+            }
+            dreamvm_process::ResidentSendSourceDetachProgress::NeedResidentSemanticRoot {
+                work_charged,
+                need,
+                placeholder_prepared,
+            } => {
+                if placeholder_prepared {
+                    interp
+                        .with_selected_send_detach_mut(request, |detach| {
+                            term_context.fulfill_exact_resident_send_source_detach_semantic_root(
+                                term_lease, detach, &need,
+                            )
+                        })
+                        .map_err(RunningResidentSendPreparationFailure::Request)?
+                        .map_err(RunningResidentSendPreparationFailure::Source)?;
+                } else {
+                    interp
+                        .with_selected_send_detach_mut(request, |detach| {
+                            term_context.prepare_exact_resident_send_source_detach_semantic_root(
+                                detach, &need,
+                            )
+                        })
+                        .map_err(RunningResidentSendPreparationFailure::Request)?
+                        .map_err(RunningResidentSendPreparationFailure::Source)?;
+                }
+                RunningResidentSendDetachOutcome::Retry {
+                    work_charged: refresh_work
+                        .checked_add(work_charged)
+                        .expect("bounded send detach semantic charge fits usize"),
+                }
+            }
+            dreamvm_process::ResidentSendSourceDetachProgress::Ready { work_charged } => {
+                let detach = interp
+                    .take_selected_send_detach(request)
+                    .map_err(RunningResidentSendPreparationFailure::Request)?;
+                let sources = term_context
+                    .finish_exact_resident_send_source_detach(process, term_lease, detach)
+                    .map_err(RunningResidentSendPreparationFailure::Source)?;
+                RunningResidentSendDetachOutcome::Ready {
+                    work_charged: refresh_work
+                        .checked_add(work_charged)
+                        .expect("bounded send detach finish charge fits usize"),
+                    sources,
+                }
+            }
+        };
+        drop((zero, table));
+        Ok(outcome)
+    }
+
+    /// Advance one bounded Rustler load-info detach without opcode replay.
+    pub(crate) fn advance_resident_nif_init_detach(
+        self,
+        term_context: &dreamvm_process::ProcessTermContext<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        request: &dreamvm_interp::ResidentNifInitRequest,
+    ) -> Result<RunningResidentNifInitDetachOutcome, RunningResidentNifInitPreparationFailure> {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a resident NIF-init detach requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a resident NIF-init detach retains its complete running root plan"
+        );
+
+        if !interp
+            .resident_nif_init_detach_installed(request)
+            .map_err(RunningResidentNifInitPreparationFailure::Request)?
+        {
+            let source = interp
+                .resident_nif_init_detach_source(request)
+                .map_err(RunningResidentNifInitPreparationFailure::Request)?;
+            let detach = term_context
+                .start_resident_nif_init_detach(term_lease, source)
+                .map_err(RunningResidentNifInitPreparationFailure::Source)?;
+            interp
+                .install_resident_nif_init_detach(request, detach)
+                .map_err(RunningResidentNifInitPreparationFailure::Request)?;
+            drop((process, zero, table));
+            return Ok(RunningResidentNifInitDetachOutcome::Retry { work_charged: 0 });
+        }
+
+        let refresh_work = interp
+            .with_resident_nif_init_detach_mut(request, |detach| {
+                term_context.refresh_resident_nif_init_detach_after_collection(term_lease, detach)
+            })
+            .map_err(RunningResidentNifInitPreparationFailure::Request)?
+            .map_err(RunningResidentNifInitPreparationFailure::Source)?;
+        let progress = interp
+            .with_resident_nif_init_detach_mut(request, |detach| {
+                term_context.advance_resident_nif_init_detach(term_lease, detach)
+            })
+            .map_err(RunningResidentNifInitPreparationFailure::Request)?
+            .map_err(RunningResidentNifInitPreparationFailure::Source)?;
+        let work_charged = |work| {
+            refresh_work
+                .checked_add(work)
+                .expect("resident NIF-init detach charge fits usize")
+        };
+        let outcome = match progress {
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending { work_charged: work }
+            | dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedEntryAllocation {
+                work_charged: work,
+            } => RunningResidentNifInitDetachOutcome::Retry {
+                work_charged: work_charged(work),
+            },
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedCapacity {
+                work_charged: work,
+                need,
+            } => {
+                interp
+                    .with_resident_nif_init_detach_mut(request, |detach| {
+                        term_context.reserve_resident_nif_init_detach_capacity(detach, need)
+                    })
+                    .map_err(RunningResidentNifInitPreparationFailure::Request)?
+                    .map_err(RunningResidentNifInitPreparationFailure::Source)?;
+                RunningResidentNifInitDetachOutcome::Retry {
+                    work_charged: work_charged(work),
+                }
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedResidentSemanticRoot {
+                work_charged: work,
+                need,
+                placeholder_prepared,
+            } => {
+                if placeholder_prepared {
+                    interp
+                        .with_resident_nif_init_detach_mut(request, |detach| {
+                            term_context.fulfill_resident_nif_init_detach_semantic_root(
+                                term_lease, detach, &need,
+                            )
+                        })
+                        .map_err(RunningResidentNifInitPreparationFailure::Request)?
+                        .map_err(RunningResidentNifInitPreparationFailure::Source)?;
+                } else {
+                    interp
+                        .with_resident_nif_init_detach_mut(request, |detach| {
+                            term_context
+                                .prepare_resident_nif_init_detach_semantic_root(detach, &need)
+                        })
+                        .map_err(RunningResidentNifInitPreparationFailure::Request)?
+                        .map_err(RunningResidentNifInitPreparationFailure::Source)?;
+                }
+                RunningResidentNifInitDetachOutcome::Retry {
+                    work_charged: work_charged(work),
+                }
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready { work_charged: work } => {
+                let detach = interp
+                    .take_resident_nif_init_detach(request)
+                    .map_err(RunningResidentNifInitPreparationFailure::Request)?;
+                let source = term_context
+                    .finish_resident_nif_init_detach(term_lease, detach)
+                    .map_err(RunningResidentNifInitPreparationFailure::Source)?;
+                interp
+                    .install_resident_nif_init_document_session(request, source)
+                    .map_err(RunningResidentNifInitPreparationFailure::Request)?;
+                RunningResidentNifInitDetachOutcome::DocumentReady {
+                    work_charged: work_charged(work),
+                }
+            }
+        };
+        drop((process, zero, table));
+        Ok(outcome)
+    }
+
+    /// Detach one runtime debugger envelope without sequential trace roles.
+    ///
+    /// The event remains rooted in the selected stateless-BIF holder until
+    /// this complete running inventory repeats the payload and ordinary trace
+    /// roles into one immutable cohort. OTP's NIF send path does not observe or
+    /// advance the process sequential-trace token.
+    pub(crate) fn prepare_exact_runtime_debugger_send_sources(
+        self,
+        term_context: &dreamvm_process::ProcessTermContext<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        request: &dreamvm_interp::RuntimeDebuggerSendRequest,
+        ordinary_trace_count: usize,
+    ) -> Result<dreamvm_process::ResidentSendSources, RunningResidentSendPreparationFailure> {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a runtime debugger send requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a runtime debugger send retains its complete running root plan"
+        );
+        let message = interp
+            .runtime_debugger_send_message_word(request)
+            .map_err(RunningResidentSendPreparationFailure::Request)?;
+        let result = term_context
+            .prepare_exact_resident_nif_send_sources(term_lease, message, ordinary_trace_count)
+            .map_err(RunningResidentSendPreparationFailure::Source);
+        drop((process, zero, table));
+        result
+    }
+
     /// Qualify one canonical native payload through the running owner.
     ///
     /// The payload already has immutable selected ownership. This terminal
@@ -3111,6 +4257,46 @@ impl<'roots> RunningRootInventory<'roots> {
         result
     }
 
+    /// Qualify one canonical Rustler NIF payload through the complete running
+    /// owner without consulting or advancing the process sequential token.
+    pub(crate) fn prepare_owned_resident_nif_send_sources(
+        self,
+        term_context: &dreamvm_process::ProcessTermContext<'_>,
+        source: dreamvm_term::OwnedTerm,
+        ordinary_trace_count: usize,
+    ) -> Result<dreamvm_process::ResidentSendSources, RunningResidentOwnedSendPreparationFailure>
+    {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a selected runtime NIF send requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a selected runtime NIF send retains its complete running root plan"
+        );
+        let result = term_context
+            .prepare_owned_resident_nif_send_sources(source, ordinary_trace_count)
+            .map_err(|failure| {
+                let (source, failure) = failure.into_parts();
+                RunningResidentOwnedSendPreparationFailure { source, failure }
+            });
+        drop((process, zero, table));
+        result
+    }
+
     /// Consume the stopped holders into one admitted exact inventory.
     pub(crate) fn admit(
         self,
@@ -3121,6 +4307,12 @@ impl<'roots> RunningRootInventory<'roots> {
 }
 
 impl<'roots> RootInventory<'roots> {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn category_global_ordinal(&self, category: RootCategory, ordinal: usize) -> Option<usize> {
+        let range = self.ranges.ranges[category.index()];
+        (ordinal < range.len).then(|| range.start + ordinal)
+    }
+
     /// Traverse the schema once and retain the roots for collection.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn collect(
@@ -3244,6 +4436,76 @@ impl<'roots> RootInventory<'roots> {
         (adapter.into_rootset(), _zero_roots)
     }
 
+    /// Consume one admitted inventory for selected RegionSet collection.
+    ///
+    /// The post-rewrite operation is derived from the same verified category
+    /// ranges as the rootset. It retains only the purpose-private semantic
+    /// workspace borrow and logical holder geometry until the collector has
+    /// rewritten every slot.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn into_process_region_collection_parts(
+        self,
+    ) -> (
+        Rootset<'roots>,
+        RetainedZeroRoots<'roots>,
+        ProcessRegionPostCollection<'roots>,
+    ) {
+        let Self {
+            adapter,
+            mut _zero_roots,
+            ranges,
+            #[cfg(any(test, feature = "test-observability"))]
+                report: _,
+        } = self;
+        let map_update_range = ranges.ranges[RootCategory::ResidentMapUpdate.index()];
+        let mut post_collection = match _zero_roots.map_update_post_collection.take() {
+            Some(authority) => ProcessRegionPostCollection::map_update(
+                authority.update_generation,
+                map_update_range.start,
+                map_update_range.len,
+                authority.roots_len,
+                authority.semantic_roots_len,
+                authority.workspace,
+            ),
+            None => {
+                assert_eq!(
+                    map_update_range.len, 0,
+                    "a nonempty map-update category retains postcollection authority"
+                );
+                ProcessRegionPostCollection::none()
+            }
+        };
+        let map_query_range = ranges.ranges[RootCategory::ResidentGetMapElementsSource.index()];
+        match _zero_roots.map_query_post_collection.take() {
+            Some(authority) => {
+                post_collection = post_collection.with_map_query(
+                    authority.update_generation,
+                    map_query_range.start,
+                    map_query_range.len,
+                    authority.roots_len,
+                    authority.semantic_roots_len,
+                    authority.workspace,
+                );
+            }
+            None => assert_eq!(
+                map_query_range.len, 0,
+                "a nonempty map-query category retains postcollection authority"
+            ),
+        }
+        let yielding_bif_range = ranges.ranges[RootCategory::YieldingBif.index()];
+        post_collection = post_collection.with_yielding_map_snapshots(
+            yielding_bif_range.start,
+            yielding_bif_range.len,
+            core::mem::take(&mut _zero_roots.yielding_map_snapshot_post_collection),
+        );
+        post_collection = post_collection.with_yielding_semantic_pair(
+            yielding_bif_range.start,
+            yielding_bif_range.len,
+            _zero_roots.yielding_semantic_pair_post_collection.take(),
+        );
+        (adapter.into_rootset(), _zero_roots, post_collection)
+    }
+
     #[cfg(not(feature = "unsafe-arena"))]
     pub(crate) fn rootset(&self) -> &Rootset<'roots> {
         self.adapter.rootset()
@@ -3265,6 +4527,14 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
         table,
     } = scope;
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let mut map_update_post_collection = None;
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let mut map_query_post_collection = None;
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let mut yielding_map_snapshot_post_collection = Vec::new();
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let mut yielding_semantic_pair_post_collection = None;
     let execution = match execution {
         ExecutionRoots::Running {
             interp,
@@ -3272,10 +4542,24 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
             y_extent,
             zero,
         } => {
-            visit_execution::<HEAP_BEARING_ONLY>(
+            let retained = visit_execution::<HEAP_BEARING_ONLY>(
                 interp,
                 ExecutionLifecycle::Running { x_extent, y_extent },
                 sink,
+            );
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                map_update_post_collection = retained.0;
+                map_query_post_collection = retained.1;
+                yielding_map_snapshot_post_collection = retained.2;
+                yielding_semantic_pair_post_collection = retained.3;
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            assert!(
+                retained.0.is_none()
+                    && retained.1.is_none()
+                    && retained.2.is_empty()
+                    && retained.3.is_none()
             );
             ExecutionZeroRoots::Interpreter(zero)
         }
@@ -3285,7 +4569,15 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
             zero,
         } => {
             interp.assert_hibernate_handoff(continuation);
-            visit_execution::<HEAP_BEARING_ONLY>(interp, ExecutionLifecycle::Hibernate0, sink);
+            let retained =
+                visit_execution::<HEAP_BEARING_ONLY>(interp, ExecutionLifecycle::Hibernate0, sink);
+            assert!(
+                retained.0.is_none()
+                    && retained.1.is_none()
+                    && retained.2.is_empty()
+                    && retained.3.is_none(),
+                "hibernate cannot retain map semantic postcollection work"
+            );
             ExecutionZeroRoots::Interpreter(zero)
         }
         ExecutionRoots::Hibernate3 {
@@ -3295,10 +4587,17 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
             zero,
         } => {
             interp.assert_hibernate_handoff(continuation);
-            visit_execution::<HEAP_BEARING_ONLY>(
+            let retained = visit_execution::<HEAP_BEARING_ONLY>(
                 interp,
                 ExecutionLifecycle::Hibernate3 { arity },
                 sink,
+            );
+            assert!(
+                retained.0.is_none()
+                    && retained.1.is_none()
+                    && retained.2.is_empty()
+                    && retained.3.is_none(),
+                "hibernate/3 cannot retain map semantic postcollection work"
             );
             ExecutionZeroRoots::Interpreter(zero)
         }
@@ -3312,6 +4611,14 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
         process,
         execution,
         table,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        map_update_post_collection,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        map_query_post_collection,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        yielding_map_snapshot_post_collection,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        yielding_semantic_pair_post_collection,
     }
 }
 
@@ -3319,6 +4626,11 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
     interp: &'roots mut InterpreterProcess,
     lifecycle: ExecutionLifecycle,
     sink: &mut impl RootSink<'roots, RootWord>,
+) -> (
+    Option<MapUpdatePostCollectionAuthority<'roots>>,
+    Option<MapQueryPostCollectionAuthority<'roots>>,
+    Vec<YieldingMapSnapshotPostCollectionAuthority<'roots>>,
+    Option<YieldingSemanticPairPostCollectionAuthority<'roots>>,
 ) {
     let lifecycle = match lifecycle {
         ExecutionLifecycle::Running { x_extent, y_extent } => {
@@ -3329,55 +4641,155 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
             InterpreterExecutionRootLifecycle::Hibernate3 { arity }
         }
     };
-    interp.visit_execution_roots_mut(lifecycle, |role, slot| {
-        let category = match role {
-            InterpreterExecutionRootRole::XRegister => RootCategory::XRegister,
-            InterpreterExecutionRootRole::YStack => RootCategory::YStack,
-            InterpreterExecutionRootRole::ProcessDictionaryKey => {
-                RootCategory::ProcessDictionaryKey
+    #[cfg_attr(
+        not(feature = "term-heap-kernel-migration"),
+        allow(unused_mut, unused_variables, unused_assignments)
+    )]
+    let mut map_update_post_collection = None;
+    #[cfg_attr(
+        not(feature = "term-heap-kernel-migration"),
+        allow(unused_mut, unused_variables, unused_assignments)
+    )]
+    let mut map_query_post_collection = None;
+    #[cfg_attr(
+        not(feature = "term-heap-kernel-migration"),
+        allow(unused_mut, unused_variables)
+    )]
+    let mut yielding_map_snapshot_post_collection = Vec::new();
+    #[cfg_attr(
+        not(feature = "term-heap-kernel-migration"),
+        allow(unused_mut, unused_variables)
+    )]
+    let mut yielding_semantic_pair_post_collection = None;
+    interp.visit_execution_roots_mut(
+        lifecycle,
+        |role, slot| {
+            let category = match role {
+                InterpreterExecutionRootRole::XRegister => RootCategory::XRegister,
+                InterpreterExecutionRootRole::YStack => RootCategory::YStack,
+                InterpreterExecutionRootRole::ProcessDictionaryKey => {
+                    RootCategory::ProcessDictionaryKey
+                }
+                InterpreterExecutionRootRole::ProcessDictionaryValue => {
+                    RootCategory::ProcessDictionaryValue
+                }
+                InterpreterExecutionRootRole::CaughtStacktrace => RootCategory::CaughtStacktrace,
+                InterpreterExecutionRootRole::CaughtCatchValue => RootCategory::CaughtCatchValue,
+                InterpreterExecutionRootRole::Exception => RootCategory::Exception,
+                InterpreterExecutionRootRole::PendingExceptionClass => {
+                    RootCategory::PendingExceptionClass
+                }
+                InterpreterExecutionRootRole::PendingExceptionValue => {
+                    RootCategory::PendingExceptionValue
+                }
+                InterpreterExecutionRootRole::PendingApply => RootCategory::PendingApply,
+                InterpreterExecutionRootRole::ModuleActivationRetry => {
+                    RootCategory::ModuleActivationRetry
+                }
+                InterpreterExecutionRootRole::YieldingBif => RootCategory::YieldingBif,
+                InterpreterExecutionRootRole::ResidentOperand => RootCategory::ResidentOperand,
+                InterpreterExecutionRootRole::ResidentSelectVal => RootCategory::ResidentSelectVal,
+                InterpreterExecutionRootRole::ResidentGetMapElementsSource => {
+                    RootCategory::ResidentGetMapElementsSource
+                }
+                InterpreterExecutionRootRole::ResidentMapUpdate => RootCategory::ResidentMapUpdate,
+                InterpreterExecutionRootRole::ResidentSendDetach => {
+                    RootCategory::ResidentSendDetach
+                }
+                InterpreterExecutionRootRole::ResidentNifInit => RootCategory::ResidentNifInit,
+                InterpreterExecutionRootRole::ResidentEts => RootCategory::ResidentEts,
+                InterpreterExecutionRootRole::ResidentWritableConstruction => {
+                    RootCategory::ResidentWritableConstruction
+                }
+                InterpreterExecutionRootRole::ResidentPutRecord => RootCategory::ResidentPutRecord,
+                InterpreterExecutionRootRole::ResidentModuleInfo => {
+                    RootCategory::ResidentModuleInfo
+                }
+                InterpreterExecutionRootRole::ResidentStatelessBif => {
+                    RootCategory::ResidentStatelessBif
+                }
+                InterpreterExecutionRootRole::ResidentIntrospectSource => {
+                    RootCategory::ResidentIntrospectSource
+                }
+            };
+            if !matches!(
+                role,
+                InterpreterExecutionRootRole::XRegister | InterpreterExecutionRootRole::YStack
+            ) || admit_execution_slot::<HEAP_BEARING_ONLY>(slot)
+            {
+                sink.root(category, slot);
             }
-            InterpreterExecutionRootRole::ProcessDictionaryValue => {
-                RootCategory::ProcessDictionaryValue
-            }
-            InterpreterExecutionRootRole::CaughtStacktrace => RootCategory::CaughtStacktrace,
-            InterpreterExecutionRootRole::CaughtCatchValue => RootCategory::CaughtCatchValue,
-            InterpreterExecutionRootRole::Exception => RootCategory::Exception,
-            InterpreterExecutionRootRole::PendingExceptionClass => {
-                RootCategory::PendingExceptionClass
-            }
-            InterpreterExecutionRootRole::PendingExceptionValue => {
-                RootCategory::PendingExceptionValue
-            }
-            InterpreterExecutionRootRole::PendingApply => RootCategory::PendingApply,
-            InterpreterExecutionRootRole::ModuleActivationRetry => {
-                RootCategory::ModuleActivationRetry
-            }
-            InterpreterExecutionRootRole::YieldingBif => RootCategory::YieldingBif,
-            InterpreterExecutionRootRole::ResidentOperand => RootCategory::ResidentOperand,
-            InterpreterExecutionRootRole::ResidentSelectVal => RootCategory::ResidentSelectVal,
-            InterpreterExecutionRootRole::ResidentGetMapElementsSource => {
-                RootCategory::ResidentGetMapElementsSource
-            }
-            InterpreterExecutionRootRole::ResidentWritableConstruction => {
-                RootCategory::ResidentWritableConstruction
-            }
-            InterpreterExecutionRootRole::ResidentPutRecord => RootCategory::ResidentPutRecord,
-            InterpreterExecutionRootRole::ResidentModuleInfo => RootCategory::ResidentModuleInfo,
-            InterpreterExecutionRootRole::ResidentStatelessBif => {
-                RootCategory::ResidentStatelessBif
-            }
-            InterpreterExecutionRootRole::ResidentIntrospectSource => {
-                RootCategory::ResidentIntrospectSource
-            }
-        };
-        if !matches!(
-            role,
-            InterpreterExecutionRootRole::XRegister | InterpreterExecutionRootRole::YStack
-        ) || admit_execution_slot::<HEAP_BEARING_ONLY>(slot)
-        {
-            sink.root(category, slot);
-        }
-    });
+        },
+        #[cfg(feature = "term-heap-kernel-migration")]
+        |update_generation, roots_len, semantic_roots_len, workspace| {
+            assert!(
+                map_update_post_collection.is_none(),
+                "one interpreter owns at most one map-update workspace"
+            );
+            map_update_post_collection = Some(MapUpdatePostCollectionAuthority {
+                update_generation,
+                roots_len,
+                semantic_roots_len,
+                workspace,
+            });
+        },
+        #[cfg(feature = "term-heap-kernel-migration")]
+        |update_generation, roots_len, semantic_roots_len, workspace| {
+            assert!(
+                map_query_post_collection.is_none(),
+                "one interpreter owns at most one map-query workspace"
+            );
+            map_query_post_collection = Some(MapQueryPostCollectionAuthority {
+                update_generation,
+                roots_len,
+                semantic_roots_len,
+                workspace,
+            });
+        },
+        #[cfg(feature = "term-heap-kernel-migration")]
+        |snapshot_generation,
+         source_category_ordinal,
+         semantic_category_start,
+         semantic_roots_len,
+         workspace| {
+            yielding_map_snapshot_post_collection.push(
+                YieldingMapSnapshotPostCollectionAuthority::new(
+                    snapshot_generation,
+                    source_category_ordinal,
+                    semantic_category_start,
+                    semantic_roots_len,
+                    workspace,
+                ),
+            );
+        },
+        #[cfg(feature = "term-heap-kernel-migration")]
+        |generation,
+         left_category_ordinal,
+         right_category_ordinal,
+         semantic_category_start,
+         semantic_roots_len,
+         workspace| {
+            assert!(
+                yielding_semantic_pair_post_collection.is_none(),
+                "one yielding BIF owns at most one semantic-pair workspace"
+            );
+            yielding_semantic_pair_post_collection =
+                Some(YieldingSemanticPairPostCollectionAuthority::new(
+                    generation,
+                    left_category_ordinal,
+                    right_category_ordinal,
+                    semantic_category_start,
+                    semantic_roots_len,
+                    workspace,
+                ));
+        },
+    );
+    (
+        map_update_post_collection,
+        map_query_post_collection,
+        yielding_map_snapshot_post_collection,
+        yielding_semantic_pair_post_collection,
+    )
 }
 
 #[inline]
@@ -3453,6 +4865,7 @@ fn visit_process<'roots>(
             ProcessExecutionRootKind::InboxSignalSeqTraceLabel => {
                 RootCategory::InboxSignalSeqTraceLabel
             }
+            ProcessExecutionRootKind::InboxSignalDownTag => RootCategory::InboxSignalDownTag,
             ProcessExecutionRootKind::InboxSignalDownReason => RootCategory::InboxSignalDownReason,
             ProcessExecutionRootKind::InboxSignalSystemTaskRequestId => {
                 RootCategory::InboxSignalSystemTaskRequestId
@@ -3483,6 +4896,13 @@ fn visit_process<'roots>(
             ProcessExecutionRootKind::ResidentIntrospectSource => {
                 RootCategory::ResidentIntrospectSource
             }
+            ProcessExecutionRootKind::ResidentProcessSendDetach => {
+                RootCategory::ResidentProcessSendDetach
+            }
+            ProcessExecutionRootKind::ResidentNativeMailboxDetach => {
+                RootCategory::ResidentNativeMailboxDetach
+            }
+            ProcessExecutionRootKind::ResidentSignalFold => RootCategory::ResidentSignalFold,
         };
         sink.root(category, slot);
     });
@@ -5245,7 +6665,7 @@ mod selected_tests {
                     [&mut first, &mut second],
                 )?;
                 assert_eq!(roots.iter().copied().collect::<Vec<_>>(), [first, second]);
-                Ok::<_, RootInventoryAdmissionError>(roots)
+                Ok::<_, RootInventoryAdmissionError>((roots, ProcessRegionPostCollection::none()))
             },
         )
         .unwrap();
@@ -5266,6 +6686,7 @@ mod selected_tests {
                 RegionSetCollectionKind::Full,
                 |admission| {
                     admitted_rootset(admission, RootCategory::ResidentOperand, [&mut foreign])
+                        .map(|roots| (roots, ProcessRegionPostCollection::none()))
                 },
             )
             .unwrap_err();

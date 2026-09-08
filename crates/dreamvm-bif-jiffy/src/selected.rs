@@ -703,6 +703,16 @@ impl EncodeContinuation {
                 accumulator,
                 indent,
             } => match context.advance_map_snapshot(snapshot, accumulator)? {
+                YieldingMapSnapshotStep::Pending { reductions } => {
+                    self.tasks.push(EncodeTask::MapDrain {
+                        snapshot,
+                        accumulator,
+                        indent,
+                    });
+                    Ok(Some(YieldingBifStep::Yielded {
+                        reductions: u32::try_from(reductions.max(1)).unwrap_or(u32::MAX),
+                    }))
+                }
                 YieldingMapSnapshotStep::End => {
                     self.tasks.push(EncodeTask::ObjectTail {
                         root: accumulator,
@@ -1439,6 +1449,7 @@ mod tests {
         Binary(Vec<u8>),
         Number(i64),
         Atom(erly_symbols::Atom),
+        Map,
         Built,
     }
 
@@ -1448,6 +1459,12 @@ mod tests {
         returned: bool,
         badarg: bool,
         install_attempts: usize,
+        opened_snapshot: Option<(
+            YieldingMapSnapshotId,
+            YieldingMapSnapshotDirection,
+            YieldingMapSnapshotRole,
+        )>,
+        snapshot_steps: usize,
     }
 
     impl MockDestination {
@@ -1458,6 +1475,8 @@ mod tests {
                 returned: false,
                 badarg: false,
                 install_attempts: 0,
+                opened_snapshot: None,
+                snapshot_steps: 0,
             };
             for value in values {
                 let root = destination.mint(value);
@@ -1607,10 +1626,45 @@ mod tests {
 
         fn install_map_snapshot_step(
             &mut self,
-            _snapshot: YieldingMapSnapshotId,
-            _accumulator: YieldingRootId,
+            snapshot: YieldingMapSnapshotId,
+            accumulator: YieldingRootId,
         ) -> Result<YieldingMapSnapshotStep, YieldingResumeFailure> {
-            unreachable!()
+            self.value(accumulator)?;
+            if !self
+                .opened_snapshot
+                .is_some_and(|(opened, _, _)| opened == snapshot)
+            {
+                return Err(YieldingResumeFailure::InvalidRoot);
+            }
+            self.snapshot_steps += 1;
+            Ok(if self.snapshot_steps == 1 {
+                YieldingMapSnapshotStep::Pending { reductions: 7 }
+            } else if self.snapshot_steps == 2 {
+                YieldingMapSnapshotStep::End
+            } else {
+                return Err(YieldingResumeFailure::InvalidRoot);
+            })
+        }
+
+        fn open_map_snapshot(
+            &mut self,
+            map: YieldingRootId,
+            direction: YieldingMapSnapshotDirection,
+            role: YieldingMapSnapshotRole,
+        ) -> Result<Option<YieldingMapSnapshotId>, YieldingResumeFailure> {
+            if !matches!(self.value(map)?, MockValue::Map) {
+                return Ok(None);
+            }
+            if self.opened_snapshot.is_some() {
+                return Err(YieldingResumeFailure::InvalidRoot);
+            }
+            let snapshot = YieldingMapSnapshotId::from_resident_parts(
+                NonZeroU64::new(2).unwrap(),
+                0,
+                NonZeroU64::MIN,
+            );
+            self.opened_snapshot = Some((snapshot, direction, role));
+            Ok(Some(snapshot))
         }
 
         fn install_term_plan(
@@ -1704,6 +1758,46 @@ mod tests {
         );
         assert!(decode_destination.returned);
         assert!(decode_destination.install_attempts >= 2);
+    }
+
+    #[test]
+    fn selected_map_encode_yields_for_source_free_snapshot_progress() {
+        let roots = [
+            MockDestination::root(0),
+            MockDestination::root(1),
+            MockDestination::root(2),
+        ];
+        let mut destination =
+            MockDestination::new([MockValue::Map, MockValue::Nil, MockValue::Nil]);
+        let mut continuation = Box::new(JiffySeed {
+            operation: Operation::Encode,
+            options_argument: None,
+        })
+        .bind(&roots, &[])
+        .unwrap();
+
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert!(matches!(
+            continuation.resume(&mut context).unwrap(),
+            YieldingBifStep::Yielded { reductions: 7 }
+        ));
+        drop(context);
+        assert_eq!(destination.snapshot_steps, 1);
+        assert!(matches!(
+            destination.opened_snapshot,
+            Some((
+                _,
+                YieldingMapSnapshotDirection::Reverse,
+                YieldingMapSnapshotRole::Association
+            ))
+        ));
+
+        assert_eq!(
+            drive(continuation.as_mut(), &mut destination),
+            YieldingResumeTerminal::Returned
+        );
+        assert_eq!(destination.snapshot_steps, 2);
+        assert!(destination.returned);
     }
 
     #[test]

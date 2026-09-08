@@ -1,6 +1,22 @@
-#![cfg(feature = "term-heap-kernel-migration")]
+//! Selected two-scheduler soft-purge transport and lifecycle oracle.
+//!
+//! This test runs the real `purge_live_frame.beam` fixture with the caller and
+//! old-code holder pinned to different scheduler homes. It protects the
+//! selected authority in which `code:soft_purge/1` parks behind rootless
+//! current-process-code requests, receives the sibling result exactly once,
+//! and retains or removes the old module generation according to the
+//! `mise.toml`-pinned OTP contract.
+//!
+//! The first scenario pins the refused-then-successful verdict sequence, the
+//! current-PC reduction charge, and the absence of legacy introspection roots.
+//! The second routes a real cross-scheduler exit to a `trap_exit` caller while
+//! its purge scan is parked. The signal must remain behind that barrier, become
+//! observable before the caller resumes, and must not replay either the purge
+//! body or the sibling scan. These checks make the fixture a differential
+//! guard for selected transport, accounting, and trap lifecycle rather than a
+//! scheduler-local mock of the purge answer.
 
-//! N=2 selected soft-purge transport, accounting, and trap-lifecycle oracle.
+#![cfg(feature = "term-heap-kernel-migration")]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

@@ -29,7 +29,9 @@ use std::sync::{Arc, Mutex, Weak};
 
 use erly_symbols::Atom;
 
-use crate::binary_storage::{BinaryOwnerLease, BinaryOwnerLeaseRejection, BinaryStorage};
+use crate::binary_storage::{
+    BinaryOwnerLease, BinaryOwnerLeaseRejection, BinaryRefcInfo, BinaryStorage,
+};
 #[cfg(test)]
 use crate::external_manifest::ManifestBuilder;
 use crate::external_manifest::{
@@ -4165,6 +4167,16 @@ impl DoubleEndedIterator for OwnedTermCohortIter {
 impl std::iter::FusedIterator for OwnedTermCohortIter {}
 
 impl OwnedTerm {
+    /// Return a retained portable small integer without exposing its word.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn as_portable_small(&self) -> Option<i64> {
+        match &self.storage {
+            OwnedTermStorage::Inline(value) => value.as_small(),
+            OwnedTermStorage::FragmentRoot(_) => None,
+        }
+    }
+
     /// Borrow the canonical identity of a portable atom.
     ///
     /// Compound values and the other portable immediate families return
@@ -5400,6 +5412,20 @@ impl SharedFragmentRoot {
         self.fragment.backing.joined_binary_semantic_view(resolved)
     }
 
+    pub(super) fn joined_binary_observation(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<(u64, Option<BinaryRefcInfo>), FragmentBuildRejection> {
+        Ok(
+            match self.fragment.backing.joined_binary_projection(resolved)? {
+                JoinedFragmentBinaryProjection::Inline { bit_len, .. } => (bit_len, None),
+                JoinedFragmentBinaryProjection::Leased { bit_len, owner, .. } => {
+                    (bit_len, Some(owner.refc_info()))
+                }
+            },
+        )
+    }
+
     pub(super) fn retained_binary_lease_observation(
         &self,
     ) -> Result<FragmentBinaryLeaseObservation, FragmentBuildRejection> {
@@ -6240,6 +6266,10 @@ mod tests {
 
     use super::super::structural_fragment::FragmentNumericProjection;
     use super::super::term_domain::{SchedulerTermLease, TermDomainOwner};
+    use super::super::{
+        OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermVisitCursor,
+        OwnedTermVisitCursorProgress,
+    };
     use crate::external_manifest::ExternalManifestVmOwner;
     use crate::{
         DecodedFragmentStorageWord, ErasedResource, FragmentBigIntSign, FragmentObjectShape,
@@ -6898,6 +6928,31 @@ mod tests {
         let root = proof.fragment_root_location(FragmentRootShape::Boxed, segment_id, offset);
         proof
             .fragment_storage_seal_candidate(vec![segment], vec![root, root])
+            .seal()
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    fn inline_binary_structural_proof() -> ValidatedFragmentStorageProof {
+        let proof = execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let offset = WordOffset::new(0).unwrap();
+        let words = vec![
+            proof.fragment_header(ObjectKind::Binary, 3).unwrap(),
+            proof.fragment_bigint_limb(super::super::BINARY_WINDOW_INLINE),
+            proof.fragment_bigint_limb(8),
+            proof.fragment_bigint_limb(0xa5_u64 << 56),
+        ];
+        let segment = proof.structural_fragment_segment(
+            segment_id,
+            WordCount::new(4).unwrap(),
+            words,
+            vec![proof.fragment_object_start(offset, FragmentObjectShape::Binary)],
+        );
+        let root = proof.fragment_root_location(FragmentRootShape::Boxed, segment_id, offset);
+        proof
+            .fragment_storage_seal_candidate(vec![segment], vec![root])
             .seal()
             .unwrap()
             .into_parts()
@@ -9306,6 +9361,99 @@ mod tests {
         assert_eq!(snapshot.live_manifest_requested_bytes, 0);
         assert_eq!(snapshot.live_manifest_retained_binary_bytes, 0);
         assert_eq!(snapshot.retirements, 1);
+    }
+
+    #[test]
+    fn diagnostic_visit_omits_inline_binary_and_repeats_shared_lease_occurrences() {
+        #[derive(Default)]
+        struct Observer {
+            binaries: Vec<Option<BinaryRefcInfo>>,
+            events: usize,
+        }
+
+        impl OwnedTermBoundedVisitor for Observer {
+            type Error = core::convert::Infallible;
+
+            fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
+                self.events += 1;
+                if let OwnedTermBoundedVisitEvent::BeginBinary { refc_info, .. } = event {
+                    self.binaries.push(refc_info);
+                }
+                Ok(())
+            }
+        }
+
+        fn observe(source: OwnedTerm) -> Observer {
+            let mut cursor = OwnedTermVisitCursor::new_for_diagnostic_observation(source);
+            let mut observer = Observer::default();
+            loop {
+                match cursor.resume(&mut observer, 1).unwrap() {
+                    OwnedTermVisitCursorProgress::Pending { .. } => {}
+                    OwnedTermVisitCursorProgress::NeedCapacity { required, .. } => {
+                        cursor.reserve_work_capacity(required).unwrap();
+                    }
+                    OwnedTermVisitCursorProgress::Ready { .. } => break,
+                }
+            }
+            drop(cursor);
+            observer
+        }
+
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, _manifest_domain, _fragment_owner, domain) = protocol(vm);
+        let inline = domain
+            .begin_local(
+                inline_binary_structural_proof(),
+                domain.empty_local_manifest().unwrap(),
+            )
+            .unwrap()
+            .seal()
+            .unwrap()
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let inline = observe(inline);
+        assert_eq!(inline.binaries, [None]);
+        assert_eq!(inline.events, 2);
+
+        let bytes: Arc<[u8]> = Arc::from(vec![0x5a; 65]);
+        let source = domain
+            .begin_binary_source(BinaryStorage::ordinary(Arc::clone(&bytes)))
+            .unwrap_or_else(|_| panic!("large ordinary owner must capture"));
+        let mut builder = domain.begin_manifest().unwrap();
+        builder
+            .acquire(
+                &source,
+                SegmentId::new(1).unwrap(),
+                WordOffset::new(4).unwrap(),
+            )
+            .unwrap();
+        drop(source);
+        let mut occurrences = domain
+            .begin_local(aliased_leased_binary_structural_proof(), builder.seal())
+            .unwrap()
+            .seal()
+            .unwrap()
+            .into_owned_roots()
+            .unwrap()
+            .into_terms();
+        let first = observe(occurrences.next().unwrap());
+        let second = observe(occurrences.next().unwrap());
+        assert!(occurrences.next().is_none());
+        assert_eq!(first.events, 2, "binary bytes are not diagnostic events");
+        assert_eq!(second.events, 2, "shared bytes are not replayed");
+        let [Some(first)] = first.binaries.as_slice() else {
+            panic!("the first retained occurrence must expose one descriptor")
+        };
+        let [Some(second)] = second.binaries.as_slice() else {
+            panic!("the shared occurrence must expose one descriptor")
+        };
+        assert_eq!(first.id, second.id);
+        assert_eq!(first.size, 65);
+        assert_eq!(first.refcount, second.refcount);
+        assert_eq!(first.id, Arc::as_ptr(&bytes) as *const () as usize);
     }
 
     #[test]

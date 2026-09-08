@@ -166,6 +166,69 @@ fn common_send_terminal_prepares_every_phase_before_publication() {
 }
 
 #[test]
+fn ordinary_send_detach_is_bounded_inventoried_and_resumable() {
+    let root = workspace_root();
+    let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
+    let process = read(root.join("crates/dreamvm-process/src/resident_ops.rs"));
+    let inventory = read(root.join("crates/dreamvm-sched/src/root_inventory.rs"));
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+
+    assert!(interp.contains("detach: Option<dreamvm_process::ResidentSendSourceDetachSession>"));
+    assert!(interp.contains("InterpreterExecutionRootRole::ResidentSendDetach"));
+    for marker in [
+        "pub fn selected_send_detach_installed(",
+        "pub fn install_selected_send_detach(",
+        "pub fn with_selected_send_detach_mut<R>(",
+        "pub fn take_selected_send_detach(",
+        "pub fn charge_selected_send_detach_reductions(",
+    ] {
+        assert!(
+            interp.contains(marker),
+            "missing selected send holder API: {marker}"
+        );
+    }
+
+    let advance = rust_item(
+        &inventory,
+        "pub(crate) fn advance_exact_resident_send_source_detach(",
+    );
+    for required in [
+        "selected_send_detach_installed(request)",
+        "start_exact_resident_send_source_detach(",
+        "refresh_exact_resident_send_source_detach_after_collection(",
+        "advance_exact_resident_send_source_detach(term_lease, detach)",
+        "reserve_exact_resident_send_source_detach_capacity(detach, need)",
+        "prepare_exact_resident_send_source_detach_semantic_root(",
+        "fulfill_exact_resident_send_source_detach_semantic_root(",
+        "finish_exact_resident_send_source_detach(process, term_lease, detach)",
+        "RunningResidentSendDetachOutcome::Retry",
+        "RunningResidentSendDetachOutcome::Ready",
+    ] {
+        assert!(
+            advance.contains(required),
+            "bounded inventory route omits {required}"
+        );
+    }
+    assert!(inventory.contains("ResidentSendDetach => (MutableSlots, \"resident_send_detach\")"));
+    assert!(inventory.contains(
+        "InterpreterExecutionRootRole::ResidentSendDetach => {\n                    RootCategory::ResidentSendDetach"
+    ));
+
+    let settle = rust_item(&kernel, "pub(crate) fn settle_running_selected_send(");
+    let bounded = position(settle, "advance_exact_resident_send_source_detach(");
+    let publish = position(settle, "route.prepare_send_trace(recipe)");
+    assert!(bounded < publish);
+    assert!(settle.contains("RunningResidentSendDetachOutcome::Retry"));
+    assert!(settle.contains("PendingResidentSend::BeamPreparing"));
+    assert!(settle.contains("charge_selected_send_detach_reductions("));
+    assert!(!settle.contains("prepare_exact_resident_send_sources("));
+
+    let finish = rust_item(&process, "pub fn finish_exact_resident_send_source_detach(");
+    assert!(finish.contains("finish_owned_term_cohort_detach(lease, detach)"));
+    assert!(finish.contains("process.commit_resident_seq_trace_for_bounded_send(prepared_token)"));
+}
+
+#[test]
 fn real_send_differentials_cover_local_alias_remote_trace_and_seq_trace() {
     let root = workspace_root();
     let trace = read(root.join("crates/dreamvm-sched/tests/trace_hooks.rs"));

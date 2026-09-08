@@ -1039,6 +1039,7 @@ dependencies = [
  "dreamvm-term",
  "erly-symbols",
  "inventory",
+ "num-bigint",
  "tokio",
 ]
 
@@ -1054,6 +1055,7 @@ dependencies = [
  "dreamvm-term",
  "erly-symbols",
  "inventory",
+ "num-traits",
  "tokio",
  "zstd",
 ]
@@ -1080,9 +1082,11 @@ dependencies = [
 name = "dreamvm-code-server"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-atom-table",
  "dreamvm-bif-traits",
  "dreamvm-boot-image",
  "dreamvm-error",
+ "dreamvm-etf",
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-native-code",
@@ -1178,6 +1182,7 @@ dependencies = [
  "dreamvm-etf",
  "dreamvm-process",
  "dreamvm-term",
+ "dreamvm-trace",
  "erly-disk-log",
  "erly-etf",
  "erly-ets-snapshot",
@@ -1220,7 +1225,6 @@ dependencies = [
  "dreamvm-bif-os-mon",
  "dreamvm-bif-traits",
  "dreamvm-code-server",
- "dreamvm-distribution",
  "dreamvm-etf",
  "dreamvm-ets",
  "dreamvm-fiber",
@@ -1257,6 +1261,7 @@ name = "dreamvm-interp"
 version = "0.8.0-dev"
 dependencies = [
  "dreamvm-atom-table",
+ "dreamvm-bif-crypto",
  "dreamvm-bif-erlang",
  "dreamvm-bif-file",
  "dreamvm-bif-inet",
@@ -1405,6 +1410,7 @@ dependencies = [
 name = "dreamvm-nif"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-nif-derive",
  "dreamvm-resources",
@@ -1461,6 +1467,7 @@ dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-etf",
  "dreamvm-messaging",
+ "dreamvm-nif",
  "dreamvm-process",
  "dreamvm-term",
  "erly-etf",
@@ -1516,6 +1523,7 @@ dependencies = [
  "dreamvm-resources",
  "dreamvm-term",
  "dreamvm-timer",
+ "dreamvm-trace",
  "erly-symbols",
  "inventory",
  "loom",
@@ -1555,6 +1563,7 @@ dependencies = [
 name = "dreamvm-sched"
 version = "0.8.0-dev"
 dependencies = [
+ "arc-swap",
  "core_affinity",
  "crossbeam-deque",
  "dreamvm-atom-table",
@@ -1576,6 +1585,7 @@ dependencies = [
  "dreamvm-loader",
  "dreamvm-logging",
  "dreamvm-mailbox",
+ "dreamvm-messaging",
  "dreamvm-native-code",
  "dreamvm-nif",
  "dreamvm-node-substrate",
@@ -1602,6 +1612,7 @@ version = "0.8.0-dev"
 dependencies = [
  "arc-swap",
  "bytes",
+ "erly-etf",
  "erly-symbols",
  "erly-term-hash",
  "imbl",

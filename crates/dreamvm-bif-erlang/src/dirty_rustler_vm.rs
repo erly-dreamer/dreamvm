@@ -105,6 +105,15 @@ pub trait RustlerDirtyProcessEffects: Send + Sync {
         target: &Pid,
         msg: Term,
     ) -> Result<bool, RustlerDirtyProcessEffectError>;
+
+    /// Send one source-free selected call-arena root through the caller's
+    /// authoritative scheduler.
+    fn nif_send_selected(
+        &self,
+        caller: &Pid,
+        target: &Pid,
+        msg: Arc<dreamvm_bif_traits::NifCallTermDocument>,
+    ) -> Result<bool, RustlerDirtyProcessEffectError>;
 }
 
 /// Borrowed proof that one marked dispatch was admitted by its exact VM.
@@ -259,6 +268,28 @@ impl<'call> RustlerDirtyVm<'call> {
             .as_ref()
             .expect("dirty Rustler NIF send requires scheduler effect authority")
             .nif_send(
+                self.caller
+                    .expect("dirty Rustler NIF send requires a scheduled process caller"),
+                target,
+                msg,
+            )
+            .expect("dirty Rustler NIF-send effect route stopped")
+    }
+
+    /// Submit one selected call-arena root without materializing an owning
+    /// DREAM term on the dirty worker.
+    #[doc(hidden)]
+    pub fn nif_send_selected(
+        self,
+        target: &Pid,
+        msg: Arc<dreamvm_bif_traits::NifCallTermDocument>,
+    ) -> bool {
+        let process = self.process();
+        process
+            .effects
+            .as_ref()
+            .expect("dirty Rustler NIF send requires scheduler effect authority")
+            .nif_send_selected(
                 self.caller
                     .expect("dirty Rustler NIF send requires a scheduled process caller"),
                 target,

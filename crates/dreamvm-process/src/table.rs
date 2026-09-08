@@ -1584,6 +1584,11 @@ impl PendingDistLinkExitDrain {
     /// Restore one unattempted entry ahead of the untouched FIFO suffix.
     ///
     /// This operation allocates and drops nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns `entry` unchanged if an earlier restored entry already occupies
+    /// the selected drain's front slot.
     pub fn restore_front(&mut self, entry: PendingDistLinkExit) -> Result<(), PendingDistLinkExit> {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         {
@@ -3777,6 +3782,24 @@ impl PreparedResidentSeqTraceReceiveFailure {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentDeliveryRoute {
+    /// Bind one root-free untrappable hard-purge kill to this stable route.
+    ///
+    /// The route is recovered unchanged if the signal batch reservation fails,
+    /// so a caller can prepare a complete victim batch before publishing any
+    /// exit.
+    #[doc(hidden)]
+    pub fn prepare_hard_purge_kill(
+        self,
+        from: Pid,
+    ) -> Result<PreparedResidentSignalDelivery, PreparedResidentDeliveryRoute> {
+        let recipe = crate::ResidentSignalPublicationRecipe::kill_exit(
+            from, None, None, false, false, false,
+        )
+        .expect("a scalar hard-purge kill has no resident root roles");
+        self.prepare_signal_recipe_recover(recipe)
+            .map_err(|(route, _recipe)| route)
+    }
+
     /// Bind one selected classic-inet owner grant without losing its passive
     /// provider source when signal-carrier allocation refuses admission.
     #[doc(hidden)]
@@ -3968,11 +3991,27 @@ impl PreparedResidentDeliveryRoute {
         ref_id: dreamvm_term::Ref,
         by: dreamvm_term::Pid,
     ) -> Result<PreparedResidentSignalDelivery, ()> {
+        self.prepare_process_monitor_with_name(ref_id, by, None)
+    }
+
+    /// Bind one allocation-complete process-monitor establishment signal while
+    /// preserving the registered name used by the originating monitor.
+    ///
+    /// Cross-scheduler monitor delivery must retain that name so a later DOWN
+    /// reports `{Name, Node}` rather than the resolved pid. The optional name
+    /// is identity-only and adds no resident root role.
+    #[doc(hidden)]
+    pub fn prepare_process_monitor_with_name(
+        self,
+        ref_id: dreamvm_term::Ref,
+        by: dreamvm_term::Pid,
+        registered_name: Option<dreamvm_term::AtomIndex>,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
         let batch =
             crate::inbox::PreparedResidentSignalBatch::try_identity(crate::Signal::Monitor {
                 ref_id,
                 by,
-                registered_name: None,
+                registered_name,
             })
             .map_err(|_| ())?;
         Ok(PreparedResidentSignalDelivery {
@@ -29152,8 +29191,7 @@ mod tests {
         assert_eq!(t.pending_dist_exits[0].reason, exit_reason);
         assert_eq!(
             t.pending_dist_link_exits
-                .iter()
-                .next()
+                .first()
                 .expect("one pending dist link exit")
                 .reason,
             linkexit_reason

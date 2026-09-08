@@ -140,6 +140,7 @@ dependencies = [
  "dreamvm-term",
  "erly-symbols",
  "inventory",
+ "num-bigint",
  "tokio",
 ]
 
@@ -259,6 +260,7 @@ dependencies = [
 name = "dreamvm-nif"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-nif-derive",
  "dreamvm-resources",
@@ -288,6 +290,7 @@ dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-etf",
  "dreamvm-messaging",
+ "dreamvm-nif",
  "dreamvm-process",
  "dreamvm-term",
  "erly-etf",
@@ -310,6 +313,7 @@ dependencies = [
  "dreamvm-resources",
  "dreamvm-term",
  "dreamvm-timer",
+ "dreamvm-trace",
  "erly-symbols",
  "inventory",
  "loom",
@@ -355,10 +359,12 @@ dependencies = [
 name = "dreamvm-sched"
 version = "0.8.0-dev"
 dependencies = [
+ "arc-swap",
  "dreamvm-atom-table",
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-fiber",
+ "dreamvm-gc",
  "dreamvm-mailbox",
  "dreamvm-node-substrate",
  "dreamvm-process",
@@ -380,6 +386,7 @@ version = "0.8.0-dev"
 dependencies = [
  "arc-swap",
  "bytes",
+ "erly-etf",
  "erly-symbols",
  "erly-term-hash",
  "imbl",

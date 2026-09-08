@@ -45,7 +45,8 @@
 //! 2. Drive the `ClusterReload::on_message` state machine with every inbound
 //!    REG_SEND arriving at that registered name.
 //! 3. Execute the emitted `ClusterReloadAction`s: `Broadcast` -> dist broadcast,
-//!    `Commit` -> `CodeServer::load_module`, `Rollback` -> drop staged bytes.
+//!    `Commit` -> portable code-server activation batch, `Rollback` -> drop
+//!    staged bytes.
 //!
 //! None of this wiring is present in the current codebase. The integration test
 //! below is therefore `#[ignore]`d with an explicit BLOCKER note.
@@ -55,13 +56,14 @@ use std::time::Instant;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_code_server::{CodeServer, LoadResult};
+use dreamvm_code_server::{ActivatedExecutionModule, CodeServer, LoadResult, ModuleGeneration};
 use dreamvm_code_server_cluster::{
     ClusterReload, ClusterReloadAction, ClusterReloadConfig, ClusterReloadMsg, PrepareResult,
     SlotStatus, decode_message, encode_message,
 };
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_loader::ModuleRepr;
+use dreamvm_loader::{LoadedModuleInfo, ModuleRepr};
+use dreamvm_term::VmIdentityDomain;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -78,7 +80,7 @@ const FIXTURE_V1: &str = "dreamvm_rolling_sentinel";
 const FIXTURE_V2: &str = "dreamvm_rolling_sentinel_v2";
 
 // ---------------------------------------------------------------------------
-// Lowering harness (ModuleRepr -> DreamModule for CodeServer::load_module)
+// Lowering harness (ModuleRepr -> DreamModule for code-server activation)
 // ---------------------------------------------------------------------------
 
 fn lower_repr(bif_table: &BifTable, repr: &ModuleRepr) -> DreamModule {
@@ -97,23 +99,92 @@ fn module_atom() -> Atom {
     Atom::from_utf8(MODULE.as_bytes()).expect("valid atom")
 }
 
+fn code_server() -> CodeServer {
+    CodeServer::new(VmIdentityDomain::new(), Arc::new(AtomTable::default()))
+}
+
+fn publish_portable_batch(
+    cs: &mut CodeServer,
+    module: Arc<DreamModule>,
+    info: LoadedModuleInfo,
+) -> LoadResult {
+    let tokens = cs
+        .stage_modules_atomically(vec![(module, info, None)])
+        .expect("portable activation batch stages atomically");
+    let (results, receipt) = cs
+        .commit_staged_modules_for_publication(tokens)
+        .expect("portable activation batch publishes atomically");
+    cs.finish_generation_publication(receipt)
+        .expect("published generations seal");
+    results
+        .into_iter()
+        .next()
+        .expect("the one-module batch returns one load result")
+}
+
 /// Pre-load the v1 sentinel into `cs`, asserting it registers as a fresh load.
-fn preload_v1(cs: &mut CodeServer) {
+fn preload_v1(cs: &mut CodeServer) -> Arc<ActivatedExecutionModule> {
     let bytecode = v1_bytecode();
     let repr = dreamvm_loader::parse_beam(&bytecode).expect("v1 fixture parses");
     let bif_table = BifTable::new();
     let dm = lower_repr(&bif_table, &repr);
-    let r = cs.load_module(Arc::new(dm), repr.loaded_info());
+    let r = publish_portable_batch(cs, Arc::new(dm), repr.loaded_info());
     assert_eq!(r, LoadResult::Loaded, "v1 must preload as a fresh module");
+    assert!(
+        cs.callable_generation_snapshot(&module_atom(), ModuleGeneration::Current)
+            .is_some(),
+        "v1 publication records a current callable generation"
+    );
+    assert!(
+        cs.callable_generation_snapshot(&module_atom(), ModuleGeneration::Old)
+            .is_none(),
+        "a fresh load has no old callable generation"
+    );
+    cs.acquire_current_for_dispatch(&module_atom())
+        .expect("v1 publication grants current execution authority")
 }
 
 /// Execute a participant's `Commit` action against a real `CodeServer`.
 fn apply_commit(action: &ClusterReloadAction, cs: &mut CodeServer) -> LoadResult {
     match action {
         ClusterReloadAction::Commit { repr, .. } => {
+            let module = repr.loaded_info().name;
+            let prior = cs
+                .acquire_current_for_dispatch(&module)
+                .expect("an upgrade retains its current execution authority");
+            let prior_snapshot = cs
+                .callable_generation_snapshot(&module, ModuleGeneration::Current)
+                .expect("the current generation has a callable identity");
             let bif_table = BifTable::new();
             let dm = lower_repr(&bif_table, repr);
-            cs.load_module(Arc::new(dm), repr.loaded_info())
+            let result = publish_portable_batch(cs, Arc::new(dm), repr.loaded_info());
+            let current = cs
+                .acquire_current_for_dispatch(&module)
+                .expect("the upgrade publishes current execution authority");
+            let entry = cs
+                .entry(&module)
+                .expect("the upgraded module is registered");
+            assert!(
+                !Arc::ptr_eq(&current, &prior),
+                "the upgrade publishes a distinct activated generation"
+            );
+            assert!(
+                entry
+                    .old_module()
+                    .is_some_and(|old| std::ptr::eq(old, prior.as_ref())),
+                "the exact prior activated generation moves to the old slot"
+            );
+            let current_snapshot = cs
+                .callable_generation_snapshot(&module, ModuleGeneration::Current)
+                .expect("the new current generation has a callable identity");
+            let old_snapshot = cs
+                .callable_generation_snapshot(&module, ModuleGeneration::Old)
+                .expect("the prior generation retains its callable identity");
+            assert_eq!(old_snapshot.code_server, prior_snapshot.code_server);
+            assert_eq!(old_snapshot.generation, prior_snapshot.generation);
+            assert_eq!(current_snapshot.code_server, old_snapshot.code_server);
+            assert_ne!(current_snapshot.generation, old_snapshot.generation);
+            result
         }
         other => panic!("expected Commit action; got {other:?}"),
     }
@@ -180,24 +251,30 @@ fn three_node_2pc_happy_path_all_nodes_commit_atomically() {
     let mut part_b = ClusterReload::new("b@h", ClusterReloadConfig::default());
     let mut part_c = ClusterReload::new("c@h", ClusterReloadConfig::default());
 
-    let mut cs_a = CodeServer::new();
-    let mut cs_b = CodeServer::new();
-    let mut cs_c = CodeServer::new();
+    let mut cs_a = code_server();
+    let mut cs_b = code_server();
+    let mut cs_c = code_server();
 
-    preload_v1(&mut cs_a);
-    preload_v1(&mut cs_b);
-    preload_v1(&mut cs_c);
+    let v1_a = preload_v1(&mut cs_a);
+    let v1_b = preload_v1(&mut cs_b);
+    let v1_c = preload_v1(&mut cs_c);
 
     // Pre-commit: all three nodes see v1 as curr, old is empty.
     let mod_atom = module_atom();
-    for (node, cs) in [("a", &cs_a), ("b", &cs_b), ("c", &cs_c)] {
+    for (node, cs, v1) in [
+        ("a", &cs_a, &v1_a),
+        ("b", &cs_b, &v1_b),
+        ("c", &cs_c, &v1_c),
+    ] {
         let entry = cs.entry(&mod_atom).expect("v1 registered on all nodes");
         assert!(
-            entry.curr.is_some(),
+            entry
+                .current_module()
+                .is_some_and(|current| std::ptr::eq(current, v1.as_ref())),
             "pre-commit: node {node} must have v1 as curr"
         );
         assert!(
-            entry.old.is_none(),
+            entry.old_module().is_none(),
             "pre-commit: node {node} must have no old generation before the reload"
         );
     }
@@ -236,14 +313,20 @@ fn three_node_2pc_happy_path_all_nodes_commit_atomically() {
     let c_reply = expect_prepared_ok(&c_actions, "c@h");
 
     // After prepare: still pre-commit -- no node has touched its CodeServer.
-    for (node, cs) in [("a", &cs_a), ("b", &cs_b), ("c", &cs_c)] {
+    for (node, cs, v1) in [
+        ("a", &cs_a, &v1_a),
+        ("b", &cs_b, &v1_b),
+        ("c", &cs_c, &v1_c),
+    ] {
         let entry = cs.entry(&mod_atom).expect("v1 still registered");
         assert!(
-            entry.curr.is_some(),
+            entry
+                .current_module()
+                .is_some_and(|current| std::ptr::eq(current, v1.as_ref())),
             "post-prepare pre-commit: node {node} must still see v1 as curr"
         );
         assert!(
-            entry.old.is_none(),
+            entry.old_module().is_none(),
             "post-prepare pre-commit: node {node} must have no old yet"
         );
     }
@@ -325,16 +408,25 @@ fn three_node_2pc_happy_path_all_nodes_commit_atomically() {
     );
 
     // --- Post-commit: all three nodes see v2 as curr and v1 as old.
-    for (node, cs) in [("a", &cs_a), ("b", &cs_b), ("c", &cs_c)] {
+    for (node, cs, v1) in [
+        ("a", &cs_a, &v1_a),
+        ("b", &cs_b, &v1_b),
+        ("c", &cs_c, &v1_c),
+    ] {
         let entry = cs
             .entry(&mod_atom)
             .expect("module must still be registered");
+        let current = entry
+            .current_module()
+            .expect("the upgraded generation is current");
         assert!(
-            entry.curr.is_some(),
-            "post-commit: node {node} must have v2 as curr"
+            !std::ptr::eq(current, v1.as_ref()),
+            "post-commit: node {node} must have a distinct v2 current owner"
         );
         assert!(
-            entry.old.is_some(),
+            entry
+                .old_module()
+                .is_some_and(|old| std::ptr::eq(old, v1.as_ref())),
             "post-commit: node {node} must retain v1 as old (two-version registry)"
         );
     }
@@ -358,13 +450,13 @@ fn three_node_2pc_prepare_failure_aborts_all_nodes() {
     let mut part_b = ClusterReload::new("b@h", ClusterReloadConfig::default());
     let mut part_c = ClusterReload::new("c@h", ClusterReloadConfig::default());
 
-    let mut cs_a = CodeServer::new();
-    let mut cs_b = CodeServer::new();
-    let mut cs_c = CodeServer::new();
+    let mut cs_a = code_server();
+    let mut cs_b = code_server();
+    let mut cs_c = code_server();
 
-    preload_v1(&mut cs_a);
-    preload_v1(&mut cs_b);
-    preload_v1(&mut cs_c);
+    let v1_a = preload_v1(&mut cs_a);
+    let v1_b = preload_v1(&mut cs_b);
+    let v1_c = preload_v1(&mut cs_c);
 
     // Submit: coordinator targets all three.
     let v2 = v2_bytecode();
@@ -481,14 +573,20 @@ fn three_node_2pc_prepare_failure_aborts_all_nodes() {
 
     // --- Post-abort: all nodes still hold v1 as curr; no v2 was installed.
     let mod_atom = module_atom();
-    for (node, cs) in [("a", &cs_a), ("b", &cs_b), ("c", &cs_c)] {
+    for (node, cs, v1) in [
+        ("a", &cs_a, &v1_a),
+        ("b", &cs_b, &v1_b),
+        ("c", &cs_c, &v1_c),
+    ] {
         let entry = cs.entry(&mod_atom).expect("v1 must still be registered");
         assert!(
-            entry.curr.is_some(),
+            entry
+                .current_module()
+                .is_some_and(|current| std::ptr::eq(current, v1.as_ref())),
             "post-abort: node {node} must still have v1 as curr (no v2 installed)"
         );
         assert!(
-            entry.old.is_none(),
+            entry.old_module().is_none(),
             "post-abort: node {node} must have no old (no two-version swap occurred)"
         );
     }
@@ -516,8 +614,8 @@ fn three_node_2pc_prepare_failure_aborts_all_nodes() {
 //    state-machine callback.
 //
 // 3. The `ClusterReloadAction::Commit` leg must lower `ModuleRepr` to IR and
-//    call `CodeServer::load_module` -- the same logic as `apply_commit` above --
-//    wired into the daemon's event loop, not a test helper.
+//    publish it through the portable activation batch, using the same logic as
+//    `apply_commit` above in the daemon's event loop rather than a test helper.
 //
 // 4. "Which version does node X run?" requires a way to query the node's
 //    `CodeServer` from the test. Currently there is no external RPC for this.

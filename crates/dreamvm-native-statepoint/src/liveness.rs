@@ -2206,21 +2206,18 @@ fn singleton_rejection(
 
 #[cfg(test)]
 mod tests {
-    use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
     use dreamvm_ir::{
         DreamModule, FrameTransfer, FunctionIr, Instruction, InstructionSubsite, Label,
-        LabelOffsets, StatepointReason, lower,
+        LabelOffsets, PortableModuleAtomImage, StatepointReason, lower,
     };
     use dreamvm_loader::parse_beam;
-    use dreamvm_term::AtomIndex;
     use erly_symbols::Atom;
 
     use super::super::StatepointSchemaBlocker;
     use super::*;
 
     fn fixture_execution(fixture: &str, function_name: &str, arity: u32) -> CompilerExecutionIr {
-        let atoms = AtomTable::default();
         let bifs = BifTable::new();
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
             .expect("parse committed fixture BEAM");
@@ -2233,7 +2230,10 @@ mod tests {
             .functions
             .iter()
             .find(|function| {
-                function.name.atom().as_str() == function_name && function.arity == arity
+                module
+                    .atom(function.name)
+                    .is_some_and(|name| name.as_str() == function_name)
+                    && function.arity == arity
             })
             .expect("fixture function exists");
         module
@@ -2243,8 +2243,17 @@ mod tests {
     }
 
     fn nested_restore_execution() -> CompilerExecutionIr {
-        let name = AtomIndex::pack(Atom::from_utf8(b"restore_shape").unwrap(), 0, 0);
-        let function_name = AtomIndex::pack(Atom::from_utf8(b"run").unwrap(), 1, 0);
+        let module_atom = Atom::from_utf8(b"restore_shape").unwrap();
+        let function_atom = Atom::from_utf8(b"run").unwrap();
+        let atom_image =
+            PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+                .expect("unique constructed atom image");
+        let name = atom_image
+            .locus_of(&module_atom)
+            .expect("module atom belongs to its image");
+        let function_name = atom_image
+            .locus_of(&function_atom)
+            .expect("function atom belongs to its image");
         let instructions = vec![
             Instruction::Label { n: 1 },
             Instruction::Allocate {
@@ -2289,6 +2298,7 @@ mod tests {
         labels.insert(Label(2), 8);
         labels.insert(Label(3), 11);
         let module = DreamModule::with_defaults(
+            atom_image,
             name,
             vec![FunctionIr {
                 name: function_name,

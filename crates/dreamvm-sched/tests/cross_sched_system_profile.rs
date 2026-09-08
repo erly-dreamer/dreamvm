@@ -38,7 +38,7 @@ fn atom(name: &str) -> Term {
     Term::atom(Atom::from_utf8(name.as_bytes()).expect("static profile atom"))
 }
 
-fn lower_fixture(name: &str, atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
+fn lower_fixture(name: &str, bifs: &BifTable) -> DreamModule {
     let beam = dreamvm_test_fixtures::fixture_bytes(name);
     let repr = dreamvm_loader::parse_beam(beam).expect("parse fixture beam");
     lower(&repr, bifs).expect("lower fixture beam")
@@ -74,8 +74,8 @@ fn is_sibling_scheduler_profile(message: &Term) -> bool {
 fn sibling_scheduler_profile_events_reach_the_registered_profiler() {
     let atoms = AtomTable::default();
     let bifs = BifTable::new();
-    let profiler_module = lower_fixture("node_eval_probe", &atoms, &bifs);
-    let worker_module = lower_fixture("fairness_balanced", &atoms, &bifs);
+    let profiler_module = lower_fixture("node_eval_probe", &bifs);
+    let worker_module = lower_fixture("fairness_balanced", &bifs);
 
     let placement: Arc<Mutex<HashMap<LocalPidKey, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let resolver_placement = Arc::clone(&placement);

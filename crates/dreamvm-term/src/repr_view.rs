@@ -435,13 +435,40 @@ impl Term {
     /// externally visible.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn pin_legacy_writables_for_escape(&self) {
+        self.walk_legacy_writables_for_escape(|| {});
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn walk_legacy_writables_for_escape(&self, mut observe_step: impl FnMut()) {
+        // Match the copy walk's delayed memo: small values pay no table
+        // allocation, while a large shared graph is folded by source word
+        // before aliases can expand it into its occurrence tree. Recording
+        // every heap word also bounds a malformed cyclic graph defensively.
+        const SHARING_MEMO_THRESHOLD: usize = 64;
+
         let mut pending = SmallVec::<[&Term; 8]>::new();
+        let mut seen = std::collections::HashSet::<u64>::new();
+        let mut visited = 0usize;
         pending.push(self);
 
         while let Some(term) = pending.pop() {
+            observe_step();
+            let word = term.raw_word();
+            if visited >= SHARING_MEMO_THRESHOLD && tagged::is_heap_word(word) && !seen.insert(word)
+            {
+                continue;
+            }
+            visited += 1;
             term.pin_legacy_writable_leaf_for_escape();
             push_heap_word_children(term, &mut pending);
         }
+    }
+
+    #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
+    fn legacy_writable_pin_step_count(&self) -> usize {
+        let mut steps = 0;
+        self.walk_legacy_writables_for_escape(|| steps += 1);
+        steps
     }
 }
 
@@ -499,6 +526,132 @@ mod tests {
 
     fn atom(s: &str) -> Term {
         Term::from(AtomIndex::pack(s.parse().expect("valid atom"), 0, 0))
+    }
+
+    fn atom_index(s: &str) -> AtomIndex {
+        AtomIndex::pack(s.parse().expect("valid atom"), 0, 0)
+    }
+
+    #[cfg(all(
+        not(feature = "term-heap-kernel-migration"),
+        not(feature = "safe-cons-box"),
+        feature = "unsafe-arena"
+    ))]
+    #[test]
+    fn legacy_writable_pin_walk_is_bounded_by_shared_graph_size() {
+        fn shared_dag(depth: u32) -> Term {
+            if depth == 0 {
+                return Term::nil();
+            }
+            let child = shared_dag(depth - 1);
+            Term::tuple(vec![child.clone(), child])
+        }
+
+        let source = shared_dag(24);
+        let ReprView::Tuple(children) = source.view() else {
+            panic!("shared DAG root must be a tuple")
+        };
+        assert_eq!(
+            children[0].raw_word(),
+            children[1].raw_word(),
+            "the arena representation must retain the source alias"
+        );
+
+        let steps = source.legacy_writable_pin_step_count();
+        assert!(
+            steps <= 256,
+            "a 24-node shared DAG required {steps} writable-pin steps"
+        );
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn legacy_writable_pin_walk_reaches_distinct_and_shared_leases() {
+        fn writable(capacity: usize, used: usize, byte: u8) -> Term {
+            Term::writable_binary(capacity)
+                .append_writable_bitstring(
+                    &vec![byte; used],
+                    (used * 8) as u64,
+                    crate::WritableAppendMode::Private,
+                )
+                .expect("writable payload fits its capacity")
+                .term
+        }
+
+        let shared = writable(600, 300, 0x5a);
+        let shared_alias = shared.clone();
+        let distinct = writable(700, 320, 0xa5);
+        assert_eq!(shared.binary_referenced_byte_size(), Some(600));
+        assert_eq!(distinct.binary_referenced_byte_size(), Some(700));
+
+        let record = Term::native_record(NativeRecord {
+            module: atom_index("pin_walk"),
+            name: atom_index("payload"),
+            is_exported: true,
+            fields: vec![
+                (atom_index("shared"), shared_alias),
+                (atom_index("distinct"), distinct.clone()),
+            ],
+        });
+        let fun = Term::fun(FunClosure {
+            module: atom_index("pin_walk"),
+            function: atom_index("retain"),
+            arity: 0,
+            fun_label: 0,
+            env: vec![record, shared.clone()],
+            index: 0,
+            old_index: 0,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: FunKind::Local,
+            creator: None,
+        });
+        let source = Term::map_from_pairs(vec![(atom("payload"), fun)]);
+        let copied = source.copy_into(&mut crate::Arena::off_heap());
+
+        assert_eq!(copied, source);
+        assert_eq!(shared.binary_referenced_byte_size(), Some(300));
+        assert_eq!(distinct.binary_referenced_byte_size(), Some(320));
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn legacy_writable_pin_walk_crosses_hamt_and_detached_boundaries() {
+        let writable = Term::writable_binary(600)
+            .append_writable_bitstring(
+                &vec![0x5a; 300],
+                300 * 8,
+                crate::WritableAppendMode::Private,
+            )
+            .expect("writable payload fits its capacity")
+            .term;
+        let pairs = (0..33)
+            .map(|key| {
+                let value = if key == 32 {
+                    writable.clone()
+                } else {
+                    Term::int(key)
+                };
+                (Term::int(key), value)
+            })
+            .collect();
+        let map = Term::map_from_pairs(pairs);
+
+        assert!(matches!(map.view(), ReprView::HamtMap(_)));
+        assert_eq!(
+            writable.binary_referenced_byte_size(),
+            Some(300),
+            "HAMT construction must pin a writable value before sharing it"
+        );
+        assert_eq!(
+            map.legacy_writable_pin_step_count(),
+            67,
+            "the pin walk must visit the HAMT root and every key/value root"
+        );
+
+        let detached = crate::OffHeapTerm::detach(&map);
+        assert_eq!(detached.as_term(), &map);
+        assert_eq!(writable.binary_referenced_byte_size(), Some(300));
     }
 
     #[test]

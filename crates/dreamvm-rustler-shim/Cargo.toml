@@ -24,6 +24,7 @@ dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 # `load_nif` on-load commits (there is no `.so` basename to key on). A rustler
 # crate depends only on `rustler`, so the type is reached through this shim.
 dreamvm-code-server = { path = "../dreamvm-code-server" }
+dreamvm-process = { path = "../dreamvm-process", optional = true }
 # A dirty `#[nif]` lowers to a dirty `#[bif]`, whose generated body references
 # `CancelToken` and tokio (the offload trap); the shim re-exports both through
 # `__private` so the facade rewrite resolves, exactly as `dreamvm-native` does.
@@ -69,6 +70,20 @@ nif_version_2_15 = ["nif_version_2_14"]
 nif_version_2_16 = ["nif_version_2_15"]
 nif_version_2_17 = ["nif_version_2_16"]
 serde = ["dep:serde"]
+# Internal runtime composition for the source-free selected callback arena.
+# Linked native crates do not select this directly; the owning scheduler does.
+term-heap-kernel-migration = [
+    "dreamvm-bif-erlang/term-heap-kernel-migration",
+    "dreamvm-bif-traits/term-heap-kernel-migration",
+    "dreamvm-code-server/term-heap-kernel-migration",
+    "dreamvm-error/term-heap-kernel-migration",
+    "dreamvm-etf/term-heap-kernel-migration",
+    "dreamvm-nif/term-heap-kernel-migration",
+    "dep:dreamvm-process",
+    "dreamvm-process/term-heap-kernel-migration",
+    "dreamvm-resources/term-heap-kernel-migration",
+    "dreamvm-term/term-heap-kernel-migration",
+]
 
 # Do not declare upstream's `allocator` feature: it installs an ERTS-backed
 # global allocator, which DREAM permanently declines rather than accepting as

@@ -59,7 +59,7 @@ use dreamvm_sched::{EntryPoint, Scheduler, SpawnOpts};
 use dreamvm_term::{ReprView, Term};
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
 
-fn lower_module(sched: &Scheduler, label: &str, bytes: &[u8]) -> DreamModule {
+fn lower_module(_sched: &Scheduler, label: &str, bytes: &[u8]) -> DreamModule {
     let repr = dreamvm_loader::parse_beam(bytes)
         .unwrap_or_else(|e| panic!("{label}.beam: parse failed: {e:?}"));
     dreamvm_ir::lower(&repr, &BifTable::new())

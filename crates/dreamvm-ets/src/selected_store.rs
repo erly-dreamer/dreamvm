@@ -1,0 +1,893 @@
+//! Selected ETS table-owned Store publication.
+//!
+//! The term crate owns the persistent roots. This layer adds one ETS table
+//! identity and publication generation, so semantic preparation can happen
+//! without a table lock and the final version swap is allocation-free.
+
+use std::fmt;
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use dreamvm_term::{
+    OwnedTerm, ResidentEtsHashCandidate, ResidentEtsHashMutationFailure,
+    ResidentEtsHashPreparedMutation, ResidentEtsHashPreparedRemoval, ResidentEtsHashQueryRoute,
+    ResidentEtsHashRemovalFailure, ResidentEtsHashSelectedRoute, ResidentEtsHashSnapshot,
+    ResidentEtsHashSnapshotStep, ResidentEtsHashStatistics, ResidentEtsHashStoreVersion,
+    ResidentEtsObjectCursor, ResidentEtsSetLookupFailure, ResidentEtsSetMutationFailure,
+    ResidentEtsSetMutationOutcome, ResidentEtsSetSnapshot, ResidentEtsSetStoreVersion,
+    VmIdentityDomain,
+};
+
+use crate::TableId;
+
+/// Why a prepared selected ETS table mutation did not publish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentEtsSetCommitRejection {
+    /// Another successful mutation advanced the table publication.
+    StalePublication,
+    /// A checked generation bound was exceeded.
+    SystemLimit,
+    /// The receipt did not belong to this table.
+    Invariant,
+}
+
+struct ResidentEtsSetPublication {
+    generation: u64,
+    version: ResidentEtsSetStoreVersion,
+}
+
+/// One immutable, generation-qualified table snapshot.
+#[must_use = "an ETS snapshot retains the exact source version"]
+pub struct ResidentEtsSetTableSnapshot {
+    table: TableId,
+    generation: u64,
+    version: ResidentEtsSetStoreVersion,
+}
+
+impl ResidentEtsSetTableSnapshot {
+    /// Exact table identity carried by this snapshot.
+    #[must_use]
+    pub const fn table(&self) -> TableId {
+        self.table
+    }
+
+    /// Exact publication generation carried by this snapshot.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Number of rows in this immutable snapshot.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.version.len()
+    }
+
+    /// Look up one exact key in this immutable snapshot.
+    pub fn lookup(&self, key: OwnedTerm) -> Result<Option<OwnedTerm>, ResidentEtsSetLookupFailure> {
+        self.version.lookup(key)
+    }
+
+    /// Retain a bounded physical traversal of this exact version.
+    #[must_use]
+    pub fn begin_rows(&self) -> ResidentEtsSetSnapshot {
+        self.version.clone().begin_snapshot()
+    }
+
+    /// Prepare one last-wins replacement and retain the exact sources for a
+    /// stale-publication retry.
+    pub fn prepare_replace(
+        &self,
+        key: OwnedTerm,
+        object: OwnedTerm,
+    ) -> Result<ResidentEtsSetPreparedMutation, ResidentEtsSetMutationFailure> {
+        let retry_key = key.clone();
+        let retry_object = object.clone();
+        let mutation = self.version.replace(key, object)?;
+        Ok(ResidentEtsSetPreparedMutation {
+            table: self.table,
+            base_generation: self.generation,
+            replacement: mutation.into_version(),
+            retry_key,
+            retry_object: Some(retry_object),
+            kind: ResidentEtsSetMutationKind::Replace,
+        })
+    }
+
+    /// Prepare one insert-if-absent operation.
+    pub fn prepare_insert_new(
+        &self,
+        key: OwnedTerm,
+        object: OwnedTerm,
+    ) -> Result<ResidentEtsSetPreparedMutation, ResidentEtsSetMutationFailure> {
+        let retry_key = key.clone();
+        let retry_object = object.clone();
+        let mutation = self.version.insert_new(key, object)?;
+        let kind = match mutation.outcome() {
+            ResidentEtsSetMutationOutcome::Published => ResidentEtsSetMutationKind::InsertNew,
+            ResidentEtsSetMutationOutcome::AlreadyPresent => {
+                ResidentEtsSetMutationKind::AlreadyPresent
+            }
+        };
+        Ok(ResidentEtsSetPreparedMutation {
+            table: self.table,
+            base_generation: self.generation,
+            replacement: mutation.into_version(),
+            retry_key,
+            retry_object: Some(retry_object),
+            kind,
+        })
+    }
+
+    /// Prepare one exact-key erase.
+    pub fn prepare_erase(
+        &self,
+        key: OwnedTerm,
+    ) -> Result<ResidentEtsSetPreparedMutation, ResidentEtsSetLookupFailure> {
+        let retry_key = key.clone();
+        let erased = self.version.erase(key)?;
+        let removed = erased.removed();
+        Ok(ResidentEtsSetPreparedMutation {
+            table: self.table,
+            base_generation: self.generation,
+            replacement: Some(erased.into_version()),
+            retry_key,
+            retry_object: None,
+            kind: ResidentEtsSetMutationKind::Erase { removed },
+        })
+    }
+}
+
+/// Semantic kind and scalar result of a prepared set mutation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentEtsSetMutationKind {
+    /// Last-wins insertion or replacement.
+    Replace,
+    /// Insert-if-absent prepared a new version.
+    InsertNew,
+    /// Insert-if-absent observed an existing exact key.
+    AlreadyPresent,
+    /// Exact-key erase and whether a row was removed.
+    Erase {
+        /// Whether the exact key existed in the source version.
+        removed: bool,
+    },
+}
+
+/// One unpublished set mutation with exact stale-retry sources.
+#[must_use = "a prepared ETS mutation must publish or return its source owners"]
+pub struct ResidentEtsSetPreparedMutation {
+    table: TableId,
+    base_generation: u64,
+    replacement: Option<ResidentEtsSetStoreVersion>,
+    retry_key: OwnedTerm,
+    retry_object: Option<OwnedTerm>,
+    kind: ResidentEtsSetMutationKind,
+}
+
+impl ResidentEtsSetPreparedMutation {
+    /// Semantic result of this prepared mutation.
+    #[must_use]
+    pub const fn kind(&self) -> ResidentEtsSetMutationKind {
+        self.kind
+    }
+
+    /// Consume a rejected receipt into its exact retry sources.
+    #[must_use]
+    pub fn into_sources(self) -> (OwnedTerm, Option<OwnedTerm>) {
+        let Self {
+            replacement,
+            retry_key,
+            retry_object,
+            ..
+        } = self;
+        drop(replacement);
+        (retry_key, retry_object)
+    }
+}
+
+/// Successful linearization of one prepared point operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResidentEtsSetCommitOutcome {
+    /// New current generation, or the observed generation for a no-op.
+    pub generation: u64,
+    /// Semantic result of the operation.
+    pub kind: ResidentEtsSetMutationKind,
+}
+
+/// Why a prepared set mutation did not publish.
+#[must_use = "a failed ETS commit retains the complete prepared mutation"]
+pub struct ResidentEtsSetCommitFailure {
+    mutation: ResidentEtsSetPreparedMutation,
+    rejection: ResidentEtsSetCommitRejection,
+}
+
+impl fmt::Debug for ResidentEtsSetCommitFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentEtsSetCommitFailure")
+            .field("table", &self.mutation.table)
+            .field("base_generation", &self.mutation.base_generation)
+            .field("kind", &self.mutation.kind)
+            .field("has_replacement", &self.mutation.replacement.is_some())
+            .field("rejection", &self.rejection)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ResidentEtsSetCommitFailure {
+    /// Consume the failure into the exact mutation and rejection.
+    #[must_use]
+    pub fn into_parts(
+        self,
+    ) -> (
+        ResidentEtsSetPreparedMutation,
+        ResidentEtsSetCommitRejection,
+    ) {
+        (self.mutation, self.rejection)
+    }
+}
+
+/// One selected ETS set table's immutable version publisher.
+pub struct ResidentEtsSetTable {
+    table: TableId,
+    publication: RwLock<ResidentEtsSetPublication>,
+}
+
+impl ResidentEtsSetTable {
+    /// Create one empty set for an exact table and VM.
+    #[must_use]
+    pub fn new(table: TableId, vm: VmIdentityDomain) -> Self {
+        Self {
+            table,
+            publication: RwLock::new(ResidentEtsSetPublication {
+                generation: 0,
+                version: ResidentEtsSetStoreVersion::new(vm),
+            }),
+        }
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, ResidentEtsSetPublication> {
+        self.publication
+            .read()
+            .expect("selected ETS set publication poisoned")
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, ResidentEtsSetPublication> {
+        self.publication
+            .write()
+            .expect("selected ETS set publication poisoned")
+    }
+
+    /// Retain one coherent current version without holding its publication
+    /// lock through semantic work.
+    #[must_use]
+    pub fn snapshot(&self) -> ResidentEtsSetTableSnapshot {
+        let current = self.read();
+        ResidentEtsSetTableSnapshot {
+            table: self.table,
+            generation: current.generation,
+            version: current.version.clone(),
+        }
+    }
+
+    /// Publish one allocation-complete mutation after exact generation
+    /// revalidation. A stale or overflowing commit retains the whole receipt.
+    pub fn commit(
+        &self,
+        mutation: ResidentEtsSetPreparedMutation,
+    ) -> Result<ResidentEtsSetCommitOutcome, ResidentEtsSetCommitFailure> {
+        let mut current = self.write();
+        if mutation.table != self.table {
+            return Err(ResidentEtsSetCommitFailure {
+                mutation,
+                rejection: ResidentEtsSetCommitRejection::Invariant,
+            });
+        }
+        if mutation.base_generation != current.generation {
+            return Err(ResidentEtsSetCommitFailure {
+                mutation,
+                rejection: ResidentEtsSetCommitRejection::StalePublication,
+            });
+        }
+        let kind = mutation.kind;
+        let next_generation = if mutation.replacement.is_some() {
+            match current.generation.checked_add(1) {
+                Some(next) => next,
+                None => {
+                    return Err(ResidentEtsSetCommitFailure {
+                        mutation,
+                        rejection: ResidentEtsSetCommitRejection::SystemLimit,
+                    });
+                }
+            }
+        } else {
+            current.generation
+        };
+        let ResidentEtsSetPreparedMutation {
+            replacement,
+            retry_key,
+            retry_object,
+            ..
+        } = mutation;
+        if let Some(replacement) = replacement {
+            current.version = replacement;
+            current.generation = next_generation;
+        }
+        drop((retry_key, retry_object));
+        Ok(ResidentEtsSetCommitOutcome {
+            generation: next_generation,
+            kind,
+        })
+    }
+}
+
+struct ResidentEtsHashPublication {
+    generation: u64,
+    version: ResidentEtsHashStoreVersion,
+}
+
+/// One callback-free immutable snapshot of a selected hash-backed table.
+#[must_use = "an ETS hash snapshot retains its exact publication"]
+pub struct ResidentEtsHashTableSnapshot {
+    table: TableId,
+    generation: u64,
+    version: ResidentEtsHashStoreVersion,
+}
+
+impl ResidentEtsHashTableSnapshot {
+    /// Exact table identity carried by this snapshot.
+    #[must_use]
+    pub const fn table(&self) -> TableId {
+        self.table
+    }
+
+    /// Exact publication generation carried by this snapshot.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Number of exact keys in this snapshot.
+    #[must_use]
+    pub fn key_count(&self) -> usize {
+        self.version.key_count()
+    }
+
+    /// Number of retained objects in this snapshot.
+    #[must_use]
+    pub const fn object_count(&self) -> usize {
+        self.version.object_count()
+    }
+
+    /// Backend-owned internal statistics for this exact immutable version.
+    #[must_use]
+    pub fn statistics(&self) -> ResidentEtsHashStatistics {
+        self.version.statistics()
+    }
+
+    /// Begin a bounded traversal of every table object.
+    pub fn begin_objects(
+        &self,
+        reverse: bool,
+    ) -> Result<ResidentEtsHashSnapshot, dreamvm_term::ResidentEtsSetStoreRejection> {
+        self.version.begin_snapshot(reverse)
+    }
+
+    /// Freeze one callback-free exact-hash route for bounded upper semantics.
+    pub fn query(
+        &self,
+        exact_hash: u64,
+    ) -> Result<ResidentEtsHashTableQueryRoute, dreamvm_term::ResidentEtsSetStoreRejection> {
+        Ok(ResidentEtsHashTableQueryRoute {
+            table: self.table,
+            base_generation: self.generation,
+            route: self.version.query(exact_hash)?,
+        })
+    }
+}
+
+/// One version-qualified callback-free hash route.
+#[must_use = "an ETS hash route must be selected, mutated, or retired"]
+pub struct ResidentEtsHashTableQueryRoute {
+    table: TableId,
+    base_generation: u64,
+    route: ResidentEtsHashQueryRoute,
+}
+
+impl ResidentEtsHashTableQueryRoute {
+    /// Number of same-hash candidates requiring exact upper comparison.
+    #[must_use]
+    pub fn candidate_count(&self) -> usize {
+        self.route.candidate_count()
+    }
+
+    /// Clone one candidate key into independent term-owned storage.
+    pub fn candidate(
+        &self,
+        index: usize,
+    ) -> Result<Option<ResidentEtsHashCandidate>, dreamvm_term::ResidentEtsSetStoreRejection> {
+        self.route.candidate(index)
+    }
+
+    /// Select one exact candidate proven by the upper semantic engine.
+    pub fn select(
+        self,
+        index: usize,
+    ) -> Result<ResidentEtsHashTableSelectedRoute, dreamvm_term::ResidentEtsSetStoreRejection> {
+        Ok(ResidentEtsHashTableSelectedRoute {
+            table: self.table,
+            base_generation: self.base_generation,
+            route: self.route.select(index)?,
+        })
+    }
+
+    /// Prepare one absent exact-key insertion in proven collision order.
+    pub fn prepare_missing_insert(
+        self,
+        key: OwnedTerm,
+        objects: Vec<OwnedTerm>,
+        collision_insertion: usize,
+    ) -> Result<ResidentEtsHashPreparedTableMutation, ResidentEtsHashTablePrepareFailure> {
+        let table = self.table;
+        let base_generation = self.base_generation;
+        self.route
+            .prepare_missing_insert(key, objects, collision_insertion)
+            .map(|prepared| {
+                ResidentEtsHashPreparedTableMutation::from_mutation(
+                    table,
+                    base_generation,
+                    prepared,
+                )
+            })
+            .map_err(|failure| ResidentEtsHashTablePrepareFailure {
+                table,
+                base_generation,
+                failure,
+            })
+    }
+}
+
+/// One version-qualified exact selected key.
+#[must_use = "an ETS selected route must be read, mutated, or retired"]
+pub struct ResidentEtsHashTableSelectedRoute {
+    table: TableId,
+    base_generation: u64,
+    route: ResidentEtsHashSelectedRoute,
+}
+
+impl ResidentEtsHashTableSelectedRoute {
+    /// Clone a bounded cursor over the exact selected bucket.
+    pub fn objects(
+        &self,
+    ) -> Result<ResidentEtsObjectCursor, dreamvm_term::ResidentEtsSetStoreRejection> {
+        self.route.objects()
+    }
+
+    /// Prepare one exact-key bucket replacement.
+    pub fn prepare_replace(
+        self,
+        key: OwnedTerm,
+        objects: Vec<OwnedTerm>,
+    ) -> Result<ResidentEtsHashPreparedTableMutation, ResidentEtsHashTablePrepareFailure> {
+        let table = self.table;
+        let base_generation = self.base_generation;
+        self.route
+            .prepare_replace(key, objects)
+            .map(|prepared| {
+                ResidentEtsHashPreparedTableMutation::from_mutation(
+                    table,
+                    base_generation,
+                    prepared,
+                )
+            })
+            .map_err(|failure| ResidentEtsHashTablePrepareFailure {
+                table,
+                base_generation,
+                failure,
+            })
+    }
+
+    /// Prepare removal of this exact key.
+    pub fn prepare_remove(
+        self,
+    ) -> Result<ResidentEtsHashPreparedTableMutation, ResidentEtsHashTableRemovalFailure> {
+        let table = self.table;
+        let base_generation = self.base_generation;
+        self.route
+            .prepare_remove()
+            .map(|prepared| {
+                ResidentEtsHashPreparedTableMutation::from_removal(table, base_generation, prepared)
+            })
+            .map_err(|failure| ResidentEtsHashTableRemovalFailure {
+                table,
+                base_generation,
+                failure,
+            })
+    }
+}
+
+/// Semantic result of one callback-free hash mutation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentEtsHashMutationKind {
+    /// One key bucket was inserted or replaced.
+    Put {
+        /// Whether the exact key was absent.
+        inserted: bool,
+    },
+    /// One exact key and all its objects were removed.
+    Remove {
+        /// Number of removed objects.
+        removed_objects: usize,
+    },
+}
+
+/// One allocation-complete version-qualified hash mutation.
+#[must_use = "a prepared ETS hash mutation must publish or retire"]
+pub struct ResidentEtsHashPreparedTableMutation {
+    table: TableId,
+    base_generation: u64,
+    replacement: ResidentEtsHashStoreVersion,
+    kind: ResidentEtsHashMutationKind,
+}
+
+impl ResidentEtsHashPreparedTableMutation {
+    fn from_mutation(
+        table: TableId,
+        base_generation: u64,
+        prepared: ResidentEtsHashPreparedMutation,
+    ) -> Self {
+        let inserted = prepared.inserted();
+        Self {
+            table,
+            base_generation,
+            replacement: prepared.into_version(),
+            kind: ResidentEtsHashMutationKind::Put { inserted },
+        }
+    }
+
+    fn from_removal(
+        table: TableId,
+        base_generation: u64,
+        prepared: ResidentEtsHashPreparedRemoval,
+    ) -> Self {
+        let removed_objects = prepared.removed_objects();
+        Self {
+            table,
+            base_generation,
+            replacement: prepared.into_version(),
+            kind: ResidentEtsHashMutationKind::Remove { removed_objects },
+        }
+    }
+
+    /// Semantic result of this prepared mutation.
+    #[must_use]
+    pub const fn kind(&self) -> ResidentEtsHashMutationKind {
+        self.kind
+    }
+}
+
+/// Reversible hash preparation refusal retaining opaque lower input owners.
+#[must_use = "a rejected ETS hash preparation retains its exact retry receipt"]
+pub struct ResidentEtsHashTablePrepareFailure {
+    table: TableId,
+    base_generation: u64,
+    failure: ResidentEtsHashMutationFailure,
+}
+
+impl ResidentEtsHashTablePrepareFailure {
+    /// Lower storage reason for the refusal.
+    #[must_use]
+    pub const fn rejection(&self) -> dreamvm_term::ResidentEtsSetStoreRejection {
+        self.failure.rejection()
+    }
+
+    /// Retry with the exact opaque owners retained by the lower receipt.
+    pub fn retry(
+        self,
+    ) -> Result<ResidentEtsHashPreparedTableMutation, ResidentEtsHashTablePrepareFailure> {
+        let Self {
+            table,
+            base_generation,
+            failure,
+        } = self;
+        failure
+            .retry()
+            .map(|prepared| {
+                ResidentEtsHashPreparedTableMutation::from_mutation(
+                    table,
+                    base_generation,
+                    prepared,
+                )
+            })
+            .map_err(|failure| ResidentEtsHashTablePrepareFailure {
+                table,
+                base_generation,
+                failure,
+            })
+    }
+}
+
+/// Reversible exact-key removal refusal.
+#[must_use = "a rejected ETS hash removal retains its exact selected route"]
+pub struct ResidentEtsHashTableRemovalFailure {
+    table: TableId,
+    base_generation: u64,
+    failure: ResidentEtsHashRemovalFailure,
+}
+
+impl ResidentEtsHashTableRemovalFailure {
+    /// Lower storage reason for the refusal.
+    #[must_use]
+    pub const fn rejection(&self) -> dreamvm_term::ResidentEtsSetStoreRejection {
+        self.failure.rejection()
+    }
+
+    /// Retry without reconstructing the exact selected route.
+    pub fn retry(
+        self,
+    ) -> Result<ResidentEtsHashPreparedTableMutation, ResidentEtsHashTableRemovalFailure> {
+        let Self {
+            table,
+            base_generation,
+            failure,
+        } = self;
+        failure
+            .retry()
+            .map(|prepared| {
+                ResidentEtsHashPreparedTableMutation::from_removal(table, base_generation, prepared)
+            })
+            .map_err(|failure| ResidentEtsHashTableRemovalFailure {
+                table,
+                base_generation,
+                failure,
+            })
+    }
+}
+
+/// One selected hash-backed ETS table publication.
+pub struct ResidentEtsHashTable {
+    table: TableId,
+    publication: RwLock<ResidentEtsHashPublication>,
+}
+
+impl ResidentEtsHashTable {
+    /// Create one empty hash-backed table for an exact VM.
+    #[must_use]
+    pub fn new(table: TableId, vm: VmIdentityDomain) -> Self {
+        Self {
+            table,
+            publication: RwLock::new(ResidentEtsHashPublication {
+                generation: 0,
+                version: ResidentEtsHashStoreVersion::new(vm),
+            }),
+        }
+    }
+
+    /// Retain one immutable current version.
+    #[must_use]
+    pub fn snapshot(&self) -> ResidentEtsHashTableSnapshot {
+        let current = self
+            .publication
+            .read()
+            .expect("selected ETS hash publication poisoned");
+        ResidentEtsHashTableSnapshot {
+            table: self.table,
+            generation: current.generation,
+            version: current.version.clone(),
+        }
+    }
+
+    /// Publish one allocation-complete mutation after generation validation.
+    pub fn commit(
+        &self,
+        mutation: ResidentEtsHashPreparedTableMutation,
+    ) -> Result<ResidentEtsHashCommitOutcome, ResidentEtsHashCommitFailure> {
+        let mut current = self
+            .publication
+            .write()
+            .expect("selected ETS hash publication poisoned");
+        if mutation.table != self.table {
+            return Err(ResidentEtsHashCommitFailure {
+                mutation,
+                rejection: ResidentEtsSetCommitRejection::Invariant,
+            });
+        }
+        if mutation.base_generation != current.generation {
+            return Err(ResidentEtsHashCommitFailure {
+                mutation,
+                rejection: ResidentEtsSetCommitRejection::StalePublication,
+            });
+        }
+        let Some(next_generation) = current.generation.checked_add(1) else {
+            return Err(ResidentEtsHashCommitFailure {
+                mutation,
+                rejection: ResidentEtsSetCommitRejection::SystemLimit,
+            });
+        };
+        let ResidentEtsHashPreparedTableMutation {
+            replacement, kind, ..
+        } = mutation;
+        current.version = replacement;
+        current.generation = next_generation;
+        Ok(ResidentEtsHashCommitOutcome {
+            generation: next_generation,
+            kind,
+        })
+    }
+}
+
+/// Successful publication of one selected hash-table mutation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResidentEtsHashCommitOutcome {
+    /// New exact publication generation.
+    pub generation: u64,
+    /// Semantic result of the mutation.
+    pub kind: ResidentEtsHashMutationKind,
+}
+
+/// Failed publication retaining the complete unpublished mutation.
+#[must_use = "a failed ETS hash commit retains its prepared mutation"]
+pub struct ResidentEtsHashCommitFailure {
+    mutation: ResidentEtsHashPreparedTableMutation,
+    rejection: ResidentEtsSetCommitRejection,
+}
+
+impl ResidentEtsHashCommitFailure {
+    /// Consume the failure into its exact mutation and reason.
+    #[must_use]
+    pub fn into_parts(
+        self,
+    ) -> (
+        ResidentEtsHashPreparedTableMutation,
+        ResidentEtsSetCommitRejection,
+    ) {
+        (self.mutation, self.rejection)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn small(value: i64) -> OwnedTerm {
+        OwnedTerm::portable_small(value).unwrap()
+    }
+
+    fn insert_object(table: &ResidentEtsHashTable, hash: u64, key: i64, object: i64) {
+        let route = table.snapshot().query(hash).unwrap();
+        assert_eq!(route.candidate_count(), 0);
+        let mutation = route
+            .prepare_missing_insert(small(key), vec![small(object)], 0)
+            .unwrap_or_else(|_| panic!("missing hash object prepares"));
+        table
+            .commit(mutation)
+            .unwrap_or_else(|_| panic!("hash object publishes"));
+    }
+
+    #[test]
+    fn point_mutation_is_unpublished_until_generation_checked_commit() {
+        let table = ResidentEtsSetTable::new(TableId(7), VmIdentityDomain::new());
+        let first = table.snapshot();
+        let second = table.snapshot();
+        let first = first.prepare_replace(small(1), small(10)).unwrap();
+        assert_eq!(table.snapshot().len(), 0);
+        assert_eq!(table.commit(first).unwrap().generation, 1);
+
+        let stale = second.prepare_replace(small(2), small(20)).unwrap();
+        let (stale, rejection) = table.commit(stale).unwrap_err().into_parts();
+        assert_eq!(rejection, ResidentEtsSetCommitRejection::StalePublication);
+        let (key, object) = stale.into_sources();
+        let retry = table
+            .snapshot()
+            .prepare_replace(key, object.unwrap())
+            .unwrap();
+        assert_eq!(table.commit(retry).unwrap().generation, 2);
+        assert_eq!(table.snapshot().len(), 2);
+    }
+
+    #[test]
+    fn exact_bucket_remove_is_unpublished_and_requeries_after_stale_commit() {
+        let table = ResidentEtsHashTable::new(TableId(9), VmIdentityDomain::new());
+        let insert = table
+            .snapshot()
+            .query(0x21)
+            .unwrap()
+            .prepare_missing_insert(small(1), vec![small(10), small(11)], 0)
+            .unwrap_or_else(|_| panic!("bag bucket prepares"));
+        table
+            .commit(insert)
+            .unwrap_or_else(|_| panic!("bag bucket publishes"));
+
+        let stale_remove = table
+            .snapshot()
+            .query(0x21)
+            .unwrap()
+            .select(0)
+            .unwrap()
+            .prepare_remove()
+            .unwrap_or_else(|_| panic!("exact removal prepares"));
+        assert_eq!(table.snapshot().key_count(), 1);
+        assert_eq!(table.snapshot().object_count(), 2);
+
+        insert_object(&table, 0x22, 2, 20);
+        let (_stale_remove, rejection) = table.commit(stale_remove).unwrap_err().into_parts();
+        assert_eq!(rejection, ResidentEtsSetCommitRejection::StalePublication);
+        assert_eq!(table.snapshot().key_count(), 2);
+        assert_eq!(table.snapshot().object_count(), 3);
+
+        let remove = table
+            .snapshot()
+            .query(0x21)
+            .unwrap()
+            .select(0)
+            .unwrap()
+            .prepare_remove()
+            .unwrap_or_else(|_| panic!("rederived exact removal prepares"));
+        let outcome = table
+            .commit(remove)
+            .unwrap_or_else(|_| panic!("rederived exact removal publishes"));
+        assert_eq!(
+            outcome.kind,
+            ResidentEtsHashMutationKind::Remove { removed_objects: 2 }
+        );
+        assert_eq!(table.snapshot().key_count(), 1);
+        assert_eq!(table.snapshot().object_count(), 1);
+    }
+
+    #[test]
+    fn insert_new_false_is_a_version_bound_noop() {
+        let table = ResidentEtsSetTable::new(TableId(11), VmIdentityDomain::new());
+        let insert = table
+            .snapshot()
+            .prepare_replace(small(1), small(10))
+            .unwrap();
+        table.commit(insert).unwrap();
+        let duplicate = table
+            .snapshot()
+            .prepare_insert_new(small(1), small(99))
+            .unwrap();
+        assert_eq!(duplicate.kind(), ResidentEtsSetMutationKind::AlreadyPresent);
+        let outcome = table.commit(duplicate).unwrap();
+        assert_eq!(outcome.generation, 1);
+        assert_eq!(table.snapshot().len(), 1);
+    }
+
+    #[test]
+    fn foldl_sums_all_values() {
+        let table = ResidentEtsHashTable::new(TableId(13), VmIdentityDomain::new());
+        insert_object(&table, 1, 1, 10);
+        insert_object(&table, 2, 2, 20);
+        insert_object(&table, 3, 3, 30);
+        let snapshot = table.snapshot();
+        let mut cursor = snapshot.begin_objects(false).unwrap();
+        let mut sum = 0;
+        while let ResidentEtsHashSnapshotStep::Object(object) = cursor.next().unwrap() {
+            sum += object.as_portable_small().unwrap();
+        }
+        assert_eq!(sum, 60);
+    }
+
+    #[test]
+    fn foldl_threads_real_ctx_to_fold_fun() {
+        struct Recorder {
+            touches: usize,
+            accumulator: i64,
+        }
+
+        let table = ResidentEtsHashTable::new(TableId(14), VmIdentityDomain::new());
+        insert_object(&table, 1, 1, 10);
+        insert_object(&table, 2, 2, 20);
+        let snapshot = table.snapshot();
+        let mut cursor = snapshot.begin_objects(false).unwrap();
+        let mut recorder = Recorder {
+            touches: 0,
+            accumulator: 0,
+        };
+        while let ResidentEtsHashSnapshotStep::Object(object) = cursor.next().unwrap() {
+            recorder.touches += 1;
+            recorder.accumulator += object.as_portable_small().unwrap();
+        }
+        assert_eq!(recorder.touches, 2);
+        assert_eq!(recorder.accumulator, 30);
+    }
+}

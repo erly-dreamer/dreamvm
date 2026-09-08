@@ -318,6 +318,20 @@ pub(crate) enum PendingPlan {
     },
 }
 
+/// Rootless scheduler view of the exact pending BEAM intent at the spawn FIFO
+/// front.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PendingBeamIntentHeader {
+    Mfa {
+        module: dreamvm_term::AtomIndex,
+        function: dreamvm_term::AtomIndex,
+        arity: usize,
+    },
+    BadArityFun,
+    BadFunTuple,
+}
+
 /// One active execution owner for a resident.
 pub(crate) enum ActiveExecution {
     Taskless,
@@ -416,13 +430,6 @@ impl RustHostResidentStoreRootAuthority<'_> {
 #[cfg(feature = "beam")]
 impl TasklessResidentStoreRootAuthority<'_> {
     pub(crate) fn retain(&self) {}
-
-    /// Mint one sequential child proof for an exact taskless transaction.
-    pub(crate) fn reborrow(&mut self) -> TasklessResidentStoreRootAuthority<'_> {
-        TasklessResidentStoreRootAuthority {
-            _scope: PhantomData,
-        }
-    }
 }
 
 impl ResidentExecution {
@@ -1223,6 +1230,21 @@ impl PendingResidentIndex {
     fn insert_prepared(&mut self, address: ResidentAddress) {
         let _ = self.members.insert(address.slot);
         self.order.push(address);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn restore_prepared_front(&mut self, address: ResidentAddress) {
+        debug_assert!(
+            self.order.len() < self.order.capacity(),
+            "a withdrawn pending front retains its vector capacity"
+        );
+        let inserted = self.members.insert(address.slot);
+        assert!(
+            inserted,
+            "a withdrawn pending front is absent from membership"
+        );
+        self.order.push(address);
+        self.order.rotate_right(1);
     }
 
     fn remove(&mut self, slot: SlotId) {
@@ -2531,7 +2553,7 @@ impl ResidentStore {
     /// the task without taking the execution payload or exposing a general
     /// execution projection. Exact activation consumes the retained plan and
     /// rejects a resident which changed identity or execution class meanwhile.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn pending_beam_intent(
         &self,
         pid: &Pid,
@@ -2544,6 +2566,57 @@ impl ResidentStore {
             return Ok(None);
         };
         Ok(Some(intent.clone()))
+    }
+
+    /// Observe the rootless identity and arity of the selected spawn FIFO
+    /// front without moving its retained owned roles.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn pending_beam_intent_front(&self) -> Option<(Pid, PendingBeamIntentHeader)> {
+        let address = *self.pending_spawn.order.first()?;
+        self.prevalidate_address(address).ok()?;
+        let body = self.resident_body(address);
+        let ResidentExecution::PendingSpawn(PendingPlan::Beam(intent)) = &body.execution else {
+            return None;
+        };
+        let header = match intent {
+            SpawnIntent::Mfa {
+                module,
+                function,
+                args,
+            } => PendingBeamIntentHeader::Mfa {
+                module: module.clone(),
+                function: function.clone(),
+                arity: args.len(),
+            },
+            SpawnIntent::BadArityFun { .. } => PendingBeamIntentHeader::BadArityFun,
+            SpawnIntent::BadFunTuple { .. } => PendingBeamIntentHeader::BadFunTuple,
+        };
+        Some((body.process.pid.clone(), header))
+    }
+
+    /// Withdraw the exact selected spawn FIFO front while an asynchronous
+    /// module load owns its wakeup.
+    ///
+    /// The resident keeps the move-only intent. Module-load completion later
+    /// republishes the same resident through the ordinary reserved insertion.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn defer_pending_beam_intent_front(
+        &mut self,
+        pid: &Pid,
+    ) -> Result<bool, ResidentSeatError> {
+        let Some(mut lease) = self.lease_pid(pid)? else {
+            return Ok(false);
+        };
+        if !matches!(
+            lease.body().execution,
+            ResidentExecution::PendingSpawn(PendingPlan::Beam(_))
+        ) {
+            lease.restore_origin()?;
+            return Ok(false);
+        }
+        let _ = lease.take_pending_current(PendingResidentKind::Spawn);
+        lease.restore_origin()?;
+        Ok(true)
     }
 
     /// Read the BEAM task co-owned by one idle resident.
@@ -2591,6 +2664,9 @@ impl ResidentStore {
         };
         let value = lease
             .with_active_beam(|scope| {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let (task, _heap_scope, _roots, _resident) = scope.into_parts();
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let (task, _roots, _resident) = scope.into_parts();
                 write(task)
             })
@@ -2688,6 +2764,7 @@ impl ResidentStore {
         Ok(true)
     }
 
+    #[cfg(not(feature = "beam"))]
     pub(crate) fn resident_startup_drive_allowed(
         &self,
         pid: &Pid,
@@ -2768,6 +2845,16 @@ impl ResidentStore {
         self.arena[address.slot.index()]
             .body
             .as_deref()
+            .expect("an observed resident slot retains its body")
+    }
+
+    /// Mutably borrow one already validated resident body while no lease is
+    /// active for its slot.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn resident_body_mut(&mut self, address: ResidentAddress) -> &mut ResidentBody {
+        self.arena[address.slot.index()]
+            .body
+            .as_deref_mut()
             .expect("an observed resident slot retains its body")
     }
 
@@ -3400,9 +3487,7 @@ impl ResidentStore {
         retry_not_before_ms: u64,
     ) -> Result<(), ResidentSeatError> {
         let prepared = self.prepare_pending_pid(pid, PendingResidentKind::Service)?;
-        let Some(mut lease) = self.lease(prepared.address)? else {
-            return Err(ResidentSeatError::StaleDirectory);
-        };
+        let mut lease = self.lease(prepared.address)?;
         if lease.body().pending_owner_exit.is_some()
             || lease.body().deferred_owner_exit.is_some()
             || matches!(
@@ -3630,23 +3715,9 @@ impl ResidentStore {
             return Ok(None);
         };
         self.prevalidate_address(address)?;
-        assert_eq!(
-            self.pending_owner_exit.take_front(),
-            Some(address),
-            "the validated owner-exit front remains stable until withdrawal"
-        );
-        let prepared = PreparedPendingResident {
-            address,
-            kind: PendingResidentKind::OwnerExit,
-            insert: true,
-        };
-        match self.lease(address) {
-            Ok(lease) => Ok(Some((lease, prepared))),
-            Err(error) => {
-                self.commit_prepared_pending(prepared);
-                Err(error)
-            }
-        }
+        let mut lease = self.lease(address)?;
+        let prepared = lease.take_pending_current(PendingResidentKind::OwnerExit);
+        Ok(Some((lease, prepared)))
     }
 
     fn pending_index_mut(&mut self, kind: PendingResidentKind) -> &mut PendingResidentIndex {
@@ -4332,6 +4403,109 @@ pub(crate) struct RunLease<'store> {
     _thread_bound: PhantomData<Rc<()>>,
 }
 
+/// Rollback-armed claim of one selected pending BEAM intent.
+///
+/// The resident remains withdrawn and temporarily carries the zero-task
+/// execution shape while the child heap imports the intent's immutable roles.
+/// Dropping an uncommitted claim restores both the exact move-only intent and
+/// its original FIFO-front membership without allocation.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) struct PendingBeamIntentClaim<'claim, 'store> {
+    lease: &'claim mut RunLease<'store>,
+    intent: Option<SpawnIntent>,
+    pending: Option<PreparedPendingResident>,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl PendingBeamIntentClaim<'_, '_> {
+    pub(crate) fn take_intent(&mut self) -> SpawnIntent {
+        self.intent
+            .take()
+            .expect("an armed pending-spawn claim retains its exact intent")
+    }
+
+    pub(crate) fn restore_intent(&mut self, intent: SpawnIntent) {
+        assert!(
+            self.intent.replace(intent).is_none(),
+            "one pending-spawn claim restores its intent once"
+        );
+    }
+
+    pub(crate) fn process(&self) -> &Process {
+        self.lease.process()
+    }
+
+    pub(crate) fn process_mut(&mut self) -> &mut Process {
+        self.lease.process_mut()
+    }
+
+    pub(crate) fn with_heap_scope<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(
+            &'scope mut Process,
+            ProcessTermScope<'scope>,
+            TasklessResidentStoreRootAuthority<'scope>,
+        ) -> R,
+    ) -> R {
+        self.lease
+            .with_taskless_gc_scope(run)
+            .expect("a pending-spawn claim installs the exact zero-task shape")
+    }
+
+    pub(crate) fn commit(mut self, task: Task<crate::LatencyPolicy>) {
+        assert!(
+            self.intent.is_none(),
+            "a committed pending-spawn claim consumed its move-only intent"
+        );
+        let prior = std::mem::replace(
+            &mut self.lease.body_mut().execution,
+            ResidentExecution::Active(ActiveExecution::Beam(Box::new(task))),
+        );
+        assert!(
+            matches!(prior, ResidentExecution::Active(ActiveExecution::Taskless)),
+            "a pending-spawn commit replaces only its private zero-task shape"
+        );
+        self.pending.take();
+    }
+
+    pub(crate) fn commit_taskless(mut self) {
+        assert!(
+            self.intent.is_none(),
+            "a terminal pending-spawn claim consumed its move-only intent"
+        );
+        assert!(
+            matches!(
+                self.lease.body().execution,
+                ResidentExecution::Active(ActiveExecution::Taskless)
+            ),
+            "a terminal pending-spawn claim retains its private zero-task shape"
+        );
+        self.pending.take();
+    }
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl Drop for PendingBeamIntentClaim<'_, '_> {
+    fn drop(&mut self) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        let intent = self
+            .intent
+            .take()
+            .expect("an uncommitted pending-spawn claim retains its intent");
+        let prior = std::mem::replace(
+            &mut self.lease.body_mut().execution,
+            ResidentExecution::PendingSpawn(PendingPlan::Beam(intent)),
+        );
+        assert!(
+            matches!(prior, ResidentExecution::Active(ActiveExecution::Taskless)),
+            "pending-spawn rollback restores only its private zero-task shape"
+        );
+        self.lease.restore_pending_front(pending);
+    }
+}
+
 impl<'store> RunLease<'store> {
     fn store(&self) -> &ResidentStore {
         self.store
@@ -4412,8 +4586,95 @@ impl<'store> RunLease<'store> {
         self.body().execution.terminal_attachment()
     }
 
+    #[cfg(any(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
     pub(crate) fn execution_kind(&self) -> ResidentExecutionKind {
         self.body().execution.kind()
+    }
+
+    /// Claim the exact selected spawn FIFO front after all lease checks.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn claim_pending_beam_intent(
+        &mut self,
+    ) -> Result<PendingBeamIntentClaim<'_, 'store>, ResidentSeatError> {
+        if !matches!(
+            self.body().execution,
+            ResidentExecution::PendingSpawn(PendingPlan::Beam(_))
+        ) {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let pending = self.take_pending_current(PendingResidentKind::Spawn);
+        let prior = std::mem::replace(
+            &mut self.body_mut().execution,
+            ResidentExecution::Active(ActiveExecution::Taskless),
+        );
+        let ResidentExecution::PendingSpawn(PendingPlan::Beam(intent)) = prior else {
+            unreachable!("the pending-spawn variant was checked before withdrawal")
+        };
+        Ok(PendingBeamIntentClaim {
+            lease: self,
+            intent: Some(intent),
+            pending: Some(pending),
+        })
+    }
+
+    /// Withdraw the current resident's exact pending-index entry after its
+    /// lease has made every fallible ownership check.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn take_pending_current(&mut self, kind: PendingResidentKind) -> PreparedPendingResident {
+        let address = self.address;
+        let pending = self.store_mut().pending_index_mut(kind);
+        assert_eq!(
+            pending.order.first(),
+            Some(&address),
+            "a current pending claim retains the observed FIFO front"
+        );
+        assert_eq!(
+            pending.take_front(),
+            Some(address),
+            "a current pending claim withdraws its exact address"
+        );
+        PreparedPendingResident {
+            address,
+            kind,
+            insert: true,
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn remove_pending(&mut self, kind: PendingResidentKind) {
+        let slot = self.address.slot;
+        self.store_mut().pending_index_mut(kind).remove(slot);
+    }
+
+    /// Publish one pre-reserved pending membership while this resident stays
+    /// withdrawn.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_pending(&mut self, prepared: PreparedPendingResident) {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if prepared.kind == PendingResidentKind::OwnerExit {
+            self.remove_pending(PendingResidentKind::Service);
+            self.body_mut().pending_service = None;
+        }
+        self.store_mut().commit_prepared_pending(prepared);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn restore_pending_front(&mut self, prepared: PreparedPendingResident) {
+        assert!(
+            prepared.insert,
+            "a withdrawn pending front must be restored"
+        );
+        self.store_mut()
+            .pending_index_mut(prepared.kind)
+            .restore_prepared_front(prepared.address);
+    }
+
+    /// Cancel the exact coalesced service nomination before a stronger
+    /// terminal purpose restores this lease.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn clear_pending_service(&mut self) {
+        self.remove_pending(PendingResidentKind::Service);
+        self.body_mut().pending_service = None;
     }
 
     #[cfg(feature = "beam")]
@@ -4536,6 +4797,8 @@ impl<'store> RunLease<'store> {
         let _: &bool = pending_self_gc;
         let _: &bool = pending_self_system_task;
         let _: &bool = pending_self_signal_drain;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<PendingResidentServiceRetry> = pending_service;
         let _: fn(&ResidentBody) = ResidentBody::assert_gc_field_contract;
         Ok(())
     }
@@ -6302,6 +6565,25 @@ impl ActiveBeamResidentScope<'_> {
         }
     }
 
+    /// Visit every resident beside heap scalars available in this scope.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn visit_residents_with_heap_observation(
+        &self,
+        mut visit: impl for<'resident> FnMut(
+            &'resident Process,
+            Option<dreamvm_process::ProcessHeapObservation>,
+        ),
+    ) {
+        visit(self.process, None);
+        for (index, slot) in self.store.arena.iter().enumerate() {
+            if index != self.address.slot.index()
+                && let Some(body) = slot.body.as_deref()
+            {
+                visit(&body.process, Some(body.heap_observation()));
+            }
+        }
+    }
+
     pub(crate) fn has_pending(&self, kind: PendingResidentKind) -> bool {
         self.store.has_pending(kind)
     }
@@ -6335,10 +6617,11 @@ impl ActiveBeamResidentScope<'_> {
     pub(crate) fn commit_pending(&mut self, prepared: PreparedPendingResident) {
         #[cfg(feature = "term-heap-kernel-migration")]
         if prepared.kind == PendingResidentKind::OwnerExit {
+            let slot = self.address.slot;
             self.store
                 .pending_index_mut(PendingResidentKind::Service)
-                .remove(self.address.slot);
-            self.body_mut().pending_service = None;
+                .remove(slot);
+            *self.pending_service = None;
         }
         self.store.commit_prepared_pending(prepared);
     }
@@ -6353,7 +6636,7 @@ impl ActiveBeamResidentScope<'_> {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn clear_pending_service(&mut self) {
         self.remove_pending(PendingResidentKind::Service);
-        self.body_mut().pending_service = None;
+        *self.pending_service = None;
     }
 
     pub(crate) fn pending_pids(&mut self, kind: PendingResidentKind) -> Vec<Pid> {
@@ -6548,7 +6831,7 @@ impl ActiveBeamResidentScope<'_> {
         }
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn admit_beam_child(
         &mut self,
         state: &mut ProcessState,
@@ -7839,10 +8122,93 @@ mod tests {
     #[cfg(feature = "beam")]
     fn test_spawn_intent() -> SpawnIntent {
         SpawnIntent::BadFunTuple {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             tuple: OffHeapTerm::detach(&dreamvm_term::Term::atom(erly_symbols::Atom::known(
                 "child",
             ))),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            tuple: dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("child")),
         }
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn selected_spawn_claim_restores_exact_fifo_front_without_allocation() {
+        let mut fixture = Fixture::new();
+        let (first, first_address) =
+            fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+        let (second, second_address) =
+            fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+        for (pid, address) in [(&first, first_address), (&second, second_address)] {
+            let mut lease = fixture
+                .store
+                .lease(address)
+                .expect("pending child resident");
+            lease.body_mut().execution =
+                ResidentExecution::PendingSpawn(PendingPlan::Beam(test_spawn_intent()));
+            lease.finish_parked();
+            let pending = fixture
+                .store
+                .prepare_pending_pid(pid, PendingResidentKind::Spawn)
+                .expect("pending child publication was pre-reserved");
+            fixture.store.commit_prepared_pending(pending);
+        }
+
+        let original_capacity = fixture.store.pending_spawn.order.capacity();
+        let mut lease = fixture
+            .store
+            .lease_pid(&first)
+            .expect("first child lookup")
+            .expect("first child resident");
+        {
+            let mut claim = lease
+                .claim_pending_beam_intent()
+                .expect("the exact FIFO front is claimable");
+            let intent = claim.take_intent();
+            claim.restore_intent(intent);
+        }
+        lease
+            .restore_origin()
+            .expect("claim rollback restores resident");
+        assert_eq!(
+            fixture.store.pending_spawn.order.capacity(),
+            original_capacity
+        );
+        assert_eq!(
+            fixture
+                .store
+                .pending_beam_intent_front()
+                .map(|(pid, _)| pid),
+            Some(first.clone())
+        );
+
+        assert!(
+            fixture
+                .store
+                .defer_pending_beam_intent_front(&first)
+                .expect("autoload defer preserves the resident")
+        );
+        assert_eq!(
+            fixture
+                .store
+                .pending_beam_intent_front()
+                .map(|(pid, _)| pid),
+            Some(second)
+        );
+        let pending = fixture
+            .store
+            .prepare_pending_pid(&first, PendingResidentKind::Spawn)
+            .expect("autoload completion reuses retained capacity");
+        fixture.store.commit_prepared_pending(pending);
+        assert_eq!(
+            fixture.store.pending_spawn.order.capacity(),
+            original_capacity
+        );
+        assert_eq!(fixture.store.pending_spawn.order.len(), 2);
+        assert_eq!(
+            fixture.store.pending_spawn.order[1].slot,
+            first_address.slot
+        );
     }
 
     fn publish_runtime_taskless(

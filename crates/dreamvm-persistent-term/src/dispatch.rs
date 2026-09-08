@@ -29,6 +29,7 @@
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use std::collections::HashMap;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use std::sync::Arc;
 #[cfg(feature = "term-heap-kernel-migration")]
 use std::sync::LazyLock;
@@ -40,12 +41,16 @@ use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, NativeCall, Nat
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::BifVisibility;
 use dreamvm_error::{BifCostMetadata, BifSchedule, ReductionChargeOwner};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{BifRef, BifResolver};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use erly_symbols::Atom;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::PersistentTermTable;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::bifs::{
     persistent_term_erase_1_inner, persistent_term_get_0_inner, persistent_term_get_1_inner,
     persistent_term_get_2_inner, persistent_term_info_0_inner, persistent_term_put_inner,
@@ -55,7 +60,6 @@ use crate::bifs::{
 use crate::helpers::atom_term;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::helpers::badarg;
-use crate::store::PersistentTermTable;
 
 /// Result of a per-VM persistent-term operation.
 ///
@@ -64,6 +68,7 @@ use crate::store::PersistentTermTable;
 /// multiplier to this value. OTP charges one reduction per entry visited by
 /// `get/0` and `info/0`; constant-time operations report zero additional work,
 /// leaving any baseline cost to the dispatch machinery that invoked them.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub struct DispatchResult {
     /// Native result or exception from the operation.
     pub outcome: dreamvm_error::NativeOutcome,
@@ -145,6 +150,7 @@ fn fallback_put_new_2(_args: &[Term]) -> dreamvm_error::NativeOutcome {
 ///
 /// Panics if a known BIF is invoked with fewer arguments than its arity. The
 /// interpreter always supplies the arguments matching the dispatched arity.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn dispatch(
     module: &str,
     function: &str,

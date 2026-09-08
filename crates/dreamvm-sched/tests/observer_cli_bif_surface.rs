@@ -106,8 +106,6 @@ fn compile_erl(erlc: &Path, dir: &Path, name: &str, src: &str) {
     );
 }
 
-/// Atom-lowering adapter for the scheduler's own atom table.
-
 /// Build a scheduler with `dir` on the code path, lower + register
 /// `<name>.beam`, spawn `<name>:run/0`, and drive to completion.
 /// Returns the entry pid's exit value, or panics on exception / drain.
@@ -248,6 +246,47 @@ fn b2_ets_info_nonexistent_table_returns_undefined() {
     );
     let v = drive(&dir, "b2_ets_info_probe", 1000);
     assert_ok(v, "B2 ets:info nonexistent table");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `ets:info/2` reports each retained refcounted-binary occurrence and keeps
+/// OTP's special missing-table `binary` failure precedence.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn ets_info_binary_is_occurrence_based_and_access_independent() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("ets-info-binary");
+    compile_erl(
+        &erlc,
+        &dir,
+        "ets_info_binary_probe",
+        "-module(ets_info_binary_probe).\n\
+         -export([run/0]).\n\
+         run() ->\n\
+             T = ets:new(binary_info_probe, [set, private]),\n\
+             Large = binary:copy(<<16#aa>>, 65),\n\
+             true = ets:insert(T, {key, Large, Large}),\n\
+             [{Id, 65, Refc}, {Id, 65, Refc}] = ets:info(T, binary),\n\
+             true = is_integer(Id),\n\
+             true = Refc > 0,\n\
+             Parent = self(),\n\
+             spawn(fun() -> Parent ! {private_info, ets:info(T, binary)} end),\n\
+             receive {private_info, PrivateInfo} -> 2 = length(PrivateInfo) end,\n\
+             Small = ets:new(small_binary_info_probe, [set]),\n\
+             true = ets:insert(Small, {key, list_to_binary([1, 2])}),\n\
+             [] = ets:info(Small, binary),\n\
+             Stale = ets:new(stale_binary_info_probe, [set]),\n\
+             true = ets:delete(Stale),\n\
+             {'EXIT', {badarg, _}} = (catch ets:info(Stale, binary)),\n\
+             {'EXIT', {badarg, _}} = (catch ets:info(no_such_binary_table, binary)),\n\
+             undefined = ets:info(no_such_binary_table, no_such_item),\n\
+             ok.\n",
+    );
+    let v = drive(&dir, "ets_info_binary_probe", 1000);
+    assert_ok(v, "ets:info binary diagnostics");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

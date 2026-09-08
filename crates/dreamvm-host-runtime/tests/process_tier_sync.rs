@@ -108,7 +108,10 @@ fn install_resolver_fixture(sched: &mut Scheduler, module: &str) {
     let bytes = dreamvm_test_fixtures::fixture_bytes(module);
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse resolver beam");
     let lowered: DreamModule = lower(&repr, &BifTable::new()).expect("lower resolver beam");
-    sched.register_module(Arc::new(lowered));
+    let activated = sched
+        .activate_portable_module(Arc::new(lowered))
+        .expect("activate resolver fixture through the canonical module owner");
+    sched.register_module(activated);
 }
 
 #[cfg(feature = "beam")]

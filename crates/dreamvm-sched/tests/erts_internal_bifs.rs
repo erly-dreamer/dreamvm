@@ -241,9 +241,10 @@ fn erts_internal_purge_module_non_atom_module_raises_badarg() {
 // erts_internal:breakpoint/4  +  erts_internal:notify_breakpoint_hit/3
 // ---------------------------------------------------------------------------
 //
-// Both are v0.6 stubs: breakpoint/4 returns `ok` immediately (bypassing the
-// blocking receive in its OTP pure-Erlang body); notify_breakpoint_hit/3
-// returns `ok` (the NIF stub path).
+// breakpoint/4 remains a compatibility stub which returns `ok` immediately
+// and bypasses the blocking receive in its OTP pure-Erlang body. The runtime
+// notify_breakpoint_hit/3 route sends the exact debugger event and reports the
+// delivery result.
 //
 // OTP source:
 //   `erts/preloaded/src/erts_internal.erl:1183` (breakpoint/4 spec + body)
@@ -288,8 +289,8 @@ fn erts_internal_breakpoint_returns_ok() {
 /// support present but no debugger registered, OTP's `erts_send_debugger_event`
 /// fails and the BIF returns `noproc` (`erl_debugger.c:446`). DREAM matches:
 /// this probe registers no debugger, so the delivery has no recipient. (The
-/// `ok` path -- event delivered to a live debugger -- is covered end-to-end by
-/// the `erl_debugger_attach` differential in `dreamvm-interp`.)
+/// `ok` path, where the event reaches a live debugger, is covered end-to-end
+/// by the `erl_debugger_attach` differential in `dreamvm-interp`.)
 #[test]
 fn erts_internal_notify_breakpoint_hit_returns_noproc_without_debugger() {
     let Some(erlc) = erlc_path() else {

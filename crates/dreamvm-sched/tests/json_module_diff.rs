@@ -60,8 +60,6 @@ fn stdlib_ebin() -> PathBuf {
         .expect("OTP stdlib must be installed")
 }
 
-/// Atom-lowering adapter for the scheduler's own atom table.
-
 /// Compile `<name>.erl` from `src` into `dir` via `erlc`.
 fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
     let erl = dir.join(format!("{name}.erl"));

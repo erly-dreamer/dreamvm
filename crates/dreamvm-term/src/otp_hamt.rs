@@ -508,6 +508,11 @@ enum CollisionSequenceNode<K, V> {
     },
 }
 
+type CollisionSequenceSiblingPair<K, V> = (
+    Arc<CollisionSequenceNode<K, V>>,
+    Arc<CollisionSequenceNode<K, V>>,
+);
+
 impl<K, V> CollisionSequenceNode<K, V> {
     fn len(&self) -> usize {
         match self {
@@ -1181,13 +1186,7 @@ fn collision_sequence_borrow_from_left<K, V, E, C>(
     left: &Arc<CollisionSequenceNode<K, V>>,
     child: &Arc<CollisionSequenceNode<K, V>>,
     control: &mut C,
-) -> Result<
-    (
-        Arc<CollisionSequenceNode<K, V>>,
-        Arc<CollisionSequenceNode<K, V>>,
-    ),
-    OtpHamtError<E>,
->
+) -> Result<CollisionSequenceSiblingPair<K, V>, OtpHamtError<E>>
 where
     C: CollisionSequencePrepareControl,
 {
@@ -1252,13 +1251,7 @@ fn collision_sequence_borrow_from_right<K, V, E, C>(
     child: &Arc<CollisionSequenceNode<K, V>>,
     right: &Arc<CollisionSequenceNode<K, V>>,
     control: &mut C,
-) -> Result<
-    (
-        Arc<CollisionSequenceNode<K, V>>,
-        Arc<CollisionSequenceNode<K, V>>,
-    ),
-    OtpHamtError<E>,
->
+) -> Result<CollisionSequenceSiblingPair<K, V>, OtpHamtError<E>>
 where
     C: CollisionSequencePrepareControl,
 {
@@ -5918,6 +5911,9 @@ struct CollisionSequenceIter<'a, K, V> {
     remaining: usize,
 }
 
+type CollisionSequenceIterNext<'a, K, V> =
+    Result<Option<&'a Arc<Entry<K, V>>>, OtpHamtError<core::convert::Infallible>>;
+
 impl<'a, K, V> CollisionSequenceIter<'a, K, V> {
     fn new(
         sequence: &'a CollisionSequence<K, V>,
@@ -5956,11 +5952,7 @@ impl<'a, K, V> CollisionSequenceIter<'a, K, V> {
                         IterDirection::Forward => ordinal,
                         IterDirection::Reverse => entries.len() - ordinal - 1,
                     };
-                    iter.push(
-                        node,
-                        next,
-                        node as *const _ == sequence.root.as_ref() as *const _,
-                    )?;
+                    iter.push(node, next, core::ptr::eq(node, sequence.root.as_ref()))?;
                     break;
                 }
                 CollisionSequenceNode::Branch { children, .. } => {
@@ -5986,11 +5978,7 @@ impl<'a, K, V> CollisionSequenceIter<'a, K, V> {
                         IterDirection::Forward => selected + 1,
                         IterDirection::Reverse => children.len() - selected,
                     };
-                    iter.push(
-                        node,
-                        next,
-                        node as *const _ == sequence.root.as_ref() as *const _,
-                    )?;
+                    iter.push(node, next, core::ptr::eq(node, sequence.root.as_ref()))?;
                     node = child.as_ref();
                 }
             }
@@ -6050,9 +6038,7 @@ impl<'a, K, V> CollisionSequenceIter<'a, K, V> {
         }
     }
 
-    fn next_checked(
-        &mut self,
-    ) -> Result<Option<&'a Arc<Entry<K, V>>>, OtpHamtError<core::convert::Infallible>> {
+    fn next_checked(&mut self) -> CollisionSequenceIterNext<'a, K, V> {
         if self.remaining == 0 {
             if self.stack_len != 0 {
                 return Err(OtpHamtError::Invariant(
@@ -6331,7 +6317,7 @@ const CURSOR_CHECKPOINT_LOW_MASK: u64 = CURSOR_CHECKPOINT_DIRECTION_BIT
 /// physical coordinate. The future Term-map iterator retains its exact map
 /// separately, matching OTP's `[Path | Map]` protocol.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct OtpHamtCursorCheckpoint {
     control: u64,
     expected_len: u64,
@@ -6736,6 +6722,8 @@ enum CursorAccessStep<C, D, I> {
     Exhausted,
 }
 
+type CursorAccessTransition<C, D, I> = Result<CursorAccessStep<C, D, I>, CursorCoreError>;
+
 trait CursorAccess<K, V> {
     type Container;
     type Collision;
@@ -6746,7 +6734,7 @@ trait CursorAccess<K, V> {
         consumed: usize,
         internal_depth: usize,
         direction: IterDirection,
-    ) -> Result<CursorAccessStep<Self::Container, Self::Collision, Self::Item>, CursorCoreError>;
+    ) -> CursorAccessTransition<Self::Container, Self::Collision, Self::Item>;
 
     fn collision_next(
         collision: &mut Self::Collision,

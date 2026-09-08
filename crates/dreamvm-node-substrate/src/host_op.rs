@@ -1110,6 +1110,7 @@ pub enum HostOp {
     /// deliberately not resident in the Store. Keeping this operation
     /// distinct prevents the scheduler from weakening the resident-host
     /// authority required by ordinary native process sends.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     OffVmSend {
         /// Synthetic caller retained as the distribution `From` identity.
         from: Pid,
@@ -1117,6 +1118,20 @@ pub enum HostOp {
         dest: SendDest,
         /// The already-DREAM-converted message term.
         msg: OffHeapTerm,
+    },
+
+    /// Source-free selected send from an off-VM [`EvalHandle`](crate::EvalHandle).
+    ///
+    /// The scheduler retains this exact source at the HostOp FIFO head while
+    /// it prepares and publishes one immutable destination-owned value.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    OffVmSendSource {
+        /// Synthetic caller retained as the distribution `From` identity.
+        from: Pid,
+        /// Where the message goes.
+        dest: SendDest,
+        /// Bounded semantic source prepared exactly once by the scheduler.
+        source: SelectedHostSendSource,
     },
 
     /// Ask the VM for its live process using the most memory.

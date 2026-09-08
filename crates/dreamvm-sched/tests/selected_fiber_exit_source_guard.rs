@@ -65,7 +65,7 @@ fn selected_fiber_exit_prepares_every_source_before_publication() {
         .find("inventory.prepare_owned_resident_send_sources(")
         .unwrap();
     assert!(local_route < build && remote_admission < build && build < sources);
-    assert!(body.contains("ordinary_trace_count") == false);
+    assert!(!body.contains("ordinary_trace_count"));
     assert!(body.contains(
         "term_lease,\n                            source,\n                            0,"
     ));

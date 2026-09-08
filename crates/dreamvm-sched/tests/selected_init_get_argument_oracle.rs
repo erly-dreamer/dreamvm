@@ -31,7 +31,11 @@ fn list(values: impl IntoIterator<Item = Term>) -> Term {
 }
 
 fn charlist(value: &str) -> Term {
-    list(value.chars().map(|character| Term::int(i64::from(u32::from(character)))))
+    list(
+        value
+            .chars()
+            .map(|character| Term::int(i64::from(u32::from(character)))),
+    )
 }
 
 fn expected_term() -> Term {
@@ -43,7 +47,10 @@ fn expected_term() -> Term {
     Term::tuple(vec![answer, atom("error")])
 }
 
-fn configured_scheduler() -> (Scheduler, Arc<dreamvm_code_server::ActivatedExecutionModule>) {
+fn configured_scheduler() -> (
+    Scheduler,
+    Arc<dreamvm_code_server::ActivatedExecutionModule>,
+) {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
         .expect("parse init_get_argument_probe.beam");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower init argument fixture");

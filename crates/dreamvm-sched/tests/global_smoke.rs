@@ -117,8 +117,6 @@ fn erlc_path() -> Option<PathBuf> {
     erlc.is_file().then_some(erlc)
 }
 
-/// Atom-lowering adapter for the scheduler's own atom table.
-
 /// Create a unique tmp dir tagged with `tag`.
 fn unique_tmpdir(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -251,7 +249,6 @@ fn global_beam_loads_and_lowers_to_ir() {
     let bytes = std::fs::read(&global_beam).unwrap_or_else(|e| panic!("read global.beam: {e}"));
     let repr = parse_beam(&bytes).expect("global.beam must parse");
 
-    let atom_table = AtomTable::default();
     let bif_table = BifTable::new();
 
     let result = lower(&repr, &bif_table);

@@ -24,6 +24,8 @@ use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
 use dreamvm_bif_ssl::SslHoBifTable;
 use dreamvm_code_server::{ActivatedExecutionModule, CodePath, CodeServer};
 use dreamvm_config::BootMode;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_ets::ResidentEtsRegistry;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_nif::imports::NativeImportState;
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
@@ -540,6 +542,14 @@ pub struct Environment {
     /// `Environment` borrow.
     pub ets_registry: Arc<RwLock<EtsRegistry>>,
 
+    /// VM-qualified selected ETS owner.
+    ///
+    /// Selected execution resolves table identities and publishes immutable
+    /// table versions here. The default composition continues to use
+    /// [`Self::ets_registry`] without consulting this directory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub resident_ets_registry: Arc<ResidentEtsRegistry>,
+
     /// Per-VM atomic module, export, and ETF publication owner.
     ///
     /// The narrow BIF projection and scheduler dispatch readers load the same
@@ -1035,6 +1045,8 @@ impl Environment {
             atom_table,
             bifs,
             ets_registry: Arc::new(RwLock::new(ets_registry)),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_ets_registry: Arc::new(ResidentEtsRegistry::new(identity_domain.clone())),
             modules,
             code_load_epoch,
             code_server: Arc::new(Mutex::new(code_server)),
@@ -1050,7 +1062,16 @@ impl Environment {
             code_operation_pending: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "test-observability")]
             code_service_observation,
-            persistent_term_table: Arc::new(PtTable::new()),
+            persistent_term_table: Arc::new({
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    PtTable::new_in_domain(identity_domain.clone())
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    PtTable::new()
+                }
+            }),
             native_imports: Arc::new(NativeImportState::new(false)),
             vm_registries,
             logging_backend,

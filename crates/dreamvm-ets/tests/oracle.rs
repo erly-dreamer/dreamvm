@@ -2908,6 +2908,7 @@ fn oracle_update_counter_4_default_shorter_than_keypos_is_badarg() {
     );
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
 fn oracle_foldl_sums_values() {
     // OTP: 60 = ets:foldl(fun({_,V},Acc) -> Acc+V end, 0, T)
@@ -2957,6 +2958,7 @@ fn oracle_foldl_empty_table_returns_acc0() {
     assert_eq!(result, atom_term("seed"));
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
 fn oracle_foldr_sums_values() {
     // OTP: 20 = ets:foldr(fun({_,V},Acc) -> Acc+V end, 0, T)

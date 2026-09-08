@@ -592,7 +592,7 @@ impl IpTracerPort {
     }
 
     /// Make the next flush report a hard direct-client failure.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
     pub(crate) fn fail_next_flush_for_test(&mut self) {
         self.fail_next_flush = true;
     }

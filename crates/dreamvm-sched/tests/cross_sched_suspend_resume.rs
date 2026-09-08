@@ -182,7 +182,7 @@ fn seq_probe(atoms: &AtomTable, suffix: &str, bifs: &[&str]) -> (DreamModule, At
             instructions.push(Instruction::CallExtOnly {
                 arity: 1,
                 dest: ExtFunc {
-                    module: erlang.clone(),
+                    module: erlang,
                     function: bif_locus,
                     arity: 1,
                     bif_slot: None,
@@ -194,7 +194,7 @@ fn seq_probe(atoms: &AtomTable, suffix: &str, bifs: &[&str]) -> (DreamModule, At
             instructions.push(Instruction::CallExt {
                 arity: 1,
                 dest: ExtFunc {
-                    module: erlang.clone(),
+                    module: erlang,
                     function: bif_locus,
                     arity: 1,
                     bif_slot: None,

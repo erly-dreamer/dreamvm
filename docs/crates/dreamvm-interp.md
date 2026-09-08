@@ -424,9 +424,13 @@ it shares both BEAM module and Rust crate with a Rustler declaration.
 
 An unloaded external call returns `ModuleNotLoaded` with the exact retry site.
 The scheduler resolves the module through the VM's code path, installs it in the
-code server and dispatch table, and retries. Interpreter-backed higher-order
-callbacks use the staged continuation protocol. A synchronous inline path
-remains only for bounded serverless and test-only callers.
+code server and dispatch table, and retries. The default owning-term build uses
+the staged continuation protocol for native higher-order callbacks and retains
+synchronous inline imports for bounded serverless and test-only callers. The
+selected execution-word build bypasses those native higher-order tables and
+executes the loaded OTP module bodies through ordinary resident `CallFun`.
+It compiles no inline-import host or interpreter re-entry override; a future
+generated native statepoint must provide that execution boundary.
 
 Each VM owns a `CodeLoadEpoch`. Export-call caches compare the epoch and table
 snapshot before reuse. Writers publish the new table before bumping the epoch;

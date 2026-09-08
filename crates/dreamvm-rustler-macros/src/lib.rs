@@ -900,7 +900,7 @@ pub fn init(input: TokenStream) -> TokenStream {
         load,
     } = parse_macro_input!(input as InitArgs);
     let module_const = syn::Ident::new(MODULE_CONST, proc_macro2::Span::call_site());
-    let (load_thunk, load_value) = match load {
+    let (load_thunk, load_value, selected_load_registration) = match load {
         Some(load) => (
             quote! {
                 #[doc(hidden)]
@@ -923,10 +923,40 @@ pub fn init(input: TokenStream) -> TokenStream {
                         },
                     )
                 }
+
+                #[doc(hidden)]
+                fn __dream_rustler_selected_load(
+                    transaction: &mut ::rustler::__private::resources::NativeResourceTransaction,
+                    resource_domain: &::std::sync::Arc<::rustler::__private::resources::NativeResourceDomain>,
+                    timeslice: &mut dyn ::rustler::__private::resources::NativeLoadTimeslice,
+                    process: &mut dyn ::rustler::__private::bif_traits::NifLoadProcessEnv,
+                    load_info: ::rustler::__private::bif_traits::NifLoadTermDocument,
+                ) -> bool {
+                    ::rustler::__private::run_selected_init_callback(
+                        transaction,
+                        resource_domain,
+                        timeslice,
+                        process,
+                        load_info,
+                        |env, load_info| {
+                            let callback = #load;
+                            callback(env, load_info)
+                        },
+                    )
+                }
             },
             quote!(Some(__dream_rustler_load)),
+            quote! {
+                ::rustler::__private::inventory::submit! {
+                    ::rustler::__private::code_server::nif_interception::SelectedModuleNifLoadInterception {
+                        module: #module,
+                        native_impl: env!("CARGO_PKG_NAME"),
+                        load: __dream_rustler_selected_load,
+                    }
+                }
+            },
         ),
-        None => (quote!(), quote!(None)),
+        None => (quote!(), quote!(None), quote!()),
     };
     quote! {
         #deprecated_function_list_warning
@@ -937,6 +967,7 @@ pub fn init(input: TokenStream) -> TokenStream {
         pub const #module_const: &str = #module;
 
         #load_thunk
+        #selected_load_registration
 
         // Register the module-keyed load_nif interception (commit 3). The
         // provenance/version are the consuming crate's own -- advisory only for

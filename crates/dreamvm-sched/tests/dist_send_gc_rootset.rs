@@ -95,8 +95,8 @@ fn dist_send_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::At
         Instruction::CallExt {
             arity: 2,
             dest: ExtFunc {
-                module: erlang_idx.clone(),
-                function: send_idx.clone(),
+                module: erlang_idx,
+                function: send_idx,
                 arity: 2,
                 bif_slot: None,
             },
@@ -107,8 +107,8 @@ fn dist_send_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::At
         Instruction::CallExt {
             arity: 0,
             dest: ExtFunc {
-                module: erlang_idx.clone(),
-                function: gc_idx.clone(),
+                module: erlang_idx,
+                function: gc_idx,
                 arity: 0,
                 bif_slot: None,
             },

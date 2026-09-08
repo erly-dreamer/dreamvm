@@ -252,6 +252,7 @@ impl<'a> Term<'a> {
     /// valid iolist (see [`Binary::from_term`] and [`Binary::from_iolist`],
     /// the two paths this dispatches to).
     #[inline]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn decode_as_binary(self) -> NifResult<Binary<'a>> {
         if self.is_binary() {
             Binary::from_term(self)

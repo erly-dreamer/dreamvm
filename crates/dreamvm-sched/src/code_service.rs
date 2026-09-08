@@ -651,6 +651,7 @@ enum ModuleActivationAttempt<T> {
     Staged(T),
     Retry(ModuleActivationRetryFuture),
     Rejected(Vec<StageModuleError>),
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     Failed(CodeServiceOutcome),
 }
 
@@ -2203,6 +2204,7 @@ impl Scheduler {
                     .map(ToString::to_string)
                     .unwrap_or_else(|| "module activation rejected".to_owned()),
             ),
+            #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
             ModuleActivationAttempt::Failed(outcome) => {
                 AutoloadActivationAttempt::Rejected(match outcome {
                     Ok(term) => format!("module activation failed: {term:?}"),
@@ -3366,6 +3368,7 @@ impl Scheduler {
                 self.finish_code_operation(code_reply(single_stage_error(error), reductions));
                 return;
             }
+            #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
             ModuleActivationAttempt::Failed(outcome) => {
                 self.finish_code_operation(code_reply(outcome, reductions));
                 return;
@@ -3603,6 +3606,7 @@ impl Scheduler {
                     self.continue_ensure_hooks(on_load, errors, reductions);
                     return;
                 }
+                #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
                 ModuleActivationAttempt::Failed(outcome) => {
                     self.finish_code_operation(code_reply(outcome, reductions));
                     return;
@@ -3700,6 +3704,7 @@ impl Scheduler {
                         )
                     }));
                 }
+                #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
                 ModuleActivationAttempt::Failed(outcome) => {
                     self.finish_code_operation(code_reply(outcome, reductions));
                     return;
@@ -3745,6 +3750,7 @@ impl Scheduler {
                 self.finish_code_operation(code_reply(atomic_stage_errors(errors), reductions));
                 return;
             }
+            #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
             ModuleActivationAttempt::Failed(outcome) => {
                 self.finish_code_operation(code_reply(outcome, reductions));
                 return;
@@ -3888,6 +3894,7 @@ impl Scheduler {
                 ));
                 return;
             }
+            #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
             ModuleActivationAttempt::Failed(outcome) => {
                 self.finish_code_operation(code_reply(outcome, reductions));
                 return;

@@ -208,7 +208,9 @@ fn selected_file_device_trace_retry_retains_source_and_recipe() {
     assert!(drive.contains("settle_selected_file_device_receive(pending)"));
     assert!(drive.contains("restore_pending_receive_settlement(pending)"));
     assert!(drive.contains("commit_pending_receive_settlement()"));
-    let closed = drive.find("if service.is_closed()").expect("close terminal");
+    let closed = drive
+        .find("if service.is_closed()")
+        .expect("close terminal");
     let settlement = drive
         .find("take_pending_receive_settlement()")
         .expect("receive settlement");

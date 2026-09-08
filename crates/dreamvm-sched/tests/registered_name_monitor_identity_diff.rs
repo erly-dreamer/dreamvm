@@ -21,7 +21,7 @@ use dreamvm_term::{ReprView, Term};
 const FIXTURE: &str = "registered_name_monitor_identity";
 const EXPECTED: &str = "{ok,name_shape,reassigned_exit,one_down,replacement_alive,demonitor_flush}";
 
-fn lower_fixture(scheduler: &Scheduler) -> DreamModule {
+fn lower_fixture() -> DreamModule {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
         .expect("parse registered-name monitor fixture");
     lower(&repr, &BifTable::new()).expect("lower registered-name monitor fixture")
@@ -44,7 +44,7 @@ fn run_dream_two_home() -> Term {
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
     let set = SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 0));
     let mut schedulers = set.into_schedulers();
-    let module = Arc::new(lower_fixture(&schedulers[0]));
+    let module = Arc::new(lower_fixture());
     let mut owners = Vec::new();
     for scheduler in &mut schedulers {
         owners.push(

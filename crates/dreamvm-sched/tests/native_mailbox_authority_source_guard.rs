@@ -86,14 +86,14 @@ fn scheduler_native_mailbox_callers_use_only_resident_ops() {
         vec![
             (
                 PathBuf::from("crates/dreamvm-sched/src/process_kernel.rs"),
-                2,
+                3,
             ),
             (
                 PathBuf::from("crates/dreamvm-sched/src/run_loop/drain.rs"),
                 1,
             ),
         ],
-        "only the device context and two fiber receive-any arms consume this semantic"
+        "only the device context, Rust host, and fiber receive-any arms consume this semantic"
     );
 }
 
@@ -136,11 +136,18 @@ fn receive_any_ends_the_resident_borrow_before_park_mutation() {
     let drain = read(root.join("crates/dreamvm-sched/src/run_loop/drain.rs"));
     let beam = rust_item(&drain, "fn resolve_fiber_wake(");
     let beam_recv = &beam[beam.find("FiberPark::RecvAny { deadline_ms }").unwrap()..];
-    let take = beam_recv
+    let default_recv = &beam_recv[beam_recv
+        .find("// Default receive-any owns the mailbox term")
+        .expect("default receive-any branch")..];
+    let take = default_recv
         .find("take_native_message_with_residents")
         .unwrap();
-    assert!(take < beam_recv.find("clear_fiber_wake").unwrap());
-    assert!(take < beam_recv.find("set_fiber_park(FiberPark::RecvAny").unwrap());
+    assert!(take < default_recv.find("clear_fiber_wake").unwrap());
+    assert!(
+        take < default_recv
+            .find("set_fiber_park(FiberPark::RecvAny")
+            .unwrap()
+    );
 
     // The device context names an owner's `ResidentOps` binding, not the
     // storage behind it: the kernel binds once at the drive site with no
@@ -158,6 +165,79 @@ fn receive_any_ends_the_resident_borrow_before_park_mutation() {
     assert!(context.contains("take_native_message_with_residents"));
     assert!(!context.contains("dreamvm_rust_process::take_native_message("));
     assert!(!context.contains("ResidentOps::bind"));
+}
+
+#[test]
+fn selected_native_consumers_retry_the_bounded_detach_before_dispatch() {
+    let root = workspace_root();
+    let process = read(root.join("crates/dreamvm-process/src/process.rs"));
+    let resident_ops = read(root.join("crates/dreamvm-process/src/resident_ops.rs"));
+    let inventory = read(root.join("crates/dreamvm-sched/src/root_inventory.rs"));
+    let rust_host = read(root.join("crates/dreamvm-rust-process/src/host.rs"));
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+
+    for required in [
+        "ResidentNativeMailboxDetachRequest",
+        "ResidentNativeMailboxDetachSession",
+        "resident_native_mailbox_detach_generation",
+        "ProcessExecutionRootKind::ResidentNativeMailboxDetach",
+    ] {
+        assert!(
+            process.contains(required),
+            "missing process-owned detach law: {required}"
+        );
+    }
+    assert!(inventory.contains(
+        "ResidentNativeMailboxDetach => (MutableSlots, \"resident_native_mailbox_detach\")"
+    ));
+    assert!(inventory.contains("ProcessExecutionRootKind::ResidentNativeMailboxDetach"));
+
+    let detach = rust_item(&resident_ops, "fn take_native_mailbox_message_owned_from(");
+    for required in [
+        "refresh_owned_term_cohort_detach_after_collection",
+        "advance_owned_term_cohort_detach",
+        "NeedCapacity",
+        "NeedResidentSemanticRoot",
+        "settle_native_mailbox_detach_operation",
+        "take_resident_native_mailbox_detach(request)",
+        "commit_resident_receive_candidate(candidate)",
+    ] {
+        assert!(
+            detach.contains(required),
+            "missing bounded detach step: {required}"
+        );
+    }
+    assert!(resident_ops.contains("retain_or_cancel_native_mailbox_detach_failure"));
+    let take = detach
+        .find("take_resident_native_mailbox_detach(request)")
+        .expect("Ready takes the exact slot");
+    let commit = detach
+        .find("commit_resident_receive_candidate(candidate)")
+        .expect("Ready removes the exact candidate");
+    assert!(take < commit);
+
+    let rust_drive = rust_item(&rust_host, "fn drive_selected_with_residents(");
+    let source = rust_drive
+        .find("take_native_message_with_residents")
+        .expect("RustProcessHost consumes the bounded source");
+    let after_source = &rust_drive[source..];
+    let retry = after_source
+        .find("SelectedRustProcessDriveStop::Retry(rejection)")
+        .expect("a Pending or allocation refusal retries");
+    let dispatch = after_source
+        .find("impl_ref.handle_message_owned(message)")
+        .expect("Ready alone reaches the callback");
+    assert!(retry < dispatch);
+
+    let file_context = rust_item(&kernel, "impl FileDeviceServiceContext<'_, '_>");
+    let source = file_context
+        .find("take_native_message_with_residents(residents, pid)")
+        .expect("file-device consumes the same bounded source");
+    let typed = file_context
+        .find("result.map_err(SelectedFileDeviceMailboxTakeFailure::Source)")
+        .expect("Pending remains a typed pre-dispatch refusal");
+    assert!(source < typed);
+    assert!(!file_context.contains("resident_send_detach"));
 }
 
 #[test]

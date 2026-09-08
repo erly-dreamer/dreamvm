@@ -76,6 +76,13 @@ impl LiveVm {
     ///
     /// This is sufficient for native services and [`Node`] operations.
     /// [`Default::default`] is equivalent.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the empty VM unexpectedly has a module-activation failure, if
+    /// the scheduler cannot admit the facade's required message-sink process,
+    /// or if the scheduler runtime thread cannot be started. These conditions
+    /// violate the construction invariants of an empty test VM.
     pub fn new() -> Self {
         Self::start(crate::Vm::new()).expect("an empty test VM has no portable activation input")
     }

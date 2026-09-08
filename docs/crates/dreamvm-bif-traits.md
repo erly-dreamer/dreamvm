@@ -321,6 +321,13 @@ HO BIF crates thread `Option<&mut P::Ctx<'_>>` generically, and the
 interpreter's `dreamvm-interp` crate is back to `#![forbid(unsafe_code)]`.
 The `BifCtx` trait and the raw-pointer hatch are deleted.
 
+The selected execution-word build does not use either owning-term apply seam.
+Generated inline imports are cfg-closed there and `Env::apply` fails closed.
+The legacy native higher-order tables and `setup_closure_entry` are also
+default-only. Selected production executes the loaded OTP module bodies, whose
+ordinary `CallFun` instructions enter callbacks through the resident
+interpreter authority.
+
 HO BIF dispatch tables (`dreamvm-bif-lists`, `dreamvm-bif-maps`,
 `dreamvm-ets`) consequently expose a *generic* `dispatch<P: BifProcess>`
 rather than a `dyn BifProcess` + `fn`-pointer registry: a GAT makes

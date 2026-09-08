@@ -1,0 +1,854 @@
+//! Table-owned immutable term storage for selected `persistent_term` calls.
+
+use core::mem::size_of;
+
+use super::fragment_lifecycle::{OwnedTerm, OwnedTermStorage};
+use super::owned_term_visit::{
+    OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermVisitCursor,
+    OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
+    OwnedTermVisitCursorRejection,
+};
+use super::persistent_map::{PersistentMapPairRoot, PersistentRoot};
+use super::persistent_map_store::{
+    PersistentMapMutationError, PersistentMapRejection, PersistentMapSnapshotCheckpoint,
+    PersistentMapSnapshotDirection, PersistentMapSnapshotImport, PersistentMapSnapshotSelection,
+    PersistentMapStore,
+};
+use crate::VmIdentityDomain;
+
+/// One failure before a selected persistent-term Store version is published.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentPersistentTermRejection {
+    /// A retained owner or semantic-work allocation was refused.
+    Allocation { stage: &'static str },
+    /// Exact retained-size arithmetic exceeded the supported host range.
+    SystemLimit,
+    /// A source belongs to a different VM identity domain.
+    ForeignVm,
+    /// A valid selected source violated the closed Store representation.
+    Invariant,
+}
+
+impl ResidentPersistentTermRejection {
+    /// Whether retrying after memory pressure can make progress.
+    #[must_use]
+    pub const fn is_allocation(&self) -> bool {
+        matches!(self, Self::Allocation { .. })
+    }
+}
+
+impl From<PersistentMapRejection> for ResidentPersistentTermRejection {
+    fn from(rejection: PersistentMapRejection) -> Self {
+        match rejection {
+            PersistentMapRejection::Storage { stage } => Self::Allocation { stage },
+            PersistentMapRejection::CounterOverflow
+            | PersistentMapRejection::SemanticWorkspaceLimit { .. } => Self::SystemLimit,
+            PersistentMapRejection::ForeignStoreScope | PersistentMapRejection::ForeignRoot => {
+                Self::ForeignVm
+            }
+            PersistentMapRejection::ExternalIdentityProvenance
+            | PersistentMapRejection::InvalidFragmentRoot
+            | PersistentMapRejection::InvalidFragmentProjection
+            | PersistentMapRejection::InvalidFragmentWord
+            | PersistentMapRejection::NonCanonicalSmallInteger
+            | PersistentMapRejection::NonCanonicalBoxedInteger
+            | PersistentMapRejection::NonFiniteFloat
+            | PersistentMapRejection::UnknownCanonicalAtom { .. }
+            | PersistentMapRejection::CyclicFragmentGraph
+            | PersistentMapRejection::CyclicNestedMapGraph
+            | PersistentMapRejection::SharedFragmentCohort { .. }
+            | PersistentMapRejection::AliasedIndependentCohorts
+            | PersistentMapRejection::DuplicateKey
+            | PersistentMapRejection::MissingKey
+            | PersistentMapRejection::SemanticPlanIdentityMismatch
+            | PersistentMapRejection::SemanticPlanSourceChanged
+            | PersistentMapRejection::SemanticPlanRoleMismatch
+            | PersistentMapRejection::SemanticPlanBindingExpired
+            | PersistentMapRejection::CursorDepthExceeded
+            | PersistentMapRejection::SemanticContract { .. }
+            | PersistentMapRejection::InvalidHamtInvariant { .. } => Self::Invariant,
+            #[cfg(test)]
+            PersistentMapRejection::FaultInjected(_) => Self::Allocation {
+                stage: "persistent-term injected fault",
+            },
+        }
+    }
+}
+
+/// Exact rejected lookup source.
+#[doc(hidden)]
+#[must_use = "a failed persistent-term lookup retains its key owner"]
+#[derive(Debug)]
+pub struct ResidentPersistentTermLookupFailure {
+    key: OwnedTerm,
+    rejection: ResidentPersistentTermRejection,
+}
+
+impl ResidentPersistentTermLookupFailure {
+    /// Consume the failure into the exact key and rejection.
+    #[must_use]
+    pub fn into_parts(self) -> (OwnedTerm, ResidentPersistentTermRejection) {
+        (self.key, self.rejection)
+    }
+}
+
+/// Exact rejected mutation sources.
+#[doc(hidden)]
+#[must_use = "a failed persistent-term mutation retains both source owners"]
+#[derive(Debug)]
+pub struct ResidentPersistentTermMutationFailure {
+    key: OwnedTerm,
+    value: OwnedTerm,
+    rejection: ResidentPersistentTermRejection,
+}
+
+impl ResidentPersistentTermMutationFailure {
+    /// Consume the failure into the exact key, value, and rejection.
+    #[must_use]
+    pub fn into_parts(self) -> (OwnedTerm, OwnedTerm, ResidentPersistentTermRejection) {
+        (self.key, self.value, self.rejection)
+    }
+}
+
+/// Exact rejected erase source.
+#[doc(hidden)]
+#[must_use = "a failed persistent-term erase retains its key owner"]
+#[derive(Debug)]
+pub struct ResidentPersistentTermEraseFailure {
+    key: OwnedTerm,
+    rejection: ResidentPersistentTermRejection,
+}
+
+impl ResidentPersistentTermEraseFailure {
+    /// Consume the failure into the exact key and rejection.
+    #[must_use]
+    pub fn into_parts(self) -> (OwnedTerm, ResidentPersistentTermRejection) {
+        (self.key, self.rejection)
+    }
+}
+
+/// Result of `persistent_term:put_new/2` against one immutable version.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentPersistentTermPutNewOutcome {
+    /// The key was absent and a new version was prepared.
+    Inserted,
+    /// The key already held an exactly equal value.
+    AlreadyPresentSame,
+    /// The key already held a different value.
+    AlreadyPresentDifferent,
+}
+
+/// One unpublished persistent-term mutation result.
+#[doc(hidden)]
+#[must_use = "the prepared Store version must be published or retired"]
+pub struct ResidentPersistentTermMutation {
+    version: Option<ResidentPersistentTermStoreVersion>,
+    outcome: ResidentPersistentTermPutNewOutcome,
+}
+
+impl ResidentPersistentTermMutation {
+    /// The exact semantic outcome of the operation.
+    #[must_use]
+    pub const fn outcome(&self) -> ResidentPersistentTermPutNewOutcome {
+        self.outcome
+    }
+
+    /// Consume an inserting mutation into its unpublished Store version.
+    #[must_use]
+    pub fn into_version(self) -> Option<ResidentPersistentTermStoreVersion> {
+        self.version
+    }
+}
+
+/// One unpublished erase result.
+#[doc(hidden)]
+#[must_use = "the prepared Store version must be published or retired"]
+pub struct ResidentPersistentTermErase {
+    version: ResidentPersistentTermStoreVersion,
+    removed: bool,
+}
+
+impl ResidentPersistentTermErase {
+    /// Whether the exact key was present.
+    #[must_use]
+    pub const fn removed(&self) -> bool {
+        self.removed
+    }
+
+    /// Consume the result into its unpublished Store version.
+    #[must_use]
+    pub fn into_version(self) -> ResidentPersistentTermStoreVersion {
+        self.version
+    }
+}
+
+/// One immutable, process-independent selected persistent-term table version.
+#[doc(hidden)]
+#[must_use = "a persistent-term Store version owns every retained table root"]
+pub struct ResidentPersistentTermStoreVersion {
+    store: PersistentMapStore,
+}
+
+/// Version-bound, one-pair-at-a-time selected persistent-term snapshot.
+///
+/// The cursor owns an immutable Store version, so a later table publication
+/// cannot invalidate its physical checkpoint. Each successful step clones only
+/// the two selected owner edges and advances only after both are validated.
+#[doc(hidden)]
+#[must_use = "a persistent-term snapshot retains its immutable Store version"]
+pub struct ResidentPersistentTermSnapshot {
+    version: ResidentPersistentTermStoreVersion,
+    checkpoint: PersistentMapSnapshotCheckpoint,
+}
+
+/// One bounded physical snapshot step.
+#[doc(hidden)]
+pub enum ResidentPersistentTermSnapshotStep {
+    /// The immutable version has no remaining association.
+    End,
+    /// One exact key-value owner pair and whether another pair remains.
+    Pair {
+        key: OwnedTerm,
+        value: OwnedTerm,
+        has_more: bool,
+    },
+}
+
+/// Progress from one work-bounded selected `persistent_term:info/0` scan.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentPersistentTermInfoProgress {
+    /// More snapshot or term-projection work remains.
+    Pending { work_charged: usize },
+    /// The current owned-term visitor needs a larger host-only work stack.
+    NeedCapacity {
+        work_charged: usize,
+        required: usize,
+    },
+    /// The immutable snapshot has been measured completely.
+    Ready {
+        count: usize,
+        memory_bytes: u64,
+        work_charged: usize,
+    },
+}
+
+/// Version-bound, reduction-sized selected `persistent_term:info/0` scan.
+#[doc(hidden)]
+#[must_use = "an info cursor retains its immutable Store snapshot"]
+pub struct ResidentPersistentTermInfoCursor {
+    snapshot: ResidentPersistentTermSnapshot,
+    current: Option<OwnedTermVisitCursor>,
+    pending_value: Option<OwnedTerm>,
+    memory_words: u64,
+    complete: bool,
+}
+
+#[derive(Default)]
+struct PersistentTermWordMeter {
+    words: u64,
+}
+
+impl PersistentTermWordMeter {
+    fn add(&mut self, words: usize) -> Result<(), ()> {
+        self.words = self
+            .words
+            .checked_add(u64::try_from(words).map_err(|_| ())?)
+            .ok_or(())?;
+        Ok(())
+    }
+}
+
+impl OwnedTermBoundedVisitor for PersistentTermWordMeter {
+    type Error = ();
+
+    fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
+        match event {
+            OwnedTermBoundedVisitEvent::Small(_)
+            | OwnedTermBoundedVisitEvent::Atom(_)
+            | OwnedTermBoundedVisitEvent::Nil
+            | OwnedTermBoundedVisitEvent::Port(_)
+            | OwnedTermBoundedVisitEvent::Pid(_)
+            | OwnedTermBoundedVisitEvent::BigIntLimb(_)
+            | OwnedTermBoundedVisitEvent::EndBigInt
+            | OwnedTermBoundedVisitEvent::BinaryChunk { .. }
+            | OwnedTermBoundedVisitEvent::EndBinary
+            | OwnedTermBoundedVisitEvent::NativeRecordField(_)
+            | OwnedTermBoundedVisitEvent::End => {}
+            OwnedTermBoundedVisitEvent::Float(_) => self.add(3)?,
+            OwnedTermBoundedVisitEvent::BeginBigInt { limb_count, .. } => {
+                self.add(2usize.checked_add(limb_count).ok_or(())?)?
+            }
+            OwnedTermBoundedVisitEvent::Reference(_) => self.add(5)?,
+            OwnedTermBoundedVisitEvent::BeginBinary { bit_len, .. } => {
+                let bytes = usize::try_from(bit_len.div_ceil(8)).map_err(|_| ())?;
+                self.add(
+                    3usize
+                        .checked_add(bytes.div_ceil(size_of::<usize>()))
+                        .ok_or(())?,
+                )?;
+            }
+            OwnedTermBoundedVisitEvent::BeginTuple { arity } => {
+                self.add(1usize.checked_add(arity).ok_or(())?)?
+            }
+            OwnedTermBoundedVisitEvent::BeginCons => self.add(2)?,
+            OwnedTermBoundedVisitEvent::BeginMap { pair_count } => self.add(
+                4usize
+                    .checked_add(pair_count.checked_mul(2).ok_or(())?)
+                    .ok_or(())?,
+            )?,
+            OwnedTermBoundedVisitEvent::BeginFun(header) => {
+                self.add(10usize.checked_add(header.env_len).ok_or(())?)?
+            }
+            OwnedTermBoundedVisitEvent::BeginNativeRecord { field_count, .. } => {
+                self.add(2usize.checked_add(field_count).ok_or(())?)?
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ResidentPersistentTermInfoCursor {
+    /// Grow only the active semantic visitor's work stack between slices.
+    pub fn reserve_work_capacity(
+        &mut self,
+        required: usize,
+    ) -> Result<(), ResidentPersistentTermRejection> {
+        self.current
+            .as_mut()
+            .ok_or(ResidentPersistentTermRejection::Invariant)?
+            .reserve_work_capacity(required)
+            .map_err(|rejection| match rejection {
+                OwnedTermVisitCursorCapacityRejection::Storage => {
+                    ResidentPersistentTermRejection::Allocation {
+                        stage: "persistent-term info cursor",
+                    }
+                }
+                OwnedTermVisitCursorCapacityRejection::CapacityShrink
+                | OwnedTermVisitCursorCapacityRejection::Terminal => {
+                    ResidentPersistentTermRejection::Invariant
+                }
+            })
+    }
+
+    /// Advance bounded snapshot and term measurement work.
+    pub fn resume(
+        &mut self,
+        work_budget: usize,
+    ) -> Result<ResidentPersistentTermInfoProgress, ResidentPersistentTermRejection> {
+        if self.complete || work_budget == 0 {
+            return Err(ResidentPersistentTermRejection::Invariant);
+        }
+        let mut charged = 0usize;
+        while charged < work_budget {
+            if self.current.is_none() {
+                if let Some(value) = self.pending_value.take() {
+                    self.current = Some(OwnedTermVisitCursor::new(value));
+                } else {
+                    match self.snapshot.next()? {
+                        ResidentPersistentTermSnapshotStep::End => {
+                            self.complete = true;
+                            let memory_bytes =
+                                self.memory_words
+                                    .checked_mul(u64::try_from(size_of::<usize>()).map_err(
+                                        |_| ResidentPersistentTermRejection::SystemLimit,
+                                    )?)
+                                    .ok_or(ResidentPersistentTermRejection::SystemLimit)?;
+                            return Ok(ResidentPersistentTermInfoProgress::Ready {
+                                count: self.snapshot.len(),
+                                memory_bytes,
+                                work_charged: charged,
+                            });
+                        }
+                        ResidentPersistentTermSnapshotStep::Pair { key, value, .. } => {
+                            self.memory_words = self
+                                .memory_words
+                                .checked_add(4)
+                                .ok_or(ResidentPersistentTermRejection::SystemLimit)?;
+                            self.current = Some(OwnedTermVisitCursor::new(key));
+                            self.pending_value = Some(value);
+                            charged += 1;
+                            if charged == work_budget {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut meter = PersistentTermWordMeter::default();
+            let remaining = work_budget - charged;
+            let progress = self
+                .current
+                .as_mut()
+                .expect("an info term is active")
+                .resume(&mut meter, remaining)
+                .map_err(|failure| match failure.rejection {
+                    OwnedTermVisitCursorRejection::Storage => {
+                        ResidentPersistentTermRejection::Allocation {
+                            stage: "persistent-term info traversal",
+                        }
+                    }
+                    OwnedTermVisitCursorRejection::Visitor(()) => {
+                        ResidentPersistentTermRejection::SystemLimit
+                    }
+                    OwnedTermVisitCursorRejection::EmptyWorkBudget
+                    | OwnedTermVisitCursorRejection::Projection
+                    | OwnedTermVisitCursorRejection::Resource
+                    | OwnedTermVisitCursorRejection::PrivateTerm
+                    | OwnedTermVisitCursorRejection::MagicReferenceSave(_)
+                    | OwnedTermVisitCursorRejection::Terminal => {
+                        ResidentPersistentTermRejection::Invariant
+                    }
+                })?;
+            self.memory_words = self
+                .memory_words
+                .checked_add(meter.words)
+                .ok_or(ResidentPersistentTermRejection::SystemLimit)?;
+            match progress {
+                OwnedTermVisitCursorProgress::Pending { work_charged } => {
+                    charged = charged
+                        .checked_add(work_charged)
+                        .ok_or(ResidentPersistentTermRejection::SystemLimit)?;
+                }
+                OwnedTermVisitCursorProgress::NeedCapacity {
+                    work_charged,
+                    required,
+                } => {
+                    charged = charged
+                        .checked_add(work_charged)
+                        .ok_or(ResidentPersistentTermRejection::SystemLimit)?;
+                    return Ok(ResidentPersistentTermInfoProgress::NeedCapacity {
+                        work_charged: charged,
+                        required,
+                    });
+                }
+                OwnedTermVisitCursorProgress::Ready { work_charged } => {
+                    charged = charged
+                        .checked_add(work_charged)
+                        .ok_or(ResidentPersistentTermRejection::SystemLimit)?;
+                    drop(self.current.take());
+                }
+            }
+        }
+        Ok(ResidentPersistentTermInfoProgress::Pending {
+            work_charged: charged,
+        })
+    }
+}
+
+impl ResidentPersistentTermSnapshot {
+    /// Exact number of entries retained by this immutable version.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.version.len()
+    }
+
+    /// Advance by at most one physical Store association.
+    pub fn next(
+        &mut self,
+    ) -> Result<ResidentPersistentTermSnapshotStep, ResidentPersistentTermRejection> {
+        let selection = self
+            .version
+            .store
+            .prepare_representation_snapshot_import(
+                self.checkpoint,
+                PersistentMapSnapshotDirection::Forward,
+                super::persistent_map_store::PersistentMapSnapshotRole::Association,
+            )
+            .map_err(ResidentPersistentTermRejection::from)?;
+        match selection {
+            PersistentMapSnapshotSelection::End { .. } => {
+                Ok(ResidentPersistentTermSnapshotStep::End)
+            }
+            PersistentMapSnapshotSelection::Selected {
+                import,
+                next_checkpoint,
+                has_more,
+            } => {
+                let PersistentMapSnapshotImport::Association { key, value } = import else {
+                    return Err(ResidentPersistentTermRejection::Invariant);
+                };
+                let key = pair_into_owned(key)?;
+                let value = pair_into_owned(value)?;
+                self.checkpoint = next_checkpoint;
+                Ok(ResidentPersistentTermSnapshotStep::Pair {
+                    key,
+                    value,
+                    has_more,
+                })
+            }
+        }
+    }
+}
+
+impl Clone for ResidentPersistentTermStoreVersion {
+    fn clone(&self) -> Self {
+        Self {
+            store: self.store.persistent_term_clone_version(),
+        }
+    }
+}
+
+impl ResidentPersistentTermStoreVersion {
+    /// Create one empty Store in the exact VM identity domain.
+    #[must_use]
+    pub fn new(vm: VmIdentityDomain) -> Self {
+        Self {
+            store: PersistentMapStore::persistent_term_new(vm),
+        }
+    }
+
+    /// Number of entries in this immutable version.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.store.len()
+    }
+
+    /// Whether the version contains no entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Retain this exact immutable version for bounded physical traversal.
+    #[must_use]
+    pub fn begin_snapshot(self) -> ResidentPersistentTermSnapshot {
+        ResidentPersistentTermSnapshot {
+            version: self,
+            checkpoint: PersistentMapSnapshotCheckpoint::Initial,
+        }
+    }
+
+    /// Retain this exact immutable version for bounded `info/0` measurement.
+    #[must_use]
+    pub fn begin_info(self) -> ResidentPersistentTermInfoCursor {
+        ResidentPersistentTermInfoCursor {
+            snapshot: self.begin_snapshot(),
+            current: None,
+            pending_value: None,
+            memory_words: 0,
+            complete: false,
+        }
+    }
+
+    /// Consume one independent key owner and clone the matching value owner.
+    pub fn lookup(
+        &self,
+        key: OwnedTerm,
+    ) -> Result<Option<OwnedTerm>, ResidentPersistentTermLookupFailure> {
+        let key = owned_into_root(key);
+        let selected = self.store.persistent_term_lookup(&key);
+        match selected {
+            Ok(selected) => pair_into_owned_option(selected).map_err(|rejection| {
+                ResidentPersistentTermLookupFailure {
+                    key: root_into_owned(key),
+                    rejection,
+                }
+            }),
+            Err(rejection) => Err(ResidentPersistentTermLookupFailure {
+                key: root_into_owned(key),
+                rejection: rejection.into(),
+            }),
+        }
+    }
+
+    /// Prepare one last-wins point update without publishing it.
+    pub fn put(
+        &self,
+        key: OwnedTerm,
+        value: OwnedTerm,
+    ) -> Result<ResidentPersistentTermMutation, ResidentPersistentTermMutationFailure> {
+        let key = owned_into_root(key);
+        let value = owned_into_root(value);
+        match self.store.persistent_term_put(key, value) {
+            Ok((store, _changed)) => Ok(ResidentPersistentTermMutation {
+                version: Some(Self { store }),
+                outcome: ResidentPersistentTermPutNewOutcome::Inserted,
+            }),
+            Err(failure) => Err(mutation_failure(failure)),
+        }
+    }
+
+    /// Prepare one atomic insert-if-absent update without publishing it.
+    pub fn put_new(
+        &self,
+        key: OwnedTerm,
+        value: OwnedTerm,
+    ) -> Result<ResidentPersistentTermMutation, ResidentPersistentTermMutationFailure> {
+        let key = owned_into_root(key);
+        let value = owned_into_root(value);
+        match self.store.persistent_term_value_equals(&key, &value) {
+            Ok(Some(true)) => {
+                drop((key, value));
+                Ok(ResidentPersistentTermMutation {
+                    version: None,
+                    outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
+                })
+            }
+            Ok(Some(false)) => {
+                drop((key, value));
+                Ok(ResidentPersistentTermMutation {
+                    version: None,
+                    outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent,
+                })
+            }
+            Ok(None) => match self.store.persistent_term_put(key, value) {
+                Ok((store, _changed)) => Ok(ResidentPersistentTermMutation {
+                    version: Some(Self { store }),
+                    outcome: ResidentPersistentTermPutNewOutcome::Inserted,
+                }),
+                Err(failure) => Err(mutation_failure(failure)),
+            },
+            Err(rejection) => Err(ResidentPersistentTermMutationFailure {
+                key: root_into_owned(key),
+                value: root_into_owned(value),
+                rejection: rejection.into(),
+            }),
+        }
+    }
+
+    /// Prepare one exact-key erase without publishing it.
+    pub fn erase(
+        &self,
+        key: OwnedTerm,
+    ) -> Result<ResidentPersistentTermErase, ResidentPersistentTermEraseFailure> {
+        let key = owned_into_root(key);
+        match self.store.persistent_term_remove(&key) {
+            Ok((store, removed)) => {
+                drop(key);
+                Ok(ResidentPersistentTermErase {
+                    version: Self { store },
+                    removed,
+                })
+            }
+            Err(rejection) => Err(ResidentPersistentTermEraseFailure {
+                key: root_into_owned(key),
+                rejection: rejection.into(),
+            }),
+        }
+    }
+
+    /// Clone one coherent owner snapshot from this immutable version.
+    pub fn snapshot(&self) -> Result<Vec<(OwnedTerm, OwnedTerm)>, ResidentPersistentTermRejection> {
+        let pairs = self
+            .store
+            .persistent_term_snapshot()
+            .map_err(ResidentPersistentTermRejection::from)?;
+        let mut owned = Vec::new();
+        owned.try_reserve_exact(pairs.len()).map_err(|_| {
+            ResidentPersistentTermRejection::Allocation {
+                stage: "persistent-term snapshot owners",
+            }
+        })?;
+        for (key, value) in pairs {
+            owned.push((pair_into_owned(key)?, pair_into_owned(value)?));
+        }
+        Ok(owned)
+    }
+
+    /// Return the selected Store's complete known retained byte estimate.
+    pub fn memory_bytes(&self) -> Result<u64, ResidentPersistentTermRejection> {
+        self.store
+            .persistent_term_memory_bytes()
+            .map_err(ResidentPersistentTermRejection::from)
+    }
+}
+
+fn owned_into_root(owned: OwnedTerm) -> PersistentRoot {
+    match owned.storage {
+        OwnedTermStorage::Inline(immediate) => PersistentRoot::inline(immediate),
+        OwnedTermStorage::FragmentRoot(root) => PersistentRoot::from_module_literal_fragment(root),
+    }
+}
+
+fn pair_into_owned(
+    root: PersistentMapPairRoot,
+) -> Result<OwnedTerm, ResidentPersistentTermRejection> {
+    match root {
+        PersistentMapPairRoot::Inline(immediate) => Ok(OwnedTerm {
+            storage: OwnedTermStorage::Inline(immediate),
+        }),
+        PersistentMapPairRoot::Fragment(root) => Ok(OwnedTerm {
+            storage: OwnedTermStorage::FragmentRoot(root),
+        }),
+        PersistentMapPairRoot::NestedMap(_) => Err(ResidentPersistentTermRejection::Invariant),
+    }
+}
+
+fn pair_into_owned_option(
+    root: Option<PersistentMapPairRoot>,
+) -> Result<Option<OwnedTerm>, ResidentPersistentTermRejection> {
+    root.map(pair_into_owned).transpose()
+}
+
+fn root_into_owned(root: PersistentRoot) -> OwnedTerm {
+    pair_into_owned(root.into_map_pair_root())
+        .expect("a persistent-term input root is never a nested Store edge")
+}
+
+fn mutation_failure(failure: PersistentMapMutationError) -> ResidentPersistentTermMutationFailure {
+    let (rejection, key, value) = failure.into_parts();
+    ResidentPersistentTermMutationFailure {
+        key: root_into_owned(key),
+        value: root_into_owned(value),
+        rejection: rejection.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Weak};
+
+    use super::*;
+    use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
+    use crate::{
+        FragmentObjectShape, FragmentRootShape, FragmentVmDomain, FragmentVmOwner, ObjectKind,
+        SegmentId, StructuralFragmentSegment, WordCount, WordOffset, execution_word_proof,
+    };
+
+    struct TupleFixture {
+        _manifest_owner: ExternalManifestVmOwner,
+        _manifest_domain: ExternalManifestDomain,
+        _fragment_owner: FragmentVmOwner,
+        fragment_domain: FragmentVmDomain,
+        owned: OwnedTerm,
+        backing: Weak<()>,
+    }
+
+    fn tuple_fixture(vm: VmIdentityDomain, value: i64) -> TupleFixture {
+        let (manifest_owner, manifest_domain) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
+        let (fragment_owner, fragment_domain) =
+            FragmentVmOwner::new(vm, manifest_domain.clone()).unwrap();
+        let proof = execution_word_proof();
+        let segment_id = SegmentId::new(1).unwrap();
+        let root_offset = WordOffset::new(0).unwrap();
+        let words = vec![
+            proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+            proof.fragment_small(value).unwrap(),
+        ];
+        let starts = vec![proof.fragment_object_start(root_offset, FragmentObjectShape::Tuple)];
+        let segment: StructuralFragmentSegment = proof.structural_fragment_segment(
+            segment_id,
+            WordCount::new(2).unwrap(),
+            words,
+            starts,
+        );
+        let roots =
+            vec![proof.fragment_root_location(FragmentRootShape::Boxed, segment_id, root_offset)];
+        let mut candidate = proof.fragment_storage_seal_candidate(vec![segment], roots);
+        let drop_probe = Arc::new(());
+        let backing = Arc::downgrade(&drop_probe);
+        candidate.install_drop_probe(drop_probe);
+        let (storage, _) = candidate.seal().unwrap().into_parts();
+        let shared = fragment_domain
+            .begin_local(storage, fragment_domain.empty_local_manifest().unwrap())
+            .unwrap()
+            .seal()
+            .unwrap()
+            .into_shared()
+            .unwrap();
+        let mut roots = shared.publish_roots().unwrap().into_roots();
+        drop(shared);
+        let root = roots.pop().unwrap();
+        TupleFixture {
+            _manifest_owner: manifest_owner,
+            _manifest_domain: manifest_domain,
+            _fragment_owner: fragment_owner,
+            fragment_domain,
+            owned: OwnedTerm {
+                storage: OwnedTermStorage::FragmentRoot(root),
+            },
+            backing,
+        }
+    }
+
+    #[test]
+    fn point_versions_preserve_exact_put_new_and_erase_laws() {
+        let vm = VmIdentityDomain::new();
+        let empty = ResidentPersistentTermStoreVersion::new(vm);
+        let inserted = empty
+            .put(
+                OwnedTerm::portable_small(7).unwrap(),
+                OwnedTerm::portable_small(9).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            inserted.outcome(),
+            ResidentPersistentTermPutNewOutcome::Inserted
+        );
+        let one = inserted.into_version().unwrap();
+        assert_eq!(one.len(), 1);
+        let found = one
+            .lookup(OwnedTerm::portable_small(7).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.as_portable_atom(), None);
+
+        let same = one
+            .put_new(
+                OwnedTerm::portable_small(7).unwrap(),
+                OwnedTerm::portable_small(9).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            same.outcome(),
+            ResidentPersistentTermPutNewOutcome::AlreadyPresentSame
+        );
+        assert!(same.into_version().is_none());
+        let different = one
+            .put_new(
+                OwnedTerm::portable_small(7).unwrap(),
+                OwnedTerm::portable_small(10).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            different.outcome(),
+            ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent
+        );
+        assert!(different.into_version().is_none());
+
+        let erased = one.erase(OwnedTerm::portable_small(7).unwrap()).unwrap();
+        assert!(erased.removed());
+        assert!(erased.into_version().is_empty());
+    }
+
+    #[test]
+    fn compound_owners_retire_only_after_every_store_version_retires() {
+        let vm = VmIdentityDomain::new();
+        let key = tuple_fixture(vm.clone(), 17);
+        let value = tuple_fixture(vm.clone(), 19);
+        let key_probe = key.backing.clone();
+        let value_probe = value.backing.clone();
+        let key_domain = key.fragment_domain.clone();
+        let value_domain = value.fragment_domain.clone();
+        let inserted = ResidentPersistentTermStoreVersion::new(vm)
+            .put(key.owned, value.owned)
+            .unwrap()
+            .into_version()
+            .unwrap();
+        drop((
+            key._manifest_owner,
+            key._manifest_domain,
+            key._fragment_owner,
+        ));
+        drop((
+            value._manifest_owner,
+            value._manifest_domain,
+            value._fragment_owner,
+        ));
+        assert!(key_probe.upgrade().is_some());
+        assert!(value_probe.upgrade().is_some());
+
+        let snapshot = inserted.snapshot().unwrap();
+        drop(inserted);
+        assert!(key_probe.upgrade().is_some());
+        assert!(value_probe.upgrade().is_some());
+        drop(snapshot);
+        assert!(key_probe.upgrade().is_none());
+        assert!(value_probe.upgrade().is_none());
+        assert_eq!(key_domain.lifecycle_snapshot().retirements, 1);
+        assert_eq!(value_domain.lifecycle_snapshot().retirements, 1);
+    }
+}

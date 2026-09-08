@@ -53,10 +53,9 @@ use crate::ProcessHeapObservation;
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::inbox::{
     PreparedResidentInboxPublication, PreparedResidentSignalPublication, ResidentInboxMsgToken,
-    ResidentInboxPublicationPreparationError, ResidentMessageTokenIntent,
-    ResidentNativeReceiveTokenDisposition, ResidentOwnedSendPayload, ResidentSeqTraceMetadata,
-    ResidentSignalPublicationPreparationError, ResidentSignalPublicationRecipe,
-    ResidentStagedMessage, ResidentStagedSeqTrace,
+    ResidentInboxPublicationPreparationError, ResidentMessageTokenIntent, ResidentOwnedSendPayload,
+    ResidentReceiveCandidate, ResidentSeqTraceMetadata, ResidentSignalPublicationPreparationError,
+    ResidentSignalPublicationRecipe, ResidentStagedMessage, ResidentStagedSeqTrace,
 };
 use crate::{
     AliasMonitorMode, DistMonitorTarget, DistSpawnCleanupState, DistSpawnReplyState,
@@ -376,6 +375,8 @@ declare_resident_semantic_callbacks! {
             target: &Pid,
             module: AtomIndex
         ) -> Result<dreamvm_resources::ProcessLivenessWait, ()>;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        fn publish_hard_purge_kills(residents: &[Pid]) -> Result<bool, ()>;
         fn insert_monitor_tag(monitor_ref: DreamRef, tag: OffHeapTerm) -> ();
         fn take_monitor_tag(monitor_ref: &DreamRef) -> Option<OffHeapTerm>;
         fn take_monitor_tag_of(
@@ -1399,6 +1400,43 @@ impl ResidentSemanticBackend for ProcessTable {
         Ok(wait)
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn publish_hard_purge_kills(&mut self, residents: &[Pid]) -> Result<bool, ()> {
+        let from = Pid::external(erly_symbols::Pid::new(
+            erly_symbols::Atom::known("nonode@nohost"),
+            0,
+            0,
+            0,
+        ));
+        let mut deliveries = Vec::new();
+        deliveries
+            .try_reserve_exact(residents.len())
+            .map_err(|_| ())?;
+        for resident in residents {
+            if resident.local_parts(self.identity_domain()).is_none() {
+                continue;
+            }
+            let Some(route) = self
+                .prepare_resident_delivery_route(resident)
+                .map_err(|_| ())?
+            else {
+                continue;
+            };
+            deliveries.push(
+                route
+                    .prepare_hard_purge_kill(from.clone())
+                    .map_err(|_| ())?,
+            );
+        }
+        let mut retirement_incident = false;
+        for delivery in deliveries {
+            if crate::commit_prepared_resident_signal_delivery(self, delivery).is_err() {
+                retirement_incident = true;
+            }
+        }
+        Ok(retirement_incident)
+    }
+
     fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
         self.monitor_tags.insert(monitor_ref, tag);
     }
@@ -1813,6 +1851,11 @@ trait CurrentProcessHeapBackend {
         index: usize,
         output_slot: &mut ExecutionWord,
     ) -> Result<bool, dreamvm_term::RegionSetTermProjectionRejection>;
+    fn project_fun_environment_into(
+        &mut self,
+        fun: ExecutionWord,
+        output_slots: &mut [ExecutionWord],
+    ) -> Result<bool, dreamvm_term::RegionSetTermProjectionRejection>;
     fn project_native_record_fields_into(
         &mut self,
         record: ExecutionWord,
@@ -1856,6 +1899,187 @@ trait CurrentProcessHeapBackend {
         dreamvm_term::PreparedLexicalSemanticWorkspaceProgress,
         dreamvm_term::PreparedLexicalSemanticWorkspaceFailure,
     >;
+    fn start_or_resume_lexical_semantic_hash(
+        &mut self,
+        workspace: &mut dreamvm_term::PreparedLexicalSemanticWorkspace,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        operand: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedLexicalSemanticWorkspaceProgress,
+        dreamvm_term::PreparedLexicalSemanticWorkspaceFailure,
+    >;
+    fn prepare_map_update_semantic_plan_receipt(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    >;
+    fn map_update_source_kind(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateSourceKind,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    >;
+    fn map_update_flat_pair_count(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+    ) -> Result<usize, dreamvm_term::PreparedMapUpdateSemanticPlanRejection>;
+    fn prepare_map_update_flat_key_root_need(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        source_role: usize,
+        source: ExecutionWord,
+        pair: usize,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    >;
+    fn map_update_candidate_count(
+        &mut self,
+        lease: &SchedulerTermLease,
+        receipt: &dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+    ) -> Result<usize, dreamvm_term::PreparedMapUpdateSemanticPlanRejection>;
+    fn map_update_candidate_route_report(
+        &mut self,
+        lease: &SchedulerTermLease,
+        receipt: &dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateRouteReport,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    >;
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_map_update_resident_semantic_root_need(
+        &mut self,
+        lease: &SchedulerTermLease,
+        receipt: &dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+        candidate: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    >;
+    #[allow(clippy::too_many_arguments)]
+    fn start_or_resume_map_update_candidate_equality(
+        &mut self,
+        lease: &SchedulerTermLease,
+        receipt: &dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+        candidate: usize,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        resident_roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        incoming: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        incoming_role: Option<usize>,
+        resident_candidate: Option<ExecutionWord>,
+        resident_candidate_role: Option<usize>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    >;
+    fn start_or_resume_map_update_rooted_hash(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        root_role: usize,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    >;
+    #[allow(clippy::too_many_arguments)]
+    fn start_or_resume_map_update_semantic_pair(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        purpose: dreamvm_term::PreparedLexicalSemanticPurpose,
+        left: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        left_resident_role: Option<usize>,
+        left_activated_ordinal: Option<usize>,
+        right: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        right_resident_role: Option<usize>,
+        right_activated_ordinal: Option<usize>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    >;
+    #[allow(clippy::too_many_arguments)]
+    fn start_or_resume_resident_map_snapshot(
+        &mut self,
+        lease: &SchedulerTermLease,
+        snapshot_generation: u64,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        source_role: usize,
+        position: usize,
+        direction: dreamvm_term::RegionSetPersistentMapSnapshotDirection,
+        role: dreamvm_term::RegionSetPersistentMapSnapshotRole,
+        order: dreamvm_term::PreparedResidentMapSnapshotOrder,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedResidentMapSnapshotProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    >;
+    #[allow(clippy::too_many_arguments)]
+    fn finish_map_update_get_map_elements_selection(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        map: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        map_resident_role: Option<usize>,
+        map_activated_ordinal: Option<usize>,
+    ) -> Result<
+        dreamvm_term::PreparedGetMapElementsSelectionBatch,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    >;
+    fn start_or_resume_map_update_activated_hash(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        activated_ordinal: usize,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        operand: &dreamvm_term::ActivatedModuleLiteralTermRef<'_>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    >;
     fn finish_get_map_elements_selection(
         &mut self,
         workspace: &mut dreamvm_term::PreparedLexicalSemanticWorkspace,
@@ -1887,6 +2111,48 @@ trait CurrentProcessHeapBackend {
         &mut self,
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
+    ) -> Result<OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
+    fn start_owned_term_cohort_detach(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+    ) -> Result<
+        dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+    >;
+    fn advance_owned_term_cohort_detach(
+        &mut self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+    ) -> Result<
+        dreamvm_gc::ProcessOwnedTermCohortDetachProgress,
+        dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+    >;
+    fn reserve_owned_term_cohort_detach_capacity(
+        &mut self,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        need: dreamvm_term::RegionSetFragmentDetachCapacityNeed,
+    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
+    fn prepare_owned_term_cohort_detach_semantic_root(
+        &mut self,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
+    fn fulfill_owned_term_cohort_detach_semantic_root(
+        &mut self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
+    fn refresh_owned_term_cohort_detach_after_collection(
+        &mut self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+    ) -> Result<usize, dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
+    fn finish_owned_term_cohort_detach(
+        &mut self,
+        lease: &SchedulerTermLease,
+        session: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
     ) -> Result<OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
     fn detach_exact_current_message(
         &mut self,
@@ -1934,6 +2200,14 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         output_slot: &mut ExecutionWord,
     ) -> Result<bool, dreamvm_term::RegionSetTermProjectionRejection> {
         self.project_tuple_element_into(tuple, index, output_slot)
+    }
+
+    fn project_fun_environment_into(
+        &mut self,
+        fun: ExecutionWord,
+        output_slots: &mut [ExecutionWord],
+    ) -> Result<bool, dreamvm_term::RegionSetTermProjectionRejection> {
+        self.project_fun_environment_into(fun, output_slots)
     }
 
     fn project_native_record_fields_into(
@@ -2016,6 +2290,320 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         )
     }
 
+    fn start_or_resume_lexical_semantic_hash(
+        &mut self,
+        workspace: &mut dreamvm_term::PreparedLexicalSemanticWorkspace,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        operand: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedLexicalSemanticWorkspaceProgress,
+        dreamvm_term::PreparedLexicalSemanticWorkspaceFailure,
+    > {
+        self.start_or_resume_lexical_semantic_hash(workspace, capability, operand, work_budget)
+    }
+
+    fn prepare_map_update_semantic_plan_receipt(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    > {
+        self.prepare_map_update_semantic_plan_receipt(lease, source, update_generation, source_role)
+    }
+
+    fn map_update_source_kind(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateSourceKind,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    > {
+        self.map_update_source_kind(lease, source)
+    }
+
+    fn map_update_flat_pair_count(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+    ) -> Result<usize, dreamvm_term::PreparedMapUpdateSemanticPlanRejection> {
+        self.map_update_flat_pair_count(lease, source)
+    }
+
+    fn prepare_map_update_flat_key_root_need(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        source_role: usize,
+        source: ExecutionWord,
+        pair: usize,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    > {
+        self.prepare_map_update_flat_key_root_need(
+            lease,
+            update_generation,
+            source_role,
+            source,
+            pair,
+            workspace,
+        )
+    }
+
+    fn map_update_candidate_count(
+        &mut self,
+        lease: &SchedulerTermLease,
+        receipt: &dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+    ) -> Result<usize, dreamvm_term::PreparedMapUpdateSemanticPlanRejection> {
+        self.map_update_candidate_count(
+            lease,
+            receipt,
+            source,
+            update_generation,
+            source_role,
+            hash,
+        )
+    }
+
+    fn map_update_candidate_route_report(
+        &mut self,
+        lease: &SchedulerTermLease,
+        receipt: &dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateRouteReport,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    > {
+        self.map_update_candidate_route_report(
+            lease,
+            receipt,
+            source,
+            update_generation,
+            source_role,
+            hash,
+        )
+    }
+
+    fn prepare_map_update_resident_semantic_root_need(
+        &mut self,
+        lease: &SchedulerTermLease,
+        receipt: &dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+        candidate: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    > {
+        self.prepare_map_update_resident_semantic_root_need(
+            lease,
+            receipt,
+            source,
+            update_generation,
+            source_role,
+            hash,
+            candidate,
+        )
+    }
+
+    fn start_or_resume_map_update_candidate_equality(
+        &mut self,
+        lease: &SchedulerTermLease,
+        receipt: &dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+        candidate: usize,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        resident_roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        incoming: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        incoming_role: Option<usize>,
+        resident_candidate: Option<ExecutionWord>,
+        resident_candidate_role: Option<usize>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.start_or_resume_map_update_candidate_equality(
+            lease,
+            receipt,
+            source,
+            update_generation,
+            source_role,
+            hash,
+            candidate,
+            workspace,
+            resident_roots,
+            capability,
+            incoming,
+            incoming_role,
+            resident_candidate,
+            resident_candidate_role,
+            work_budget,
+        )
+    }
+
+    fn start_or_resume_map_update_rooted_hash(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        root_role: usize,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.start_or_resume_map_update_rooted_hash(
+            lease,
+            update_generation,
+            root_role,
+            roots,
+            workspace,
+            capability,
+            work_budget,
+        )
+    }
+
+    fn start_or_resume_map_update_semantic_pair(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        purpose: dreamvm_term::PreparedLexicalSemanticPurpose,
+        left: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        left_resident_role: Option<usize>,
+        left_activated_ordinal: Option<usize>,
+        right: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        right_resident_role: Option<usize>,
+        right_activated_ordinal: Option<usize>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.start_or_resume_map_update_semantic_pair(
+            lease,
+            update_generation,
+            workspace,
+            roots,
+            capability,
+            purpose,
+            left,
+            left_resident_role,
+            left_activated_ordinal,
+            right,
+            right_resident_role,
+            right_activated_ordinal,
+            work_budget,
+        )
+    }
+
+    fn start_or_resume_resident_map_snapshot(
+        &mut self,
+        lease: &SchedulerTermLease,
+        snapshot_generation: u64,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        source_role: usize,
+        position: usize,
+        direction: dreamvm_term::RegionSetPersistentMapSnapshotDirection,
+        role: dreamvm_term::RegionSetPersistentMapSnapshotRole,
+        order: dreamvm_term::PreparedResidentMapSnapshotOrder,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedResidentMapSnapshotProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.start_or_resume_resident_map_snapshot(
+            lease,
+            snapshot_generation,
+            workspace,
+            roots,
+            capability,
+            source_role,
+            position,
+            direction,
+            role,
+            order,
+            work_budget,
+        )
+    }
+
+    fn finish_map_update_get_map_elements_selection(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        map: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        map_resident_role: Option<usize>,
+        map_activated_ordinal: Option<usize>,
+    ) -> Result<
+        dreamvm_term::PreparedGetMapElementsSelectionBatch,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.finish_map_update_get_map_elements_selection(
+            lease,
+            update_generation,
+            workspace,
+            roots,
+            capability,
+            map,
+            map_resident_role,
+            map_activated_ordinal,
+        )
+    }
+
+    fn start_or_resume_map_update_activated_hash(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        activated_ordinal: usize,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        operand: &dreamvm_term::ActivatedModuleLiteralTermRef<'_>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.start_or_resume_map_update_activated_hash(
+            lease,
+            update_generation,
+            activated_ordinal,
+            workspace,
+            capability,
+            operand,
+            work_budget,
+        )
+    }
+
     fn finish_get_map_elements_selection(
         &mut self,
         workspace: &mut dreamvm_term::PreparedLexicalSemanticWorkspace,
@@ -2070,6 +2658,69 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         roots: &[ExecutionWord],
     ) -> Result<OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
         self.detach_owned_term_cohort(lease, roots)
+    }
+
+    fn start_owned_term_cohort_detach(
+        &mut self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+    ) -> Result<
+        dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+    > {
+        self.start_owned_term_cohort_detach(lease, roots)
+    }
+
+    fn advance_owned_term_cohort_detach(
+        &mut self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+    ) -> Result<
+        dreamvm_gc::ProcessOwnedTermCohortDetachProgress,
+        dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+    > {
+        self.advance_owned_term_cohort_detach(lease, session)
+    }
+
+    fn reserve_owned_term_cohort_detach_capacity(
+        &mut self,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        need: dreamvm_term::RegionSetFragmentDetachCapacityNeed,
+    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        self.reserve_owned_term_cohort_detach_capacity(session, need)
+    }
+
+    fn prepare_owned_term_cohort_detach_semantic_root(
+        &mut self,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        self.prepare_owned_term_cohort_detach_semantic_root(session, need)
+    }
+
+    fn fulfill_owned_term_cohort_detach_semantic_root(
+        &mut self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        self.fulfill_owned_term_cohort_detach_semantic_root(lease, session, need)
+    }
+
+    fn refresh_owned_term_cohort_detach_after_collection(
+        &mut self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+    ) -> Result<usize, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        self.refresh_owned_term_cohort_detach_after_collection(lease, session)
+    }
+
+    fn finish_owned_term_cohort_detach(
+        &mut self,
+        lease: &SchedulerTermLease,
+        session: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+    ) -> Result<OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        self.finish_owned_term_cohort_detach(lease, session)
     }
 
     fn detach_exact_current_message(
@@ -2344,6 +2995,22 @@ impl<'scope> ProcessTermContext<'scope> {
             .project_tuple_element_into(tuple, index, output_slot)
     }
 
+    /// Copy one resident fun's complete captured environment into caller-owned
+    /// unpublished roots.
+    ///
+    /// The exact process owner validates the source, extent, and every child
+    /// before changing any output slot.
+    #[doc(hidden)]
+    pub fn project_fun_environment_into(
+        &self,
+        fun: ExecutionWord,
+        output_slots: &mut [ExecutionWord],
+    ) -> Result<bool, dreamvm_term::RegionSetTermProjectionRejection> {
+        self.heap
+            .borrow_mut()
+            .project_fun_environment_into(fun, output_slots)
+    }
+
     /// Copy named native-record fields into caller-owned unpublished slots.
     ///
     /// Every field and child is validated before any output changes. The
@@ -2445,6 +3112,375 @@ impl<'scope> ProcessTermContext<'scope> {
             )
     }
 
+    /// Run one bounded exact hash against this exact heap.
+    #[doc(hidden)]
+    pub fn start_or_resume_lexical_semantic_hash(
+        &self,
+        workspace: &mut dreamvm_term::PreparedLexicalSemanticWorkspace,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        operand: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedLexicalSemanticWorkspaceProgress,
+        dreamvm_term::PreparedLexicalSemanticWorkspaceFailure,
+    > {
+        self.heap
+            .borrow_mut()
+            .start_or_resume_lexical_semantic_hash(workspace, capability, operand, work_budget)
+    }
+
+    /// Retain the selected source map's payload-owner-free semantic plan.
+    #[doc(hidden)]
+    pub fn prepare_map_update_semantic_plan_receipt(
+        &self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    > {
+        self.heap
+            .borrow_mut()
+            .prepare_map_update_semantic_plan_receipt(lease, source, update_generation, source_role)
+    }
+
+    /// Classify one current resident map source.
+    #[doc(hidden)]
+    pub fn map_update_source_kind(
+        &self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateSourceKind,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    > {
+        self.heap.borrow_mut().map_update_source_kind(lease, source)
+    }
+
+    /// Return one current resident Flat map's exact pair count.
+    #[doc(hidden)]
+    pub fn map_update_flat_pair_count(
+        &self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+    ) -> Result<usize, dreamvm_term::PreparedMapUpdateSemanticPlanRejection> {
+        self.heap
+            .borrow_mut()
+            .map_update_flat_pair_count(lease, source)
+    }
+
+    /// Prepare one Flat point-order candidate root.
+    #[doc(hidden)]
+    pub fn prepare_map_update_flat_key_root_need(
+        &self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        source_role: usize,
+        source: ExecutionWord,
+        pair: usize,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    > {
+        self.heap
+            .borrow_mut()
+            .prepare_map_update_flat_key_root_need(
+                lease,
+                update_generation,
+                source_role,
+                source,
+                pair,
+                workspace,
+            )
+    }
+
+    /// Count one exact overlay-first candidate route.
+    #[doc(hidden)]
+    pub fn map_update_candidate_count(
+        &self,
+        lease: &SchedulerTermLease,
+        receipt: &dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+    ) -> Result<usize, dreamvm_term::PreparedMapUpdateSemanticPlanRejection> {
+        self.heap.borrow_mut().map_update_candidate_count(
+            lease,
+            receipt,
+            source,
+            update_generation,
+            source_role,
+            hash,
+        )
+    }
+
+    /// Report exact overlay and immutable-base route counts.
+    #[doc(hidden)]
+    pub fn map_update_candidate_route_report(
+        &self,
+        lease: &SchedulerTermLease,
+        receipt: &dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateRouteReport,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    > {
+        self.heap.borrow_mut().map_update_candidate_route_report(
+            lease,
+            receipt,
+            source,
+            update_generation,
+            source_role,
+            hash,
+        )
+    }
+
+    /// Prepare one source-free current-overlay candidate-root need.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn prepare_map_update_resident_semantic_root_need(
+        &self,
+        lease: &SchedulerTermLease,
+        receipt: &dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+        candidate: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+        dreamvm_term::PreparedMapUpdateSemanticPlanRejection,
+    > {
+        self.heap
+            .borrow_mut()
+            .prepare_map_update_resident_semantic_root_need(
+                lease,
+                receipt,
+                source,
+                update_generation,
+                source_role,
+                hash,
+                candidate,
+            )
+    }
+
+    /// Resume one bounded candidate comparison without lending heap authority.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn start_or_resume_map_update_candidate_equality(
+        &self,
+        lease: &SchedulerTermLease,
+        receipt: &dreamvm_term::PreparedMapUpdateSemanticPlanReceipt,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        hash: u64,
+        candidate: usize,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        resident_roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        incoming: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        incoming_role: Option<usize>,
+        resident_candidate: Option<ExecutionWord>,
+        resident_candidate_role: Option<usize>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.heap
+            .borrow_mut()
+            .start_or_resume_map_update_candidate_equality(
+                lease,
+                receipt,
+                source,
+                update_generation,
+                source_role,
+                hash,
+                candidate,
+                workspace,
+                resident_roots,
+                capability,
+                incoming,
+                incoming_role,
+                resident_candidate,
+                resident_candidate_role,
+                work_budget,
+            )
+    }
+
+    /// Resume one bounded rooted map-update operand hash.
+    #[doc(hidden)]
+    pub fn start_or_resume_map_update_rooted_hash(
+        &self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        root_role: usize,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.heap
+            .borrow_mut()
+            .start_or_resume_map_update_rooted_hash(
+                lease,
+                update_generation,
+                root_role,
+                roots,
+                workspace,
+                capability,
+                work_budget,
+            )
+    }
+
+    /// Resume one bounded pair over exact map-update operand loci.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn start_or_resume_map_update_semantic_pair(
+        &self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        purpose: dreamvm_term::PreparedLexicalSemanticPurpose,
+        left: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        left_resident_role: Option<usize>,
+        left_activated_ordinal: Option<usize>,
+        right: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        right_resident_role: Option<usize>,
+        right_activated_ordinal: Option<usize>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.heap
+            .borrow_mut()
+            .start_or_resume_map_update_semantic_pair(
+                lease,
+                update_generation,
+                workspace,
+                roots,
+                capability,
+                purpose,
+                left,
+                left_resident_role,
+                left_activated_ordinal,
+                right,
+                right_resident_role,
+                right_activated_ordinal,
+                work_budget,
+            )
+    }
+
+    /// Advance one bounded process-resident map snapshot schedule.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn start_or_resume_resident_map_snapshot(
+        &self,
+        lease: &SchedulerTermLease,
+        snapshot_generation: u64,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        source_role: usize,
+        position: usize,
+        direction: dreamvm_term::RegionSetPersistentMapSnapshotDirection,
+        role: dreamvm_term::RegionSetPersistentMapSnapshotRole,
+        order: dreamvm_term::PreparedResidentMapSnapshotOrder,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedResidentMapSnapshotProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.heap
+            .borrow_mut()
+            .start_or_resume_resident_map_snapshot(
+                lease,
+                snapshot_generation,
+                workspace,
+                roots,
+                capability,
+                source_role,
+                position,
+                direction,
+                role,
+                order,
+                work_budget,
+            )
+    }
+
+    /// Reproject one completed rooted GetMapElements selection.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn finish_map_update_get_map_elements_selection(
+        &self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        map: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        map_resident_role: Option<usize>,
+        map_activated_ordinal: Option<usize>,
+    ) -> Result<
+        dreamvm_term::PreparedGetMapElementsSelectionBatch,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.heap
+            .borrow_mut()
+            .finish_map_update_get_map_elements_selection(
+                lease,
+                update_generation,
+                workspace,
+                roots,
+                capability,
+                map,
+                map_resident_role,
+                map_activated_ordinal,
+            )
+    }
+
+    /// Resume one bounded activated map-update operand hash.
+    #[doc(hidden)]
+    pub fn start_or_resume_map_update_activated_hash(
+        &self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        activated_ordinal: usize,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        operand: &dreamvm_term::ActivatedModuleLiteralTermRef<'_>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.heap
+            .borrow_mut()
+            .start_or_resume_map_update_activated_hash(
+                lease,
+                update_generation,
+                activated_ordinal,
+                workspace,
+                capability,
+                operand,
+                work_budget,
+            )
+    }
+
     /// Complete one GetMapElements selection in the final lexical read before
     /// scheduler settlement.
     #[doc(hidden)]
@@ -2508,6 +3544,99 @@ impl<'scope> ProcessTermContext<'scope> {
             .finalize_fresh_writable_binary(writer)
     }
 
+    /// Start one bounded immutable detach for a selected Rustler load-info root.
+    #[doc(hidden)]
+    pub fn start_resident_nif_init_detach(
+        &self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+    ) -> Result<
+        dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+    > {
+        self.start_owned_term_cohort_detach(lease, &[source])
+    }
+
+    /// Advance at most one charged unit of a selected load-info detach.
+    #[doc(hidden)]
+    pub fn advance_resident_nif_init_detach(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+    ) -> Result<
+        dreamvm_gc::ProcessOwnedTermCohortDetachProgress,
+        dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+    > {
+        self.advance_owned_term_cohort_detach(lease, session)
+    }
+
+    /// Reserve an unchanged load-info detach capacity request.
+    #[doc(hidden)]
+    pub fn reserve_resident_nif_init_detach_capacity(
+        &self,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        need: dreamvm_term::RegionSetFragmentDetachCapacityNeed,
+    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        self.reserve_owned_term_cohort_detach_capacity(session, need)
+    }
+
+    /// Add one inventoried semantic placeholder to the load-info detach.
+    #[doc(hidden)]
+    pub fn prepare_resident_nif_init_detach_semantic_root(
+        &self,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        self.prepare_owned_term_cohort_detach_semantic_root(session, need)
+    }
+
+    /// Fill one already inventoried semantic load-info root.
+    #[doc(hidden)]
+    pub fn fulfill_resident_nif_init_detach_semantic_root(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        self.fulfill_owned_term_cohort_detach_semantic_root(lease, session, need)
+    }
+
+    /// Rebind retained load-info detach identities after collection.
+    #[doc(hidden)]
+    pub fn refresh_resident_nif_init_detach_after_collection(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+    ) -> Result<usize, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        self.refresh_owned_term_cohort_detach_after_collection(lease, session)
+    }
+
+    /// Finish one ready load-info detach and enforce exact-one cardinality.
+    #[doc(hidden)]
+    pub fn finish_resident_nif_init_detach(
+        &self,
+        lease: &SchedulerTermLease,
+        session: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+    ) -> Result<OwnedTerm, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        let cohort = self.finish_owned_term_cohort_detach(lease, session)?;
+        let mut terms = cohort.into_terms();
+        let source = terms.next().ok_or(
+            dreamvm_gc::ProcessOwnedTermCohortDetachFailure::RootCardinality {
+                expected: 1,
+                observed: 0,
+            },
+        )?;
+        if terms.next().is_some() {
+            return Err(
+                dreamvm_gc::ProcessOwnedTermCohortDetachFailure::RootCardinality {
+                    expected: 1,
+                    observed: 2,
+                },
+            );
+        }
+        Ok(source)
+    }
+
     fn detach_owned_term_cohort(
         &self,
         lease: &SchedulerTermLease,
@@ -2516,6 +3645,83 @@ impl<'scope> ProcessTermContext<'scope> {
         self.heap
             .borrow_mut()
             .detach_owned_term_cohort(lease, roots)
+    }
+
+    fn start_owned_term_cohort_detach(
+        &self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+    ) -> Result<
+        dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+    > {
+        self.heap
+            .borrow_mut()
+            .start_owned_term_cohort_detach(lease, roots)
+    }
+
+    fn advance_owned_term_cohort_detach(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+    ) -> Result<
+        dreamvm_gc::ProcessOwnedTermCohortDetachProgress,
+        dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+    > {
+        self.heap
+            .borrow_mut()
+            .advance_owned_term_cohort_detach(lease, session)
+    }
+
+    fn reserve_owned_term_cohort_detach_capacity(
+        &self,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        need: dreamvm_term::RegionSetFragmentDetachCapacityNeed,
+    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        self.heap
+            .borrow_mut()
+            .reserve_owned_term_cohort_detach_capacity(session, need)
+    }
+
+    fn prepare_owned_term_cohort_detach_semantic_root(
+        &self,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        self.heap
+            .borrow_mut()
+            .prepare_owned_term_cohort_detach_semantic_root(session, need)
+    }
+
+    fn fulfill_owned_term_cohort_detach_semantic_root(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        self.heap
+            .borrow_mut()
+            .fulfill_owned_term_cohort_detach_semantic_root(lease, session, need)
+    }
+
+    fn refresh_owned_term_cohort_detach_after_collection(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+    ) -> Result<usize, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        self.heap
+            .borrow_mut()
+            .refresh_owned_term_cohort_detach_after_collection(lease, session)
+    }
+
+    fn finish_owned_term_cohort_detach(
+        &self,
+        lease: &SchedulerTermLease,
+        session: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+    ) -> Result<OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        self.heap
+            .borrow_mut()
+            .finish_owned_term_cohort_detach(lease, session)
     }
 
     fn detach_exact_current_message(
@@ -2556,10 +3762,47 @@ trait ProcessTermLender {
         right: ExecutionWord,
         read: &mut dyn for<'term> FnMut(RegionSetTermRef<'term>, RegionSetTermRef<'term>),
     ) -> Result<(), RegionSetTermRefRejection>;
-    fn detach_owned_term_cohort(
+    fn start_owned_term_cohort_detach(
         &self,
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
+    ) -> Result<
+        dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+    >;
+    fn advance_owned_term_cohort_detach(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+    ) -> Result<
+        dreamvm_gc::ProcessOwnedTermCohortDetachProgress,
+        dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+    >;
+    fn reserve_owned_term_cohort_detach_capacity(
+        &self,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        need: dreamvm_term::RegionSetFragmentDetachCapacityNeed,
+    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
+    fn prepare_owned_term_cohort_detach_semantic_root(
+        &self,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
+    fn fulfill_owned_term_cohort_detach_semantic_root(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
+    fn refresh_owned_term_cohort_detach_after_collection(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+    ) -> Result<usize, dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
+    fn finish_owned_term_cohort_detach(
+        &self,
+        lease: &SchedulerTermLease,
+        session: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
     ) -> Result<OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure>;
     fn detach_exact_current_message(
         &self,
@@ -2611,12 +3854,69 @@ impl ProcessTermLender for ProcessTermContext<'_> {
         ProcessTermContext::with_term_ref_pair(self, left, right, read)
     }
 
-    fn detach_owned_term_cohort(
+    fn start_owned_term_cohort_detach(
         &self,
         lease: &SchedulerTermLease,
         roots: &[ExecutionWord],
+    ) -> Result<
+        dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+    > {
+        ProcessTermContext::start_owned_term_cohort_detach(self, lease, roots)
+    }
+
+    fn advance_owned_term_cohort_detach(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+    ) -> Result<
+        dreamvm_gc::ProcessOwnedTermCohortDetachProgress,
+        dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+    > {
+        ProcessTermContext::advance_owned_term_cohort_detach(self, lease, session)
+    }
+
+    fn reserve_owned_term_cohort_detach_capacity(
+        &self,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        need: dreamvm_term::RegionSetFragmentDetachCapacityNeed,
+    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        ProcessTermContext::reserve_owned_term_cohort_detach_capacity(self, session, need)
+    }
+
+    fn prepare_owned_term_cohort_detach_semantic_root(
+        &self,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        ProcessTermContext::prepare_owned_term_cohort_detach_semantic_root(self, session, need)
+    }
+
+    fn fulfill_owned_term_cohort_detach_semantic_root(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+    ) -> Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        ProcessTermContext::fulfill_owned_term_cohort_detach_semantic_root(
+            self, lease, session, need,
+        )
+    }
+
+    fn refresh_owned_term_cohort_detach_after_collection(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+    ) -> Result<usize, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
+        ProcessTermContext::refresh_owned_term_cohort_detach_after_collection(self, lease, session)
+    }
+
+    fn finish_owned_term_cohort_detach(
+        &self,
+        lease: &SchedulerTermLease,
+        session: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
     ) -> Result<OwnedTermCohort, dreamvm_gc::ProcessOwnedTermCohortDetachFailure> {
-        ProcessTermContext::detach_owned_term_cohort(self, lease, roots)
+        ProcessTermContext::finish_owned_term_cohort_detach(self, lease, session)
     }
 
     fn detach_exact_current_message(
@@ -2659,12 +3959,98 @@ pub struct ResidentOps<'a> {
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ResidentNativeMailboxTakeFailure {
+    /// One bounded unit completed while the exact inbox candidate remains.
+    Pending { work_charged: usize },
+    /// Another purpose owns the process's distinct native-mailbox slot.
+    SlotOccupied,
     /// The payload and optional live trace label could not become one owned
     /// cohort while the source entry remained installed.
     Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure),
     /// A live trace label required a cold receiver state allocation which
     /// could not be prepared before source removal.
     ColdState(std::collections::TryReserveError),
+    /// The retained rootless candidate no longer names the mailbox front.
+    StaleCandidate,
+}
+
+/// Exact process-owned slot generation for one bounded native mailbox take.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct ResidentNativeMailboxDetachRequest {
+    pub(crate) generation: core::num::NonZeroU64,
+}
+
+/// Bounded payload and label detach retained while the inbox entry stays put.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ResidentNativeMailboxDetachSession {
+    detach: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+    candidate: ResidentReceiveCandidate,
+    live_token: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentNativeMailboxDetachSession {
+    /// Visit every duplicated candidate root retained across scheduler turns.
+    pub fn visit_roots_mut<'roots>(&'roots mut self, visit: impl FnMut(&'roots mut ExecutionWord)) {
+        self.detach.visit_roots_mut(visit);
+    }
+
+    /// Exact number of roots exposed by [`Self::visit_roots_mut`].
+    #[must_use]
+    pub fn root_count(&self) -> usize {
+        self.detach.root_count()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn native_mailbox_detach_failure_is_allocation_retry(
+    failure: &dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+) -> bool {
+    matches!(
+        failure,
+        dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Scratch
+            | dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                dreamvm_term::RegionSetFragmentDetachRejection::AllocationFailure
+            )
+            | dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Cohort(
+                dreamvm_term::OwnedTermCohortRejection::Storage
+            )
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retain_or_cancel_native_mailbox_detach_failure(
+    process: &mut Process,
+    request: ResidentNativeMailboxDetachRequest,
+    failure: dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+) -> ResidentNativeMailboxTakeFailure {
+    if !native_mailbox_detach_failure_is_allocation_retry(&failure) {
+        assert!(
+            process.cancel_resident_native_mailbox_detach(request),
+            "one fatal native-mailbox detach refusal retires its exact generation"
+        );
+    }
+    ResidentNativeMailboxTakeFailure::Detach(failure)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn settle_native_mailbox_detach_operation<T>(
+    process: &mut Process,
+    request: ResidentNativeMailboxDetachRequest,
+    operation: Result<
+        Result<T, dreamvm_gc::ProcessOwnedTermCohortDetachFailure>,
+        ResidentNativeMailboxTakeFailure,
+    >,
+) -> Result<T, ResidentNativeMailboxTakeFailure> {
+    match operation {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(failure)) => Err(retain_or_cancel_native_mailbox_detach_failure(
+            process, request, failure,
+        )),
+        Err(failure) => Err(failure),
+    }
 }
 
 /// Why one selected BEAM receive could not prepare its infallible removal.
@@ -2817,6 +4203,93 @@ pub enum ResidentSendSourcePreparationFailure {
     Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure),
     /// The detached roles violated their one-backing or exact-arity contract.
     Cohort(dreamvm_term::OwnedTermCohortRejection),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSendSourcePreparationFailure {
+    /// Whether this refusal is allocation-only and may retry unchanged.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn is_allocation_retry(&self) -> bool {
+        matches!(
+            self,
+            Self::Storage
+                | Self::Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Scratch)
+                | Self::Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                    dreamvm_term::RegionSetFragmentDetachRejection::AllocationFailure
+                ))
+                | Self::Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Cohort(
+                    dreamvm_term::OwnedTermCohortRejection::Storage
+                ))
+        )
+    }
+}
+
+/// One bounded step of selected send source detachment.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum ResidentSendSourceDetachProgress {
+    /// One charged semantic unit completed without publication.
+    Pending { work_charged: usize },
+    /// The lower transaction needs one exact capacity family.
+    NeedCapacity {
+        work_charged: usize,
+        need: dreamvm_term::RegionSetFragmentDetachCapacityNeed,
+    },
+    /// One Hybrid descendant needs a rooted placeholder or fill.
+    NeedResidentSemanticRoot {
+        work_charged: usize,
+        need: dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+        placeholder_prepared: bool,
+    },
+    /// A completed logical entry needs allocation-only retry.
+    NeedEntryAllocation { work_charged: usize },
+    /// Every source role is ready for final immutable publication.
+    Ready { work_charged: usize },
+}
+
+/// Exact process-owned slot generation for one bounded send detach.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct ResidentSendSourceDetachRequest {
+    pub(crate) generation: core::num::NonZeroU64,
+}
+
+/// Move-only ordinary-send source transaction retained across scheduler turns.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ResidentSendSourceDetachSession {
+    detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
+    payload: ResidentSendDetachPayload,
+    prepared_token: Option<crate::process::PreparedResidentSeqTraceSend>,
+    ordinary_trace_messages: Vec<OwnedTerm>,
+    ordinary_trace_count: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentSendDetachPayload {
+    Resident,
+    Owned(OwnedTerm),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSendSourceDetachSession {
+    /// Visit every resident root retained by the lower transaction.
+    pub fn visit_roots_mut<'roots>(&'roots mut self, visit: impl FnMut(&'roots mut ExecutionWord)) {
+        if let Some(detach) = &mut self.detach {
+            detach.visit_roots_mut(visit);
+        }
+    }
+
+    /// Exact number of roots exposed by [`Self::visit_roots_mut`].
+    #[must_use]
+    pub fn root_count(&self) -> usize {
+        self.detach.as_ref().map_or(
+            0,
+            dreamvm_gc::ProcessOwnedTermCohortDetachSession::root_count,
+        )
+    }
 }
 
 /// One rejected already-owned selected send source.
@@ -3267,6 +4740,282 @@ impl ProcessTermContext<'_> {
     /// those purpose roles. The sender's sequential clock commits only after
     /// every role and retained carrier has formed successfully.
     #[doc(hidden)]
+    pub fn start_exact_resident_send_source_detach(
+        &self,
+        process: &Process,
+        lease: &SchedulerTermLease,
+        message: ExecutionWord,
+        ordinary_trace_count: usize,
+    ) -> Result<ResidentSendSourceDetachSession, ResidentSendSourcePreparationFailure> {
+        let max_roles = ordinary_trace_count
+            .checked_add(4)
+            .ok_or(ResidentSendSourcePreparationFailure::Storage)?;
+        let mut roots = Vec::new();
+        roots
+            .try_reserve_exact(max_roles)
+            .map_err(|_| ResidentSendSourcePreparationFailure::Storage)?;
+        let ordinary_trace_messages = Vec::new();
+        let mut ordinary_trace_messages = ordinary_trace_messages;
+        ordinary_trace_messages
+            .try_reserve_exact(ordinary_trace_count)
+            .map_err(|_| ResidentSendSourcePreparationFailure::Storage)?;
+        let prepared_token = process.prepare_resident_seq_trace_for_bounded_send();
+        roots.push(message);
+        if let Some(prepared) = &prepared_token {
+            roots.push(prepared.fanout_parts().0);
+        }
+        roots.extend(std::iter::repeat_n(message, ordinary_trace_count));
+        if let Some(prepared) = &prepared_token {
+            roots.push(message);
+            roots.push(prepared.fanout_parts().0);
+        }
+        let detach = self
+            .start_owned_term_cohort_detach(lease, &roots)
+            .map_err(ResidentSendSourcePreparationFailure::Detach)?;
+        Ok(ResidentSendSourceDetachSession {
+            detach: Some(detach),
+            payload: ResidentSendDetachPayload::Resident,
+            prepared_token,
+            ordinary_trace_messages,
+            ordinary_trace_count,
+        })
+    }
+
+    /// Start one bounded selected send from an already-owned payload.
+    ///
+    /// Only the running sender's sequential-trace label remains resident. The
+    /// application payload stays move-only inside the returned transaction,
+    /// and its immutable clones are minted only after every resident label
+    /// role is ready. A tokenless send therefore needs no lower resident
+    /// detach while retaining the same one-shot publication terminal.
+    #[doc(hidden)]
+    pub fn start_owned_resident_send_source_detach(
+        &self,
+        process: &Process,
+        lease: &SchedulerTermLease,
+        source: OwnedTerm,
+        ordinary_trace_count: usize,
+    ) -> Result<ResidentSendSourceDetachSession, ResidentOwnedSendSourcePreparationFailure> {
+        let fail = |source, failure| ResidentOwnedSendSourcePreparationFailure { source, failure };
+        let mut ordinary_trace_messages = Vec::new();
+        if ordinary_trace_messages
+            .try_reserve_exact(ordinary_trace_count)
+            .is_err()
+        {
+            return Err(fail(source, ResidentSendSourcePreparationFailure::Storage));
+        }
+        let prepared_token = process.prepare_resident_seq_trace_for_bounded_send();
+        let detach = if let Some(prepared) = &prepared_token {
+            let label = prepared.fanout_parts().0;
+            let roots = [label, label];
+            match self.start_owned_term_cohort_detach(lease, &roots) {
+                Ok(detach) => Some(detach),
+                Err(failure) => {
+                    return Err(fail(
+                        source,
+                        ResidentSendSourcePreparationFailure::Detach(failure),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        Ok(ResidentSendSourceDetachSession {
+            detach,
+            payload: ResidentSendDetachPayload::Owned(source),
+            prepared_token,
+            ordinary_trace_messages,
+            ordinary_trace_count,
+        })
+    }
+
+    /// Advance at most one charged unit of a bounded ordinary-send detach.
+    #[doc(hidden)]
+    pub fn advance_exact_resident_send_source_detach(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut ResidentSendSourceDetachSession,
+    ) -> Result<ResidentSendSourceDetachProgress, ResidentSendSourcePreparationFailure> {
+        let Some(detach) = &mut session.detach else {
+            return Ok(ResidentSendSourceDetachProgress::Ready { work_charged: 0 });
+        };
+        self.advance_owned_term_cohort_detach(lease, detach)
+            .map(|progress| match progress {
+                dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending { work_charged } => {
+                    ResidentSendSourceDetachProgress::Pending { work_charged }
+                }
+                dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedCapacity {
+                    work_charged,
+                    need,
+                } => ResidentSendSourceDetachProgress::NeedCapacity { work_charged, need },
+                dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedResidentSemanticRoot {
+                    work_charged,
+                    need,
+                    placeholder_prepared,
+                } => ResidentSendSourceDetachProgress::NeedResidentSemanticRoot {
+                    work_charged,
+                    need,
+                    placeholder_prepared,
+                },
+                dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedEntryAllocation {
+                    work_charged,
+                } => ResidentSendSourceDetachProgress::NeedEntryAllocation { work_charged },
+                dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready { work_charged } => {
+                    ResidentSendSourceDetachProgress::Ready { work_charged }
+                }
+            })
+            .map_err(ResidentSendSourcePreparationFailure::Detach)
+    }
+
+    /// Reserve one unchanged capacity Need without advancing its cursor.
+    #[doc(hidden)]
+    pub fn reserve_exact_resident_send_source_detach_capacity(
+        &self,
+        session: &mut ResidentSendSourceDetachSession,
+        need: dreamvm_term::RegionSetFragmentDetachCapacityNeed,
+    ) -> Result<(), ResidentSendSourcePreparationFailure> {
+        let detach =
+            session
+                .detach
+                .as_mut()
+                .ok_or(ResidentSendSourcePreparationFailure::Detach(
+                    dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                        dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                    ),
+                ))?;
+        self.reserve_owned_term_cohort_detach_capacity(detach, need)
+            .map_err(ResidentSendSourcePreparationFailure::Detach)
+    }
+
+    /// Add one inventoried placeholder for a rooted Hybrid semantic Need.
+    #[doc(hidden)]
+    pub fn prepare_exact_resident_send_source_detach_semantic_root(
+        &self,
+        session: &mut ResidentSendSourceDetachSession,
+        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+    ) -> Result<(), ResidentSendSourcePreparationFailure> {
+        let detach =
+            session
+                .detach
+                .as_mut()
+                .ok_or(ResidentSendSourcePreparationFailure::Detach(
+                    dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                        dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                    ),
+                ))?;
+        self.prepare_owned_term_cohort_detach_semantic_root(detach, need)
+            .map_err(ResidentSendSourcePreparationFailure::Detach)
+    }
+
+    /// Fill one already inventoried Hybrid semantic placeholder.
+    #[doc(hidden)]
+    pub fn fulfill_exact_resident_send_source_detach_semantic_root(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut ResidentSendSourceDetachSession,
+        need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
+    ) -> Result<(), ResidentSendSourcePreparationFailure> {
+        let detach =
+            session
+                .detach
+                .as_mut()
+                .ok_or(ResidentSendSourcePreparationFailure::Detach(
+                    dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                        dreamvm_term::RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                    ),
+                ))?;
+        self.fulfill_owned_term_cohort_detach_semantic_root(lease, detach, need)
+            .map_err(ResidentSendSourcePreparationFailure::Detach)
+    }
+
+    /// Rebind every source-relative receipt after one complete collection.
+    #[doc(hidden)]
+    pub fn refresh_exact_resident_send_source_detach_after_collection(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut ResidentSendSourceDetachSession,
+    ) -> Result<usize, ResidentSendSourcePreparationFailure> {
+        let Some(detach) = &mut session.detach else {
+            return Ok(0);
+        };
+        self.refresh_owned_term_cohort_detach_after_collection(lease, detach)
+            .map_err(ResidentSendSourcePreparationFailure::Detach)
+    }
+
+    /// Publish a ready bounded source cohort and then commit its send token.
+    #[doc(hidden)]
+    pub fn finish_exact_resident_send_source_detach(
+        &self,
+        process: &mut Process,
+        lease: &SchedulerTermLease,
+        session: ResidentSendSourceDetachSession,
+    ) -> Result<ResidentSendSources, ResidentSendSourcePreparationFailure> {
+        let ResidentSendSourceDetachSession {
+            detach,
+            payload,
+            prepared_token,
+            mut ordinary_trace_messages,
+            ordinary_trace_count,
+        } = session;
+        let token_parts = prepared_token
+            .as_ref()
+            .map(crate::process::PreparedResidentSeqTraceSend::fanout_parts);
+        let cohort = match detach {
+            Some(detach) => Some(
+                self.finish_owned_term_cohort_detach(lease, detach)
+                    .map_err(ResidentSendSourcePreparationFailure::Detach)?,
+            ),
+            None => None,
+        };
+        let mut roles = cohort.map(OwnedTermCohort::into_terms);
+        let payload_message = match payload {
+            ResidentSendDetachPayload::Resident => roles
+                .as_mut()
+                .and_then(Iterator::next)
+                .expect("one resident send retains its payload role"),
+            ResidentSendDetachPayload::Owned(source) => source,
+        };
+        let delivery_token = token_parts.as_ref().map(|(_, metadata)| {
+            let label = roles
+                .as_mut()
+                .and_then(Iterator::next)
+                .expect("one bounded send retains its delivery label role");
+            crate::OwnedSeqTraceToken::new(label, metadata.clone())
+        });
+        ordinary_trace_messages.extend(std::iter::repeat_n(
+            payload_message.clone(),
+            ordinary_trace_count,
+        ));
+        let seq_trace_event = token_parts.map(|(_, metadata)| {
+            let label = roles
+                .as_mut()
+                .and_then(Iterator::next)
+                .expect("one bounded send retains its sequential event label");
+            (
+                payload_message.clone(),
+                crate::OwnedSeqTraceToken::new(label, metadata),
+            )
+        });
+        assert!(
+            roles.as_mut().is_none_or(|roles| roles.next().is_none()),
+            "one bounded send consumes every declared source role"
+        );
+        if let Some(prepared_token) = prepared_token {
+            process.commit_resident_seq_trace_for_bounded_send(prepared_token);
+        }
+        Ok(ResidentSendSources {
+            payload: ResidentOwnedSendPayload::new(payload_message, delivery_token),
+            ordinary_trace_messages,
+            seq_trace_event,
+        })
+    }
+
+    /// Detach every role required by one selected ordinary send exactly once.
+    ///
+    /// This synchronous compatibility boundary remains available only to
+    /// callers whose complete source graph is already detached without a
+    /// scheduler-visible continuation.
+    #[doc(hidden)]
     pub fn prepare_exact_resident_send_sources(
         &self,
         process: &mut Process,
@@ -3344,6 +5093,58 @@ impl ProcessTermContext<'_> {
                 ordinary_trace_messages: std::mem::take(&mut ordinary_trace_messages),
                 seq_trace_event,
             })
+        })
+    }
+
+    /// Detach a runtime-NIF payload and its ordinary trace roles.
+    ///
+    /// OTP's `enif_send` path participates in ordinary process tracing but
+    /// does not emit a sequential SEND event or advance the caller's
+    /// sequential trace token. The complete resident cohort is still detached
+    /// once so payload and trace roles preserve aliases and immutable backing.
+    #[doc(hidden)]
+    pub fn prepare_exact_resident_nif_send_sources(
+        &self,
+        lease: &SchedulerTermLease,
+        message: ExecutionWord,
+        ordinary_trace_count: usize,
+    ) -> Result<ResidentSendSources, ResidentSendSourcePreparationFailure> {
+        let root_count = ordinary_trace_count
+            .checked_add(1)
+            .ok_or(ResidentSendSourcePreparationFailure::Storage)?;
+        let mut roots = Vec::new();
+        roots
+            .try_reserve_exact(root_count)
+            .map_err(|_| ResidentSendSourcePreparationFailure::Storage)?;
+        if roots.capacity() != root_count {
+            return Err(ResidentSendSourcePreparationFailure::Storage);
+        }
+        let mut ordinary_trace_messages = Vec::new();
+        ordinary_trace_messages
+            .try_reserve_exact(ordinary_trace_count)
+            .map_err(|_| ResidentSendSourcePreparationFailure::Storage)?;
+        if ordinary_trace_messages.capacity() != ordinary_trace_count {
+            return Err(ResidentSendSourcePreparationFailure::Storage);
+        }
+        roots.push(message);
+        roots.extend(std::iter::repeat_n(message, ordinary_trace_count));
+        let cohort = self
+            .detach_owned_term_cohort(lease, &roots)
+            .map_err(ResidentSendSourcePreparationFailure::Detach)?;
+        let mut roles = cohort.into_terms();
+        let payload = roles
+            .next()
+            .expect("one runtime NIF send retains its payload role");
+        ordinary_trace_messages.extend(roles.by_ref());
+        assert_eq!(
+            ordinary_trace_messages.len(),
+            ordinary_trace_count,
+            "one runtime NIF send consumes every declared ordinary trace role"
+        );
+        Ok(ResidentSendSources {
+            payload: ResidentOwnedSendPayload::new(payload, None),
+            ordinary_trace_messages,
+            seq_trace_event: None,
         })
     }
 
@@ -3427,6 +5228,36 @@ impl ProcessTermContext<'_> {
                 ordinary_trace_messages: std::mem::take(&mut ordinary_trace_messages),
                 seq_trace_event,
             })
+        })
+    }
+
+    /// Prepare an already-owned Rustler NIF payload without sequential trace.
+    ///
+    /// ERTS's null-message-environment send attaches `undefined` to the
+    /// delivery and does not advance or emit the caller's sequential token.
+    /// Immutable owner clones supply the ordinary trace roles while retaining
+    /// exact aliasing with the payload.
+    #[doc(hidden)]
+    pub fn prepare_owned_resident_nif_send_sources(
+        &self,
+        source: OwnedTerm,
+        ordinary_trace_count: usize,
+    ) -> Result<ResidentSendSources, ResidentOwnedSendSourcePreparationFailure> {
+        let mut ordinary_trace_messages = Vec::new();
+        if ordinary_trace_messages
+            .try_reserve_exact(ordinary_trace_count)
+            .is_err()
+        {
+            return Err(ResidentOwnedSendSourcePreparationFailure {
+                source,
+                failure: ResidentSendSourcePreparationFailure::Storage,
+            });
+        }
+        ordinary_trace_messages.extend(std::iter::repeat_n(source.clone(), ordinary_trace_count));
+        Ok(ResidentSendSources {
+            payload: ResidentOwnedSendPayload::new(source, None),
+            ordinary_trace_messages,
+            seq_trace_event: None,
         })
     }
 
@@ -3516,12 +5347,12 @@ impl ResidentNativeMailboxTermScope<'_> {
         self,
         process: &mut Process,
         lease: &SchedulerTermLease,
-        identity_domain: &VmIdentityDomain,
+        _identity_domain: &VmIdentityDomain,
     ) -> Result<
         Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
         ResidentNativeMailboxTakeFailure,
     > {
-        take_native_mailbox_message_owned_from(process, self.0, lease, identity_domain)
+        take_native_mailbox_message_owned_from(process, self.0, lease)
     }
 }
 
@@ -3554,93 +5385,156 @@ fn take_native_mailbox_message_owned_from(
     process: &mut Process,
     heap: &dyn ProcessTermLender,
     lease: &SchedulerTermLease,
-    identity_domain: &VmIdentityDomain,
 ) -> Result<Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>, ResidentNativeMailboxTakeFailure>
 {
-    let inbox = &mut process.inbox;
-    let active_token = &mut process.flags.seq_trace_token;
-    let rare = &mut process.rare;
-    let needs_rare = rare.is_none();
-    let taken = inbox.try_take_current_resident_message(
-        |payload, live_label| {
-            let roots = [payload, live_label.unwrap_or(payload)];
-            let root_count = 1 + usize::from(live_label.is_some());
-            let cohort = heap
-                .detach_owned_term_cohort(lease, &roots[..root_count])
-                .map_err(ResidentNativeMailboxTakeFailure::Detach)?;
-            let mut terms = cohort.into_terms();
-            let payload = terms
-                .next()
-                .expect("one native mailbox cohort retains its payload");
-            let live_label = live_label.map(|_| {
-                terms
-                    .next()
-                    .expect("one live native token retains its detached label")
+    let request = match process.resident_native_mailbox_detach_request() {
+        Some(request) => request,
+        None => {
+            let candidate = process
+                .inbox
+                .next_resident_receive_candidate()
+                .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)?;
+            let Some(candidate) = candidate else {
+                return Ok(None);
+            };
+            let (detach, live_token) = process
+                .inbox
+                .with_resident_fiber_receive_candidate_words(&candidate, |payload, live_trace| {
+                    let live_token = live_trace.is_some();
+                    let roots = [payload, live_trace.map_or(payload, |(label, _)| label)];
+                    let root_count = 1 + usize::from(live_token);
+                    heap.start_owned_term_cohort_detach(lease, &roots[..root_count])
+                        .map(|detach| (detach, live_token))
+                        .map_err(ResidentNativeMailboxTakeFailure::Detach)
+                })
+                .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)??;
+            let request = process.prepare_resident_native_mailbox_detach_slot()?;
+            let session = ResidentNativeMailboxDetachSession {
+                detach,
+                candidate,
+                live_token,
+            };
+            process.install_resident_native_mailbox_detach(request, session);
+            return Err(ResidentNativeMailboxTakeFailure::Pending { work_charged: 0 });
+        }
+    };
+
+    let refresh = process.with_resident_native_mailbox_detach_mut(request, |session| {
+        heap.refresh_owned_term_cohort_detach_after_collection(lease, &mut session.detach)
+    });
+    let refresh_work = settle_native_mailbox_detach_operation(process, request, refresh)?;
+    let advance = process.with_resident_native_mailbox_detach_mut(request, |session| {
+        heap.advance_owned_term_cohort_detach(lease, &mut session.detach)
+    });
+    let progress = settle_native_mailbox_detach_operation(process, request, advance)?;
+    let charged = |work: usize| {
+        refresh_work
+            .checked_add(work)
+            .expect("one native-mailbox detach charge fits usize")
+    };
+    match progress {
+        dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending { work_charged }
+        | dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedEntryAllocation { work_charged } => {
+            Err(ResidentNativeMailboxTakeFailure::Pending {
+                work_charged: charged(work_charged),
+            })
+        }
+        dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedCapacity { work_charged, need } => {
+            let reserve = process.with_resident_native_mailbox_detach_mut(request, |session| {
+                heap.reserve_owned_term_cohort_detach_capacity(&mut session.detach, need)
             });
-            assert!(
-                terms.next().is_none(),
-                "the native mailbox detach consumes every declared role"
-            );
-            let prepared_rare = if needs_rare && live_label.is_some() {
+            settle_native_mailbox_detach_operation(process, request, reserve)?;
+            Err(ResidentNativeMailboxTakeFailure::Pending {
+                work_charged: charged(work_charged),
+            })
+        }
+        dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedResidentSemanticRoot {
+            work_charged,
+            need,
+            placeholder_prepared,
+        } => {
+            let semantic = process.with_resident_native_mailbox_detach_mut(request, |session| {
+                if placeholder_prepared {
+                    heap.fulfill_owned_term_cohort_detach_semantic_root(
+                        lease,
+                        &mut session.detach,
+                        &need,
+                    )
+                } else {
+                    heap.prepare_owned_term_cohort_detach_semantic_root(&mut session.detach, &need)
+                }
+            });
+            settle_native_mailbox_detach_operation(process, request, semantic)?;
+            Err(ResidentNativeMailboxTakeFailure::Pending {
+                work_charged: charged(work_charged),
+            })
+        }
+        dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready { work_charged: _ } => {
+            let session = process.take_resident_native_mailbox_detach(request)?;
+            let ResidentNativeMailboxDetachSession {
+                detach,
+                candidate,
+                live_token,
+            } = session;
+            let cohort = heap
+                .finish_owned_term_cohort_detach(lease, detach)
+                .map_err(ResidentNativeMailboxTakeFailure::Detach)?;
+            let mut roles = cohort.into_terms();
+            let payload = roles
+                .next()
+                .expect("one native-mailbox detach retains its payload role");
+            let live_label = if live_token {
                 Some(
-                    crate::process::ProcessRareStateBox::try_new(identity_domain.clone())
-                        .map_err(ResidentNativeMailboxTakeFailure::ColdState)?,
+                    roles
+                        .next()
+                        .expect("one live native token retains its label role"),
                 )
             } else {
                 None
             };
-            Ok((payload, live_label, prepared_rare))
-        },
-        |token, (_, _, prepared_rare)| match token {
-            ResidentInboxMsgToken::Undefined => ResidentNativeReceiveTokenDisposition::Preserve,
-            ResidentInboxMsgToken::Nil => {
-                *active_token = None;
-                ResidentNativeReceiveTokenDisposition::Reset
-            }
-            ResidentInboxMsgToken::Token(token) => {
-                let metadata = ResidentSeqTraceMetadata::snapshot(&token);
-                let arriving_serial = metadata.arriving_serial();
-                let rare = rare.get_or_insert_with(|| {
-                    prepared_rare
-                        .take()
-                        .expect("a live native token preallocates missing receiver rare state")
-                });
-                rare.seq_trace_lastcnt = arriving_serial;
-                if arriving_serial > rare.seq_trace_clock {
-                    rare.seq_trace_clock = arriving_serial;
-                }
-                *active_token = Some(token);
-                ResidentNativeReceiveTokenDisposition::Install(metadata)
-            }
-            ResidentInboxMsgToken::MonitorDown(_) => {
-                unreachable!("the inbox terminal unwraps monitor-DOWN metadata")
-            }
-        },
-    )?;
-    let Some(((payload, live_label, prepared_rare), disposition)) = taken else {
-        return Ok(None);
-    };
-    assert!(
-        prepared_rare.is_none(),
-        "native receive consumes any prepared rare state"
-    );
-    let trace = match disposition {
-        ResidentNativeReceiveTokenDisposition::Preserve
-        | ResidentNativeReceiveTokenDisposition::Reset => {
             assert!(
-                live_label.is_none(),
-                "a rootless native token has no detached label role"
+                roles.next().is_none(),
+                "one native-mailbox detach consumes every declared role"
             );
-            None
+            let token = process
+                .inbox
+                .commit_resident_receive_candidate(candidate)
+                .into_seq_trace_token();
+            let trace = match token {
+                ResidentInboxMsgToken::Undefined => {
+                    assert!(!live_token);
+                    None
+                }
+                ResidentInboxMsgToken::Nil => {
+                    assert!(!live_token);
+                    process.flags.seq_trace_token = None;
+                    None
+                }
+                ResidentInboxMsgToken::Token(token) => {
+                    assert!(live_token);
+                    let metadata = ResidentSeqTraceMetadata::snapshot(&token);
+                    let arriving_serial = metadata.arriving_serial();
+                    let rare = process
+                        .rare
+                        .as_deref_mut()
+                        .expect("one native-mailbox slot preallocates receiver cold state");
+                    rare.seq_trace_lastcnt = arriving_serial;
+                    if arriving_serial > rare.seq_trace_clock {
+                        rare.seq_trace_clock = arriving_serial;
+                    }
+                    process.flags.seq_trace_token = Some(token);
+                    Some(crate::OwnedSeqTraceToken::new(
+                        live_label.expect("one live token detaches its exact label"),
+                        metadata,
+                    ))
+                }
+                ResidentInboxMsgToken::MonitorDown(_) => {
+                    unreachable!("the inbox terminal unwraps monitor-DOWN metadata")
+                }
+            };
+            Ok(Some((payload, trace)))
         }
-        ResidentNativeReceiveTokenDisposition::Install(metadata) => {
-            Some(crate::OwnedSeqTraceToken::new(
-                live_label.expect("a live native token detaches one label role"),
-                metadata,
-            ))
-        }
-    };
-    Ok(Some((payload, trace)))
+    }
 }
 
 impl<'a> ResidentOps<'a> {
@@ -5253,6 +7147,13 @@ impl<'a> ResidentOps<'a> {
     ) -> Result<dreamvm_resources::ProcessLivenessWait, ()> {
         self.backend
             .request_internal_system_code_check(requester, target, module)
+    }
+
+    /// Publish one allocation-complete batch of selected hard-purge kills.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn publish_hard_purge_kills(&mut self, residents: &[Pid]) -> Result<bool, ()> {
+        self.backend.publish_hard_purge_kills(residents)
     }
 
     /// Deliver an introspection result to its exact requester transport.
@@ -8417,27 +10318,71 @@ mod native_mailbox_tests {
         Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
         ResidentNativeMailboxTakeFailure,
     > {
-        take_with_lease(
-            process,
-            heap,
-            table.term_domain_lease(),
-            table.identity_domain(),
-        )
+        loop {
+            match take_step(process, heap, table.term_domain_lease()) {
+                Err(ResidentNativeMailboxTakeFailure::Pending { .. }) => {}
+                terminal => return terminal,
+            }
+        }
     }
 
     fn take_with_lease(
         process: &mut Process,
         heap: &mut ProcessHeap,
         lease: &SchedulerTermLease,
-        identity_domain: &VmIdentityDomain,
+        _identity_domain: &VmIdentityDomain,
+    ) -> Result<
+        Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
+        ResidentNativeMailboxTakeFailure,
+    > {
+        take_step(process, heap, lease)
+    }
+
+    fn take_step(
+        process: &mut Process,
+        heap: &mut ProcessHeap,
+        lease: &SchedulerTermLease,
     ) -> Result<
         Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
         ResidentNativeMailboxTakeFailure,
     > {
         heap.with_term_scope(|mut scope| {
             let context = ProcessTermContext::new(&mut scope);
-            take_native_mailbox_message_owned_from(process, &context, lease, identity_domain)
+            take_native_mailbox_message_owned_from(process, &context, lease)
         })
+    }
+
+    fn collect_process_roots(
+        process: &mut Process,
+        heap: &mut ProcessHeap,
+        lease: &SchedulerTermLease,
+    ) {
+        let root_count = process.execution_root_counts().total();
+        heap.with_term_scope(|mut scope| {
+            scope.collect_with_region_root_inventory(
+                lease,
+                dreamvm_term::RegionSetCollectionKind::Full,
+                |admission| {
+                    let mut roots = Rootset::with_capacity(root_count);
+                    let mut rejection = None;
+                    let authority = process.visit_execution_roots_mut(|_, slot| {
+                        if rejection.is_none() {
+                            if let Err(error) = admission.admit(*slot) {
+                                rejection = Some(error);
+                            } else {
+                                roots.push(slot);
+                            }
+                        }
+                    });
+                    authority.retain_selected();
+                    if let Some(rejection) = rejection {
+                        return Err(rejection);
+                    }
+                    Ok((roots, dreamvm_gc::ProcessRegionPostCollection::none()))
+                },
+            )
+        })
+        .expect("one complete process root inventory collects");
     }
 
     fn prepare_receive(
@@ -9140,6 +11085,113 @@ mod native_mailbox_tests {
         assert_eq!(rare.seq_trace_lastcnt, 9);
         assert_eq!(rare.seq_trace_clock, 9);
         assert!(!process.inbox.has_unscanned_message());
+    }
+
+    #[test]
+    fn selected_native_receive_detach_is_generation_bound_and_commits_only_when_ready() {
+        let (mut process, mut heap, table) = fixture_process();
+        let payload = install_compound(&mut heap, table.term_domain_lease());
+        let before = process.inbox.native_receive_snapshot_for_test();
+        publish_message(
+            &mut process,
+            payload,
+            None,
+            InboxMessageTokenPurpose::Preserve,
+            false,
+        );
+        let installed = process.inbox.native_receive_snapshot_for_test();
+        assert_ne!(installed, before);
+
+        assert!(matches!(
+            take_step(&mut process, &mut heap, table.term_domain_lease()),
+            Err(ResidentNativeMailboxTakeFailure::Pending { work_charged: 0 })
+        ));
+        assert_eq!(process.inbox.native_receive_snapshot_for_test(), installed);
+        let request = process
+            .resident_native_mailbox_detach_request()
+            .expect("one Pending result retains its exact generation");
+        let stale = ResidentNativeMailboxDetachRequest {
+            generation: core::num::NonZeroU64::new(request.generation.get() + 1)
+                .expect("one later fixture generation is nonzero"),
+        };
+        assert!(!process.cancel_resident_native_mailbox_detach(stale));
+        assert_eq!(
+            process.resident_native_mailbox_detach_request(),
+            Some(request)
+        );
+        assert_eq!(process.inbox.native_receive_snapshot_for_test(), installed);
+
+        assert!(process.cancel_resident_native_mailbox_detach(request));
+        assert!(process.resident_native_mailbox_detach_request().is_none());
+        assert_eq!(process.inbox.native_receive_snapshot_for_test(), installed);
+
+        let detached = take(&mut process, &mut heap, &table)
+            .expect("one cancelled source can restart")
+            .expect("one restarted source reaches Ready");
+        assert!(detached.1.is_none());
+        assert!(process.resident_native_mailbox_detach_request().is_none());
+        assert!(!process.inbox.has_unscanned_message());
+    }
+
+    #[test]
+    fn selected_native_receive_detach_survives_full_collection_before_ready() {
+        let proof = dreamvm_term::execution_word_proof();
+        let live_label = proof.small(82).expect("fixture live label");
+        let (mut process, mut heap, table) = fixture_process();
+        let payload = install_compound(&mut heap, table.term_domain_lease());
+        publish_message(
+            &mut process,
+            payload,
+            Some(live_label),
+            InboxMessageTokenPurpose::Install(InboxSeqTraceTokenMetadata::new(
+                7, 11, true, true, false, false, false, false, None,
+            )),
+            true,
+        );
+        let before = process.inbox.native_receive_snapshot_for_test();
+
+        assert!(matches!(
+            take_step(&mut process, &mut heap, table.term_domain_lease()),
+            Err(ResidentNativeMailboxTakeFailure::Pending { .. })
+        ));
+        let request = process
+            .resident_native_mailbox_detach_request()
+            .expect("one bounded detach is installed before collection");
+        assert!(
+            process
+                .execution_root_counts()
+                .get(crate::ProcessExecutionRootKind::ResidentNativeMailboxDetach)
+                >= 2
+        );
+
+        collect_process_roots(&mut process, &mut heap, table.term_domain_lease());
+        assert_eq!(
+            process.resident_native_mailbox_detach_request(),
+            Some(request)
+        );
+        assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
+
+        let (_, trace) = take(&mut process, &mut heap, &table)
+            .expect("postcollection continuation remains valid")
+            .expect("the exact retained source reaches Ready");
+        assert!(trace.is_some());
+        assert!(process.resident_native_mailbox_detach_request().is_none());
+        assert_eq!(
+            process
+                .execution_root_counts()
+                .get(crate::ProcessExecutionRootKind::ResidentNativeMailboxDetach),
+            0
+        );
+        assert!(!process.inbox.has_unscanned_message());
+        assert_eq!(
+            process
+                .flags
+                .seq_trace_token
+                .as_ref()
+                .expect("Ready applies the exact retained live token")
+                .label,
+            live_label
+        );
     }
 
     #[test]

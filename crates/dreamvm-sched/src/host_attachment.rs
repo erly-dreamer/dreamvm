@@ -85,6 +85,11 @@ pub(crate) enum PendingSelectedRustHostSendState {
         source: dreamvm_term::OwnedTerm,
         retirement_incident: bool,
     },
+    Detaching {
+        preflight: crate::task::PendingResidentSendPreflight,
+        request: dreamvm_process::ResidentSendSourceDetachRequest,
+        retirement_incident: bool,
+    },
     Prepared(crate::task::PendingResidentSend),
 }
 
@@ -200,6 +205,22 @@ impl PendingSelectedRustHostSend {
         self.state
             .take()
             .expect("a pending RustHost send retains one exact state")
+    }
+
+    pub(crate) fn detach_request(
+        &self,
+    ) -> Option<dreamvm_process::ResidentSendSourceDetachRequest> {
+        match self.state.as_ref() {
+            Some(PendingSelectedRustHostSendState::Detaching { request, .. }) => Some(*request),
+            Some(
+                PendingSelectedRustHostSendState::Unprepared { .. }
+                | PendingSelectedRustHostSendState::Preflight { .. }
+                | PendingSelectedRustHostSendState::Build { .. }
+                | PendingSelectedRustHostSendState::Owned { .. }
+                | PendingSelectedRustHostSendState::Prepared(_),
+            )
+            | None => None,
+        }
     }
 
     pub(crate) fn retire_with_incident(mut self) -> Option<HostPanic> {
@@ -1427,6 +1448,7 @@ impl HostAttachmentStore {
     /// destroyed under containment and leaves only its exact begin-time reason
     /// and destructor panic. `force_immediate` implements untrappable kill by
     /// declining a host's request to defer.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn select_terminal_exit(
         &mut self,
         prepared: &PreparedHostTerminalAttachment,
@@ -1583,6 +1605,7 @@ impl HostAttachmentStore {
     /// `BeginHostedExit` is emitted by the drive task itself, so invoking
     /// `DriveRustProcess::exit` here would select the same terminal twice. The
     /// exact host payload remains installed for the later composite close.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn mark_terminal_pending(
         &mut self,
         prepared: &PreparedHostTerminalAttachment,

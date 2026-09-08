@@ -29,6 +29,7 @@ use std::sync::Arc;
 use dreamvm_code_server::{BootInstruction, BootScript, BootScriptError};
 use dreamvm_etf::etf_to_dream;
 use dreamvm_nif::OwnedTerm;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::ExitReason;
 #[cfg(test)]
 use dreamvm_process::ProcessStatus;
@@ -36,6 +37,28 @@ use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 use crate::{EntryPoint, InterpError, RunResult, Scheduler};
+
+struct BootReasonDisplay<'reason>(&'reason OwnedTerm);
+
+impl std::fmt::Display for BootReasonDisplay<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            write!(formatter, "{}", self.0.borrow().raw())
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            match dreamvm_etf::owned_to_etf(self.0.clone()) {
+                Ok(term) => write!(formatter, "{term:?}"),
+                Err(_) => write!(formatter, "{:?}", self.0),
+            }
+        }
+    }
+}
+
+fn boot_reason_display(reason: &OwnedTerm) -> BootReasonDisplay<'_> {
+    BootReasonDisplay(reason)
+}
 
 /// A caller-supplied idle hook invoked by `drive_until_exit` each time the
 /// run queue drains while the boot driver is still alive.
@@ -75,7 +98,7 @@ pub enum BootExecError {
     Script(#[from] BootScriptError),
 
     /// `primLoad` could not resolve a module on the code path.
-    #[error("boot script: primLoad {module}: {}", reason.borrow().raw())]
+    #[error("boot script: primLoad {module}: {}", boot_reason_display(reason))]
     PrimLoad {
         /// The module name whose preload failed.
         module: String,
@@ -87,7 +110,7 @@ pub enum BootExecError {
     /// or the spawn raised before producing a runnable pid.
     #[error(
         "boot script: kernelProcess {server}: {module}:{function}/{arity}: {}",
-        reason.borrow().raw()
+        boot_reason_display(reason)
     )]
     KernelProcess {
         /// The server name the kernel process would have been registered under.
@@ -105,7 +128,7 @@ pub enum BootExecError {
     /// `apply` raised an uncaught exception.
     #[error(
         "boot script: apply {module}:{function}/{arity} failed: {}",
-        reason.borrow().raw()
+        boot_reason_display(reason)
     )]
     ApplyFailed {
         /// The module of the failed apply directive.
@@ -146,9 +169,20 @@ pub enum BootExecError {
         reason: String,
     },
 
+    /// The fixed `erl_prim_loader` persistent-term seed could not be built or
+    /// published before the embedded boot driver started.
+    #[error("boot script: erl_prim_loader persistent config is unavailable: {reason}")]
+    PrimLoaderConfigUnavailable {
+        /// Typed construction or selected-table publication diagnostic.
+        reason: String,
+    },
+
     /// The boot driver exited abnormally without the `{boot_failed, Reason}`
     /// envelope used by a recognized directive failure.
-    #[error("boot script: driver exited abnormally: {}", reason.borrow().raw())]
+    #[error(
+        "boot script: driver exited abnormally: {}",
+        boot_reason_display(reason)
+    )]
     DriverFailed {
         /// The detached unexpected exit reason.
         reason: OwnedTerm,
@@ -208,7 +242,7 @@ pub enum BootExecError {
     /// renders it in OTP term notation for the launcher diagnostic.
     #[error(
         "Kernel pid terminated (application_controller) ({})",
-        .0.borrow().raw()
+        boot_reason_display(.0)
     )]
     NodeTerminated(OwnedTerm),
 }
@@ -429,7 +463,9 @@ impl<'a> BootExecutor<'a> {
                 // here. Keep it as a term so embedders can inspect the value;
                 // BootExecError's Display still matches init:crash's terminal
                 // line.
-                Err(BootExecError::NodeTerminated(OwnedTerm::from_raw(&reason)))
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                let reason = OwnedTerm::from_raw(&reason);
+                Err(BootExecError::NodeTerminated(reason))
             }
             DriveOutcome::Wedged { waiter, snapshot } => {
                 Err(BootExecError::DriverWedged { waiter, snapshot })
@@ -457,7 +493,7 @@ fn start_boot_driver(
     // OTP starts erl_prim_loader before init walks the boot script. DREAM does
     // not run that server, so seed its persistent config before any script can
     // reach code_server:init/3. Repeating this is harmless.
-    seed_prim_loader_config(scheduler);
+    seed_prim_loader_config(scheduler)?;
     apply_path_directives(scheduler, script, root_dir, boot_vars);
 
     let starts_application_controller = script.instructions.iter().any(|instruction| {
@@ -513,7 +549,8 @@ fn start_boot_driver(
 ///
 /// OTP reference: `erts/preloaded/src/erl_prim_loader.erl` `start_efile/1` ->
 /// `set_loader_config({efile, undefined})`.
-fn seed_prim_loader_config(scheduler: &Scheduler) {
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn seed_prim_loader_config(scheduler: &Scheduler) -> Result<(), BootExecError> {
     let intern = |s: &str| {
         Term::atom_indexed(
             scheduler
@@ -525,6 +562,39 @@ fn seed_prim_loader_config(scheduler: &Scheduler) {
     let key = intern("erl_prim_loader");
     let value = Term::tuple(vec![intern("efile"), intern("undefined")]);
     scheduler.persistent_term_table().put(key, value);
+    Ok(())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn seed_prim_loader_config(scheduler: &Scheduler) -> Result<(), BootExecError> {
+    let intern = |name: &str| {
+        scheduler.atom_table().intern(name).map_err(|_| {
+            BootExecError::PrimLoaderConfigUnavailable {
+                reason: format!("atom table cap exceeded interning {name}"),
+            }
+        })
+    };
+    let key = intern("erl_prim_loader")?;
+    let efile = intern("efile")?;
+    let undefined = intern("undefined")?;
+    let seed = scheduler
+        .kernel
+        .state()
+        .term_domain_lease()
+        .build_prim_loader_persistent_term_seed(&key, &efile, &undefined)
+        .map_err(|rejection| BootExecError::PrimLoaderConfigUnavailable {
+            reason: rejection.to_string(),
+        })?;
+    let (key, value) = seed.into_parts();
+    scheduler
+        .persistent_term_table()
+        .put(key, value)
+        .map_err(|failure| {
+            let (_key, _value, rejection) = failure.into_parts();
+            BootExecError::PrimLoaderConfigUnavailable {
+                reason: format!("selected persistent-term publication failed: {rejection:?}"),
+            }
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -776,11 +846,11 @@ impl BootWaiter {
 #[derive(Debug)]
 enum DriveOutcome {
     /// Target process exited normally. Carries the X[0] return value.
-    Returned(Term),
+    Returned(BootDriveTerm),
     /// Target process exited with `exit({...})` -- a structured abnormal exit
     /// where the reason term can be inspected for `{boot_failed, _}`
     /// envelopes.
-    Abnormal(Term),
+    Abnormal(BootDriveTerm),
     /// Target process crashed in a way that produced a non-structured reason
     /// (uncaught exception in interpreter machinery, kill).
     /// The string is a diagnostic only.
@@ -792,7 +862,7 @@ enum DriveOutcome {
     /// terminated", [application_controller, Reason])`. The OTP controller
     /// supplies a flattened `to_string(...)` charlist. Surfaced as a typed
     /// outcome so the caller can reproduce OTP's exit code and terminal line.
-    NodeDown(Term),
+    NodeDown(BootDriveTerm),
     /// Scheduler drained with the target still alive. Carries the waiter the
     /// loop gave up on and a rendered snapshot of every live process at the
     /// drain point for the wedge diagnostic.
@@ -808,6 +878,11 @@ enum DriveOutcome {
     /// This is a clean exit, not a boot failure. Carries the raw OTP exit code.
     HaltRequested(i32),
 }
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type BootDriveTerm = Term;
+#[cfg(feature = "term-heap-kernel-migration")]
+type BootDriveTerm = OwnedTerm;
 
 /// Park the boot-eval driver thread for up to `wait_ms`, returning early the
 /// moment its socket-delivery waker fires. Returns elapsed milliseconds,
@@ -909,15 +984,29 @@ fn drive_until_exit(
                 scheduler.park_for_process_capacity(wait);
                 continue;
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             RunResult::Exited(pid, ExitReason::Normal, value) if pid == *target => {
                 return DriveOutcome::Returned(value);
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             RunResult::Exited(pid, ExitReason::Abnormal(reason), _) if pid == *target => {
                 return DriveOutcome::Abnormal(reason);
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             RunResult::Exited(pid, ExitReason::Kill, _) if pid == *target => {
                 return DriveOutcome::Crashed("killed".to_string());
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            RunResult::Exited(pid, crate::SchedulerExitReason::Normal, value) if pid == *target => {
+                return DriveOutcome::Returned(value);
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            RunResult::Exited(pid, crate::SchedulerExitReason::Abnormal(reason), _)
+                if pid == *target =>
+            {
+                return DriveOutcome::Abnormal(reason);
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             RunResult::Exception(pid, InterpError::Exception(exc)) if pid == *target => {
                 // The scheduler reports an uncaught exception via
                 // `RunResult::Exception` even when it has already marked the
@@ -929,6 +1018,12 @@ fn drive_until_exit(
                 // match on the `{boot_failed, _}` envelope the driver
                 // emits, rather than collapsing to a stringified Crashed.
                 return DriveOutcome::Abnormal(exc.value);
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            RunResult::Exception(pid, InterpError::OwnedUncaughtException(exc))
+                if pid == *target =>
+            {
+                return DriveOutcome::Abnormal(exc.reason().clone());
             }
             RunResult::Exception(pid, err) if pid == *target => {
                 return DriveOutcome::Crashed(format!("{err:?}"));
@@ -1195,6 +1290,7 @@ fn drive_until_exit(
 /// [`BootExecError`]. Anything that doesn't match the envelope (the driver
 /// crashed in an unanticipated way) collapses to
 /// [`BootExecError::DriverFailed`] with the exact unexpected exit reason.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn boot_failed_to_error(reason: &Term) -> BootExecError {
     if let Some(inner) = unpack_boot_failed(reason) {
         if let Some(err) = decode_prim_load(inner) {
@@ -1212,7 +1308,26 @@ fn boot_failed_to_error(reason: &Term) -> BootExecError {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn boot_failed_to_error(reason: &OwnedTerm) -> BootExecError {
+    if let Some(inner) = unpack_owned_boot_failed(reason) {
+        if let Some(err) = decode_owned_prim_load(&inner) {
+            return err;
+        }
+        if let Some(err) = decode_owned_kernel_process(&inner) {
+            return err;
+        }
+        if let Some(err) = decode_owned_apply(&inner) {
+            return err;
+        }
+    }
+    BootExecError::DriverFailed {
+        reason: reason.clone(),
+    }
+}
+
 /// Match `{boot_failed, Inner}` and return `Inner`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn unpack_boot_failed(reason: &Term) -> Option<&Term> {
     let ReprView::Tuple(elems) = reason.view() else {
         return None;
@@ -1228,6 +1343,7 @@ fn unpack_boot_failed(reason: &Term) -> Option<&Term> {
 }
 
 /// Match `{prim_load, Module, Reason}` from the driver.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn decode_prim_load(inner: &Term) -> Option<BootExecError> {
     let ReprView::Tuple(elems) = inner.view() else {
         return None;
@@ -1241,6 +1357,7 @@ fn decode_prim_load(inner: &Term) -> Option<BootExecError> {
 }
 
 /// Match `{kernel_process, Server, Mod, Fun, Arity, FailReason}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn decode_kernel_process(inner: &Term) -> Option<BootExecError> {
     let ReprView::Tuple(elems) = inner.view() else {
         return None;
@@ -1263,6 +1380,7 @@ fn decode_kernel_process(inner: &Term) -> Option<BootExecError> {
 }
 
 /// Match `{apply, Mod, Fun, Arity, FailReason}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn decode_apply(inner: &Term) -> Option<BootExecError> {
     let ReprView::Tuple(elems) = inner.view() else {
         return None;
@@ -1283,6 +1401,7 @@ fn decode_apply(inner: &Term) -> Option<BootExecError> {
 }
 
 /// Read an atom term as `&str` for shape matching.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn atom_str(t: &Term) -> Option<&str> {
     match t.view() {
         ReprView::Atom(a) => Some(a.atom().as_str()),
@@ -1291,11 +1410,99 @@ fn atom_str(t: &Term) -> Option<&str> {
 }
 
 /// Read a small integer term as i64.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn small_int(t: &Term) -> Option<i64> {
     match t.view() {
         ReprView::Int(n) => Some(n),
         _ => None,
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn owned_tuple(source: &OwnedTerm) -> Option<Vec<erly_etf::Term>> {
+    match &dreamvm_etf::owned_to_etf(source.clone()).ok()? {
+        erly_etf::Term::Tuple(fields) => Some(fields.clone()),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn owned_tuple_role(source: &OwnedTerm, index: usize) -> Option<OwnedTerm> {
+    let path = dreamvm_term::OwnedTermRolePath::root()
+        .tuple_field(index)
+        .ok()?;
+    let selected = source
+        .clone()
+        .select_same_backing_roles(Box::new([path]))
+        .ok()?;
+    selected.into_roles().pop()
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn etf_atom_str(term: &erly_etf::Term) -> Option<&str> {
+    match term {
+        erly_etf::Term::Atom(atom) => Some(atom.as_str()),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn etf_small_int(term: &erly_etf::Term) -> Option<i64> {
+    match term {
+        erly_etf::Term::SmallInteger(value) => Some(i64::from(*value)),
+        erly_etf::Term::Integer(value) => Some(i64::from(*value)),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn unpack_owned_boot_failed(reason: &OwnedTerm) -> Option<OwnedTerm> {
+    let fields = owned_tuple(reason)?;
+    if fields.len() != 2 || etf_atom_str(&fields[0])? != "boot_failed" {
+        return None;
+    }
+    owned_tuple_role(reason, 1)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn decode_owned_prim_load(inner: &OwnedTerm) -> Option<BootExecError> {
+    let fields = owned_tuple(inner)?;
+    if fields.len() != 3 || etf_atom_str(&fields[0])? != "prim_load" {
+        return None;
+    }
+    Some(BootExecError::PrimLoad {
+        module: etf_atom_str(&fields[1])?.to_string(),
+        reason: owned_tuple_role(inner, 2)?,
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn decode_owned_kernel_process(inner: &OwnedTerm) -> Option<BootExecError> {
+    let fields = owned_tuple(inner)?;
+    if fields.len() != 6 || etf_atom_str(&fields[0])? != "kernel_process" {
+        return None;
+    }
+    Some(BootExecError::KernelProcess {
+        server: etf_atom_str(&fields[1])?.to_string(),
+        module: etf_atom_str(&fields[2])?.to_string(),
+        function: etf_atom_str(&fields[3])?.to_string(),
+        arity: usize::try_from(etf_small_int(&fields[4])?).ok()?,
+        reason: owned_tuple_role(inner, 5)?,
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn decode_owned_apply(inner: &OwnedTerm) -> Option<BootExecError> {
+    let fields = owned_tuple(inner)?;
+    if fields.len() != 5 || etf_atom_str(&fields[0])? != "apply" {
+        return None;
+    }
+    Some(BootExecError::ApplyFailed {
+        module: etf_atom_str(&fields[1])?.to_string(),
+        function: etf_atom_str(&fields[2])?.to_string(),
+        arity: usize::try_from(etf_small_int(&fields[3])?).ok()?,
+        reason: owned_tuple_role(inner, 4)?,
+    })
 }
 
 // ---------------------------------------------------------------------------

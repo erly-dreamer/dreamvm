@@ -56,7 +56,7 @@ use dreamvm_term::{ReprView, Term};
 /// it, while the defect it pins is unbounded and trips it every time.
 const CAP: Duration = Duration::from_secs(30);
 
-fn lower_fixture(sched: &Scheduler, name: &str) -> DreamModule {
+fn lower_fixture(name: &str) -> DreamModule {
     let bytes = dreamvm_test_fixtures::fixture_bytes(name);
     let repr = dreamvm_loader::parse_beam(bytes)
         .unwrap_or_else(|e| panic!("{name}.beam: parse failed: {e:?}"));
@@ -80,7 +80,7 @@ fn run_entry_returns_while_a_spinning_orphan_is_still_runnable() {
     std::thread::spawn(move || {
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
 
-        let spinner = lower_fixture(&sched, "fairness_balanced");
+        let spinner = lower_fixture("fairness_balanced");
         let spinner = sched
             .activate_portable_module(Arc::new(spinner))
             .expect("activate exact spinner owner");
@@ -100,7 +100,7 @@ fn run_entry_returns_while_a_spinning_orphan_is_still_runnable() {
             SpawnOpts::default(),
         );
 
-        let arith = lower_fixture(&sched, "arith");
+        let arith = lower_fixture("arith");
         let arith = sched
             .activate_portable_module(Arc::new(arith))
             .expect("activate exact arithmetic owner");

@@ -26,12 +26,16 @@ use dreamvm_messaging::ReplyScope;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_nif::SelectedEncodeSource;
 use dreamvm_process::CompletionSender;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{OffHeapTerm, Term as DreamTerm, transfer_off_heap_term_to_vm};
 use dreamvm_term::{
-    OffHeapTerm, Pid, Ref, Term as DreamTerm, TermTransferError, VmIdentityDomain, VmIdentityError,
-    next_ref_counter, ref_counter_words, transfer_off_heap_term_to_vm,
+    Pid, Ref, TermTransferError, VmIdentityDomain, VmIdentityError, next_ref_counter,
+    ref_counter_words,
 };
 use erly_symbols::{Atom, NodeName};
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::SelectedHostSendSource;
 use crate::{HostOp, OffVmCallSource, SendDest};
 
 /// The shared `alias -> reply-sender` handoff registry backing
@@ -478,6 +482,7 @@ impl EvalHandle {
     /// Dropping the future while waiting for ingress capacity cancels the send
     /// with no VM-side effect. The message is delivered only once the future
     /// completes successfully.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn send(&self, dest: SendDest, msg: OffHeapTerm) -> Result<(), EvalDispatchError> {
         let msg = transfer_off_heap_term_to_vm(msg, self.vm_identity_domain())?;
         let result = self
@@ -486,6 +491,26 @@ impl EvalHandle {
                 from: self.caller.clone(),
                 dest,
                 msg,
+            })
+            .await;
+        self.wake();
+        result.map_err(|_| EvalDispatchError::SchedulerGone)
+    }
+
+    /// Selected counterpart to [`Self::send`] retaining one semantic source
+    /// until bounded ingress accepts the exact HostOp FIFO head.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub async fn send(
+        &self,
+        dest: SendDest,
+        source: SelectedHostSendSource,
+    ) -> Result<(), EvalDispatchError> {
+        let result = self
+            .ingress
+            .send(HostOp::OffVmSendSource {
+                from: self.caller.clone(),
+                dest,
+                source,
             })
             .await;
         self.wake();
@@ -506,6 +531,7 @@ impl EvalHandle {
     ///
     /// Panics when called from an asynchronous Tokio execution context. Use it
     /// from an ordinary OS thread or DREAM's thread process home.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn send_blocking(&self, dest: SendDest, msg: OffHeapTerm) -> Result<(), EvalDispatchError> {
         let msg = transfer_off_heap_term_to_vm(msg, self.vm_identity_domain())?;
         let result = self.ingress.blocking_send(HostOp::OffVmSend {
@@ -517,12 +543,29 @@ impl EvalHandle {
         result.map_err(|_| EvalDispatchError::SchedulerGone)
     }
 
+    /// Selected blocking counterpart to [`Self::send`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn send_blocking(
+        &self,
+        dest: SendDest,
+        source: SelectedHostSendSource,
+    ) -> Result<(), EvalDispatchError> {
+        let result = self.ingress.blocking_send(HostOp::OffVmSendSource {
+            from: self.caller.clone(),
+            dest,
+            source,
+        });
+        self.wake();
+        result.map_err(|_| EvalDispatchError::SchedulerGone)
+    }
+
     /// The non-blocking sibling of [`Self::send`].
     ///
     /// # Errors
     ///
     /// Returns [`EvalDispatchError::Full`] when the ingress lane is full, or
     /// [`EvalDispatchError::SchedulerGone`] when it has closed.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn try_send(&self, dest: SendDest, msg: DreamTerm) -> Result<(), EvalDispatchError> {
         let msg =
             transfer_off_heap_term_to_vm(OffHeapTerm::detach(&msg), self.vm_identity_domain())?;
@@ -530,6 +573,25 @@ impl EvalHandle {
             from: self.caller.clone(),
             dest,
             msg,
+        });
+        self.wake();
+        result.map_err(|e| match e {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => EvalDispatchError::Full,
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => EvalDispatchError::SchedulerGone,
+        })
+    }
+
+    /// Selected non-blocking counterpart to [`Self::send`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn try_send(
+        &self,
+        dest: SendDest,
+        source: SelectedHostSendSource,
+    ) -> Result<(), EvalDispatchError> {
+        let result = self.ingress.try_send(HostOp::OffVmSendSource {
+            from: self.caller.clone(),
+            dest,
+            source,
         });
         self.wake();
         result.map_err(|e| match e {
@@ -740,10 +802,19 @@ mod cancellation_guard_tests {
         let alias = handle.mint_alias().expect("mint live alias");
 
         // Fill the single ingress slot so the next dispatch must wait.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         handle
             .send(
                 SendDest::LocalPid(handle.caller().clone()),
                 dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1)),
+            )
+            .await
+            .expect("the first send takes the only ingress slot");
+        #[cfg(feature = "term-heap-kernel-migration")]
+        handle
+            .send(
+                SendDest::LocalPid(handle.caller().clone()),
+                SelectedHostSendSource::from_typed(1_i64),
             )
             .await
             .expect("the first send takes the only ingress slot");
@@ -838,6 +909,132 @@ mod cancellation_guard_tests {
         assert!(matches!(
             handle.mint_alias(),
             Err(EvalDispatchError::SchedulerGone)
+        ));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[tokio::test]
+    async fn selected_send_preserves_bounded_ingress_outcomes() {
+        let (handle, mut ingress_rx) = handle_with_ingress(1);
+        let first = Atom::known("first");
+        let second = Atom::known("second");
+
+        handle
+            .send(
+                SendDest::LocalName(first.clone()),
+                SelectedHostSendSource::from_typed(1_i64),
+            )
+            .await
+            .expect("the first selected send takes the bounded slot");
+        assert!(matches!(
+            handle.try_send(
+                SendDest::LocalName(second.clone()),
+                SelectedHostSendSource::from_typed(2_i64),
+            ),
+            Err(EvalDispatchError::Full)
+        ));
+
+        let Some(HostOp::OffVmSendSource { dest, .. }) = ingress_rx.recv().await else {
+            panic!("the selected send reaches ingress as one semantic source")
+        };
+        assert_eq!(dest, SendDest::LocalName(first));
+
+        handle
+            .try_send(
+                SendDest::LocalName(second.clone()),
+                SelectedHostSendSource::from_typed(3_i64),
+            )
+            .expect("the non-blocking send succeeds after capacity opens");
+        let Some(HostOp::OffVmSendSource { dest, .. }) = ingress_rx.recv().await else {
+            panic!("the retried selected send reaches ingress once")
+        };
+        assert_eq!(dest, SendDest::LocalName(second));
+
+        drop(ingress_rx);
+        assert!(matches!(
+            handle
+                .send(
+                    SendDest::LocalName(Atom::known("closed")),
+                    SelectedHostSendSource::from_typed(4_i64),
+                )
+                .await,
+            Err(EvalDispatchError::SchedulerGone)
+        ));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_blocking_send_waits_for_the_same_fifo_slot() {
+        let (handle, mut ingress_rx) = handle_with_ingress(1);
+        let first = Atom::known("first");
+        let second = Atom::known("second");
+        handle
+            .try_send(
+                SendDest::LocalName(first.clone()),
+                SelectedHostSendSource::from_typed(1_i64),
+            )
+            .expect("the first selected send fills the bounded slot");
+
+        let blocking = handle.clone();
+        let worker = std::thread::spawn(move || {
+            blocking.send_blocking(
+                SendDest::LocalName(second),
+                SelectedHostSendSource::from_typed(2_i64),
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(
+            !worker.is_finished(),
+            "a full ingress lane retains the sender"
+        );
+
+        let first_op = ingress_rx
+            .blocking_recv()
+            .expect("the first FIFO entry remains at the head");
+        let HostOp::OffVmSendSource { dest, .. } = first_op else {
+            panic!("the first selected send keeps its semantic carrier")
+        };
+        assert_eq!(dest, SendDest::LocalName(first));
+        worker
+            .join()
+            .expect("the blocking sender does not panic")
+            .expect("the blocking sender queues after capacity opens");
+        assert!(matches!(
+            ingress_rx.blocking_recv(),
+            Some(HostOp::OffVmSendSource { .. })
+        ));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[tokio::test]
+    async fn cancelling_selected_send_before_ingress_has_no_vm_effect() {
+        let (handle, mut ingress_rx) = handle_with_ingress(1);
+        handle
+            .send(
+                SendDest::LocalName(Atom::known("head")),
+                SelectedHostSendSource::from_typed(1_i64),
+            )
+            .await
+            .expect("the head fills the bounded lane");
+
+        let mut waiting = Box::pin(handle.send(
+            SendDest::LocalName(Atom::known("cancelled")),
+            SelectedHostSendSource::from_typed(2_i64),
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut waiting)
+                .await
+                .is_err()
+        );
+        drop(waiting);
+
+        assert!(matches!(
+            ingress_rx.recv().await,
+            Some(HostOp::OffVmSendSource { .. })
+        ));
+        assert!(matches!(
+            ingress_rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         ));
     }
 }

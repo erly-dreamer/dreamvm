@@ -94,9 +94,13 @@ use dreamvm_bif_erlang::VmRegistries;
 use dreamvm_bif_erlang::dirty_rustler_vm::{
     RustlerDirtyProcessEffectError, RustlerDirtyProcessQueryError,
 };
+#[cfg(any(
+    test,
+    not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))
+))]
+use dreamvm_code_server::StageModuleError;
 use dreamvm_code_server::{
-    ActivatedExecutionModule, CodePath, CodeServer, GenerationCommitError, LoadResult,
-    StageModuleError, StagedModuleToken,
+    ActivatedExecutionModule, CodePath, CodeServer, GenerationCommitError, StagedModuleToken,
 };
 #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 use dreamvm_code_server::{
@@ -314,27 +318,70 @@ impl dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessEffects
         target: &dreamvm_term::Pid,
         msg: Term,
     ) -> Result<bool, RustlerDirtyProcessEffectError> {
-        if caller.local_parts(&self.identity_domain).is_none()
-            || target.local_parts(&self.identity_domain).is_none()
+        #[cfg(feature = "term-heap-kernel-migration")]
         {
-            return Ok(false);
+            let _ = (caller, target, msg);
+            return Err(RustlerDirtyProcessEffectError::route_closed());
         }
-        let (reply, reply_rx) = std::sync::mpsc::channel();
-        self.tx
-            .send(SubstrateQuery::RustlerNifSend {
-                caller: caller.clone(),
-                target: target.clone(),
-                msg: dreamvm_term::OffHeapTerm::detach(&msg),
-                reply,
-            })
-            .map_err(|_| RustlerDirtyProcessEffectError::route_closed())?;
-        // The worker waits for the scheduler-owned prepare/trace/commit. Wake
-        // after every successful enqueue, and let a dropped queued request
-        // close its reply so shutdown cannot strand the worker.
-        self.wake.notify_one();
-        reply_rx
-            .recv()
-            .map_err(|_| RustlerDirtyProcessEffectError::route_closed())
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            if caller.local_parts(&self.identity_domain).is_none()
+                || target.local_parts(&self.identity_domain).is_none()
+            {
+                return Ok(false);
+            }
+            let (reply, reply_rx) = std::sync::mpsc::channel();
+            self.tx
+                .send(SubstrateQuery::RustlerNifSend {
+                    caller: caller.clone(),
+                    target: target.clone(),
+                    msg: dreamvm_term::OffHeapTerm::detach(&msg),
+                    reply,
+                })
+                .map_err(|_| RustlerDirtyProcessEffectError::route_closed())?;
+            // The worker waits for the scheduler-owned prepare/trace/commit. Wake
+            // after every successful enqueue, and let a dropped queued request
+            // close its reply so shutdown cannot strand the worker.
+            self.wake.notify_one();
+            reply_rx
+                .recv()
+                .map_err(|_| RustlerDirtyProcessEffectError::route_closed())
+        }
+    }
+
+    fn nif_send_selected(
+        &self,
+        caller: &dreamvm_term::Pid,
+        target: &dreamvm_term::Pid,
+        msg: std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>,
+    ) -> Result<bool, RustlerDirtyProcessEffectError> {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let _ = (caller, target, msg);
+            Err(RustlerDirtyProcessEffectError::route_closed())
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            if caller.local_parts(&self.identity_domain).is_none()
+                || target.local_parts(&self.identity_domain).is_none()
+            {
+                drop(msg);
+                return Ok(false);
+            }
+            let (reply, reply_rx) = std::sync::mpsc::channel();
+            self.tx
+                .send(SubstrateQuery::RustlerNifSend {
+                    caller: caller.clone(),
+                    target: target.clone(),
+                    msg: dreamvm_nif::SelectedEncodeSource::from_owned(msg),
+                    reply,
+                })
+                .map_err(|_| RustlerDirtyProcessEffectError::route_closed())?;
+            self.wake.notify_one();
+            reply_rx
+                .recv()
+                .map_err(|_| RustlerDirtyProcessEffectError::route_closed())
+        }
     }
 }
 
@@ -1561,6 +1608,7 @@ impl Scheduler {
         // OTP ordinary `receive` tracing fires when a message becomes visible
         // in the receiver's mailbox. The resident owner owns that visibility
         // point; trace term construction and routing remain in bif-erlang.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         state.set_receive_trace_hook(dreamvm_bif_erlang::trace::emit_receive_on_enqueue);
         bif_table.bind_rustler_dirty_vm(
             Arc::clone(&atom_table),
@@ -1684,6 +1732,8 @@ impl Scheduler {
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
         #[cfg(feature = "term-heap-kernel-migration")]
         kernel.set_vm_registries(Arc::clone(&env.vm_registries));
+        #[cfg(feature = "term-heap-kernel-migration")]
+        kernel.set_persistent_term_table(Arc::clone(&env.persistent_term_table));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
 
         let code_service = Arc::new(crate::code_service::SchedulerCodeService::new(
@@ -1823,6 +1873,7 @@ impl Scheduler {
         if let Some(barrier) = self.kernel.state().trace_code_barrier() {
             state.set_trace_code_barrier(barrier);
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         state.set_receive_trace_hook(dreamvm_bif_erlang::trace::emit_receive_on_enqueue);
         // Join the primary's node-global registered-name registry. BEAM's
         // registered-name namespace is one node-global table; a name
@@ -1856,6 +1907,8 @@ impl Scheduler {
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));
         #[cfg(feature = "term-heap-kernel-migration")]
         kernel.set_vm_registries(Arc::clone(&env.vm_registries));
+        #[cfg(feature = "term-heap-kernel-migration")]
+        kernel.set_persistent_term_table(Arc::clone(&env.persistent_term_table));
         kernel.set_resource_owner_registry(Arc::clone(&env.resource_owner_registry));
         let io = SchedulerIo::new(
             io_accounting,
@@ -1964,6 +2017,26 @@ impl Scheduler {
     /// installs it into the per-thread slot.
     pub fn vm_registries(&self) -> Arc<VmRegistries> {
         Arc::clone(&self.env.vm_registries)
+    }
+
+    /// Remove selected send registry authority for one NIF-init fault test.
+    #[doc(hidden)]
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "fault-inject"))]
+    pub fn clear_nif_init_send_registry_authority_for_test(&mut self) {
+        self.kernel.clear_vm_registries_for_nif_init_send_fault();
+    }
+
+    /// Poison the code-server lock immediately before a NIF-init abort.
+    #[doc(hidden)]
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "fault-inject"))]
+    pub fn poison_code_server_for_nif_init_test(&self) {
+        let code_server = Arc::clone(&self.env.code_server);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            panic!("injected NIF-init code-server poison");
+        }));
     }
 
     /// Per-VM outbound distribution connect state.
@@ -2937,224 +3010,10 @@ impl Scheduler {
             .clone())
     }
 
-    /// Reserve, activate, and stage one portable module through this
-    /// scheduler's exact CodeServer and term lease.
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
-    fn stage_module_activation(&mut self, module: Arc<DreamModule>) -> StagedModuleToken {
-        let info = module.loaded_info();
-        let mut claim = {
-            let mut code_server = self
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            code_server
-                .reserve_module_activation(module, info, None)
-                .unwrap_or_else(|error| panic!("module activation reservation failed: {error}"))
-        };
-
-        if let Err(prepare_error) =
-            claim.prepare_activation(self.kernel.state().term_domain_lease())
-        {
-            let abort = {
-                let mut code_server = self
-                    .env
-                    .code_server
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                code_server.abort_module_activation(&mut claim)
-            };
-            drop(claim);
-            if let Err(abort_error) = abort {
-                panic!(
-                    "module activation failed ({prepare_error}) and its exact abort was rejected: {abort_error}"
-                );
-            }
-            panic!("module activation failed: {prepare_error}");
-        }
-
-        let candidate = claim
-            .into_prepared()
-            .expect("a successfully activated module claim is allocation-complete");
-        let stage = {
-            let mut code_server = self
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            code_server.stage_activated(candidate)
-        };
-        stage.unwrap_or_else(|rejection| {
-            panic!(
-                "the exact prepared module activation must stage: {}",
-                rejection.error()
-            )
-        })
-    }
-
-    /// Reserve, activate, and atomically stage one complete portable batch.
-    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
-    fn stage_module_activation_batch(
-        &mut self,
-        modules: Vec<Arc<DreamModule>>,
-    ) -> Vec<StagedModuleToken> {
-        let candidates = modules
-            .into_iter()
-            .map(|module| {
-                let info = module.loaded_info();
-                (module, info, None)
-            })
-            .collect();
-        self.env
-            .code_server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .stage_modules_atomically(candidates)
-            .unwrap_or_else(|error| panic!("module batch reservation failed: {error}"))
-    }
-
-    /// Reserve, activate, and atomically stage one complete portable batch.
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
-    fn stage_module_activation_batch(
-        &mut self,
-        mut modules: Vec<Arc<DreamModule>>,
-    ) -> Vec<StagedModuleToken> {
-        if modules.len() == 1 {
-            return vec![
-                self.stage_module_activation(
-                    modules
-                        .pop()
-                        .expect("the single-member activation batch retains its module"),
-                ),
-            ];
-        }
-        let candidates = modules
-            .into_iter()
-            .map(|module| {
-                let info = module.loaded_info();
-                (module, info, None)
-            })
-            .collect();
-        let mut claim = {
-            let mut code_server = self
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            code_server
-                .reserve_module_activation_batch(candidates)
-                .unwrap_or_else(|error| panic!("module batch reservation failed: {error}"))
-        };
-
-        if let Err(prepare_error) = claim.prepare_all(self.kernel.state().term_domain_lease()) {
-            let abort = {
-                let mut code_server = self
-                    .env
-                    .code_server
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                code_server.abort_module_activation_batch(&mut claim)
-            };
-            drop(claim);
-            if let Err(abort_error) = abort {
-                panic!(
-                    "module batch activation failed ({prepare_error}) and its exact abort was rejected: {abort_error}"
-                );
-            }
-            panic!("module batch activation failed: {prepare_error}");
-        }
-
-        let candidate = claim
-            .into_prepared()
-            .expect("a successfully activated module batch is allocation-complete");
-        let stage = {
-            let mut code_server = self
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            code_server.stage_activated_batch(candidate)
-        };
-        stage.unwrap_or_else(|rejection| {
-            panic!(
-                "the exact prepared module activation batch must stage: {}",
-                rejection.error()
-            )
-        })
-    }
-
     /// Activate, commit, and publish the complete embedded support batch.
     fn install_initial_support_modules(&mut self, modules: Vec<Arc<DreamModule>>) {
-        let names: Vec<_> = modules
-            .iter()
-            .map(|module| module.module_name().clone())
-            .collect();
-        let tokens = self.stage_module_activation_batch(modules);
-        let pending: Vec<_> = {
-            let code_server = self
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            tokens
-                .iter()
-                .map(|token| {
-                    code_server
-                        .acquire_pending_for_on_load(token)
-                        .expect("the staged support token retains its exact pending owner")
-                })
-                .collect()
-        };
-        let committed = {
-            let mut code_server = self
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            code_server.commit_staged_modules_for_publication(tokens)
-        };
-        let (results, receipt) = committed.unwrap_or_else(|error| {
-            panic!("the embedded support batch must commit atomically: {error}")
-        });
-        assert!(
-            results.iter().all(|result| *result == LoadResult::Loaded),
-            "a fresh CodeServer publishes every embedded support module as its first generation"
-        );
-        let current: Vec<_> = {
-            let code_server = self
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            names
-                .iter()
-                .map(|name| {
-                    code_server
-                        .acquire_current_for_dispatch(name)
-                        .expect("the committed support generation is current")
-                })
-                .collect()
-        };
-        assert!(
-            pending
-                .iter()
-                .zip(&current)
-                .all(|(pending, current)| Arc::ptr_eq(pending, current)),
-            "support publication preserves each exact activated pending owner as current"
-        );
-        self.publish_module_registration_batch(current)
+        self.activate_portable_module_batch(modules)
             .unwrap_or_else(|error| panic!("embedded support publication rejected: {error}"));
-        let sealed = {
-            let mut code_server = self
-                .env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            code_server.finish_generation_publication(receipt)
-        };
-        sealed.unwrap_or_else(|error| {
-            panic!("embedded support generation sealing rejected: {error}")
-        });
     }
 
     /// Publish one already activated callable generation into dispatch.
@@ -3258,6 +3117,7 @@ impl Scheduler {
         Ok(())
     }
 
+    #[cfg(test)]
     fn publish_module_registration_batch(
         &self,
         modules: Vec<Arc<ActivatedExecutionModule>>,

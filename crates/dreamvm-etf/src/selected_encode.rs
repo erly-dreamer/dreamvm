@@ -610,7 +610,7 @@ impl OwnedTermBoundedVisitor for SelectedEtfChunkVisitor {
             OwnedTermBoundedVisitEvent::Reference(reference) => self.reference(reference),
             OwnedTermBoundedVisitEvent::Port(port) => self.port(port),
             OwnedTermBoundedVisitEvent::Pid(pid) => self.pid(pid),
-            OwnedTermBoundedVisitEvent::BeginBinary { bit_len } => self.begin_binary(bit_len),
+            OwnedTermBoundedVisitEvent::BeginBinary { bit_len, .. } => self.begin_binary(bit_len),
             OwnedTermBoundedVisitEvent::BinaryChunk { bits, width } => {
                 self.binary_chunk(bits, width)
             }
@@ -734,6 +734,12 @@ impl SelectedOwnedEtfEncodeSession {
     }
 
     /// Grow host-only cursor storage between semantic leases.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OwnedTermVisitCursorCapacityRejection`] when the cursor cannot
+    /// reserve `required` work entries. The session retains the exact source
+    /// and remains available to the caller.
     pub fn reserve_work_capacity(
         &mut self,
         required: usize,
@@ -742,7 +748,6 @@ impl SelectedOwnedEtfEncodeSession {
     }
 
     /// Recover the exact retained source before publication.
-    #[must_use]
     pub fn into_source(self) -> OwnedTerm {
         self.cursor.into_source()
     }

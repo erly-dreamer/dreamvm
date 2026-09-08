@@ -204,7 +204,10 @@ environment-aware BIF. A generated plain import uses its declared name for the
 async wrapper and adds explicit `_blocking` and `_fiber` wrappers. Each
 isolated wrapper requires an explicit timeout;
 generated inline imports accept only an in-scheduler host and must finish in
-the current scheduler turn.
+the current scheduler turn. They are available only in the default owning-term
+runtime. The selected execution-word runtime excludes that host until generated
+native statepoints can retain an exact scheduler continuation without an
+owning-term bridge.
 The immutable import inventory is process-wide; every VM owns a separate
 `NativeImportState` for strict posture and dangling-import diagnostics. Boot
 validates through the target scheduler, and every module visibility path

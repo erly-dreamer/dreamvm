@@ -944,6 +944,12 @@ impl StagedWritableAppend {
     /// Phase 1 already reserved capacity and fixed the logical extent. This
     /// copy cannot allocate; failure would be an internal staged-transaction
     /// invariant rather than a BEAM construction result.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the supplied tail does not match the exact suffix fixed by
+    /// the staged append, or if that allocation-free suffix fill violates its
+    /// internal transaction invariant.
     #[must_use]
     pub fn finish(self, tail: &[u8], tail_bits: u64) -> WritableAppend {
         match self.state {

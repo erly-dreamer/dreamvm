@@ -443,6 +443,47 @@ impl ResidentExceptionInstallMetadata {
         Self::call_fun_error(11)
     }
 
+    /// Prepare one opcode-local OTP `error:{badmatch, Value}` terminal.
+    ///
+    /// The atomic transaction supplies the complete reason tuple. Reason code
+    /// 5 is OTP's `EXC_BADMATCH`; the current interpreted frame remains the
+    /// exact raise site and no synthetic BIF metadata is added.
+    #[must_use]
+    pub fn opcode_badmatch() -> Self {
+        Self::map_error(5)
+    }
+
+    /// Prepare one opcode-local OTP `error:{badmap, Value}` terminal.
+    ///
+    /// The atomic transaction supplies the complete reason tuple. Reason code
+    /// 18 is OTP's `EXC_BADMAP`; the current interpreted frame remains the
+    /// exact raise site and no synthetic BIF metadata is added.
+    #[must_use]
+    pub fn map_badmap() -> Self {
+        Self::map_error(18)
+    }
+
+    /// Prepare one opcode-local OTP `error:{badkey, Key}` terminal.
+    ///
+    /// The atomic transaction supplies the complete reason tuple. Reason code
+    /// 19 is OTP's `EXC_BADKEY`; the current interpreted frame remains the
+    /// exact raise site and no synthetic BIF metadata is added.
+    #[must_use]
+    pub fn map_badkey() -> Self {
+        Self::map_error(19)
+    }
+
+    fn map_error(reason_code: u8) -> Self {
+        Self {
+            class: Class::Error,
+            flags: ExceptionFlags::generic_error().with_reason_code(reason_code),
+            stack_trace: StackTrace::empty(),
+            omit_raise_site_frame: false,
+            layout: OwnedExceptionTermLayout::new(false, false, false, false, false, false)
+                .expect("a value-only map error layout cannot conflict"),
+        }
+    }
+
     fn call_fun_error(reason_code: u8) -> Self {
         Self {
             class: Class::Error,
@@ -2126,6 +2167,34 @@ mod tests {
             assert_eq!(resident.stack_trace(), &StackTrace::empty());
             assert_eq!(resident.term_root_count(), 1);
         }
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn resident_map_failure_metadata_preserves_otp_reason_codes() {
+        let nil = dreamvm_term::execution_word_proof().nil();
+        for (metadata, reason_code) in [
+            (ResidentExceptionInstallMetadata::map_badmap(), 18),
+            (ResidentExceptionInstallMetadata::map_badkey(), 19),
+        ] {
+            assert_eq!(metadata.term_count(), 1);
+            let resident = metadata.finish_installed([nil; RESIDENT_EXCEPTION_TERM_CAPACITY], nil);
+            assert_eq!(resident.class(), Class::Error);
+            assert_eq!(resident.flags().reason_code_index(), reason_code);
+            assert_eq!(resident.term_root_count(), 1);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn resident_opcode_badmatch_metadata_preserves_otp_reason_code() {
+        let nil = dreamvm_term::execution_word_proof().nil();
+        let metadata = ResidentExceptionInstallMetadata::opcode_badmatch();
+        assert_eq!(metadata.term_count(), 1);
+        let resident = metadata.finish_installed([nil; RESIDENT_EXCEPTION_TERM_CAPACITY], nil);
+        assert_eq!(resident.class(), Class::Error);
+        assert_eq!(resident.flags().reason_code_index(), 5);
+        assert_eq!(resident.term_root_count(), 1);
     }
 
     #[test]

@@ -82,6 +82,7 @@ mod introspection;
 mod kernel;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 mod native_spawn;
+mod nif_load_term;
 pub mod pole;
 /// Rustler scheduler-context compatibility plumbing.
 ///
@@ -99,6 +100,19 @@ pub use kernel::{KernelMask, Sig};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use native_spawn::{
     NativeSpawnError, NativeSpawnFuture, NativeSpawnOrigin, NativeSpawnReply, NativeSpawner,
+};
+#[doc(hidden)]
+pub use nif_load_term::{
+    NifCallTermDocument, NifLoadBigIntSign, NifLoadFunHeader, NifLoadFunKind, NifLoadTermDocument,
+    NifLoadTermDocumentParts, NifLoadTermNode, NifLoadTermNodeId, NifLoadTermNodeKind,
+    NifLoadTermRange,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use nif_load_term::{
+    NifLoadTermDocumentCapacityFailure, NifLoadTermDocumentCapacityRequest,
+    NifLoadTermDocumentProgress, NifLoadTermDocumentRejection, NifLoadTermDocumentSession,
+    NifLoadTermDocumentSessionRejection,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use selected::{
@@ -438,6 +452,16 @@ pub trait NifLoadProcessEnv: NifReferenceMint + NifExternalTermDecoder {
     fn whereis(&mut self, name: &Atom) -> Option<Pid>;
     /// Deliver through exact Rustler `enif_send` process-call semantics.
     fn nif_send(&mut self, target: &Pid, msg: Term) -> bool;
+    /// Stage one source-free selected message for post-callback settlement.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn nif_send_selected(
+        &mut self,
+        target: &Pid,
+        msg: std::sync::Arc<NifCallTermDocument>,
+    ) -> bool {
+        let _ = (target, msg);
+        false
+    }
 }
 
 /// Process-independent environment for a Rustler resource destructor.
@@ -532,32 +556,10 @@ pub trait BifProcess {
     /// (unresolved external-fun fallbacks calling back into `apply_fun`)
     /// would exhaust the native call stack; this guard is implementation-
     /// specific, not part of the trait's minimal contract.
+    /// Selected production has no caller for this owning-term compatibility
+    /// seam. [`Env::apply`] fails closed there, and generated inline imports
+    /// are not compiled for that runtime.
     fn apply_fun(
-        &mut self,
-        _fun_term: &Term,
-        _args: &[Term],
-        _ctx: Option<&mut Self::Ctx<'_>>,
-    ) -> Result<Term, Exception> {
-        Err(Exception::system_limit_no_interner())
-    }
-
-    /// Invoke one explicitly non-suspending inline import on the calling
-    /// process under the selected execution-word runtime.
-    ///
-    /// This purpose-specific seam is not the higher-order BIF callback path.
-    /// Higher-order bytecode callbacks use [`Self::setup_closure_entry`] and a
-    /// scheduler-owned [`NativeOutcome::ApplyFunCall`] continuation. Inline
-    /// imports deliberately keep their synchronous Rust API: a callee that
-    /// needs any scheduler continuation returns the typed
-    /// `inline_apply_suspended` exception instead. The interpreter lends the
-    /// calling task's sole lexical semantic workspace through `ctx`, so an
-    /// inline callee never creates a nested semantic authority.
-    ///
-    /// The default is a fail-closed host implementation. The interpreter is
-    /// the sole production implementation that may execute bytecode here.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    fn apply_inline_fun(
         &mut self,
         _fun_term: &Term,
         _args: &[Term],

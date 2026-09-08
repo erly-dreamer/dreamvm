@@ -5,7 +5,7 @@ use std::sync::Arc;
 use erly_symbols::Atom;
 
 use crate::vm_identity::LocalIdentityMaterialization;
-use crate::{FunKind, MagicPayload, MagicReferenceSaveError, Pid, Port, Ref};
+use crate::{BinaryRefcInfo, FunKind, MagicPayload, MagicReferenceSaveError, Pid, Port, Ref};
 
 use super::fragment_lifecycle::{B5ExternalIdentityHandoff, OwnedTermStorage, SharedFragmentRoot};
 use super::persistent_map::PersistentMapPairRoot;
@@ -177,6 +177,9 @@ pub enum OwnedTermBoundedVisitEvent {
     BeginBinary {
         /// Exact number of significant bits.
         bit_len: u64,
+        /// Retained allocation descriptor for one off-heap-modelled binary
+        /// occurrence. Inline binaries carry no descriptor.
+        refc_info: Option<BinaryRefcInfo>,
     },
     /// One most-significant-bit-first scalar chunk.
     BinaryChunk {
@@ -532,6 +535,7 @@ pub struct OwnedTermVisitCursor {
     source: OwnedTerm,
     work: Vec<BoundedVisitWork>,
     deferred_magic: Option<Vec<DeferredMagicReferenceSave>>,
+    observe_only: bool,
     started: bool,
     terminal: bool,
 }
@@ -730,9 +734,7 @@ fn select_owned_term_role(
                         .ok_or(OwnedTermRoleSelectionRejection::InvalidPath)?
                 }
             };
-            match node_from_word::<()>(&owner, backing, word)
-                .map_err(role_projection_rejection)?
-            {
+            match node_from_word::<()>(&owner, backing, word).map_err(role_projection_rejection)? {
                 PortableNode::Fragment { owner, resolved } => PortableNode::Fragment {
                     owner: owner
                         .select_internal_root(resolved)
@@ -791,6 +793,7 @@ impl OwnedTermVisitCursor {
             source,
             work: Vec::new(),
             deferred_magic: None,
+            observe_only: false,
             started: false,
             terminal: false,
         }
@@ -803,6 +806,26 @@ impl OwnedTermVisitCursor {
             source,
             work: Vec::new(),
             deferred_magic: Some(Vec::new()),
+            observe_only: false,
+            started: false,
+            terminal: false,
+        }
+    }
+
+    /// Retain one owned source for side-effect-free diagnostic observation.
+    ///
+    /// MagicRef nodes remain ordinary reference leaves, but their weak
+    /// recovery hooks are neither published nor retained because observation
+    /// does not export the identity into another owner. Binary nodes emit
+    /// their owner descriptor and balanced boundary without scanning content
+    /// chunks.
+    #[must_use]
+    pub fn new_for_diagnostic_observation(source: OwnedTerm) -> Self {
+        Self {
+            source,
+            work: Vec::new(),
+            deferred_magic: None,
+            observe_only: true,
             started: false,
             terminal: false,
         }
@@ -1132,7 +1155,10 @@ impl OwnedTermVisitCursor {
                                     fail!(OwnedTermVisitCursorRejection::Projection, work_charged)
                                 }
                             };
-                            if let Some(deferred) = self.deferred_magic.as_mut() {
+                            if self.observe_only {
+                                // An observation does not publish this identity
+                                // into another owner, so no recovery edge is due.
+                            } else if let Some(deferred) = self.deferred_magic.as_mut() {
                                 if deferred.len() == MAX_DEFERRED_MAGIC_REFERENCE_SAVES {
                                     fail!(OwnedTermVisitCursorRejection::Storage, work_charged);
                                 }
@@ -1156,14 +1182,20 @@ impl OwnedTermVisitCursor {
                             );
                         }
                         FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
-                            let view = match owner.joined_binary_semantic_view(resolved) {
-                                Ok(view) => view,
+                            let (bit_len, refc_info) = match owner
+                                .joined_binary_observation(resolved)
+                            {
+                                Ok(observation) => observation,
                                 Err(_) => {
                                     fail!(OwnedTermVisitCursorRejection::Projection, work_charged)
                                 }
                             };
-                            let bit_len = view.bit_len();
-                            let additional = 1 + usize::from(bit_len != 0);
+                            // The ETS binary diagnostic observes ownership,
+                            // not contents. Preserve the balanced binary event
+                            // boundary but do not walk every byte chunk merely
+                            // to report one lease descriptor.
+                            let visit_chunks = bit_len != 0 && !self.observe_only;
+                            let additional = 1 + usize::from(visit_chunks);
                             require_slots!(
                                 self.work.len() + additional,
                                 BoundedVisitWork::Node(PortableNode::Fragment {
@@ -1173,7 +1205,7 @@ impl OwnedTermVisitCursor {
                                 work_charged
                             );
                             self.work.push(BoundedVisitWork::EndBinary);
-                            if bit_len != 0 {
+                            if visit_chunks {
                                 self.work.push(BoundedVisitWork::BinaryChunks {
                                     owner,
                                     resolved,
@@ -1182,7 +1214,7 @@ impl OwnedTermVisitCursor {
                                 });
                             }
                             emit!(
-                                OwnedTermBoundedVisitEvent::BeginBinary { bit_len },
+                                OwnedTermBoundedVisitEvent::BeginBinary { bit_len, refc_info },
                                 work_charged
                             );
                         }

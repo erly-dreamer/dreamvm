@@ -176,10 +176,9 @@ pub fn reset_bs_match_observability() {
 /// interpreter produces (both drive [`run_bs_match_commands`]).
 pub type MatchWrites = SmallVec<[(Register, Term); 4]>;
 
-use crate::{
-    InterpError, ProcessImpl, SchedulingPolicy, eval_operand, register_slot_mut, resolve_label,
-    store_register,
-};
+use crate::{InterpError, ProcessImpl, SchedulingPolicy, resolve_label};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::{eval_operand, register_slot_mut, store_register};
 
 /// Map `dreamvm_ir::BsFieldFlags` onto `dreamvm_term::FieldFlags`.
 fn term_flags(f: BsFieldFlags) -> FieldFlags {
@@ -203,6 +202,7 @@ fn build_flags(f: BsFieldFlags) -> BuildFlags {
 ///
 /// `bs_start_match*` and `bs_match` always target a register for the match
 /// context; a literal there is a corrupt-bytecode invariant violation.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ctx_register(op: &Operand) -> Result<Register, InterpError> {
     match op {
         Operand::Register(reg) => Ok(*reg),
@@ -217,6 +217,7 @@ fn ctx_register(op: &Operand) -> Result<Register, InterpError> {
 /// [`InterpError::GuardFailedNoBranch`]. A `no_fail`/`resume` start-match
 /// hint means the compiler proved the value was a bitstring, so reaching the
 /// no-branch path on a non-bitstring is a bytecode invariant violation.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn branch_fail<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -234,6 +235,7 @@ fn branch_fail<P: SchedulingPolicy>(
 ///
 /// `Resume` only reuses or moves the supplied context. The other modes build a
 /// fresh context from a bitstring and either branch or fail without a target.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn start_match<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -309,6 +311,7 @@ pub(crate) fn start_match<P: SchedulingPolicy>(
 /// box's refcount) the in-place borrow is unsafe (it would alias the mutation
 /// into the sibling), so [`Term::match_context_mut_unique`] returns `None` and
 /// we fall back to the clone path -- always correct, just not allocation-free.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn bs_match<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -367,6 +370,7 @@ pub(crate) fn bs_match<P: SchedulingPolicy>(
 }
 
 /// Outcome of the in-place `bs_match` attempt ([`run_match_in_place`]).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum InPlaceOutcome {
     /// The command list matched; the context is advanced in its register and the
     /// extracted values are written. The caller advances IP.
@@ -391,6 +395,7 @@ enum InPlaceOutcome {
 /// context borrow ends (so `store_register` can re-borrow `process`), and only
 /// on full success -- a failed match discards them, writing nothing, matching
 /// the clone path's ordering (context committed, then extracted values).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn run_match_in_place<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     ctx_reg: Register,
@@ -694,6 +699,7 @@ fn run_command(
 /// moves the sole-owned deep copy out), advance THAT, and write only `$Dst`.
 /// The source register is never read mutably and never written, so its
 /// position is preserved exactly as OTP leaves `sb->start`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn get_tail<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -731,6 +737,7 @@ pub(crate) fn get_tail<P: SchedulingPolicy>(
 }
 
 /// `bs_get_position` -- save the current bit position into `dst` as an integer.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn get_position<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -758,6 +765,7 @@ pub(crate) fn get_position<P: SchedulingPolicy>(
 /// Positions equal to the end are valid: they represent an exhausted
 /// context (zero bits remaining), and `bs_get_position` produces them when
 /// called on a fully consumed context.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn set_position<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -2698,6 +2706,7 @@ pub fn match_field_size_bits(size: &Term, unit: u32) -> Option<usize> {
 /// or offset now yields a sub-byte `Repr::BitBinary` rather than an
 /// error.
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn get_binary2<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -2772,6 +2781,7 @@ pub(crate) fn get_binary2<P: SchedulingPolicy>(
 /// On a length shortfall or invalid-size operand control branches to
 /// `fail`. Elixir.URI.beam surfaced this.
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn get_integer2<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -2818,6 +2828,7 @@ pub(crate) fn get_integer2<P: SchedulingPolicy>(
 /// must be 0, 16, 32, or 64; other sizes branch to `fail`. Mirrors
 /// `get_binary2`/`get_integer2`'s commit-on-success discipline.
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn get_float2<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -2870,6 +2881,7 @@ pub(crate) fn get_float2<P: SchedulingPolicy>(
 /// `i_bs_skip_bits2.execute`). The advanced context is written back to its
 /// register only on success -- same commit-on-success discipline as
 /// `bs_get_binary2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn skip_bits2<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -2919,6 +2931,7 @@ pub(crate) fn skip_bits2<P: SchedulingPolicy>(
 ///   if bits_remaining(ms) != bits { jump fail } else { fall through }
 ///
 /// The context position is unchanged on both paths -- this is a pure read.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn test_tail2<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -2951,6 +2964,7 @@ pub(crate) fn test_tail2<P: SchedulingPolicy>(
 ///
 /// `Elixir.Phoenix.Controller`'s Accept-header
 /// parser uses bit-string matching.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn match_string<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -2989,6 +3003,7 @@ pub(crate) fn match_string<P: SchedulingPolicy>(
 /// bad continuation, overlong, surrogate, or > 0x10FFFF) branches to `fail`
 /// without committing -- the advanced context is written back only when the
 /// decode succeeds.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn get_utf8<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -3032,6 +3047,7 @@ pub(crate) fn get_utf8<P: SchedulingPolicy>(
 /// `bs_skip_utf*` family discards the decoded code point per OTP's
 /// `bs_instrs.tab` (which routes through `i_bs_get_utf8` with the
 /// scratch X register as the destination).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn skip_utf8<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -3075,6 +3091,7 @@ pub(crate) fn skip_utf8<P: SchedulingPolicy>(
 ///
 /// OTP source: `ops.tab` and the
 /// `erts_bs_get_utf16` body in `erl_bits.c`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn skip_utf16<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -3120,6 +3137,7 @@ pub(crate) fn skip_utf16<P: SchedulingPolicy>(
 /// OTP source: `ops.tab` and the
 /// `erts_bs_get_utf32`/`validate_unicode_retract` bodies at
 /// `erts/emulator/beam/erl_bits.c`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn skip_utf32<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -3160,6 +3178,7 @@ pub(crate) fn skip_utf32<P: SchedulingPolicy>(
 /// (`erl_bits.c`): truncated input, an isolated low surrogate as the
 /// lead word, or a high surrogate not followed by a valid low surrogate
 /// branches to `fail` without committing.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn get_utf16<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -3202,6 +3221,7 @@ pub(crate) fn get_utf16<P: SchedulingPolicy>(
 /// (`ops.tab`); DREAM does it in one pass with commit-on-success on the
 /// match-context register. Truncation or a value outside `0..=0x10FFFF` or
 /// in the surrogate range `0xD800..=0xDFFF` branches to `fail`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn get_utf32<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -3315,6 +3335,7 @@ fn bitstring_fits_unit(bit_len: u64, unit: u32) -> bool {
 /// COPIED out of a bitstring source, the quantity OTP charges reductions for
 /// -- `Ok(Err(err))` on a BEAM-level build failure, and `Err` only for a true
 /// interpreter error from operand evaluation.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn apply_segment<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -3642,6 +3663,7 @@ struct SegmentSize {
 /// be a bitstring length -- including one that does not fit an `i64` -- is
 /// `system_limit`, as is an overflowing `size * unit` product. The outer `Result` carries
 /// a true interpreter error from operand eval.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn segment_bits<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,

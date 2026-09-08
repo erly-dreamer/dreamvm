@@ -301,7 +301,7 @@ impl DistInboxNodeDownCause {
 /// ETF conversion and identity-domain classification happen on the dist side
 /// before push; the scheduler receives ready-to-apply values. The default build
 /// detaches term payloads before enqueue. The selected message variants retain
-/// one [`OwnedMessageEnvelope`] until destination import. Exit reasons are then
+/// one `OwnedMessageEnvelope` until destination import. Exit reasons are then
 /// converted to the process layer's `ExitReason`, keeping `DistEvent` free of
 /// any dependency on that higher crate.
 #[derive(Debug, Clone)]

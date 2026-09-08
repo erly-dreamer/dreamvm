@@ -85,7 +85,7 @@ fn pending_work_module(atoms: &AtomTable, bifs: &BifTable) -> (DreamModule, Atom
         Instruction::Label { n: 1 },
         Instruction::CallExt {
             arity: 0,
-            dest: ExtFunc::new(module.clone(), record, 0).with_bif_ref(record_bif),
+            dest: ExtFunc::new(module, record, 0).with_bif_ref(record_bif),
         },
         Instruction::Return,
     ];

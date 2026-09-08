@@ -820,6 +820,12 @@ impl From<DistListenerNoEpmd> for DistListenerHandle {
     }
 }
 
+impl From<TlsDistListenerNoEpmd> for DistListenerHandle {
+    fn from(l: TlsDistListenerNoEpmd) -> Self {
+        DistListenerHandle::TlsNoEpmd(Box::new(l))
+    }
+}
+
 #[cfg(test)]
 mod selected_prepared_accounting_tests {
     use super::*;
@@ -856,11 +862,5 @@ mod selected_prepared_accounting_tests {
         assert_eq!(io.totals(), (0, wire_len as u64));
         assert_eq!(shared.queue_size(), 0);
         assert_eq!(shared.busy_edges(), 0);
-    }
-}
-
-impl From<TlsDistListenerNoEpmd> for DistListenerHandle {
-    fn from(l: TlsDistListenerNoEpmd) -> Self {
-        DistListenerHandle::TlsNoEpmd(Box::new(l))
     }
 }

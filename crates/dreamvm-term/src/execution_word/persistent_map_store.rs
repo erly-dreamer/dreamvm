@@ -4198,7 +4198,7 @@ impl<'source> PreparedSemanticSource<'source> {
         }
     }
 
-    fn root_value_borrowed(
+    pub(super) fn root_value_borrowed(
         &self,
     ) -> Result<SemanticValue<'source, PreparedSemanticObject>, PersistentMapRejection> {
         match self.root {
@@ -4212,7 +4212,7 @@ impl<'source> PreparedSemanticSource<'source> {
         }
     }
 
-    fn object_header_borrowed(
+    pub(super) fn object_header_borrowed(
         &self,
         object: PreparedSemanticObject,
     ) -> Result<SemanticObjectHeader<'source>, PersistentMapRejection> {
@@ -4259,7 +4259,7 @@ impl<'source> PreparedSemanticSource<'source> {
         }
     }
 
-    fn native_record_field_name_borrowed(
+    pub(super) fn native_record_field_name_borrowed(
         &self,
         object: PreparedSemanticObject,
         index: usize,
@@ -4274,7 +4274,7 @@ impl<'source> PreparedSemanticSource<'source> {
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)
     }
 
-    fn object_field_value_borrowed(
+    pub(super) fn object_field_value_borrowed(
         &self,
         object: PreparedSemanticObject,
         index: usize,
@@ -10079,7 +10079,7 @@ struct PersistentMapMutation {
 }
 
 #[derive(Debug)]
-struct PersistentMapMutationError {
+pub(super) struct PersistentMapMutationError {
     cause: PersistentMapRejection,
     key: PersistentRoot,
     value: PersistentRoot,
@@ -11349,7 +11349,7 @@ impl PersistentMapMutationError {
         &self.cause
     }
 
-    fn into_parts(self) -> (PersistentMapRejection, PersistentRoot, PersistentRoot) {
+    pub(super) fn into_parts(self) -> (PersistentMapRejection, PersistentRoot, PersistentRoot) {
         (self.cause, self.key, self.value)
     }
 }
@@ -11462,7 +11462,7 @@ pub(super) enum PersistentMapSnapshotRole {
 /// Map-version identity is deliberately not encoded here. The resident
 /// process snapshot authority retains and validates the exact map root that
 /// this progress belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum PersistentMapSnapshotCheckpoint {
     Initial,
     Flat { expected_len: usize, visited: usize },
@@ -11492,6 +11492,24 @@ pub(super) enum PersistentMapSnapshotSelection {
     },
     Selected {
         import: PersistentMapSnapshotImport,
+        next_checkpoint: PersistentMapSnapshotCheckpoint,
+        has_more: bool,
+    },
+}
+
+/// Borrowed physical entry selected by one exact Store checkpoint.
+///
+/// Unlike [`PersistentMapSnapshotSelection`], this projection clones no
+/// owner edge. The caller must separately retain and revalidate the Store
+/// version that qualifies the checkpoint.
+pub(super) enum PersistentMapSnapshotBorrowedSelection<'store> {
+    End {
+        end: usize,
+    },
+    Selected {
+        key: &'store PersistentRoot,
+        value: &'store PersistentRoot,
+        checkpoint: PersistentMapSnapshotCheckpoint,
         next_checkpoint: PersistentMapSnapshotCheckpoint,
         has_more: bool,
     },
@@ -11632,6 +11650,290 @@ const _: () = {
 };
 
 impl PersistentMapStore {
+    pub(super) fn persistent_term_new(vm: VmIdentityDomain) -> Self {
+        Self::new_hamt_dynamic(vm)
+    }
+
+    pub(super) fn persistent_term_clone_version(&self) -> Self {
+        debug_assert!(matches!(
+            self.order_lineage,
+            PersistentMapOrderLineage::HamtDynamic
+        ));
+        Self {
+            vm: self.vm.clone(),
+            map: self.map.clone(),
+            order_lineage: PersistentMapOrderLineage::HamtDynamic,
+        }
+    }
+
+    pub(super) fn persistent_term_lookup(
+        &self,
+        key: &PersistentRoot,
+    ) -> Result<Option<PersistentMapPairRoot>, PersistentMapRejection> {
+        self.scope(&self.vm)?
+            .get(key)
+            .map(|(entry, _)| entry.map(|entry| entry.value().clone_for_map_pair_import()))
+    }
+
+    pub(super) fn persistent_term_value_equals(
+        &self,
+        key: &PersistentRoot,
+        value: &PersistentRoot,
+    ) -> Result<Option<bool>, PersistentMapRejection> {
+        if !key.belongs_to_vm(&self.vm) || !value.belongs_to_vm(&self.vm) {
+            return Err(PersistentMapRejection::ForeignRoot);
+        }
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let hash = workspace.hash_root(&FixedMapKeyState, key)?;
+        let lookup = self
+            .map
+            .get_ref(
+                MapKeyHash64::from_raw(hash),
+                key,
+                &PersistentSemantics,
+                &mut workspace,
+            )
+            .map_err(map_hamt_error)?;
+        lookup
+            .entry
+            .map(|entry| {
+                workspace
+                    .compare_roots(entry.value(), value)
+                    .map(|ordering| ordering == Ordering::Equal)
+            })
+            .transpose()
+    }
+
+    pub(super) fn persistent_term_put(
+        &self,
+        key: PersistentRoot,
+        value: PersistentRoot,
+    ) -> Result<(Self, bool), PersistentMapMutationError> {
+        self.scope(&self.vm)
+            .expect("a Store accepts its own VM domain")
+            .put(key, value)
+            .map(|mutation| {
+                let changed = mutation.report.inserted || mutation.report.replaced;
+                (mutation.store, changed)
+            })
+    }
+
+    pub(super) fn persistent_term_remove(
+        &self,
+        key: &PersistentRoot,
+    ) -> Result<(Self, bool), PersistentMapRejection> {
+        self.scope(&self.vm)?.remove(key).map(|mutation| {
+            let removed = mutation.report.removed;
+            (mutation.store, removed)
+        })
+    }
+
+    pub(super) fn persistent_term_snapshot(
+        &self,
+    ) -> Result<Vec<(PersistentMapPairRoot, PersistentMapPairRoot)>, PersistentMapRejection> {
+        self.materialize_portable_pairs()
+    }
+
+    pub(super) fn persistent_term_memory_bytes(&self) -> Result<u64, PersistentMapRejection> {
+        let report = self.observe()?;
+        let store_bytes = usize_u64(
+            report
+                .store_count
+                .checked_mul(size_of::<PersistentMapStore>())
+                .ok_or(PersistentMapRejection::CounterOverflow)?,
+        )?;
+        let entry_bytes = usize_u64(
+            report
+                .entry_allocations
+                .checked_mul(size_of::<OtpHamtEntry<PersistentRoot, PersistentRoot>>())
+                .ok_or(PersistentMapRejection::CounterOverflow)?,
+        )?;
+        store_bytes
+            .checked_add(entry_bytes)
+            .and_then(|bytes| bytes.checked_add(usize_u64(report.node_inline_bytes).ok()?))
+            .and_then(|bytes| bytes.checked_add(usize_u64(report.child_slice_bytes).ok()?))
+            .and_then(|bytes| bytes.checked_add(usize_u64(report.collision_slice_bytes).ok()?))
+            .and_then(|bytes| bytes.checked_add(report.order_lineage_known_payload_bytes))
+            .and_then(|bytes| bytes.checked_add(report.fragment_requested_bytes))
+            .ok_or(PersistentMapRejection::CounterOverflow)
+    }
+
+    /// Reborrow one exact physical entry without cloning either root owner.
+    pub(super) fn representation_snapshot_borrowed_entry(
+        &self,
+        checkpoint: PersistentMapSnapshotCheckpoint,
+        direction: PersistentMapSnapshotDirection,
+    ) -> Result<PersistentMapSnapshotBorrowedSelection<'_>, PersistentMapRejection> {
+        let end = self.len();
+        match &self.order_lineage {
+            PersistentMapOrderLineage::Flat(order) => {
+                if order.len() != end || end > PERSISTENT_FLAT_MAP_LIMIT {
+                    return Err(PersistentMapRejection::InvalidHamtInvariant {
+                        message: "flat snapshot lineage differs from the Store",
+                    });
+                }
+                let visited = match checkpoint {
+                    PersistentMapSnapshotCheckpoint::Initial => 0,
+                    PersistentMapSnapshotCheckpoint::Flat {
+                        expected_len,
+                        visited,
+                    } if expected_len == end => visited,
+                    PersistentMapSnapshotCheckpoint::Complete { expected_len }
+                        if expected_len == end =>
+                    {
+                        return Ok(PersistentMapSnapshotBorrowedSelection::End { end });
+                    }
+                    PersistentMapSnapshotCheckpoint::Flat { .. }
+                    | PersistentMapSnapshotCheckpoint::Complete { .. }
+                    | PersistentMapSnapshotCheckpoint::Hamt(_) => {
+                        return Err(PersistentMapRejection::InvalidHamtInvariant {
+                            message: "flat snapshot checkpoint does not match the Store",
+                        });
+                    }
+                };
+                if visited >= end {
+                    return if visited == end {
+                        Ok(PersistentMapSnapshotBorrowedSelection::End { end })
+                    } else {
+                        Err(PersistentMapRejection::InvalidHamtInvariant {
+                            message: "flat snapshot checkpoint exceeds the Store",
+                        })
+                    };
+                }
+                let lineage_ordinal = match direction {
+                    PersistentMapSnapshotDirection::Forward => visited,
+                    PersistentMapSnapshotDirection::Reverse => end - visited - 1,
+                };
+                let physical_ordinal = *order.get(lineage_ordinal).ok_or(
+                    PersistentMapRejection::InvalidHamtInvariant {
+                        message: "flat snapshot lineage ordinal is absent",
+                    },
+                )?;
+                let entry = self.map.iter().nth(physical_ordinal).ok_or(
+                    PersistentMapRejection::InvalidHamtInvariant {
+                        message: "flat snapshot physical ordinal is absent",
+                    },
+                )?;
+                let next_visited = visited
+                    .checked_add(1)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                let has_more = next_visited < end;
+                let next_checkpoint = if has_more {
+                    PersistentMapSnapshotCheckpoint::Flat {
+                        expected_len: end,
+                        visited: next_visited,
+                    }
+                } else {
+                    PersistentMapSnapshotCheckpoint::Complete { expected_len: end }
+                };
+                Ok(PersistentMapSnapshotBorrowedSelection::Selected {
+                    key: entry.key(),
+                    value: entry.value(),
+                    checkpoint: PersistentMapSnapshotCheckpoint::Flat {
+                        expected_len: end,
+                        visited,
+                    },
+                    next_checkpoint,
+                    has_more,
+                })
+            }
+            PersistentMapOrderLineage::HamtDynamic => {
+                enum Cursor<K, V> {
+                    Initial(OtpHamtCursor<K, V>),
+                    Resumed(crate::otp_hamt::OtpHamtResumedCursor<K, V>),
+                }
+                impl<K, V> Cursor<K, V> {
+                    fn current(&self) -> Option<&OtpHamtEntry<K, V>> {
+                        match self {
+                            Self::Initial(cursor) => cursor.current(),
+                            Self::Resumed(cursor) => cursor.current(),
+                        }
+                    }
+
+                    fn advance(&mut self) -> Result<bool, PersistentMapRejection> {
+                        match self {
+                            Self::Initial(cursor) => cursor.advance().map_err(map_cursor_error),
+                            Self::Resumed(cursor) => {
+                                cursor.advance().map_err(map_snapshot_resume_error)
+                            }
+                        }
+                    }
+
+                    fn checkpoint(&self) -> Option<OtpHamtCursorCheckpoint> {
+                        match self {
+                            Self::Initial(cursor) => cursor.checkpoint(),
+                            Self::Resumed(cursor) => cursor.checkpoint(),
+                        }
+                    }
+                }
+
+                let mut cursor = match checkpoint {
+                    PersistentMapSnapshotCheckpoint::Initial => Cursor::Initial(
+                        match direction {
+                            PersistentMapSnapshotDirection::Forward => self.map.cursor(),
+                            PersistentMapSnapshotDirection::Reverse => self.map.cursor_rev(),
+                        }
+                        .map_err(map_cursor_error)?,
+                    ),
+                    PersistentMapSnapshotCheckpoint::Hamt(checkpoint) => Cursor::Resumed(
+                        self.map
+                            .cursor_from_checkpoint(checkpoint)
+                            .map_err(map_snapshot_resume_error)?,
+                    ),
+                    PersistentMapSnapshotCheckpoint::Complete { expected_len }
+                        if expected_len == end =>
+                    {
+                        return Ok(PersistentMapSnapshotBorrowedSelection::End { end });
+                    }
+                    PersistentMapSnapshotCheckpoint::Flat { .. }
+                    | PersistentMapSnapshotCheckpoint::Complete { .. } => {
+                        return Err(PersistentMapRejection::InvalidHamtInvariant {
+                            message: "HAMT snapshot checkpoint does not match the Store",
+                        });
+                    }
+                };
+                if cursor.current().is_none() {
+                    return if end == 0
+                        && matches!(checkpoint, PersistentMapSnapshotCheckpoint::Initial)
+                    {
+                        Ok(PersistentMapSnapshotBorrowedSelection::End { end })
+                    } else {
+                        Err(PersistentMapRejection::InvalidHamtInvariant {
+                            message: "HAMT snapshot checkpoint has no current entry",
+                        })
+                    };
+                }
+                let current =
+                    cursor
+                        .checkpoint()
+                        .ok_or(PersistentMapRejection::InvalidHamtInvariant {
+                            message: "HAMT snapshot current entry has no checkpoint",
+                        })?;
+                let has_more = cursor.advance()?;
+                let next_checkpoint = if has_more {
+                    PersistentMapSnapshotCheckpoint::Hamt(cursor.checkpoint().ok_or(
+                        PersistentMapRejection::InvalidHamtInvariant {
+                            message: "advanced HAMT snapshot has no checkpoint",
+                        },
+                    )?)
+                } else {
+                    PersistentMapSnapshotCheckpoint::Complete { expected_len: end }
+                };
+                let entry = self
+                    .map
+                    .entry_from_checkpoint(current)
+                    .map_err(map_snapshot_resume_error)?;
+                Ok(PersistentMapSnapshotBorrowedSelection::Selected {
+                    key: entry.key(),
+                    value: entry.value(),
+                    checkpoint: PersistentMapSnapshotCheckpoint::Hamt(current),
+                    next_checkpoint,
+                    has_more,
+                })
+            }
+        }
+    }
+
     pub(super) fn prepare_map_update_query_route(
         &self,
         hash: MapKeyHash64,
@@ -11665,7 +11967,7 @@ impl PersistentMapStore {
         }
     }
 
-    fn new_hamt_dynamic(vm: VmIdentityDomain) -> Self {
+    pub(super) fn new_hamt_dynamic(vm: VmIdentityDomain) -> Self {
         Self::new_with_source(vm, PersistentMapSourceOrder::HamtDynamic)
     }
 

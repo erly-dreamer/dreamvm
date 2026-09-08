@@ -25,13 +25,14 @@ use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_code_server::{CodeServer, LoadResult};
+use dreamvm_code_server::{ActivatedExecutionModule, CodeServer, LoadResult, ModuleGeneration};
 use dreamvm_code_server_cluster::{
     ClusterReload, ClusterReloadAction, ClusterReloadConfig, ClusterReloadMsg, PrepareResult,
     SlotStatus, decode_message, encode_message,
 };
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_loader::ModuleRepr;
+use dreamvm_loader::{LoadedModuleInfo, ModuleRepr};
+use dreamvm_term::VmIdentityDomain;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -56,9 +57,43 @@ const MODULE: &str = "g3_code_change_test";
 /// the staged `ModuleRepr` to IR, then call the two-version swap.
 fn apply_commit(action: &ClusterReloadAction, cs: &mut CodeServer) -> Option<LoadResult> {
     if let ClusterReloadAction::Commit { repr, .. } = action {
+        let module = repr.loaded_info().name;
+        let prior = cs
+            .acquire_current_for_dispatch(&module)
+            .expect("an upgrade retains its current execution authority");
+        let prior_snapshot = cs
+            .callable_generation_snapshot(&module, ModuleGeneration::Current)
+            .expect("the current generation has a callable identity");
         let bif_table = BifTable::new();
         let dream_module = lower_repr(&bif_table, repr).expect("fixture lowers to IR");
-        Some(cs.load_module(Arc::new(dream_module), repr.loaded_info()))
+        let result = publish_portable_batch(cs, Arc::new(dream_module), repr.loaded_info());
+        let current = cs
+            .acquire_current_for_dispatch(&module)
+            .expect("the upgrade publishes current execution authority");
+        let entry = cs
+            .entry(&module)
+            .expect("the upgraded module is registered");
+        assert!(
+            !Arc::ptr_eq(&current, &prior),
+            "the upgrade publishes a distinct activated generation"
+        );
+        assert!(
+            entry
+                .old_module()
+                .is_some_and(|old| std::ptr::eq(old, prior.as_ref())),
+            "the exact prior activated generation moves to the old slot"
+        );
+        let current_snapshot = cs
+            .callable_generation_snapshot(&module, ModuleGeneration::Current)
+            .expect("the new current generation has a callable identity");
+        let old_snapshot = cs
+            .callable_generation_snapshot(&module, ModuleGeneration::Old)
+            .expect("the prior generation retains its callable identity");
+        assert_eq!(old_snapshot.code_server, prior_snapshot.code_server);
+        assert_eq!(old_snapshot.generation, prior_snapshot.generation);
+        assert_eq!(current_snapshot.code_server, old_snapshot.code_server);
+        assert_ne!(current_snapshot.generation, old_snapshot.generation);
+        Some(result)
     } else {
         None
     }
@@ -77,8 +112,8 @@ fn full_2pc_prepare_commit_installs_new_version_on_both_participants() {
     // participant (the constructed second node). Each owns a CodeServer.
     let mut coord = ClusterReload::new("a@h", ClusterReloadConfig::default());
     let mut part_b = ClusterReload::new("b@h", ClusterReloadConfig::default());
-    let mut cs_a = CodeServer::new();
-    let mut cs_b = CodeServer::new();
+    let mut cs_a = code_server();
+    let mut cs_b = code_server();
 
     // Both nodes already run v1 of the module (so commit is an Upgrade, not a
     // fresh Loaded -- the realistic hot-reload case with an old generation).
@@ -151,8 +186,14 @@ fn full_2pc_prepare_commit_installs_new_version_on_both_participants() {
     assert!(part_a.is_idle() && part_b.is_idle());
     for cs in [&cs_a, &cs_b] {
         let entry = cs.entry(&module_atom()).expect("module registered");
-        assert!(entry.curr.is_some(), "new version installed as curr");
-        assert!(entry.old.is_some(), "v1 retained as old after the swap");
+        assert!(
+            entry.current_module().is_some(),
+            "new version installed as current"
+        );
+        assert!(
+            entry.old_module().is_some(),
+            "v1 retained as old after the swap"
+        );
     }
 }
 
@@ -271,7 +312,7 @@ fn commit_after_self_abort_is_ignored() {
         prepare_timeout: Duration::from_millis(10),
     };
     let mut part = ClusterReload::new("b@h", config);
-    let cs = CodeServer::new();
+    let cs = code_server();
 
     part.on_message(
         ClusterReloadMsg::Prepare {
@@ -318,8 +359,8 @@ fn in_flight_process_stays_on_old_generation_across_a_reload() {
 
     let now = Instant::now();
     let mut part = ClusterReload::new("b@h", ClusterReloadConfig::default());
-    let mut cs = CodeServer::new();
-    preload_v1(&mut cs); // v1 is curr
+    let mut cs = code_server();
+    let v1 = preload_v1(&mut cs); // v1 is current
 
     // Model a process that is mid-execution in v1 at reload time. The driver
     // pins it to the OLD generation; BEAM keeps it on old code until it makes a
@@ -354,9 +395,17 @@ fn in_flight_process_stays_on_old_generation_across_a_reload() {
     // old generation can therefore still resolve its code -- it was NOT purged
     // out from under the in-flight process. This is the canary window.
     let entry = cs.entry(&module_atom()).expect("module registered");
-    assert!(entry.curr.is_some(), "v2 is the new current generation");
+    let current = entry
+        .current_module()
+        .expect("v2 is the new current generation");
     assert!(
-        entry.old.is_some(),
+        !std::ptr::eq(current, v1.as_ref()),
+        "the reload publishes a distinct activated current generation"
+    );
+    assert!(
+        entry
+            .old_module()
+            .is_some_and(|old| std::ptr::eq(old, v1.as_ref())),
         "v1 must remain as `old` so a pinned in-flight process keeps running it"
     );
 }
@@ -376,8 +425,8 @@ fn full_rollback_re_promotes_the_prior_generation() {
     let atom_table = Arc::new(AtomTable::default());
     let mut coord = ClusterReload::new("a@h", ClusterReloadConfig::default());
     let mut part = ClusterReload::new("b@h", ClusterReloadConfig::default());
-    let mut cs = CodeServer::new();
-    preload_v1(&mut cs);
+    let mut cs = code_server();
+    let v1_curr = preload_v1(&mut cs);
 
     // --- Forward reload to commit so the node holds curr=v2, old=v1. ---
     let prepare = ClusterReloadMsg::Prepare {
@@ -397,7 +446,9 @@ fn full_rollback_re_promotes_the_prior_generation() {
         SlotStatus::Ready,
     );
     assert_commit_then_code_change(&commit, &mut cs);
-    let v2_curr = cs.lookup_current(&module_atom()).expect("v2 is curr");
+    let v2_curr = cs
+        .acquire_current_for_dispatch(&module_atom())
+        .expect("v2 is current");
 
     // --- Rollback: coordinator submits a reverse 2PC. ---
     let rb_actions = coord
@@ -451,14 +502,19 @@ fn full_rollback_re_promotes_the_prior_generation() {
 
     // curr is v1 again; old is empty.
     let restored = cs
-        .lookup_current(&module_atom())
-        .expect("v1 restored as curr");
+        .acquire_current_for_dispatch(&module_atom())
+        .expect("v1 restored as current");
     assert!(
-        !Arc::ptr_eq(&restored, &v2_curr),
-        "after rollback, curr is no longer v2"
+        Arc::ptr_eq(&restored, &v1_curr),
+        "rollback restores the exact prior activated generation"
     );
     assert!(
-        cs.entry(&module_atom()).unwrap().old.is_none(),
+        !Arc::ptr_eq(&restored, &v2_curr),
+        "after rollback, current is no longer v2"
+    );
+    assert!(
+        cs.entry(&module_atom())
+            .is_some_and(|entry| entry.old_module().is_none()),
         "old slot empty after re-promotion"
     );
 }
@@ -474,12 +530,14 @@ fn rollback_with_no_prior_generation_fails_loud() {
 
     let now = Instant::now();
     let mut part = ClusterReload::new("b@h", ClusterReloadConfig::default());
-    let mut cs = CodeServer::new();
+    let mut cs = code_server();
     preload_v1(&mut cs); // only curr=v1, no old -- nothing to revert to
 
     // The driver computes the slot status from the registry: no `old`, so a
     // rollback's reverse migration is structurally impossible -> Blocked.
-    let old_present = cs.entry(&module_atom()).unwrap().old.is_some();
+    let old_present = cs
+        .entry(&module_atom())
+        .is_some_and(|entry| entry.old_module().is_some());
     let slot = if old_present {
         SlotStatus::Ready
     } else {
@@ -533,14 +591,49 @@ fn module_atom() -> Atom {
     Atom::from_utf8(MODULE.as_bytes()).expect("valid atom")
 }
 
+fn code_server() -> CodeServer {
+    CodeServer::new(VmIdentityDomain::new(), Arc::new(AtomTable::default()))
+}
+
+fn publish_portable_batch(
+    cs: &mut CodeServer,
+    module: Arc<DreamModule>,
+    info: LoadedModuleInfo,
+) -> LoadResult {
+    let tokens = cs
+        .stage_modules_atomically(vec![(module, info, None)])
+        .expect("portable activation batch stages atomically");
+    let (results, receipt) = cs
+        .commit_staged_modules_for_publication(tokens)
+        .expect("portable activation batch publishes atomically");
+    cs.finish_generation_publication(receipt)
+        .expect("published generations seal");
+    results
+        .into_iter()
+        .next()
+        .expect("the one-module batch returns one load result")
+}
+
 /// Preload a stand-in "v1" so commit is an Upgrade (curr=v2, old=v1).
-fn preload_v1(cs: &mut CodeServer) {
+fn preload_v1(cs: &mut CodeServer) -> Arc<ActivatedExecutionModule> {
     let bytecode = candidate_bytecode();
     let repr = dreamvm_loader::parse_beam(&bytecode).expect("fixture parses");
     let bif_table = BifTable::new();
     let dm = lower_repr(&bif_table, &repr).expect("fixture lowers");
-    let r = cs.load_module(Arc::new(dm), repr.loaded_info());
+    let r = publish_portable_batch(cs, Arc::new(dm), repr.loaded_info());
     assert_eq!(r, LoadResult::Loaded, "v1 preloads as a fresh module");
+    assert!(
+        cs.callable_generation_snapshot(&module_atom(), ModuleGeneration::Current)
+            .is_some(),
+        "v1 publication records a current callable generation"
+    );
+    assert!(
+        cs.callable_generation_snapshot(&module_atom(), ModuleGeneration::Old)
+            .is_none(),
+        "a fresh load has no old callable generation"
+    );
+    cs.acquire_current_for_dispatch(&module_atom())
+        .expect("v1 publication grants current execution authority")
 }
 
 /// Round-trip a message through the wire codec to prove it survives the

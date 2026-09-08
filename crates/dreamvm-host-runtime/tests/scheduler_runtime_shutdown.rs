@@ -13,7 +13,9 @@ use dreamvm_host_runtime::{
     SchedulerRuntime, SchedulerRuntimeError, SchedulerRuntimeService, SchedulerRuntimeStartError,
     ShutdownOutcome,
 };
-use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets};
+use dreamvm_ir::{
+    DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage,
+};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::Term;
 
@@ -45,36 +47,47 @@ fn explicit_shutdown_runs_the_kernel_hook_before_joining() {
         .expect("test BIF is registered");
     let mut scheduler = Scheduler::new(atoms, bifs);
 
+    let canonical = ["embedded_shutdown_hook", "run", "record"]
+        .map(|name| name.parse::<erly_symbols::Atom>().expect("canonical atom"));
+    let atom_image = PortableModuleAtomImage::new(canonical.to_vec())
+        .expect("build shutdown-hook portable atom image");
+    let [module_atom, run_atom, record_atom] = &canonical;
+    let module_locus = atom_image.locus_of(module_atom).expect("module locus");
+    let run_locus = atom_image.locus_of(run_atom).expect("run locus");
+    let record_locus = atom_image.locus_of(record_atom).expect("record locus");
     let module_name = scheduler
         .atom_table()
-        .intern("embedded_shutdown_hook")
+        .intern(module_atom.as_str())
         .expect("intern module");
-    let run = scheduler.atom_table().intern("run").expect("intern run");
-    let record = scheduler
+    let run = scheduler
         .atom_table()
-        .intern("record")
-        .expect("intern record");
+        .intern(run_atom.as_str())
+        .expect("intern run");
     let instructions = vec![
         Instruction::Label { n: 1 },
         Instruction::CallExt {
             arity: 0,
-            dest: ExtFunc::new(module_name.clone(), record, 0).with_bif_ref(record_bif),
+            dest: ExtFunc::new(module_locus, record_locus, 0).with_bif_ref(record_bif),
         },
         Instruction::Return,
     ];
     let mut labels = LabelOffsets::new();
     labels.insert(Label(1), 0);
     let module = DreamModule::with_defaults(
-        module_name.clone(),
+        atom_image,
+        module_locus,
         vec![FunctionIr {
-            name: run.clone(),
+            name: run_locus,
             arity: 1,
             entry: Label(1),
         }],
         instructions,
         labels,
     );
-    scheduler.register_module(Arc::new(module));
+    let activated = scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate shutdown hook through the canonical module owner");
+    scheduler.register_module(activated);
 
     scheduler.init_otp_ac_tab_ets();
     let atoms = scheduler.arc_atom_table();

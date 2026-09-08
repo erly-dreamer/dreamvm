@@ -2610,6 +2610,11 @@ impl DreamNode {
     /// the handshake already ran on the task, so this only does the
     /// single-threaded pool bookkeeping. Call after `reattach_acceptor`.
     ///
+    /// # Errors
+    ///
+    /// This method is currently infallible. The result preserves the uniform
+    /// node-coordination error channel used by the detached listener task.
+    ///
     /// Applies the simultaneous-connect tiebreak: in a seeded mesh A-dials-B races
     /// B-dials-A, so both an inbound and an outbound connection to the same peer
     /// can complete at once. Folding deterministically keeps exactly one and

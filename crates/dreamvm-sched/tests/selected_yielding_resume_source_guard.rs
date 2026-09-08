@@ -149,6 +149,68 @@ fn yielding_builds_join_the_complete_category_major_inventory() {
 }
 
 #[test]
+fn selected_map_snapshots_retain_source_free_progress_across_collection() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let kernel = include_str!("../src/process_kernel.rs");
+    let inventory = include_str!("../src/root_inventory.rs");
+    let gc = include_str!("../../dreamvm-gc/src/heap.rs");
+    let maps = include_str!("../../dreamvm-bif-maps/src/snapshot.rs");
+    let install = section(
+        kernel,
+        "fn install_map_snapshot_step(",
+        "fn open_map_snapshot(",
+    );
+    let heap_step = section(
+        gc,
+        "pub fn install_persistent_map_snapshot_step",
+        "/// Install the current GetMapElements value",
+    );
+    let snapshot_visit = section(
+        interp,
+        "fn visit_roots_mut<'roots>(\n        &'roots mut self,",
+        "fn take_continuation(",
+    );
+    let execution_visit = section(
+        interp,
+        "pub fn visit_execution_roots_mut<'roots>(",
+        "pub fn execution_root_counts(",
+    );
+
+    assert!(install.contains("start_or_resume_resident_yielding_map_snapshot"));
+    for reservation in ["Pair", "Binding", "ResidentIdentity", "Schedule"] {
+        assert!(install.contains(&format!("YieldingMapSnapshotReservation::{reservation}")));
+    }
+    assert!(install.contains("prepare_resident_yielding_map_snapshot_semantic_root"));
+    assert!(install.contains("fulfill_yielding_map_snapshot_semantic_root"));
+    assert!(install.contains("finish_resident_yielding_map_snapshot_semantic_root"));
+    assert!(install.contains("cancel_resident_yielding_map_snapshot_semantic_root"));
+    assert!(install.contains("retire_resident_yielding_map_snapshot_duplicate_root"));
+    assert!(install.contains("Progress::Ready { work_charged, .. } => return pending"));
+    assert!(install.contains("entry().base_checkpoint()"));
+    assert!(install.contains("resident_yielding_map_snapshot_semantic_category_ordinal"));
+    assert!(install.contains("PreparedTermBuildPlan::build"));
+    assert!(install.contains("resident_yielding_map_snapshot_result_partition"));
+    assert!(install.contains("drop(retained_zero_roots)"));
+    assert!(install.contains(".publish_committed()"));
+    assert!(heap_step.contains("slot_mut(accumulator_root_ordinal)"));
+    assert!(heap_step.contains("commit.exported_root"));
+    assert!(!heap_step.contains("built_result: ProcessBuiltTerm"));
+
+    assert!(snapshot_visit.contains("postcollection_source_category_ordinal"));
+    assert!(snapshot_visit.contains(".category_ordinal(map)"));
+    assert!(!snapshot_visit.contains("map.resident_parts().1"));
+    assert!(execution_visit.contains("retain_yielding_map_snapshot"));
+    assert!(inventory.contains("fulfill_yielding_map_snapshot_semantic_root"));
+    assert!(inventory.contains("YieldingMapSnapshotPostCollectionAuthority::new"));
+    assert!(inventory.contains("with_yielding_map_snapshots"));
+    assert!(gc.contains("ProcessRegionYieldingMapSnapshotPostCollection"));
+    assert!(gc.contains("snapshot.snapshot_generation"));
+    assert!(gc.contains("core::slice::from_ref(&source)"));
+    assert!(gc.contains("refresh_map_update_candidate_semantics_after_collection"));
+    assert!(maps.contains("YieldingMapSnapshotStep::Pending { reductions }"));
+}
+
+#[test]
 fn selected_crc_lends_each_window_without_copy_scratch() {
     let checksum = include_str!("../../dreamvm-bif-erlang/src/checksum.rs");
     let selected = section(

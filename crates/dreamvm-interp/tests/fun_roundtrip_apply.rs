@@ -148,7 +148,13 @@ fn duplicate_funt_rows_match_otp_across_local_and_wire_execution() {
     let unused = lowered
         .resolve_wire_lambda(91, 0, representation.md5)
         .expect("the unreferenced source row must remain wire-resolvable");
-    assert_eq!(unused.function.atom().as_str(), "module_info");
+    assert_eq!(
+        lowered
+            .atom(unused.function)
+            .expect("wire lambda function locus belongs to the lowered module")
+            .as_str(),
+        "module_info"
+    );
     assert_eq!(unused.fun_label, 16);
     assert_eq!(unused.old_index, 4);
     assert_eq!(unused.old_uniq, 0x1234_5678);

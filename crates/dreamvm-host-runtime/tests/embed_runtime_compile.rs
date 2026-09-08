@@ -455,17 +455,15 @@ fn node_eval_and_compile_match_pinned_otp_terminal_shapes() {
     let oracle_dir = tempfile::tempdir().expect("OTP oracle directory");
     let oracle_source = oracle_dir.path().join("eval_import_diff.erl");
     std::fs::write(&oracle_source, source).expect("write OTP oracle source");
-    let script = format!(
-        "File=\"eval_import_diff.erl\", {{ok,M}}=compile:file(File), \
-         {{module,M}}=code:load_abs(filename:rootname(File)), \
+    let script = "File=\"eval_import_diff.erl\", {ok,M}=compile:file(File), \
+         {module,M}=code:load_abs(filename:rootname(File)), \
          Value=M:add(7,35), \
          try M:boom() of _ -> halt(2) \
-         catch Class:Reason -> io:format(\"~p~n\", [{{Value,Class,Reason}}]) end, \
-         halt()."
-    );
+         catch Class:Reason -> io:format(\"~p~n\", [{Value,Class,Reason}]) end, \
+         halt().";
     let otp_output = Command::new(otp.join("bin/erl"))
         .current_dir(oracle_dir.path())
-        .args(["-noshell", "-eval", &script])
+        .args(["-noshell", "-eval", script])
         .output()
         .expect("run the mise-pinned OTP eval oracle");
     assert!(
@@ -503,7 +501,8 @@ fn node_eval_and_compile_match_pinned_otp_terminal_shapes() {
     };
     assert_eq!(exception.class, ExceptionClass::Error);
     let reason: Atom = exception.reason.decode().expect("decode raised atom");
-    let dream_shape = format!("{{{value},error,{}}}\n", reason.as_str());
+    let reason = reason.as_str();
+    let dream_shape = format!("{{{value},error,{reason}}}\n");
     assert_eq!(dream_shape, otp_shape);
 
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);

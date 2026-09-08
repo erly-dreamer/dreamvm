@@ -15,12 +15,20 @@
 %% Each pair calls the SAME MFA via a direct call and via apply; a green
 %% differential proves apply now routes through the identical dispatch chain.
 %%
-%% OTP 29.0.1 oracle (verified live, `erlc` + `erl -noshell`):
+%% OTP 29.0.5 oracle (verified live, `erlc` + `erl -noshell`):
 %%   direct_iter/0       -> [3,2,1]   apply_iter/0       -> [3,2,1]
 %%   direct_softpurge/0  -> true      apply_softpurge/0  -> true
 %%   direct_purge/0      -> false     apply_purge/0      -> false
 %%   direct_hibernate_badarg/0 -> badarg
 %%   apply_hibernate_badarg/0  -> badarg
+%%   direct_load_nif_badarg/0 -> badarg
+%%   dynamic_load_nif_bad_lib/0 ->
+%%     {error,{bad_lib,"load_nif/2 must be explicitly called from the NIF "
+%%                     "module. It cannot be called through apply/3."}}
+%%   direct_load_nif_missing_class/0 -> {load_failed,string}
+%%
+%% DREAM has no dynamic C NIF loader, but it preserves OTP's result class for
+%% a missing library rather than inventing a runtime-specific reason atom.
 -module(apply_intercept_dispatch_test).
 -export([
     direct_iter/0,
@@ -30,7 +38,10 @@
     direct_purge/0,
     apply_purge/0,
     direct_hibernate_badarg/0,
-    apply_hibernate_badarg/0
+    apply_hibernate_badarg/0,
+    direct_load_nif_badarg/0,
+    dynamic_load_nif_bad_lib/0,
+    direct_load_nif_missing_class/0
 ]).
 
 map() -> #{1 => 10, 2 => 20, 3 => 30}.
@@ -82,4 +93,33 @@ apply_hibernate_badarg() ->
         no_raise
     catch
         error:badarg -> badarg
+    end.
+
+%% `load_nif/2` is an instruction at a direct call site, but its ordinary BIF
+%% stub rejects dynamic apply before inspecting either argument. These two
+%% stable results therefore pin both routing classes without loading a library.
+direct_load_nif_badarg() ->
+    try
+        erlang:load_nif(not_a_path, no_info),
+        no_raise
+    catch
+        error:badarg -> badarg
+    end.
+
+dynamic_load_nif_bad_lib() ->
+    dynamic_apply(erlang, load_nif, [not_a_path, no_info]).
+
+%% Keep M/F/Args in argument registers so the compiler cannot turn the oracle
+%% back into the direct load_nif instruction it is meant to distinguish.
+dynamic_apply(Module, Function, Args) ->
+    apply(Module, Function, Args).
+
+%% A missing shared object has host-specific detail text. Normalize only that
+%% text to its wire family while retaining the exact reason atom. OTP reports
+%% `{load_failed,string}`; DREAM preserves the same reason and detail family.
+direct_load_nif_missing_class() ->
+    case erlang:load_nif("dreamvm_missing_nif", no_info) of
+        {error, {Reason, Detail}} when is_list(Detail) -> {Reason, string};
+        {error, {Reason, Detail}} -> {Reason, Detail};
+        Other -> Other
     end.

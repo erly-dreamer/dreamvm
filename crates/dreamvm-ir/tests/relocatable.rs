@@ -219,8 +219,8 @@ fn every_instruction_variant(image: &PortableModuleAtomImage) -> Vec<Instruction
     vec![
         Instruction::Label { n: 1 },
         Instruction::FuncInfo {
-            module: module.clone(),
-            function: function.clone(),
+            module,
+            function,
             arity: 0,
         },
         Instruction::Line { index: 1 },
@@ -467,8 +467,8 @@ fn every_instruction_variant(image: &PortableModuleAtomImage) -> Vec<Instruction
             reason: lit(),
         },
         Instruction::MakeFun3(Box::new(MakeFun3Args {
-            module: module.clone(),
-            function: function.clone(),
+            module,
+            function,
             arity: 0,
             fun_label: 1,
             num_free: 1,

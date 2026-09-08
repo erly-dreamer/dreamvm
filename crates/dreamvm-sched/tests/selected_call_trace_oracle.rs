@@ -1,5 +1,3 @@
-#![cfg(feature = "term-heap-kernel-migration")]
-
 //! Selected call-trace producer-to-consumer differential.
 //!
 //! The committed OTP 29.0.5 fixtures compile nonempty local match programs,
@@ -7,6 +5,8 @@
 //! first observable action. Local, tail, fun, higher-order, apply, external
 //! BEAM, static BIF, and process-intercept entries must all publish their call
 //! event before the body under the exact activated execution owner.
+
+#![cfg(feature = "term-heap-kernel-migration")]
 
 use std::process::Command;
 use std::sync::Arc;

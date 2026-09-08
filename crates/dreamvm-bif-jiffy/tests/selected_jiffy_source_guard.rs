@@ -111,6 +111,31 @@ fn selected_jiffy_owns_retry_drop_and_late_terminal_conservation() {
 }
 
 #[test]
+fn selected_map_encode_uses_the_ordered_source_free_snapshot() {
+    let root = workspace_root();
+    let selected = read(root.join("crates/dreamvm-bif-jiffy/src/selected.rs"));
+    let interpreter = read(root.join("crates/dreamvm-interp/src/lib.rs"));
+    let map_drain = selected
+        .split("} => match context.advance_map_snapshot(snapshot, accumulator)? {")
+        .nth(1)
+        .and_then(|tail| tail.split("EncodeTask::Iodata").next())
+        .expect("selected map drain remains a distinct encoder task");
+    let dynamic_snapshot = interpreter
+        .split("fn open(\n        &mut self,\n        map: dreamvm_error::YieldingRootId,")
+        .nth(1)
+        .and_then(|tail| tail.split("fn retire(").next())
+        .expect("dynamic resident snapshot admission remains present");
+
+    assert!(selected.contains("YieldingMapSnapshotDirection::Reverse"));
+    assert!(selected.contains("YieldingMapSnapshotRole::Association"));
+    assert!(map_drain.contains("YieldingMapSnapshotStep::Pending { reductions }"));
+    assert!(map_drain.contains("self.tasks.push(EncodeTask::MapDrain"));
+    assert!(map_drain.contains("YieldingBifStep::Yielded"));
+    assert!(dynamic_snapshot.contains("PreparedResidentMapSnapshotOrder::ExactKey"));
+    assert!(selected.contains("fn selected_map_encode_yields_for_source_free_snapshot_progress()"));
+}
+
+#[test]
 fn selected_feature_replaces_the_legacy_registry_without_a_second_provider() {
     let root = workspace_root();
     let provider_manifest = read(root.join("crates/dreamvm-bif-jiffy/Cargo.toml"));
@@ -122,7 +147,7 @@ fn selected_feature_replaces_the_legacy_registry_without_a_second_provider() {
     assert!(provider_manifest.contains(
         "dreamvm-test-harness = { path = \"../dreamvm-test-harness\", default-features = false }"
     ));
-    assert!(facade_manifest.contains("\"dep:dreamvm-bif-jiffy\""));
+    assert!(facade_manifest.contains("dreamvm-bif-jiffy = { path = \"../dreamvm-bif-jiffy\" }"));
     assert!(facade_manifest.contains("\"dreamvm-bif-jiffy/term-heap-kernel-migration\""));
     assert!(provider.contains(
         "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\npub static BIF_REGISTRY"

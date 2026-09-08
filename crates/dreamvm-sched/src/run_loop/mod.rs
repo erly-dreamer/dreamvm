@@ -45,6 +45,7 @@ use dreamvm_resources::{async_bif, native_message_inbox, resource_registry, sock
 use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{BuiltTerm, OwnedTerm, PreparedTermBuildPlan, RegionSetTermBuildRejection};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_trace::flags::{TRACE_SCHED, TRACE_SCHED_EXIT};
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -58,9 +59,10 @@ use crate::task::PendingResidentMaterialization;
 use crate::{DirectSpawnError, EntryPoint, RunResult, Scheduler, Task};
 use helpers::{
     atom_undefined_from_table, build_busy_port_monitor_msg, build_long_schedule_msg,
-    check_long_msgq, emit_gc_monitor_messages, max_heap_size_do_kill, maybe_emit_exit_trace,
-    mfa_term_at_ip, sched_trace_hook,
+    check_long_msgq, emit_gc_monitor_messages, max_heap_size_do_kill, mfa_term_at_ip,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use helpers::{maybe_emit_exit_trace, sched_trace_hook};
 use module_load::{AutoloadFailure, AutoloadRequest};
 
 /// Slot budget for an armed `init:stop` halt drain (see
@@ -70,6 +72,7 @@ use module_load::{AutoloadFailure, AutoloadRequest};
 /// parks. 100k slots keeps that worst case sub-second-ish in debug builds
 /// while leaving generous room for a deep io fan-out.
 const HALT_DRAIN_SLOT_BUDGET: u32 = 100_000;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 const SCHED_TRACE_FLAGS: u32 = TRACE_SCHED | TRACE_SCHED_EXIT;
 
 /// One slot's observation that process cleanup may release a shared `+P`
@@ -92,19 +95,14 @@ fn fan_out_process_capacity_epoch(
         if notified >= current {
             return;
         }
-        match notified_epoch.compare_exchange_weak(
-            notified,
-            current,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                for notify in notifies {
-                    notify.notify_one();
-                }
-                return;
+        if notified_epoch
+            .compare_exchange_weak(notified, current, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            for notify in notifies {
+                notify.notify_one();
             }
-            Err(_) => {}
+            return;
         }
     }
 }
@@ -122,6 +120,7 @@ impl Drop for ProcessCapacityReleaseWakeGuard {
 #[cfg(feature = "term-heap-kernel-migration")]
 enum PendingResidentMaterializationAttempt {
     Installed,
+    RustlerNifComplete,
     NativeFiber(crate::task::PendingNativeFiberSendSuccess),
     FiberEval(crate::task::PreparedResidentFiberEval),
     FiberResolver(crate::task::PreparedResidentFiberResolver),
@@ -419,6 +418,14 @@ struct RunningGcSnapshot {
     /// `reclaimed_now`. Captured with the rest of the trace state before the
     /// exact Task and Process root projection.
     gc_info: dreamvm_process::GcInfoSnapshot,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    max_heap_size: Option<usize>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    max_heap_size_kill: bool,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    max_heap_size_error_logger: bool,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    mailbox_root_words: usize,
 }
 
 /// Clears the snapshot collector's process-local heap-cap state at slot exit.
@@ -446,6 +453,14 @@ impl Default for RunningGcSnapshot {
             trace_flags: 0,
             tracer: None,
             gc_info: dreamvm_process::GcInfoSnapshot::default(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            max_heap_size: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            max_heap_size_kill: false,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            max_heap_size_error_logger: false,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            mailbox_root_words: 0,
         }
     }
 }
@@ -926,24 +941,22 @@ impl BeamSlotDriver<'_> {
         let stats = {
             let mut retained_zero_roots = None;
             let commit = active
-                .with_hibernate_root_inventory(
-                    task,
-                    continuation,
-                    plan,
-                    |term_lease, inventory| {
-                        heap_scope.collect_with_region_root_inventory(
-                            term_lease,
-                            dreamvm_term::RegionSetCollectionKind::Hibernate,
-                            |admission| {
-                                let inventory = inventory.admit(admission)?;
-                                let (roots, zero_roots) =
-                                    inventory.into_process_region_install_parts();
-                                retained_zero_roots = Some(zero_roots);
-                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-                            },
-                        )
-                    },
-                )
+                .with_hibernate_root_inventory(task, continuation, plan, |term_lease, inventory| {
+                    heap_scope.collect_with_region_root_inventory(
+                        term_lease,
+                        dreamvm_term::RegionSetCollectionKind::Hibernate,
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, zero_roots, post_collection) =
+                                inventory.into_process_region_collection_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                roots,
+                                post_collection,
+                            ))
+                        },
+                    )
+                })
                 .expect("an active interpreter task has no native execution owner")
                 .expect("the exact hibernate inventory must collect");
             drop(retained_zero_roots);
@@ -1108,6 +1121,7 @@ impl BeamSlotDriver<'_> {
         woke_beam
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn profile_scheduler_busy_edge(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
@@ -1367,6 +1381,7 @@ impl BeamSlotDriver<'_> {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn emit_exit_trace(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
@@ -1624,6 +1639,7 @@ impl Scheduler {
     /// profiler), so an enable/disable cycle mid-active cannot strand a phantom
     /// count: the decrement always pairs with the earlier increment. When no
     /// profiler is attached `emit_scheduler` self-suppresses the message.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn profile_scheduler_idle_edge(
         kernel: &mut crate::process_kernel::ProcessKernel,
         env: &crate::Environment,
@@ -1672,6 +1688,7 @@ impl Scheduler {
     /// Scheduler-activity messages are unaffected: OTP enqueues those with
     /// `from = NIL` (`erl_trace.c:1990`), which never equals a pid receiver, so
     /// they are never self-dropped.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn is_system_profiler(pid: &DreamPid, vm: &dreamvm_bif_erlang::VmRegistries) -> bool {
         dreamvm_bif_erlang::trace::system_profile_target_on(vm)
             .is_some_and(|(profiler, _)| &profiler == pid)
@@ -2008,6 +2025,11 @@ impl Scheduler {
     /// callers that already possess the published activated generation.
     /// Portable `DreamModule` activation remains confined to the direct
     /// embedder bridge.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DirectSpawnError`] before publication when entry resolution
+    /// or an exact process-capacity reservation fails.
     pub fn try_spawn_activated_module(
         &mut self,
         module: Arc<ActivatedExecutionModule>,
@@ -2088,6 +2110,10 @@ impl Scheduler {
     /// New fallible callers should use [`Self::try_spawn_activated_module`].
     /// This bridge exists for direct runtime and test drivers whose entry and
     /// capacity are fixed by their enclosing harness.
+    ///
+    /// # Panics
+    ///
+    /// Panics when direct entry resolution or capacity preparation fails.
     pub fn spawn_activated_module(
         &mut self,
         module: Arc<ActivatedExecutionModule>,
@@ -2180,7 +2206,10 @@ impl Scheduler {
             Ok(reserved) => reserved,
             Err(error) => {
                 let retired = dreamvm_fiber::take_pending_fiber(token);
-                debug_assert!(retired.is_some(), "rejected startup retains its deposited fiber");
+                debug_assert!(
+                    retired.is_some(),
+                    "rejected startup retains its deposited fiber"
+                );
                 panic!("fiber direct admission retains scheduler capacity: {error:?}");
             }
         };
@@ -2189,7 +2218,10 @@ impl Scheduler {
             Ok(pid) => pid,
             Err(error) => {
                 let retired = dreamvm_fiber::take_pending_fiber(token);
-                debug_assert!(retired.is_some(), "failed publication retains its deposited fiber");
+                debug_assert!(
+                    retired.is_some(),
+                    "failed publication retains its deposited fiber"
+                );
                 panic!("fiber direct admission publishes its retained seat: {error:?}");
             }
         }
@@ -2212,18 +2244,20 @@ impl Scheduler {
             });
         }
         let portable = module.module();
-        let module_name = module.atom(portable.name).cloned().ok_or_else(|| {
-            DirectSpawnError::ForeignModule {
-                module: portable.module_name().clone(),
-            }
-        })?;
-        let entry_ip = portable.resolve_function(function.atom(), ARITY).ok_or_else(|| {
-            DirectSpawnError::UndefinedFunction {
+        let module_name =
+            module
+                .atom(portable.name)
+                .cloned()
+                .ok_or_else(|| DirectSpawnError::ForeignModule {
+                    module: portable.module_name().clone(),
+                })?;
+        let entry_ip = portable
+            .resolve_function(function.atom(), ARITY)
+            .ok_or_else(|| DirectSpawnError::UndefinedFunction {
                 module: module_name,
                 function: function.clone(),
                 arity: ARITY,
-            }
-        })?;
+            })?;
 
         let identity_domain = kernel.state().identity_domain().clone();
         let admission_home = kernel.state().cross_sched_home();
@@ -2396,7 +2430,8 @@ impl Scheduler {
         let module_idx = AtomIndex::pack(module.clone(), 0, 0);
         let function_idx = AtomIndex::pack(function.clone(), 0, 0);
         let activated = if let Some((module, _entry_ip)) =
-            self.env.native_entry(module_idx.atom(), function_idx.atom(), arity)
+            self.env
+                .native_entry(module_idx.atom(), function_idx.atom(), arity)
         {
             module
         } else {
@@ -2449,14 +2484,12 @@ impl Scheduler {
         let mut process = match self.kernel.reserve_direct_process(SpawnOpts::default()) {
             Ok(process) => process,
             Err(_) => {
-                return SelectedFiberEvalAdmission::Retry(
-                    crate::task::PreparedResidentFiberEval {
-                        module,
-                        function,
-                        deadline_ms,
-                        arguments,
-                    },
-                );
+                return SelectedFiberEvalAdmission::Retry(crate::task::PreparedResidentFiberEval {
+                    module,
+                    function,
+                    deadline_ms,
+                    arguments,
+                });
             }
         };
         let pid = process.pid().clone();
@@ -2499,17 +2532,16 @@ impl Scheduler {
                             &mut arguments,
                             |atom| atom_table.intern(atom.as_str()),
                             outputs,
-                            |admission| {
-                                Ok::<_, core::convert::Infallible>(roots.admit(admission))
-                            },
+                            |admission| Ok::<_, core::convert::Infallible>(roots.admit(admission)),
                         )
                     })
                     .expect("a validated BEAM arity fits the resident X bank")
             });
             let installer = match prepared {
                 Ok(Ok(installer)) => installer,
-                Ok(Err(ImportFailure::Inventory(_)
-                | ImportFailure::RootScratchAllocationFailure)) => {
+                Ok(Err(
+                    ImportFailure::Inventory(_) | ImportFailure::RootScratchAllocationFailure,
+                )) => {
                     return SelectedFiberEvalAdmission::Retry(
                         crate::task::PreparedResidentFiberEval {
                             module,
@@ -2567,7 +2599,8 @@ impl Scheduler {
         let module_idx = AtomIndex::pack(module.clone(), 0, 0);
         let function_idx = AtomIndex::pack(function, 0, 0);
         let activated = if let Some((module, _entry_ip)) =
-            self.env.native_entry(module_idx.atom(), function_idx.atom(), 1)
+            self.env
+                .native_entry(module_idx.atom(), function_idx.atom(), 1)
         {
             module
         } else {
@@ -2589,10 +2622,7 @@ impl Scheduler {
             drop((name, operation));
             return SelectedFiberResolverAdmission::Fatal;
         }
-        let Some(entry_ip) = activated
-            .module()
-            .resolve_function(function_idx.atom(), 1)
-        else {
+        let Some(entry_ip) = activated.module().resolve_function(function_idx.atom(), 1) else {
             drop(name);
             return SelectedFiberResolverAdmission::Unavailable(operation);
         };
@@ -2721,6 +2751,7 @@ impl Scheduler {
     /// installed, missing the association. Install this scheduler's VM for the
     /// emit so `route_trace_event` sees the right side maps, then restore the
     /// off-slot `None`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn emit_exit_trace(&mut self, pid: &DreamPid, reason: Term) {
         // Restore what was installed rather than clearing: `run_entry` holds an
         // outer installation for the whole entry run, and an unconditional
@@ -2820,6 +2851,7 @@ impl Scheduler {
             self.drive_runnable_on_load_terminal_effect();
             return None;
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         Self::profile_scheduler_idle_edge(
             &mut self.kernel,
             &self.env,
@@ -3588,6 +3620,7 @@ impl Scheduler {
             //
             // If the slot-boundary shape moves, keep these two emit points at
             // the true schedule-in and schedule-out edges.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             let sched_hook = if task.interp.trace_flags & SCHED_TRACE_FLAGS != 0 {
                 active_kernel.with_resident_ops(|residents| {
                     sched_trace_hook(residents, &erl_pid, &task.module, task.interp.ip)
@@ -3595,6 +3628,7 @@ impl Scheduler {
             } else {
                 None
             };
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             if let Some((tracer, exiting, mfa)) = sched_hook {
                 let what = if exiting { "in_exiting" } else { "in" };
                 active_kernel.with_resident_ops(|residents| {
@@ -3629,6 +3663,7 @@ impl Scheduler {
             // (mirroring OTP, where the state is tracked and only the message is
             // dropped at delivery), so the paired schedule-OUT `inactive` is likewise
             // suppressed for the profiler and never leaks a self-message.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             if dreamvm_bif_erlang::system_profile::runnable_procs_active(
                 &slot.env.vm_registries,
             )
@@ -3657,6 +3692,7 @@ impl Scheduler {
             // (OTP `sched_active`, `erl_process.c:2946`) -- a scheduler running many
             // back-to-back slots stays active and emits nothing until it next parks.
             // The paired `inactive` fires at the Drained park above.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             slot.profile_scheduler_busy_edge(&mut active_kernel);
 
             // Install the running process's young cons Region as this scheduler
@@ -3733,7 +3769,17 @@ impl Scheduler {
             let mut owned_return_value = None;
             #[cfg(feature = "term-heap-kernel-migration")]
             let mut lexical_semantic_read_used = false;
+            #[cfg(feature = "term-heap-kernel-migration")]
             let mut selected_native_fiber_wait = false;
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            let selected_native_fiber_wait = false;
+            #[cfg_attr(
+                not(feature = "term-heap-kernel-migration"),
+                expect(
+                    clippy::never_loop,
+                    reason = "only selected resident settlements retry within the same slot"
+                )
+            )]
             let (
                 result,
                 mut wakeups,
@@ -3900,6 +3946,76 @@ impl Scheduler {
                                         InterpError::ProcessDictionarySettlementFailed(failure),
                                     )
                                 }
+                            }
+                        }
+                        PendingResidentMaterialization::PersistentTerm(request) => {
+                            match active_kernel.install_running_persistent_term_settlement(
+                                task,
+                                &mut heap_scope,
+                                request,
+                            ) {
+                                RunningResidentMaterialization::Installed => {
+                                    PendingResidentMaterializationAttempt::Installed
+                                }
+                                RunningResidentMaterialization::Retry(request) => {
+                                    PendingResidentMaterializationAttempt::Retry(
+                                        PendingResidentMaterialization::PersistentTerm(request),
+                                    )
+                                }
+                                RunningResidentMaterialization::Fatal(failure) => {
+                                    PendingResidentMaterializationAttempt::Fatal(
+                                        InterpError::PersistentTermSettlementFailed(failure),
+                                    )
+                                }
+                            }
+                        }
+                        PendingResidentMaterialization::Ets(request) => {
+                            match active_kernel.install_running_ets_settlement(
+                                task,
+                                &mut heap_scope,
+                                request,
+                            ) {
+                                RunningResidentMaterialization::Installed => {
+                                    PendingResidentMaterializationAttempt::Installed
+                                }
+                                RunningResidentMaterialization::Retry(request) => {
+                                    PendingResidentMaterializationAttempt::Retry(
+                                        PendingResidentMaterialization::Ets(request),
+                                    )
+                                }
+                                RunningResidentMaterialization::Fatal(failure) => {
+                                    PendingResidentMaterializationAttempt::Fatal(
+                                        InterpError::EtsSettlementFailed(failure),
+                                    )
+                                }
+                            }
+                        }
+                        PendingResidentMaterialization::NifInit(request) => {
+                            match active_kernel.settle_running_resident_nif_init(
+                                task,
+                                &mut heap_scope,
+                                &slot.env.code_server,
+                                request,
+                            ) {
+                                crate::process_kernel::RunningResidentNifInitSettlement::Installed => {
+                                    PendingResidentMaterializationAttempt::Installed
+                                }
+                                crate::process_kernel::RunningResidentNifInitSettlement::Retry {
+                                    request,
+                                    allocation_retry: _,
+                                } => PendingResidentMaterializationAttempt::Retry(
+                                    PendingResidentMaterialization::NifInit(request),
+                                ),
+                                crate::process_kernel::RunningResidentNifInitSettlement::Send(
+                                    pending,
+                                ) => PendingResidentMaterializationAttempt::Retry(
+                                    PendingResidentMaterialization::Send(pending),
+                                ),
+                                crate::process_kernel::RunningResidentNifInitSettlement::Fatal(
+                                    failure,
+                                ) => PendingResidentMaterializationAttempt::Fatal(
+                                    InterpError::ResidentNifInitSettlementFailed(failure),
+                                ),
                             }
                         }
                         PendingResidentMaterialization::SelectVal(request) => {
@@ -4162,6 +4278,9 @@ impl Scheduler {
                             ) {
                                 crate::process_kernel::RunningResidentSendSettlement::Installed(
                                     crate::task::PendingResidentSendOutcome::BeamContinue,
+                                )
+                                | crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                    crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
                                 ) => PendingResidentMaterializationAttempt::Installed,
                                 crate::process_kernel::RunningResidentSendSettlement::Installed(
                                     crate::task::PendingResidentSendOutcome::NativeFiber(outcome),
@@ -4170,6 +4289,16 @@ impl Scheduler {
                                     crate::task::PendingResidentSendOutcome::RustHostComplete,
                                 ) => unreachable!(
                                     "a running Task terminal cannot complete a RustHost send"
+                                ),
+                                crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                    crate::task::PendingResidentSendOutcome::RustlerNifComplete,
+                                ) => PendingResidentMaterializationAttempt::RustlerNifComplete,
+                                crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                    crate::task::PendingResidentSendOutcome::NifInitContinue(
+                                        request,
+                                    ),
+                                ) => PendingResidentMaterializationAttempt::Retry(
+                                    PendingResidentMaterialization::NifInit(request),
                                 ),
                                 crate::process_kernel::RunningResidentSendSettlement::Installed(
                                     crate::task::PendingResidentSendOutcome::InetControl(
@@ -4391,6 +4520,15 @@ impl Scheduler {
                     }
                     match attempt {
                         PendingResidentMaterializationAttempt::Installed => continue,
+                        PendingResidentMaterializationAttempt::RustlerNifComplete => {
+                            debug_assert!(active_kernel.process().pending_trap.is_some());
+                            active_kernel.process_mut().status = ProcessStatus::TrapWaiting;
+                            active_kernel.with_resident_ops(&mut heap_scope, |residents| {
+                                residents.publish_pending_trap(&erl_pid);
+                            });
+                            selected_native_fiber_wait = true;
+                            finish_slot!(RunResult::Waiting(erl_pid));
+                        }
                         PendingResidentMaterializationAttempt::FiberEval(request) => {
                             post_effect = PostBeamSlotEffect::FiberEvalStart {
                                 fiber: erl_pid.clone(),
@@ -4741,6 +4879,8 @@ impl Scheduler {
                     maps_ho_bif_table: Some(&slot.env.bifs.maps_ho_bif_table),
                     ets_bif_table: Some(&slot.env.bifs.ets_bif_table),
                     ets_registry: Some(Arc::clone(&slot.env.ets_registry)),
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    resident_ets_registry: Some(Arc::clone(&slot.env.resident_ets_registry)),
                     ets_ho_bif_table: Some(&slot.env.bifs.ets_ho_bif_table),
                     ssl_ho_bif_table: Some(&slot.env.bifs.ssl_ho_bif_table),
                     // Dispatch snapshot for this slot. Refreshed from the module
@@ -4895,6 +5035,7 @@ impl Scheduler {
                     &iteration_result,
                     Err(InterpError::LexicalSemanticWorkspaceRequested { .. })
                         | Err(InterpError::LexicalSemanticService { .. })
+                        | Err(InterpError::MapUpdateSettlementRequested { .. })
                         | Err(InterpError::SelectedTraceSemanticService { .. })
                 ) && !task.has_active_lexical_semantic_workspace()
                 {
@@ -4908,6 +5049,7 @@ impl Scheduler {
                             | Err(InterpError::ResidentReceiveFailed(_))
                             | Err(InterpError::LexicalSemanticWorkspaceRequested { .. })
                             | Err(InterpError::LexicalSemanticService { .. })
+                            | Err(InterpError::MapUpdateSettlementRequested { .. })
                             | Err(InterpError::SelectedTraceSemanticService { .. })
                     )
                 {
@@ -4986,6 +5128,7 @@ impl Scheduler {
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
                         }
+                        let _ = task.interp.abort_active_map_update_semantic_failure();
                         task.finish_lexical_semantic_instruction();
                         let _ = active_kernel.complete_lexical_semantic_service();
                         active_kernel.install_running_resident_transaction_failure(
@@ -5118,6 +5261,67 @@ impl Scheduler {
                             ) => {
                                 break (
                                     Err(InterpError::GetMapElementsSettlementFailed(failure)),
+                                    std::mem::take(slot.wakeups_scratch),
+                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
+                        }
+                    }
+                    Err(InterpError::MapUpdateSettlementRequested { request }) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        match active_kernel.settle_running_map_update(
+                            task,
+                            &mut heap_scope,
+                            request,
+                        ) {
+                            crate::process_kernel::RunningMapUpdateSettlement::Continue => {
+                                continue;
+                            }
+                            crate::process_kernel::RunningMapUpdateSettlement::Completed => {
+                                task.finish_lexical_semantic_instruction();
+                                let _ = active_kernel.complete_lexical_semantic_service();
+                                continue;
+                            }
+                            crate::process_kernel::RunningMapUpdateSettlement::Retry {
+                                allocation_retry,
+                            } => {
+                                let attempt = if allocation_retry {
+                                    active_kernel
+                                        .lexical_semantic_service_attempt()
+                                        .unwrap_or(0)
+                                        .saturating_add(1)
+                                        .max(1)
+                                } else {
+                                    0
+                                };
+                                active_kernel.process_mut().status = ProcessStatus::Waiting;
+                                selected_lexical_semantic_retry
+                                    .replace(Some((erl_pid.clone(), attempt)));
+                                finish_slot!(RunResult::Waiting(erl_pid));
+                            }
+                            crate::process_kernel::RunningMapUpdateSettlement::ExceptionFatal(
+                                _failure,
+                            ) => {
+                                task.finish_lexical_semantic_instruction();
+                                let _ = active_kernel.complete_lexical_semantic_service();
+                                active_kernel.install_running_resident_transaction_failure(
+                                    task,
+                                    &mut heap_scope,
+                                );
+                                continue;
+                            }
+                            crate::process_kernel::RunningMapUpdateSettlement::Fatal(failure) => {
+                                task.finish_lexical_semantic_instruction();
+                                let _ = active_kernel.complete_lexical_semantic_service();
+                                break (
+                                    Err(InterpError::MapUpdateSettlementFailed(failure)),
                                     std::mem::take(slot.wakeups_scratch),
                                     std::mem::take(slot.signal_wakeups_scratch),
                                     std::mem::take(slot.deleted_modules_scratch),
@@ -5372,6 +5576,141 @@ impl Scheduler {
                             }
                         }
                     }
+                    Err(InterpError::PersistentTermSettlementRequested { request }) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        match active_kernel.install_running_persistent_term_settlement(
+                            task,
+                            &mut heap_scope,
+                            request,
+                        ) {
+                            RunningResidentMaterialization::Installed => continue,
+                            RunningResidentMaterialization::Retry(request) => {
+                                task.pending_resident_materialization = Some(
+                                    PendingResidentMaterialization::PersistentTerm(request),
+                                );
+                                break (
+                                    Err(InterpError::Yielded {
+                                        resume_ip: task.interp.ip,
+                                    }),
+                                    std::mem::take(slot.wakeups_scratch),
+                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
+                            RunningResidentMaterialization::Fatal(failure) => {
+                                break (
+                                    Err(InterpError::PersistentTermSettlementFailed(failure)),
+                                    std::mem::take(slot.wakeups_scratch),
+                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
+                        }
+                    }
+                    Err(InterpError::EtsSettlementRequested { request }) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        match active_kernel.install_running_ets_settlement(
+                            task,
+                            &mut heap_scope,
+                            request,
+                        ) {
+                            RunningResidentMaterialization::Installed => continue,
+                            RunningResidentMaterialization::Retry(request) => {
+                                task.pending_resident_materialization =
+                                    Some(PendingResidentMaterialization::Ets(request));
+                                break (
+                                    Err(InterpError::Yielded {
+                                        resume_ip: task.interp.ip,
+                                    }),
+                                    std::mem::take(slot.wakeups_scratch),
+                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
+                            RunningResidentMaterialization::Fatal(failure) => {
+                                break (
+                                    Err(InterpError::EtsSettlementFailed(failure)),
+                                    std::mem::take(slot.wakeups_scratch),
+                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
+                        }
+                    }
+                    Err(InterpError::ResidentNifInitSettlementRequested { request }) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        match active_kernel.settle_running_resident_nif_init(
+                            task,
+                            &mut heap_scope,
+                            &slot.env.code_server,
+                            request,
+                        ) {
+                            crate::process_kernel::RunningResidentNifInitSettlement::Installed => {
+                                continue;
+                            }
+                            crate::process_kernel::RunningResidentNifInitSettlement::Retry {
+                                request,
+                                allocation_retry: _,
+                            } => {
+                                task.pending_resident_materialization =
+                                    Some(PendingResidentMaterialization::NifInit(request));
+                                break (
+                                    Err(InterpError::Yielded {
+                                        resume_ip: task.interp.ip,
+                                    }),
+                                    std::mem::take(slot.wakeups_scratch),
+                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
+                            crate::process_kernel::RunningResidentNifInitSettlement::Send(
+                                pending,
+                            ) => {
+                                task.pending_resident_materialization =
+                                    Some(PendingResidentMaterialization::Send(pending));
+                                break (
+                                    Err(InterpError::Yielded {
+                                        resume_ip: task.interp.ip,
+                                    }),
+                                    std::mem::take(slot.wakeups_scratch),
+                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
+                            crate::process_kernel::RunningResidentNifInitSettlement::Fatal(
+                                failure,
+                            ) => {
+                                break (
+                                    Err(InterpError::ResidentNifInitSettlementFailed(failure)),
+                                    std::mem::take(slot.wakeups_scratch),
+                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
+                        }
+                    }
                     Err(InterpError::SelectValMaterializationRequested { request }) => {
                         *slot.wakeups_scratch = iteration_wakeups;
                         *slot.signal_wakeups_scratch = iteration_signal_wakeups;
@@ -5574,11 +5913,22 @@ impl Scheduler {
                                 crate::task::PendingResidentSendOutcome::BeamContinue,
                             ) => continue,
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
+                            ) => unreachable!(
+                                "a BEAM send request cannot settle a runtime debugger send"
+                            ),
+                            crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::NativeFiber(_),
                             ) => unreachable!("a BEAM send request cannot settle a native fiber"),
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::RustHostComplete,
                             ) => unreachable!("a BEAM send request cannot settle a RustHost reply"),
+                            crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                crate::task::PendingResidentSendOutcome::RustlerNifComplete,
+                            ) => unreachable!("a BEAM send request cannot settle a Rustler NIF"),
+                            crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                crate::task::PendingResidentSendOutcome::NifInitContinue(_),
+                            ) => unreachable!("a BEAM send request cannot settle NIF init"),
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::InetControl(_),
                             ) => unreachable!(
@@ -5602,6 +5952,77 @@ impl Scheduler {
                             crate::process_kernel::RunningResidentSendSettlement::Fatal(
                                 failure,
                             ) => {
+                                break (
+                                    Err(InterpError::SelectedSendFailed(failure)),
+                                    std::mem::take(slot.wakeups_scratch),
+                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
+                        }
+                    }
+                    Err(InterpError::RuntimeDebuggerSendRequested { request }) => {
+                        *slot.wakeups_scratch = iteration_wakeups;
+                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        let pending =
+                            crate::task::PendingResidentSend::RuntimeDebuggerUnprepared { request };
+                        match active_kernel.settle_running_selected_send(
+                            task,
+                            &mut heap_scope,
+                            pending,
+                        ) {
+                            crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
+                            ) => continue,
+                            crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                crate::task::PendingResidentSendOutcome::BeamContinue,
+                            ) => unreachable!(
+                                "a runtime debugger send cannot settle a BEAM send"
+                            ),
+                            crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                crate::task::PendingResidentSendOutcome::NativeFiber(_),
+                            ) => unreachable!(
+                                "a runtime debugger send cannot settle a native fiber"
+                            ),
+                            crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                crate::task::PendingResidentSendOutcome::RustHostComplete,
+                            ) => unreachable!(
+                                "a runtime debugger send cannot settle a RustHost reply"
+                            ),
+                            crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                crate::task::PendingResidentSendOutcome::RustlerNifComplete,
+                            ) => unreachable!(
+                                "a runtime debugger send cannot settle a Rustler NIF"
+                            ),
+                            crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                crate::task::PendingResidentSendOutcome::NifInitContinue(_),
+                            ) => unreachable!(
+                                "a runtime debugger send cannot settle NIF init"
+                            ),
+                            crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                crate::task::PendingResidentSendOutcome::InetControl(_),
+                            ) => unreachable!(
+                                "a runtime debugger send cannot settle an inet owner transfer"
+                            ),
+                            crate::process_kernel::RunningResidentSendSettlement::Retry(pending) => {
+                                task.pending_resident_materialization =
+                                    Some(PendingResidentMaterialization::Send(pending));
+                                break (
+                                    Err(InterpError::Yielded {
+                                        resume_ip: task.interp.ip,
+                                    }),
+                                    std::mem::take(slot.wakeups_scratch),
+                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
+                            crate::process_kernel::RunningResidentSendSettlement::Fatal(failure) => {
                                 break (
                                     Err(InterpError::SelectedSendFailed(failure)),
                                     std::mem::take(slot.wakeups_scratch),
@@ -6206,6 +6627,7 @@ impl Scheduler {
             let post_slot_fcalls = task.interp.fcalls;
             let post_slot_trace_flags = task.interp.trace_flags;
             let post_slot_ip = task.interp.ip;
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             let post_sched_trace_module =
                 (post_slot_trace_flags & SCHED_TRACE_FLAGS != 0).then(|| Arc::clone(&task.module));
             let post_long_schedule_mfa = long_schedule_timing_on.then(|| {
@@ -6277,6 +6699,7 @@ impl Scheduler {
             // OTP: `trace_sched(p, ..., am_out, ...)` at context-out
             // (`erl_trace.c:703`). Keep this at the true schedule-out edge if
             // the loop changes.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             if let Some(module) = post_sched_trace_module.as_ref()
                 && let Some((tracer, exiting, mfa)) =
                     active_kernel.with_resident_ops(|residents| {
@@ -6314,6 +6737,7 @@ impl Scheduler {
             // Self-drop (OTP `from == receiver`): the registered profiler never
             // receives an `inactive` about itslot. The flag is still cleared so a
             // later re-activation edge is detected cleanly, but no message is built.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             if dreamvm_bif_erlang::system_profile::runnable_procs_active(
                 &slot.env.vm_registries,
             )
@@ -6887,8 +7311,9 @@ impl Scheduler {
                         };
                         #[cfg(not(feature = "unsafe-arena"))]
                         let effective_hint = live_hint;
-                        let x_root_extent =
-                            crate::gc_x_root_extent(effective_hint, task.interp.x_regs.len());
+                        let (x_capacity, y_capacity) =
+                            task.interp.suspended_execution_root_extents();
+                        let x_root_extent = crate::gc_x_root_extent(effective_hint, x_capacity);
 
                         // Compute the live extent of y_stack: up to max(y_top,
                         // deepest-catch depth). Slots in y_stack[..extent] are live
@@ -6929,26 +7354,64 @@ impl Scheduler {
                         // truncating y_stack under the arena collector below. The
                         // snapshot collector keeps the original extent.
                         #[cfg(feature = "unsafe-arena")]
-                        let extent = task.interp.y_stack.len();
-                        let y_gc_extent = extent.min(task.interp.y_stack.len());
+                        let extent = y_capacity;
+                        let y_gc_extent = extent.min(y_capacity);
 
                     (x_root_extent, y_gc_extent)
                 };
 
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let selected_heap_observation = heap_scope.observation();
                 let gc_snapshot: RunningGcSnapshot = active_kernel
                     .with_process(&erl_pid, |p| RunningGcSnapshot {
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         heap_before_gc: p.heap.young_len(),
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        heap_before_gc: selected_heap_observation.young_len,
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         young_limit: p.heap.young_limit(),
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        young_limit: selected_heap_observation.young_limit,
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         binary_vheap_full: p.heap.binary_vheap_full(),
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        binary_vheap_full: selected_heap_observation.bin_vheap
+                            > selected_heap_observation.bin_vheap_size,
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         old_before_gc: p.heap.old_len(),
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        old_before_gc: selected_heap_observation.old_len,
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         minor_escalates: p.heap.minor_escalates_to_major(),
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        minor_escalates: selected_heap_observation.minor_gcs
+                            >= selected_heap_observation.max_minor_gcs
+                            || (selected_heap_observation.old_limit != 0
+                                && selected_heap_observation.old_len
+                                    >= selected_heap_observation.old_limit)
+                            || selected_heap_observation.bin_old_vheap
+                                >= selected_heap_observation.bin_old_vheap_size,
                         gc_request: p.flags.gc_request,
                         // Masked by `sensitive` so the `gc_minor/major` trace
                         // events are suppressed for a sensitive process, matching
                         // OTP's collapsed `all_trace_flags`.
                         trace_flags: p.flags.effective_trace_flags(),
                         tracer: p.flags.tracer.clone(),
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         gc_info: p.gc_info_snapshot(),
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        gc_info: dreamvm_process::ProcessHeapObservation::from_gc(
+                            selected_heap_observation,
+                        )
+                        .gc_info,
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        max_heap_size: p.flags.max_heap_size,
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        max_heap_size_kill: p.flags.max_heap_size_kill,
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        max_heap_size_error_logger: p.flags.max_heap_size_error_logger,
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        mailbox_root_words: p.selected_mailbox_root_words(),
                     })
                     .unwrap_or_default();
 
@@ -7038,6 +7501,7 @@ impl Scheduler {
                 );
                 let major_sweep =
                     explicit_major || reservation_on_empty_heap || gc_snapshot.minor_escalates;
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 if will_gc && let Some(tracer_pid) = &gc_tracer {
                     use dreamvm_bif_erlang::trace::emit_gc_event;
                     // OTP's `wordsize` on a `gc_*_start` event is `need` -- the
@@ -7333,7 +7797,7 @@ impl Scheduler {
                                 let should_gc = observation.young_len >= observation.young_limit
                                     || explicit_gc.is_some()
                                     || heap_capacity_request.is_some()
-                                    || observation.bin_vheap >= observation.bin_vheap_size;
+                                    || observation.bin_vheap > observation.bin_vheap_size;
                                 if !should_gc {
                                     drop(inventory);
                                     return false;
@@ -7353,11 +7817,11 @@ impl Scheduler {
                                         kind,
                                         |admission| {
                                             let inventory = inventory.admit(admission)?;
-                                            let (roots, zero_roots) =
-                                                inventory.into_process_region_install_parts();
+                                            let (roots, zero_roots, post_collection) =
+                                                inventory.into_process_region_collection_parts();
                                             retained_zero_roots = Some(zero_roots);
                                             Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
-                                                roots,
+                                                (roots, post_collection),
                                             )
                                         },
                                     )
@@ -7459,6 +7923,7 @@ impl Scheduler {
                         // The register documents the residual gap: with an EMPTY
                         // mailbox DREAM has no prospective-block surrogate and
                         // under-kills live-data-heavy processes relative to C BEAM.
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         if let Some(limit) = proc.flags.max_heap_size {
                             let post_gc = proc.heap.young_len() + proc.heap.old_len();
                             // Check against the pre-collection high-water
@@ -7546,10 +8011,57 @@ impl Scheduler {
                             }
                         }
 
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        if let Some(limit) = gc_snapshot.max_heap_size {
+                            let post_gc_observation = heap_scope.observation();
+                            let post_gc = post_gc_observation
+                                .young_len
+                                .saturating_add(post_gc_observation.old_len);
+                            let reservation_words = heap_capacity_request
+                                .map(|_| {
+                                    post_gc_observation
+                                        .young_limit
+                                        .saturating_add(post_gc_observation.old_len)
+                                })
+                                .unwrap_or(0);
+                            let logical_used_words = post_gc
+                                .max(gc_peak_cell.get())
+                                .saturating_add(task.interp.stack_words)
+                                .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
+                            let heap_words = post_gc
+                                .max(gc_peak_cell.get())
+                                .max(reservation_words)
+                                .max(logical_used_words);
+                            let total = heap_words.saturating_add(gc_snapshot.mailbox_root_words);
+                            if total > limit {
+                                if gc_snapshot.max_heap_size_error_logger {
+                                    tracing::error!(
+                                        total_heap_words = total,
+                                        limit_words = limit,
+                                        kill = gc_snapshot.max_heap_size_kill,
+                                        "max_heap_size limit reached"
+                                    );
+                                }
+                                if gc_snapshot.max_heap_size_kill {
+                                    max_heap_killed =
+                                        max_heap_size_do_kill(proc, limit, &slot.env.atom_table);
+                                }
+                            }
+                        }
+
                         // Capture heap sizes for the system_monitor GC hooks below.
                         // Must happen inside this `proc` borrow before the borrow ends.
-                        gc_heap_young = proc.heap.young_len();
-                        gc_heap_old = proc.heap.old_len();
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        {
+                            gc_heap_young = proc.heap.young_len();
+                            gc_heap_old = proc.heap.old_len();
+                        }
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        {
+                            let observation = heap_scope.observation();
+                            gc_heap_young = observation.young_len;
+                            gc_heap_old = observation.old_len;
+                        }
                         #[cfg(not(feature = "term-heap-kernel-migration"))]
                         if did_gc_cell.get() {
                             completed_system_gcs = proc.drain_pending_system_gc();
@@ -7615,6 +8127,19 @@ impl Scheduler {
                         mon_pid_clone
                             .local_parts(active_kernel.identity_domain())
                             .expect("system monitor target must belong to this VM");
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        active_kernel.with_resident_ops(&mut heap_scope, |residents| {
+                            emit_gc_monitor_messages(
+                                residents,
+                                &erl_pid,
+                                &slot.env.atom_table,
+                                &snap,
+                                gc_heap_young,
+                                gc_heap_old,
+                                gc_elapsed,
+                            );
+                        });
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         active_kernel.with_resident_ops(|residents| {
                             emit_gc_monitor_messages(
                                 residents,
@@ -7648,6 +8173,7 @@ impl Scheduler {
                 // after. `gc_trace_end_tag` is set on the branch that actually
                 // ran (`erl_gc.c:822`, `:835`); `major_sweep` is that same branch
                 // decision, so the pair is always minor/minor or major/major.
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 if did_gc_cell.get()
                     && let Some(tracer_pid) = &gc_tracer
                 {
@@ -7705,7 +8231,7 @@ impl Scheduler {
                 // memory over-approximation, paired with the full-stack rooting).
                 #[cfg(not(feature = "unsafe-arena"))]
                 {
-                    task.interp.y_stack.truncate(y_gc_extent);
+                    task.interp.truncate_suspended_y_roots(y_gc_extent);
                 }
 
                 // msacc: the GC sweep span (`gc_elapsed`, the `gc_minor`/`gc_major`
@@ -8929,6 +9455,12 @@ impl Scheduler {
     /// The notifier is armed before the scalar epoch is rechecked. A release
     /// or limit increase in that window therefore either changes the epoch and
     /// returns immediately or leaves a retained notify permit for the wait.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no Tokio runtime is active and the fallback current-thread
+    /// runtime cannot be constructed, or if an active runtime rejects blocking
+    /// on its current thread.
     pub fn park_for_process_capacity(&mut self, wait: crate::ProcessCapacityWait) {
         let notified = Arc::clone(&self.io.sched_inbox_notify).notified_owned();
         tokio::pin!(notified);

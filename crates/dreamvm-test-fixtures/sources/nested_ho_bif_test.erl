@@ -27,7 +27,7 @@
 %%   Result (cons-prepend, ordered_set traversal order 1..3):
 %%     [180, 120, 60]   (last cons-prepend = element 3 at head)
 %%
-%% OTP verification (OTP 28.3):
+%% OTP verification (OTP 29.0.5):
 %%   erl -noshell -eval \
 %%     "OT=ets:new(o,[ordered_set]),
 %%      IT=ets:new(i,[ordered_set]),
@@ -40,8 +40,21 @@
 %%          end,[],OT),
 %%      io:format(\"~p~n\",[R]),halt(0)."
 %%   % [180,120,60]
+%%
+%% `foldr_receive_park/0` is the selected ETS foldr oracle. It walks an
+%% ordered_set from key 3 to key 1 and parks once inside every callback.
+%% Prepending each value therefore reconstructs ascending value order.
+%%
+%% OTP verification (OTP 29.0.5):
+%%   erl -noshell -eval \
+%%     "T=ets:new(t,[ordered_set]),
+%%      [ets:insert(T,{K,V})||{K,V}<-[{1,10},{2,20},{3,30}]],
+%%      R=ets:foldr(
+%%          fun({_,V},A)->receive after 0->ok end,[V|A] end,[],T),
+%%      io:format(\"~p~n\",[R]),halt(0)."
+%%   % [10,20,30]
 -module(nested_ho_bif_test).
--export([nested_foldl/0]).
+-export([nested_foldl/0, foldr_receive_park/0]).
 
 nested_foldl() ->
     OuterTab = ets:new(outer, [ordered_set]),
@@ -62,4 +75,18 @@ nested_foldl() ->
         OuterTab),
     ets:delete(OuterTab),
     ets:delete(InnerTab),
+    Result.
+
+foldr_receive_park() ->
+    Tab = ets:new(foldr, [ordered_set]),
+    lists:foreach(fun({K, V}) -> ets:insert(Tab, {K, V}) end,
+                  [{1, 10}, {2, 20}, {3, 30}]),
+    Result = ets:foldr(
+        fun({_Key, Value}, Acc) ->
+            receive after 0 -> ok end,
+            [Value | Acc]
+        end,
+        [],
+        Tab),
+    ets:delete(Tab),
     Result.

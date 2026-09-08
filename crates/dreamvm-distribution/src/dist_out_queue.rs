@@ -220,7 +220,7 @@ pub struct DistOutQueue {
     /// scheduler must resume ALL at once. Drained via
     /// [`crate::PeerConnection::take_busy_dist_resumes`].
     resumes: Vec<DreamPort>,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
     fail_next_prepared_notification_reservation: bool,
 }
 
@@ -233,7 +233,7 @@ impl DistOutQueue {
             suspends: Vec::new(),
             parks: Vec::new(),
             resumes: Vec::new(),
-            #[cfg(test)]
+            #[cfg(all(test, feature = "term-heap-kernel-migration"))]
             fail_next_prepared_notification_reservation: false,
         }
     }
@@ -280,6 +280,7 @@ impl DistOutQueue {
     /// The prepared-send commit path calls this before its irreversible caller
     /// publication. Later queue accounting is then allocation-free even when
     /// this frame opens and immediately closes a busy interval.
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn reserve_prepared_frame_notifications(
         &mut self,
         from: Option<&DreamPid>,
@@ -299,7 +300,7 @@ impl DistOutQueue {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
     fn fail_next_prepared_notification_reservation(&mut self) {
         self.fail_next_prepared_notification_reservation = true;
     }
@@ -572,6 +573,7 @@ mod tests {
         assert!(q.take_suspends().is_empty());
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn prepared_notification_reservation_failure_is_state_neutral() {
         let mut q = DistOutQueue::new(1000, Some(dist_port()));

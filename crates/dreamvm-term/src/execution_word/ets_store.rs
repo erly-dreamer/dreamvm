@@ -1,0 +1,1235 @@
+//! Private persistent-root owner used by selected ETS set tables.
+//!
+//! This module is the term-owned half of the ETS copy boundary. It keeps
+//! persistent roots private while exposing only [`OwnedTerm`] values and
+//! move-only prepared versions to `dreamvm-ets`. The ETS layer is responsible
+//! for object validation, access checks, table generations, and publication.
+
+use super::fragment_lifecycle::OwnedTermStorage;
+use super::persistent_map::{PersistentMapPairRoot, PersistentRoot};
+use super::{
+    OwnedTerm, ResidentPersistentTermEraseFailure, ResidentPersistentTermLookupFailure,
+    ResidentPersistentTermMutationFailure, ResidentPersistentTermPutNewOutcome,
+    ResidentPersistentTermRejection, ResidentPersistentTermSnapshot,
+    ResidentPersistentTermSnapshotStep, ResidentPersistentTermStoreVersion,
+};
+use crate::VmIdentityDomain;
+use crate::otp_hamt::{
+    MapKeyHash64, OtpHamtCursor, OtpHamtError, OtpHamtMap, OtpHamtMissingInsertError,
+    OtpHamtQueryRoute, OtpHamtSelectedQuery, OtpHamtSelectedRemovalError,
+    OtpHamtSelectedReplacementError,
+};
+use std::sync::Arc;
+
+/// Why a selected ETS Store operation could not complete.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentEtsSetStoreRejection {
+    /// Host allocation failed before publication.
+    Allocation,
+    /// A checked representation or accounting bound was exceeded.
+    SystemLimit,
+    /// An input belongs to another VM identity domain.
+    ForeignVm,
+    /// A private persistent-root invariant failed.
+    Invariant,
+}
+
+impl From<ResidentPersistentTermRejection> for ResidentEtsSetStoreRejection {
+    fn from(rejection: ResidentPersistentTermRejection) -> Self {
+        match rejection {
+            ResidentPersistentTermRejection::Allocation { .. } => Self::Allocation,
+            ResidentPersistentTermRejection::SystemLimit => Self::SystemLimit,
+            ResidentPersistentTermRejection::ForeignVm => Self::ForeignVm,
+            ResidentPersistentTermRejection::Invariant => Self::Invariant,
+        }
+    }
+}
+
+/// A failed exact-key lookup, retaining the consumed query owner.
+#[doc(hidden)]
+#[must_use = "a rejected ETS lookup retains its query owner"]
+#[derive(Debug)]
+pub struct ResidentEtsSetLookupFailure {
+    key: OwnedTerm,
+    rejection: ResidentEtsSetStoreRejection,
+}
+
+impl ResidentEtsSetLookupFailure {
+    /// Consume the failure into the exact query owner and rejection.
+    #[must_use]
+    pub fn into_parts(self) -> (OwnedTerm, ResidentEtsSetStoreRejection) {
+        (self.key, self.rejection)
+    }
+}
+
+/// A failed set mutation, retaining both independently owned inputs.
+#[doc(hidden)]
+#[must_use = "a rejected ETS mutation retains its key and object owners"]
+#[derive(Debug)]
+pub struct ResidentEtsSetMutationFailure {
+    key: OwnedTerm,
+    object: OwnedTerm,
+    rejection: ResidentEtsSetStoreRejection,
+}
+
+impl ResidentEtsSetMutationFailure {
+    /// Consume the failure into its exact input owners and rejection.
+    #[must_use]
+    pub fn into_parts(self) -> (OwnedTerm, OwnedTerm, ResidentEtsSetStoreRejection) {
+        (self.key, self.object, self.rejection)
+    }
+}
+
+/// Result of one prepared set insertion.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentEtsSetMutationOutcome {
+    /// The object was prepared for publication.
+    Published,
+    /// `insert_new` found an existing exact key and prepared no version.
+    AlreadyPresent,
+}
+
+/// One unpublished set replacement.
+#[doc(hidden)]
+#[must_use = "the prepared ETS Store version must be published or retired"]
+pub struct ResidentEtsSetMutation {
+    version: Option<ResidentEtsSetStoreVersion>,
+    outcome: ResidentEtsSetMutationOutcome,
+}
+
+impl ResidentEtsSetMutation {
+    /// The semantic outcome of the operation.
+    #[must_use]
+    pub const fn outcome(&self) -> ResidentEtsSetMutationOutcome {
+        self.outcome
+    }
+
+    /// Consume the mutation into its optional unpublished version.
+    #[must_use]
+    pub fn into_version(self) -> Option<ResidentEtsSetStoreVersion> {
+        self.version
+    }
+}
+
+/// One unpublished exact-key erase.
+#[doc(hidden)]
+#[must_use = "the prepared ETS Store version must be published or retired"]
+pub struct ResidentEtsSetErase {
+    version: ResidentEtsSetStoreVersion,
+    removed: bool,
+}
+
+impl ResidentEtsSetErase {
+    /// Whether the key existed in the source version.
+    #[must_use]
+    pub const fn removed(&self) -> bool {
+        self.removed
+    }
+
+    /// Consume the erase into its unpublished version.
+    #[must_use]
+    pub fn into_version(self) -> ResidentEtsSetStoreVersion {
+        self.version
+    }
+}
+
+/// One immutable, VM-qualified selected ETS set version.
+#[doc(hidden)]
+#[must_use = "an ETS Store version owns every retained key and object root"]
+pub struct ResidentEtsSetStoreVersion {
+    inner: ResidentPersistentTermStoreVersion,
+}
+
+impl Clone for ResidentEtsSetStoreVersion {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl ResidentEtsSetStoreVersion {
+    /// Create one empty set in the exact VM identity domain.
+    #[must_use]
+    pub fn new(vm: VmIdentityDomain) -> Self {
+        Self {
+            inner: ResidentPersistentTermStoreVersion::new(vm),
+        }
+    }
+
+    /// Number of exact keys in this immutable version.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Whether this immutable version is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    /// Look up one exact key and clone the independently owned object.
+    pub fn lookup(&self, key: OwnedTerm) -> Result<Option<OwnedTerm>, ResidentEtsSetLookupFailure> {
+        self.inner.lookup(key).map_err(lookup_failure)
+    }
+
+    /// Prepare one last-wins set replacement without publishing it.
+    pub fn replace(
+        &self,
+        key: OwnedTerm,
+        object: OwnedTerm,
+    ) -> Result<ResidentEtsSetMutation, ResidentEtsSetMutationFailure> {
+        let mutation = self.inner.put(key, object).map_err(mutation_failure)?;
+        Ok(ResidentEtsSetMutation {
+            version: mutation.into_version().map(|inner| Self { inner }),
+            outcome: ResidentEtsSetMutationOutcome::Published,
+        })
+    }
+
+    /// Prepare one insert-if-absent operation without publishing it.
+    pub fn insert_new(
+        &self,
+        key: OwnedTerm,
+        object: OwnedTerm,
+    ) -> Result<ResidentEtsSetMutation, ResidentEtsSetMutationFailure> {
+        let mutation = self.inner.put_new(key, object).map_err(mutation_failure)?;
+        let outcome = match mutation.outcome() {
+            ResidentPersistentTermPutNewOutcome::Inserted => {
+                ResidentEtsSetMutationOutcome::Published
+            }
+            ResidentPersistentTermPutNewOutcome::AlreadyPresentSame
+            | ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent => {
+                ResidentEtsSetMutationOutcome::AlreadyPresent
+            }
+        };
+        Ok(ResidentEtsSetMutation {
+            version: mutation.into_version().map(|inner| Self { inner }),
+            outcome,
+        })
+    }
+
+    /// Prepare one exact-key erase without publishing it.
+    pub fn erase(
+        &self,
+        key: OwnedTerm,
+    ) -> Result<ResidentEtsSetErase, ResidentEtsSetLookupFailure> {
+        let erased = self.inner.erase(key).map_err(erase_failure)?;
+        Ok(ResidentEtsSetErase {
+            removed: erased.removed(),
+            version: Self {
+                inner: erased.into_version(),
+            },
+        })
+    }
+
+    /// Retain a version-bound, one-pair-at-a-time snapshot.
+    #[must_use]
+    pub fn begin_snapshot(self) -> ResidentEtsSetSnapshot {
+        ResidentEtsSetSnapshot {
+            inner: self.inner.begin_snapshot(),
+        }
+    }
+}
+
+/// A version-bound selected ETS set snapshot.
+#[doc(hidden)]
+#[must_use = "an ETS snapshot retains its immutable Store version"]
+pub struct ResidentEtsSetSnapshot {
+    inner: ResidentPersistentTermSnapshot,
+}
+
+/// One bounded physical set snapshot step.
+#[doc(hidden)]
+pub enum ResidentEtsSetSnapshotStep {
+    /// The immutable version has no remaining row.
+    End,
+    /// One independently owned key and object pair.
+    Row {
+        key: OwnedTerm,
+        object: OwnedTerm,
+        has_more: bool,
+    },
+}
+
+impl ResidentEtsSetSnapshot {
+    /// Number of rows in the retained immutable version.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Advance by at most one physical row.
+    pub fn next(&mut self) -> Result<ResidentEtsSetSnapshotStep, ResidentEtsSetStoreRejection> {
+        Ok(
+            match self
+                .inner
+                .next()
+                .map_err(ResidentEtsSetStoreRejection::from)?
+            {
+                ResidentPersistentTermSnapshotStep::End => ResidentEtsSetSnapshotStep::End,
+                ResidentPersistentTermSnapshotStep::Pair {
+                    key,
+                    value: object,
+                    has_more,
+                } => ResidentEtsSetSnapshotStep::Row {
+                    key,
+                    object,
+                    has_more,
+                },
+            },
+        )
+    }
+}
+
+fn lookup_failure(failure: ResidentPersistentTermLookupFailure) -> ResidentEtsSetLookupFailure {
+    let (key, rejection) = failure.into_parts();
+    ResidentEtsSetLookupFailure {
+        key,
+        rejection: rejection.into(),
+    }
+}
+
+fn erase_failure(failure: ResidentPersistentTermEraseFailure) -> ResidentEtsSetLookupFailure {
+    let (key, rejection) = failure.into_parts();
+    ResidentEtsSetLookupFailure {
+        key,
+        rejection: rejection.into(),
+    }
+}
+
+fn mutation_failure(
+    failure: ResidentPersistentTermMutationFailure,
+) -> ResidentEtsSetMutationFailure {
+    let (key, object, rejection) = failure.into_parts();
+    ResidentEtsSetMutationFailure {
+        key,
+        object,
+        rejection: rejection.into(),
+    }
+}
+
+/// Callback-free hash storage used by selected set and bag tables.
+///
+/// The caller computes the exact BEAM hash and compares collision candidates
+/// through the resident semantic engine. This owner only retains immutable
+/// roots and prepares fixed-depth HAMT path copies.
+#[doc(hidden)]
+#[must_use = "an ETS hash version owns every retained key and object root"]
+pub struct ResidentEtsHashStoreVersion {
+    vm: VmIdentityDomain,
+    map: OtpHamtMap<PersistentRoot, ResidentEtsObjectBucket>,
+    object_count: usize,
+}
+
+/// Exact logical bucket geometry of one selected ETS hash version.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResidentEtsHashStatistics {
+    /// Number of live exact-key buckets.
+    pub active_slots: usize,
+    /// Mean retained-object count per live key bucket.
+    pub average: f64,
+    /// Population standard deviation of retained objects per key bucket.
+    pub real_deviation: f64,
+    /// Poisson-style expected deviation used by OTP's internal tuple.
+    pub expected_deviation: f64,
+    /// Smallest retained-object count in a live key bucket.
+    pub minimum: usize,
+    /// Largest retained-object count in a live key bucket.
+    pub maximum: usize,
+}
+
+impl Clone for ResidentEtsHashStoreVersion {
+    fn clone(&self) -> Self {
+        Self {
+            vm: self.vm.clone(),
+            map: self.map.clone(),
+            object_count: self.object_count,
+        }
+    }
+}
+
+/// One immutable object vector retained under an exact ETS key.
+#[derive(Clone)]
+struct ResidentEtsObjectBucket(Arc<[PersistentRoot]>);
+
+impl ResidentEtsObjectBucket {
+    fn from_owned(
+        objects: Vec<OwnedTerm>,
+    ) -> Result<Self, (Vec<OwnedTerm>, ResidentEtsSetStoreRejection)> {
+        if objects.is_empty() {
+            return Err((objects, ResidentEtsSetStoreRejection::Invariant));
+        }
+        let count = objects.len();
+        let mut roots = Vec::new();
+        if roots.try_reserve_exact(count).is_err() || roots.capacity() != count {
+            return Err((objects, ResidentEtsSetStoreRejection::Allocation));
+        }
+        roots.extend(objects.into_iter().map(owned_into_ets_root));
+        Ok(Self(Arc::from(roots.into_boxed_slice())))
+    }
+}
+
+/// One immutable collision route selected by a caller-provided exact hash.
+#[doc(hidden)]
+#[must_use = "an ETS hash route retains its exact immutable source version"]
+pub struct ResidentEtsHashQueryRoute {
+    vm: VmIdentityDomain,
+    object_count: usize,
+    route: OtpHamtQueryRoute<PersistentRoot, ResidentEtsObjectBucket>,
+}
+
+/// One independently owned candidate key from an exact hash route.
+#[doc(hidden)]
+pub struct ResidentEtsHashCandidate {
+    /// Candidate key for a bounded exact comparison.
+    pub key: OwnedTerm,
+    /// Number of objects retained under the candidate key.
+    pub object_count: usize,
+}
+
+/// One semantically selected collision candidate.
+#[doc(hidden)]
+#[must_use = "a selected ETS route must prepare or retire its point operation"]
+pub struct ResidentEtsHashSelectedRoute {
+    vm: VmIdentityDomain,
+    object_count: usize,
+    selected: OtpHamtSelectedQuery<PersistentRoot, ResidentEtsObjectBucket>,
+}
+
+/// One version-bound snapshot of the objects under a selected key.
+#[doc(hidden)]
+#[must_use = "an ETS object cursor retains its selected immutable bucket"]
+pub struct ResidentEtsObjectCursor {
+    objects: Arc<[PersistentRoot]>,
+    next: usize,
+}
+
+/// One version-bound physical traversal of every object in a hash table.
+#[doc(hidden)]
+#[must_use = "an ETS hash snapshot retains its immutable Store version"]
+pub struct ResidentEtsHashSnapshot {
+    cursor: OtpHamtCursor<PersistentRoot, ResidentEtsObjectBucket>,
+    objects: Option<Arc<[PersistentRoot]>>,
+    object_position: usize,
+    reverse: bool,
+    len: usize,
+}
+
+/// One bounded hash-table snapshot step.
+#[doc(hidden)]
+pub enum ResidentEtsHashSnapshotStep {
+    /// The immutable version has no remaining object.
+    End,
+    /// One independently owned table object.
+    Object(OwnedTerm),
+}
+
+impl ResidentEtsHashSnapshot {
+    /// Number of objects in the retained immutable version.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Advance by at most one logical table object.
+    pub fn next(&mut self) -> Result<ResidentEtsHashSnapshotStep, ResidentEtsSetStoreRejection> {
+        loop {
+            if let Some(objects) = self.objects.as_ref() {
+                let index = if self.reverse {
+                    self.object_position.checked_sub(1)
+                } else if self.object_position < objects.len() {
+                    Some(self.object_position)
+                } else {
+                    None
+                };
+                if let Some(index) = index {
+                    let object = ets_root_into_owned(objects[index].clone())?;
+                    self.object_position = if self.reverse {
+                        index
+                    } else {
+                        index
+                            .checked_add(1)
+                            .ok_or(ResidentEtsSetStoreRejection::SystemLimit)?
+                    };
+                    return Ok(ResidentEtsHashSnapshotStep::Object(object));
+                }
+                self.objects = None;
+                self.cursor.advance().map_err(ets_hamt_rejection)?;
+                continue;
+            }
+
+            let Some(entry) = self.cursor.current() else {
+                return Ok(ResidentEtsHashSnapshotStep::End);
+            };
+            let objects = Arc::clone(&entry.value().0);
+            self.object_position = if self.reverse { objects.len() } else { 0 };
+            self.objects = Some(objects);
+        }
+    }
+}
+
+impl ResidentEtsObjectCursor {
+    /// Number of objects in this exact key bucket.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.objects.len()
+    }
+
+    /// Whether no object remains in this cursor.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.next >= self.objects.len()
+    }
+
+    /// Clone at most one independently owned object and advance.
+    pub fn next(&mut self) -> Result<Option<OwnedTerm>, ResidentEtsSetStoreRejection> {
+        let Some(root) = self.objects.get(self.next).cloned() else {
+            return Ok(None);
+        };
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or(ResidentEtsSetStoreRejection::SystemLimit)?;
+        ets_root_into_owned(root).map(Some)
+    }
+}
+
+/// One allocation-complete callback-free hash mutation.
+#[doc(hidden)]
+#[must_use = "a prepared ETS hash mutation must publish or retire"]
+pub struct ResidentEtsHashPreparedMutation {
+    version: ResidentEtsHashStoreVersion,
+    inserted: bool,
+}
+
+/// One allocation-complete callback-free exact-key removal.
+#[doc(hidden)]
+#[must_use = "a prepared ETS hash removal must publish or retire"]
+pub struct ResidentEtsHashPreparedRemoval {
+    version: ResidentEtsHashStoreVersion,
+    removed_objects: usize,
+}
+
+impl ResidentEtsHashPreparedRemoval {
+    /// Number of objects removed with the exact key.
+    #[must_use]
+    pub const fn removed_objects(&self) -> usize {
+        self.removed_objects
+    }
+
+    /// Consume this receipt into the immutable unpublished version.
+    #[must_use]
+    pub fn into_version(self) -> ResidentEtsHashStoreVersion {
+        self.version
+    }
+}
+
+/// Reversible failure from a callback-free exact-key removal.
+#[doc(hidden)]
+#[must_use = "a rejected ETS hash removal retains its exact selected route"]
+pub struct ResidentEtsHashRemovalFailure {
+    route: ResidentEtsHashSelectedRoute,
+    rejection: ResidentEtsSetStoreRejection,
+}
+
+impl ResidentEtsHashRemovalFailure {
+    /// Why preparation stopped before publication.
+    #[must_use]
+    pub const fn rejection(&self) -> ResidentEtsSetStoreRejection {
+        self.rejection
+    }
+
+    /// Retry the exact removal without reconstructing the selected route.
+    pub fn retry(self) -> Result<ResidentEtsHashPreparedRemoval, Self> {
+        self.route.prepare_remove()
+    }
+}
+
+impl ResidentEtsHashPreparedMutation {
+    /// Whether this operation inserted a new exact key.
+    #[must_use]
+    pub const fn inserted(&self) -> bool {
+        self.inserted
+    }
+
+    /// Number of objects in the unpublished result.
+    #[must_use]
+    pub const fn object_count(&self) -> usize {
+        self.version.object_count
+    }
+
+    /// Consume this receipt into the immutable unpublished version.
+    #[must_use]
+    pub fn into_version(self) -> ResidentEtsHashStoreVersion {
+        self.version
+    }
+}
+
+/// Reversible failure from a callback-free hash mutation preparation.
+#[doc(hidden)]
+#[must_use = "a rejected ETS hash mutation retains every input owner"]
+pub struct ResidentEtsHashMutationFailure {
+    route: ResidentEtsHashMutationRoute,
+    inputs: ResidentEtsHashMutationInputs,
+    rejection: ResidentEtsSetStoreRejection,
+}
+
+enum ResidentEtsHashMutationRoute {
+    Missing {
+        route: ResidentEtsHashQueryRoute,
+        collision_insertion: usize,
+    },
+    Selected(ResidentEtsHashSelectedRoute),
+}
+
+enum ResidentEtsHashMutationInputs {
+    Owned {
+        key: OwnedTerm,
+        objects: Vec<OwnedTerm>,
+    },
+    Persistent {
+        key: PersistentRoot,
+        bucket: ResidentEtsObjectBucket,
+    },
+}
+
+impl ResidentEtsHashMutationInputs {
+    fn persist(
+        self,
+    ) -> Result<(PersistentRoot, ResidentEtsObjectBucket), (Self, ResidentEtsSetStoreRejection)>
+    {
+        match self {
+            Self::Persistent { key, bucket } => Ok((key, bucket)),
+            Self::Owned { key, objects } => match ResidentEtsObjectBucket::from_owned(objects) {
+                Ok(bucket) => Ok((owned_into_ets_root(key), bucket)),
+                Err((objects, rejection)) => Err((Self::Owned { key, objects }, rejection)),
+            },
+        }
+    }
+}
+
+impl ResidentEtsHashMutationFailure {
+    /// Why preparation stopped before publication.
+    #[must_use]
+    pub const fn rejection(&self) -> ResidentEtsSetStoreRejection {
+        self.rejection
+    }
+
+    /// Retry the exact preparation without reconstructing its input owners.
+    pub fn retry(self) -> Result<ResidentEtsHashPreparedMutation, ResidentEtsHashMutationFailure> {
+        match self.route {
+            ResidentEtsHashMutationRoute::Missing {
+                route,
+                collision_insertion,
+            } => route.prepare_missing_insert_inputs(self.inputs, collision_insertion),
+            ResidentEtsHashMutationRoute::Selected(route) => {
+                route.prepare_replace_inputs(self.inputs)
+            }
+        }
+    }
+}
+
+impl ResidentEtsHashStoreVersion {
+    /// Create one empty exact-key hash version in one VM domain.
+    #[must_use]
+    pub fn new(vm: VmIdentityDomain) -> Self {
+        Self {
+            vm,
+            map: OtpHamtMap::new(),
+            object_count: 0,
+        }
+    }
+
+    /// Number of distinct exact keys.
+    #[must_use]
+    pub fn key_count(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Number of retained ETS objects across all keys.
+    #[must_use]
+    pub const fn object_count(&self) -> usize {
+        self.object_count
+    }
+
+    /// Compute the internal statistics tuple inputs from this immutable
+    /// version's actual key buckets.
+    ///
+    /// OTP documents `ets:info(T, stats)` as internal and backend-specific.
+    /// The selected B5 owner therefore reports its own logical bucket
+    /// geometry rather than fabricating chained-linear-hash capacity.
+    #[must_use]
+    pub fn statistics(&self) -> ResidentEtsHashStatistics {
+        let active_slots = self.map.len();
+        if active_slots == 0 {
+            return ResidentEtsHashStatistics {
+                active_slots: 0,
+                average: 0.0,
+                real_deviation: 0.0,
+                expected_deviation: 0.0,
+                minimum: 0,
+                maximum: 0,
+            };
+        }
+        let mut sum = 0_u128;
+        let mut square_sum = 0_u128;
+        let mut minimum = usize::MAX;
+        let mut maximum = 0_usize;
+        for entry in self.map.iter() {
+            let count = entry.value().0.len();
+            sum = sum.saturating_add(count as u128);
+            square_sum = square_sum.saturating_add((count as u128).saturating_mul(count as u128));
+            minimum = minimum.min(count);
+            maximum = maximum.max(count);
+        }
+        let slots = active_slots as f64;
+        let average = sum as f64 / slots;
+        let variance = (square_sum as f64 / slots - average * average).max(0.0);
+        ResidentEtsHashStatistics {
+            active_slots,
+            average,
+            real_deviation: variance.sqrt(),
+            expected_deviation: (average * (1.0 - 1.0 / slots)).max(0.0).sqrt(),
+            minimum,
+            maximum,
+        }
+    }
+
+    /// Retain a bounded forward or reverse traversal of every table object.
+    pub fn begin_snapshot(
+        &self,
+        reverse: bool,
+    ) -> Result<ResidentEtsHashSnapshot, ResidentEtsSetStoreRejection> {
+        let cursor = if reverse {
+            self.map.cursor_rev()
+        } else {
+            self.map.cursor()
+        }
+        .map_err(ets_hamt_rejection)?;
+        Ok(ResidentEtsHashSnapshot {
+            cursor,
+            objects: None,
+            object_position: 0,
+            reverse,
+            len: self.object_count,
+        })
+    }
+
+    /// Freeze one callback-free physical route for a bounded upper comparison.
+    pub fn query(
+        &self,
+        exact_hash: u64,
+    ) -> Result<ResidentEtsHashQueryRoute, ResidentEtsSetStoreRejection> {
+        let route = self
+            .map
+            .prepare_query_route(MapKeyHash64::from_raw(exact_hash))
+            .map_err(ets_hamt_rejection)?;
+        Ok(ResidentEtsHashQueryRoute {
+            vm: self.vm.clone(),
+            object_count: self.object_count,
+            route,
+        })
+    }
+}
+
+impl ResidentEtsHashQueryRoute {
+    /// Number of same-hash candidates to compare exactly.
+    #[must_use]
+    pub fn candidate_count(&self) -> usize {
+        self.route.candidate_count()
+    }
+
+    /// Clone one candidate key without exposing its persistent root.
+    pub fn candidate(
+        &self,
+        index: usize,
+    ) -> Result<Option<ResidentEtsHashCandidate>, ResidentEtsSetStoreRejection> {
+        let candidate = self.route.candidate(index).map_err(ets_hamt_rejection)?;
+        candidate
+            .map(|candidate| {
+                Ok(ResidentEtsHashCandidate {
+                    key: ets_root_into_owned(candidate.key().clone())?,
+                    object_count: candidate.value().0.len(),
+                })
+            })
+            .transpose()
+    }
+
+    /// Select one exactly equal candidate proven by the upper semantic engine.
+    pub fn select(
+        self,
+        index: usize,
+    ) -> Result<ResidentEtsHashSelectedRoute, ResidentEtsSetStoreRejection> {
+        let selected = self.route.select(index).map_err(ets_hamt_rejection)?;
+        Ok(ResidentEtsHashSelectedRoute {
+            vm: self.vm,
+            object_count: self.object_count,
+            selected,
+        })
+    }
+
+    /// Prepare a callback-free absent-key insertion in exact collision order.
+    pub fn prepare_missing_insert(
+        self,
+        key: OwnedTerm,
+        objects: Vec<OwnedTerm>,
+        collision_insertion: usize,
+    ) -> Result<ResidentEtsHashPreparedMutation, ResidentEtsHashMutationFailure> {
+        self.prepare_missing_insert_inputs(
+            ResidentEtsHashMutationInputs::Owned { key, objects },
+            collision_insertion,
+        )
+    }
+
+    fn prepare_missing_insert_inputs(
+        self,
+        inputs: ResidentEtsHashMutationInputs,
+        collision_insertion: usize,
+    ) -> Result<ResidentEtsHashPreparedMutation, ResidentEtsHashMutationFailure> {
+        let (key, bucket) = match inputs.persist() {
+            Ok(inputs) => inputs,
+            Err((inputs, rejection)) => {
+                return Err(ResidentEtsHashMutationFailure {
+                    route: ResidentEtsHashMutationRoute::Missing {
+                        route: self,
+                        collision_insertion,
+                    },
+                    inputs,
+                    rejection,
+                });
+            }
+        };
+        let added = bucket.0.len();
+        let next_count = match self.object_count.checked_add(added) {
+            Some(count) => count,
+            None => {
+                return Err(hash_missing_failure(
+                    self,
+                    key,
+                    bucket,
+                    collision_insertion,
+                    ResidentEtsSetStoreRejection::SystemLimit,
+                ));
+            }
+        };
+        match self
+            .route
+            .try_prepare_missing_insert(key, bucket, collision_insertion)
+        {
+            Ok(prepared) => {
+                let mutation = prepared.commit().into_parts();
+                Ok(ResidentEtsHashPreparedMutation {
+                    version: ResidentEtsHashStoreVersion {
+                        vm: self.vm,
+                        map: mutation.map,
+                        object_count: next_count,
+                    },
+                    inserted: mutation.inserted,
+                })
+            }
+            Err(error) => Err(hash_missing_error(self.vm, self.object_count, error)),
+        }
+    }
+}
+
+impl ResidentEtsHashSelectedRoute {
+    /// Clone a version-bound cursor over the selected bucket.
+    pub fn objects(&self) -> Result<ResidentEtsObjectCursor, ResidentEtsSetStoreRejection> {
+        let bucket = self.selected.value().map_err(ets_hamt_rejection)?;
+        Ok(ResidentEtsObjectCursor {
+            objects: Arc::clone(&bucket.0),
+            next: 0,
+        })
+    }
+
+    /// Replace the selected exact key and object bucket without callbacks.
+    pub fn prepare_replace(
+        self,
+        key: OwnedTerm,
+        objects: Vec<OwnedTerm>,
+    ) -> Result<ResidentEtsHashPreparedMutation, ResidentEtsHashMutationFailure> {
+        self.prepare_replace_inputs(ResidentEtsHashMutationInputs::Owned { key, objects })
+    }
+
+    fn prepare_replace_inputs(
+        self,
+        inputs: ResidentEtsHashMutationInputs,
+    ) -> Result<ResidentEtsHashPreparedMutation, ResidentEtsHashMutationFailure> {
+        let (key, bucket) = match inputs.persist() {
+            Ok(inputs) => inputs,
+            Err((inputs, rejection)) => {
+                return Err(ResidentEtsHashMutationFailure {
+                    route: ResidentEtsHashMutationRoute::Selected(self),
+                    inputs,
+                    rejection,
+                });
+            }
+        };
+        let old_len = match self.selected.value() {
+            Ok(previous) => previous.0.len(),
+            Err(error) => {
+                return Err(hash_selected_failure(
+                    self,
+                    key,
+                    bucket,
+                    ets_hamt_rejection(error),
+                ));
+            }
+        };
+        let Some(without_previous) = self.object_count.checked_sub(old_len) else {
+            return Err(hash_selected_failure(
+                self,
+                key,
+                bucket,
+                ResidentEtsSetStoreRejection::Invariant,
+            ));
+        };
+        let Some(next_count) = without_previous.checked_add(bucket.0.len()) else {
+            return Err(hash_selected_failure(
+                self,
+                key,
+                bucket,
+                ResidentEtsSetStoreRejection::SystemLimit,
+            ));
+        };
+        match self.selected.try_prepare_replace(key, bucket) {
+            Ok(prepared) => {
+                let mutation = prepared.commit().into_parts();
+                Ok(ResidentEtsHashPreparedMutation {
+                    version: ResidentEtsHashStoreVersion {
+                        vm: self.vm,
+                        map: mutation.map,
+                        object_count: next_count,
+                    },
+                    inserted: mutation.inserted,
+                })
+            }
+            Err(error) => Err(hash_selected_error(self.vm, self.object_count, error)),
+        }
+    }
+
+    /// Prepare removal of the exactly selected key without callbacks.
+    pub fn prepare_remove(
+        self,
+    ) -> Result<ResidentEtsHashPreparedRemoval, ResidentEtsHashRemovalFailure> {
+        let removed_objects = match self.selected.value() {
+            Ok(previous) => previous.0.len(),
+            Err(error) => {
+                return Err(ResidentEtsHashRemovalFailure {
+                    route: self,
+                    rejection: ets_hamt_rejection(error),
+                });
+            }
+        };
+        let Some(next_count) = self.object_count.checked_sub(removed_objects) else {
+            return Err(ResidentEtsHashRemovalFailure {
+                route: self,
+                rejection: ResidentEtsSetStoreRejection::Invariant,
+            });
+        };
+        match self.selected.try_prepare_remove() {
+            Ok(prepared) => {
+                let removed = prepared.commit();
+                Ok(ResidentEtsHashPreparedRemoval {
+                    version: ResidentEtsHashStoreVersion {
+                        vm: self.vm,
+                        map: removed.map,
+                        object_count: next_count,
+                    },
+                    removed_objects,
+                })
+            }
+            Err(error) => Err(hash_removal_error(self.vm, self.object_count, error)),
+        }
+    }
+}
+
+fn hash_removal_error(
+    vm: VmIdentityDomain,
+    object_count: usize,
+    error: OtpHamtSelectedRemovalError<PersistentRoot, ResidentEtsObjectBucket>,
+) -> ResidentEtsHashRemovalFailure {
+    let (cause, selected) = error.into_parts();
+    ResidentEtsHashRemovalFailure {
+        route: ResidentEtsHashSelectedRoute {
+            vm,
+            object_count,
+            selected,
+        },
+        rejection: ets_hamt_rejection(cause),
+    }
+}
+
+fn hash_missing_error(
+    vm: VmIdentityDomain,
+    object_count: usize,
+    error: OtpHamtMissingInsertError<PersistentRoot, ResidentEtsObjectBucket>,
+) -> ResidentEtsHashMutationFailure {
+    let (cause, route, key, bucket, _insertion) = error.into_parts();
+    ResidentEtsHashMutationFailure {
+        route: ResidentEtsHashMutationRoute::Missing {
+            route: ResidentEtsHashQueryRoute {
+                vm,
+                object_count,
+                route,
+            },
+            collision_insertion: _insertion,
+        },
+        inputs: ResidentEtsHashMutationInputs::Persistent { key, bucket },
+        rejection: ets_hamt_rejection(cause),
+    }
+}
+
+fn hash_selected_error(
+    vm: VmIdentityDomain,
+    object_count: usize,
+    error: OtpHamtSelectedReplacementError<PersistentRoot, ResidentEtsObjectBucket>,
+) -> ResidentEtsHashMutationFailure {
+    let (cause, selected, key, bucket) = error.into_parts();
+    ResidentEtsHashMutationFailure {
+        route: ResidentEtsHashMutationRoute::Selected(ResidentEtsHashSelectedRoute {
+            vm,
+            object_count,
+            selected,
+        }),
+        inputs: ResidentEtsHashMutationInputs::Persistent { key, bucket },
+        rejection: ets_hamt_rejection(cause),
+    }
+}
+
+fn hash_missing_failure(
+    route: ResidentEtsHashQueryRoute,
+    key: PersistentRoot,
+    bucket: ResidentEtsObjectBucket,
+    collision_insertion: usize,
+    rejection: ResidentEtsSetStoreRejection,
+) -> ResidentEtsHashMutationFailure {
+    ResidentEtsHashMutationFailure {
+        route: ResidentEtsHashMutationRoute::Missing {
+            route,
+            collision_insertion,
+        },
+        inputs: ResidentEtsHashMutationInputs::Persistent { key, bucket },
+        rejection,
+    }
+}
+
+fn hash_selected_failure(
+    route: ResidentEtsHashSelectedRoute,
+    key: PersistentRoot,
+    bucket: ResidentEtsObjectBucket,
+    rejection: ResidentEtsSetStoreRejection,
+) -> ResidentEtsHashMutationFailure {
+    ResidentEtsHashMutationFailure {
+        route: ResidentEtsHashMutationRoute::Selected(route),
+        inputs: ResidentEtsHashMutationInputs::Persistent { key, bucket },
+        rejection,
+    }
+}
+
+fn ets_hamt_rejection(
+    rejection: OtpHamtError<core::convert::Infallible>,
+) -> ResidentEtsSetStoreRejection {
+    match rejection {
+        OtpHamtError::Storage(_) => ResidentEtsSetStoreRejection::Allocation,
+        OtpHamtError::Semantic(error) => match error {},
+        OtpHamtError::SemanticContract(_)
+        | OtpHamtError::DuplicateKey
+        | OtpHamtError::MissingKey
+        | OtpHamtError::Invariant(_) => ResidentEtsSetStoreRejection::Invariant,
+    }
+}
+
+fn owned_into_ets_root(owned: OwnedTerm) -> PersistentRoot {
+    match owned.storage {
+        OwnedTermStorage::Inline(immediate) => PersistentRoot::inline(immediate),
+        OwnedTermStorage::FragmentRoot(root) => PersistentRoot::from_module_literal_fragment(root),
+    }
+}
+
+fn ets_root_into_owned(root: PersistentRoot) -> Result<OwnedTerm, ResidentEtsSetStoreRejection> {
+    match root.into_map_pair_root() {
+        PersistentMapPairRoot::Inline(immediate) => Ok(OwnedTerm {
+            storage: OwnedTermStorage::Inline(immediate),
+        }),
+        PersistentMapPairRoot::Fragment(root) => Ok(OwnedTerm {
+            storage: OwnedTermStorage::FragmentRoot(root),
+        }),
+        PersistentMapPairRoot::NestedMap(_) => Err(ResidentEtsSetStoreRejection::Invariant),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn small(value: i64) -> OwnedTerm {
+        OwnedTerm::portable_small(value).unwrap()
+    }
+
+    #[test]
+    fn set_versions_prepare_without_publishing_and_insert_new_is_key_only() {
+        let empty = ResidentEtsSetStoreVersion::new(VmIdentityDomain::new());
+        let prepared = empty.replace(small(1), small(10)).unwrap();
+        assert_eq!(prepared.outcome(), ResidentEtsSetMutationOutcome::Published);
+        assert!(empty.lookup(small(1)).unwrap().is_none());
+
+        let one = prepared.into_version().unwrap();
+        assert!(one.lookup(small(1)).unwrap().is_some());
+        let duplicate = one.insert_new(small(1), small(99)).unwrap();
+        assert_eq!(
+            duplicate.outcome(),
+            ResidentEtsSetMutationOutcome::AlreadyPresent
+        );
+        assert!(duplicate.into_version().is_none());
+    }
+
+    #[test]
+    fn snapshot_and_erase_retain_independent_versions() {
+        let empty = ResidentEtsSetStoreVersion::new(VmIdentityDomain::new());
+        let one = empty
+            .replace(small(7), small(70))
+            .unwrap()
+            .into_version()
+            .unwrap();
+        let erased = one.erase(small(7)).unwrap();
+        assert!(erased.removed());
+        let zero = erased.into_version();
+        assert!(zero.is_empty());
+
+        let mut snapshot = one.begin_snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert!(matches!(
+            snapshot.next().unwrap(),
+            ResidentEtsSetSnapshotStep::Row {
+                has_more: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            snapshot.next().unwrap(),
+            ResidentEtsSetSnapshotStep::End
+        ));
+    }
+
+    #[test]
+    fn hash_routes_retain_opaque_inputs_across_refusal_and_remove_exactly() {
+        let empty = ResidentEtsHashStoreVersion::new(VmIdentityDomain::new());
+        let refusal =
+            match empty
+                .query(0x1234)
+                .unwrap()
+                .prepare_missing_insert(small(1), vec![small(10)], 1)
+            {
+                Ok(_) => panic!("invalid collision position must be rejected"),
+                Err(failure) => failure,
+            };
+        assert_eq!(refusal.rejection(), ResidentEtsSetStoreRejection::Invariant);
+        let refusal = match refusal.retry() {
+            Ok(_) => panic!("retry must retain the invalid collision position"),
+            Err(failure) => failure,
+        };
+        assert_eq!(refusal.rejection(), ResidentEtsSetStoreRejection::Invariant);
+        drop(refusal);
+
+        let one =
+            match empty
+                .query(0x1234)
+                .unwrap()
+                .prepare_missing_insert(small(1), vec![small(10)], 0)
+            {
+                Ok(prepared) => prepared.into_version(),
+                Err(_) => panic!("valid missing insertion must prepare"),
+            };
+        assert_eq!(one.key_count(), 1);
+        assert_eq!(one.object_count(), 1);
+        let route = one.query(0x1234).unwrap();
+        assert_eq!(route.candidate_count(), 1);
+        assert_eq!(route.candidate(0).unwrap().unwrap().object_count, 1);
+        let selected = route.select(0).unwrap();
+        let removed = match selected.prepare_remove() {
+            Ok(prepared) => prepared,
+            Err(_) => panic!("selected key removal must prepare"),
+        };
+        assert_eq!(removed.removed_objects(), 1);
+        assert_eq!(removed.into_version().key_count(), 0);
+    }
+
+    #[test]
+    fn hash_bucket_replacement_preserves_the_callers_exact_object_multiplicity() {
+        let empty = ResidentEtsHashStoreVersion::new(VmIdentityDomain::new());
+        let one = match empty.query(0x84).unwrap().prepare_missing_insert(
+            small(1),
+            vec![small(10), small(20)],
+            0,
+        ) {
+            Ok(prepared) => prepared.into_version(),
+            Err(_) => panic!("one bag bucket must prepare"),
+        };
+        assert_eq!(one.object_count(), 2);
+        let selected = one.query(0x84).unwrap().select(0).unwrap();
+        let replaced =
+            match selected.prepare_replace(small(1), vec![small(30), small(30), small(40)]) {
+                Ok(prepared) => prepared.into_version(),
+                Err(_) => panic!("one duplicate-bag bucket must prepare"),
+            };
+        assert_eq!(replaced.key_count(), 1);
+        assert_eq!(replaced.object_count(), 3);
+        let mut objects = replaced
+            .query(0x84)
+            .unwrap()
+            .select(0)
+            .unwrap()
+            .objects()
+            .unwrap();
+        assert_eq!(objects.len(), 3);
+        assert!(objects.next().unwrap().is_some());
+        assert!(objects.next().unwrap().is_some());
+        assert!(objects.next().unwrap().is_some());
+        assert!(objects.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn hash_snapshot_reverses_keys_and_objects_without_skipping_a_bucket() {
+        let empty = ResidentEtsHashStoreVersion::new(VmIdentityDomain::new());
+        let one = match empty.query(0x11).unwrap().prepare_missing_insert(
+            small(1),
+            vec![small(10), small(11)],
+            0,
+        ) {
+            Ok(prepared) => prepared.into_version(),
+            Err(_) => panic!("first snapshot bucket prepares"),
+        };
+        let two = match one.query(0x22).unwrap().prepare_missing_insert(
+            small(2),
+            vec![small(20), small(21)],
+            0,
+        ) {
+            Ok(prepared) => prepared.into_version(),
+            Err(_) => panic!("second snapshot bucket prepares"),
+        };
+        let collect = |reverse| {
+            let mut snapshot = two.begin_snapshot(reverse).unwrap();
+            let mut values = Vec::new();
+            loop {
+                match snapshot.next().unwrap() {
+                    ResidentEtsHashSnapshotStep::End => return values,
+                    ResidentEtsHashSnapshotStep::Object(object) => {
+                        let OwnedTermStorage::Inline(value) = object.storage else {
+                            panic!("fixture objects are immediate")
+                        };
+                        values.push(value.as_small().unwrap());
+                    }
+                }
+            }
+        };
+        let forward = collect(false);
+        let mut reversed = forward.clone();
+        reversed.reverse();
+        assert_eq!(collect(true), reversed);
+    }
+}

@@ -7,7 +7,7 @@ use std::num::NonZeroU64;
 use std::path::Path;
 
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_gc::{INITIAL_HEAP_SIZE, ProcessHeap, Rootset};
+use dreamvm_gc::{INITIAL_HEAP_SIZE, ProcessHeap, ProcessRegionPostCollection, Rootset};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::external_manifest::ExternalManifestVmOwner;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1477,7 +1477,7 @@ fn process_heap_region_set_is_joined_to_its_scheduler_term_domain() {
                 admission.admit(root).unwrap();
                 let mut roots = Rootset::with_capacity(1);
                 roots.push(&mut root);
-                Ok::<_, core::convert::Infallible>(roots)
+                Ok::<_, core::convert::Infallible>((roots, ProcessRegionPostCollection::none()))
             })
             .unwrap();
         assert_eq!(commit.stats.total_kept(), 0);
@@ -3284,7 +3284,10 @@ fn detached_selected_fragment_root_installs_only_the_reply_body() {
                         admission.admit(*root).unwrap();
                         inventory.push(root);
                     }
-                    Ok::<_, core::convert::Infallible>(inventory)
+                    Ok::<_, core::convert::Infallible>((
+                        inventory,
+                        ProcessRegionPostCollection::none(),
+                    ))
                 },
             )
             .unwrap();
@@ -3531,7 +3534,10 @@ fn detached_mailbox_cohort_installs_inline_and_mixed_roles_atomically() {
                         admission.admit(*root).unwrap();
                         inventory.push(root);
                     }
-                    Ok::<_, core::convert::Infallible>(inventory)
+                    Ok::<_, core::convert::Infallible>((
+                        inventory,
+                        ProcessRegionPostCollection::none(),
+                    ))
                 },
             )
             .unwrap();
@@ -3645,7 +3651,7 @@ fn detached_io_reply_inline_atom_preserves_exact_registry_identity() {
             let mut inventory = Rootset::with_capacity(1);
             admission.admit(payload).unwrap();
             inventory.push(&mut payload);
-            Ok::<_, core::convert::Infallible>(inventory)
+            Ok::<_, core::convert::Infallible>((inventory, ProcessRegionPostCollection::none()))
         })
         .unwrap();
     drop(source);

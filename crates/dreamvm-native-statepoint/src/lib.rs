@@ -3569,19 +3569,16 @@ pub fn verify_statepoint_schema<'execution>(
 
 #[cfg(test)]
 mod tests {
-    use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
     use dreamvm_ir::{
         BsMatchProofGap, DreamModule, FrameTransfer, Instruction, InternalSiteProofGap, Operand,
         lower,
     };
     use dreamvm_loader::parse_beam;
-    use dreamvm_term::AtomIndex;
 
     use super::*;
 
     fn fixture_module(name: &str) -> DreamModule {
-        let atoms = AtomTable::default();
         let bifs = BifTable::new();
         let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("parse committed fixture BEAM");
@@ -3598,7 +3595,10 @@ mod tests {
             .functions
             .iter()
             .find(|function| {
-                function.name.atom().as_str() == function_name && function.arity == arity
+                module
+                    .atom(function.name)
+                    .is_some_and(|name| name.as_str() == function_name)
+                    && function.arity == arity
             })
             .expect("fixture function");
         let execution = module
@@ -4564,7 +4564,12 @@ mod tests {
         let function = changed_module
             .functions
             .iter()
-            .find(|function| function.name.atom().as_str() == "over8" && function.arity == 9)
+            .find(|function| {
+                changed_module
+                    .atom(function.name)
+                    .is_some_and(|name| name.as_str() == "over8")
+                    && function.arity == 9
+            })
             .unwrap()
             .clone();
         let range = changed_module

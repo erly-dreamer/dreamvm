@@ -8,8 +8,9 @@
 
 use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_error::Exception;
-use dreamvm_ir::DreamModule;
-use dreamvm_term::{Pid, Ref, ReprView, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::Ref;
+use dreamvm_term::{Pid, ReprView, Term};
 
 use crate::{ModuleActivationRetryOperation, ProcessBifCtx, RuntimeBifResult};
 
@@ -23,23 +24,27 @@ use super::runtime_module_info::module_info_answer;
 /// through `erts_pre_nif`. DREAM keeps the equivalent authority call-bounded:
 /// this adapter owns no registry and exposes neither `ProcessBifCtx` nor the
 /// general `EnvOps` surface.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct RuntimeNifLoadProcess<'env, 'ctx> {
     caller: Pid,
     ctx: &'env mut ProcessBifCtx<'ctx>,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl dreamvm_bif_traits::NifReferenceMint for RuntimeNifLoadProcess<'_, '_> {
     fn make_ref(&mut self) -> Ref {
         self.ctx.services.mint_ref()
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl dreamvm_bif_traits::NifExternalTermDecoder for RuntimeNifLoadProcess<'_, '_> {
     fn decode_nif_external_term(&mut self, data: &[u8], safe: bool) -> Option<(Term, usize)> {
         dreamvm_bif_traits::NifExternalTermDecoder::decode_nif_external_term(self.ctx, data, safe)
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl dreamvm_bif_traits::NifLoadProcessEnv for RuntimeNifLoadProcess<'_, '_> {
     fn self_pid(&self) -> Pid {
         self.caller.clone()
@@ -128,37 +133,6 @@ pub(crate) struct CodeLoadingCaller<'a> {
     pub(crate) timeslice: Option<&'a mut dyn dreamvm_resources::NativeLoadTimeslice>,
 }
 
-pub(crate) fn declared_etf_entries(
-    module_ir: &DreamModule,
-) -> Vec<(erly_symbols::Atom, erly_symbols::Atom, u32)> {
-    let mut entries =
-        Vec::with_capacity(module_ir.metadata.exports.len() + module_ir.imports.len());
-    entries.extend(module_ir.metadata.exports.iter().map(|(function, arity)| {
-        (
-            module_ir.module_name().clone(),
-            module_ir
-                .atom(*function)
-                .expect("an export name belongs to its module atom image")
-                .clone(),
-            *arity,
-        )
-    }));
-    entries.extend(module_ir.imports.iter().map(|(module, function, arity)| {
-        (
-            module_ir
-                .atom(*module)
-                .expect("an import module belongs to its module atom image")
-                .clone(),
-            module_ir
-                .atom(*function)
-                .expect("an import function belongs to its module atom image")
-                .clone(),
-            *arity,
-        )
-    }));
-    entries
-}
-
 /// Dispatch the code-loading and module-introspection arms of `erlang:*`.
 ///
 /// Handles: `check_process_code`, `module_loaded`, `get_module_info`,
@@ -203,13 +177,15 @@ fn dispatch_code_loading_bif_complete(
     arity: u32,
     args: &[Term],
     ctx: &mut ProcessBifCtx<'_>,
-    mut caller: CodeLoadingCaller<'_>,
+    caller: CodeLoadingCaller<'_>,
     activation_retry: &mut Option<(
         dreamvm_code_server::ModuleActivationRetry,
         erly_symbols::Atom,
     )>,
     module_load: &mut Option<dreamvm_term::AtomIndex>,
 ) -> Option<Result<Term, Exception>> {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let mut caller = caller;
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
 
     match (func_name, arity) {
@@ -401,9 +377,12 @@ fn dispatch_code_loading_bif_complete(
                     args.get(1),
                 ));
                 #[cfg(feature = "term-heap-kernel-migration")]
-                unreachable!(
-                    "selected module-info dispatch is intercepted before the Term-only adapter"
-                );
+                {
+                    let _ = module_arc;
+                    unreachable!(
+                        "selected module-info dispatch is intercepted before the Term-only adapter"
+                    );
+                }
             }
 
             if is_preloaded && let Ok(module) = ctx.atom_table.intern(m_atom.as_str()) {
@@ -462,9 +441,9 @@ fn dispatch_code_loading_bif_complete(
         //           {error,{reload,_}} -> ok
         //       end.
         //
-        // DREAM has no NIF runtime. The default response is the BEAM-faithful
-        // "cannot load native code" signal `{error, {load, not_supported}}`,
-        // which any caller doing `ok = erlang:load_nif(...)` rejects loudly.
+        // DREAM has no C NIF loader. A missing library still preserves OTP's
+        // `{error, {load_failed, String}}` result family; linked native
+        // registrations below supply the source-compatible callback path.
         //
         // Special case for `prim_tty`: its `load/0` only matches `ok` and
         // `{error, {reload, _}}`. Returning `{error, {load, not_supported}}`
@@ -503,8 +482,8 @@ fn dispatch_code_loading_bif_complete(
             // -- `ok` ("already loaded") or the module's own `{error, {reload,
             // Module}}` clause -- so the wrapper module's `-on_load` commits with
             // DREAM's kernels live at MFA dispatch instead of rolling the module
-            // back. An un-intercepted basename gets the honest `{error, {load,
-            // not_supported}}` ("this VM cannot load native code"). The registry
+            // back. An un-intercepted basename gets OTP's missing-library
+            // `{error, {load_failed, String}}` family. The registry
             // holds the per-package rationale (crypto's ssh-kex rollback, the
             // password libs' raising `-on_load`, zstd's bang-match, prim_tty's
             // reload arm) and the `verified_against` provenance.
@@ -544,6 +523,7 @@ fn dispatch_code_loading_bif_complete(
                             Some((retry, direct_module.module().module_name().clone()));
                         return Some(Ok(atom("ok")));
                     }
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     ModuleNifLoadResult::Started(attempt) => {
                         let mut transaction = dreamvm_resources::NativeResourceTransaction::new(
                             attempt.module(),
@@ -608,6 +588,10 @@ fn dispatch_code_loading_bif_complete(
                             load_nif_error("load", "Library load-call unsuccessful (1).")
                         }
                     }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    ModuleNifLoadResult::Started(_) => unreachable!(
+                        "selected runtime BIF dispatch cannot enter the Term-only NIF callback"
+                    ),
                     other => module_nif_load_response(
                         other,
                         direct_module.module().module_name().as_str(),
@@ -659,11 +643,11 @@ fn dispatch_code_loading_bif_complete(
         //   - curr present, old free      -> promote curr -> old; true
         //
         // CRITICAL (the DREAM dispatch-invalidation hazard): like
-        // `code:delete/1`, deleting the current code MUST drop the module
-        // from the interp dispatch table (`desplice_and_track_deleted`), so
-        // the next external call misses and auto-loads fresh `.beam` bytes
-        // rather than serving the stale pre-delete copy. Without this DREAM
-        // would keep dispatching deleted code where OTP re-loads on next call.
+        // `code:delete/1`, deleting the current code MUST make the scheduler
+        // publish a dispatch snapshot without the module, so the next external
+        // call misses and auto-loads fresh `.beam` bytes rather than serving
+        // the stale pre-delete copy. Without this DREAM would keep dispatching
+        // deleted code where OTP re-loads on next call.
         //
         // OTP source: `erts/emulator/beam/beam_bif_load.c:679`
         //   (`delete_module_1`).
@@ -693,7 +677,7 @@ fn dispatch_code_loading_bif_complete(
 /// `:code.priv_dir(App)` produces an absolute path; the basename names the
 /// library (`".../priv/bcrypt_nif"` -> `"bcrypt_nif"`). Splits on both `/`
 /// and `\` to be robust to the platform separator the loader composed.
-fn nif_basename(path: &str) -> &str {
+pub(crate) fn nif_basename(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
@@ -743,7 +727,11 @@ fn module_nif_load_response(
             "bad_lib",
             "The calling module generation is not registered in this DREAM VM.",
         ),
-        ModuleNifLoadResult::NotIntercepted | ModuleNifLoadResult::UnsupportedEmptyRegistration => {
+        ModuleNifLoadResult::NotIntercepted => load_nif_error(
+            "load_failed",
+            "Failed to load NIF library: no linked implementation is registered.",
+        ),
+        ModuleNifLoadResult::UnsupportedEmptyRegistration => {
             let atom = |value: &str| {
                 Term::atom(erly_symbols::Atom::from_utf8(value.as_bytes()).expect("static atom"))
             };
@@ -844,9 +832,8 @@ mod tests {
             by_basename("prim_tty").map(|e| e.fake_load),
             Some(FakeLoad::Reload)
         );
-        // An arbitrary third-party NIF is not intercepted at all -- the load_nif
-        // arm gives it the "cannot load native code" signal (`{load,
-        // not_supported}`).
+        // An arbitrary third-party NIF is not intercepted at all. Its direct
+        // load preserves OTP's missing-library `load_failed` result family.
         assert!(by_basename("some_random_nif").is_none());
     }
 
@@ -871,6 +858,11 @@ mod tests {
 
     #[test]
     fn module_nif_lifecycle_results_use_otp_reason_and_string_shapes() {
+        assert_load_error(
+            &module_nif_load_response(ModuleNifLoadResult::NotIntercepted, "sample"),
+            "load_failed",
+            "Failed to load NIF library: no linked implementation is registered.",
+        );
         assert_load_error(
             &module_nif_load_response(ModuleNifLoadResult::Reload, "sample"),
             "reload",

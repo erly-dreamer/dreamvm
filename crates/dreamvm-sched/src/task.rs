@@ -13,11 +13,12 @@ use dreamvm_code_server::ActivatedExecutionModule;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_interp::{
     ListDeconstructionRequest, ModuleInfoMaterializationRequest, OperandMaterializationRequest,
-    ProcessDictionarySettlementRequest, PutRecordMaterializationRequest,
-    ResidentReceiveRemovalRequest, ResidentStatelessBifRequest, SelectValMaterializationRequest,
-    SelectedCallTraceEmissionRequest, SelectedSendRequest, SelectedTracePatternSourceRequest,
-    TupleElementProjectionRequest, UpdateRecordMaterializationRequest,
-    WritableConstructionSettlementRequest, WritableInitializationRequest,
+    ProcessDictionarySettlementRequest, PutRecordMaterializationRequest, ResidentNifInitRequest,
+    ResidentPersistentTermRequest, ResidentReceiveRemovalRequest, ResidentStatelessBifRequest,
+    RuntimeDebuggerSendRequest, SelectValMaterializationRequest, SelectedCallTraceEmissionRequest,
+    SelectedSendRequest, SelectedTracePatternSourceRequest, TupleElementProjectionRequest,
+    UpdateRecordMaterializationRequest, WritableConstructionSettlementRequest,
+    WritableInitializationRequest,
 };
 use dreamvm_interp::{ProcessImpl, SchedulingPolicy};
 use dreamvm_term::Pid;
@@ -43,6 +44,9 @@ pub(crate) enum PendingResidentMaterialization {
     TupleElement(TupleElementProjectionRequest),
     UpdateRecord(UpdateRecordMaterializationRequest),
     ProcessDictionary(ProcessDictionarySettlementRequest),
+    PersistentTerm(ResidentPersistentTermRequest),
+    NifInit(ResidentNifInitRequest),
+    Ets(dreamvm_interp::ResidentEtsRequest),
     SelectVal(SelectValMaterializationRequest),
     PutRecord(PutRecordMaterializationRequest),
     ModuleInfo(ModuleInfoMaterializationRequest),
@@ -656,20 +660,31 @@ impl Drop for PendingResidentFiberMultiCallMonitors {
 /// Contained, pre-reserved result slots retained across one selected gather.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct PendingResidentFiberMultiCallOutcomes(
-    Option<Vec<(dreamvm_term::Pid, dreamvm_fiber::channel::MultiCallCompletion)>>,
+    Option<
+        Vec<(
+            dreamvm_term::Pid,
+            dreamvm_fiber::channel::MultiCallCompletion,
+        )>,
+    >,
 );
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PendingResidentFiberMultiCallOutcomes {
     pub(crate) fn new(
-        outcomes: Vec<(dreamvm_term::Pid, dreamvm_fiber::channel::MultiCallCompletion)>,
+        outcomes: Vec<(
+            dreamvm_term::Pid,
+            dreamvm_fiber::channel::MultiCallCompletion,
+        )>,
     ) -> Self {
         Self(Some(outcomes))
     }
 
     pub(crate) fn into_inner(
         mut self,
-    ) -> Vec<(dreamvm_term::Pid, dreamvm_fiber::channel::MultiCallCompletion)> {
+    ) -> Vec<(
+        dreamvm_term::Pid,
+        dreamvm_fiber::channel::MultiCallCompletion,
+    )> {
         self.0
             .take()
             .expect("a selected multi-call retains its exact result slots")
@@ -678,7 +693,10 @@ impl PendingResidentFiberMultiCallOutcomes {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl std::ops::Deref for PendingResidentFiberMultiCallOutcomes {
-    type Target = Vec<(dreamvm_term::Pid, dreamvm_fiber::channel::MultiCallCompletion)>;
+    type Target = Vec<(
+        dreamvm_term::Pid,
+        dreamvm_fiber::channel::MultiCallCompletion,
+    )>;
 
     fn deref(&self) -> &Self::Target {
         self.0
@@ -729,16 +747,12 @@ impl PendingResidentFiberMultiCallMonitor {
         }
 
         Ok((
-            one(
-                dreamvm_term::OwnedTermRolePath::root()
-                    .tuple_field(1)
-                    .map_err(|_| ())?,
-            )?,
-            one(
-                dreamvm_term::OwnedTermRolePath::root()
-                    .tuple_field(4)
-                    .map_err(|_| ())?,
-            )?,
+            one(dreamvm_term::OwnedTermRolePath::root()
+                .tuple_field(1)
+                .map_err(|_| ())?)?,
+            one(dreamvm_term::OwnedTermRolePath::root()
+                .tuple_field(4)
+                .map_err(|_| ())?)?,
         ))
     }
 }
@@ -1251,6 +1265,18 @@ pub(crate) enum PendingResidentSend {
         routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
         ordinary: Vec<PendingResidentOrdinarySendTrace>,
     },
+    RuntimeDebuggerUnprepared {
+        request: RuntimeDebuggerSendRequest,
+    },
+    RuntimeDebuggerPreparing {
+        request: RuntimeDebuggerSendRequest,
+        destination: PendingResidentSendDestination,
+        trace_target: dreamvm_process::ResidentSendTraceTarget,
+        operation: dreamvm_process::ResidentSendTraceOperation,
+        provider_generation: u64,
+        routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
+        ordinary: Vec<PendingResidentOrdinarySendTrace>,
+    },
     NativeUnprepared {
         target: PendingResidentSendTarget,
         source: PendingNativeResidentSendSource,
@@ -1282,6 +1308,60 @@ pub(crate) enum PendingResidentSend {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PendingResidentSend {
+    /// Retain one source-free Rustler NIF message and its synchronous result
+    /// until the caller-owner send terminal commits or rejects it.
+    pub(crate) fn rustler_nif(
+        target: Pid,
+        recipe: dreamvm_nif::SelectedEncodeRecipe,
+        reply: std::sync::mpsc::Sender<bool>,
+    ) -> Self {
+        Self::NativeUnprepared {
+            target: PendingResidentSendTarget::Pid(target),
+            source: PendingNativeResidentSendSource::Encode(recipe),
+            completion: PendingResidentSendCompletion::RustlerNif {
+                reply: PendingRustlerNifReply(Some(reply)),
+                admitted: false,
+            },
+        }
+    }
+
+    /// Retain one successful init callback effect until its owner commits it.
+    pub(crate) fn nif_init(
+        target: Pid,
+        source: std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>,
+        request: ResidentNifInitRequest,
+        code_server: std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
+    ) -> Result<Self, ResidentNifInitRequest> {
+        let recipe = match dreamvm_nif::SelectedEncodeSource::from_owned(source).seal() {
+            Ok(recipe) => recipe,
+            Err(_) => return Err(request),
+        };
+        Ok(Self::NativeUnprepared {
+            target: PendingResidentSendTarget::Pid(target),
+            source: PendingNativeResidentSendSource::Encode(recipe),
+            completion: PendingResidentSendCompletion::NifInit {
+                request: Some(request),
+                code_server,
+            },
+        })
+    }
+
+    /// Reject one Rustler send before it enters the running-owner terminal.
+    pub(crate) fn reject_rustler_nif(mut self) {
+        match &mut self {
+            Self::NativeUnprepared { completion, .. }
+            | Self::NativePreparing { completion, .. }
+            | Self::Prepared { completion, .. } => completion.reject_rustler_nif(),
+            Self::SourcesPrepared { preflight, .. } => {
+                preflight.completion.reject_rustler_nif();
+            }
+            Self::BeamUnprepared { .. }
+            | Self::BeamPreparing { .. }
+            | Self::RuntimeDebuggerUnprepared { .. }
+            | Self::RuntimeDebuggerPreparing { .. } => {}
+        }
+    }
+
     pub(crate) fn native(
         target: dreamvm_messaging::runtime::ReplyTarget,
         recipe: dreamvm_nif::SelectedEncodeRecipe,
@@ -1354,7 +1434,7 @@ impl PendingResidentSend {
         Self::NativeUnprepared {
             target: PendingResidentSendTarget::RemoteRegistered {
                 name: dreamvm_term::AtomIndex::pack(name, 0, 0),
-                node: dreamvm_term::AtomIndex::pack(node.atom().clone(), 0, 0),
+                node: dreamvm_term::AtomIndex::pack(node.as_atom().clone(), 0, 0),
                 reply_ref: None,
             },
             source: PendingNativeResidentSendSource::Encode(recipe),
@@ -1451,9 +1531,7 @@ impl From<dreamvm_messaging::runtime::ReplyTarget> for PendingResidentSendTarget
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PendingResidentSendTarget {
-    pub(crate) fn into_reply_target(
-        self,
-    ) -> Result<dreamvm_messaging::runtime::ReplyTarget, Self> {
+    pub(crate) fn into_reply_target(self) -> Result<dreamvm_messaging::runtime::ReplyTarget, Self> {
         match self {
             Self::Pid(pid) => Ok(dreamvm_messaging::runtime::ReplyTarget::Pid(pid)),
             Self::Alias(alias) => Ok(dreamvm_messaging::runtime::ReplyTarget::Alias(alias)),
@@ -1551,9 +1629,81 @@ pub(crate) enum PendingNativeResidentSendSource {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum PendingResidentSendCompletion {
     Beam(SelectedSendRequest),
+    RuntimeDebugger(RuntimeDebuggerSendRequest),
     NativeFiber(PendingNativeFiberSendContinuation),
     RustHost,
+    RustlerNif {
+        reply: PendingRustlerNifReply,
+        admitted: bool,
+    },
+    NifInit {
+        request: Option<ResidentNifInitRequest>,
+        code_server: std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
+    },
     InetControl(Box<PendingResidentInetControl>),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentSendCompletion {
+    pub(crate) fn take_nif_init(
+        &mut self,
+    ) -> Option<(
+        ResidentNifInitRequest,
+        std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
+    )> {
+        let Self::NifInit {
+            request,
+            code_server,
+        } = self
+        else {
+            return None;
+        };
+        request
+            .take()
+            .map(|request| (request, std::sync::Arc::clone(code_server)))
+    }
+
+    pub(crate) fn set_rustler_nif_admitted(&mut self, admitted: bool) {
+        if let Self::RustlerNif {
+            admitted: current, ..
+        } = self
+        {
+            *current = admitted;
+        }
+    }
+
+    pub(crate) fn reject_rustler_nif(&mut self) {
+        if let Self::RustlerNif { reply, .. } = self {
+            reply.complete(false);
+        }
+    }
+
+    pub(crate) fn complete_rustler_nif(&mut self) -> bool {
+        let Self::RustlerNif { reply, admitted } = self else {
+            return false;
+        };
+        reply.complete(*admitted);
+        true
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingRustlerNifReply(Option<std::sync::mpsc::Sender<bool>>);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingRustlerNifReply {
+    fn complete(&mut self, delivered: bool) {
+        if let Some(reply) = self.0.take() {
+            let _ = reply.send(delivered);
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingRustlerNifReply {
+    fn drop(&mut self) {
+        self.complete(false);
+    }
 }
 
 /// Move-only continuation selected before one native-fiber send starts.
@@ -1578,8 +1728,11 @@ pub(crate) enum PendingNativeFiberSendContinuation {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum PendingResidentSendOutcome {
     BeamContinue,
+    RuntimeDebuggerContinue,
     NativeFiber(PendingNativeFiberSendSuccess),
     RustHostComplete,
+    RustlerNifComplete,
+    NifInitContinue(ResidentNifInitRequest),
     InetControl(Box<PendingResidentInetControl>),
 }
 
@@ -1875,80 +2028,6 @@ pub struct Task<P: SchedulingPolicy> {
 const _: [(); core::mem::size_of::<usize>()] =
     [(); core::mem::size_of::<Option<Box<[PreparedLexicalSemanticWorkspace; 1]>>>()];
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn effect(
-        phase: dreamvm_interp::OnLoadCoordinatorPhase,
-        outcome: OnLoadCoordinatorTerminalOutcome,
-    ) -> OnLoadCoordinatorTerminalEffect {
-        OnLoadCoordinatorTerminalEffect {
-            destination: OnLoadCoordinatorDestination::CodeService { operation: 7 },
-            module: erly_symbols::Atom::from_utf8(b"on_load_terminal_test").expect("test atom"),
-            phase,
-            outcome,
-            retry_after_capacity_epoch: None,
-        }
-    }
-
-    #[test]
-    fn abnormal_hook_death_enters_failed_purge_recovery() {
-        assert_eq!(
-            effect(
-                dreamvm_interp::OnLoadCoordinatorPhase::CallingHook,
-                OnLoadCoordinatorTerminalOutcome::Terminated,
-            )
-            .action(),
-            OnLoadCoordinatorTerminalAction::MarkFailedThenRecover,
-        );
-    }
-
-    #[test]
-    fn death_during_failed_purge_reenters_after_token_drop() {
-        assert_eq!(
-            effect(
-                dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed,
-                OnLoadCoordinatorTerminalOutcome::Terminated,
-            )
-            .action(),
-            OnLoadCoordinatorTerminalAction::RecoverFailedPurge,
-        );
-        assert_eq!(
-            effect(
-                dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed,
-                OnLoadCoordinatorTerminalOutcome::Returned,
-            )
-            .action(),
-            OnLoadCoordinatorTerminalAction::Settle,
-        );
-    }
-
-    #[test]
-    fn publication_and_close_or_stale_terminals_settle_once() {
-        for phase in [
-            dreamvm_interp::OnLoadCoordinatorPhase::PublishReady,
-            dreamvm_interp::OnLoadCoordinatorPhase::FailedTerminal,
-        ] {
-            assert_eq!(
-                effect(phase, OnLoadCoordinatorTerminalOutcome::Terminated).action(),
-                OnLoadCoordinatorTerminalAction::Settle,
-            );
-        }
-    }
-
-    #[test]
-    fn capacity_retry_control_cannot_change_terminal_semantics() {
-        let mut retained = effect(
-            dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed,
-            OnLoadCoordinatorTerminalOutcome::Terminated,
-        );
-        let action = retained.action();
-        retained.retry_after_capacity_epoch = Some(41);
-        assert_eq!(retained.action(), action);
-    }
-}
-
 /// Scheduler task fields admitted to one process-GC inventory.
 #[doc(hidden)]
 pub(crate) struct TaskGcRootParts<'roots, P: SchedulingPolicy> {
@@ -2032,8 +2111,7 @@ impl<P: SchedulingPolicy> Task<P> {
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<PendingResidentMaterialization> = pending_resident_materialization;
         #[cfg(feature = "term-heap-kernel-migration")]
-        let _: &Option<dreamvm_process::SelectedDistSpawnTicket> =
-            pending_selected_dist_spawn;
+        let _: &Option<dreamvm_process::SelectedDistSpawnTicket> = pending_selected_dist_spawn;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<PendingResidentFiberRelationship> = pending_fiber_relationship;
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -2164,5 +2242,99 @@ impl<P: SchedulingPolicy> Task<P> {
             outcome,
             retry_after_capacity_epoch: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn rustler_nif_reply_drop_rejects_exactly_once() {
+        let (reply, result) = std::sync::mpsc::channel();
+        drop(PendingRustlerNifReply(Some(reply)));
+        assert_eq!(result.recv().expect("drop completion"), false);
+        assert!(result.recv().is_err());
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn rustler_nif_reply_terminal_wins_over_drop() {
+        let (reply, result) = std::sync::mpsc::channel();
+        let mut pending = PendingRustlerNifReply(Some(reply));
+        pending.complete(true);
+        drop(pending);
+        assert_eq!(result.recv().expect("terminal completion"), true);
+        assert!(result.recv().is_err());
+    }
+
+    fn effect(
+        phase: dreamvm_interp::OnLoadCoordinatorPhase,
+        outcome: OnLoadCoordinatorTerminalOutcome,
+    ) -> OnLoadCoordinatorTerminalEffect {
+        OnLoadCoordinatorTerminalEffect {
+            destination: OnLoadCoordinatorDestination::CodeService { operation: 7 },
+            module: erly_symbols::Atom::from_utf8(b"on_load_terminal_test").expect("test atom"),
+            phase,
+            outcome,
+            retry_after_capacity_epoch: None,
+        }
+    }
+
+    #[test]
+    fn abnormal_hook_death_enters_failed_purge_recovery() {
+        assert_eq!(
+            effect(
+                dreamvm_interp::OnLoadCoordinatorPhase::CallingHook,
+                OnLoadCoordinatorTerminalOutcome::Terminated,
+            )
+            .action(),
+            OnLoadCoordinatorTerminalAction::MarkFailedThenRecover,
+        );
+    }
+
+    #[test]
+    fn death_during_failed_purge_reenters_after_token_drop() {
+        assert_eq!(
+            effect(
+                dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed,
+                OnLoadCoordinatorTerminalOutcome::Terminated,
+            )
+            .action(),
+            OnLoadCoordinatorTerminalAction::RecoverFailedPurge,
+        );
+        assert_eq!(
+            effect(
+                dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed,
+                OnLoadCoordinatorTerminalOutcome::Returned,
+            )
+            .action(),
+            OnLoadCoordinatorTerminalAction::Settle,
+        );
+    }
+
+    #[test]
+    fn publication_and_close_or_stale_terminals_settle_once() {
+        for phase in [
+            dreamvm_interp::OnLoadCoordinatorPhase::PublishReady,
+            dreamvm_interp::OnLoadCoordinatorPhase::FailedTerminal,
+        ] {
+            assert_eq!(
+                effect(phase, OnLoadCoordinatorTerminalOutcome::Terminated).action(),
+                OnLoadCoordinatorTerminalAction::Settle,
+            );
+        }
+    }
+
+    #[test]
+    fn capacity_retry_control_cannot_change_terminal_semantics() {
+        let mut retained = effect(
+            dreamvm_interp::OnLoadCoordinatorPhase::PurgingFailed,
+            OnLoadCoordinatorTerminalOutcome::Terminated,
+        );
+        let action = retained.action();
+        retained.retry_after_capacity_epoch = Some(41);
+        assert_eq!(retained.action(), action);
     }
 }

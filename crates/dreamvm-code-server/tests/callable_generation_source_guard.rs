@@ -511,11 +511,12 @@ fn callable_generation_authority_and_holder_census_is_exact() {
         "fn install_initial_support_modules(",
         "fn publish_module_registration(",
     );
-    assert!(support_activation.contains("self.stage_module_activation_batch(modules)"));
-    assert!(support_activation.contains(".acquire_pending_for_on_load(token)"));
-    assert!(support_activation.contains(".acquire_current_for_dispatch(name)"));
-    assert!(support_activation.contains("Arc::ptr_eq(pending, current)"));
-    assert!(support_activation.contains("self.publish_module_registration_batch(current)"));
+    assert!(support_activation.contains("self.activate_portable_module_batch(modules)"));
+    assert_eq!(
+        beam.matches("fn stage_module_activation_batch(").count(),
+        0,
+        "embedded support modules use the joined callable and dispatch publication"
+    );
     assert_eq!(
         beam.matches("pub(crate) fn try_register_dispatch_only_module(")
             .count(),
@@ -591,15 +592,72 @@ fn callable_generation_authority_and_holder_census_is_exact() {
     );
     assert_eq!(
         interp.matches("ExecutionModuleOwner::callable(").count(),
-        1,
-        "local-Fun admission directly constructs one callable owner"
+        2,
+        "the cfg-exclusive legacy and selected local-Fun adapters each retain the admitted lease"
     );
+    let legacy_local_admission = interp
+        .split_once("pub(crate) fn acquire_local_fun_generation(")
+        .and_then(|(_, suffix)| suffix.split_once("struct SelectedFunDispatchMetadata"))
+        .map(|(body, _)| body)
+        .expect("bounded legacy local-Fun admission adapter");
+    assert_eq!(
+        legacy_local_admission.matches(".admit_local_fun(").count(),
+        1
+    );
+    assert_eq!(
+        legacy_local_admission
+            .matches("ExecutionModuleOwner::callable(lease)")
+            .count(),
+        1
+    );
+    let selected_local_admission = interp
+        .split_once("fn acquire_selected_local_fun_generation(")
+        .and_then(|(_, suffix)| suffix.split_once("/// Admit one external `fun M:F/A`"))
+        .map(|(body, _)| body)
+        .expect("bounded selected local-Fun admission adapter");
+    assert_eq!(
+        selected_local_admission
+            .matches(
+                ".admit_local_fun_identity(metadata.module.atom(), metadata.new_uniq.as_ref())"
+            )
+            .count(),
+        1
+    );
+    assert_eq!(
+        selected_local_admission
+            .matches("ExecutionModuleOwner::callable(lease)")
+            .count(),
+        1
+    );
+    assert!(!selected_local_admission.contains("FunClosure"));
+    assert!(!selected_local_admission.contains("ExecutionModuleOwner::activated"));
     assert_eq!(
         interp
             .matches("ExecutionModuleOwner::pending_on_load(")
             .count(),
-        3,
-        "the on-load coordinator, direct hook, and code-service hook retain pending leases"
+        4,
+        "legacy callback entry plus the cfg-exclusive direct hooks retain pending leases"
+    );
+    let direct_on_load =
+        "if module_name == \"erlang\" && func_name == \"call_on_load_function\" && arity == 1";
+    assert_eq!(interp.matches(direct_on_load).count(), 2);
+    assert_eq!(
+        interp
+            .matches(
+                "#[cfg(feature = \"term-heap-kernel-migration\")]\n        if module_name == \"erlang\" && func_name == \"call_on_load_function\" && arity == 1",
+            )
+            .count(),
+        1,
+        "selected direct on-load entry retains its pending generation"
+    );
+    assert_eq!(
+        interp
+            .matches(
+                "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        if module_name == \"erlang\" && func_name == \"call_on_load_function\" && arity == 1",
+            )
+            .count(),
+        1,
+        "legacy direct on-load entry remains cfg-exclusive"
     );
     assert_eq!(
         interp
@@ -675,6 +733,15 @@ fn callable_generation_authority_and_holder_census_is_exact() {
     assert_eq!(interp.matches("Option<ExecutionModuleOwner>").count(), 6);
     assert_eq!(interp.matches("Vec<ExecutionModuleOwner>").count(), 1);
     assert_eq!(interp.matches("Vec<ExecutionModuleCatchOwner>").count(), 1);
+    assert_eq!(
+        interp
+            .matches(
+                "#[cfg(feature = \"term-heap-kernel-migration\")]\n                let pending = usize::from(self.pending_callable_admission_root.is_some());",
+            )
+            .count(),
+        1,
+        "selected root census retains the callable-admission root without legacy HO roots"
+    );
     assert_eq!(
         interp
             .matches("pending_callable_admission: Option<PendingCallableAdmissionRetry>")
@@ -965,6 +1032,13 @@ fn callable_generation_authority_and_holder_census_is_exact() {
             expected(&[("crates/dreamvm-interp/src/lib.rs", 1)]),
         ),
         (
+            ".admit_local_fun_identity(",
+            expected(&[
+                ("crates/dreamvm-code-server/src/registry.rs", 1),
+                ("crates/dreamvm-interp/src/lib.rs", 1),
+            ]),
+        ),
+        (
             ".admit_current_module(",
             expected(&[("crates/dreamvm-interp/src/lib.rs", 1)]),
         ),
@@ -996,7 +1070,7 @@ fn callable_generation_authority_and_holder_census_is_exact() {
         ),
         (
             "pending_callable_admission_root",
-            expected(&[("crates/dreamvm-interp/src/lib.rs", 18)]),
+            expected(&[("crates/dreamvm-interp/src/lib.rs", 19)]),
         ),
         (
             ".prepare_old_callable_purge(",

@@ -93,6 +93,52 @@ impl fmt::Display for TrapTuple2BuildRejection {
 
 impl std::error::Error for TrapTuple2BuildRejection {}
 
+/// Immutable owners for the boot-time `erl_prim_loader` persistent term.
+///
+/// The key is the portable atom `erl_prim_loader`. The value owns one
+/// manifest-free same-VM Fragment containing exactly `{efile, undefined}`.
+/// Neither owner exposes its Fragment backing or a VM-local execution word.
+#[doc(hidden)]
+#[must_use = "the boot persistent-term owners must publish or retire"]
+pub struct PrimLoaderPersistentTermSeed {
+    key: OwnedTerm,
+    value: OwnedTerm,
+}
+
+impl PrimLoaderPersistentTermSeed {
+    /// Consume the seed into the exact key and value owners.
+    #[must_use]
+    pub fn into_parts(self) -> (OwnedTerm, OwnedTerm) {
+        (self.key, self.value)
+    }
+}
+
+/// Why the fixed boot-time persistent-term owners could not be produced.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrimLoaderPersistentTermSeedRejection {
+    /// A supplied atom was not the expected canonical registry identity.
+    AtomIdentity,
+    /// The private tuple Fragment could not be built.
+    Tuple(TrapTuple2BuildRejection),
+    /// The unique tuple Fragment could not enter immutable owned authority.
+    Publication(OwnedTermPublicationRejection),
+}
+
+impl fmt::Display for PrimLoaderPersistentTermSeedRejection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AtomIdentity => {
+                formatter.write_str("the prim-loader persistent-term seed atoms are not canonical")
+            }
+            Self::Tuple(rejection) => write!(formatter, "{rejection}"),
+            Self::Publication(rejection) => write!(formatter, "{rejection}"),
+        }
+    }
+}
+
+impl std::error::Error for PrimLoaderPersistentTermSeedRejection {}
+
 /// Why one destination-scoped `{rust_panic, Binary}` owner could not be built.
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -562,6 +608,10 @@ pub struct SchedulerTermLease {
 }
 
 impl SchedulerTermLease {
+    pub(super) fn vm_identity_domain(&self) -> VmIdentityDomain {
+        self.state.vm.clone()
+    }
+
     #[cfg(test)]
     pub(super) fn domain_weak_count(&self) -> usize {
         Arc::weak_count(&self.state)
@@ -640,6 +690,56 @@ impl SchedulerTermLease {
         second: &AtomIndex,
     ) -> Result<DetachedTerm, TrapTuple2BuildRejection> {
         self.build_trap_return_tuple2_atoms_inner(first, second, TrapTuple2BuildFault::None)
+    }
+
+    /// Build the fixed boot-time persistent term
+    /// `erl_prim_loader => {efile, undefined}`.
+    ///
+    /// The caller supplies atom indices already resolved by this VM's atom
+    /// authority. This facade verifies their canonical registry identities and
+    /// exact names before any Fragment work. The returned key is portable
+    /// semantic atom ownership; the value owns one immutable, manifest-free
+    /// Fragment produced by the same audited tuple builder as scheduler trap
+    /// returns. Publication into a persistent-term table remains a separate
+    /// owner transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed identity, tuple construction, or immutable publication
+    /// rejection before either owner can enter a table.
+    #[doc(hidden)]
+    pub fn build_prim_loader_persistent_term_seed(
+        &self,
+        key: &AtomIndex,
+        efile: &AtomIndex,
+        undefined: &AtomIndex,
+    ) -> Result<PrimLoaderPersistentTermSeed, PrimLoaderPersistentTermSeedRejection> {
+        for (atom, expected) in [
+            (key, "erl_prim_loader"),
+            (efile, "efile"),
+            (undefined, "undefined"),
+        ] {
+            let Some(resolved) = atom_registry::resolve(atom.index()) else {
+                return Err(PrimLoaderPersistentTermSeedRejection::AtomIdentity);
+            };
+            if resolved.atom_index() != atom
+                || atom.generation() != 0
+                || atom.reserved() != 0
+                || atom.atom().as_str() != expected
+            {
+                return Err(PrimLoaderPersistentTermSeedRejection::AtomIdentity);
+            }
+        }
+
+        let value = self
+            .build_trap_return_tuple2_atoms(efile, undefined)
+            .map_err(PrimLoaderPersistentTermSeedRejection::Tuple)?
+            .into_owned()
+            .map_err(PrimLoaderPersistentTermSeedRejection::Publication)?;
+        Ok(PrimLoaderPersistentTermSeed {
+            key: OwnedTerm::portable_atom(key.atom().clone()),
+            value,
+        })
     }
 
     #[cfg(test)]
@@ -1764,6 +1864,70 @@ mod tests {
             lease.fragment_lifecycle_snapshot_for_test(),
             before_closed,
             "the closed-domain preflight must reject before structural or Fragment work"
+        );
+    }
+
+    #[test]
+    fn prim_loader_seed_returns_exact_owned_pair_and_rejects_before_publication() {
+        use crate::OwnedTermRolePath;
+
+        let vm = VmIdentityDomain::new();
+        let runtime_owner = VmIdentityRuntimeOwner::new(vm);
+        let (_owner, lease) = runtime_owner.claim_term_domain_owner().unwrap();
+        let key = atom_registry::intern_atom(&Atom::known("erl_prim_loader"));
+        let efile = atom_registry::intern_atom(&Atom::known("efile"));
+        let undefined = atom_registry::intern_atom(&Atom::known("undefined"));
+        let before = lease.fragment_lifecycle_snapshot_for_test();
+
+        let seed = lease
+            .build_prim_loader_persistent_term_seed(&key, &efile, &undefined)
+            .unwrap();
+        let live = lease.fragment_lifecycle_snapshot_for_test();
+        assert_eq!(live.builds, before.builds + 1);
+        assert_eq!(live.seals, before.seals + 1);
+        assert_eq!(live.live_registrations, before.live_registrations + 1);
+        let (owned_key, owned_value) = seed.into_parts();
+        assert_eq!(owned_key.as_portable_atom(), Some(key.atom()));
+
+        let fields = owned_value
+            .select_same_backing_roles(
+                [
+                    OwnedTermRolePath::root().tuple_field(0).unwrap(),
+                    OwnedTermRolePath::root().tuple_field(1).unwrap(),
+                ]
+                .into(),
+            )
+            .unwrap()
+            .into_roles();
+        assert_eq!(fields[0].as_portable_atom(), Some(efile.atom()));
+        assert_eq!(fields[1].as_portable_atom(), Some(undefined.atom()));
+        drop(fields);
+        assert_eq!(
+            lease
+                .fragment_lifecycle_snapshot_for_test()
+                .live_registrations,
+            before.live_registrations
+        );
+
+        let after_valid = lease.fragment_lifecycle_snapshot_for_test();
+        let wrong_name = atom_registry::intern_atom(&Atom::known("ok"));
+        assert_eq!(
+            lease
+                .build_prim_loader_persistent_term_seed(&wrong_name, &efile, &undefined)
+                .err(),
+            Some(PrimLoaderPersistentTermSeedRejection::AtomIdentity)
+        );
+        let forged = AtomIndex::pack(efile.atom().clone(), undefined.index(), 0);
+        assert_eq!(
+            lease
+                .build_prim_loader_persistent_term_seed(&key, &forged, &undefined)
+                .err(),
+            Some(PrimLoaderPersistentTermSeedRejection::AtomIdentity)
+        );
+        assert_eq!(
+            lease.fragment_lifecycle_snapshot_for_test(),
+            after_valid,
+            "name and registry-identity rejection must precede Fragment publication"
         );
     }
 

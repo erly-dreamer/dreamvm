@@ -59,7 +59,7 @@
 //! 2. **Commit.** Once the coordinator has collected `ok` from every expected
 //!    participant, it broadcasts `{hot_reload_commit, UpdateId}`. Each
 //!    participant atomically swaps the staged candidate into the registry
-//!    ([`dreamvm_code_server::CodeServer::load_module`]) and drives
+//!    (`dreamvm_code_server::CodeServer::load_module`) and drives
 //!    `code_change/3` on the affected gen_server, supervisor, and gen_statem
 //!    processes.
 //! 3. **Abort.** Any participant `{error, _}` on prepare, or a coordinator or

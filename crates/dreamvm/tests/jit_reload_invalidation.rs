@@ -61,7 +61,7 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
 
 /// Lower a committed `.beam` into a `DreamModule` against the scheduler's atom
 /// table + BIF surface.
-fn lower_beam(sched: &Scheduler, beam: &Path) -> DreamModule {
+fn lower_beam(_sched: &Scheduler, beam: &Path) -> DreamModule {
     let bytes = std::fs::read(beam).expect("read fixture .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
     lower(&repr, &dreamvm::build_bif_table()).expect("lower module")

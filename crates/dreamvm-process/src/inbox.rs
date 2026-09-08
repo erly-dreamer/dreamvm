@@ -905,26 +905,12 @@ impl ResidentInboxMsgToken {
         }
     }
 
-    fn into_seq_trace_token(self) -> Self {
+    pub(crate) fn into_seq_trace_token(self) -> Self {
         match self {
             Self::MonitorDown(message) => message.into_token(),
             token => token,
         }
     }
-}
-
-/// Rootless result of consuming one selected mailbox token.
-///
-/// The live label never leaves the inbox terminal in this shape. The caller's
-/// infallible commit closure moves that word directly into the receiver's
-/// active token slot and returns only the scalar snapshot needed to interpret
-/// the separately detached owned label.
-#[cfg(feature = "term-heap-kernel-migration")]
-#[derive(Debug)]
-pub(crate) enum ResidentNativeReceiveTokenDisposition {
-    Preserve,
-    Reset,
-    Install(ResidentSeqTraceMetadata),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3499,6 +3485,20 @@ pub struct DeferredMessagePublicationReservation {
     index: usize,
     id: u64,
     message_count: usize,
+}
+
+/// Allocation-complete conversion of one selected signal-fold placeholder.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a signal-fold reservation must publish or cancel"]
+pub struct ResidentSignalFoldPublicationReservation {
+    reservation: InboxPublicationReservation,
+    final_state: InboxPublicationFinalState,
+    index: usize,
+    generation: core::num::NonZeroU64,
+    monitor_down: Option<ResidentMonitorDownMessageBox>,
+    priority: bool,
+    root_count: usize,
 }
 
 /// Precommit rejection of an exact resident inbox publication credit.
@@ -6871,6 +6871,9 @@ impl StagedSignal {
                 StagedSignalKind::InetControlOwnerGrant { grant }
             }
             Signal::DeferredMessage { id } => StagedSignalKind::DeferredMessage { id },
+            Signal::ResidentSignalFold { .. } => {
+                panic!("a process-owned signal-fold placeholder cannot cross owners")
+            }
             Signal::Exit { .. }
             | Signal::PortExit { .. }
             | Signal::Down { .. }
@@ -9242,6 +9245,203 @@ impl Inbox {
         self.removals = final_state.removals;
     }
 
+    /// Reserve the exact message conversion of one resident signal marker.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn reserve_resident_signal_fold_publication(
+        &mut self,
+        generation: core::num::NonZeroU64,
+        priority: bool,
+        root_count: usize,
+        monitor_ref: Option<Ref>,
+    ) -> Result<ResidentSignalFoldPublicationReservation, ()> {
+        if !(1..=2).contains(&root_count) {
+            return Err(());
+        }
+        let Some(index) = self.entries.iter().position(|entry| {
+            matches!(
+                entry,
+                InboxEntry::Signal(signal)
+                    if matches!(
+                        signal.as_ref(),
+                        Signal::ResidentSignalFold {
+                            generation: installed
+                        } if *installed == generation
+                    )
+            )
+        }) else {
+            return Err(());
+        };
+        let monitor_down = match monitor_ref {
+            Some(monitor_ref) => {
+                Some(ResidentMonitorDownMessageBox::try_new(monitor_ref).map_err(|_| ())?)
+            }
+            None => None,
+        };
+        let after_counts = self.message_counts.checked_add(1, root_count).ok_or(())?;
+        let signal_count = self.signal_count.checked_sub(1).ok_or(())?;
+        let reservation = self.publication_identity.reserve().map_err(|_| ())?;
+        if priority {
+            self.priority_messages.try_reserve(1).map_err(|_| ())?;
+        }
+        let snapshot = self.publication_snapshot();
+        let final_state = InboxPublicationFinalState {
+            entries_len: if priority {
+                snapshot.entries_len.checked_sub(1).ok_or(())?
+            } else {
+                snapshot.entries_len
+            },
+            entries_capacity: snapshot.entries_capacity,
+            priority_messages_len: if priority {
+                snapshot.priority_messages_len.checked_add(1).ok_or(())?
+            } else {
+                snapshot.priority_messages_len
+            },
+            priority_messages_capacity: snapshot.priority_messages_capacity,
+            high_prio_len: snapshot.high_prio_len,
+            high_prio_capacity: snapshot.high_prio_capacity,
+            save_ptr: if priority && index < snapshot.save_ptr {
+                snapshot.save_ptr.checked_sub(1).ok_or(())?
+            } else if !priority && index < snapshot.save_ptr {
+                index
+            } else {
+                snapshot.save_ptr
+            },
+            priority_save_ptr: if priority {
+                0
+            } else {
+                snapshot.priority_save_ptr
+            },
+            message_counts: after_counts.0,
+            signal_count,
+            signal_floor: if priority {
+                index.min(snapshot.entries_len.saturating_sub(1))
+            } else {
+                snapshot.signal_floor.max(index).checked_add(1).ok_or(())?
+            },
+            removals: if priority {
+                snapshot.removals.checked_add(1).ok_or(())?
+            } else {
+                snapshot.removals
+            },
+        };
+        Ok(ResidentSignalFoldPublicationReservation {
+            reservation: reservation.seal(snapshot),
+            final_state,
+            index,
+            generation,
+            monitor_down,
+            priority,
+            root_count,
+        })
+    }
+
+    /// Release an unchanged selected signal-fold publication reservation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn cancel_resident_signal_fold_publication(
+        &mut self,
+        reservation: ResidentSignalFoldPublicationReservation,
+    ) -> Result<(), ResidentInboxPublicationCreditRejection> {
+        reservation.reservation.validate(
+            self,
+            reservation.final_state,
+            reservation
+                .reservation
+                .rollback
+                .map(|_| reservation.final_state),
+        )?;
+        drop(reservation);
+        Ok(())
+    }
+
+    /// Replace one exact signal-fold marker with its built resident message.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn publish_resident_signal_fold(
+        &mut self,
+        reservation: ResidentSignalFoldPublicationReservation,
+        term: ExecutionWord,
+        token: ResidentInboxMsgToken,
+    ) {
+        assert_eq!(
+            reservation.root_count,
+            message_gc_root_count(&token),
+            "one signal-fold reservation retains its exact message root shape"
+        );
+        reservation
+            .reservation
+            .validate(
+                self,
+                reservation.final_state,
+                reservation
+                    .reservation
+                    .rollback
+                    .map(|_| reservation.final_state),
+            )
+            .expect("one signal-fold terminal retains its inbox reservation");
+        let entry = InboxEntry::Message {
+            term,
+            token: match reservation.monitor_down {
+                Some(monitor_down) => {
+                    ResidentInboxMsgToken::MonitorDown(monitor_down.install_token(token))
+                }
+                None => token,
+            },
+        };
+        let Some(InboxEntry::Signal(placeholder)) = self.entries.get(reservation.index) else {
+            unreachable!("one signal-fold terminal retains its exact marker")
+        };
+        assert!(matches!(
+            placeholder.as_ref(),
+            Signal::ResidentSignalFold {
+                generation: installed
+            } if *installed == reservation.generation
+        ));
+        if reservation.priority {
+            let removed = self
+                .entries
+                .remove(reservation.index)
+                .expect("one signal-fold priority terminal retains its marker");
+            assert!(matches!(removed, InboxEntry::Signal(_)));
+            self.priority_messages.push_back(entry);
+        } else {
+            self.entries[reservation.index] = entry;
+        }
+        let final_state = reservation.final_state;
+        reservation.reservation.finish();
+        self.save_ptr = final_state.save_ptr;
+        self.priority_save_ptr = final_state.priority_save_ptr;
+        self.message_counts.0 = final_state.message_counts;
+        self.signal_count = final_state.signal_count;
+        self.signal_floor = final_state.signal_floor;
+        self.removals = final_state.removals;
+    }
+
+    /// Remove one exact signal-fold marker after a non-converting terminal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn discard_resident_signal_fold_placeholder(
+        &mut self,
+        generation: core::num::NonZeroU64,
+    ) -> bool {
+        let Some(index) = self.entries.iter().position(|entry| {
+            matches!(
+                entry,
+                InboxEntry::Signal(signal)
+                    if matches!(
+                        signal.as_ref(),
+                        Signal::ResidentSignalFold {
+                            generation: installed
+                        } if *installed == generation
+                    )
+            )
+        }) else {
+            return false;
+        };
+        let removed = self.remove_entry(index);
+        assert!(matches!(removed, InboxEntry::Signal(_)));
+        self.signal_count -= 1;
+        self.signal_floor = self.signal_floor.min(index);
+        true
+    }
+
     /// Construct an empty inbox.
     pub fn new() -> Self {
         Self {
@@ -11546,82 +11746,6 @@ impl Inbox {
         Some(token)
     }
 
-    /// Detach and consume the current selected native mailbox message.
-    ///
-    /// `detach` receives only the current payload and optional live trace-label
-    /// words. The inbox stays byte-for-byte unchanged until that closure
-    /// succeeds. The infallible `install` terminal then consumes the resident
-    /// token before this method returns, so neither the token nor its label word
-    /// can escape the process layer. Only the detached result and rootless
-    /// scalar disposition cross the boundary.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn try_take_current_resident_message<R, E>(
-        &mut self,
-        detach: impl FnOnce(ExecutionWord, Option<ExecutionWord>) -> Result<R, E>,
-        install: impl FnOnce(ResidentInboxMsgToken, &mut R) -> ResidentNativeReceiveTokenDisposition,
-    ) -> Result<Option<(R, ResidentNativeReceiveTokenDisposition)>, E> {
-        enum CurrentMessage {
-            Priority(usize),
-            Ordinary(usize),
-        }
-
-        let current = if self.priority_save_ptr < self.priority_messages.len() {
-            Some(CurrentMessage::Priority(self.priority_save_ptr))
-        } else {
-            self.first_message_index_from(self.save_ptr)
-                .map(CurrentMessage::Ordinary)
-        };
-        let Some(current) = current else {
-            return Ok(None);
-        };
-        let entry = match current {
-            CurrentMessage::Priority(index) => self
-                .priority_messages
-                .get(index)
-                .expect("the selected priority candidate remains in bounds"),
-            CurrentMessage::Ordinary(index) => self
-                .entries
-                .get(index)
-                .expect("the selected ordinary candidate remains in bounds"),
-        };
-        let InboxEntry::Message { term, token } = entry else {
-            unreachable!("a selected current-message index identifies one message")
-        };
-        let payload = *term;
-        let live_label = token.live_label();
-
-        let mut detached = detach(payload, live_label)?;
-        let removed = match current {
-            CurrentMessage::Priority(index) => {
-                let removed = self
-                    .priority_messages
-                    .remove(index)
-                    .expect("the detached priority candidate remains installed");
-                if let InboxEntry::Message { token, .. } = &removed {
-                    self.remove_message_counts(1, message_gc_root_count(token));
-                } else {
-                    unreachable!("the detached priority candidate remains a message")
-                }
-                self.bump_receive_generation()
-                    .expect("resident inbox receive generation exhausted");
-                removed
-            }
-            CurrentMessage::Ordinary(index) => self.remove_entry(index),
-        };
-        self.save_ptr = 0;
-        self.priority_save_ptr = 0;
-        let InboxEntry::Message {
-            term: removed_payload,
-            token,
-        } = removed
-        else {
-            unreachable!("the detached current candidate remains a message")
-        };
-        debug_assert_eq!(removed_payload, payload);
-        let disposition = install(token.into_seq_trace_token(), &mut detached);
-        Ok(Some((detached, disposition)))
-    }
-
     /// Remove the current candidate message, discarding its token.
     ///
     /// The token-agnostic shim for callers that never carry a seq_trace token.
@@ -11768,9 +11892,9 @@ impl Inbox {
     /// traversal.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn visit_roots_mut(
-        &mut self,
-        mut visit: impl for<'slot> FnMut(InboxRootKind, &'slot mut ExecutionWord),
+    pub fn visit_roots_mut<'roots>(
+        &'roots mut self,
+        mut visit: impl FnMut(InboxRootKind, &'roots mut ExecutionWord),
     ) -> InboxFragmentRootAuthority {
         let mut expected_signal_roots = 0usize;
         self.resident_signal_root_counts(|_| {
@@ -12484,6 +12608,111 @@ impl Inbox {
                 InboxEntry::Message { .. } => None,
             })
             .flatten()
+    }
+
+    /// Whether the next ordinary signal needs the selected owner signal fold.
+    ///
+    /// The signal stays in place. A direct kill remains ahead of this lane and
+    /// therefore prevents admission until the owner has applied it.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    pub(crate) fn next_signal_is_resident_fold_candidate(&self) -> bool {
+        if !self.high_prio.is_empty() || self.signal_count == 0 {
+            return false;
+        }
+        self.entries
+            .iter()
+            .skip(self.signal_floor)
+            .find_map(|entry| match entry {
+                InboxEntry::Signal(signal) => Some(matches!(
+                    &**signal,
+                    Signal::Exit { .. }
+                        | Signal::PortExit { .. }
+                        | Signal::Down { .. }
+                        | Signal::AliasMsg { .. }
+                )),
+                InboxEntry::Message { .. } => None,
+            })
+            .unwrap_or(false)
+    }
+
+    /// Return the generation of the next ordinary signal-fold placeholder.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn next_resident_signal_fold_placeholder(&self) -> Option<core::num::NonZeroU64> {
+        if !self.high_prio.is_empty() || self.signal_count == 0 {
+            return None;
+        }
+        self.entries
+            .iter()
+            .skip(self.signal_floor)
+            .find_map(|entry| match entry {
+                InboxEntry::Signal(signal) => match signal.as_ref() {
+                    Signal::ResidentSignalFold { generation } => Some(Some(*generation)),
+                    _ => Some(None),
+                },
+                InboxEntry::Message { .. } => None,
+            })
+            .flatten()
+    }
+
+    /// Move the next preclassified signal into its process-owned holder.
+    ///
+    /// The rootless marker replaces the signal inside the existing box, so
+    /// this transfer allocates nothing and leaves all queue counters and
+    /// physical positions unchanged.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_resident_signal_fold_placeholder(
+        &mut self,
+        generation: core::num::NonZeroU64,
+    ) -> Option<Signal> {
+        if !self.next_signal_is_resident_fold_candidate() {
+            return None;
+        }
+        let signal = self
+            .entries
+            .iter_mut()
+            .skip(self.signal_floor)
+            .find_map(|entry| match entry {
+                InboxEntry::Signal(signal) => Some(signal),
+                InboxEntry::Message { .. } => None,
+            })
+            .expect("the immutable fold probe retains the first ordinary signal");
+        Some(std::mem::replace(
+            signal.as_mut(),
+            Signal::ResidentSignalFold { generation },
+        ))
+    }
+
+    /// Restore one cancelled signal fold at its exact arrival position.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn restore_resident_signal_fold_placeholder(
+        &mut self,
+        generation: core::num::NonZeroU64,
+        signal: Signal,
+    ) -> Result<(), Signal> {
+        let Some(slot) = self.entries.iter_mut().find_map(|entry| match entry {
+            InboxEntry::Signal(slot)
+                if matches!(
+                    slot.as_ref(),
+                    Signal::ResidentSignalFold {
+                        generation: installed
+                    } if *installed == generation
+                ) =>
+            {
+                Some(slot)
+            }
+            InboxEntry::Signal(_) | InboxEntry::Message { .. } => None,
+        }) else {
+            return Err(signal);
+        };
+        let placeholder = std::mem::replace(slot.as_mut(), signal);
+        assert!(matches!(
+            placeholder,
+            Signal::ResidentSignalFold {
+                generation: installed
+            } if installed == generation
+        ));
+        Ok(())
     }
 
     /// Consume the preclassified internal task after holder reservation.
@@ -16230,6 +16459,66 @@ mod migration_tests {
         );
         assert_eq!(inbox.priority_messages.len(), 2);
         assert_eq!(inbox.entries.len(), 2);
+    }
+
+    #[test]
+    fn selected_signal_fold_priority_publication_preserves_exact_lane_order() {
+        let mut inbox = Inbox::new();
+        publish_reserved_message(&mut inbox, 10, false);
+        let generation = core::num::NonZeroU64::new(1).expect("nonzero generation");
+        inbox.push_signal(Signal::ResidentSignalFold { generation });
+        publish_reserved_message(&mut inbox, 20, false);
+
+        let reservation = inbox
+            .reserve_resident_signal_fold_publication(generation, true, 1, None)
+            .expect("the unchanged marker reserves one priority terminal");
+        let folded = dreamvm_term::execution_word_proof()
+            .small(99)
+            .expect("fixture folded message");
+        inbox.publish_resident_signal_fold(reservation, folded, ResidentInboxMsgToken::Nil);
+
+        let mut payloads = Vec::new();
+        let authority = inbox.visit_roots_mut(|role, word| {
+            if role == InboxRootKind::Message {
+                payloads.push(*word);
+            }
+        });
+        authority.retain();
+        let proof = dreamvm_term::execution_word_proof();
+        assert_eq!(
+            payloads,
+            [99, 10, 20].map(|value| proof.small(value).expect("fixture small")),
+            "one priority fold precedes existing ordinary FIFO without reordering it"
+        );
+        assert_eq!(inbox.signal_len(), 0);
+        assert_eq!(inbox.resident_root_counts(), (3, 0));
+    }
+
+    #[test]
+    fn selected_signal_fold_refusal_keeps_the_marker_and_counters_unchanged() {
+        let mut inbox = Inbox::new();
+        let generation = core::num::NonZeroU64::new(7).expect("nonzero generation");
+        inbox.push_signal(Signal::ResidentSignalFold { generation });
+        let before = inbox.publication_snapshot();
+        let reservation = inbox
+            .reserve_resident_signal_fold_publication(generation, false, 1, None)
+            .expect("one exact terminal reservation");
+        inbox
+            .cancel_resident_signal_fold_publication(reservation)
+            .expect("the unchanged marker cancels its terminal");
+        let after = inbox.publication_snapshot();
+        assert_eq!(after.entries_len, before.entries_len);
+        assert_eq!(after.priority_messages_len, before.priority_messages_len);
+        assert_eq!(after.message_counts, before.message_counts);
+        assert_eq!(after.signal_count, before.signal_count);
+        assert_eq!(after.save_ptr, before.save_ptr);
+        assert_eq!(after.priority_save_ptr, before.priority_save_ptr);
+        assert_eq!(after.signal_floor, before.signal_floor);
+        assert_eq!(after.removals, before.removals);
+        assert_eq!(
+            inbox.next_resident_signal_fold_placeholder(),
+            Some(generation)
+        );
     }
 
     #[test]

@@ -77,20 +77,29 @@
 //!
 //! [`persistent_term`]: https://www.erlang.org/doc/man/persistent_term.html
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod bifs;
 pub mod dispatch;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod helpers;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod selected_store;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod store;
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dispatch::BifTable;
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn};
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use selected_store::{PersistentTermTable, ResidentPutNewOutcome};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use store::PersistentTermTable;
 
 /// Snapshot the entire store as owned `(key, value)` pairs.
 ///
 /// Intended for diagnostics and tests; prefer [`PersistentTermTable::get`] for
 /// single-key lookups in production paths.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn diag_snapshot(table: &PersistentTermTable) -> Vec<(dreamvm_term::Term, dreamvm_term::Term)> {
     table.all_pairs()
 }
@@ -98,6 +107,7 @@ pub fn diag_snapshot(table: &PersistentTermTable) -> Vec<(dreamvm_term::Term, dr
 /// Look up a single key, returning `None` if absent.
 ///
 /// This is a thin wrapper over [`PersistentTermTable::get`].
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn diag_get(
     key: &dreamvm_term::Term,
     table: &PersistentTermTable,
@@ -109,6 +119,7 @@ pub fn diag_get(
 ///
 /// Test-only convenience. OTP does not export a bulk `erase`, so this helper is
 /// not reachable from BEAM code; Rust tests use it to start from an empty table.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn reset_for_test(table: &PersistentTermTable) {
     table.erase_all();
 }

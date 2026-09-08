@@ -6204,17 +6204,20 @@ mod tests {
     // foldl / foldr
     // -----------------------------------------------------------------------
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     struct SumProcess {
         /// The calls received: (fun_term, [obj, acc]).
         calls: Vec<(Term, Vec<Term>)>,
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     impl SumProcess {
         fn new() -> Self {
             Self { calls: Vec::new() }
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     impl dreamvm_bif_traits::BifProcess for SumProcess {
         type Ctx<'a> = ();
         fn set_exception(&mut self, _exc: dreamvm_error::Exception) {}
@@ -6246,6 +6249,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn foldl_sums_all_values() {
         // OTP: ets:foldl(Fun, Acc0, Tab) folds left over table objects.
         // Source: lib/stdlib/src/ets.erl::foldl/3 (line 2487).
@@ -6278,6 +6282,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn foldl_threads_real_ctx_to_fold_fun() {
         // A.2 regression: the ETS HO fold path must thread the *real* process
         // context into apply_fun, not None. Before F.3/A.2 the interp dispatch
@@ -6335,6 +6340,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn foldl_empty_table_returns_initial_acc() {
         // OTP: ets:foldl on an empty table returns Acc0.
         let mut reg = new_registry();
@@ -6356,6 +6362,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn foldr_sums_all_values() {
         // OTP: ets:foldr(Fun, Acc0, Tab) folds right over table objects.
         // Source: lib/stdlib/src/ets.erl::foldr/3 (line 2529).
@@ -6384,6 +6391,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn foldr_ordered_set_visits_in_reverse_key_order() {
         // For ordered_set, foldr visits keys in descending order.
         // We verify this by tracking which key (element 1) each call sees.

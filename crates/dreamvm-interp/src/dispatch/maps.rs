@@ -9,14 +9,21 @@
 //! active-module binding, so they extract cleanly. `is_map` lives with the
 //! other type-test guards in [`super::guards`].
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_ir::{Label, Operand, Register};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use smallvec::SmallVec;
 
-#[cfg(feature = "test-observability")]
+#[cfg(all(
+    feature = "test-observability",
+    not(feature = "term-heap-kernel-migration")
+))]
 use crate::map_update_observation::{
     MapUpdateBackend, MapUpdateOperation, MapUpdateSource, begin_map_update_observation,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::{
     ActiveExecutionModule as DreamModule, InterpError, ProcessImpl, SchedulingPolicy, eval_operand,
     resolve_label, store_register,
@@ -31,6 +38,7 @@ use crate::{
 /// incarnation. VM authority is validated at ingress and routing seams, not by
 /// map-key equality.
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn flat_map_position(entries: &[(Term, Term)], key: &Term) -> Option<usize> {
     if let Ok(index) = entries.binary_search_by(|(candidate, _)| candidate.cmp(key))
         && &entries[index].0 == key
@@ -47,6 +55,7 @@ fn flat_map_position(entries: &[(Term, Term)], key: &Term) -> Option<usize> {
 /// for the first missing key reported by `put_map_exact`, even though general
 /// BEAM term comparison orders atoms by name.
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn otp_flatmap_update_key_cmp(left: &Term, right: &Term) -> std::cmp::Ordering {
     left.cmp_otp_loader_map_key(right)
 }
@@ -57,6 +66,7 @@ fn otp_flatmap_update_key_cmp(left: &Term, right: &Term) -> std::cmp::Ordering {
 /// permits a register key only for the single-pair form. Stable sorting keeps
 /// input order among equal keys, so malformed constructed IR still contains
 /// duplicate updates by applying the rightmost value last.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn otp_map_update_pair_order<P: SchedulingPolicy>(
     process: &ProcessImpl<P>,
     module: &DreamModule,
@@ -84,6 +94,7 @@ fn otp_map_update_pair_order<P: SchedulingPolicy>(
 /// Validated BEAM map-update lists have unique keys. The reverse duplicate
 /// scan is bounded containment for directly constructed malformed IR and
 /// ensures its final rightmost value controls the no-op decision.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn hamt_updates_preserve_existing_words<'a>(
     updates: &[(Term, Term)],
     mut existing_value: impl FnMut(&Term) -> Option<&'a Term>,
@@ -257,6 +268,7 @@ pub(crate) fn has_map_fields<P: SchedulingPolicy>(
 ///
 /// OTP source: erts/emulator/beam/emu/ops.tab put_map_assoc ->
 /// i_put_map_assoc; erts_maps_put in erl_map.c.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -501,6 +513,7 @@ pub(crate) fn put_map_assoc<P: SchedulingPolicy>(
 ///
 /// OTP source: erts/emulator/beam/emu/ops.tab put_map_exact ->
 /// sorted_put_map_exact; erts_maps_update in erl_map.c.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn put_map_exact<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -702,7 +715,7 @@ pub(crate) fn put_map_exact<P: SchedulingPolicy>(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     //! Unit tests for the HAMT map opcode arms.
     //!

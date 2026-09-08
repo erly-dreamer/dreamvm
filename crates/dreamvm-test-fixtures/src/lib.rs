@@ -35,6 +35,7 @@ static NET_KERNEL_VALUE_PROBE_BEAM: &[u8] =
 static REMOVED_GET_STACKTRACE_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/removed_get_stacktrace_probe.beam");
 static COMPARE_BEAM: &[u8] = include_bytes!("../fixtures/compare.beam");
+static COMPARISON_BIF_SITES_BEAM: &[u8] = include_bytes!("../fixtures/comparison_bif_sites.beam");
 static COMPILED_MAGIC_REF_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/compiled_magic_ref_test.beam");
 // cprof differential driver: runs the OTP `cprof` profiler (call-count
@@ -363,8 +364,7 @@ static JIT_RECURSION_CALLOUT_EXT_BEAM: &[u8] =
     include_bytes!("../fixtures/jit_recursion_callout_ext.beam");
 static JIT_RECURSION_CALLOUT_LEAF_BEAM: &[u8] =
     include_bytes!("../fixtures/jit_recursion_callout_leaf.beam");
-static CALL_EXT_APPEND_PROBE_BEAM: &[u8] =
-    include_bytes!("../fixtures/call_ext_append_probe.beam");
+static CALL_EXT_APPEND_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/call_ext_append_probe.beam");
 static CALLEXT_BIF_LOOP_BEAM: &[u8] = include_bytes!("../fixtures/callext_bif_loop.beam");
 static PING_PONG_BENCH_BEAM: &[u8] = include_bytes!("../fixtures/ping_pong_bench.beam");
 
@@ -2041,6 +2041,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "arith" => ARITH_BEAM,
         "application_get_env_probe" => APPLICATION_GET_ENV_PROBE_BEAM,
         "compare" => COMPARE_BEAM,
+        "comparison_bif_sites" => COMPARISON_BIF_SITES_BEAM,
         "compiled_magic_ref_test" => COMPILED_MAGIC_REF_TEST_BEAM,
         "cprof_driver" => CPROF_DRIVER_BEAM,
         "d1c_stub" => D1C_STUB_BEAM,
@@ -2711,6 +2712,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cfg_reload_driver_v2",
         "closure_spawn_runs",
         "compare",
+        "comparison_bif_sites",
         "compiled_magic_ref_test",
         "cons_ops_test",
         "context_reductions",

@@ -50,7 +50,10 @@ fn selected_builder_is_bounded_without_a_total_message_cap() {
         "current: Option<ExecutionWord>",
         "built: Vec<ExecutionWord>",
     ] {
-        assert!(builder.contains(required), "missing selected field {required}");
+        assert!(
+            builder.contains(required),
+            "missing selected field {required}"
+        );
     }
     for forbidden in ["Term,", "OffHeapTerm", "max_message", "truncate"] {
         assert!(
@@ -138,6 +141,84 @@ fn placeholder_and_partial_roots_survive_every_precommit_retry() {
     assert!(prepare < reserve && reserve < build);
     assert!(build < cancel && cancel < publish && publish < finish);
     assert!(!drive.contains("take_next_deferred_message_signal"));
+}
+
+#[test]
+fn selected_http_admission_returns_refusal_without_panicking_or_publishing() {
+    let kernel = include_str!("../src/process_kernel.rs");
+    let admission = item(kernel, "pub(crate) fn install_selected_http_delivery(");
+    for required in [
+        ") -> SelectedSocketDataAdmission",
+        "SelectedDeferredHttpMessageBuilder::try_new",
+        "try_push_selected_deferred_message_builder",
+        "SelectedSocketDataAdmission::Absent",
+        "SelectedSocketDataAdmission::Retry",
+        "SelectedSocketDataAdmission::Installed",
+    ] {
+        assert!(
+            admission.contains(required),
+            "missing selected HTTP refusal law {required}"
+        );
+    }
+    for forbidden in [
+        "active HTTP builder scratch allocation failed",
+        "active HTTP placeholder allocation failed",
+        "unwrap_or_else(|_| panic!",
+    ] {
+        assert!(
+            !admission.contains(forbidden),
+            "selected HTTP admission regained fatal refusal {forbidden}"
+        );
+    }
+
+    let prepare = admission
+        .find("SelectedDeferredHttpMessageBuilder::try_new")
+        .expect("builder scratch is prepared first");
+    let placeholder = admission
+        .find("try_push_selected_deferred_message_builder")
+        .expect("placeholder is admitted after scratch preparation");
+    let installed = admission
+        .rfind("SelectedSocketDataAdmission::Installed")
+        .expect("success is reported only after placeholder admission");
+    assert!(prepare < placeholder && placeholder < installed);
+}
+
+#[test]
+fn selected_http_refusal_restores_the_claimed_fifo_head() {
+    let drain = include_str!("../src/run_loop/drain.rs");
+    let ingress = item(drain, "pub(crate) fn deliver_async_io_messages(&mut self)");
+    let http = ingress
+        .find("install_selected_http_delivery")
+        .expect("selected HTTP ingress is live");
+    let http_bin = ingress
+        .find("prepare_selected_http_bin_message_plan")
+        .expect("selected http_bin ingress follows list-mode HTTP");
+    let selected = &ingress[http..http_bin];
+    for required in [
+        "parsed.clone()",
+        "delivery.socket.clone()",
+        "SelectedSocketDataAdmission::Installed",
+        "SelectedSocketDataAdmission::Absent",
+        "SelectedSocketDataAdmission::Retry",
+        "socket_deliveries.restore_front(delivery)",
+        "pending_selected_socket_deliveries = Some(socket_deliveries)",
+        "break;",
+    ] {
+        assert!(
+            selected.contains(required),
+            "missing selected HTTP FIFO refusal law {required}"
+        );
+    }
+    let install = selected
+        .find("install_selected_http_delivery")
+        .expect("destination admission is attempted");
+    let restore = selected
+        .find("socket_deliveries.restore_front(delivery)")
+        .expect("the claimed head is restored");
+    let retain = selected
+        .find("pending_selected_socket_deliveries = Some(socket_deliveries)")
+        .expect("the untouched suffix remains scheduler-owned");
+    assert!(install < restore && restore < retain);
 }
 
 #[test]
@@ -258,6 +339,9 @@ fn real_active_and_passive_http_oracle_remains_pinned() {
         "lists:duplicate(1543, $v)",
         "assert_eq!(\n        otp, dream",
     ] {
-        assert!(oracle.contains(required), "missing real oracle law {required}");
+        assert!(
+            oracle.contains(required),
+            "missing real oracle law {required}"
+        );
     }
 }

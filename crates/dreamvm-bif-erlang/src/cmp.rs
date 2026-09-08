@@ -25,7 +25,16 @@
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, NativeCall};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
+    YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
+    YieldingSemanticPurpose, YieldingSemanticResult, YieldingSemanticStep,
+};
 use dreamvm_term::Term;
 
 // ---------------------------------------------------------------------------
@@ -54,6 +63,7 @@ use dreamvm_term::Term;
 /// which converts the float to a bignum (`double_to_big` / `big_comp`) for
 /// the integer-vs-float cases rather than truncating the integer to a double.
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn beam_eq(a: &Term, b: &Term) -> bool {
     a.cmp_equiv_eq(b)
 }
@@ -93,6 +103,7 @@ pub(crate) fn bool_term(v: bool) -> Term {
 /// `1 == 1.0` is `true`; `a == a` is `true` for all same-type equal values.
 ///
 /// OTP source: `erl_bif_op.c` line 113 (`seq_2` calls `eq`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "==", arity = 2, cost = 1)]
 pub fn bif_eq(a: Term, b: Term) -> Result<Term, Exception> {
     Ok(bool_term(beam_eq(&a, &b)))
@@ -110,6 +121,7 @@ pub fn bif_eq(a: Term, b: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erl_bif_op.c` line 118 (`seqeq_2` calls `CMP_EQ`).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "=:=", arity = 2, cost = 1)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_exact_eq(a: Term, b: Term) -> Result<Term, Exception> {
     Ok(bool_term(a == b))
 }
@@ -124,6 +136,7 @@ pub fn bif_exact_eq(a: Term, b: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erl_bif_op.c` (snot_2, which calls `eq` and negates).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "/=", arity = 2, cost = 1)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ne(a: Term, b: Term) -> Result<Term, Exception> {
     Ok(bool_term(!beam_eq(&a, &b)))
 }
@@ -138,6 +151,7 @@ pub fn bif_ne(a: Term, b: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erl_bif_op.c` (sneqeq_2, which calls `CMP_EQ` and negates).
 #[dreamvm_bif_macro::bif(module = "erlang", name = "=/=", arity = 2, cost = 1)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_exact_ne(a: Term, b: Term) -> Result<Term, Exception> {
     Ok(bool_term(a != b))
 }
@@ -151,6 +165,7 @@ pub fn bif_exact_ne(a: Term, b: Term) -> Result<Term, Exception> {
 /// `1 < 1.0` is `false` (numerically equal). OTP source: `erl_bif_op.c`
 /// `slt_2` calls `CMP_LT` -> `erts_cmp(a, b, 0, 0)`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "<", arity = 2, cost = 1)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_lt(a: Term, b: Term) -> Result<Term, Exception> {
     Ok(bool_term(a.cmp_arith(&b) == Ordering::Less))
 }
@@ -164,6 +179,7 @@ pub fn bif_lt(a: Term, b: Term) -> Result<Term, Exception> {
 /// `1 > 1.0` is `false` (numerically equal). OTP source: `erl_bif_op.c`
 /// `sgt_2` calls `CMP_GT` -> `erts_cmp(a, b, 0, 0)`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = ">", arity = 2, cost = 1)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_gt(a: Term, b: Term) -> Result<Term, Exception> {
     Ok(bool_term(a.cmp_arith(&b) == Ordering::Greater))
 }
@@ -178,6 +194,7 @@ pub fn bif_gt(a: Term, b: Term) -> Result<Term, Exception> {
 /// `1 =< 1.0` and `1.0 =< 1` are both `true` (numerically equal). OTP
 /// source: `erl_bif_op.c` `sle_2` calls `CMP_LE` -> `erts_cmp(a, b, 0, 0)`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "=<", arity = 2, cost = 1)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_lte(a: Term, b: Term) -> Result<Term, Exception> {
     Ok(bool_term(a.cmp_arith(&b) != Ordering::Greater))
 }
@@ -192,6 +209,315 @@ pub fn bif_lte(a: Term, b: Term) -> Result<Term, Exception> {
 /// `1 >= 1.0` is `true` (numerically equal). OTP source: `erl_bif_op.c`
 /// `sge_2` calls `CMP_GE` -> `erts_cmp(a, b, 0, 0)`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = ">=", arity = 2, cost = 1)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_gte(a: Term, b: Term) -> Result<Term, Exception> {
     Ok(bool_term(a.cmp_arith(&b) != Ordering::Less))
+}
+
+// Selected yielding comparison authority.
+
+#[cfg(feature = "term-heap-kernel-migration")]
+const COMPARISON_WORK_PER_SLICE: u32 = 64;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum ComparisonOperator {
+    EquivalentEq,
+    ExactEq,
+    EquivalentNe,
+    ExactNe,
+    Less,
+    Greater,
+    LessOrEqual,
+    GreaterOrEqual,
+    Maximum,
+    Minimum,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ComparisonTerminal {
+    Boolean(bool),
+    Root(YieldingRootId),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ComparisonOperator {
+    const fn purpose(self) -> YieldingSemanticPurpose {
+        match self {
+            Self::EquivalentEq | Self::EquivalentNe => YieldingSemanticPurpose::EquivalentEquality,
+            Self::ExactEq | Self::ExactNe => YieldingSemanticPurpose::ExactEquality,
+            Self::Less
+            | Self::Greater
+            | Self::LessOrEqual
+            | Self::GreaterOrEqual
+            | Self::Maximum
+            | Self::Minimum => YieldingSemanticPurpose::ArithmeticOrder,
+        }
+    }
+
+    fn terminal(
+        self,
+        result: YieldingSemanticResult,
+        left: YieldingRootId,
+        right: YieldingRootId,
+    ) -> Option<ComparisonTerminal> {
+        match (self, result) {
+            (Self::EquivalentEq | Self::ExactEq, YieldingSemanticResult::Equality(equal)) => {
+                Some(ComparisonTerminal::Boolean(equal))
+            }
+            (Self::EquivalentNe | Self::ExactNe, YieldingSemanticResult::Equality(equal)) => {
+                Some(ComparisonTerminal::Boolean(!equal))
+            }
+            (Self::Less, YieldingSemanticResult::Ordering(order)) => {
+                Some(ComparisonTerminal::Boolean(order == Ordering::Less))
+            }
+            (Self::Greater, YieldingSemanticResult::Ordering(order)) => {
+                Some(ComparisonTerminal::Boolean(order == Ordering::Greater))
+            }
+            (Self::LessOrEqual, YieldingSemanticResult::Ordering(order)) => {
+                Some(ComparisonTerminal::Boolean(order != Ordering::Greater))
+            }
+            (Self::GreaterOrEqual, YieldingSemanticResult::Ordering(order)) => {
+                Some(ComparisonTerminal::Boolean(order != Ordering::Less))
+            }
+            (Self::Maximum, YieldingSemanticResult::Ordering(Ordering::Less))
+            | (Self::Minimum, YieldingSemanticResult::Ordering(Ordering::Greater)) => {
+                Some(ComparisonTerminal::Root(right))
+            }
+            (Self::Maximum | Self::Minimum, YieldingSemanticResult::Ordering(_)) => {
+                Some(ComparisonTerminal::Root(left))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ComparisonSeed(ComparisonOperator);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for ComparisonSeed {
+    fn root_seed_count(&self) -> usize {
+        2
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        [YieldingRootSeed::Argument(0), YieldingRootSeed::Argument(1)]
+            .get(index)
+            .copied()
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [left, right] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(ComparisonContinuation {
+            operator: self.0,
+            left: *left,
+            right: *right,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ComparisonContinuation {
+    operator: ComparisonOperator,
+    left: YieldingRootId,
+    right: YieldingRootId,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for ComparisonContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match context.advance_semantic_pair(
+            self.left,
+            self.right,
+            self.operator.purpose(),
+            COMPARISON_WORK_PER_SLICE,
+        )? {
+            YieldingSemanticStep::Pending { reductions } => {
+                Ok(YieldingBifStep::Yielded { reductions })
+            }
+            YieldingSemanticStep::Ready { result, reductions } => {
+                let terminal = self
+                    .operator
+                    .terminal(result, self.left, self.right)
+                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                match terminal {
+                    ComparisonTerminal::Boolean(value) => {
+                        context.return_term(&[], move |builder, roots| {
+                            debug_assert!(roots.is_empty());
+                            let value = builder.atom(erly_symbols::Atom::known(if value {
+                                "true"
+                            } else {
+                                "false"
+                            }))?;
+                            builder.select_result(value)
+                        })?;
+                    }
+                    ComparisonTerminal::Root(root) => context.return_root(root)?,
+                }
+                Ok(YieldingBifStep::Complete { reductions })
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn start_comparison(operator: ComparisonOperator) -> YieldingBifStart {
+    YieldingBifStart::new(ComparisonSeed(operator))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn start_maximum() -> YieldingBifStart {
+    start_comparison(ComparisonOperator::Maximum)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn start_minimum() -> YieldingBifStart {
+    start_comparison(ComparisonOperator::Minimum)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "==",
+    arity = 2,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_eq_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(
+        ComparisonOperator::EquivalentEq,
+    ))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "=:=",
+    arity = 2,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_exact_eq_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(
+        ComparisonOperator::ExactEq,
+    ))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "/=",
+    arity = 2,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_ne_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(
+        ComparisonOperator::EquivalentNe,
+    ))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "=/=",
+    arity = 2,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_exact_ne_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(
+        ComparisonOperator::ExactNe,
+    ))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "<",
+    arity = 2,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_lt_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(ComparisonOperator::Less))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = ">",
+    arity = 2,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_gt_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(
+        ComparisonOperator::Greater,
+    ))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "=<",
+    arity = 2,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_lte_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(
+        ComparisonOperator::LessOrEqual,
+    ))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = ">=",
+    arity = 2,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_gte_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(
+        ComparisonOperator::GreaterOrEqual,
+    ))
 }

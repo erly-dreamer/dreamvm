@@ -2,13 +2,13 @@
 
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 
 use dreamvm_term::{
-    BuiltTerm, FragmentBigIntSign, OwnedBinaryBytes, OwnedTermBoundedVisitEvent,
-    OwnedTermBoundedVisitor, OwnedTermFunHeader, OwnedTermVisitCursor,
-    OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
-    OwnedTermVisitCursorRejection, PreparedTermBuildPlan, RegionSetTermBuildRejection,
-    TermBuildRootCohort, TermBuilder,
+    BuiltTerm, OwnedBinaryBytes, OwnedBitstringBytes, OwnedTermBoundedVisitEvent,
+    OwnedTermBoundedVisitor, OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection,
+    OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection, PreparedTermBuildPlan,
+    RegionSetTermBuildRejection, TermBuildRootCohort, TermBuilder,
 };
 use erly_symbols::Atom;
 
@@ -175,6 +175,17 @@ impl<'build> SelectedEncodeContext<'build, '_> {
         self.builder.binary(OwnedBinaryBytes::from_vec(bytes))
     }
 
+    /// Stage one binary or partial bitstring from canonical host bytes.
+    fn bitstring(
+        &mut self,
+        bytes: Vec<u8>,
+        bit_len: u64,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let payload = OwnedBitstringBytes::try_from_vec(bytes, bit_len)
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        self.builder.bitstring(payload)
+    }
+
     /// Stage one cons cell.
     pub fn cons(
         &mut self,
@@ -209,6 +220,63 @@ impl<'build> SelectedEncodeContext<'build, '_> {
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         self.builder.canonical_map(pairs, budget)
     }
+
+    /// Stage a canonical map whose document already supplies exact key order.
+    fn destination_ordered_map(
+        &mut self,
+        pairs: &[(BuiltTerm<'build>, BuiltTerm<'build>)],
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        self.builder
+            .canonical_map_from_destination_ordered_roots(pairs)
+    }
+
+    fn external_fun(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        arity: u32,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        self.builder.external_fun(module, function, arity)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn local_fun(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        creator: dreamvm_term::Pid,
+        arity: u32,
+        fun_label: u32,
+        index: u32,
+        old_index: i32,
+        old_uniq: u32,
+        new_uniq: Option<[u8; 16]>,
+        environment: &[BuiltTerm<'build>],
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        self.builder.loaded_local_fun(
+            module,
+            function,
+            creator,
+            arity,
+            fun_label,
+            index,
+            old_index,
+            old_uniq,
+            new_uniq,
+            environment,
+        )
+    }
+
+    fn native_record(
+        &mut self,
+        module: BuiltTerm<'build>,
+        name: BuiltTerm<'build>,
+        is_exported: bool,
+        fields: &[(BuiltTerm<'build>, BuiltTerm<'build>)],
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        self.builder
+            .native_record(module, name, is_exported, fields)
+    }
 }
 
 /// Encode one Rust value into a destination-neutral selected build recipe.
@@ -235,6 +303,183 @@ impl<T: Encode + ?Sized> Encode for &T {
         context: &mut SelectedEncodeContext<'build, '_>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         T::encode_selected(*self, context)
+    }
+}
+
+impl Encode for Arc<dreamvm_bif_traits::NifCallTermDocument> {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        encode_nif_call_term(self, context)
+    }
+}
+
+fn encode_nif_call_term<'build>(
+    source: &dreamvm_bif_traits::NifCallTermDocument,
+    context: &mut SelectedEncodeContext<'build, '_>,
+) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    use dreamvm_bif_traits::NifCallTermDocument as Document;
+
+    match source {
+        Document::Integer(value) => context.bigint(value.clone()),
+        Document::Atom(atom) => context.atom(atom.clone()),
+        Document::Nil => context.nil(),
+        Document::Tuple(fields) => {
+            let mut built = Vec::new();
+            built
+                .try_reserve_exact(fields.len())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            for field in fields {
+                built.push(encode_nif_call_term(field, context)?);
+            }
+            context.tuple(&built)
+        }
+        Document::Bounded { document, node } => encode_bounded_nif_term(document, *node, context),
+    }
+}
+
+fn encode_bounded_nif_term<'build>(
+    document: &dreamvm_bif_traits::NifLoadTermDocument,
+    node: dreamvm_bif_traits::NifLoadTermNodeId,
+    context: &mut SelectedEncodeContext<'build, '_>,
+) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    use dreamvm_bif_traits::{NifLoadFunKind, NifLoadTermNodeKind as Kind};
+    let kind = document
+        .kind(node)
+        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+    match kind {
+        Kind::Small(value) => context.signed(*value),
+        Kind::Atom(atom) => context.atom(atom.clone()),
+        Kind::Nil => context.nil(),
+        Kind::Float(bits) => context.float(f64::from_bits(*bits)),
+        Kind::BigInt { sign, limbs } => {
+            let limbs = document
+                .limbs(*limbs)
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let mut value = BigInt::from(0_u8);
+            for limb in limbs.iter().rev() {
+                value = (value << 64) + BigInt::from(*limb);
+            }
+            if matches!(sign, dreamvm_bif_traits::NifLoadBigIntSign::Negative) {
+                value = -value;
+            }
+            context.bigint(value)
+        }
+        Kind::Reference(identity) => context.reference(identity.clone()),
+        Kind::Port(identity) => context.port(identity.clone()),
+        Kind::Pid(identity) => context.pid(identity.clone()),
+        Kind::Binary { bytes, bit_len } => {
+            let bytes = document
+                .bytes(*bytes)
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                .to_vec();
+            context.bitstring(bytes, *bit_len)
+        }
+        Kind::Tuple { arity } => {
+            let mut fields = Vec::new();
+            fields
+                .try_reserve_exact(*arity)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            for index in 0..*arity {
+                let child = document
+                    .child_at(node, index)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                fields.push(encode_bounded_nif_term(document, child, context)?);
+            }
+            context.tuple(&fields)
+        }
+        Kind::Cons => {
+            let head = document
+                .child_at(node, 0)
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let tail = document
+                .child_at(node, 1)
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let head = encode_bounded_nif_term(document, head, context)?;
+            let tail = encode_bounded_nif_term(document, tail, context)?;
+            context.cons(head, tail)
+        }
+        Kind::Map { pair_count } => {
+            let mut pairs = Vec::new();
+            pairs
+                .try_reserve_exact(*pair_count)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            for index in 0..*pair_count {
+                let key = document
+                    .child_at(node, index.saturating_mul(2))
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let value = document
+                    .child_at(node, index.saturating_mul(2).saturating_add(1))
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                pairs.push((
+                    encode_bounded_nif_term(document, key, context)?,
+                    encode_bounded_nif_term(document, value, context)?,
+                ));
+            }
+            context.destination_ordered_map(&pairs)
+        }
+        Kind::Fun(header) => {
+            let mut environment = Vec::new();
+            environment
+                .try_reserve_exact(header.env_len)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            for index in 0..header.env_len {
+                let child = document
+                    .child_at(node, index)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                environment.push(encode_bounded_nif_term(document, child, context)?);
+            }
+            match header.kind {
+                NifLoadFunKind::External if environment.is_empty() => context.external_fun(
+                    header.module.clone(),
+                    header.function.clone(),
+                    header.arity,
+                ),
+                NifLoadFunKind::Local => context.local_fun(
+                    header.module.clone(),
+                    header.function.clone(),
+                    header
+                        .creator
+                        .clone()
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    header.arity,
+                    header.fun_label,
+                    header.index,
+                    header.old_index,
+                    header.old_uniq,
+                    header.new_uniq,
+                    &environment,
+                ),
+                NifLoadFunKind::External => Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+            }
+        }
+        Kind::NativeRecord {
+            module,
+            name,
+            is_exported,
+            field_names,
+        } => {
+            let field_names = document
+                .native_field_names(*field_names)
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let mut fields = Vec::new();
+            fields
+                .try_reserve_exact(field_names.len())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            for (index, field_name) in field_names.iter().enumerate() {
+                let child = document
+                    .child_at(node, index)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                fields.push((
+                    context.atom(field_name.clone())?,
+                    encode_bounded_nif_term(document, child, context)?,
+                ));
+            }
+            let module = context.atom(module.clone())?;
+            let name = context.atom(name.clone())?;
+            context.native_record(module, name, *is_exported, &fields)
+        }
     }
 }
 
@@ -792,220 +1037,19 @@ impl_tuple_encode!(A, B, C, D);
 impl_tuple_encode!(A, B, C, D, E);
 impl_tuple_encode!(A, B, C, D, E, F);
 
-/// One node in a bounded semantic projection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[doc(hidden)]
-pub struct SelectedNodeId(usize);
-
 /// Complete metadata for one selected fun node.
-#[derive(Debug)]
 #[doc(hidden)]
-pub struct SelectedFunHeader {
-    /// Local closure or external export.
-    pub kind: dreamvm_term::FunKind,
-    /// Defining module.
-    pub module: Atom,
-    /// Function name retained by the VM representation.
-    pub function: Atom,
-    /// Declared arity.
-    pub arity: u32,
-    /// Loader-local label.
-    pub fun_label: u32,
-    /// ETF fun index.
-    pub index: u32,
-    /// Legacy fun index.
-    pub old_index: i32,
-    /// Legacy uniq value.
-    pub old_uniq: u32,
-    /// OTP MD5 uniq for a local closure.
-    pub new_uniq: Option<[u8; 16]>,
-    /// Creator for a local closure.
-    pub creator: Option<Pid>,
-    /// Exact environment value count.
-    pub env_len: usize,
-}
-
-impl From<OwnedTermFunHeader> for SelectedFunHeader {
-    fn from(header: OwnedTermFunHeader) -> Self {
-        Self {
-            kind: header.kind,
-            module: header.module,
-            function: header.function,
-            arity: header.arity,
-            fun_label: header.fun_label,
-            index: header.index,
-            old_index: header.old_index,
-            old_uniq: header.old_uniq,
-            new_uniq: header.new_uniq,
-            creator: header.creator,
-            env_len: header.env_len,
-        }
-    }
-}
-
-/// Scalar or compound family retained in a selected semantic document.
-#[derive(Debug)]
+pub use dreamvm_bif_traits::NifLoadFunHeader as SelectedFunHeader;
+/// Canonical source-free semantic document built by the bounded owned walk.
 #[doc(hidden)]
-pub enum SelectedNodeKind {
-    /// Canonical signed i61 integer.
-    Small(i64),
-    /// Canonical atom identity.
-    Atom(Atom),
-    /// Empty list.
-    Nil,
-    /// Canonical finite float.
-    Float(f64),
-    /// Signed-magnitude bignum.
-    BigInt {
-        /// Magnitude sign.
-        sign: FragmentBigIntSign,
-        /// Range in the document's limb storage.
-        limbs: std::ops::Range<usize>,
-    },
-    /// Exact reference identity.
-    Reference(Ref),
-    /// Exact port identity.
-    Port(Port),
-    /// Exact process identity.
-    Pid(Pid),
-    /// Canonical binary or partial bitstring.
-    Binary {
-        /// Range in the document's byte storage.
-        bytes: std::ops::Range<usize>,
-        /// Exact significant-bit count.
-        bit_len: u64,
-    },
-    /// Tuple with `arity` direct children.
-    Tuple { arity: usize },
-    /// Cons cell with exactly two direct children.
-    Cons,
-    /// Map with key and value children in canonical pair order.
-    Map { pair_count: usize },
-    /// Fun with environment children.
-    Fun(SelectedFunHeader),
-    /// Native record with definition-order field children.
-    NativeRecord {
-        /// Defining module.
-        module: Atom,
-        /// Record name.
-        name: Atom,
-        /// Whether the record is exported.
-        is_exported: bool,
-        /// Range in the document's definition-order field-name storage.
-        field_names: std::ops::Range<usize>,
-    },
-}
-
-#[derive(Debug)]
-struct SelectedNode {
-    kind: SelectedNodeKind,
-    parent: Option<SelectedNodeId>,
-    first_child: Option<SelectedNodeId>,
-    last_child: Option<SelectedNodeId>,
-    next_sibling: Option<SelectedNodeId>,
-}
-
-/// A source-free semantic projection built by one bounded owned-term walk.
-///
-/// It contains canonical scalar identities and topology only. It carries no
-/// execution word, RegionSet owner, root locus, or storage capability.
-#[derive(Debug)]
+pub use dreamvm_bif_traits::NifLoadTermDocument as SelectedTermDocument;
+/// One node in the canonical source-free semantic carrier.
 #[doc(hidden)]
-pub struct SelectedTermDocument {
-    nodes: Vec<SelectedNode>,
-    root: SelectedNodeId,
-    limbs: Vec<u64>,
-    bytes: Vec<u8>,
-    native_field_names: Vec<Atom>,
-}
-
-impl SelectedTermDocument {
-    /// Root of the projected value.
-    #[must_use]
-    pub const fn root(&self) -> SelectedNodeId {
-        self.root
-    }
-
-    /// Semantic family at `node`.
-    #[must_use]
-    pub fn kind(&self, node: SelectedNodeId) -> Option<&SelectedNodeKind> {
-        self.nodes.get(node.0).map(|node| &node.kind)
-    }
-
-    /// Visit direct children in wire order without allocating.
-    pub fn for_each_child(&self, node: SelectedNodeId, mut visit: impl FnMut(SelectedNodeId)) {
-        let mut child = self.nodes.get(node.0).and_then(|node| node.first_child);
-        while let Some(current) = child {
-            visit(current);
-            child = self.nodes.get(current.0).and_then(|node| node.next_sibling);
-        }
-    }
-
-    /// Borrow the exact bignum limbs retained for `range`.
-    #[must_use]
-    pub fn limbs(&self, range: std::ops::Range<usize>) -> Option<&[u64]> {
-        self.limbs.get(range)
-    }
-
-    /// Borrow the exact binary bytes retained for `range`.
-    #[must_use]
-    pub fn bytes(&self, range: std::ops::Range<usize>) -> Option<&[u8]> {
-        self.bytes.get(range)
-    }
-
-    /// Borrow definition-order native-record field names.
-    #[must_use]
-    pub fn native_field_names(&self, range: std::ops::Range<usize>) -> Option<&[Atom]> {
-        self.native_field_names.get(range)
-    }
-
-    /// Return one direct child by wire-order ordinal.
-    #[must_use]
-    pub fn child_at(&self, node: SelectedNodeId, index: usize) -> Option<SelectedNodeId> {
-        let mut child = self.nodes.get(node.0)?.first_child;
-        for _ in 0..index {
-            child = self.nodes.get(child?.0)?.next_sibling;
-        }
-        child
-    }
-
-    /// Exact pair count for one map node.
-    #[must_use]
-    pub fn map_pair_count(&self, node: SelectedNodeId) -> Option<usize> {
-        match self.kind(node)? {
-            SelectedNodeKind::Map { pair_count } => Some(*pair_count),
-            _ => None,
-        }
-    }
-
-    /// Canonical atom name at one node.
-    #[must_use]
-    pub fn atom_name(&self, node: SelectedNodeId) -> Option<&str> {
-        match self.kind(node)? {
-            SelectedNodeKind::Atom(atom) => Some(atom.as_str()),
-            _ => None,
-        }
-    }
-
-    fn kind_name(&self, node: SelectedNodeId) -> &'static str {
-        match self.kind(node) {
-            Some(SelectedNodeKind::Small(_) | SelectedNodeKind::BigInt { .. }) => "integer",
-            Some(SelectedNodeKind::Atom(_)) => "atom",
-            Some(SelectedNodeKind::Nil) => "nil",
-            Some(SelectedNodeKind::Float(_)) => "float",
-            Some(SelectedNodeKind::Reference(_)) => "reference",
-            Some(SelectedNodeKind::Port(_)) => "port",
-            Some(SelectedNodeKind::Pid(_)) => "pid",
-            Some(SelectedNodeKind::Binary { .. }) => "binary",
-            Some(SelectedNodeKind::Tuple { .. }) => "tuple",
-            Some(SelectedNodeKind::Cons) => "cons",
-            Some(SelectedNodeKind::Map { .. }) => "map",
-            Some(SelectedNodeKind::Fun(_)) => "fun",
-            Some(SelectedNodeKind::NativeRecord { .. }) => "native record",
-            None => "invalid node",
-        }
-    }
-}
+pub use dreamvm_bif_traits::NifLoadTermNodeId as SelectedNodeId;
+/// Scalar or compound family in the canonical source-free carrier.
+#[doc(hidden)]
+pub use dreamvm_bif_traits::NifLoadTermNodeKind as SelectedNodeKind;
+type SelectedNode = dreamvm_bif_traits::NifLoadTermNode;
 
 /// Progress from one bounded typed decode workspace.
 #[must_use = "typed decode progress must be resumed or settled"]
@@ -1111,8 +1155,8 @@ impl_scalar_decode!(Atom, "atom", SelectedNodeKind::Atom(value) => value.clone()
 impl_scalar_decode!(Pid, "pid", SelectedNodeKind::Pid(value) => value.clone());
 impl_scalar_decode!(Port, "port", SelectedNodeKind::Port(value) => value.clone());
 impl_scalar_decode!(Ref, "reference", SelectedNodeKind::Reference(value) => value.clone());
-impl_scalar_decode!(f64, "float", SelectedNodeKind::Float(value) => *value);
-impl_scalar_decode!(f32, "float", SelectedNodeKind::Float(value) => *value as f32);
+impl_scalar_decode!(f64, "float", SelectedNodeKind::Float(value) => f64::from_bits(*value));
+impl_scalar_decode!(f32, "float", SelectedNodeKind::Float(value) => f64::from_bits(*value) as f32);
 
 impl Decode for bool {
     type State = SelectedScalarDecodeState;
@@ -1216,7 +1260,7 @@ impl_signed_decode!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
 /// Bounded binary decoder state used by `Bytes` and `String`.
 #[doc(hidden)]
 pub struct SelectedBytesDecodeState {
-    range: std::ops::Range<usize>,
+    range: dreamvm_bif_traits::NifLoadTermRange,
     offset: usize,
     bytes: Vec<u8>,
 }
@@ -1249,7 +1293,7 @@ impl Decode for Bytes {
         if work_budget == 0 {
             return SelectedDecodeProgress::Pending { work_charged: 0 };
         }
-        let Some(source) = document.bytes(state.range.clone()) else {
+        let Some(source) = document.bytes(state.range) else {
             return SelectedDecodeProgress::Failed {
                 error: ConvError::wrong_type("binary", "invalid binary range"),
                 work_charged: 0,
@@ -1812,13 +1856,15 @@ impl SelectedDocumentBuilder {
         self.limbs.shrink_to_fit();
         self.bytes.shrink_to_fit();
         self.native_field_names.shrink_to_fit();
-        Ok(SelectedTermDocument {
-            nodes: self.nodes,
-            root,
-            limbs: self.limbs,
-            bytes: self.bytes,
-            native_field_names: self.native_field_names,
-        })
+        Ok(SelectedTermDocument::from_bounded_visit(
+            dreamvm_bif_traits::NifLoadTermDocumentParts {
+                nodes: self.nodes,
+                root,
+                limbs: self.limbs,
+                bytes: self.bytes,
+                native_field_names: self.native_field_names,
+            },
+        ))
     }
 }
 
@@ -1837,14 +1883,21 @@ impl OwnedTermBoundedVisitor for SelectedDocumentBuilder {
                 self.push_node(SelectedNodeKind::Nil)?;
             }
             OwnedTermBoundedVisitEvent::Float(value) => {
-                self.push_node(SelectedNodeKind::Float(value))?;
+                self.push_node(SelectedNodeKind::Float(value.to_bits()))?;
             }
             OwnedTermBoundedVisitEvent::BeginBigInt { sign, limb_count } => {
                 let start = self.limbs.len();
                 self.begin(
                     SelectedNodeKind::BigInt {
-                        sign,
-                        limbs: start..start,
+                        sign: match sign {
+                            dreamvm_term::FragmentBigIntSign::Positive => {
+                                dreamvm_bif_traits::NifLoadBigIntSign::Positive
+                            }
+                            dreamvm_term::FragmentBigIntSign::Negative => {
+                                dreamvm_bif_traits::NifLoadBigIntSign::Negative
+                            }
+                        },
+                        limbs: dreamvm_bif_traits::NifLoadTermRange::new(start, start),
                     },
                     OpenFrameKind::BigInt {
                         expected_limbs: limb_count,
@@ -1876,7 +1929,7 @@ impl OwnedTermBoundedVisitor for SelectedDocumentBuilder {
                 else {
                     return Err(SelectedDocumentRejection::Unbalanced);
                 };
-                *limbs = frame.scalar_start..end;
+                *limbs = dreamvm_bif_traits::NifLoadTermRange::new(frame.scalar_start, end);
             }
             OwnedTermBoundedVisitEvent::Reference(value) => {
                 self.push_node(SelectedNodeKind::Reference(value))?;
@@ -1887,11 +1940,11 @@ impl OwnedTermBoundedVisitor for SelectedDocumentBuilder {
             OwnedTermBoundedVisitEvent::Pid(value) => {
                 self.push_node(SelectedNodeKind::Pid(value))?;
             }
-            OwnedTermBoundedVisitEvent::BeginBinary { bit_len } => {
+            OwnedTermBoundedVisitEvent::BeginBinary { bit_len, .. } => {
                 let start = self.bytes.len();
                 self.begin(
                     SelectedNodeKind::Binary {
-                        bytes: start..start,
+                        bytes: dreamvm_bif_traits::NifLoadTermRange::new(start, start),
                         bit_len,
                     },
                     OpenFrameKind::Binary { bit_len },
@@ -1926,7 +1979,7 @@ impl OwnedTermBoundedVisitor for SelectedDocumentBuilder {
                 else {
                     return Err(SelectedDocumentRejection::Unbalanced);
                 };
-                *bytes = frame.scalar_start..end;
+                *bytes = dreamvm_bif_traits::NifLoadTermRange::new(frame.scalar_start, end);
             }
             OwnedTermBoundedVisitEvent::BeginTuple { arity } => self.begin(
                 SelectedNodeKind::Tuple { arity },
@@ -1951,7 +2004,26 @@ impl OwnedTermBoundedVisitor for SelectedDocumentBuilder {
             OwnedTermBoundedVisitEvent::BeginFun(header) => {
                 let expected_children = header.env_len;
                 self.begin(
-                    SelectedNodeKind::Fun(header.into()),
+                    SelectedNodeKind::Fun(SelectedFunHeader {
+                        kind: match header.kind {
+                            dreamvm_term::FunKind::Local => {
+                                dreamvm_bif_traits::NifLoadFunKind::Local
+                            }
+                            dreamvm_term::FunKind::External => {
+                                dreamvm_bif_traits::NifLoadFunKind::External
+                            }
+                        },
+                        module: header.module,
+                        function: header.function,
+                        arity: header.arity,
+                        fun_label: header.fun_label,
+                        index: header.index,
+                        old_index: header.old_index,
+                        old_uniq: header.old_uniq,
+                        new_uniq: header.new_uniq,
+                        creator: header.creator,
+                        env_len: header.env_len,
+                    }),
                     OpenFrameKind::Compound { expected_children },
                 )?;
             }
@@ -1967,7 +2039,7 @@ impl OwnedTermBoundedVisitor for SelectedDocumentBuilder {
                         module,
                         name,
                         is_exported,
-                        field_names: start..start,
+                        field_names: dreamvm_bif_traits::NifLoadTermRange::new(start, start),
                     },
                     OpenFrameKind::NativeRecord {
                         expected_field_names: field_count,
@@ -2004,7 +2076,8 @@ impl OwnedTermBoundedVisitor for SelectedDocumentBuilder {
                         else {
                             return Err(SelectedDocumentRejection::Unbalanced);
                         };
-                        *field_names = frame.scalar_start..end;
+                        *field_names =
+                            dreamvm_bif_traits::NifLoadTermRange::new(frame.scalar_start, end);
                         expected_children
                     }
                     OpenFrameKind::BigInt { .. } | OpenFrameKind::Binary { .. } => {
@@ -2053,6 +2126,16 @@ pub enum OwnedDecodeCapacityRequest {
     /// Typed output storage requires this many additional slots.
     TypedOutput(usize),
 }
+
+/// Capacity requested by the canonical bounded document session.
+#[doc(hidden)]
+pub use dreamvm_bif_traits::NifLoadTermDocumentCapacityRequest as OwnedTermDocumentCapacityRequest;
+/// Progress from the canonical bounded document session.
+#[doc(hidden)]
+pub use dreamvm_bif_traits::NifLoadTermDocumentProgress as OwnedTermDocumentProgress;
+/// Canonical bounded document session shared with selected runtime settlement.
+#[doc(hidden)]
+pub use dreamvm_bif_traits::NifLoadTermDocumentSession as OwnedTermDocumentSession;
 
 enum OwnedDecodePhase<T: Decode> {
     Visiting {
@@ -2523,6 +2606,43 @@ mod tests {
         assert_eq!(value, 42);
         let (_source, second) = drive::<i64>(OwnedDecodeSession::new(source));
         assert_eq!(second, 42);
+    }
+
+    #[test]
+    fn bounded_document_session_seals_the_canonical_callback_carrier() {
+        let source = OwnedTerm::portable_small(42).expect("portable small");
+        let mut session = OwnedTermDocumentSession::new(source);
+        let (source, document) = loop {
+            match session.resume(1) {
+                OwnedTermDocumentProgress::Pending {
+                    session: pending, ..
+                } => session = pending,
+                OwnedTermDocumentProgress::NeedCapacity {
+                    session: pending,
+                    request: OwnedTermDocumentCapacityRequest::CursorWork(required),
+                    ..
+                } => {
+                    session = pending
+                        .reserve_cursor_capacity(required)
+                        .unwrap_or_else(|failure| failure.session);
+                }
+                OwnedTermDocumentProgress::NeedCapacity {
+                    session: pending, ..
+                } => session = pending,
+                OwnedTermDocumentProgress::Ready {
+                    source, document, ..
+                } => break (source, document),
+                OwnedTermDocumentProgress::Failed { rejection, .. } => {
+                    panic!("callback document rejected: {rejection:?}")
+                }
+            }
+        };
+        assert!(matches!(
+            document.kind(document.root()),
+            Some(SelectedNodeKind::Small(42))
+        ));
+        let (_source, value) = drive::<i64>(OwnedDecodeSession::new(source));
+        assert_eq!(value, 42);
     }
 
     #[cfg(feature = "derive")]

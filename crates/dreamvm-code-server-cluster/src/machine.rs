@@ -49,7 +49,7 @@
 //! add a third slot to [`dreamvm_code_server::CodeServer`] (which would risk
 //! desyncing with `curr`/`old`). On commit the driver lowers the staged
 //! `ModuleRepr` to IR and calls the existing two-version
-//! [`dreamvm_code_server::CodeServer::load_module`] swap, the atomic per-node
+//! `dreamvm_code_server::CodeServer::load_module` swap, the atomic per-node
 //! install. On abort the staged candidate is simply dropped. This mirrors OTP's
 //! staged code index: a candidate lives in the staging index and is promoted by
 //! `erts_commit_staging_code_ix`, never half-installed.

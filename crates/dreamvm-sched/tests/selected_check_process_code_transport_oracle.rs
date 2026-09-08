@@ -1,5 +1,3 @@
-#![cfg(feature = "term-heap-kernel-migration")]
-
 //! Real-BEAM selected `check_process_code` system-task convergence oracle.
 //!
 //! A holder on scheduler 1 parks with live continuations into the old module
@@ -12,6 +10,8 @@
 //! OTP 29.0.5 authorities are `erts_internal:request_system_task/3` and
 //! `erl_process.c::execute_sys_tasks`, whose CPC arm invokes
 //! `erts_check_process_code`. CPC is deliberately not process introspection.
+
+#![cfg(feature = "term-heap-kernel-migration")]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

@@ -121,6 +121,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 mod call_arena;
 mod codec;
@@ -233,6 +234,20 @@ pub mod types;
 use call_arena::{CallScope, RootHandle};
 use dreamvm_term::Term as RawTerm;
 
+#[derive(Clone)]
+enum CallTerm {
+    Legacy(RawTerm),
+    Selected(Arc<SelectedCallTerm>),
+}
+
+type SelectedCallTerm = dreamvm_bif_traits::NifCallTermDocument;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallTermBackend {
+    Legacy,
+    Selected,
+}
+
 pub use codec::{Decoder, Encoder};
 pub use dreamvm_rustler_macros::{
     NifException, NifMap, NifRecord, NifStruct, NifTaggedEnum, NifTuple, NifUnitEnum,
@@ -268,7 +283,7 @@ pub use types::{ErlOption, ListIterator, MapIterator};
 /// implementations. [`hash_phash2`](Self::hash_phash2) is the portable BEAM
 /// hash when a cross-runtime value is required.
 pub struct Term<'call> {
-    root: RootHandle<'call, RawTerm>,
+    root: RootHandle<'call, CallTerm>,
     env: Env<'call>,
 }
 
@@ -291,14 +306,21 @@ impl Clone for Term<'_> {
 impl fmt::Debug for Term<'_> {
     #[inline]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.raw().fmt(formatter)
+        match self.root.get() {
+            CallTerm::Legacy(raw) => raw.fmt(formatter),
+            CallTerm::Selected(selected) => selected.fmt(formatter),
+        }
     }
 }
 
 impl PartialEq for Term<'_> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.raw() == other.raw()
+        match (self.root.get(), other.root.get()) {
+            (CallTerm::Legacy(left), CallTerm::Legacy(right)) => left == right,
+            (CallTerm::Selected(left), CallTerm::Selected(right)) => left == right,
+            _ => false,
+        }
     }
 }
 
@@ -314,14 +336,21 @@ impl PartialOrd for Term<'_> {
 impl Ord for Term<'_> {
     #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.raw().cmp(other.raw())
+        match (self.root.get(), other.root.get()) {
+            (CallTerm::Legacy(left), CallTerm::Legacy(right)) => left.cmp(right),
+            (CallTerm::Selected(left), CallTerm::Selected(right)) => left.cmp(right),
+            _ => panic!("Rustler terms from different call backends cannot be compared"),
+        }
     }
 }
 
 impl Hash for Term<'_> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u32(self.hash_internal(0));
+        match self.root.get() {
+            CallTerm::Legacy(_) => state.write_u32(self.hash_internal(0)),
+            CallTerm::Selected(selected) => selected.hash(state),
+        }
     }
 }
 
@@ -401,9 +430,15 @@ impl<'call> Term<'call> {
     ///
     /// Returns [`Error::BadArg`] when this term is not an atom.
     pub fn atom_to_string(&self) -> NifResult<String> {
-        match self.raw().view() {
-            dreamvm_term::ReprView::Atom(atom) => Ok(atom.atom().as_str().to_owned()),
-            _ => Err(Error::BadArg),
+        match self.root.get() {
+            CallTerm::Legacy(raw) => match raw.view() {
+                dreamvm_term::ReprView::Atom(atom) => Ok(atom.atom().as_str().to_owned()),
+                _ => Err(Error::BadArg),
+            },
+            CallTerm::Selected(selected) => match selected.as_ref() {
+                SelectedCallTerm::Atom(atom) => Ok(atom.as_str().to_owned()),
+                _ => Err(Error::BadArg),
+            },
         }
     }
 
@@ -474,14 +509,38 @@ impl<'call> Term<'call> {
             .scope
             .expect("rustler::Term construction requires a NIF call or initialization arena");
         Self {
-            root: scope.root(raw),
+            root: scope.root(CallTerm::Legacy(raw)),
             env,
         }
     }
 
     #[inline]
+    fn from_selected(env: Env<'call>, selected: Arc<SelectedCallTerm>) -> Self {
+        let scope = env
+            .scope
+            .expect("rustler::Term construction requires a NIF call or initialization arena");
+        Self {
+            root: scope.root(CallTerm::Selected(selected)),
+            env,
+        }
+    }
+
+    #[inline]
+    fn selected(self) -> Option<&'call Arc<SelectedCallTerm>> {
+        match self.root.get() {
+            CallTerm::Selected(selected) => Some(selected),
+            CallTerm::Legacy(_) => None,
+        }
+    }
+
+    #[inline]
     fn raw(self) -> &'call RawTerm {
-        self.root.get()
+        match self.root.get() {
+            CallTerm::Legacy(raw) => raw,
+            CallTerm::Selected(_) => {
+                panic!("selected Rustler call terms have no owning RawTerm representation")
+            }
+        }
     }
 }
 
@@ -509,7 +568,8 @@ pub struct Env<'call> {
     process: Option<&'call dyn ProcessCapability>,
     send: Option<&'call dyn SendCapability>,
     resource_binary_domain: Option<&'call std::sync::Arc<dreamvm_resources::NativeResourceDomain>>,
-    scope: Option<CallScope<'call, RawTerm>>,
+    scope: Option<CallScope<'call, CallTerm>>,
+    term_backend: CallTermBackend,
     // Match Rustler's invariant call lifetime. In particular, safe code cannot
     // widen a short call capability into an environment that appears to live
     // longer.
@@ -549,7 +609,10 @@ impl<'call> Env<'call> {
         // ordinary generated-NIF term return into badarg; a later explicit
         // raise can replace it, and initialization callbacks use their own
         // bool/panic contract, matching ERTS in both cases.
-        Term::from_raw(self, RawTerm::nil())
+        match self.term_backend {
+            CallTermBackend::Legacy => Term::from_raw(self, RawTerm::nil()),
+            CallTermBackend::Selected => Term::from_selected(self, Arc::new(SelectedCallTerm::Nil)),
+        }
     }
 
     #[inline]
@@ -654,10 +717,22 @@ impl<'call> Env<'call> {
     /// capability; no
     /// caller pid is required. An admitted dirty call mints through its exact
     /// VM. A direct generated shim has no selected VM and fails loudly.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the selected callback surface has not certified reference
+    /// construction for the current call.
     #[inline]
     pub fn make_ref(self) -> Reference<'call> {
         let reference = self.mint_reference();
-        Reference(Term::from_raw(self, RawTerm::reference(reference)))
+        match self.term_backend {
+            CallTermBackend::Legacy => {
+                Reference(Term::from_raw(self, RawTerm::reference(reference)))
+            }
+            CallTermBackend::Selected => {
+                panic!("selected Rustler reference terms are not in the certified init surface")
+            }
+        }
     }
 
     /// Decode the first external-format term in `data` without admitting new
@@ -771,9 +846,11 @@ impl<'call> Env<'call> {
             return Err(SendError);
         }
         let message = message.encode(self);
-        send.nif_send(&pid.0, message.raw().clone())
-            .then_some(())
-            .ok_or(SendError)
+        let delivered = match message.root.get() {
+            CallTerm::Legacy(raw) => send.nif_send(&pid.0, raw.clone()),
+            CallTerm::Selected(document) => send.nif_send_selected(&pid.0, Arc::clone(document)),
+        };
+        delivered.then_some(()).ok_or(SendError)
     }
 
     /// Build Rustler's conventional `{error, reason}` return tuple.
@@ -877,6 +954,11 @@ trait ProcessCapability: ReferenceCapability {
 trait SendCapability {
     fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain;
     fn nif_send(&self, target: &dreamvm_term::Pid, msg: RawTerm) -> bool;
+
+    fn nif_send_selected(&self, _target: &dreamvm_term::Pid, msg: Arc<SelectedCallTerm>) -> bool {
+        drop(msg);
+        false
+    }
 }
 
 struct ProcessTimeslice<'ops> {
@@ -1067,6 +1149,13 @@ impl SendCapability for DirtyTimeslice<'_> {
             .expect("Rustler dirty NIF send requires an admitted process call")
             .nif_send(target, msg)
     }
+
+    #[inline]
+    fn nif_send_selected(&self, target: &dreamvm_term::Pid, msg: Arc<SelectedCallTerm>) -> bool {
+        self.vm
+            .expect("Rustler dirty NIF send requires an admitted process call")
+            .nif_send_selected(target, msg)
+    }
 }
 
 struct InitTimeslice<'capability> {
@@ -1222,6 +1311,12 @@ impl SendCapability for InitTimeslice<'_> {
     fn nif_send(&self, target: &dreamvm_term::Pid, msg: RawTerm) -> bool {
         self.process.borrow_mut().nif_send(target, msg)
     }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[inline]
+    fn nif_send_selected(&self, target: &dreamvm_term::Pid, msg: Arc<SelectedCallTerm>) -> bool {
+        self.process.borrow_mut().nif_send_selected(target, msg)
+    }
 }
 
 #[cfg(test)]
@@ -1238,7 +1333,7 @@ fn with_term_call_capabilities(
     process: Option<&dyn ProcessCapability>,
     body: impl for<'call> FnOnce(Env<'call>) -> Term<'call>,
 ) -> RawTerm {
-    let outcome = call_arena::with_call_scope_and::<_, RawTerm, _>(
+    let outcome = call_arena::with_call_scope_and::<_, CallTerm, _>(
         &(timeslice, process),
         |capabilities, scope, completion| {
             let env = Env {
@@ -1250,6 +1345,7 @@ fn with_term_call_capabilities(
                 send: None,
                 resource_binary_domain: None,
                 scope: Some(scope),
+                term_backend: CallTermBackend::Legacy,
                 call_id: PhantomData,
             };
             let returned = body(env);
@@ -1258,9 +1354,15 @@ fn with_term_call_capabilities(
                 .expect("generated Rustler glue selected more than one return root");
         },
     );
-    outcome
+    match outcome
         .promoted
         .expect("a direct-Term Rustler NIF must select one return root")
+    {
+        CallTerm::Legacy(raw) => raw,
+        CallTerm::Selected(_) => {
+            panic!("a legacy Rustler NIF returned a selected call term")
+        }
+    }
 }
 
 enum CompletedNifCall {
@@ -1294,7 +1396,7 @@ fn with_nif_call_vm_capabilities(
     body: impl for<'call> FnOnce(Env<'call>) -> __private::NifReturned<'call>,
 ) -> Result<RawTerm, dreamvm_error::Exception> {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        call_arena::with_call_scope_and::<_, RawTerm, _>(
+        call_arena::with_call_scope_and::<_, CallTerm, _>(
             &(timeslice, vm, process, send),
             |capabilities, scope, completion| {
                 let env = Env {
@@ -1306,6 +1408,7 @@ fn with_nif_call_vm_capabilities(
                     send: capabilities.3,
                     resource_binary_domain: None,
                     scope: Some(scope),
+                    term_backend: CallTermBackend::Legacy,
                     call_id: PhantomData,
                 };
                 let returned = body(env);
@@ -1336,13 +1439,26 @@ fn with_nif_call_vm_capabilities(
         Err(_) => return Err(__private::nif_panicked_exception()),
     };
     match outcome.body {
-        CompletedNifCall::Return => Ok(outcome
+        CompletedNifCall::Return => match outcome
             .promoted
-            .expect("Rustler return completion must promote one root")),
+            .expect("Rustler return completion must promote one root")
+        {
+            CallTerm::Legacy(raw) => Ok(raw),
+            CallTerm::Selected(_) => {
+                panic!("a legacy Rustler NIF returned a selected call term")
+            }
+        },
         CompletedNifCall::Raise => {
-            Err(dreamvm_error::Exception::error(outcome.promoted.expect(
-                "Rustler exception completion must promote one root",
-            )))
+            let reason = match outcome
+                .promoted
+                .expect("Rustler exception completion must promote one root")
+            {
+                CallTerm::Legacy(raw) => raw,
+                CallTerm::Selected(_) => {
+                    panic!("a legacy Rustler NIF raised a selected call term")
+                }
+            };
+            Err(dreamvm_error::Exception::error(reason))
         }
         CompletedNifCall::BadArg => Err(dreamvm_error::Exception::badarg()),
     }
@@ -1704,6 +1820,7 @@ impl<'a> Binary<'a> {
     /// Never panics. The flattened bytes are rooted immediately above from
     /// `RawTerm::binary(..)`, so the trailing `as_binary()` always succeeds.
     #[inline]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn from_iolist(term: Term<'a>) -> Result<Self, Error> {
         let iodata = <dreamvm_nif::IoData as dreamvm_nif::Decode>::decode(
             dreamvm_nif::TermRef::new(term.raw()),
@@ -1938,6 +2055,7 @@ impl FromIterator<u8> for OwnedBinary {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl dreamvm_nif::Encode for OwnedBinary {
     #[inline]
     fn encode(&self, builder: &mut dreamvm_nif::TermBuilder) {
@@ -2268,6 +2386,7 @@ pub mod __private {
     pub mod bif_erlang {
         /// Call-bounded companion ABI emitted by the BIF macro.
         #[doc(hidden)]
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         pub mod dirty_rustler_vm {
             pub use dreamvm_bif_erlang::dirty_rustler_vm::{
                 RustlerDirtyDispatch, RustlerDirtyRegistration, RustlerDirtyVm, run_admitted,
@@ -2282,8 +2401,16 @@ pub mod __private {
     #[doc(hidden)]
     pub mod bif_traits {
         pub use dreamvm_bif_traits::{
+            __dreamvm_legacy_stateless_bif, __dreamvm_selected_stateless_bif,
+        };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        pub use dreamvm_bif_traits::{
+            BifArgs, BifCostFn, BifCostModel, BifRegistration, NativeCall, NativeOutcome,
+            bif_cost_arg_len,
+        };
+        pub use dreamvm_bif_traits::{
             EnvBifRegistration, EnvOps, NifExternalTermDecoder, NifLoadProcessEnv,
-            NifReferenceMint, NifResourceCallbackEnv,
+            NifLoadTermDocument, NifReferenceMint, NifResourceCallbackEnv,
         };
 
         /// Scheduler marker installed around Rustler-authored calls.
@@ -2300,7 +2427,7 @@ pub mod __private {
         #[doc(hidden)]
         pub mod nif_interception {
             pub use dreamvm_code_server::nif_interception::{
-                ModuleNifInterception, VerifiedAgainst,
+                ModuleNifInterception, SelectedModuleNifLoadInterception, VerifiedAgainst,
             };
         }
     }
@@ -2308,17 +2435,29 @@ pub mod __private {
     /// Exact outcome and registration vocabulary emitted by `#[bif]`.
     #[doc(hidden)]
     pub mod error {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        pub use dreamvm_error::BifRegistration;
         pub use dreamvm_error::{
-            BifCostMetadata, BifCostModel, BifDeclaration, BifRegistration, BifSchedule,
-            BifVisibility, DeclaredBifCostKind, DeclaredBifCostProvenance, Exception,
-            NativeAuthoringSurface, NativeOutcome, OffHeapException, ReductionChargeOwner,
+            BifCostMetadata, BifCostModel, BifDeclaration, BifSchedule, BifVisibility,
+            DeclaredBifCostKind, DeclaredBifCostProvenance, Exception, NativeAuthoringSurface,
+            NativeOutcome, OffHeapException, ReductionChargeOwner,
         };
     }
 
     /// Exact typed-codec operations emitted for dirty Rustler arguments/results.
     #[doc(hidden)]
     pub mod nif {
-        pub use dreamvm_nif::{Decode, OwnedTerm, TermRef, encode_owned_to_term};
+        pub use dreamvm_nif::{Decode, OwnedTerm};
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        pub use dreamvm_nif::{TermRef, encode_owned_to_term};
+    }
+
+    /// Exact process registration vocabulary emitted by `#[bif]`.
+    #[doc(hidden)]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub mod process {
+        pub use dreamvm_process::__dreamvm_selected_process_bif;
+        pub use dreamvm_process::{ProcessBifContext, SelectedProcessBifRegistration};
     }
 
     /// Exact resource-registration and dirty-dispatch vocabulary emitted by
@@ -2352,7 +2491,7 @@ pub mod __private {
     /// Raw term types required by the generated dispatch function signature.
     #[doc(hidden)]
     pub mod term {
-        pub use dreamvm_term::{OffHeapTerm, Term};
+        pub use dreamvm_term::{OffHeapTerm, Pid, Term};
     }
 
     /// Atom type used only to build the generated dirty-panic exception.
@@ -2446,7 +2585,7 @@ pub mod __private {
 
         dreamvm_resources::with_loaded_resource_call(Some(allocation), || {
             dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
-                super::call_arena::with_call_scope_and::<_, super::RawTerm, _>(
+                super::call_arena::with_call_scope_and::<_, super::CallTerm, _>(
                     &env_capabilities,
                     |capabilities, scope, _| {
                         let env = super::Env {
@@ -2458,6 +2597,7 @@ pub mod __private {
                             send: Some(&callback_capabilities),
                             resource_binary_domain: None,
                             scope: Some(scope),
+                            term_backend: super::CallTermBackend::Legacy,
                             call_id: std::marker::PhantomData,
                         };
                         value.down(env, pid, monitor);
@@ -2490,7 +2630,7 @@ pub mod __private {
 
         dreamvm_resources::with_loaded_resource_call(Some(allocation), || {
             dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
-                super::call_arena::with_call_scope_and::<_, super::RawTerm, _>(
+                super::call_arena::with_call_scope_and::<_, super::CallTerm, _>(
                     &env_capabilities,
                     |capabilities, scope, _| {
                         let env = super::Env {
@@ -2502,6 +2642,7 @@ pub mod __private {
                             send: Some(&callback_capabilities),
                             resource_binary_domain: None,
                             scope: Some(scope),
+                            term_backend: super::CallTermBackend::Legacy,
                             call_id: std::marker::PhantomData,
                         };
                         body(env);
@@ -2553,7 +2694,7 @@ pub mod __private {
                 super::init_resource_allocation::with_scope(|| {
                     dreamvm_resources::with_loaded_resource_call(None, || {
                         dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
-                            super::call_arena::with_call_scope_and::<_, super::RawTerm, _>(
+                            super::call_arena::with_call_scope_and::<_, super::CallTerm, _>(
                                 &capabilities,
                                 |capabilities, scope, _| {
                                     let env = super::Env {
@@ -2565,9 +2706,80 @@ pub mod __private {
                                         send: Some(&timeslice),
                                         resource_binary_domain: Some(resource_domain),
                                         scope: Some(scope),
+                                        term_backend: super::CallTermBackend::Legacy,
                                         call_id: std::marker::PhantomData,
                                     };
                                     let load_info = super::Term::from_raw(env, load_info);
+                                    callback(env, load_info)
+                                },
+                            )
+                            .body
+                        })
+                    })
+                });
+            accepted && !allocation_attempted
+        }))
+        .unwrap_or(false)
+    }
+
+    /// Run a Rustler `init!` callback over one source-free selected load-info
+    /// document.
+    ///
+    /// The callback gets the same resource, timeslice, identity, and
+    /// real-caller capabilities as the legacy entry. Its branded terms contain
+    /// only immutable host semantic nodes and cannot expose an owning DREAM
+    /// term or a resident process word.
+    #[doc(hidden)]
+    pub fn run_selected_init_callback(
+        transaction: &mut dreamvm_resources::NativeResourceTransaction,
+        resource_domain: &std::sync::Arc<dreamvm_resources::NativeResourceDomain>,
+        timeslice: &mut dyn dreamvm_resources::NativeLoadTimeslice,
+        process: &mut dyn dreamvm_bif_traits::NifLoadProcessEnv,
+        load_info: dreamvm_bif_traits::NifLoadTermDocument,
+        callback: impl for<'call> FnOnce(super::Env<'call>, super::Term<'call>) -> bool,
+    ) -> bool {
+        let timeslice = super::InitTimeslice {
+            capability: std::cell::RefCell::new(timeslice),
+            process: std::cell::RefCell::new(process),
+        };
+        let registration = super::InitRegistration {
+            transaction: std::cell::RefCell::new(transaction),
+        };
+        let capabilities: (
+            &dyn super::TimesliceCapability,
+            &dyn super::RegistrationCapability,
+            &dyn super::ReferenceCapability,
+        ) = (&timeslice, &registration, &timeslice);
+        let load_info = std::sync::Arc::new(load_info);
+
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (accepted, allocation_attempted) =
+                super::init_resource_allocation::with_scope(|| {
+                    dreamvm_resources::with_loaded_resource_call(None, || {
+                        dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
+                            super::call_arena::with_call_scope_and::<_, super::CallTerm, _>(
+                                &capabilities,
+                                |capabilities, scope, _| {
+                                    let env = super::Env {
+                                        timeslice: capabilities.0,
+                                        registration: Some(capabilities.1),
+                                        reference: Some(capabilities.2),
+                                        vm: None,
+                                        process: Some(&timeslice),
+                                        send: Some(&timeslice),
+                                        resource_binary_domain: Some(resource_domain),
+                                        scope: Some(scope),
+                                        term_backend: super::CallTermBackend::Selected,
+                                        call_id: std::marker::PhantomData,
+                                    };
+                                    let node = load_info.root();
+                                    let load_info = super::Term::from_selected(
+                                        env,
+                                        std::sync::Arc::new(super::SelectedCallTerm::Bounded {
+                                            document: std::sync::Arc::clone(&load_info),
+                                            node,
+                                        }),
+                                    );
                                     callback(env, load_info)
                                 },
                             )
@@ -2692,6 +2904,7 @@ pub mod __private {
     /// threads. The returned raw term or exception is detached immediately by
     /// the outer dirty-BIF worker adapter.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn with_dirty_nif_call<const N: usize>(
         vm: Option<dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyVm<'_>>,
         args: [dreamvm_nif::OwnedTerm; N],
@@ -2717,12 +2930,13 @@ pub mod __private {
     /// same value semantics.
     #[doc(hidden)]
     #[inline]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn root_term<'call>(env: super::Env<'call>, raw: super::RawTerm) -> super::Term<'call> {
         let scope = env
             .scope
             .expect("rustler::Term arguments require a normal call environment");
         super::Term {
-            root: scope.root(raw),
+            root: scope.root(super::CallTerm::Legacy(raw)),
             env,
         }
     }
@@ -2808,7 +3022,7 @@ mod tests {
             ));
             let term = __private::root_term(outer_env, RawTerm::int(42));
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = call_arena::with_call_scope_and::<_, RawTerm, _>(
+                let _ = call_arena::with_call_scope_and::<_, CallTerm, _>(
                     &TestTimeslice,
                     |timeslice, scope, _completion| {
                         let inner_env = Env {
@@ -2820,6 +3034,7 @@ mod tests {
                             send: None,
                             resource_binary_domain: None,
                             scope: Some(scope),
+                            term_backend: CallTermBackend::Legacy,
                             call_id: PhantomData,
                         };
                         let _ = term.in_env(inner_env);
@@ -2833,7 +3048,7 @@ mod tests {
             );
 
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = call_arena::with_call_scope_and::<_, RawTerm, _>(
+                let _ = call_arena::with_call_scope_and::<_, CallTerm, _>(
                     &TestTimeslice,
                     |timeslice, scope, _completion| {
                         let inner_env = Env {
@@ -2845,6 +3060,7 @@ mod tests {
                             send: None,
                             resource_binary_domain: None,
                             scope: Some(scope),
+                            term_backend: CallTermBackend::Legacy,
                             call_id: PhantomData,
                         };
                         let _ = reference.in_env(inner_env);
@@ -3237,6 +3453,69 @@ mod tests {
         fn nif_send(&self, _target: &dreamvm_term::Pid, _msg: RawTerm) -> bool {
             panic!("atom-admission test does not send")
         }
+    }
+
+    fn with_selected_term_call(
+        process: &dyn ProcessCapability,
+        body: impl for<'call> FnOnce(Env<'call>) -> Term<'call>,
+    ) -> Arc<SelectedCallTerm> {
+        let outcome = call_arena::with_call_scope_and::<_, CallTerm, _>(
+            &(&TestTimeslice as &dyn TimesliceCapability, process),
+            |capabilities, scope, completion| {
+                let env = Env {
+                    timeslice: capabilities.0,
+                    registration: None,
+                    reference: None,
+                    vm: None,
+                    process: Some(capabilities.1),
+                    send: None,
+                    resource_binary_domain: None,
+                    scope: Some(scope),
+                    term_backend: CallTermBackend::Selected,
+                    call_id: PhantomData,
+                };
+                let returned = body(env);
+                completion
+                    .promote(returned.root)
+                    .expect("selected Rustler test selected more than one return root");
+            },
+        );
+        match outcome
+            .promoted
+            .expect("selected Rustler test must promote one root")
+        {
+            CallTerm::Selected(selected) => selected,
+            CallTerm::Legacy(_) => panic!("selected Rustler test returned an owning RawTerm"),
+        }
+    }
+
+    #[test]
+    fn selected_call_arena_decodes_integer_and_builds_error_tuple_without_raw_terms() {
+        let process = AdmissionProcess::new(2);
+        let returned = with_selected_term_call(&process, |env| {
+            let load_info = Term::from_selected(
+                env,
+                Arc::new(SelectedCallTerm::Integer(dreamvm_nif::BigInt::from(42))),
+            );
+            let value = load_info.decode::<i64>().expect("selected i64 load info");
+            let ready = Atom::from_name("ready").expect("static test atom");
+            env.error_tuple((ready, value))
+        });
+
+        let error = erly_symbols::Atom::from_utf8(b"error").expect("static error atom");
+        let ready = erly_symbols::Atom::from_utf8(b"ready").expect("static ready atom");
+        assert_eq!(
+            returned.as_ref(),
+            &SelectedCallTerm::Tuple(vec![
+                Arc::new(SelectedCallTerm::Atom(error)),
+                Arc::new(SelectedCallTerm::Tuple(vec![
+                    Arc::new(SelectedCallTerm::Atom(ready)),
+                    Arc::new(SelectedCallTerm::Integer(dreamvm_nif::BigInt::from(42))),
+                ])),
+            ])
+        );
+        assert!(process.contains("error"));
+        assert!(process.contains("ready"));
     }
 
     #[test]
@@ -4039,6 +4318,57 @@ mod tests {
         assert_eq!(process.references.next, 3);
         drop(process);
         assert_eq!(external_term.safe_flags, vec![true, false]);
+        assert!(
+            transaction
+                .finish()
+                .contains_name(std::any::type_name::<InitResource>())
+        );
+    }
+
+    #[test]
+    fn selected_init_callback_receives_source_free_load_info() {
+        let root = dreamvm_bif_traits::NifLoadTermNodeId(0);
+        let document = dreamvm_bif_traits::NifLoadTermDocument::from_bounded_visit(
+            dreamvm_bif_traits::NifLoadTermDocumentParts {
+                nodes: vec![dreamvm_bif_traits::NifLoadTermNode {
+                    kind: dreamvm_bif_traits::NifLoadTermNodeKind::Small(42),
+                    parent: None,
+                    first_child: None,
+                    last_child: None,
+                    next_sibling: None,
+                }],
+                root,
+                limbs: Vec::new(),
+                bytes: Vec::new(),
+                native_field_names: Vec::new(),
+            },
+        );
+        let mut transaction = dreamvm_resources::NativeResourceTransaction::new("mod", "owner");
+        let mut timeslice = TestInitTimeslice::default();
+        let mut external_term = TestExternalTermDecoder::default();
+        let mut process = TestInitProcess::new(&mut external_term);
+
+        let loaded = __private::run_selected_init_callback(
+            &mut transaction,
+            &init_resource_domain(),
+            &mut timeslice,
+            &mut process,
+            document,
+            |env, load_info| {
+                assert!(thread::is_scheduler_thread());
+                assert_eq!(
+                    load_info.decode::<i64>().expect("selected i64 load info"),
+                    42
+                );
+                env.register::<InitResource>().unwrap();
+                assert!(schedule::consume_timeslice(env, 11));
+                true
+            },
+        );
+
+        assert!(loaded);
+        assert!(!thread::is_scheduler_thread());
+        assert_eq!(timeslice.consumed, vec![11]);
         assert!(
             transaction
                 .finish()

@@ -13,7 +13,9 @@
 pub use dreamvm_error::BifFn;
 
 use crate::ops::{
-    bif_erl_prim_loader_read_file_1_shim, bif_file_native_name_encoding_0_shim,
+    bif_erl_prim_loader_get_cwd_0_shim, bif_erl_prim_loader_get_file_1_shim,
+    bif_erl_prim_loader_list_dir_1_shim, bif_erl_prim_loader_read_file_1_shim,
+    bif_erl_prim_loader_read_file_info_1_shim, bif_file_native_name_encoding_0_shim,
     bif_file_write_file_2_shim, bif_file_write_file_3_shim, bif_prim_file_advise_4_shim,
     bif_prim_file_allocate_3_shim, bif_prim_file_altname_1_shim, bif_prim_file_close_1_shim,
     bif_prim_file_copy_3_shim, bif_prim_file_datasync_1_shim, bif_prim_file_del_dir_1_shim,
@@ -405,6 +407,34 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: 10,
         func: bif_erl_prim_loader_read_file_1_shim,
+    },
+    BifEntry {
+        module: "erl_prim_loader",
+        function: "get_file",
+        arity: 1,
+        cost: 10,
+        func: bif_erl_prim_loader_get_file_1_shim,
+    },
+    BifEntry {
+        module: "erl_prim_loader",
+        function: "list_dir",
+        arity: 1,
+        cost: 5,
+        func: bif_erl_prim_loader_list_dir_1_shim,
+    },
+    BifEntry {
+        module: "erl_prim_loader",
+        function: "read_file_info",
+        arity: 1,
+        cost: 5,
+        func: bif_erl_prim_loader_read_file_info_1_shim,
+    },
+    BifEntry {
+        module: "erl_prim_loader",
+        function: "get_cwd",
+        arity: 0,
+        cost: 1,
+        func: bif_erl_prim_loader_get_cwd_0_shim,
     },
     // -----------------------------------------------------------------------
     // file module

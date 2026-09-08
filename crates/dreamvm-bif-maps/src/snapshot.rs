@@ -76,6 +76,11 @@ impl YieldingBifContinuation for MapSnapshotContinuation {
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         for completed in 0..ASSOCIATIONS_PER_SLICE {
             match context.advance_map_snapshot(self.snapshot, self.accumulator)? {
+                YieldingMapSnapshotStep::Pending { reductions } => {
+                    return Ok(YieldingBifStep::Yielded {
+                        reductions: u32::try_from(reductions.max(1)).unwrap_or(u32::MAX),
+                    });
+                }
                 YieldingMapSnapshotStep::End => {
                     context.return_root(self.accumulator)?;
                     return Ok(YieldingBifStep::Complete {
@@ -125,6 +130,7 @@ mod tests {
     struct SnapshotDestination {
         end: usize,
         visited: usize,
+        pending_once: Option<usize>,
         calls: Vec<(YieldingMapSnapshotId, YieldingRootId)>,
         returned: Option<YieldingRootId>,
     }
@@ -134,6 +140,7 @@ mod tests {
             Self {
                 end,
                 visited: 0,
+                pending_once: None,
                 calls: Vec::new(),
                 returned: None,
             }
@@ -216,6 +223,9 @@ mod tests {
             accumulator: YieldingRootId,
         ) -> Result<YieldingMapSnapshotStep, YieldingResumeFailure> {
             self.calls.push((snapshot, accumulator));
+            if let Some(reductions) = self.pending_once.take() {
+                return Ok(YieldingMapSnapshotStep::Pending { reductions });
+            }
             if self.visited >= self.end {
                 return Ok(YieldingMapSnapshotStep::End);
             }
@@ -339,5 +349,38 @@ mod tests {
         ));
         assert_eq!(destination.calls.len(), 1);
         assert_eq!(destination.returned, Some(root(1)));
+    }
+
+    #[test]
+    fn pending_semantic_snapshot_preserves_accumulator_and_exact_charge() {
+        for role in [
+            YieldingMapSnapshotRole::Association,
+            YieldingMapSnapshotRole::Key,
+            YieldingMapSnapshotRole::Value,
+        ] {
+            let mut continuation = continuation(role);
+            let mut destination = SnapshotDestination::new(1);
+            destination.pending_once = Some(7);
+            let mut context = YieldingResumeContext::new(&mut destination);
+            assert_eq!(
+                continuation.resume(&mut context).unwrap(),
+                YieldingBifStep::Yielded { reductions: 7 }
+            );
+            assert_eq!(
+                context.into_terminal(),
+                dreamvm_error::YieldingResumeTerminal::Active
+            );
+            assert_eq!(destination.visited, 0);
+            assert_eq!(destination.returned, None);
+
+            let mut context = YieldingResumeContext::new(&mut destination);
+            assert_eq!(
+                continuation.resume(&mut context).unwrap(),
+                YieldingBifStep::Complete { reductions: 4 }
+            );
+            assert_eq!(destination.visited, 1);
+            assert_eq!(destination.returned, Some(root(1)));
+            assert_eq!(destination.calls, vec![(snapshot(0), root(1)); 2]);
+        }
     }
 }

@@ -1,0 +1,1742 @@
+//! VM-qualified table directory for selected ETS execution.
+//!
+//! This directory owns only canonical identity and table metadata. Process
+//! words are decoded before entry, and table objects retain only typed scalar
+//! identities plus term-owned persistent roots.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use dreamvm_term::{
+    BinaryRefcInfo, MagicPayload, OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor,
+    OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
+    OwnedTermVisitCursorRejection, Pid, Ref, ResidentEtsHashSnapshot, ResidentEtsHashSnapshotStep,
+    VmIdentityDomain, VmIdentityError,
+};
+use erly_symbols::Atom;
+
+use crate::{
+    AccessMode, ResidentEtsHashTable, ResidentEtsOrderedTable, TableId, TableType,
+    WriteConcurrency, effective_write_concurrency,
+};
+
+const MAGIC_MARKER: u32 = 1 << 17;
+const TID_LOW_MASK: u64 = (1 << 18) - 1;
+const MAX_TID_SEQUENCE: u64 = (1 << 50) - 1;
+
+#[derive(Debug)]
+struct ResidentEtsTidPayload {
+    table: TableId,
+}
+
+/// One live selected ETS anonymous-table handle.
+#[derive(Clone)]
+pub struct ResidentEtsTid {
+    table: TableId,
+    identity: Ref,
+    payload: MagicPayload,
+}
+
+impl fmt::Debug for ResidentEtsTid {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentEtsTid")
+            .field("table", &self.table)
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ResidentEtsTid {
+    /// Internal table identity carried by this handle.
+    #[must_use]
+    pub const fn table(&self) -> TableId {
+        self.table
+    }
+
+    /// Canonical magic-reference identity to install in a process RegionSet.
+    #[must_use]
+    pub fn identity(&self) -> &Ref {
+        &self.identity
+    }
+
+    /// Clone the private ETS marker retained by the resident magic reference.
+    #[must_use]
+    pub fn payload(&self) -> MagicPayload {
+        self.payload.clone()
+    }
+}
+
+/// Public handle shape returned by `ets:new/2` and table enumeration.
+#[derive(Clone, Debug)]
+pub enum ResidentEtsPublicHandle {
+    /// A named table is addressed by its canonical atom.
+    Named(Atom),
+    /// An unnamed table is addressed by its payload-bearing reference.
+    Anonymous(ResidentEtsTid),
+}
+
+/// Immutable, generation-qualified view of every live selected table handle.
+#[must_use = "an ETS directory snapshot must be consumed or retired"]
+pub struct ResidentEtsDirectorySnapshot {
+    generation: u64,
+    entries: Box<[(TableId, ResidentEtsPublicHandle)]>,
+}
+
+impl ResidentEtsDirectorySnapshot {
+    /// Directory generation frozen with this handle cohort.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Number of handles in the frozen directory.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the frozen directory is empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Borrow one handle in deterministic table-creation order.
+    #[must_use]
+    pub fn handle(&self, ordinal: usize) -> Option<&ResidentEtsPublicHandle> {
+        self.entries.get(ordinal).map(|(_, handle)| handle)
+    }
+}
+
+/// Why a selected directory snapshot could not be frozen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentEtsDirectorySnapshotFailure {
+    /// Exact handle storage could not be reserved before observation.
+    Allocation,
+}
+
+/// One item accepted by OTP 29.0.5 `ets:info/2`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentEtsInfoItem {
+    /// Refcounted binary roots retained by table objects.
+    Binary,
+    /// Compressed-storage creation flag.
+    Compressed,
+    /// Decentralized-counter creation flag.
+    DecentralizedCounters,
+    /// Whether any process currently fixes the table.
+    Fixed,
+    /// Current heir pid or `none`.
+    Heir,
+    /// Anonymous magic-reference table identity.
+    Id,
+    /// One-based tuple key position.
+    Keypos,
+    /// Implementation-owned table footprint in words.
+    Memory,
+    /// Creation or current table name.
+    Name,
+    /// Whether the name is a public table locator.
+    NamedTable,
+    /// VM node hosting the table.
+    Node,
+    /// Current table owner.
+    Owner,
+    /// Read/write access policy.
+    Protection,
+    /// Read-concurrency creation flag.
+    ReadConcurrency,
+    /// Legacy wall-clock fixation detail.
+    SafeFixed,
+    /// Monotonic fixation detail.
+    SafeFixedMonotonicTime,
+    /// Number of retained objects.
+    Size,
+    /// Backend-owned internal statistics.
+    Stats,
+    /// Logical table kind.
+    Type,
+    /// Effective write-concurrency setting.
+    WriteConcurrency,
+}
+
+impl ResidentEtsInfoItem {
+    /// Parse exactly the item atoms accepted by the pinned OTP runtime.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "binary" => Self::Binary,
+            "compressed" => Self::Compressed,
+            "decentralized_counters" => Self::DecentralizedCounters,
+            "fixed" => Self::Fixed,
+            "heir" => Self::Heir,
+            "id" => Self::Id,
+            "keypos" => Self::Keypos,
+            "memory" => Self::Memory,
+            "name" => Self::Name,
+            "named_table" => Self::NamedTable,
+            "node" => Self::Node,
+            "owner" => Self::Owner,
+            "protection" => Self::Protection,
+            "read_concurrency" => Self::ReadConcurrency,
+            "safe_fixed" => Self::SafeFixed,
+            "safe_fixed_monotonic_time" => Self::SafeFixedMonotonicTime,
+            "size" => Self::Size,
+            "stats" => Self::Stats,
+            "type" => Self::Type,
+            "write_concurrency" => Self::WriteConcurrency,
+            _ => return None,
+        })
+    }
+}
+
+/// Scalar or identity value frozen by one selected `ets:info/2` read.
+#[must_use = "an ETS info value must be built or retired"]
+pub enum ResidentEtsInfoValue {
+    /// Canonical atom result.
+    Atom(Atom),
+    /// Canonical boolean result.
+    Boolean(bool),
+    /// Non-negative integer result.
+    Unsigned(u64),
+    /// Canonical process identity.
+    Pid(Pid),
+    /// Anonymous payload-bearing table identity.
+    Tid(ResidentEtsTid),
+    /// Effective write-concurrency setting.
+    WriteConcurrency(WriteConcurrency),
+    /// OTP-shaped internal hash statistics fields.
+    Statistics(ResidentEtsInfoStatistics),
+}
+
+/// Internal backend geometry returned by selected `ets:info(T, stats)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResidentEtsInfoStatistics {
+    /// Number of live key buckets.
+    pub active_slots: usize,
+    /// Mean retained-object count per key bucket.
+    pub average: f64,
+    /// Population deviation of objects per key bucket.
+    pub real_deviation: f64,
+    /// OTP-compatible expected deviation field.
+    pub expected_deviation: f64,
+    /// Minimum object count in a live bucket.
+    pub minimum: usize,
+    /// Maximum object count in a live bucket.
+    pub maximum: usize,
+    /// Retained fixation tombstones. The selected owner has no producer yet.
+    pub kept_items: usize,
+    /// Number of storage publication locks represented by this owner.
+    pub locks: usize,
+}
+
+/// Immutable metadata and scalar observation of one exact live table.
+#[must_use = "an ETS info snapshot must be built or retired"]
+pub struct ResidentEtsInfoSnapshot {
+    /// Exact requested item.
+    pub item: ResidentEtsInfoItem,
+    /// Frozen value for a non-traversal item.
+    pub value: Option<ResidentEtsInfoValue>,
+}
+
+enum ResidentEtsBinaryInfoSource {
+    Hash(ResidentEtsHashSnapshot),
+    Ordered(crate::ResidentEtsOrderedSnapshotCursor),
+}
+
+/// One work-bounded, version-bound observation of table-owned binary leases.
+#[must_use = "an ETS binary-info cursor must be advanced or retired"]
+pub struct ResidentEtsBinaryInfoCursor {
+    source: ResidentEtsBinaryInfoSource,
+    current: Option<OwnedTermVisitCursor>,
+}
+
+/// One bounded binary-info traversal outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentEtsBinaryInfoProgress {
+    /// The frozen table graph has more work.
+    Pending {
+        /// Exact semantic events consumed in this slice.
+        work_charged: usize,
+    },
+    /// One retained binary occurrence was observed.
+    Descriptor {
+        /// Opaque retained allocation data for this occurrence.
+        info: BinaryRefcInfo,
+        /// Exact semantic events consumed in this slice.
+        work_charged: usize,
+    },
+    /// The frozen table graph is complete.
+    End,
+}
+
+/// Why a version-bound binary-info traversal could not continue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentEtsBinaryInfoRejection {
+    /// Host-only traversal storage could not grow.
+    Allocation,
+    /// The immutable table or term graph failed its sealed contract.
+    Projection,
+}
+
+#[derive(Default)]
+struct ResidentEtsBinaryInfoObserver {
+    info: Option<BinaryRefcInfo>,
+}
+
+impl OwnedTermBoundedVisitor for ResidentEtsBinaryInfoObserver {
+    type Error = core::convert::Infallible;
+
+    fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
+        if let OwnedTermBoundedVisitEvent::BeginBinary {
+            refc_info: Some(info),
+            ..
+        } = event
+        {
+            debug_assert!(self.info.is_none(), "one work unit emits at most one event");
+            self.info = Some(info);
+        }
+        Ok(())
+    }
+}
+
+impl ResidentEtsBinaryInfoCursor {
+    /// Advance at most one semantic graph event.
+    ///
+    /// Every object and all internal traversal owners remain held by the
+    /// frozen source. MagicRef recovery hooks are not published because this
+    /// diagnostic does not export any reference identity.
+    pub fn advance(
+        &mut self,
+    ) -> Result<ResidentEtsBinaryInfoProgress, ResidentEtsBinaryInfoRejection> {
+        if self.current.is_none() {
+            let object = match &mut self.source {
+                ResidentEtsBinaryInfoSource::Hash(cursor) => match cursor.next() {
+                    Ok(ResidentEtsHashSnapshotStep::Object(object)) => Some(object),
+                    Ok(ResidentEtsHashSnapshotStep::End) => None,
+                    Err(dreamvm_term::ResidentEtsSetStoreRejection::Allocation) => {
+                        return Err(ResidentEtsBinaryInfoRejection::Allocation);
+                    }
+                    Err(_) => return Err(ResidentEtsBinaryInfoRejection::Projection),
+                },
+                ResidentEtsBinaryInfoSource::Ordered(cursor) => match cursor.next() {
+                    Ok(object) => object,
+                    Err(crate::ResidentEtsOrderedRejection::Allocation) => {
+                        return Err(ResidentEtsBinaryInfoRejection::Allocation);
+                    }
+                    Err(_) => return Err(ResidentEtsBinaryInfoRejection::Projection),
+                },
+            };
+            let Some(object) = object else {
+                return Ok(ResidentEtsBinaryInfoProgress::End);
+            };
+            self.current = Some(OwnedTermVisitCursor::new_for_diagnostic_observation(object));
+        }
+
+        let cursor = self.current.as_mut().expect("a table object was selected");
+        let mut observer = ResidentEtsBinaryInfoObserver::default();
+        let progress =
+            cursor
+                .resume(&mut observer, 1)
+                .map_err(|failure| match failure.rejection {
+                    OwnedTermVisitCursorRejection::Storage => {
+                        ResidentEtsBinaryInfoRejection::Allocation
+                    }
+                    OwnedTermVisitCursorRejection::Visitor(error) => match error {},
+                    OwnedTermVisitCursorRejection::EmptyWorkBudget
+                    | OwnedTermVisitCursorRejection::Projection
+                    | OwnedTermVisitCursorRejection::Resource
+                    | OwnedTermVisitCursorRejection::PrivateTerm
+                    | OwnedTermVisitCursorRejection::MagicReferenceSave(_)
+                    | OwnedTermVisitCursorRejection::Terminal => {
+                        ResidentEtsBinaryInfoRejection::Projection
+                    }
+                })?;
+        let (work_charged, ready) = match progress {
+            OwnedTermVisitCursorProgress::Pending { work_charged } => (work_charged, false),
+            OwnedTermVisitCursorProgress::Ready { work_charged } => (work_charged, true),
+            OwnedTermVisitCursorProgress::NeedCapacity {
+                work_charged,
+                required,
+            } => {
+                cursor
+                    .reserve_work_capacity(required)
+                    .map_err(|rejection| match rejection {
+                        OwnedTermVisitCursorCapacityRejection::Storage => {
+                            ResidentEtsBinaryInfoRejection::Allocation
+                        }
+                        OwnedTermVisitCursorCapacityRejection::CapacityShrink
+                        | OwnedTermVisitCursorCapacityRejection::Terminal => {
+                            ResidentEtsBinaryInfoRejection::Projection
+                        }
+                    })?;
+                return Ok(ResidentEtsBinaryInfoProgress::Pending { work_charged });
+            }
+        };
+        if ready {
+            drop(
+                self.current
+                    .take()
+                    .expect("a ready cursor remains installed"),
+            );
+        }
+        Ok(match observer.info {
+            Some(info) => ResidentEtsBinaryInfoProgress::Descriptor { info, work_charged },
+            None => ResidentEtsBinaryInfoProgress::Pending { work_charged },
+        })
+    }
+}
+
+/// Classification of a selected resident reference at the ETS boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentEtsTidClass {
+    /// The payload and identity name this live table.
+    Live(TableId),
+    /// The payload is an ETS tid, but the table no longer exists.
+    Stale(TableId),
+    /// The reference has no selected ETS marker payload.
+    OrdinaryReference,
+    /// The identity belongs to another VM.
+    ForeignReference,
+    /// The payload and reference directory disagree.
+    Invariant,
+}
+
+/// Scalar and separately-owned options for selected table creation.
+#[must_use = "selected ETS creation options may own heir data"]
+pub struct ResidentEtsCreateOptions {
+    /// Logical table kind.
+    pub table_type: TableType,
+    /// Read/write access policy.
+    pub access: AccessMode,
+    /// Whether the canonical name is a public table handle.
+    pub named_table: bool,
+    /// One-based tuple key field.
+    pub keypos: usize,
+    /// Parsed read-concurrency hint.
+    pub read_concurrency: bool,
+    /// Parsed write-concurrency hint.
+    pub write_concurrency: WriteConcurrency,
+    /// Parsed compressed-storage hint.
+    pub compressed: bool,
+    /// Parsed decentralized-counter hint.
+    pub decentralized_counters: bool,
+    /// Optional VM-local heir and independently owned transfer data.
+    pub heir: Option<(Pid, Option<OwnedTerm>)>,
+}
+
+impl Default for ResidentEtsCreateOptions {
+    fn default() -> Self {
+        Self {
+            table_type: TableType::Set,
+            access: AccessMode::Protected,
+            named_table: false,
+            keypos: 1,
+            read_concurrency: false,
+            write_concurrency: WriteConcurrency::Off,
+            compressed: false,
+            decentralized_counters: false,
+            heir: None,
+        }
+    }
+}
+
+/// Move-only input to one selected `ets:new/2` transaction.
+#[must_use = "selected ETS creation input owns optional heir data"]
+pub struct ResidentEtsCreateRequest {
+    name: Atom,
+    owner: Pid,
+    options: ResidentEtsCreateOptions,
+}
+
+impl ResidentEtsCreateRequest {
+    /// Retain the exact creation name, process owner, and parsed options.
+    #[must_use]
+    pub fn new(name: Atom, owner: Pid, options: ResidentEtsCreateOptions) -> Self {
+        Self {
+            name,
+            owner,
+            options,
+        }
+    }
+
+    /// Recover every owned part after a prepublication refusal.
+    #[must_use]
+    pub fn into_parts(self) -> (Atom, Pid, ResidentEtsCreateOptions) {
+        (self.name, self.owner, self.options)
+    }
+}
+
+/// Why selected table creation failed before directory publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentEtsCreateFailure {
+    /// A retained host allocation failed.
+    Allocation,
+    /// The configured table or identity bound was reached.
+    SystemLimit,
+    /// A named table already owns the requested name.
+    NameExists,
+    /// Owner or heir belongs to another VM identity domain.
+    ForeignVm,
+    /// The parsed scalar option combination is invalid.
+    InvalidOptions,
+    /// A private directory invariant failed.
+    Invariant,
+}
+
+impl From<VmIdentityError> for ResidentEtsCreateFailure {
+    fn from(error: VmIdentityError) -> Self {
+        match error {
+            VmIdentityError::Terminal => Self::Invariant,
+            _ => Self::SystemLimit,
+        }
+    }
+}
+
+/// A preparation refusal which returns the exact unconsumed creation input.
+#[must_use = "the creation request must be restored or retired"]
+pub struct ResidentEtsCreatePreparationFailure {
+    request: ResidentEtsCreateRequest,
+    reason: ResidentEtsCreateFailure,
+}
+
+impl ResidentEtsCreatePreparationFailure {
+    /// Recover the request and typed refusal.
+    #[must_use]
+    pub fn into_parts(self) -> (ResidentEtsCreateRequest, ResidentEtsCreateFailure) {
+        (self.request, self.reason)
+    }
+}
+
+struct ResidentEtsTableOptions {
+    table_type: TableType,
+    access: AccessMode,
+    named_table: bool,
+    keypos: usize,
+    read_concurrency: bool,
+    write_concurrency: WriteConcurrency,
+    compressed: bool,
+    decentralized_counters: bool,
+}
+
+struct ResidentEtsTableMetadata {
+    owner: Pid,
+    heir: Option<(Pid, Option<OwnedTerm>)>,
+}
+
+/// One selected table with typed metadata and table-owned Store state.
+pub struct ResidentEtsTable {
+    id: TableId,
+    name: Atom,
+    tid: ResidentEtsTid,
+    options: ResidentEtsTableOptions,
+    metadata: RwLock<ResidentEtsTableMetadata>,
+    storage: ResidentEtsTableStorage,
+}
+
+enum ResidentEtsTableStorage {
+    Hash(ResidentEtsHashTable),
+    Ordered(ResidentEtsOrderedTable),
+}
+
+/// One unpublished table draft whose exact public handle can be built before
+/// directory publication.
+#[must_use = "an unpublished ETS table must be committed, restored, or retired"]
+pub struct ResidentEtsPreparedCreate {
+    table: Arc<ResidentEtsTable>,
+}
+
+impl ResidentEtsPreparedCreate {
+    /// Clone the exact handle shell which will identify this draft after
+    /// publication.
+    #[must_use]
+    pub fn public_handle(&self) -> ResidentEtsPublicHandle {
+        self.table.public_handle()
+    }
+
+    /// Inspect the unpublished table for transaction-local result building.
+    #[must_use]
+    pub fn table(&self) -> &Arc<ResidentEtsTable> {
+        &self.table
+    }
+}
+
+/// A directory refusal which returns the exact unpublished draft.
+#[must_use = "the unpublished ETS table must be restored or retired"]
+pub struct ResidentEtsCreateCommitFailure {
+    prepared: ResidentEtsPreparedCreate,
+    reason: ResidentEtsCreateFailure,
+}
+
+impl ResidentEtsCreateCommitFailure {
+    /// Recover the draft and typed refusal.
+    #[must_use]
+    pub fn into_parts(self) -> (ResidentEtsPreparedCreate, ResidentEtsCreateFailure) {
+        (self.prepared, self.reason)
+    }
+}
+
+/// Exact live-table receipt for allocation-free directory removal.
+#[must_use = "a selected ETS deletion receipt must be committed or retired"]
+pub struct ResidentEtsDeleteReceipt {
+    table: Arc<ResidentEtsTable>,
+}
+
+impl ResidentEtsDeleteReceipt {
+    /// Exact table retained by this receipt.
+    #[must_use]
+    pub fn table(&self) -> &Arc<ResidentEtsTable> {
+        &self.table
+    }
+}
+
+/// A deletion refusal which returns the exact live-table receipt.
+#[must_use = "the selected ETS deletion receipt must be recovered or retired"]
+pub struct ResidentEtsDeleteFailure {
+    receipt: ResidentEtsDeleteReceipt,
+    reason: ResidentEtsTableLookup,
+}
+
+impl ResidentEtsDeleteFailure {
+    /// Recover the receipt and typed refusal.
+    #[must_use]
+    pub fn into_parts(self) -> (ResidentEtsDeleteReceipt, ResidentEtsTableLookup) {
+        (self.receipt, self.reason)
+    }
+}
+
+impl ResidentEtsTable {
+    const INFO_BASE_WORDS: u64 = 300;
+    const INFO_PER_OBJECT_WORDS: u64 = 6;
+
+    /// Internal table identity.
+    #[must_use]
+    pub const fn id(&self) -> TableId {
+        self.id
+    }
+
+    /// Canonical creation name.
+    #[must_use]
+    pub fn name(&self) -> &Atom {
+        &self.name
+    }
+
+    /// Logical table kind.
+    #[must_use]
+    pub const fn table_type(&self) -> TableType {
+        self.options.table_type
+    }
+
+    /// One-based tuple key field.
+    #[must_use]
+    pub const fn keypos(&self) -> usize {
+        self.options.keypos
+    }
+
+    /// Current public handle shape.
+    #[must_use]
+    pub fn public_handle(&self) -> ResidentEtsPublicHandle {
+        if self.options.named_table {
+            ResidentEtsPublicHandle::Named(self.name.clone())
+        } else {
+            ResidentEtsPublicHandle::Anonymous(self.tid.clone())
+        }
+    }
+
+    /// Clone the current owner identity.
+    #[must_use]
+    pub fn owner(&self) -> Pid {
+        self.metadata
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .owner
+            .clone()
+    }
+
+    /// Read access policy.
+    #[must_use]
+    pub const fn access(&self) -> AccessMode {
+        self.options.access
+    }
+
+    /// Parsed read-concurrency hint.
+    #[must_use]
+    pub const fn read_concurrency(&self) -> bool {
+        self.options.read_concurrency
+    }
+
+    /// Parsed write-concurrency hint.
+    #[must_use]
+    pub const fn write_concurrency(&self) -> WriteConcurrency {
+        self.options.write_concurrency
+    }
+
+    /// Parsed compressed-storage hint.
+    #[must_use]
+    pub const fn compressed(&self) -> bool {
+        self.options.compressed
+    }
+
+    /// Parsed decentralized-counter hint.
+    #[must_use]
+    pub const fn decentralized_counters(&self) -> bool {
+        self.options.decentralized_counters
+    }
+
+    /// Clone the current heir and independently owned transfer data.
+    #[must_use]
+    pub fn heir(&self) -> Option<(Pid, Option<OwnedTerm>)> {
+        self.metadata
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .heir
+            .clone()
+    }
+
+    /// Freeze one metadata or scalar `ets:info/2` result from this live table.
+    ///
+    /// `binary` and `stats` intentionally return a snapshot with no scalar
+    /// value. Their table-owned traversals are driven separately so neither
+    /// can monopolize a scheduler slice. No selected fixation producer exists
+    /// yet, therefore all three fixation observations are truthfully `false`.
+    #[must_use]
+    pub fn snapshot_info(&self, item: ResidentEtsInfoItem) -> ResidentEtsInfoSnapshot {
+        let object_count = || match &self.storage {
+            ResidentEtsTableStorage::Hash(table) => table.snapshot().object_count(),
+            ResidentEtsTableStorage::Ordered(table) => table.snapshot().object_count(),
+        };
+        let value = match item {
+            ResidentEtsInfoItem::Binary => None,
+            ResidentEtsInfoItem::Compressed => {
+                Some(ResidentEtsInfoValue::Boolean(self.options.compressed))
+            }
+            ResidentEtsInfoItem::DecentralizedCounters => Some(ResidentEtsInfoValue::Boolean(
+                self.options.decentralized_counters,
+            )),
+            ResidentEtsInfoItem::Fixed
+            | ResidentEtsInfoItem::SafeFixed
+            | ResidentEtsInfoItem::SafeFixedMonotonicTime => {
+                Some(ResidentEtsInfoValue::Boolean(false))
+            }
+            ResidentEtsInfoItem::Heir => {
+                let metadata = self
+                    .metadata
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Some(match metadata.heir.as_ref() {
+                    Some((heir, _)) => ResidentEtsInfoValue::Pid(heir.clone()),
+                    None => ResidentEtsInfoValue::Atom(Atom::known("none")),
+                })
+            }
+            ResidentEtsInfoItem::Id => Some(ResidentEtsInfoValue::Tid(self.tid.clone())),
+            ResidentEtsInfoItem::Keypos => {
+                Some(ResidentEtsInfoValue::Unsigned(self.options.keypos as u64))
+            }
+            ResidentEtsInfoItem::Memory => {
+                let words = Self::INFO_BASE_WORDS.saturating_add(
+                    (object_count() as u64).saturating_mul(Self::INFO_PER_OBJECT_WORDS),
+                );
+                Some(ResidentEtsInfoValue::Unsigned(words))
+            }
+            ResidentEtsInfoItem::Name => Some(ResidentEtsInfoValue::Atom(self.name.clone())),
+            ResidentEtsInfoItem::NamedTable => {
+                Some(ResidentEtsInfoValue::Boolean(self.options.named_table))
+            }
+            ResidentEtsInfoItem::Node => {
+                let metadata = self
+                    .metadata
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Some(ResidentEtsInfoValue::Atom(metadata.owner.node_atom()))
+            }
+            ResidentEtsInfoItem::Owner => {
+                let metadata = self
+                    .metadata
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Some(ResidentEtsInfoValue::Pid(metadata.owner.clone()))
+            }
+            ResidentEtsInfoItem::Protection => Some(ResidentEtsInfoValue::Atom(Atom::known(
+                match self.options.access {
+                    AccessMode::Public => "public",
+                    AccessMode::Protected => "protected",
+                    AccessMode::Private => "private",
+                },
+            ))),
+            ResidentEtsInfoItem::ReadConcurrency => {
+                Some(ResidentEtsInfoValue::Boolean(self.options.read_concurrency))
+            }
+            ResidentEtsInfoItem::Size => {
+                Some(ResidentEtsInfoValue::Unsigned(object_count() as u64))
+            }
+            ResidentEtsInfoItem::Stats => Some(match &self.storage {
+                ResidentEtsTableStorage::Ordered(_) => ResidentEtsInfoValue::Boolean(false),
+                ResidentEtsTableStorage::Hash(table) => {
+                    let statistics = table.snapshot().statistics();
+                    ResidentEtsInfoValue::Statistics(ResidentEtsInfoStatistics {
+                        active_slots: statistics.active_slots,
+                        average: statistics.average,
+                        real_deviation: statistics.real_deviation,
+                        expected_deviation: statistics.expected_deviation,
+                        minimum: statistics.minimum,
+                        maximum: statistics.maximum,
+                        kept_items: 0,
+                        locks: 1,
+                    })
+                }
+            }),
+            ResidentEtsInfoItem::Type => Some(ResidentEtsInfoValue::Atom(Atom::known(match self
+                .options
+                .table_type
+            {
+                TableType::Set => "set",
+                TableType::Bag => "bag",
+                TableType::DuplicateBag => "duplicate_bag",
+                TableType::OrderedSet => "ordered_set",
+            }))),
+            ResidentEtsInfoItem::WriteConcurrency => Some(ResidentEtsInfoValue::WriteConcurrency(
+                effective_write_concurrency(
+                    self.options.table_type,
+                    self.options.access,
+                    self.options.write_concurrency,
+                ),
+            )),
+        };
+        ResidentEtsInfoSnapshot { item, value }
+    }
+
+    /// Freeze this exact storage publication for a bounded `info/2` binary
+    /// lease walk.
+    pub fn begin_binary_info(
+        &self,
+    ) -> Result<ResidentEtsBinaryInfoCursor, ResidentEtsBinaryInfoRejection> {
+        let source = match &self.storage {
+            ResidentEtsTableStorage::Hash(table) => {
+                ResidentEtsBinaryInfoSource::Hash(table.snapshot().begin_objects(false).map_err(
+                    |rejection| match rejection {
+                        dreamvm_term::ResidentEtsSetStoreRejection::Allocation => {
+                            ResidentEtsBinaryInfoRejection::Allocation
+                        }
+                        _ => ResidentEtsBinaryInfoRejection::Projection,
+                    },
+                )?)
+            }
+            ResidentEtsTableStorage::Ordered(table) => ResidentEtsBinaryInfoSource::Ordered(
+                table
+                    .snapshot()
+                    .begin_objects(false)
+                    .map_err(|rejection| match rejection {
+                        crate::ResidentEtsOrderedRejection::Allocation => {
+                            ResidentEtsBinaryInfoRejection::Allocation
+                        }
+                        _ => ResidentEtsBinaryInfoRejection::Projection,
+                    })?,
+            ),
+        };
+        Ok(ResidentEtsBinaryInfoCursor {
+            source,
+            current: None,
+        })
+    }
+
+    /// Selected callback-free storage for a hash-backed table.
+    #[must_use]
+    pub fn hash(&self) -> Option<&ResidentEtsHashTable> {
+        match &self.storage {
+            ResidentEtsTableStorage::Hash(table) => Some(table),
+            ResidentEtsTableStorage::Ordered(_) => None,
+        }
+    }
+
+    /// Selected callback-free storage for an ordered table.
+    #[must_use]
+    pub fn ordered(&self) -> Option<&ResidentEtsOrderedTable> {
+        match &self.storage {
+            ResidentEtsTableStorage::Hash(_) => None,
+            ResidentEtsTableStorage::Ordered(table) => Some(table),
+        }
+    }
+}
+
+/// Resolution of a selected table locator.
+pub enum ResidentEtsTableLookup {
+    /// The exact table remains live.
+    Live(Arc<ResidentEtsTable>),
+    /// A named table or valid ETS tid is stale.
+    Missing,
+    /// A reference was not an ETS tid.
+    InvalidReference,
+    /// The locator belongs to another VM.
+    Foreign,
+    /// A private identity invariant failed.
+    Invariant,
+}
+
+impl fmt::Debug for ResidentEtsTableLookup {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Live(table) => formatter.debug_tuple("Live").field(&table.id()).finish(),
+            Self::Missing => formatter.write_str("Missing"),
+            Self::InvalidReference => formatter.write_str("InvalidReference"),
+            Self::Foreign => formatter.write_str("Foreign"),
+            Self::Invariant => formatter.write_str("Invariant"),
+        }
+    }
+}
+
+/// Selected ETS table directory for one exact VM identity domain.
+pub struct ResidentEtsRegistry {
+    vm: VmIdentityDomain,
+    tables: RwLock<HashMap<TableId, Arc<ResidentEtsTable>>>,
+    names: RwLock<HashMap<Atom, TableId>>,
+    references: RwLock<HashMap<Ref, TableId>>,
+    next_id: RwLock<u64>,
+    max_tables: RwLock<u32>,
+    directory_generation: RwLock<u64>,
+}
+
+impl ResidentEtsRegistry {
+    /// Pinned OTP default `+e` table limit.
+    pub const DEFAULT_MAX_TABLES: u32 = 8_192;
+
+    /// Create an empty selected table directory for one VM.
+    #[must_use]
+    pub fn new(vm: VmIdentityDomain) -> Self {
+        Self {
+            vm,
+            tables: RwLock::new(HashMap::new()),
+            names: RwLock::new(HashMap::new()),
+            references: RwLock::new(HashMap::new()),
+            next_id: RwLock::new(1),
+            max_tables: RwLock::new(Self::DEFAULT_MAX_TABLES),
+            directory_generation: RwLock::new(0),
+        }
+    }
+
+    fn tables(&self) -> RwLockReadGuard<'_, HashMap<TableId, Arc<ResidentEtsTable>>> {
+        self.tables
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn tables_mut(&self) -> RwLockWriteGuard<'_, HashMap<TableId, Arc<ResidentEtsTable>>> {
+        self.tables
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Exact VM identity domain for decoding selected operands.
+    #[must_use]
+    pub fn identity_domain(&self) -> &VmIdentityDomain {
+        &self.vm
+    }
+
+    /// Number of currently live selected tables.
+    #[must_use]
+    pub fn table_count(&self) -> usize {
+        self.tables().len()
+    }
+
+    /// Freeze every currently live public handle under one directory version.
+    ///
+    /// OTP leaves `ets:all/0` order unspecified. The selected owner uses
+    /// ascending internal table identity as a deterministic refinement, which
+    /// is creation order among surviving tables.
+    pub fn snapshot_all(
+        &self,
+    ) -> Result<ResidentEtsDirectorySnapshot, ResidentEtsDirectorySnapshotFailure> {
+        let tables = self.tables();
+        let generation = *self
+            .directory_generation
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(tables.len())
+            .map_err(|_| ResidentEtsDirectorySnapshotFailure::Allocation)?;
+        if entries.capacity() != tables.len() {
+            return Err(ResidentEtsDirectorySnapshotFailure::Allocation);
+        }
+        entries.extend(
+            tables
+                .iter()
+                .map(|(id, table)| (*id, table.public_handle())),
+        );
+        entries.sort_unstable_by_key(|(id, _)| id.0);
+        Ok(ResidentEtsDirectorySnapshot {
+            generation,
+            entries: entries.into_boxed_slice(),
+        })
+    }
+
+    /// Install the VM's configured `+e` limit.
+    pub fn set_max_tables(&self, limit: u32) {
+        *self
+            .max_tables
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            limit.max(Self::DEFAULT_MAX_TABLES);
+    }
+
+    /// Prepare one unpublished selected table and its exact public-handle
+    /// shell.
+    ///
+    /// OTP constructs the table and anonymous tid before entering the global
+    /// directory (`erl_db.c::ets_new_2`). The scheduler likewise builds the
+    /// returned process term from this draft before calling
+    /// [`commit_create`](Self::commit_create), so no heap allocation follows
+    /// directory publication.
+    pub fn prepare_create(
+        &self,
+        request: ResidentEtsCreateRequest,
+    ) -> Result<ResidentEtsPreparedCreate, ResidentEtsCreatePreparationFailure> {
+        let reject = |request, reason| ResidentEtsCreatePreparationFailure { request, reason };
+        if request.options.keypos == 0
+            || (request.options.table_type == TableType::OrderedSet
+                && matches!(
+                    request.options.write_concurrency,
+                    WriteConcurrency::ExplicitLocks(_)
+                ))
+        {
+            return Err(reject(request, ResidentEtsCreateFailure::InvalidOptions));
+        }
+        if request.owner.local_parts(&self.vm).is_none()
+            || request
+                .options
+                .heir
+                .as_ref()
+                .is_some_and(|(heir, _)| heir.local_parts(&self.vm).is_none())
+        {
+            return Err(reject(request, ResidentEtsCreateFailure::ForeignVm));
+        }
+        let max_tables = *self
+            .max_tables
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.tables().len() >= max_tables as usize {
+            return Err(reject(request, ResidentEtsCreateFailure::SystemLimit));
+        }
+        if request.options.named_table
+            && self
+                .names
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&request.name)
+        {
+            return Err(reject(request, ResidentEtsCreateFailure::NameExists));
+        }
+
+        let mut next_id = self
+            .next_id
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sequence = *next_id;
+        let Some(following) = sequence
+            .checked_add(1)
+            .filter(|_| sequence <= MAX_TID_SEQUENCE)
+        else {
+            return Err(reject(request, ResidentEtsCreateFailure::SystemLimit));
+        };
+        let id = TableId(sequence);
+        let identity = match self.vm.mint_magic_ref([
+            (sequence & TID_LOW_MASK) as u32,
+            MAGIC_MARKER,
+            (sequence >> 18) as u32,
+        ]) {
+            Ok(identity) => identity,
+            Err(error) => return Err(reject(request, error.into())),
+        };
+        *next_id = following;
+        drop(next_id);
+
+        let payload = MagicPayload::new(Arc::new(ResidentEtsTidPayload { table: id }));
+        let tid = ResidentEtsTid {
+            table: id,
+            identity,
+            payload,
+        };
+        let ResidentEtsCreateRequest {
+            name,
+            owner,
+            options:
+                ResidentEtsCreateOptions {
+                    table_type,
+                    access,
+                    named_table,
+                    keypos,
+                    read_concurrency,
+                    write_concurrency,
+                    compressed,
+                    decentralized_counters,
+                    heir,
+                },
+        } = request;
+        let metadata = ResidentEtsTableMetadata { owner, heir };
+        let storage = if table_type.is_ordered() {
+            ResidentEtsTableStorage::Ordered(ResidentEtsOrderedTable::new(id, self.vm.clone()))
+        } else {
+            ResidentEtsTableStorage::Hash(ResidentEtsHashTable::new(id, self.vm.clone()))
+        };
+        Ok(ResidentEtsPreparedCreate {
+            table: Arc::new(ResidentEtsTable {
+                id,
+                name,
+                tid,
+                options: ResidentEtsTableOptions {
+                    table_type,
+                    access,
+                    named_table,
+                    keypos,
+                    read_concurrency,
+                    write_concurrency,
+                    compressed,
+                    decentralized_counters,
+                },
+                metadata: RwLock::new(metadata),
+                storage,
+            }),
+        })
+    }
+
+    /// Atomically publish one exact prepared table in every directory index.
+    pub fn commit_create(
+        &self,
+        prepared: ResidentEtsPreparedCreate,
+    ) -> Result<Arc<ResidentEtsTable>, ResidentEtsCreateCommitFailure> {
+        let reject = |prepared, reason| ResidentEtsCreateCommitFailure { prepared, reason };
+        let mut tables = self.tables_mut();
+        let max_tables = *self
+            .max_tables
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tables.len() >= max_tables as usize {
+            return Err(reject(prepared, ResidentEtsCreateFailure::SystemLimit));
+        }
+        let mut names = self
+            .names
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if prepared.table.options.named_table && names.contains_key(prepared.table.name()) {
+            return Err(reject(prepared, ResidentEtsCreateFailure::NameExists));
+        }
+        let mut references = self
+            .references
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut generation = self
+            .directory_generation
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(next_generation) = generation.checked_add(1) else {
+            return Err(reject(prepared, ResidentEtsCreateFailure::SystemLimit));
+        };
+        if tables.contains_key(&prepared.table.id())
+            || references.contains_key(prepared.table.tid.identity())
+        {
+            return Err(reject(prepared, ResidentEtsCreateFailure::Invariant));
+        }
+        if tables.try_reserve(1).is_err()
+            || references.try_reserve(1).is_err()
+            || (prepared.table.options.named_table && names.try_reserve(1).is_err())
+        {
+            return Err(reject(prepared, ResidentEtsCreateFailure::Allocation));
+        }
+
+        let table = Arc::clone(&prepared.table);
+        let id = table.id();
+        references.insert(table.tid.identity().clone(), id);
+        if table.options.named_table {
+            names.insert(table.name().clone(), id);
+        }
+        tables.insert(id, Arc::clone(&table));
+        *generation = next_generation;
+        Ok(table)
+    }
+
+    /// Resolve one canonical named-table atom.
+    #[must_use]
+    pub fn resolve_name(&self, name: &Atom) -> ResidentEtsTableLookup {
+        let Some(id) = self
+            .names
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+            .copied()
+        else {
+            return ResidentEtsTableLookup::Missing;
+        };
+        match self.tables().get(&id).cloned() {
+            Some(table) => ResidentEtsTableLookup::Live(table),
+            None => ResidentEtsTableLookup::Invariant,
+        }
+    }
+
+    /// Classify a reference and optional resident magic payload.
+    #[must_use]
+    pub fn classify_tid(
+        &self,
+        identity: &Ref,
+        payload: Option<&MagicPayload>,
+    ) -> ResidentEtsTidClass {
+        if identity.local_parts(&self.vm).is_none() {
+            return ResidentEtsTidClass::ForeignReference;
+        }
+        let Some(payload) = payload else {
+            return ResidentEtsTidClass::OrdinaryReference;
+        };
+        let Some(marker) = payload.downcast_ref::<ResidentEtsTidPayload>() else {
+            return ResidentEtsTidClass::OrdinaryReference;
+        };
+        match self
+            .references
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(identity)
+            .copied()
+        {
+            Some(table) if table == marker.table => ResidentEtsTidClass::Live(table),
+            Some(_) => ResidentEtsTidClass::Invariant,
+            None => ResidentEtsTidClass::Stale(marker.table),
+        }
+    }
+
+    /// Resolve a payload-bearing anonymous table identity.
+    #[must_use]
+    pub fn resolve_tid(
+        &self,
+        identity: &Ref,
+        payload: Option<&MagicPayload>,
+    ) -> ResidentEtsTableLookup {
+        match self.classify_tid(identity, payload) {
+            ResidentEtsTidClass::Live(id) => match self.tables().get(&id).cloned() {
+                Some(table) => ResidentEtsTableLookup::Live(table),
+                None => ResidentEtsTableLookup::Invariant,
+            },
+            ResidentEtsTidClass::Stale(_) => ResidentEtsTableLookup::Missing,
+            ResidentEtsTidClass::OrdinaryReference => ResidentEtsTableLookup::InvalidReference,
+            ResidentEtsTidClass::ForeignReference => ResidentEtsTableLookup::Foreign,
+            ResidentEtsTidClass::Invariant => ResidentEtsTableLookup::Invariant,
+        }
+    }
+
+    /// Qualify an exact live table before allocation-free removal.
+    pub fn prepare_delete(
+        &self,
+        table: Arc<ResidentEtsTable>,
+    ) -> Result<ResidentEtsDeleteReceipt, (Arc<ResidentEtsTable>, ResidentEtsTableLookup)> {
+        let Some(current) = self.tables().get(&table.id()).cloned() else {
+            return Err((table, ResidentEtsTableLookup::Missing));
+        };
+        if !Arc::ptr_eq(&current, &table) {
+            return Err((table, ResidentEtsTableLookup::Invariant));
+        }
+        Ok(ResidentEtsDeleteReceipt { table })
+    }
+
+    /// Atomically remove one exact live table from every directory index.
+    pub fn commit_delete(
+        &self,
+        receipt: ResidentEtsDeleteReceipt,
+    ) -> Result<Arc<ResidentEtsTable>, ResidentEtsDeleteFailure> {
+        let reject = |receipt, reason| ResidentEtsDeleteFailure { receipt, reason };
+        let mut tables = self.tables_mut();
+        let mut names = self
+            .names
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut references = self
+            .references
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut generation = self
+            .directory_generation
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(next_generation) = generation.checked_add(1) else {
+            return Err(reject(receipt, ResidentEtsTableLookup::Invariant));
+        };
+        let Some(current) = tables.get(&receipt.table.id()) else {
+            return Err(reject(receipt, ResidentEtsTableLookup::Missing));
+        };
+        if !Arc::ptr_eq(current, &receipt.table)
+            || references.get(receipt.table.tid.identity()) != Some(&receipt.table.id())
+            || (receipt.table.options.named_table
+                && names.get(receipt.table.name()) != Some(&receipt.table.id()))
+        {
+            return Err(reject(receipt, ResidentEtsTableLookup::Invariant));
+        }
+        let table = tables
+            .remove(&receipt.table.id())
+            .expect("the exact checked table remains present under all directory locks");
+        references.remove(table.tid.identity());
+        if table.options.named_table {
+            names.remove(table.name());
+        }
+        *generation = next_generation;
+        Ok(table)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn atom(name: &str) -> Atom {
+        name.parse().unwrap()
+    }
+
+    fn create_table(
+        registry: &ResidentEtsRegistry,
+        name: Atom,
+        owner: Pid,
+        options: ResidentEtsCreateOptions,
+    ) -> Result<Arc<ResidentEtsTable>, ResidentEtsCreateFailure> {
+        let prepared = registry
+            .prepare_create(ResidentEtsCreateRequest::new(name, owner, options))
+            .map_err(|failure| failure.into_parts().1)?;
+        registry
+            .commit_create(prepared)
+            .map_err(|failure| failure.into_parts().1)
+    }
+
+    fn remove_table(
+        registry: &ResidentEtsRegistry,
+        table: Arc<ResidentEtsTable>,
+    ) -> Result<Arc<ResidentEtsTable>, ResidentEtsTableLookup> {
+        let receipt = registry
+            .prepare_delete(table)
+            .map_err(|failure| failure.1)?;
+        registry
+            .commit_delete(receipt)
+            .map_err(|failure| failure.into_parts().1)
+    }
+
+    #[test]
+    fn registry_keeps_vm_identity_and_distinguishes_stale_tid() {
+        let vm = VmIdentityDomain::new();
+        let other = VmIdentityDomain::new();
+        let owner = vm.mint_pid(1, 0).unwrap();
+        let registry = ResidentEtsRegistry::new(vm.clone());
+        let table = create_table(
+            &registry,
+            atom("selected_set"),
+            owner,
+            ResidentEtsCreateOptions::default(),
+        )
+        .unwrap();
+        let ResidentEtsPublicHandle::Anonymous(tid) = table.public_handle() else {
+            panic!("unnamed table must return a tid")
+        };
+        assert!(matches!(
+            registry.resolve_tid(tid.identity(), Some(&tid.payload)),
+            ResidentEtsTableLookup::Live(_)
+        ));
+        remove_table(&registry, Arc::clone(&table)).unwrap();
+        assert_eq!(
+            registry.classify_tid(tid.identity(), Some(&tid.payload)),
+            ResidentEtsTidClass::Stale(table.id())
+        );
+        assert!(matches!(
+            registry.resolve_tid(tid.identity(), Some(&tid.payload)),
+            ResidentEtsTableLookup::Missing
+        ));
+
+        let foreign = other.mint_ref([1, 0, 0]).unwrap();
+        assert_eq!(
+            registry.classify_tid(&foreign, None),
+            ResidentEtsTidClass::ForeignReference
+        );
+        assert!(matches!(
+            registry.resolve_tid(&foreign, None),
+            ResidentEtsTableLookup::Foreign
+        ));
+        let ordinary = vm.mint_ref([2, 0, 0]).unwrap();
+        assert!(matches!(
+            registry.resolve_tid(&ordinary, None),
+            ResidentEtsTableLookup::InvalidReference
+        ));
+    }
+
+    #[test]
+    fn named_publication_is_atomic_and_vm_qualified() {
+        let vm = VmIdentityDomain::new();
+        let owner = vm.mint_pid(1, 0).unwrap();
+        let foreign = VmIdentityDomain::new().mint_pid(1, 0).unwrap();
+        let registry = ResidentEtsRegistry::new(vm);
+        let options = ResidentEtsCreateOptions {
+            named_table: true,
+            ..ResidentEtsCreateOptions::default()
+        };
+        let table = create_table(&registry, atom("named_selected"), owner, options).unwrap();
+        assert!(matches!(
+            registry.resolve_name(table.name()),
+            ResidentEtsTableLookup::Live(_)
+        ));
+        assert!(matches!(
+            create_table(
+                &registry,
+                atom("foreign_selected"),
+                foreign,
+                ResidentEtsCreateOptions::default(),
+            ),
+            Err(ResidentEtsCreateFailure::ForeignVm)
+        ));
+        assert_eq!(registry.table_count(), 1);
+    }
+
+    #[test]
+    fn every_hash_table_type_selects_the_callback_free_owner() {
+        for (ordinal, table_type) in [TableType::Set, TableType::Bag, TableType::DuplicateBag]
+            .into_iter()
+            .enumerate()
+        {
+            let vm = VmIdentityDomain::new();
+            let owner = vm.mint_pid(1, 0).unwrap();
+            let registry = ResidentEtsRegistry::new(vm);
+            let table = create_table(
+                &registry,
+                atom(&format!("hash_kind_{ordinal}")),
+                owner,
+                ResidentEtsCreateOptions {
+                    table_type,
+                    ..ResidentEtsCreateOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(table.table_type(), table_type);
+            assert!(table.hash().is_some());
+            assert_eq!(table.hash().unwrap().snapshot().object_count(), 0);
+        }
+    }
+
+    #[test]
+    fn ordered_table_type_selects_the_arithmetic_route_owner() {
+        let vm = VmIdentityDomain::new();
+        let owner = vm.mint_pid(1, 0).unwrap();
+        let registry = ResidentEtsRegistry::new(vm);
+        let table = create_table(
+            &registry,
+            atom("selected_ordered"),
+            owner,
+            ResidentEtsCreateOptions {
+                table_type: TableType::OrderedSet,
+                ..ResidentEtsCreateOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(table.hash().is_none());
+        assert_eq!(table.ordered().unwrap().snapshot().key_count(), 0);
+    }
+
+    #[test]
+    fn create_refusals_return_the_exact_unpublished_owner() {
+        let vm = VmIdentityDomain::new();
+        let owner = vm.mint_pid(1, 0).unwrap();
+        let foreign_owner = VmIdentityDomain::new().mint_pid(1, 0).unwrap();
+        let registry = ResidentEtsRegistry::new(vm);
+
+        let foreign = ResidentEtsCreateRequest::new(
+            atom("foreign_owner"),
+            foreign_owner.clone(),
+            ResidentEtsCreateOptions::default(),
+        );
+        let failure = registry
+            .prepare_create(foreign)
+            .err()
+            .expect("a foreign owner must be rejected before publication");
+        let (request, reason) = failure.into_parts();
+        let (name, recovered_owner, options) = request.into_parts();
+        assert_eq!(reason, ResidentEtsCreateFailure::ForeignVm);
+        assert_eq!(name, atom("foreign_owner"));
+        assert_eq!(recovered_owner, foreign_owner);
+        assert_eq!(options.table_type, TableType::Set);
+        assert_eq!(registry.table_count(), 0);
+
+        let first = match registry.prepare_create(ResidentEtsCreateRequest::new(
+            atom("duplicate_name"),
+            owner.clone(),
+            ResidentEtsCreateOptions {
+                named_table: true,
+                ..ResidentEtsCreateOptions::default()
+            },
+        )) {
+            Ok(prepared) => prepared,
+            Err(_) => panic!("the first named draft must prepare"),
+        };
+        let second = match registry.prepare_create(ResidentEtsCreateRequest::new(
+            atom("duplicate_name"),
+            owner,
+            ResidentEtsCreateOptions {
+                named_table: true,
+                ..ResidentEtsCreateOptions::default()
+            },
+        )) {
+            Ok(prepared) => prepared,
+            Err(_) => panic!("the competing named draft must prepare before publication"),
+        };
+        assert!(registry.commit_create(first).is_ok());
+        let failure = registry
+            .commit_create(second)
+            .err()
+            .expect("the exact unpublished duplicate must be returned");
+        let (prepared, reason) = failure.into_parts();
+        assert_eq!(reason, ResidentEtsCreateFailure::NameExists);
+        assert!(matches!(
+            prepared.public_handle(),
+            ResidentEtsPublicHandle::Named(name) if name == atom("duplicate_name")
+        ));
+        assert_eq!(registry.table_count(), 1);
+    }
+
+    #[test]
+    fn create_system_limit_and_stale_delete_preserve_exact_receipts() {
+        let vm = VmIdentityDomain::new();
+        let owner = vm.mint_pid(1, 0).unwrap();
+        let registry = ResidentEtsRegistry::new(vm);
+        *registry
+            .next_id
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = MAX_TID_SEQUENCE + 1;
+        let request = ResidentEtsCreateRequest::new(
+            atom("exhausted"),
+            owner.clone(),
+            ResidentEtsCreateOptions::default(),
+        );
+        let failure = registry
+            .prepare_create(request)
+            .err()
+            .expect("an exhausted tid sequence must reject without publication");
+        let (request, reason) = failure.into_parts();
+        assert_eq!(reason, ResidentEtsCreateFailure::SystemLimit);
+        let (name, recovered_owner, _) = request.into_parts();
+        assert_eq!(name, atom("exhausted"));
+        assert_eq!(recovered_owner, owner);
+        assert_eq!(registry.table_count(), 0);
+
+        *registry
+            .next_id
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = 1;
+        let table = create_table(
+            &registry,
+            atom("delete_receipt"),
+            owner,
+            ResidentEtsCreateOptions::default(),
+        )
+        .unwrap();
+        let first = match registry.prepare_delete(Arc::clone(&table)) {
+            Ok(receipt) => receipt,
+            Err(_) => panic!("the live table must yield its first delete receipt"),
+        };
+        let stale = match registry.prepare_delete(Arc::clone(&table)) {
+            Ok(receipt) => receipt,
+            Err(_) => panic!("the live table must yield a competing delete receipt"),
+        };
+        assert!(registry.commit_delete(first).is_ok());
+        let failure = registry
+            .commit_delete(stale)
+            .err()
+            .expect("a consumed table publication must reject the stale receipt");
+        let (receipt, reason) = failure.into_parts();
+        assert!(Arc::ptr_eq(receipt.table(), &table));
+        assert!(matches!(reason, ResidentEtsTableLookup::Missing));
+    }
+
+    #[test]
+    fn heir_data_moves_only_with_the_unpublished_table_owner() {
+        let vm = VmIdentityDomain::new();
+        let owner = vm.mint_pid(1, 0).unwrap();
+        let heir = vm.mint_pid(2, 0).unwrap();
+        let registry = ResidentEtsRegistry::new(vm);
+        let data = OwnedTerm::portable_small(37).unwrap();
+        let prepared = match registry.prepare_create(ResidentEtsCreateRequest::new(
+            atom("heir_data"),
+            owner,
+            ResidentEtsCreateOptions {
+                heir: Some((heir.clone(), Some(data))),
+                ..ResidentEtsCreateOptions::default()
+            },
+        )) {
+            Ok(prepared) => prepared,
+            Err(_) => panic!("a local heir draft must prepare"),
+        };
+        assert_eq!(registry.table_count(), 0);
+        let table = match registry.commit_create(prepared) {
+            Ok(table) => table,
+            Err(_) => panic!("the local heir draft must publish"),
+        };
+        let (stored_heir, stored_data) = table.heir().expect("heir metadata remains owned");
+        assert_eq!(stored_heir, heir);
+        assert!(stored_data.is_some());
+    }
+
+    #[test]
+    fn all_snapshot_freezes_named_and_anonymous_handles_in_creation_order() {
+        let vm = VmIdentityDomain::new();
+        let owner = vm.mint_pid(1, 0).unwrap();
+        let registry = ResidentEtsRegistry::new(vm);
+        let anonymous = create_table(
+            &registry,
+            atom("anonymous_metadata"),
+            owner.clone(),
+            ResidentEtsCreateOptions::default(),
+        )
+        .unwrap();
+        let named = create_table(
+            &registry,
+            atom("named_handle"),
+            owner,
+            ResidentEtsCreateOptions {
+                named_table: true,
+                ..ResidentEtsCreateOptions::default()
+            },
+        )
+        .unwrap();
+        let frozen = registry.snapshot_all().unwrap();
+        assert_eq!(frozen.generation(), 2);
+        assert_eq!(frozen.len(), 2);
+        assert!(matches!(
+            frozen.handle(0),
+            Some(ResidentEtsPublicHandle::Anonymous(tid)) if tid.table() == anonymous.id()
+        ));
+        assert!(matches!(
+            frozen.handle(1),
+            Some(ResidentEtsPublicHandle::Named(name)) if name == named.name()
+        ));
+
+        remove_table(&registry, named).unwrap();
+        assert_eq!(registry.snapshot_all().unwrap().generation(), 3);
+        assert_eq!(
+            frozen.len(),
+            2,
+            "a frozen all/0 cohort is not replayed after directory mutation"
+        );
+    }
+
+    #[test]
+    fn info_snapshot_preserves_exact_metadata_and_scalar_shapes() {
+        let vm = VmIdentityDomain::new();
+        let owner = vm.mint_pid(1, 0).unwrap();
+        let heir = vm.mint_pid(2, 0).unwrap();
+        let registry = ResidentEtsRegistry::new(vm);
+        let table = create_table(
+            &registry,
+            atom("info_metadata"),
+            owner.clone(),
+            ResidentEtsCreateOptions {
+                table_type: TableType::Bag,
+                access: AccessMode::Public,
+                named_table: true,
+                keypos: 2,
+                read_concurrency: true,
+                write_concurrency: WriteConcurrency::Auto,
+                compressed: true,
+                decentralized_counters: true,
+                heir: Some((heir.clone(), None)),
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(
+            table.snapshot_info(ResidentEtsInfoItem::Name).value,
+            Some(ResidentEtsInfoValue::Atom(name)) if name == atom("info_metadata")
+        ));
+        assert!(matches!(
+            table.snapshot_info(ResidentEtsInfoItem::Owner).value,
+            Some(ResidentEtsInfoValue::Pid(observed)) if observed == owner
+        ));
+        assert!(matches!(
+            table.snapshot_info(ResidentEtsInfoItem::Heir).value,
+            Some(ResidentEtsInfoValue::Pid(observed)) if observed == heir
+        ));
+        assert!(matches!(
+            table.snapshot_info(ResidentEtsInfoItem::Id).value,
+            Some(ResidentEtsInfoValue::Tid(tid)) if tid.table() == table.id()
+        ));
+        assert!(matches!(
+            table.snapshot_info(ResidentEtsInfoItem::Size).value,
+            Some(ResidentEtsInfoValue::Unsigned(0))
+        ));
+        assert!(matches!(
+            table.snapshot_info(ResidentEtsInfoItem::Fixed).value,
+            Some(ResidentEtsInfoValue::Boolean(false))
+        ));
+        assert!(matches!(
+            table
+                .snapshot_info(ResidentEtsInfoItem::WriteConcurrency)
+                .value,
+            Some(ResidentEtsInfoValue::WriteConcurrency(
+                WriteConcurrency::Auto
+            ))
+        ));
+        assert_eq!(
+            ResidentEtsInfoItem::from_name("safe_fixed_monotonic_time"),
+            Some(ResidentEtsInfoItem::SafeFixedMonotonicTime)
+        );
+        assert_eq!(ResidentEtsInfoItem::from_name("no_such_item"), None);
+    }
+
+    #[test]
+    fn binary_info_cursor_is_version_bound_and_work_bounded() {
+        let vm = VmIdentityDomain::new();
+        let owner = vm.mint_pid(1, 0).unwrap();
+        let registry = ResidentEtsRegistry::new(vm);
+        let table = create_table(
+            &registry,
+            atom("binary_cursor"),
+            owner,
+            ResidentEtsCreateOptions::default(),
+        )
+        .unwrap();
+
+        let mut empty = table.begin_binary_info().unwrap();
+        assert_eq!(empty.advance().unwrap(), ResidentEtsBinaryInfoProgress::End);
+
+        let key = OwnedTerm::portable_small(7).unwrap();
+        let object = OwnedTerm::portable_small(71).unwrap();
+        let route = table.hash().unwrap().snapshot().query(0x71).unwrap();
+        let mutation = route
+            .prepare_missing_insert(key, vec![object], 0)
+            .unwrap_or_else(|_| panic!("one absent small key must prepare"));
+        table
+            .hash()
+            .unwrap()
+            .commit(mutation)
+            .unwrap_or_else(|_| panic!("one absent small key must publish"));
+
+        let mut frozen = table.begin_binary_info().unwrap();
+        assert!(matches!(
+            frozen.advance().unwrap(),
+            ResidentEtsBinaryInfoProgress::Pending { work_charged: 0 }
+        ));
+        let next = table.hash().unwrap().snapshot().query(0x72).unwrap();
+        let mutation = next
+            .prepare_missing_insert(
+                OwnedTerm::portable_small(8).unwrap(),
+                vec![OwnedTerm::portable_small(81).unwrap()],
+                0,
+            )
+            .unwrap_or_else(|_| panic!("the second absent small key must prepare"));
+        table
+            .hash()
+            .unwrap()
+            .commit(mutation)
+            .unwrap_or_else(|_| panic!("the second absent small key must publish"));
+        assert!(matches!(
+            frozen.advance().unwrap(),
+            ResidentEtsBinaryInfoProgress::Pending { work_charged: 1 }
+        ));
+        assert_eq!(
+            frozen.advance().unwrap(),
+            ResidentEtsBinaryInfoProgress::End,
+            "a frozen cursor never admits an object from a newer publication"
+        );
+        assert_eq!(
+            frozen.advance().unwrap(),
+            ResidentEtsBinaryInfoProgress::End,
+            "a completed cursor never recaptures a newer table publication"
+        );
+    }
+}

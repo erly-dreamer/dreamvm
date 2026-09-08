@@ -1773,6 +1773,42 @@ pub enum YieldingEquality {
     Equivalent,
 }
 
+/// BEAM semantic relation advanced by one bounded yielding continuation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingSemanticPurpose {
+    /// Exact equality (`=:=`).
+    ExactEquality,
+    /// Arithmetic-equivalent equality (`==`).
+    EquivalentEquality,
+    /// Arithmetic term order used by `<`, `>`, `=<`, and `>=`.
+    ArithmeticOrder,
+}
+
+/// Completed result of one yielding semantic pair operation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingSemanticResult {
+    Equality(bool),
+    Ordering(core::cmp::Ordering),
+}
+
+/// Progress from one bounded yielding semantic pair operation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingSemanticStep {
+    Pending {
+        reductions: u32,
+    },
+    Ready {
+        result: YieldingSemanticResult,
+        reductions: u32,
+    },
+}
+
 /// Direction through one exact resident map snapshot.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -1797,8 +1833,14 @@ pub enum YieldingMapSnapshotRole {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldingMapSnapshotStep {
+    /// The source-free schedule advanced but no map entry was published yet.
+    Pending {
+        reductions: usize,
+    },
     End,
-    Advanced { has_more: bool },
+    Advanced {
+        has_more: bool,
+    },
 }
 
 /// Destination of one prepared yielding-BIF term build.
@@ -1902,6 +1944,18 @@ pub trait YieldingResumeDestination {
         right: YieldingRootId,
         relation: YieldingEquality,
     ) -> Result<bool, YieldingResumeFailure>;
+
+    /// Advance one source-free, GC-refreshable semantic comparison.
+    fn advance_semantic_pair(
+        &mut self,
+        left: YieldingRootId,
+        right: YieldingRootId,
+        purpose: YieldingSemanticPurpose,
+        work_budget: u32,
+    ) -> Result<YieldingSemanticStep, YieldingResumeFailure> {
+        let _ = (left, right, purpose, work_budget);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
 
     /// Hash one retained root using BEAM exact term semantics.
     fn root_hash(&mut self, root: YieldingRootId) -> Result<u64, YieldingResumeFailure>;
@@ -2191,6 +2245,19 @@ impl<'resume> YieldingResumeContext<'resume> {
     ) -> Result<bool, YieldingResumeFailure> {
         self.require_active()?;
         self.destination.roots_equal(left, right, relation)
+    }
+
+    /// Advance one bounded semantic comparison over two retained roots.
+    pub fn advance_semantic_pair(
+        &mut self,
+        left: YieldingRootId,
+        right: YieldingRootId,
+        purpose: YieldingSemanticPurpose,
+        work_budget: u32,
+    ) -> Result<YieldingSemanticStep, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .advance_semantic_pair(left, right, purpose, work_budget)
     }
 
     /// Hash one retained root using BEAM exact term semantics.

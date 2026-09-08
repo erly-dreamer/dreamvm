@@ -15,16 +15,18 @@
 //!    `#[bif]`-annotated function in all linked crates. Detects duplicate
 //!    `(module, name, arity)` triples.
 //!
-//! 2. **PROCESS_BIF_REGISTRY**: walks the collected process-aware BIF view
-//!    (`inventory::iter::<dreamvm_process::ProcessBifRegistration>()`) for the
-//!    same uniqueness property.
+//! 2. **PROCESS_BIF_REGISTRY**: walks the collected legacy process-aware BIF
+//!    view (`inventory::iter::<dreamvm_process::ProcessBifRegistration>()`) for
+//!    the same uniqueness property.
 //!
 //! 3. **wants_process coverage**: scans workspace source files for every
-//!    `#[bif(...wants_process = true...)]` declaration. The `#[bif]` macro
-//!    emits a `ProcessBifRegistration` `inventory::submit!` for wants_process
-//!    BIFs; this check confirms that submission landed. A macro regression that
-//!    dropped the submit would leave the BIF compiled but unreachable from BEAM
-//!    bytecode -- a silent dead BIF -- and is reported as an error.
+//!    `#[bif(...wants_process = true...)]` declaration. Legacy signatures must
+//!    appear in `PROCESS_BIF_REGISTRY`. The exact lexical
+//!    `NativeCall + BifArgs + ProcessBifContext` signature is instead the
+//!    source authority that makes the macro emit a
+//!    `SelectedProcessBifRegistration`; selected-only providers do not invent a
+//!    legacy callback merely to satisfy this check. An unregistered legacy row
+//!    or a malformed lexical signature is reported as an error.
 //!
 //! 4. **Interp-BIF overlap**: scans `dreamvm-interp/src/lib.rs` for the
 //!    hard-coded dispatch functions that intercept `erlang:*` and
@@ -148,19 +150,19 @@ fn check_process_bif_registry(errors: &mut Vec<String>) {
 // ---------------------------------------------------------------------------
 
 /// Check that every `#[bif(...wants_process = true...)]` declaration in the
-/// workspace is also present in `PROCESS_BIF_REGISTRY`.
+/// workspace has the registry authority selected by its callback signature.
 ///
 /// ## Why this is necessary
 ///
-/// The `#[bif]` macro's `wants_process = true` path emits a
-/// `ProcessBifRegistration` `inventory::submit!` (into the process-aware
-/// collection, distinct from the stateless `BifRegistration` one). This check
-/// confirms that submission actually landed for every declared wants_process
-/// BIF: a macro regression that dropped the submit would leave the BIF
-/// compiled but unreachable from BEAM bytecode (it would do nothing). Catching
-/// that at `just gate` time is the point. `PROCESS_BIF_REGISTRY` here is the
-/// collected inventory view, so a covered MFA means the submission reached the
-/// dispatch table.
+/// A legacy callback makes the macro emit `ProcessBifRegistration` and must
+/// therefore appear in the linked `PROCESS_BIF_REGISTRY`. A lexical callback
+/// has the exact signature the macro recognizes: immutable `Pid`, mutable
+/// `NativeCall`, `BifArgs`, mutable `ProcessBifContext`, and `NativeOutcome`.
+/// That signature makes the macro emit only `SelectedProcessBifRegistration`.
+/// Selected-only providers such as `dreamvm-bif-pg` are not linked into the
+/// default xtask binary, so their exact source signature is the available
+/// registration authority. The macro crate separately unit-tests that this
+/// signature emits only the selected inventory row.
 ///
 /// ## Scan strategy
 ///
@@ -200,7 +202,7 @@ fn check_wants_process_registry_coverage(errors: &mut Vec<String>) -> Result<(),
     let candidate_files = find_candidate_files(&crates_dir)?;
 
     // For each candidate file, parse #[bif(...)] attributes and check coverage.
-    let mut declared: Vec<(String, String, u32, PathBuf)> = Vec::new();
+    let mut declared: Vec<(String, String, u32, PathBuf, bool)> = Vec::new();
 
     for file_path in &candidate_files {
         // Skip the proc-macro crate (scaffolding examples / compile-pass
@@ -224,19 +226,33 @@ fn check_wants_process_registry_coverage(errors: &mut Vec<String>) -> Result<(),
         let source = std::fs::read_to_string(file_path)
             .map_err(|e| format!("could not read {}: {e}", file_path.display()))?;
 
+        let selected = extract_selected_wants_process_bifs(&source).map_err(|error| {
+            format!(
+                "could not classify wants_process signatures in {}: {error}",
+                file_path.display()
+            )
+        })?;
         for (module, name, arity) in extract_wants_process_bifs(&source) {
-            declared.push((module, name, arity, file_path.clone()));
+            let selected_lexical = selected.contains(&module, &name, arity);
+            declared.push((module, name, arity, file_path.clone(), selected_lexical));
         }
     }
 
     // Sort for deterministic output.
     declared.sort_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
 
-    for (module, name, arity, path) in &declared {
-        if !registry_set.contains(module, name, *arity) {
+    for (module, name, arity, path, selected_lexical) in &declared {
+        if !wants_process_declaration_is_covered(
+            &registry_set,
+            module,
+            name,
+            *arity,
+            *selected_lexical,
+        ) {
             errors.push(format!(
                 "check-bif-duplicates: {module}:{name}/{arity} declared \
-                 wants_process = true but is missing from PROCESS_BIF_REGISTRY \
+                 wants_process = true but is neither an exact selected lexical \
+                 callback nor present in PROCESS_BIF_REGISTRY \
                  ({})",
                 path.display()
             ));
@@ -245,15 +261,31 @@ fn check_wants_process_registry_coverage(errors: &mut Vec<String>) -> Result<(),
 
     let covered = declared
         .iter()
-        .filter(|(m, f, a, _)| registry_set.contains(m, f, *a))
+        .filter(|(m, f, a, _, selected)| {
+            wants_process_declaration_is_covered(&registry_set, m, f, *a, *selected)
+        })
+        .count();
+    let selected = declared
+        .iter()
+        .filter(|(_, _, _, _, selected)| *selected)
         .count();
     let total = declared.len();
     eprintln!(
         "check-bif-duplicates: wants_process coverage ok \
-         ({covered}/{total} declared BIFs present in PROCESS_BIF_REGISTRY)"
+         ({covered}/{total} declared BIFs covered; {selected} selected lexical)"
     );
 
     Ok(())
+}
+
+fn wants_process_declaration_is_covered(
+    registry: &MfaSet,
+    module: &str,
+    function: &str,
+    arity: u32,
+    selected_lexical: bool,
+) -> bool {
+    selected_lexical || registry.contains(module, function, arity)
 }
 
 /// Locate the workspace root by walking up from the xtask manifest directory.
@@ -378,6 +410,113 @@ fn extract_wants_process_bifs(source: &str) -> Vec<(String, String, u32)> {
     }
 
     result
+}
+
+/// Extract the wants-process MFAs whose callback uses the exact selected
+/// lexical signature recognized by `dreamvm-bif-macro`.
+fn extract_selected_wants_process_bifs(source: &str) -> Result<MfaSet, syn::Error> {
+    fn visit(items: &[syn::Item], selected: &mut MfaSet) {
+        for item in items {
+            match item {
+                syn::Item::Fn(function) => {
+                    let Some(attribute) = function.attrs.iter().find(|attribute| {
+                        attribute
+                            .path()
+                            .segments
+                            .last()
+                            .is_some_and(|segment| segment.ident == "bif")
+                    }) else {
+                        continue;
+                    };
+                    let syn::Meta::List(metadata) = &attribute.meta else {
+                        continue;
+                    };
+                    let declaration = metadata.tokens.to_string();
+                    if !block_has_wants_process(&declaration)
+                        || !has_selected_process_signature(function)
+                    {
+                        continue;
+                    }
+                    if let Some((module, name, arity)) = parse_bif_mfa(&declaration) {
+                        selected.insert(module, name, arity);
+                    }
+                }
+                syn::Item::Mod(module) => {
+                    if let Some((_, items)) = &module.content {
+                        visit(items, selected);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let file = syn::parse_file(source)?;
+    let mut selected = MfaSet::default();
+    visit(&file.items, &mut selected);
+    Ok(selected)
+}
+
+/// Match the proc macro's selected process-callback classification exactly.
+fn has_selected_process_signature(function: &syn::ItemFn) -> bool {
+    let mut inputs = function.sig.inputs.iter();
+    let Some(syn::FnArg::Typed(caller)) = inputs.next() else {
+        return false;
+    };
+    let syn::Type::Reference(caller_ref) = caller.ty.as_ref() else {
+        return false;
+    };
+    if caller_ref.mutability.is_some() || !type_path_ends_with(&caller_ref.elem, "Pid") {
+        return false;
+    }
+
+    let Some(syn::FnArg::Typed(call)) = inputs.next() else {
+        return false;
+    };
+    let syn::Type::Reference(call_ref) = call.ty.as_ref() else {
+        return false;
+    };
+    if call_ref.mutability.is_none() || !type_path_ends_with(&call_ref.elem, "NativeCall") {
+        return false;
+    }
+
+    let Some(syn::FnArg::Typed(args)) = inputs.next() else {
+        return false;
+    };
+    if !type_path_ends_with(&args.ty, "BifArgs") {
+        return false;
+    }
+
+    let Some(syn::FnArg::Typed(process)) = inputs.next() else {
+        return false;
+    };
+    let syn::Type::Reference(process_ref) = process.ty.as_ref() else {
+        return false;
+    };
+    if process_ref.mutability.is_none()
+        || !type_path_ends_with(&process_ref.elem, "ProcessBifContext")
+        || inputs.next().is_some()
+    {
+        return false;
+    }
+
+    let syn::ReturnType::Type(_, output) = &function.sig.output else {
+        return false;
+    };
+    type_path_ends_with(output, "NativeOutcome")
+}
+
+fn type_path_ends_with(ty: &syn::Type, expected: &str) -> bool {
+    match ty {
+        syn::Type::Path(path) => path
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == expected),
+        syn::Type::Group(group) => type_path_ends_with(&group.elem, expected),
+        syn::Type::Paren(paren) => type_path_ends_with(&paren.elem, expected),
+        _ => false,
+    }
 }
 
 /// Return true if `line` (trimmed) contains the closing `)]` of an attribute.
@@ -1008,6 +1147,63 @@ pub fn bif_plain() {}
             bifs.is_empty(),
             "non-wants_process namespaced BIF must not be collected: {bifs:?}"
         );
+    }
+
+    #[test]
+    fn wants_process_coverage_accepts_only_the_exact_selected_signature() {
+        let source = r#"
+#[bif(module = "pg", name = "join", arity = 3, wants_process = true)]
+fn selected_join<'call>(
+    _caller: &Pid,
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+    _process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    unreachable!()
+}
+
+#[bif(module = "pg", name = "wrong", arity = 1, wants_process = true)]
+fn wrong_selected<'call>(
+    _caller: &Pid,
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+    _process: &ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    unreachable!()
+}
+
+#[bif(module = "pg", name = "legacy_missing", arity = 1, wants_process = true)]
+fn legacy_missing(_caller: &Pid, _arg: Term, _residents: &mut ResidentOps<'_>) -> NativeOutcome {
+    unreachable!()
+}
+"#;
+        let selected = extract_selected_wants_process_bifs(source)
+            .expect("the selected callback fixture parses");
+        let legacy_registry = MfaSet::default();
+
+        assert!(selected.contains("pg", "join", 3));
+        assert!(wants_process_declaration_is_covered(
+            &legacy_registry,
+            "pg",
+            "join",
+            3,
+            true,
+        ));
+        assert!(!selected.contains("pg", "wrong", 1));
+        assert!(!wants_process_declaration_is_covered(
+            &legacy_registry,
+            "pg",
+            "wrong",
+            1,
+            false,
+        ));
+        assert!(!wants_process_declaration_is_covered(
+            &legacy_registry,
+            "pg",
+            "legacy_missing",
+            1,
+            false,
+        ));
     }
 
     // -----------------------------------------------------------------------

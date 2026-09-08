@@ -81,7 +81,7 @@ pub enum StagedToken {
     ///
     /// The default payload is the detached canonical
     /// `{Flags, Label, Serial, Sender, LastCnt}` wire term. The selected payload
-    /// is [`OwnedSeqTraceToken`].
+    /// is `OwnedSeqTraceToken`.
     Install(
         #[cfg(not(feature = "term-heap-kernel-migration"))] OffHeapTerm,
         #[cfg(feature = "term-heap-kernel-migration")] OwnedSeqTraceToken,
@@ -234,7 +234,6 @@ impl SelectedEtfExitEnvelope {
     pub const fn has_trace_token(&self) -> bool {
         self.trace_token.is_some()
     }
-
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3012,6 +3011,26 @@ impl<T> OwnedBatchQueue<T> {
         }
     }
 
+    /// Restore one uncommitted entry ahead of every currently queued entry.
+    ///
+    /// The single consumer uses this after a selected destination publication
+    /// rejects before commit. Producers may have appended newer entries since
+    /// the head was claimed, so the dedicated front slot preserves FIFO order
+    /// without moving or reallocating either payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns `entry` unchanged if another uncommitted entry already occupies
+    /// the front slot.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn restore_entry_front(&mut self, entry: T) -> Result<(), T> {
+        if self.restored_front.is_some() {
+            return Err(entry);
+        }
+        self.restored_front = Some(entry);
+        Ok(())
+    }
+
     /// Restore an owned drain into an otherwise untouched empty queue.
     ///
     /// The operation relinks existing segment storage in O(number of prepared
@@ -3686,6 +3705,54 @@ impl<T> Receiver<T> {
         drained
     }
 
+    /// Withdraw the exact FIFO head for selected scheduler settlement.
+    ///
+    /// The untouched suffix is restored under the same queue lock. The caller
+    /// must either commit the returned entry or restore it with
+    /// [`Self::restore_front`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_front(&self) -> Option<T> {
+        if self.0.queued.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut queue = self
+            .0
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut drained = queue.drain();
+        let front = drained.next();
+        let remaining = drained.len();
+        queue
+            .restore_front(drained)
+            .unwrap_or_else(|_| panic!("a guarded head claim retains an empty queue"));
+        self.0.queued.store(remaining, Ordering::Release);
+        front
+    }
+
+    /// Restore an uncommitted selected entry to the exact FIFO head.
+    ///
+    /// Concurrent producers may have appended newer entries after
+    /// [`Self::take_front`]. The queue's dedicated restored-front slot keeps
+    /// the rejected entry ahead of them without allocation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn restore_front(&self, entry: T) {
+        let depth = {
+            let mut queue = self
+                .0
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue
+                .restore_entry_front(entry)
+                .unwrap_or_else(|_| panic!("the single consumer restores at most one head"));
+            queue.len()
+        };
+        self.0.queued.store(depth, Ordering::Release);
+    }
+
     /// `true` if no value is currently queued.
     pub fn is_empty(&self) -> bool {
         self.0.queued.load(Ordering::Acquire) == 0
@@ -3937,6 +4004,38 @@ mod tests {
         assert_eq!(rx.drain(), vec![1, 2, 3]);
         assert!(rx.is_empty());
         assert_eq!(rx.drain(), Vec::<u32>::new());
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_head_restore_stays_ahead_of_concurrent_producers() {
+        let (tx, rx) = Channel::<u32>::new();
+        tx.send(1);
+        tx.send(2);
+        let claimed = rx
+            .take_front()
+            .expect("the selected consumer claims one head");
+        assert_eq!(claimed, 1);
+
+        let producer = std::thread::spawn(move || tx.send(3));
+        producer.join().expect("the concurrent producer completes");
+        rx.restore_front(claimed);
+
+        assert_eq!(rx.drain(), vec![1, 2, 3]);
+        assert!(rx.is_empty());
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_retry_restores_one_head_without_duplication() {
+        let (tx, rx) = Channel::<u32>::new();
+        tx.send(7);
+        let claimed = rx
+            .take_front()
+            .expect("the selected consumer claims one head");
+        rx.restore_front(claimed);
+        assert_eq!(rx.take_front(), Some(7));
+        assert_eq!(rx.take_front(), None);
     }
 
     #[test]

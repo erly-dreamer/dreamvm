@@ -275,6 +275,10 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   capability for atom-bearing shapes. Direct initialization conversion uses
   the load caller's bounded exact-VM atom capability, so atom-bearing shapes
   work there too.
+  The additional `term-heap-kernel-migration` feature is internal runtime
+  composition. The owning scheduler selects it to align the shim's generated
+  ABI with the selected process and term stack; external Rustler crates do not
+  select it as a source-compatibility feature.
   The version spellings are compatibility/minimum markers, not selectors for
   an ERTS C ABI. `Term::get_erl_type` remains
   deliberately absent because it returns `sys::ErlNifTermType` from the

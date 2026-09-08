@@ -72,7 +72,7 @@ fn atom(s: &str) -> Atom {
 /// IR lowering uses an empty BifTable (same pattern as the gen_event /
 /// boot_executor probes); DREAM resolves BIF calls dynamically at dispatch
 /// time against the full table the scheduler holds.
-fn lower_bytes(sched: &Scheduler, label: &str, bytes: &[u8]) -> DreamModule {
+fn lower_bytes(_sched: &Scheduler, label: &str, bytes: &[u8]) -> DreamModule {
     let repr = dreamvm_loader::parse_beam(bytes)
         .unwrap_or_else(|e| panic!("{label}.beam: parse failed: {e:?}"));
     dreamvm_ir::lower(&repr, &BifTable::new())

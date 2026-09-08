@@ -1319,7 +1319,7 @@ impl SourceIndexBuilder {
                 let node = self.push_node(SourceNodeKind::Scalar(SourceScalarClass::Pid))?;
                 self.attach_complete(node)
             }
-            OwnedTermBoundedVisitEvent::BeginBinary { bit_len } => self.begin(
+            OwnedTermBoundedVisitEvent::BeginBinary { bit_len, .. } => self.begin(
                 SourceNodeKind::Binary { bit_len },
                 0,
                 SourceFrameKind::Binary {

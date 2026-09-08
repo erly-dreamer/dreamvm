@@ -15,6 +15,7 @@
 //! against its live allocation and recover provenance from the allocation's
 //! own pointer before any dereference.
 
+mod ets_store;
 mod fragment_lifecycle;
 mod fragment_storage;
 mod owned_term_visit;
@@ -24,6 +25,7 @@ mod persistent_map;
     reason = "the closed persistent store remains private until its B5 descriptor cutover"
 )]
 mod persistent_map_store;
+mod persistent_term_store;
 mod region_set;
 
 pub(in crate::execution_word) use region_set::prepare_activated_module_literal_hamt_cohort;
@@ -102,6 +104,15 @@ pub enum LexicalFunctionArityArgument {
     Invalid,
 }
 
+pub use ets_store::{
+    ResidentEtsHashCandidate, ResidentEtsHashMutationFailure, ResidentEtsHashPreparedMutation,
+    ResidentEtsHashPreparedRemoval, ResidentEtsHashQueryRoute, ResidentEtsHashRemovalFailure,
+    ResidentEtsHashSelectedRoute, ResidentEtsHashSnapshot, ResidentEtsHashSnapshotStep,
+    ResidentEtsHashStatistics, ResidentEtsHashStoreVersion, ResidentEtsObjectCursor,
+    ResidentEtsSetErase, ResidentEtsSetLookupFailure, ResidentEtsSetMutation,
+    ResidentEtsSetMutationFailure, ResidentEtsSetMutationOutcome, ResidentEtsSetSnapshot,
+    ResidentEtsSetSnapshotStep, ResidentEtsSetStoreRejection, ResidentEtsSetStoreVersion,
+};
 pub use fragment_lifecycle::{
     DetachedTerm, FragmentBuildRejection, FragmentLifecycleSnapshot, FragmentOwnerGeneration,
     FragmentShareRejection, FragmentVmDomain, FragmentVmOwner, LocalFragmentBuilding,
@@ -131,6 +142,14 @@ pub use persistent_map::{
     PersistentRoot, PersistentRootPublicationRejection, PortableImmediate,
     PortableImmediateRejection,
 };
+pub use persistent_term_store::{
+    ResidentPersistentTermErase, ResidentPersistentTermEraseFailure,
+    ResidentPersistentTermInfoCursor, ResidentPersistentTermInfoProgress,
+    ResidentPersistentTermLookupFailure, ResidentPersistentTermMutation,
+    ResidentPersistentTermMutationFailure, ResidentPersistentTermPutNewOutcome,
+    ResidentPersistentTermRejection, ResidentPersistentTermSnapshot,
+    ResidentPersistentTermSnapshotStep, ResidentPersistentTermStoreVersion,
+};
 pub use region_set::{
     BuiltTerm, CanonicalMapBuildBudget, ModuleLiteralTermBuildPreparationRejection,
     OwnedBinaryBytes, OwnedBitstringBytes, OwnedBitstringBytesRejection,
@@ -141,35 +160,40 @@ pub use region_set::{
     PreparedLexicalSemanticWorkspaceRejection, PreparedMapUpdateCandidateRouteReport,
     PreparedMapUpdateCandidateSemanticFailure, PreparedMapUpdateCandidateSemanticProgress,
     PreparedMapUpdateCandidateSemanticRejection, PreparedMapUpdateCandidateSemanticWorkspace,
-    PreparedMapUpdatePointReceipt, PreparedMapUpdatePointRoute,
-    PreparedMapUpdateResidentSemanticRootNeed, PreparedMapUpdateSemanticBindingCapacity,
-    PreparedMapUpdateSemanticPlanReceipt, PreparedMapUpdateSemanticPlanRejection,
-    PreparedMapUpdateSourceKind, PreparedModuleLiteralTermBuild, PreparedOwnedTermTermBuild,
-    PreparedTermBuild, PreparedTermBuildPlan, RecoverableOwnedTermTermBuildPreparationFailure,
+    PreparedMapUpdateFlatPromotion, PreparedMapUpdatePointReceipt, PreparedMapUpdatePointRoute,
+    PreparedMapUpdateResidentRootSet, PreparedMapUpdateResidentSemanticRootNeed,
+    PreparedMapUpdateSemanticBindingCapacity, PreparedMapUpdateSemanticPlanReceipt,
+    PreparedMapUpdateSemanticPlanRejection, PreparedMapUpdateSourceKind,
+    PreparedModuleLiteralTermBuild, PreparedOwnedTermTermBuild, PreparedResidentBinaryMatchSource,
+    PreparedResidentBinaryMatchValue, PreparedResidentMapSnapshotEntry,
+    PreparedResidentMapSnapshotOrder, PreparedResidentMapSnapshotProgress, PreparedTermBuild,
+    PreparedTermBuildPlan, RecoverableOwnedTermTermBuildPreparationFailure,
     RecoverablePreparedOwnedTermTermBuild, RegionRootLocus, RegionRootScanIdentity,
     RegionRootValidationRejection, RegionSetBinarySizeInteger, RegionSetCollectionCommit,
     RegionSetCollectionKind, RegionSetCollectionRejection, RegionSetCollectionReport,
     RegionSetDetachedMailboxCohort, RegionSetDetachedMailboxInstallCommit,
     RegionSetDetachedMessageCommit, RegionSetDetachedTermDetachRejection,
-    RegionSetDetachedTermInstallCommit, RegionSetFragmentDetachCommit,
+    RegionSetDetachedTermInstallCommit, RegionSetFragmentDetachCapacityNeed,
+    RegionSetFragmentDetachCommit, RegionSetFragmentDetachProgress,
     RegionSetFragmentDetachRejection, RegionSetFragmentDetachReport,
-    RegionSetFragmentInstallCommit, RegionSetFragmentInstallFailure,
-    RegionSetFragmentInstallRejection, RegionSetFragmentInstallReport,
-    RegionSetFragmentInstallVHeapBase, RegionSetListItem, RegionSetListVisit,
-    RegionSetMapUpdatePointCommit, RegionSetMapUpdatePointFailure,
-    RegionSetMapUpdatePointRejection, RegionSetModuleLiteralTermBuildCommit,
-    RegionSetNativeRecordFieldIdentity, RegionSetNativeRecordFieldProjection,
-    RegionSetNativeRecordRef, RegionSetNumber, RegionSetOwnedTermCohortInstallCommit,
-    RegionSetOwnedTermTermBuildCommit, RegionSetOwner, RegionSetOwnerBuildRejection,
-    RegionSetPersistentMapPairFailure, RegionSetPersistentMapPairRejection,
-    RegionSetPersistentMapSnapshotCheckpoint, RegionSetPersistentMapSnapshotDirection,
-    RegionSetPersistentMapSnapshotRole, RegionSetPersistentMapSnapshotStep, RegionSetPinnedTerm,
-    RegionSetPinnedTermBatchRejection, RegionSetPinnedTermRejection, RegionSetResidentListCell,
-    RegionSetTermBuildCommit, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
-    RegionSetTermRef, RegionSetTermRefRejection, RegionSetTermWalkControl, RegionSetTermWalkEdge,
-    RegionSetTermWalkEvent, RegionSetTermWalkVisit, TermBuildAtomResolver,
-    TermBuildPlanPreparationRejection, TermBuildRoot, TermBuildRootCohort, TermBuildRootMap,
-    TermBuildRootMapRejection, TermBuilder,
+    RegionSetFragmentDetachSession, RegionSetFragmentInstallCommit,
+    RegionSetFragmentInstallFailure, RegionSetFragmentInstallRejection,
+    RegionSetFragmentInstallReport, RegionSetFragmentInstallVHeapBase, RegionSetFunMetadata,
+    RegionSetListItem, RegionSetListVisit, RegionSetMapUpdatePointCommit,
+    RegionSetMapUpdatePointFailure, RegionSetMapUpdatePointRejection,
+    RegionSetModuleLiteralTermBuildCommit, RegionSetNativeRecordFieldIdentity,
+    RegionSetNativeRecordFieldProjection, RegionSetNativeRecordRef, RegionSetNumber,
+    RegionSetOwnedTermCohortInstallCommit, RegionSetOwnedTermTermBuildCommit, RegionSetOwner,
+    RegionSetOwnerBuildRejection, RegionSetPersistentMapPairFailure,
+    RegionSetPersistentMapPairRejection, RegionSetPersistentMapSnapshotCheckpoint,
+    RegionSetPersistentMapSnapshotDirection, RegionSetPersistentMapSnapshotRole,
+    RegionSetPersistentMapSnapshotStep, RegionSetPinnedTerm, RegionSetPinnedTermBatchRejection,
+    RegionSetPinnedTermRejection, RegionSetResidentListCell, RegionSetTermBuildCommit,
+    RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermRef,
+    RegionSetTermRefRejection, RegionSetTermWalkControl, RegionSetTermWalkEdge,
+    RegionSetTermWalkEvent, RegionSetTermWalkVisit, ResidentBinaryMatchFlags,
+    TermBuildAtomResolver, TermBuildPlanPreparationRejection, TermBuildRoot, TermBuildRootCohort,
+    TermBuildRootMap, TermBuildRootMapRejection, TermBuilder,
 };
 pub use region_set::{
     RegionSetWritableAppendCommit, RegionSetWritableAppendFailure, RegionSetWritableAppendMode,
@@ -188,7 +212,8 @@ pub use term_domain::{
     ActivatedModuleLiteralSemanticCapability, ActivatedModuleLiteralTermRef,
     ModuleLiteralActivationIdentity, ModuleLiteralActivationRejection, ModuleLiteralAtomResolver,
     ModuleLiteralInput, ModuleLiteralLocalFun, ModuleLiteralValueBatchPreparationRejection,
-    PreparedModuleLiteralValueBatch, RegionOwnerGeneration, RustPanicReasonBuildRejection,
+    PreparedModuleLiteralValueBatch, PrimLoaderPersistentTermSeed,
+    PrimLoaderPersistentTermSeedRejection, RegionOwnerGeneration, RustPanicReasonBuildRejection,
     SchedulerTermLease, SchedulerTermLeaseRejection, TermDomainClockRejection,
     TermDomainLifecycleSnapshot, TermDomainOwner, TermPublicationPhase, TermScopeEpoch,
     TrapTuple2BuildRejection,

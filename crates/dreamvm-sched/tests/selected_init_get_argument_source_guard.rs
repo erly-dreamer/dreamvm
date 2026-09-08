@@ -38,7 +38,12 @@ fn selected_producer_reads_one_atom_and_reserves_the_live_holder() {
     assert!(selected.contains("resolve_init_get_argument_answer"));
     assert!(selected.contains("prepare_selected_init_get_argument"));
     assert!(selected.contains("finish_resident_stateless_bif_replay"));
-    for old_authority in ["Term::", "Vec<Term>", "OffHeapTerm", "InterpError::Exception"] {
+    for old_authority in [
+        "Term::",
+        "Vec<Term>",
+        "OffHeapTerm",
+        "InterpError::Exception",
+    ] {
         assert!(!selected.contains(old_authority));
     }
 
@@ -104,9 +109,7 @@ fn real_fixture_and_oracle_pin_present_and_missing_shapes() {
     assert!(oracle.contains("scheduler.set_init_args"));
     assert!(oracle.contains("-dream_probe"));
     assert!(oracle.contains("run_pinned_otp"));
-    assert!(oracle.contains(
-        "{{ok,[[\\\"alpha\\\",\\\"beta\\\"],[\\\"gamma\\\"]]},error}"
-    ));
+    assert!(oracle.contains("{{ok,[[\\\"alpha\\\",\\\"beta\\\"],[\\\"gamma\\\"]]},error}"));
 
     let bytes = dreamvm_test_fixtures::fixture_bytes("init_get_argument_probe");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse the pinned init argument fixture");

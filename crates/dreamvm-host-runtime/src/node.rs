@@ -70,7 +70,8 @@ use dreamvm_nif::{
 use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, QueryHandle, SendDest};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_node_substrate::{
-    OffVmCallSource, SelectedOffVmCallRecipe, SelectedOffVmCallRecipeSealFailure,
+    OffVmCallSource, SelectedHostSendSource, SelectedOffVmCallRecipe,
+    SelectedOffVmCallRecipeSealFailure,
 };
 use dreamvm_process::CompletionSender;
 pub use dreamvm_process::RegName as RegisteredNameOwner;
@@ -3433,9 +3434,21 @@ impl Node {
     /// Dropping the returned future before the send is accepted abandons the
     /// operation. Once it returns `Ok(())`, the message is queued and cannot be
     /// recalled.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn send(&self, to: impl IntoNodeDest, msg: impl Encode) -> Result<(), SendError> {
         let term = OffHeapTerm::detach(&encode_owned_to_term(msg));
         self.send_encoded(to.into_node_dest(), term).await
+    }
+
+    /// Selected counterpart to [`Self::send`] retaining the Rust value until
+    /// the scheduler prepares its bounded semantic build plan.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub async fn send<T>(&self, to: impl IntoNodeDest, msg: T) -> Result<(), SendError>
+    where
+        T: Encode + Send + 'static,
+    {
+        self.send_source(to.into_node_dest(), SelectedHostSendSource::from_typed(msg))
+            .await
     }
 
     /// Consume and send an already detached term without encoding it again.
@@ -3460,6 +3473,7 @@ impl Node {
     /// Dropping this future before VM ingress accepts the send abandons it and
     /// drops the consumed message. After `Ok(())`, the VM owns the queued
     /// message and it cannot be recalled.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn send_owned(
         &self,
         to: impl IntoNodeDest,
@@ -3469,6 +3483,22 @@ impl Node {
             .await
     }
 
+    /// Selected counterpart to [`Self::send_owned`] retaining the immutable
+    /// owner as the semantic source's sole owned role.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub async fn send_owned(
+        &self,
+        to: impl IntoNodeDest,
+        message: OwnedTerm,
+    ) -> Result<(), SendError> {
+        self.send_source(
+            to.into_node_dest(),
+            SelectedHostSendSource::from_typed(message),
+        )
+        .await
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     async fn send_encoded(&self, to: NodeDest, term: OffHeapTerm) -> Result<(), SendError> {
         let dest = self
             .resolve_dest(to, Self::RESOLVE_TIMEOUT)
@@ -3476,6 +3506,22 @@ impl Node {
             .map_err(send_resolution_error)?;
         self.eval
             .send(dest, term)
+            .await
+            .map_err(send_dispatch_error)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    async fn send_source(
+        &self,
+        to: NodeDest,
+        source: SelectedHostSendSource,
+    ) -> Result<(), SendError> {
+        let dest = self
+            .resolve_dest(to, Self::RESOLVE_TIMEOUT)
+            .await
+            .map_err(send_resolution_error)?;
+        self.eval
+            .send(dest, source)
             .await
             .map_err(send_dispatch_error)
     }
@@ -3495,9 +3541,19 @@ impl Node {
     ///
     /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
     /// Multi-thread Tokio tasks hand their worker off while this call runs.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn send_blocking(&self, to: impl IntoNodeDest, msg: impl Encode) -> Result<(), SendError> {
         let term = OffHeapTerm::detach(&encode_owned_to_term(msg));
         self.send_encoded_blocking(to.into_node_dest(), term)
+    }
+
+    /// Selected blocking counterpart to [`Self::send`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn send_blocking<T>(&self, to: impl IntoNodeDest, msg: T) -> Result<(), SendError>
+    where
+        T: Encode + Send + 'static,
+    {
+        self.send_source_blocking(to.into_node_dest(), SelectedHostSendSource::from_typed(msg))
     }
 
     /// Blocking counterpart to [`Self::send_owned`].
@@ -3514,6 +3570,7 @@ impl Node {
     ///
     /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
     /// Multi-thread Tokio tasks hand their worker off while this call runs.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn send_owned_blocking(
         &self,
         to: impl IntoNodeDest,
@@ -3522,6 +3579,20 @@ impl Node {
         self.send_encoded_blocking(to.into_node_dest(), message.into_off_heap())
     }
 
+    /// Selected blocking counterpart to [`Self::send_owned`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn send_owned_blocking(
+        &self,
+        to: impl IntoNodeDest,
+        message: OwnedTerm,
+    ) -> Result<(), SendError> {
+        self.send_source_blocking(
+            to.into_node_dest(),
+            SelectedHostSendSource::from_typed(message),
+        )
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn send_encoded_blocking(&self, to: NodeDest, term: OffHeapTerm) -> Result<(), SendError> {
         crate::blocking::run(|| {
             let dest = self
@@ -3529,6 +3600,22 @@ impl Node {
                 .map_err(send_resolution_error)?;
             self.eval
                 .send_blocking(dest, term)
+                .map_err(send_dispatch_error)
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn send_source_blocking(
+        &self,
+        to: NodeDest,
+        source: SelectedHostSendSource,
+    ) -> Result<(), SendError> {
+        crate::blocking::run(|| {
+            let dest = self
+                .resolve_dest_blocking(to, BlockingDeadline::new(Self::RESOLVE_TIMEOUT))
+                .map_err(send_resolution_error)?;
+            self.eval
+                .send_blocking(dest, source)
                 .map_err(send_dispatch_error)
         })
     }
@@ -3556,10 +3643,25 @@ impl Node {
     /// Dropping the returned future before the cast is accepted abandons the
     /// operation. Once it returns `Ok(())`, the message is queued and cannot be
     /// recalled.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn cast(&self, to: impl IntoNodeDest, msg: impl Encode) -> Result<(), SendError> {
         let envelope = build_gen_cast_envelope(encode_owned_to_term(msg));
         self.send_encoded(to.into_node_dest(), OffHeapTerm::detach(&envelope))
             .await
+    }
+
+    /// Selected counterpart to [`Self::cast`] retaining a typed gen-cast
+    /// envelope until scheduler-local plan preparation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub async fn cast<T>(&self, to: impl IntoNodeDest, msg: T) -> Result<(), SendError>
+    where
+        T: Encode + Send + 'static,
+    {
+        self.send_source(
+            to.into_node_dest(),
+            SelectedHostSendSource::from_typed(SelectedGenCastEnvelope { request: msg }),
+        )
+        .await
     }
 
     /// Cast `msg` synchronously, waiting only for VM ingress capacity.
@@ -3576,9 +3678,22 @@ impl Node {
     ///
     /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
     /// Multi-thread Tokio tasks hand their worker off while this call runs.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn cast_blocking(&self, to: impl IntoNodeDest, msg: impl Encode) -> Result<(), SendError> {
         let envelope = build_gen_cast_envelope(encode_owned_to_term(msg));
         self.send_encoded_blocking(to.into_node_dest(), OffHeapTerm::detach(&envelope))
+    }
+
+    /// Selected blocking counterpart to [`Self::cast`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn cast_blocking<T>(&self, to: impl IntoNodeDest, msg: T) -> Result<(), SendError>
+    where
+        T: Encode + Send + 'static,
+    {
+        self.send_source_blocking(
+            to.into_node_dest(),
+            SelectedHostSendSource::from_typed(SelectedGenCastEnvelope { request: msg }),
+        )
     }
 
     /// The default bound on a `{global,_}`/`{via,_,_}` resolver eval for sends
@@ -5069,6 +5184,11 @@ struct SelectedGenCallEnvelope<T> {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedGenCastEnvelope<T> {
+    request: T,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedSharedEncode<T>(Arc<T>);
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -5103,6 +5223,22 @@ impl<T: Encode> Encode for SelectedGenCallEnvelope<T> {
         let from = context.tuple(&[caller, alias])?;
         let request = self.request.encode_selected(context)?;
         context.tuple(&[call, from, request])
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<T: Encode> Encode for SelectedGenCastEnvelope<T> {
+    fn selected_owned_role_count(&self) -> usize {
+        self.request.selected_owned_role_count()
+    }
+
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        let cast = context.atom(Atom::known("$gen_cast"))?;
+        let request = self.request.encode_selected(context)?;
+        context.tuple(&[cast, request])
     }
 }
 
@@ -5163,6 +5299,7 @@ fn build_selected_gen_call_envelope<T: Encode + Send + 'static>(
 
 /// Build the standard `{'$gen_cast', Msg}` envelope. The caller detaches the
 /// complete envelope once before it crosses the scheduler ingress boundary.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn build_gen_cast_envelope(msg: Term) -> Term {
     Term::tuple2(
         Term::atom_indexed(AtomIndex::pack(Atom::known("$gen_cast"), 0, 0)),
@@ -6391,16 +6528,27 @@ mod detached_reply_tests {
     }
 
     fn assert_reply_op(op: HostOp, target: &DreamPid, value: i64) {
-        let HostOp::OffVmSend { dest, msg, .. } = op else {
-            panic!("expected reply send op, got {op:?}");
-        };
-        assert_eq!(dest, SendDest::LocalPid(target.clone()));
-        let msg = msg.into_term();
-        let ReprView::Tuple(fields) = msg.view() else {
-            panic!("reply is a tagged tuple");
-        };
-        assert_eq!(fields.len(), 2);
-        assert_eq!(fields[1].as_int(), Some(value));
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let HostOp::OffVmSend { dest, msg, .. } = op else {
+                panic!("expected reply send op, got {op:?}");
+            };
+            assert_eq!(dest, SendDest::LocalPid(target.clone()));
+            let msg = msg.into_term();
+            let ReprView::Tuple(fields) = msg.view() else {
+                panic!("reply is a tagged tuple");
+            };
+            assert_eq!(fields.len(), 2);
+            assert_eq!(fields[1].as_int(), Some(value));
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let HostOp::OffVmSendSource { dest, .. } = op else {
+                panic!("expected selected semantic reply send op, got {op:?}");
+            };
+            assert_eq!(dest, SendDest::LocalPid(target.clone()));
+            let _ = value;
+        }
     }
 
     #[tokio::test]

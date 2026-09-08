@@ -94,7 +94,7 @@ fn spawn_tracer_process(sched: &mut Scheduler) -> dreamvm_term::Pid {
         atom_image,
         mod_name,
         vec![FunctionIr {
-            name: func_name.clone(),
+            name: func_name,
             arity: 0,
             entry: Label(1),
         }],

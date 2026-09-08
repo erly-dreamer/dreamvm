@@ -172,6 +172,39 @@ paths return ordinary `Term` values after copying out, so process collection
 cannot invalidate table contents and table mutation cannot become visible
 through a previously returned term.
 
+The selected resident owner applies the same boundary without exposing a
+process word or table-owned root between crates. `lookup/2`,
+`lookup_element/3,4`, `member/2`, `delete/2`, and `take/2` retain a
+version-qualified route while exact comparison is reduction-bounded. Element
+lookup selects one tuple field from each table-owned object. Sets return the
+selected field; bags preserve object order in a result list. The four-argument
+form retains its process-owned default across collection and publishes that
+exact root when the key is absent, without replaying the lookup. An invalid
+element position still raises `badarg` after table access validation and
+before key lookup, as OTP does.
+
+For `set` and `ordered_set`, `insert/2` and `insert_new/2` first project the
+configured tuple key into an inventoried process root, then detach the key and
+complete object into independent table ownership. Hash collision order uses
+exact term order; ordered-set routing uses OTP arithmetic order, so numeric
+aliases such as `1` and `1.0` select one key class.
+
+Mutation preparation is reversible and unpublished. Allocation refusal keeps
+the opaque route and detached owners for retry. The table publication lock
+checks the exact generation and swaps the prepared version in one
+allocation-free commit. A stale generation discards the unpublished draft and
+restarts discovery from the still-rooted source; it never replays a committed
+edit. `insert_new/2` returns `false` directly from an exact selected route and
+does not detach or publish anything. `delete/2` prepares an exact bucket or
+ordered-tree removal and publishes it only after the `true` result is ready;
+an absent key is an allocation-free successful no-op. `take/2` first retains
+the complete selected object vector and imports its result list into an
+inventoried process root. It then publishes the prepared removal after checking
+the table generation, and only afterward exposes the retained result. A stale
+generation discards the unpublished process result and rederives the key route;
+an allocation refusal preserves the current cursor or restores the exact object
+owners and build plan, according to the active stage.
+
 ## Concurrency and traversal
 
 `{read_concurrency, true}` selects a 16-shard backend for both hash and ordered
@@ -204,10 +237,16 @@ for an item OTP itself labels internal and test-suite-only; DREAM does not
 fabricate C-BEAM counters for structures it does not own.
 
 The `binary` item walks table-owned stored terms rather than copied lookup
-results. It returns one `{BinaryId, BinarySize, BinaryRefcCount}` descriptor per
-large refcounted binary occurrence. Large sub-binaries retain and report their
-shared root identity and allocation size; values copied through OTP's 64-byte
-on-heap threshold do not appear. The opaque identity is process-local and the
+results. OTP dispatches this item before the ordinary DB_INFO lookup, so a
+missing name or stale tid raises `badarg` for `binary` even though other info
+items return `undefined`. A live call freezes one table publication and walks
+its object graphs in bounded scheduler slices. It returns one
+`{BinaryId, BinarySize, BinaryRefcCount}` descriptor per large refcounted binary
+occurrence, including repeated aliases of one allocation. Large sub-binaries
+retain and report their shared root identity and allocation size; values copied
+through OTP's 64-byte on-heap threshold do not appear. The descriptor buffer
+and process-heap list tail remain private to the inventoried request across
+allocation retry and collection. The opaque identity is process-local and the
 reference count describes DREAM's strong root owners, just as the OTP item is
 implementation-specific and may change without notice.
 

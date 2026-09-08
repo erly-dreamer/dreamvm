@@ -766,7 +766,10 @@ async fn call_resolves_a_via_dest_through_whereis_name() {
     let bytes = dreamvm_test_fixtures::fixture_bytes("fiber_via_registry");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse resolver fixture");
     let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower resolver");
-    sched.register_module(Arc::new(module));
+    let activated = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate resolver fixture through the canonical module owner");
+    sched.register_module(activated);
     let target = spawn_gen_server::<Sum>(
         &mut sched,
         atom("sum_svc"),

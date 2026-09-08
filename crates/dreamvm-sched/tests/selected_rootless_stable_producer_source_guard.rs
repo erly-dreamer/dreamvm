@@ -1,3 +1,11 @@
+//! Selected rootless native-ingress authority source guard.
+//!
+//! This guard keeps native fibers, Rust-host processes, and selected child
+//! activation on the rootless staged-inbox producer and consumer boundary. It
+//! checks the exact admission, FIFO rollback, fatal containment, routed-link,
+//! and wakeup call sites that make the boundary safe without borrowing a BEAM
+//! heap or introducing a second rooted signal authority.
+
 fn function_body<'a>(source: &'a str, needle: &str) -> &'a str {
     let start = source.find(needle).expect("guarded function exists");
     let open = source[start..]
@@ -23,7 +31,7 @@ fn function_body<'a>(source: &'a str, needle: &str) -> &'a str {
 #[test]
 fn selected_consumer_is_the_rootless_identity_vertical() {
     let kernel = include_str!("../src/process_kernel.rs");
-    let drain = function_body(&kernel, "pub(crate) fn drain_selected_resident_staging(");
+    let drain = function_body(kernel, "pub(crate) fn drain_selected_resident_staging(");
     let native = drain
         .split_once("ResidentExecutionKind::Fiber | ResidentExecutionKind::RustHost =>")
         .expect("the native holder branch remains explicit")
@@ -74,18 +82,18 @@ fn selected_consumer_is_the_rootless_identity_vertical() {
 #[test]
 fn routed_ready_link_is_the_current_selected_producer() {
     let spawn = include_str!("../src/spawn_child.rs");
-    let establish = function_body(&spawn, "fn establish_link(");
+    let establish = function_body(spawn, "fn establish_link(");
     assert!(establish.contains("stage_exact_ready_link(child, route)"));
 
     let process = include_str!("../../dreamvm-process/src/table.rs");
-    let stage = function_body(&process, "pub fn stage_exact_ready_link(");
+    let stage = function_body(process, "pub fn stage_exact_ready_link(");
     assert!(stage.contains(".producer()"));
     assert!(stage.contains(".stage_relationship_signal(Signal::Link"));
     assert!(stage.contains("post_routed_wake(wake_home, current_parent)"));
 
     let drain = include_str!("../src/run_loop/drain.rs");
     let fixture = function_body(
-        &drain,
+        drain,
         "fn routed_wake_handler_drains_ready_link_before_nominating_target(",
     );
     assert!(fixture.contains("stage_exact_ready_link(&child, route)"));
@@ -96,25 +104,25 @@ fn routed_ready_link_is_the_current_selected_producer() {
 #[test]
 fn guarded_front_and_failure_terminal_preserve_fifo_ownership() {
     let inbox = include_str!("../../dreamvm-process/src/inbox.rs");
-    let claim = function_body(&inbox, "pub fn claim_front<'drain>(");
+    let claim = function_body(inbox, "pub fn claim_front<'drain>(");
     assert!(claim.contains("GuardedResidentStagedFront"));
-    let guard_drop = function_body(&inbox, "impl Drop for GuardedResidentStagedFront<'_, '_>");
+    let guard_drop = function_body(inbox, "impl Drop for GuardedResidentStagedFront<'_, '_>");
     assert!(guard_drop.contains("self.drain.reversed.push(entry)"));
     let prepared_drop = function_body(
-        &inbox,
+        inbox,
         "impl Drop for GuardedResidentRootlessStagedPublication<'_, '_>",
     );
     assert!(prepared_drop.contains("publication.into_identity_staged_entry()"));
     assert!(prepared_drop.contains("front.entry.replace(entry)"));
-    let fatal = function_body(&inbox, "pub fn seal_admission_and_retire(");
+    let fatal = function_body(inbox, "pub fn seal_admission_and_retire(");
     assert!(fatal.contains("seal_admission_and_retire_current_and_suffix"));
-    let extraction = function_body(&inbox, "fn seal_admission_and_retire_current_and_suffix(");
+    let extraction = function_body(inbox, "fn seal_admission_and_retire_current_and_suffix(");
     assert!(extraction.contains("self.reversed.push(current)"));
     assert!(extraction.contains("std::mem::take(&mut self.reversed)"));
     assert!(!extraction.contains("Vec::with_capacity"));
 
     let kernel = include_str!("../src/process_kernel.rs");
-    let contain = function_body(&kernel, "fn contain_failed_resident_staged_front(");
+    let contain = function_body(kernel, "fn contain_failed_resident_staged_front(");
     assert!(contain.contains("drop(retired)"));
     assert!(!contain.contains("ProcessTermScope"));
     assert!(!contain.contains("ResidentSignalRoot"));
@@ -134,18 +142,18 @@ fn every_holder_activation_nominates_admitted_rootless_work() {
         "pub(crate) fn activate_pending_native_fiber(",
         "pub(crate) fn activate_pending_rust_host(",
     ] {
-        let body = function_body(&kernel, function);
+        let body = function_body(kernel, function);
         assert!(body.contains("self.resident_has_staged_ingress(pid)"));
         assert!(body.contains("self.queue_wakeup(pid.clone())"));
     }
 
     let fiber = include_str!("../src/fiber.rs");
-    let activate = function_body(&fiber, "pub(crate) fn activate_pending_child_fiber(");
+    let activate = function_body(fiber, "pub(crate) fn activate_pending_child_fiber(");
     assert!(activate.contains("resident_has_staged_ingress(pid)"));
     assert!(activate.contains("queue_wakeup(pid.clone())"));
 
     let drain = include_str!("../src/run_loop/drain.rs");
-    let spawn = function_body(&drain, "pub(super) fn drain_spawn_intents(");
+    let spawn = function_body(drain, "pub(super) fn drain_spawn_intents(");
     assert!(spawn.contains("resident_has_staged_ingress(&pid)"));
     assert!(spawn.contains("queue_wakeup(pid.clone())"));
 }

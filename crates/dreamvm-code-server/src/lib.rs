@@ -136,7 +136,7 @@ pub use registry::kill_pids_in_old;
 pub use registry::{
     ActivatedModuleBatchClaim, ModuleActivationBatchPreparationFailure,
     ModuleActivationBatchPreparationRejection, ModuleActivationBatchReservationFailure,
-    ModuleActivationBatchReservationRejection, ModuleActivationFailure,
+    ModuleActivationBatchReservationRejection, ModuleActivationFailure, StageModuleInvariantError,
 };
 pub use registry::{
     CallableGenerationAdmission, CallableGenerationLease, CallableGenerationLifecycle,

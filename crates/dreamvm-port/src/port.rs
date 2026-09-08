@@ -1523,8 +1523,7 @@ impl Port {
         self.io_accounting.record_output(data.len());
         let payload_len = data.len();
         let framed = frame_packet_output(self.packet, data)?;
-        let result = self.write_framed(framed, payload_len, already_busy);
-        result
+        self.write_framed(framed, payload_len, already_busy)
     }
 
     /// Copy and write a borrowed selected payload without a legacy exception.
@@ -1574,8 +1573,7 @@ impl Port {
         self.io_accounting.record_output(data.len());
         let payload_len = data.len();
         let framed = frame_packet_output_owned(self.packet, data)?;
-        let result = self.write_framed(framed, payload_len, already_busy);
-        result
+        self.write_framed(framed, payload_len, already_busy)
     }
 
     /// Write selected bytes using one already-observed busy state.

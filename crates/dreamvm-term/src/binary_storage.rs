@@ -270,7 +270,7 @@ impl WritableBinaryAlloc {
 ///
 /// Whole-byte moves take the block path; anything unaligned falls to the
 /// per-bit loop, which is what OTP's `copy_binary_to_buffer` does either way.
-fn copy_bits(dst: &mut [u8], dst_bit: u64, src: &[u8], src_bit: u64, bit_len: u64) {
+pub(crate) fn copy_bits(dst: &mut [u8], dst_bit: u64, src: &[u8], src_bit: u64, bit_len: u64) {
     if bit_len == 0 {
         clear_trailing_bits(dst, dst_bit);
         return;
@@ -456,7 +456,7 @@ fn writable_retained_byte_size(
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     {
         let _ = (owners, storage_id);
-        return alloc.lifecycle.retained_capacity();
+        alloc.lifecycle.retained_capacity()
     }
     #[cfg(feature = "term-heap-kernel-migration")]
     if owners == 1 && Arc::strong_count(&alloc.bytes) == 1 {
@@ -997,6 +997,23 @@ impl BinaryOwnerLease {
                 storage.accessible_bytes()
             }
             BinaryOwnerLeaseStorage::Prepared(bytes) => &bytes.slice,
+        }
+    }
+
+    /// Observe the immutable allocation retained by this lease.
+    ///
+    /// The returned scalar descriptor carries no storage capability. It is
+    /// reserved for VM diagnostics such as `ets:info(Table, binary)` and must
+    /// not participate in binary equality, ordering, or hashing.
+    #[inline]
+    pub(crate) fn refc_info(&self) -> BinaryRefcInfo {
+        match &self.storage {
+            BinaryOwnerLeaseStorage::Existing(storage) => storage.refc_info(),
+            BinaryOwnerLeaseStorage::Prepared(bytes) => BinaryRefcInfo {
+                id: bytes.slice.as_ptr() as usize,
+                size: bytes.slice.len(),
+                refcount: ThinArc::strong_count(bytes),
+            },
         }
     }
 

@@ -1,0 +1,1392 @@
+//! Persistent ordered-set storage for selected ETS execution.
+//!
+//! The upper resident semantic engine supplies OTP's arithmetic comparison.
+//! This owner retains the resulting search path and performs only callback-free
+//! AVL path copies, so no process word or comparison authority enters the
+//! VM-wide table.
+
+use std::cmp::Ordering;
+use std::sync::{Arc, RwLock};
+
+use dreamvm_term::{OwnedTerm, VmIdentityDomain};
+
+use crate::TableId;
+
+type Link = Option<Arc<ResidentEtsOrderedNode>>;
+
+struct ResidentEtsOrderedNode {
+    key: OwnedTerm,
+    objects: Arc<[OwnedTerm]>,
+    left: Link,
+    right: Link,
+    height: u16,
+    key_count: usize,
+}
+
+impl ResidentEtsOrderedNode {
+    fn new(key: OwnedTerm, objects: Arc<[OwnedTerm]>, left: Link, right: Link) -> Arc<Self> {
+        let height = height(&left)
+            .max(height(&right))
+            .checked_add(1)
+            .expect("an AVL height fits while its usize key count fits");
+        let key_count = key_count(&left)
+            .checked_add(key_count(&right))
+            .and_then(|count| count.checked_add(1))
+            .expect("an AVL node count is bounded by the version key count");
+        Arc::new(Self {
+            key,
+            objects,
+            left,
+            right,
+            height,
+            key_count,
+        })
+    }
+}
+
+/// Why selected ordered storage could not complete a bounded operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentEtsOrderedRejection {
+    /// Exact route storage could not be reserved.
+    Allocation,
+    /// A checked count or generation bound was exceeded.
+    SystemLimit,
+    /// Another successful mutation advanced the table publication.
+    StalePublication,
+    /// The caller supplied an impossible route decision or private state.
+    Invariant,
+}
+
+/// One independently owned ordered-set comparison candidate.
+pub struct ResidentEtsOrderedCandidate {
+    /// Candidate key for OTP arithmetic comparison in the upper engine.
+    pub key: OwnedTerm,
+    /// Number of objects retained under this key.
+    pub object_count: usize,
+}
+
+#[derive(Clone, Copy)]
+enum ResidentEtsOrderedBranch {
+    Left,
+    Right,
+}
+
+struct ResidentEtsOrderedFrame {
+    node: Arc<ResidentEtsOrderedNode>,
+    branch: ResidentEtsOrderedBranch,
+}
+
+/// One immutable ordered-set search route.
+#[must_use = "an ordered ETS route must advance, prepare, or retire"]
+pub struct ResidentEtsOrderedQueryRoute {
+    vm: VmIdentityDomain,
+    key_count: usize,
+    object_count: usize,
+    current: Link,
+    path: Vec<ResidentEtsOrderedFrame>,
+}
+
+impl ResidentEtsOrderedQueryRoute {
+    /// Clone the current comparison candidate, or report an absent position.
+    pub fn candidate(&self) -> Option<ResidentEtsOrderedCandidate> {
+        self.current
+            .as_ref()
+            .map(|node| ResidentEtsOrderedCandidate {
+                key: node.key.clone(),
+                object_count: node.objects.len(),
+            })
+    }
+
+    /// Apply one upper-proven arithmetic comparison result.
+    pub fn advance(
+        mut self,
+        query_to_candidate: Ordering,
+    ) -> Result<ResidentEtsOrderedQueryStep, ResidentEtsOrderedRouteFailure> {
+        let Some(node) = self.current.take() else {
+            return Err(ResidentEtsOrderedRouteFailure {
+                route: self,
+                rejection: ResidentEtsOrderedRejection::Invariant,
+            });
+        };
+        if query_to_candidate == Ordering::Equal {
+            return Ok(ResidentEtsOrderedQueryStep::Selected(
+                ResidentEtsOrderedSelectedRoute {
+                    vm: self.vm,
+                    key_count: self.key_count,
+                    object_count: self.object_count,
+                    node,
+                    path: self.path,
+                },
+            ));
+        }
+        if self.path.try_reserve(1).is_err() {
+            self.current = Some(node);
+            return Err(ResidentEtsOrderedRouteFailure {
+                route: self,
+                rejection: ResidentEtsOrderedRejection::Allocation,
+            });
+        }
+        let (branch, next) = match query_to_candidate {
+            Ordering::Less => (ResidentEtsOrderedBranch::Left, node.left.clone()),
+            Ordering::Greater => (ResidentEtsOrderedBranch::Right, node.right.clone()),
+            Ordering::Equal => unreachable!(),
+        };
+        self.path.push(ResidentEtsOrderedFrame { node, branch });
+        self.current = next;
+        if self.current.is_none() {
+            Ok(ResidentEtsOrderedQueryStep::Missing(
+                ResidentEtsOrderedMissingRoute {
+                    vm: self.vm,
+                    key_count: self.key_count,
+                    object_count: self.object_count,
+                    path: self.path,
+                },
+            ))
+        } else {
+            Ok(ResidentEtsOrderedQueryStep::Next(self))
+        }
+    }
+}
+
+/// One ordered query transition.
+pub enum ResidentEtsOrderedQueryStep {
+    /// Another candidate needs upper arithmetic comparison.
+    Next(ResidentEtsOrderedQueryRoute),
+    /// The query is absent at this exact retained path.
+    Missing(ResidentEtsOrderedMissingRoute),
+    /// The upper comparison selected an arithmetic-equivalent key.
+    Selected(ResidentEtsOrderedSelectedRoute),
+}
+
+/// A failed route advance retaining the unchanged route.
+#[must_use = "a failed ordered route advance retains its exact continuation"]
+pub struct ResidentEtsOrderedRouteFailure {
+    route: ResidentEtsOrderedQueryRoute,
+    rejection: ResidentEtsOrderedRejection,
+}
+
+impl ResidentEtsOrderedRouteFailure {
+    /// Consume the failure into its route and reason.
+    #[must_use]
+    pub fn into_parts(self) -> (ResidentEtsOrderedQueryRoute, ResidentEtsOrderedRejection) {
+        (self.route, self.rejection)
+    }
+}
+
+/// One upper-proven missing ordered key position.
+#[must_use = "a missing ordered route must prepare or retire"]
+pub struct ResidentEtsOrderedMissingRoute {
+    vm: VmIdentityDomain,
+    key_count: usize,
+    object_count: usize,
+    path: Vec<ResidentEtsOrderedFrame>,
+}
+
+impl ResidentEtsOrderedMissingRoute {
+    /// Prepare one callback-free AVL insertion at this exact position.
+    pub fn prepare_insert(
+        self,
+        key: OwnedTerm,
+        objects: Vec<OwnedTerm>,
+    ) -> Result<ResidentEtsOrderedPreparedVersion, ResidentEtsOrderedPrepareFailure> {
+        let next_keys = match self.key_count.checked_add(1) {
+            Some(count) => count,
+            None => {
+                return Err(ordered_owned_failure(
+                    self,
+                    key,
+                    objects,
+                    ResidentEtsOrderedRejection::SystemLimit,
+                ));
+            }
+        };
+        let next_objects = match self.object_count.checked_add(objects.len()) {
+            Some(count) if !objects.is_empty() => count,
+            Some(_) => {
+                return Err(ordered_owned_failure(
+                    self,
+                    key,
+                    objects,
+                    ResidentEtsOrderedRejection::Invariant,
+                ));
+            }
+            None => {
+                return Err(ordered_owned_failure(
+                    self,
+                    key,
+                    objects,
+                    ResidentEtsOrderedRejection::SystemLimit,
+                ));
+            }
+        };
+        let objects: Arc<[OwnedTerm]> = Arc::from(objects.into_boxed_slice());
+        let root = rebuild_path(
+            self.path,
+            Some(ResidentEtsOrderedNode::new(key, objects, None, None)),
+        );
+        debug_assert_eq!(key_count(&root), next_keys);
+        Ok(ResidentEtsOrderedPreparedVersion {
+            version: ResidentEtsOrderedStoreVersion {
+                vm: self.vm,
+                root,
+                key_count: next_keys,
+                object_count: next_objects,
+            },
+            kind: ResidentEtsOrderedMutationKind::Put { inserted: true },
+        })
+    }
+}
+
+/// One upper-proven arithmetic-equivalent ordered key.
+#[must_use = "a selected ordered route must read, prepare, or retire"]
+pub struct ResidentEtsOrderedSelectedRoute {
+    vm: VmIdentityDomain,
+    key_count: usize,
+    object_count: usize,
+    node: Arc<ResidentEtsOrderedNode>,
+    path: Vec<ResidentEtsOrderedFrame>,
+}
+
+impl ResidentEtsOrderedSelectedRoute {
+    /// Clone a bounded cursor over the selected object vector.
+    #[must_use]
+    pub fn objects(&self) -> ResidentEtsOrderedObjectCursor {
+        ResidentEtsOrderedObjectCursor {
+            objects: Arc::clone(&self.node.objects),
+            next: 0,
+        }
+    }
+
+    /// Prepare a callback-free replacement, including the retained key form.
+    pub fn prepare_replace(
+        self,
+        key: OwnedTerm,
+        objects: Vec<OwnedTerm>,
+    ) -> Result<ResidentEtsOrderedPreparedVersion, ResidentEtsOrderedPrepareFailure> {
+        let Some(without_old) = self.object_count.checked_sub(self.node.objects.len()) else {
+            return Err(ordered_selected_owned_failure(
+                self,
+                key,
+                objects,
+                ResidentEtsOrderedRejection::Invariant,
+            ));
+        };
+        let next_objects = match without_old.checked_add(objects.len()) {
+            Some(count) if !objects.is_empty() => count,
+            Some(_) => {
+                return Err(ordered_selected_owned_failure(
+                    self,
+                    key,
+                    objects,
+                    ResidentEtsOrderedRejection::Invariant,
+                ));
+            }
+            None => {
+                return Err(ordered_selected_owned_failure(
+                    self,
+                    key,
+                    objects,
+                    ResidentEtsOrderedRejection::SystemLimit,
+                ));
+            }
+        };
+        let objects = Arc::from(objects.into_boxed_slice());
+        let replacement = ResidentEtsOrderedNode::new(
+            key,
+            objects,
+            self.node.left.clone(),
+            self.node.right.clone(),
+        );
+        Ok(ResidentEtsOrderedPreparedVersion {
+            version: ResidentEtsOrderedStoreVersion {
+                vm: self.vm,
+                root: rebuild_path(self.path, Some(replacement)),
+                key_count: self.key_count,
+                object_count: next_objects,
+            },
+            kind: ResidentEtsOrderedMutationKind::Put { inserted: false },
+        })
+    }
+
+    /// Prepare callback-free removal of this exact arithmetic key.
+    pub fn prepare_remove(self) -> ResidentEtsOrderedPreparedVersion {
+        let removed_objects = self.node.objects.len();
+        let replacement = remove_selected_node(&self.node);
+        ResidentEtsOrderedPreparedVersion {
+            version: ResidentEtsOrderedStoreVersion {
+                vm: self.vm,
+                root: rebuild_path(self.path, replacement),
+                key_count: self
+                    .key_count
+                    .checked_sub(1)
+                    .expect("selected ordered key contributes to the key count"),
+                object_count: self
+                    .object_count
+                    .checked_sub(removed_objects)
+                    .expect("selected ordered objects contribute to the object count"),
+            },
+            kind: ResidentEtsOrderedMutationKind::Remove { removed_objects },
+        }
+    }
+}
+
+/// One independently owned cursor over selected ordered-set objects.
+#[must_use = "an ordered object cursor retains its exact immutable vector"]
+pub struct ResidentEtsOrderedObjectCursor {
+    objects: Arc<[OwnedTerm]>,
+    next: usize,
+}
+
+/// One version-bound traversal of every object in an ordered table.
+#[must_use = "an ordered ETS traversal retains its exact immutable version"]
+pub struct ResidentEtsOrderedSnapshotCursor {
+    stack: Vec<Arc<ResidentEtsOrderedNode>>,
+    objects: Option<Arc<[OwnedTerm]>>,
+    object_position: usize,
+    reverse: bool,
+}
+
+impl ResidentEtsOrderedSnapshotCursor {
+    fn new(root: &Link, reverse: bool) -> Result<Self, ResidentEtsOrderedRejection> {
+        let capacity = usize::from(height(root));
+        let mut stack = Vec::new();
+        stack
+            .try_reserve_exact(capacity)
+            .map_err(|_| ResidentEtsOrderedRejection::Allocation)?;
+        let mut cursor = Self {
+            stack,
+            objects: None,
+            object_position: 0,
+            reverse,
+        };
+        cursor.descend(root.clone())?;
+        Ok(cursor)
+    }
+
+    fn descend(&mut self, mut link: Link) -> Result<(), ResidentEtsOrderedRejection> {
+        while let Some(node) = link {
+            if self.stack.len() >= self.stack.capacity() {
+                return Err(ResidentEtsOrderedRejection::Invariant);
+            }
+            link = if self.reverse {
+                node.right.clone()
+            } else {
+                node.left.clone()
+            };
+            self.stack.push(node);
+        }
+        Ok(())
+    }
+
+    /// Clone at most one independently owned object and advance.
+    pub fn next(&mut self) -> Result<Option<OwnedTerm>, ResidentEtsOrderedRejection> {
+        loop {
+            if let Some(objects) = self.objects.as_ref() {
+                let index = if self.reverse {
+                    self.object_position.checked_sub(1)
+                } else if self.object_position < objects.len() {
+                    Some(self.object_position)
+                } else {
+                    None
+                };
+                if let Some(index) = index {
+                    let object = objects[index].clone();
+                    self.object_position = if self.reverse {
+                        index
+                    } else {
+                        index
+                            .checked_add(1)
+                            .ok_or(ResidentEtsOrderedRejection::SystemLimit)?
+                    };
+                    return Ok(Some(object));
+                }
+                self.objects = None;
+            }
+
+            let Some(node) = self.stack.pop() else {
+                return Ok(None);
+            };
+            let following = if self.reverse {
+                node.left.clone()
+            } else {
+                node.right.clone()
+            };
+            self.descend(following)?;
+            self.object_position = if self.reverse { node.objects.len() } else { 0 };
+            self.objects = Some(Arc::clone(&node.objects));
+        }
+    }
+}
+
+impl ResidentEtsOrderedObjectCursor {
+    /// Number of objects in the selected vector.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.objects.len()
+    }
+
+    /// Clone and advance by at most one object.
+    pub fn next(&mut self) -> Option<OwnedTerm> {
+        let object = self.objects.get(self.next)?.clone();
+        self.next += 1;
+        Some(object)
+    }
+}
+
+/// One immutable selected ordered-set version.
+#[must_use = "an ordered ETS version owns every retained key and object"]
+pub struct ResidentEtsOrderedStoreVersion {
+    vm: VmIdentityDomain,
+    root: Link,
+    key_count: usize,
+    object_count: usize,
+}
+
+impl Clone for ResidentEtsOrderedStoreVersion {
+    fn clone(&self) -> Self {
+        Self {
+            vm: self.vm.clone(),
+            root: self.root.clone(),
+            key_count: self.key_count,
+            object_count: self.object_count,
+        }
+    }
+}
+
+impl ResidentEtsOrderedStoreVersion {
+    /// Create one empty ordered-set owner in an exact VM domain.
+    #[must_use]
+    pub fn new(vm: VmIdentityDomain) -> Self {
+        Self {
+            vm,
+            root: None,
+            key_count: 0,
+            object_count: 0,
+        }
+    }
+
+    /// Number of arithmetic-equivalent key classes.
+    #[must_use]
+    pub const fn key_count(&self) -> usize {
+        self.key_count
+    }
+
+    /// Number of retained objects.
+    #[must_use]
+    pub const fn object_count(&self) -> usize {
+        self.object_count
+    }
+
+    /// Begin one arithmetic-comparison route.
+    #[must_use]
+    pub fn query(&self) -> ResidentEtsOrderedQueryStep {
+        let route = ResidentEtsOrderedQueryRoute {
+            vm: self.vm.clone(),
+            key_count: self.key_count,
+            object_count: self.object_count,
+            current: self.root.clone(),
+            path: Vec::new(),
+        };
+        match route.current {
+            Some(_) => ResidentEtsOrderedQueryStep::Next(route),
+            None => ResidentEtsOrderedQueryStep::Missing(ResidentEtsOrderedMissingRoute {
+                vm: route.vm,
+                key_count: route.key_count,
+                object_count: route.object_count,
+                path: route.path,
+            }),
+        }
+    }
+}
+
+/// Semantic kind of one ordered-set mutation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentEtsOrderedMutationKind {
+    /// One key was inserted or replaced.
+    Put {
+        /// Whether the arithmetic key class was absent.
+        inserted: bool,
+    },
+    /// One key and its objects were removed.
+    Remove {
+        /// Number of objects removed with the key.
+        removed_objects: usize,
+    },
+}
+
+/// One allocation-complete unpublished ordered-set version.
+#[must_use = "an ordered ETS prepared version must publish or retire"]
+pub struct ResidentEtsOrderedPreparedVersion {
+    version: ResidentEtsOrderedStoreVersion,
+    kind: ResidentEtsOrderedMutationKind,
+}
+
+impl ResidentEtsOrderedPreparedVersion {
+    /// Semantic kind of the mutation.
+    #[must_use]
+    pub const fn kind(&self) -> ResidentEtsOrderedMutationKind {
+        self.kind
+    }
+}
+
+enum ResidentEtsOrderedRetryRoute {
+    Missing(ResidentEtsOrderedMissingRoute),
+    Selected(ResidentEtsOrderedSelectedRoute),
+    Nonterminal(ResidentEtsOrderedQueryRoute),
+}
+
+/// A prepublication refusal retaining the route and exact input owners.
+#[must_use = "an ordered ETS refusal retains its route and inputs"]
+pub struct ResidentEtsOrderedPrepareFailure {
+    route: ResidentEtsOrderedRetryRoute,
+    key: OwnedTerm,
+    objects: Vec<OwnedTerm>,
+    rejection: ResidentEtsOrderedRejection,
+}
+
+impl ResidentEtsOrderedPrepareFailure {
+    /// Why preparation stopped before publication.
+    #[must_use]
+    pub const fn rejection(&self) -> ResidentEtsOrderedRejection {
+        self.rejection
+    }
+
+    /// Retry using the exact retained route and input owners.
+    pub fn retry(
+        self,
+    ) -> Result<ResidentEtsOrderedPreparedVersion, ResidentEtsOrderedPrepareFailure> {
+        match self.route {
+            ResidentEtsOrderedRetryRoute::Missing(route) => {
+                route.prepare_insert(self.key, self.objects)
+            }
+            ResidentEtsOrderedRetryRoute::Selected(route) => {
+                route.prepare_replace(self.key, self.objects)
+            }
+            ResidentEtsOrderedRetryRoute::Nonterminal(route) => {
+                Err(ResidentEtsOrderedPrepareFailure {
+                    route: ResidentEtsOrderedRetryRoute::Nonterminal(route),
+                    key: self.key,
+                    objects: self.objects,
+                    rejection: self.rejection,
+                })
+            }
+        }
+    }
+}
+
+struct ResidentEtsOrderedPublication {
+    generation: u64,
+    version: ResidentEtsOrderedStoreVersion,
+}
+
+/// One immutable generation-qualified ordered table snapshot.
+#[must_use = "an ordered ETS snapshot retains its exact publication"]
+pub struct ResidentEtsOrderedTableSnapshot {
+    table: TableId,
+    generation: u64,
+    version: ResidentEtsOrderedStoreVersion,
+}
+
+impl ResidentEtsOrderedTableSnapshot {
+    /// Exact publication generation.
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Number of retained keys.
+    #[must_use]
+    pub const fn key_count(&self) -> usize {
+        self.version.key_count()
+    }
+
+    /// Number of retained objects in this exact publication.
+    #[must_use]
+    pub const fn object_count(&self) -> usize {
+        self.version.object_count()
+    }
+
+    /// Begin one allocation-complete forward or reverse traversal.
+    pub fn begin_objects(
+        &self,
+        reverse: bool,
+    ) -> Result<ResidentEtsOrderedSnapshotCursor, ResidentEtsOrderedRejection> {
+        ResidentEtsOrderedSnapshotCursor::new(&self.version.root, reverse)
+    }
+
+    /// Begin one arithmetic query route tied to this version.
+    #[must_use]
+    pub fn query(&self) -> ResidentEtsOrderedTableQueryStep {
+        match self.version.query() {
+            ResidentEtsOrderedQueryStep::Next(route) => ResidentEtsOrderedTableQueryStep::Next {
+                table: self.table,
+                generation: self.generation,
+                route,
+            },
+            ResidentEtsOrderedQueryStep::Missing(route) => {
+                ResidentEtsOrderedTableQueryStep::Missing {
+                    table: self.table,
+                    generation: self.generation,
+                    route,
+                }
+            }
+            ResidentEtsOrderedQueryStep::Selected(_) => {
+                unreachable!("an ordered query is not selected before comparison")
+            }
+        }
+    }
+}
+
+/// Version-qualified ordered route state.
+pub enum ResidentEtsOrderedTableQueryStep {
+    /// Another candidate needs arithmetic comparison.
+    Next {
+        /// Exact table identity.
+        table: TableId,
+        /// Exact source generation.
+        generation: u64,
+        /// Callback-free comparison route.
+        route: ResidentEtsOrderedQueryRoute,
+    },
+    /// The query is absent at this position.
+    Missing {
+        /// Exact table identity.
+        table: TableId,
+        /// Exact source generation.
+        generation: u64,
+        /// Callback-free missing position.
+        route: ResidentEtsOrderedMissingRoute,
+    },
+    /// One arithmetic-equivalent key was selected.
+    Selected {
+        /// Exact table identity.
+        table: TableId,
+        /// Exact source generation.
+        generation: u64,
+        /// Callback-free selected position.
+        route: ResidentEtsOrderedSelectedRoute,
+    },
+}
+
+impl ResidentEtsOrderedTableQueryStep {
+    /// Apply one upper-proven comparison while retaining publication identity.
+    pub fn advance(self, relation: Ordering) -> Result<Self, ResidentEtsOrderedTableRouteFailure> {
+        let Self::Next {
+            table,
+            generation,
+            route,
+        } = self
+        else {
+            return Ok(self);
+        };
+        let step =
+            route
+                .advance(relation)
+                .map_err(|failure| ResidentEtsOrderedTableRouteFailure {
+                    table,
+                    generation,
+                    failure,
+                })?;
+        Ok(match step {
+            ResidentEtsOrderedQueryStep::Next(route) => Self::Next {
+                table,
+                generation,
+                route,
+            },
+            ResidentEtsOrderedQueryStep::Missing(route) => Self::Missing {
+                table,
+                generation,
+                route,
+            },
+            ResidentEtsOrderedQueryStep::Selected(route) => Self::Selected {
+                table,
+                generation,
+                route,
+            },
+        })
+    }
+
+    /// Borrow the next comparison candidate.
+    #[must_use]
+    pub fn candidate(&self) -> Option<ResidentEtsOrderedCandidate> {
+        match self {
+            Self::Next { route, .. } => route.candidate(),
+            Self::Missing { .. } | Self::Selected { .. } => None,
+        }
+    }
+
+    /// Prepare insertion or replacement from this terminal route.
+    pub fn prepare_put(
+        self,
+        key: OwnedTerm,
+        objects: Vec<OwnedTerm>,
+    ) -> Result<ResidentEtsOrderedTableMutation, ResidentEtsOrderedTablePrepareFailure> {
+        match self {
+            Self::Missing {
+                table,
+                generation,
+                route,
+            } => route
+                .prepare_insert(key, objects)
+                .map(|prepared| ResidentEtsOrderedTableMutation {
+                    table,
+                    base_generation: generation,
+                    prepared,
+                })
+                .map_err(|failure| ResidentEtsOrderedTablePrepareFailure {
+                    table,
+                    base_generation: generation,
+                    failure,
+                }),
+            Self::Selected {
+                table,
+                generation,
+                route,
+            } => route
+                .prepare_replace(key, objects)
+                .map(|prepared| ResidentEtsOrderedTableMutation {
+                    table,
+                    base_generation: generation,
+                    prepared,
+                })
+                .map_err(|failure| ResidentEtsOrderedTablePrepareFailure {
+                    table,
+                    base_generation: generation,
+                    failure,
+                }),
+            step @ Self::Next { .. } => {
+                let (table, generation) = match &step {
+                    Self::Next {
+                        table, generation, ..
+                    } => (*table, *generation),
+                    _ => unreachable!(),
+                };
+                Err(ResidentEtsOrderedTablePrepareFailure {
+                    table,
+                    base_generation: generation,
+                    failure: ordered_nonterminal_failure(step, key, objects),
+                })
+            }
+        }
+    }
+
+    /// Clone a cursor over the exactly selected objects.
+    #[must_use]
+    pub fn objects(&self) -> Option<ResidentEtsOrderedObjectCursor> {
+        match self {
+            Self::Selected { route, .. } => Some(route.objects()),
+            Self::Next { .. } | Self::Missing { .. } => None,
+        }
+    }
+
+    /// Prepare removal of an exactly selected key.
+    #[must_use]
+    pub fn prepare_remove(self) -> Option<ResidentEtsOrderedTableMutation> {
+        let Self::Selected {
+            table,
+            generation,
+            route,
+        } = self
+        else {
+            return None;
+        };
+        Some(ResidentEtsOrderedTableMutation {
+            table,
+            base_generation: generation,
+            prepared: route.prepare_remove(),
+        })
+    }
+}
+
+/// Failed version-qualified route advance.
+#[must_use = "a failed ordered route advance retains its table and route"]
+pub struct ResidentEtsOrderedTableRouteFailure {
+    table: TableId,
+    generation: u64,
+    failure: ResidentEtsOrderedRouteFailure,
+}
+
+impl ResidentEtsOrderedTableRouteFailure {
+    /// Consume the failure into the unchanged table route and reason.
+    #[must_use]
+    pub fn into_parts(
+        self,
+    ) -> (
+        ResidentEtsOrderedTableQueryStep,
+        ResidentEtsOrderedRejection,
+    ) {
+        let (route, rejection) = self.failure.into_parts();
+        (
+            ResidentEtsOrderedTableQueryStep::Next {
+                table: self.table,
+                generation: self.generation,
+                route,
+            },
+            rejection,
+        )
+    }
+}
+
+/// One version-qualified unpublished ordered mutation.
+#[must_use = "an ordered ETS mutation must publish or retire"]
+pub struct ResidentEtsOrderedTableMutation {
+    table: TableId,
+    base_generation: u64,
+    prepared: ResidentEtsOrderedPreparedVersion,
+}
+
+/// Failed version-qualified preparation retaining exact input owners.
+#[must_use = "a failed ordered preparation retains its table, route, and inputs"]
+pub struct ResidentEtsOrderedTablePrepareFailure {
+    table: TableId,
+    base_generation: u64,
+    failure: ResidentEtsOrderedPrepareFailure,
+}
+
+impl ResidentEtsOrderedTablePrepareFailure {
+    /// Why preparation stopped before publication.
+    #[must_use]
+    pub const fn rejection(&self) -> ResidentEtsOrderedRejection {
+        self.failure.rejection()
+    }
+
+    /// Retry with the exact retained route and owners.
+    pub fn retry(
+        self,
+    ) -> Result<ResidentEtsOrderedTableMutation, ResidentEtsOrderedTablePrepareFailure> {
+        let Self {
+            table,
+            base_generation,
+            failure,
+        } = self;
+        failure
+            .retry()
+            .map(|prepared| ResidentEtsOrderedTableMutation {
+                table,
+                base_generation,
+                prepared,
+            })
+            .map_err(|failure| ResidentEtsOrderedTablePrepareFailure {
+                table,
+                base_generation,
+                failure,
+            })
+    }
+}
+
+/// One selected ordered-set publication owner.
+pub struct ResidentEtsOrderedTable {
+    table: TableId,
+    publication: RwLock<ResidentEtsOrderedPublication>,
+}
+
+impl ResidentEtsOrderedTable {
+    /// Create one empty ordered table in an exact VM domain.
+    #[must_use]
+    pub fn new(table: TableId, vm: VmIdentityDomain) -> Self {
+        Self {
+            table,
+            publication: RwLock::new(ResidentEtsOrderedPublication {
+                generation: 0,
+                version: ResidentEtsOrderedStoreVersion::new(vm),
+            }),
+        }
+    }
+
+    /// Retain one immutable publication snapshot.
+    #[must_use]
+    pub fn snapshot(&self) -> ResidentEtsOrderedTableSnapshot {
+        let publication = self
+            .publication
+            .read()
+            .expect("selected ordered ETS publication poisoned");
+        ResidentEtsOrderedTableSnapshot {
+            table: self.table,
+            generation: publication.generation,
+            version: publication.version.clone(),
+        }
+    }
+
+    /// Publish one allocation-complete ordered mutation.
+    pub fn commit(
+        &self,
+        mutation: ResidentEtsOrderedTableMutation,
+    ) -> Result<ResidentEtsOrderedCommitOutcome, ResidentEtsOrderedCommitFailure> {
+        let mut publication = self
+            .publication
+            .write()
+            .expect("selected ordered ETS publication poisoned");
+        let rejection = if mutation.table != self.table {
+            Some(ResidentEtsOrderedRejection::Invariant)
+        } else if mutation.base_generation != publication.generation {
+            Some(ResidentEtsOrderedRejection::StalePublication)
+        } else {
+            None
+        };
+        if let Some(rejection) = rejection {
+            return Err(ResidentEtsOrderedCommitFailure {
+                mutation,
+                rejection,
+            });
+        }
+        let Some(generation) = publication.generation.checked_add(1) else {
+            return Err(ResidentEtsOrderedCommitFailure {
+                mutation,
+                rejection: ResidentEtsOrderedRejection::SystemLimit,
+            });
+        };
+        let kind = mutation.prepared.kind;
+        publication.version = mutation.prepared.version;
+        publication.generation = generation;
+        Ok(ResidentEtsOrderedCommitOutcome { generation, kind })
+    }
+}
+
+/// Successful ordered-set publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResidentEtsOrderedCommitOutcome {
+    /// New exact publication generation.
+    pub generation: u64,
+    /// Semantic result of the mutation.
+    pub kind: ResidentEtsOrderedMutationKind,
+}
+
+/// Failed ordered-set publication retaining the prepared version.
+#[must_use = "a failed ordered ETS commit retains its mutation"]
+pub struct ResidentEtsOrderedCommitFailure {
+    mutation: ResidentEtsOrderedTableMutation,
+    rejection: ResidentEtsOrderedRejection,
+}
+
+impl ResidentEtsOrderedCommitFailure {
+    /// Consume the failure into the exact mutation and reason.
+    #[must_use]
+    pub fn into_parts(self) -> (ResidentEtsOrderedTableMutation, ResidentEtsOrderedRejection) {
+        (self.mutation, self.rejection)
+    }
+}
+
+fn ordered_owned_failure(
+    route: ResidentEtsOrderedMissingRoute,
+    key: OwnedTerm,
+    objects: Vec<OwnedTerm>,
+    rejection: ResidentEtsOrderedRejection,
+) -> ResidentEtsOrderedPrepareFailure {
+    ResidentEtsOrderedPrepareFailure {
+        route: ResidentEtsOrderedRetryRoute::Missing(route),
+        key,
+        objects,
+        rejection,
+    }
+}
+
+fn ordered_selected_owned_failure(
+    route: ResidentEtsOrderedSelectedRoute,
+    key: OwnedTerm,
+    objects: Vec<OwnedTerm>,
+    rejection: ResidentEtsOrderedRejection,
+) -> ResidentEtsOrderedPrepareFailure {
+    ResidentEtsOrderedPrepareFailure {
+        route: ResidentEtsOrderedRetryRoute::Selected(route),
+        key,
+        objects,
+        rejection,
+    }
+}
+
+fn ordered_nonterminal_failure(
+    step: ResidentEtsOrderedTableQueryStep,
+    key: OwnedTerm,
+    objects: Vec<OwnedTerm>,
+) -> ResidentEtsOrderedPrepareFailure {
+    let ResidentEtsOrderedTableQueryStep::Next { route, .. } = step else {
+        unreachable!("terminal ordered steps prepare directly")
+    };
+    ResidentEtsOrderedPrepareFailure {
+        route: ResidentEtsOrderedRetryRoute::Nonterminal(route),
+        key,
+        objects,
+        rejection: ResidentEtsOrderedRejection::Invariant,
+    }
+}
+
+fn rebuild_path(mut path: Vec<ResidentEtsOrderedFrame>, mut child: Link) -> Link {
+    while let Some(frame) = path.pop() {
+        let rebuilt = match frame.branch {
+            ResidentEtsOrderedBranch::Left => ResidentEtsOrderedNode::new(
+                frame.node.key.clone(),
+                Arc::clone(&frame.node.objects),
+                child,
+                frame.node.right.clone(),
+            ),
+            ResidentEtsOrderedBranch::Right => ResidentEtsOrderedNode::new(
+                frame.node.key.clone(),
+                Arc::clone(&frame.node.objects),
+                frame.node.left.clone(),
+                child,
+            ),
+        };
+        child = Some(balance(rebuilt));
+    }
+    child
+}
+
+fn balance(node: Arc<ResidentEtsOrderedNode>) -> Arc<ResidentEtsOrderedNode> {
+    let skew = i32::from(height(&node.left)) - i32::from(height(&node.right));
+    if skew > 1 {
+        let left = node
+            .left
+            .as_ref()
+            .expect("left-heavy AVL node has a left child");
+        if height(&left.left) < height(&left.right) {
+            return rotate_left_right(node);
+        }
+        return rotate_right(node);
+    }
+    if skew < -1 {
+        let right = node
+            .right
+            .as_ref()
+            .expect("right-heavy AVL node has a right child");
+        if height(&right.right) < height(&right.left) {
+            return rotate_right_left(node);
+        }
+        return rotate_left(node);
+    }
+    node
+}
+
+fn rotate_right(node: Arc<ResidentEtsOrderedNode>) -> Arc<ResidentEtsOrderedNode> {
+    let left = node.left.as_ref().expect("right rotation has a left child");
+    let right = ResidentEtsOrderedNode::new(
+        node.key.clone(),
+        Arc::clone(&node.objects),
+        left.right.clone(),
+        node.right.clone(),
+    );
+    ResidentEtsOrderedNode::new(
+        left.key.clone(),
+        Arc::clone(&left.objects),
+        left.left.clone(),
+        Some(right),
+    )
+}
+
+fn rotate_left(node: Arc<ResidentEtsOrderedNode>) -> Arc<ResidentEtsOrderedNode> {
+    let right = node
+        .right
+        .as_ref()
+        .expect("left rotation has a right child");
+    let left = ResidentEtsOrderedNode::new(
+        node.key.clone(),
+        Arc::clone(&node.objects),
+        node.left.clone(),
+        right.left.clone(),
+    );
+    ResidentEtsOrderedNode::new(
+        right.key.clone(),
+        Arc::clone(&right.objects),
+        Some(left),
+        right.right.clone(),
+    )
+}
+
+fn rotate_left_right(node: Arc<ResidentEtsOrderedNode>) -> Arc<ResidentEtsOrderedNode> {
+    let left = node
+        .left
+        .as_ref()
+        .expect("double rotation has a left child");
+    let pivot = left
+        .right
+        .as_ref()
+        .expect("left-right rotation has a pivot");
+    let new_left = ResidentEtsOrderedNode::new(
+        left.key.clone(),
+        Arc::clone(&left.objects),
+        left.left.clone(),
+        pivot.left.clone(),
+    );
+    let new_right = ResidentEtsOrderedNode::new(
+        node.key.clone(),
+        Arc::clone(&node.objects),
+        pivot.right.clone(),
+        node.right.clone(),
+    );
+    ResidentEtsOrderedNode::new(
+        pivot.key.clone(),
+        Arc::clone(&pivot.objects),
+        Some(new_left),
+        Some(new_right),
+    )
+}
+
+fn rotate_right_left(node: Arc<ResidentEtsOrderedNode>) -> Arc<ResidentEtsOrderedNode> {
+    let right = node
+        .right
+        .as_ref()
+        .expect("double rotation has a right child");
+    let pivot = right
+        .left
+        .as_ref()
+        .expect("right-left rotation has a pivot");
+    let new_left = ResidentEtsOrderedNode::new(
+        node.key.clone(),
+        Arc::clone(&node.objects),
+        node.left.clone(),
+        pivot.left.clone(),
+    );
+    let new_right = ResidentEtsOrderedNode::new(
+        right.key.clone(),
+        Arc::clone(&right.objects),
+        pivot.right.clone(),
+        right.right.clone(),
+    );
+    ResidentEtsOrderedNode::new(
+        pivot.key.clone(),
+        Arc::clone(&pivot.objects),
+        Some(new_left),
+        Some(new_right),
+    )
+}
+
+fn remove_selected_node(node: &Arc<ResidentEtsOrderedNode>) -> Link {
+    match (&node.left, &node.right) {
+        (None, right) => right.clone(),
+        (left, None) => left.clone(),
+        (Some(left), Some(right)) => {
+            let (new_right, successor) = remove_min(Arc::clone(right));
+            Some(balance(ResidentEtsOrderedNode::new(
+                successor.key.clone(),
+                Arc::clone(&successor.objects),
+                Some(Arc::clone(left)),
+                new_right,
+            )))
+        }
+    }
+}
+
+fn remove_min(node: Arc<ResidentEtsOrderedNode>) -> (Link, Arc<ResidentEtsOrderedNode>) {
+    let Some(left) = node.left.as_ref() else {
+        return (node.right.clone(), node);
+    };
+    let (new_left, minimum) = remove_min(Arc::clone(left));
+    let rebuilt = ResidentEtsOrderedNode::new(
+        node.key.clone(),
+        Arc::clone(&node.objects),
+        new_left,
+        node.right.clone(),
+    );
+    (Some(balance(rebuilt)), minimum)
+}
+
+fn height(link: &Link) -> u16 {
+    match link {
+        Some(node) => node.height,
+        None => 0,
+    }
+}
+
+fn key_count(link: &Link) -> usize {
+    match link {
+        Some(node) => node.key_count,
+        None => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn small(value: i64) -> OwnedTerm {
+        OwnedTerm::portable_small(value).unwrap()
+    }
+
+    fn insert(
+        version: &ResidentEtsOrderedStoreVersion,
+        relation_path: &[Ordering],
+        key: i64,
+        object: i64,
+    ) -> ResidentEtsOrderedStoreVersion {
+        let mut step = version.query();
+        for relation in relation_path {
+            step = match step {
+                ResidentEtsOrderedQueryStep::Next(route) => route
+                    .advance(*relation)
+                    .unwrap_or_else(|_| panic!("route advances")),
+                _ => panic!("relation path ended early"),
+            };
+        }
+        let ResidentEtsOrderedQueryStep::Missing(route) = step else {
+            panic!("insertion path must be absent")
+        };
+        route
+            .prepare_insert(small(key), vec![small(object)])
+            .unwrap_or_else(|_| panic!("insert prepares"))
+            .version
+    }
+
+    #[test]
+    fn ordered_routes_path_copy_and_rebalance_without_mutating_sources() {
+        let zero = ResidentEtsOrderedStoreVersion::new(VmIdentityDomain::new());
+        let one = insert(&zero, &[], 2, 20);
+        let two = insert(&one, &[Ordering::Less], 1, 10);
+        let three = insert(&two, &[Ordering::Greater], 3, 30);
+        assert_eq!(zero.key_count(), 0);
+        assert_eq!(three.key_count(), 3);
+        assert_eq!(three.object_count(), 3);
+
+        let ResidentEtsOrderedQueryStep::Next(route) = three.query() else {
+            panic!("three-node AVL has a root")
+        };
+        let ResidentEtsOrderedQueryStep::Selected(selected) = route
+            .advance(Ordering::Equal)
+            .unwrap_or_else(|_| panic!("equal relation selects root"))
+        else {
+            panic!("equal relation must select")
+        };
+        let removed = selected.prepare_remove();
+        assert_eq!(removed.version.key_count(), 2);
+        assert_eq!(three.key_count(), 3);
+    }
+
+    #[test]
+    fn ordered_remove_is_unpublished_and_requeries_after_stale_commit() {
+        let table = ResidentEtsOrderedTable::new(TableId(8), VmIdentityDomain::new());
+        let first = table
+            .snapshot()
+            .query()
+            .prepare_put(small(1), vec![small(10)])
+            .unwrap_or_else(|_| panic!("first ordered key prepares"));
+        table
+            .commit(first)
+            .unwrap_or_else(|_| panic!("first ordered key publishes"));
+
+        let stale_snapshot = table.snapshot();
+        let selected = stale_snapshot
+            .query()
+            .advance(Ordering::Equal)
+            .unwrap_or_else(|_| panic!("equal relation selects first key"));
+        let stale_remove = selected
+            .prepare_remove()
+            .unwrap_or_else(|| panic!("selected ordered removal prepares"));
+
+        let missing = stale_snapshot
+            .query()
+            .advance(Ordering::Greater)
+            .unwrap_or_else(|_| panic!("greater relation advances"));
+        let second = missing
+            .prepare_put(small(2), vec![small(20)])
+            .unwrap_or_else(|_| panic!("second ordered key prepares"));
+        table
+            .commit(second)
+            .unwrap_or_else(|_| panic!("second ordered key publishes"));
+        let (_stale_remove, rejection) = table.commit(stale_remove).unwrap_err().into_parts();
+        assert_eq!(rejection, ResidentEtsOrderedRejection::StalePublication);
+        assert_eq!(table.snapshot().key_count(), 2);
+
+        let selected = table
+            .snapshot()
+            .query()
+            .advance(Ordering::Equal)
+            .unwrap_or_else(|_| panic!("current equal relation selects first key"));
+        let remove = selected
+            .prepare_remove()
+            .unwrap_or_else(|| panic!("current ordered removal prepares"));
+        let outcome = table
+            .commit(remove)
+            .unwrap_or_else(|_| panic!("current ordered removal publishes"));
+        assert_eq!(
+            outcome.kind,
+            ResidentEtsOrderedMutationKind::Remove { removed_objects: 1 }
+        );
+        assert_eq!(table.snapshot().key_count(), 1);
+        assert_eq!(table.snapshot().object_count(), 1);
+    }
+
+    #[test]
+    fn arithmetic_equal_relation_replaces_one_key_class() {
+        let zero = ResidentEtsOrderedStoreVersion::new(VmIdentityDomain::new());
+        let one = insert(&zero, &[], 1, 10);
+        let ResidentEtsOrderedQueryStep::Next(route) = one.query() else {
+            panic!("one-node AVL has a root")
+        };
+        let ResidentEtsOrderedQueryStep::Selected(selected) = route
+            .advance(Ordering::Equal)
+            .unwrap_or_else(|_| panic!("arithmetic alias selects retained key"))
+        else {
+            panic!("arithmetic alias must select")
+        };
+        let replaced = selected
+            .prepare_replace(small(1), vec![small(11)])
+            .unwrap_or_else(|_| panic!("replacement prepares"));
+        assert_eq!(replaced.version.key_count(), 1);
+        assert_eq!(replaced.version.object_count(), 1);
+        assert_eq!(
+            replaced.kind(),
+            ResidentEtsOrderedMutationKind::Put { inserted: false }
+        );
+    }
+
+    #[test]
+    fn snapshot_cursor_walks_forward_and_exactly_reversed() {
+        let zero = ResidentEtsOrderedStoreVersion::new(VmIdentityDomain::new());
+        let one = insert(&zero, &[], 2, 20);
+        let two = insert(&one, &[Ordering::Less], 1, 10);
+        let three = insert(&two, &[Ordering::Greater], 3, 30);
+        let snapshot = ResidentEtsOrderedTableSnapshot {
+            table: TableId(7),
+            generation: 0,
+            version: three,
+        };
+        let collect = |reverse| {
+            let mut cursor = snapshot.begin_objects(reverse).unwrap();
+            let mut values = Vec::new();
+            while let Some(object) = cursor.next().unwrap() {
+                values.push(object.as_portable_small().unwrap());
+            }
+            values
+        };
+        let forward = collect(false);
+        let mut reverse = collect(true);
+        reverse.reverse();
+        assert_eq!(forward, vec![10, 20, 30]);
+        assert_eq!(reverse, forward);
+    }
+
+    #[test]
+    fn foldr_sums_all_values() {
+        let zero = ResidentEtsOrderedStoreVersion::new(VmIdentityDomain::new());
+        let one = insert(&zero, &[], 1, 5);
+        let two = insert(&one, &[Ordering::Greater], 2, 15);
+        let snapshot = ResidentEtsOrderedTableSnapshot {
+            table: TableId(8),
+            generation: 0,
+            version: two,
+        };
+        let mut cursor = snapshot.begin_objects(true).unwrap();
+        let mut sum = 0;
+        while let Some(object) = cursor.next().unwrap() {
+            sum += object.as_portable_small().unwrap();
+        }
+        assert_eq!(sum, 20);
+    }
+
+    #[test]
+    fn foldr_ordered_set_visits_in_reverse_key_order() {
+        let zero = ResidentEtsOrderedStoreVersion::new(VmIdentityDomain::new());
+        let one = insert(&zero, &[], 2, 20);
+        let two = insert(&one, &[Ordering::Less], 1, 10);
+        let three = insert(&two, &[Ordering::Greater], 3, 30);
+        let snapshot = ResidentEtsOrderedTableSnapshot {
+            table: TableId(9),
+            generation: 0,
+            version: three,
+        };
+        let mut cursor = snapshot.begin_objects(true).unwrap();
+        let mut visited = Vec::new();
+        while let Some(object) = cursor.next().unwrap() {
+            visited.push(object.as_portable_small().unwrap());
+        }
+        assert_eq!(visited, vec![30, 20, 10]);
+    }
+}

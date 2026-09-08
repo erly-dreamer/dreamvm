@@ -663,6 +663,131 @@ pub fn bif_erl_prim_loader_read_file_1(filename: Term) -> Result<NativeOutcome, 
     }
 }
 
+/// `erl_prim_loader:get_file(Filename) -> {ok, Bin, FullName} | error`.
+#[dreamvm_bif_macro::bif(module = "erl_prim_loader", name = "get_file", arity = 1, cost = 10)]
+pub fn bif_erl_prim_loader_get_file_1(filename: Term) -> Result<NativeOutcome, Exception> {
+    let Ok(path) = extract_path(&filename) else {
+        return Ok(NativeOutcome::Return(error_atom()));
+    };
+    let full_name = path.as_os_str().as_encoded_bytes().to_vec();
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |token| blocking_read_file(&path, &token),
+            move |result| match result {
+                BlockingIo::Ok(bytes) => Term::tuple(vec![
+                    atom_term("ok"),
+                    Term::binary(bytes),
+                    crate::reply::bytes_to_charlist(&full_name),
+                ]),
+                BlockingIo::Posix(_) | BlockingIo::Closed => error_atom(),
+            },
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |token| blocking_read_file(&path, &token),
+            move |result| match result {
+                BlockingIo::Ok(bytes) => crate::trap::FileReply::tuple([
+                    crate::trap::FileReply::ok(),
+                    crate::trap::FileReply::binary(bytes),
+                    crate::trap::FileReply::charlist(&full_name),
+                ]),
+                BlockingIo::Posix(_) | BlockingIo::Closed => crate::reply::selected_error_atom(),
+            },
+        )
+    }
+}
+
+/// `erl_prim_loader:list_dir(Dirname) -> {ok, Names} | error`.
+#[dreamvm_bif_macro::bif(module = "erl_prim_loader", name = "list_dir", arity = 1, cost = 5)]
+pub fn bif_erl_prim_loader_list_dir_1(dirname: Term) -> Result<NativeOutcome, Exception> {
+    let Ok(path) = extract_path(&dirname) else {
+        return Ok(NativeOutcome::Return(error_atom()));
+    };
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |token| blocking_list_dir(&path, &token),
+            |result| match result {
+                BlockingIo::Ok(names) => ok_dir_names(names, InvalidName::Skip),
+                BlockingIo::Posix(_) | BlockingIo::Closed => error_atom(),
+            },
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |token| blocking_list_dir(&path, &token),
+            |result| match result {
+                BlockingIo::Ok(names) => {
+                    crate::reply::selected_ok_dir_names(names, InvalidName::Skip)
+                }
+                BlockingIo::Posix(_) | BlockingIo::Closed => crate::reply::selected_error_atom(),
+            },
+        )
+    }
+}
+
+/// `erl_prim_loader:read_file_info(Filename) -> {ok, FileInfo} | error`.
+#[dreamvm_bif_macro::bif(
+    module = "erl_prim_loader",
+    name = "read_file_info",
+    arity = 1,
+    cost = 5
+)]
+pub fn bif_erl_prim_loader_read_file_info_1(filename: Term) -> Result<NativeOutcome, Exception> {
+    let Ok(path) = extract_path(&filename) else {
+        return Ok(NativeOutcome::Return(error_atom()));
+    };
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| fs_ops::read_file_info(&path, FileTimeFormat::Local),
+            |result| match result {
+                Ok(info) => ok_file_info(info),
+                Err(_) => error_atom(),
+            },
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| fs_ops::read_file_info(&path, FileTimeFormat::Local),
+            |result| match result {
+                Ok(info) => crate::reply::selected_ok_file_info(info),
+                Err(_) => crate::reply::selected_error_atom(),
+            },
+        )
+    }
+}
+
+/// `erl_prim_loader:get_cwd() -> {ok, Cwd} | error`.
+#[dreamvm_bif_macro::bif(module = "erl_prim_loader", name = "get_cwd", arity = 0, cost = 1)]
+pub fn bif_erl_prim_loader_get_cwd_0() -> Result<NativeOutcome, Exception> {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| fs_ops::cwd_raw().map_err(|error| io_error_to_posix(&error)),
+            |result| match result {
+                Ok(path) => ok_charlist(path.as_os_str().as_encoded_bytes()),
+                Err(_) => error_atom(),
+            },
+        )
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        crate::trap::trap_io_cancellable_build(
+            move |_token| fs_ops::cwd_raw().map_err(|error| io_error_to_posix(&error)),
+            |result| match result {
+                Ok(path) => crate::reply::selected_ok_charlist(path.as_os_str().as_encoded_bytes()),
+                Err(_) => crate::reply::selected_error_atom(),
+            },
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------
 // prim_file:write_file/2
 // ---------------------------------------------------------------------------

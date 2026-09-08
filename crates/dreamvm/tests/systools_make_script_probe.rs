@@ -109,10 +109,9 @@ fn preload_bytes(
         .unwrap_or_else(|e| panic!("{label}.beam: parse failed: {e:?}"));
     let module: DreamModule = dreamvm_ir::lower(&repr, &BifTable::new())
         .unwrap_or_else(|e| panic!("{label}.beam: lower failed: {e:?}"));
-    let module = sched
+    sched
         .activate_portable_module(Arc::new(module))
-        .expect("portable test module activates");
-    module
+        .expect("portable test module activates")
 }
 
 fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {

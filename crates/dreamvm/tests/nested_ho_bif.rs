@@ -26,7 +26,7 @@
 //!   {2,20}: 20*6=120 -> [120, 60]
 //!   {3,30}: 30*6=180 -> [180, 120, 60]
 //!
-//! ## OTP verification (OTP 28.3)
+//! ## OTP verification (OTP 29.0.5)
 //!
 //!   erl -noshell -eval \
 //!     "OT=ets:new(o,[ordered_set]),IT=ets:new(i,[ordered_set]),
@@ -42,6 +42,25 @@
 
 use dreamvm::Vm;
 use dreamvm_term::ReprView;
+
+fn list_to_ints(term: &dreamvm_term::Term) -> Vec<i64> {
+    let mut values = Vec::new();
+    let mut current = term;
+    loop {
+        match current.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(head, tail) => {
+                match head.view() {
+                    ReprView::Int(value) => values.push(value),
+                    _ => panic!("expected Int head, got {head:?}"),
+                }
+                current = tail;
+            }
+            other => panic!("expected proper list, got {other:?}"),
+        }
+    }
+    values
+}
 
 #[test]
 fn nested_foldl_inner_outer_both_complete() {
@@ -64,31 +83,32 @@ fn nested_foldl_inner_outer_both_complete() {
     // Expected: [180, 120, 60] as a proper list.
     // ordered_set outer: keys 1,2,3 ascending; each [OutVal*InnerSum | Acc]
     // prepends so final order is [180, 120, 60].
-    fn to_vec(t: &dreamvm_term::Term) -> Vec<i64> {
-        let mut v = Vec::new();
-        let mut cur = t;
-        loop {
-            match cur.view() {
-                ReprView::Nil => break,
-                ReprView::Cons(pair_h, pair_t) => {
-                    let (head, tail) = (pair_h, pair_t);
-                    match head.view() {
-                        ReprView::Int(n) => v.push(n),
-                        _ => panic!("expected Int head, got {head:?}"),
-                    }
-                    cur = tail;
-                }
-                other => panic!("expected proper list, got {other:?}"),
-            }
-        }
-        v
-    }
-
-    let got = to_vec(&result);
+    let got = list_to_ints(&result);
     assert_eq!(
         got,
         vec![180, 120, 60],
         "nested_foldl/0 returned {got:?}; expected [180, 120, 60]. \
          If wrong, the inner ets:foldl is clobbering the outer continuation."
+    );
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn foldr_uses_the_selected_parked_call_fun_continuation() {
+    let mut vm = Vm::new();
+
+    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("otp/lists"))
+        .expect("otp/lists must load");
+    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("nested_ho_bif_test"))
+        .expect("nested_ho_bif_test.beam must load");
+
+    let result = vm
+        .run_scheduled("nested_ho_bif_test", "foldr_receive_park", &[])
+        .expect("foldr_receive_park/0 must complete through the selected scheduler");
+
+    assert_eq!(
+        list_to_ints(&result),
+        vec![10, 20, 30],
+        "ordered_set foldr must visit keys in descending order and resume every callback"
     );
 }

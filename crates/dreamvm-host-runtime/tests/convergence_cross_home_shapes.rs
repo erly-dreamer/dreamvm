@@ -54,7 +54,10 @@ fn booted_vm() -> SchedulerRuntime {
     let bytes = dreamvm_test_fixtures::fixture_bytes("convergence_apply_identity");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse convergence fixture");
     let lowered: DreamModule = lower(&repr, &BifTable::new()).expect("lower convergence fixture");
-    sched.register_module(Arc::new(lowered));
+    let activated = sched
+        .activate_portable_module(Arc::new(lowered))
+        .expect("activate convergence fixture through the canonical module owner");
+    sched.register_module(activated);
     SchedulerRuntime::spawn(sched).expect("scheduler runtime starts")
 }
 

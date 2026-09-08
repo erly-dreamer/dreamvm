@@ -46,6 +46,12 @@ fn list_3_2_1() -> Term {
     )
 }
 
+fn charlist(value: &str) -> Term {
+    value.chars().rev().fold(Term::nil(), |tail, character| {
+        Term::cons(Term::int(i64::from(u32::from(character))), tail)
+    })
+}
+
 // --- maps:iterator/2 (fun comparator, the higher-order form) ---------------
 
 #[test]
@@ -126,5 +132,30 @@ fn hibernate_apply_matches_direct() {
         via_apply, direct,
         "apply(erlang, hibernate, [foo, bar, baz]) must reach \
          try_intercept_hibernate and raise badarg -- NOT fall through to undef"
+    );
+}
+
+#[test]
+fn load_nif_direct_and_dynamic_routes_preserve_their_distinct_contracts() {
+    let direct_badarg = run("direct_load_nif_badarg");
+    assert_eq!(direct_badarg, atom("badarg"));
+
+    let dynamic = run("dynamic_load_nif_bad_lib");
+    let bad_lib = Term::tuple(vec![
+        atom("error"),
+        Term::tuple(vec![
+            atom("bad_lib"),
+            charlist(
+                "load_nif/2 must be explicitly called from the NIF module. \
+                 It cannot be called through apply/3.",
+            ),
+        ]),
+    ]);
+    assert_eq!(dynamic, bad_lib);
+
+    assert_eq!(
+        run("direct_load_nif_missing_class"),
+        Term::tuple(vec![atom("load_failed"), atom("string")]),
+        "a missing direct NIF library must retain OTP's load_failed class",
     );
 }

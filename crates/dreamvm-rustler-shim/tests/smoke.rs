@@ -680,7 +680,8 @@ async fn dirty_scheduler_query_is_false_off_slot_and_true_on_both_workers() {
     ));
 
     let atom_table = std::sync::Arc::new(dreamvm_atom_table::AtomTable::default());
-    let exports = std::sync::Arc::new(dreamvm_bif_erlang::ExportRegistry::new());
+    let exports: std::sync::Arc<dyn dreamvm_bif_traits::ExportLookup> =
+        std::sync::Arc::new(dreamvm_bif_erlang::ExportRegistry::new());
     let mut table = dreamvm_bif_erlang::BifTable::new();
     table.bind_rustler_dirty_vm(
         std::sync::Arc::clone(&atom_table),

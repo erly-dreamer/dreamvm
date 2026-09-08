@@ -47,7 +47,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::DreamModule;
 use dreamvm_sched::{EntryPoint, Scheduler, SpawnOpts};
 
-fn lower_module(sched: &Scheduler, label: &str, bytes: &[u8]) -> DreamModule {
+fn lower_module(_sched: &Scheduler, label: &str, bytes: &[u8]) -> DreamModule {
     let repr = dreamvm_loader::parse_beam(bytes)
         .unwrap_or_else(|e| panic!("{label}.beam: parse failed: {e:?}"));
     dreamvm_ir::lower(&repr, &BifTable::new())

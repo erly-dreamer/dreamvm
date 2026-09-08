@@ -644,7 +644,7 @@ impl DistributionRuntime {
             }
             drained += 1;
         }
-        for _ in drained..limit {
+        while drained < limit {
             let Ok(op) = self.worker_ops_rx.try_recv() else {
                 break;
             };

@@ -11,16 +11,21 @@
 //! `&mut ProcessImpl` contract as the guard and map groups, with no `module`
 //! parameter needed (none of them resolve a label).
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_ir::{Operand, Register};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::ReprView;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::eval_register;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::peek_operand;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::{
     ActiveExecutionModule as DreamModule, InterpError, ProcessImpl, SchedulingPolicy, eval_operand,
-    eval_register, store_register,
+    store_register,
 };
 
 /// Charge `words` heap words to the process's cumulative allocated-word counter
@@ -34,6 +39,7 @@ use crate::{
 /// arity N is N+1 (arity word + N element slots). See `beam_bp.c`
 /// (`get_allocated_words`) for the OTP quantity this feeds.
 #[inline(always)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn charge_alloc_words<P: SchedulingPolicy>(process: &mut ProcessImpl<P>, words: u64) {
     if dreamvm_bif_erlang::trace::any_call_memory_active() {
         process.alloc_words = process.alloc_words.saturating_add(words);
@@ -41,6 +47,7 @@ fn charge_alloc_words<P: SchedulingPolicy>(process: &mut ProcessImpl<P>, words: 
 }
 
 /// put_list {head, tail, dst} -- build a cons cell.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn put_list<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -59,6 +66,7 @@ pub(crate) fn put_list<P: SchedulingPolicy>(
 }
 
 /// put_tuple {dst, elements} -- build a tuple.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn put_tuple<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,

@@ -420,7 +420,7 @@ pub(crate) fn selected_error_atom() -> FileReply {
 /// path (`get_cwd`, `read_link`); the directory-listing verbs go through
 /// [`ok_dir_names`], which is encoding-aware and applies the OTP skip / raw-
 /// binary treatment to undecodable entries.
-fn bytes_to_charlist(bytes: &[u8]) -> Term {
+pub(crate) fn bytes_to_charlist(bytes: &[u8]) -> Term {
     match std::str::from_utf8(bytes) {
         Ok(s) => int_charlist(s.chars().map(|c| c as i64)),
         Err(_) => latin1_charlist(bytes),

@@ -27,6 +27,7 @@ beam = [
     "dep:dreamvm-ir",
     "dep:dreamvm-loader",
     "dep:dreamvm-logging",
+    "dep:dreamvm-messaging",
     "dep:dreamvm-native-code",
     "dep:dreamvm-nif",
     "dep:dreamvm-persistent-term",
@@ -81,10 +82,12 @@ term-heap-kernel-migration = [
     "dreamvm-process/term-heap-kernel-migration",
     "dreamvm-rust-process/term-heap-kernel-migration",
     "dreamvm-interp/term-heap-kernel-migration",
+    "dreamvm-messaging/term-heap-kernel-migration",
     "dreamvm-node-substrate/term-heap-kernel-migration",
     "dreamvm-bif-lists/term-heap-kernel-migration",
     "dreamvm-test-harness/term-heap-kernel-migration",
     "dreamvm-timer/term-heap-kernel-migration",
+    "rustler/term-heap-kernel-migration",
 ]
 # Compile the unsafe-JIT interpreter integration. Inline native continuation is
 # conservatively disabled because the former type-erased scheduler probe could
@@ -101,6 +104,7 @@ erly-app-resource = { workspace = true, optional = true }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-interp = { path = "../dreamvm-interp", optional = true }
 dreamvm-process = { path = "../dreamvm-process" }
+dreamvm-messaging = { path = "../dreamvm-messaging", optional = true }
 # v0.8 D3: the fiber tier (L5 -> L7 downward). The scheduler drives fiber
 # traps through the fiber-aware branch of resume_completed_traps: the ambient
 # per-poll channel (Desire/Resume), the FiberFuture trap, the bootstrap BIF +
@@ -183,6 +187,7 @@ dreamvm-nif = { path = "../dreamvm-nif", optional = true }
 core_affinity = { version = "0.8.3", optional = true }
 
 [dev-dependencies]
+rustler = { path = "../dreamvm-rustler-shim" }
 dreamvm-boot-image = { path = "../dreamvm-boot-image" }
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon" }
@@ -193,10 +198,6 @@ dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = fa
 # dependency back-edge through the default BEAM test facade. Live
 # differentials also use this leaf to prove the resolved oracle is C BEAM.
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
-# v0.8 C2: the in-scheduler gen_call specialist proof (tests/gen_call_specialist.rs)
-# drives the messaging vocabulary (classify + ReplyTo wire) over the real A5
-# AwaitMailbox seam on a real Scheduler. Dev-dep only (layer-exempt).
-dreamvm-messaging = { path = "../dreamvm-messaging" }
 serde = { workspace = true }
 toml = { workspace = true }
 zip = { workspace = true }

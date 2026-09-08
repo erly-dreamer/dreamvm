@@ -11,7 +11,7 @@
 //! the complete candidate, moving `curr` to `old` when necessary. A failed hook
 //! drops only the candidate. Staging is rejected if a candidate is pending or
 //! both callable slots are occupied; an old generation left by deletion does
-//! not block the empty current slot. [`CodeServer::load_module`] keeps the
+//! not block the empty current slot. `CodeServer::load_module` keeps the
 //! older immediate stage-and-commit behavior for callers without a hook
 //! transaction.
 //!
@@ -2153,6 +2153,13 @@ impl ModuleNifLoadAttempt {
     pub fn load_callback(&self) -> Option<crate::nif_interception::ModuleNifLoadCallback> {
         self.interception.load
     }
+
+    /// Optional source-free Rustler load callback for selected execution.
+    pub fn selected_load_callback(
+        &self,
+    ) -> Option<crate::nif_interception::SelectedModuleNifLoadCallback> {
+        crate::nif_interception::selected_module_load_callback(self.interception)
+    }
 }
 
 impl std::fmt::Debug for ModuleNifLoadAttempt {
@@ -3608,10 +3615,23 @@ impl CodeServer {
     /// that identity. Raw module owners do not enter this authority seam.
     #[doc(hidden)]
     pub fn admit_local_fun(&self, closure: &FunClosure) -> CallableGenerationAdmission {
-        let Some(entry) = self.modules.get(closure.module.atom()) else {
+        self.admit_local_fun_identity(closure.module.atom(), closure.new_uniq.as_deref())
+    }
+
+    /// Resolve and admit one rootless local-fun identity.
+    ///
+    /// Selected execution projects these two scalar fields from its resident
+    /// fun descriptor without constructing the legacy owning fun value. The
+    /// generation law is identical to [`Self::admit_local_fun`].
+    #[doc(hidden)]
+    pub fn admit_local_fun_identity(
+        &self,
+        module: &Atom,
+        digest: Option<&[u8; 16]>,
+    ) -> CallableGenerationAdmission {
+        let Some(entry) = self.modules.get(module) else {
             return CallableGenerationAdmission::NoModule;
         };
-        let digest = closure.new_uniq.as_deref();
         if let Some(record) = entry.callable.as_ref()
             && record.module.module().owns_local_fun(digest)
         {
@@ -3678,6 +3698,23 @@ impl CodeServer {
     /// Default execution uses the same current, old, pending, callable, and
     /// direct-owner lifecycle as the selected RegionSet runtime. Only the
     /// activation-time literal representation differs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StageModuleError::CodeServerClosed`] after shutdown;
+    /// [`StageModuleError::ModuleNameMismatch`] when the portable module and
+    /// loader metadata disagree; [`StageModuleError::StickyDirectory`] for a
+    /// loaded sticky module; [`StageModuleError::PendingCandidate`] when the
+    /// module already has a staged candidate; [`StageModuleError::NifLoadInFlight`]
+    /// while native initialization is running; or
+    /// [`StageModuleError::PublicationInFlight`] while generation publication
+    /// is unfinished. It returns [`StageModuleError::NotPurged`] when both
+    /// callable generations are occupied or the old generation is retiring;
+    /// [`StageModuleError::GenerationExhausted`] when the candidate-generation
+    /// clock is exhausted; [`StageModuleError::ActivationStorage`] when
+    /// reservation, atom, or activation storage cannot be allocated; and
+    /// [`StageModuleError::ActivationImage`] when the portable literal image
+    /// cannot be activated.
     #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
     pub fn stage_module(
         &mut self,
@@ -4684,7 +4721,7 @@ impl CodeServer {
         &self.observed_nif_interceptions
     }
 
-    /// Whether a [`CodeServer::load_module`] of `name` would succeed without a
+    /// Whether a `CodeServer::load_module` of `name` would succeed without a
     /// preceding purge or pending-candidate finalization.
     ///
     /// This is the purge-state probe the cluster-reload coordinator needs at

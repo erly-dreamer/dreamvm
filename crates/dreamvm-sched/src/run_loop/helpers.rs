@@ -17,6 +17,7 @@ use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 /// resident.
 ///
 /// OTP: `trace_proc(p, ..., am_exit, reason)` in `erl_process.c:14216`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(super) fn maybe_emit_exit_trace(
     kernel: &mut crate::process_kernel::ProcessKernel,
     pid: &DreamPid,
@@ -61,6 +62,7 @@ pub(super) fn maybe_emit_exit_trace(
 /// separate exit slot, so `running` is the governing flag whenever set).
 ///
 /// OTP: `trace_sched` / `trace_sched_session` in `erl_trace.c:703`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(super) fn sched_trace_hook(
     residents: &mut dreamvm_process::ResidentOps<'_>,
     pid: &DreamPid,
@@ -711,6 +713,7 @@ pub(super) fn apply_nodeup_to_subscribers(
 // Keeping the observer-notification axis explicit is clearer than hiding it in
 // a tuple merely to shorten this internal compatibility signature.
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(super) fn apply_nodedown_to_kernel(
     node: &erly_symbols::NodeName,
     cause: dreamvm_resources::DistInboxNodeDownCause,

@@ -395,7 +395,7 @@ fn cross_home_gen_call_routes_monitor_and_cleanup_before_send_visibility() {
     assert!(!take.contains("rare_mut()"));
 
     let table = read(root.join("crates/dreamvm-process/src/table.rs"));
-    let monitor = rust_item(&table, "pub fn prepare_process_monitor(");
+    let monitor = rust_item(&table, "pub fn prepare_process_monitor_with_name(");
     let demonitor = rust_item(&table, "pub fn prepare_process_demonitor(");
     assert!(monitor.contains("Signal::Monitor"));
     assert!(monitor.contains("PreparedResidentSignalBatch::try_identity"));
@@ -674,4 +674,57 @@ fn fiber_multi_call_preserves_scatter_order_and_exact_gather_ownership() {
     assert!(ingress.contains("PendingResidentFiberMultiCall::new"));
     assert!(!ingress.contains("MailboxAwaitState"));
     assert!(!ingress.contains("OffHeapTerm"));
+}
+
+#[test]
+fn selected_fiber_resume_excludes_the_legacy_mailbox_accumulator() {
+    let root = workspace_root();
+    let process = read(root.join("crates/dreamvm-process/src/process.rs"));
+    let park = rust_item(&process, "pub enum FiberPark");
+    let multi_call = position(park, "MultiCall {");
+    let cfg = park[..multi_call]
+        .rfind("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
+        .expect("the legacy parked multi-call accumulator is default-only");
+    assert!(multi_call - cfg < 96);
+
+    let drain = read(root.join("crates/dreamvm-sched/src/run_loop/drain.rs"));
+    for declaration in [
+        "fn wire_out_gen_call(",
+        "fn cleanup_fiber_gen_call_monitor(",
+        "fn install_fiber_ref_await(",
+        "fn resolve_fiber_dest(",
+        "fn unwrap_ok_reply(",
+        "fn gen_call_reply_outcome(",
+        "fn is_gen_call_down(",
+        "fn split_gen_call_match(",
+        "fn build_multi_call_done(",
+    ] {
+        let declaration_at = position(&drain, declaration);
+        let cfg_at = drain[..declaration_at]
+            .rfind("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
+            .unwrap_or_else(|| panic!("legacy helper lacks default-only cfg: {declaration}"));
+        assert!(
+            declaration_at - cfg_at < 160,
+            "stale cfg before legacy helper: {declaration}"
+        );
+    }
+
+    let wake = rust_item(&drain, "fn resolve_fiber_wake(");
+    assert!(wake.contains("OwnedTerm::portable_atom(erly_symbols::Atom::known(\"noproc\"))"));
+    let selected_multi_call = wake.find("FiberPark::MultiCall {");
+    if let Some(selected_multi_call) = selected_multi_call {
+        let cfg = wake[..selected_multi_call]
+            .rfind("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
+            .expect("the legacy multi-call wake arm is default-only");
+        assert!(selected_multi_call - cfg < 96);
+    }
+
+    let terminal = rust_item(&drain, "fn take_pending_trap_for_terminal(");
+    assert!(terminal.trim_end().ends_with("true\n    }"));
+
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+    let receive = rust_item(&kernel, "pub(crate) fn drive_selected_fiber_receive(");
+    assert!(receive.contains("cleanup_selected_fiber_gen_call_monitor"));
+    assert!(receive.contains("PendingResidentFiberReceivePurpose::MultiCall"));
+    assert!(receive.contains("PendingResidentFiberReceive::Ready"));
 }

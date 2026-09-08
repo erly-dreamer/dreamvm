@@ -219,6 +219,9 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     ///
     /// `apply` is always an in-process, non-suspending re-entry: the fun runs
     /// on the calling process and its reduction budget.
+    /// Selected execution-word builds do not expose an inline-import host and
+    /// this compatibility method fails closed instead of entering BEAM code
+    /// through an owning [`Term`] boundary.
     ///
     /// The result is the raw `Term`. The typed `apply` that decodes the result
     /// belongs in a higher layer alongside the codec this crate does not depend
@@ -234,11 +237,10 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
         {
             self.proc.apply_fun(fun_term, args, Some(&mut *self.ctx))
         }
-
         #[cfg(feature = "term-heap-kernel-migration")]
         {
-            self.proc
-                .apply_inline_fun(fun_term, args, Some(&mut *self.ctx))
+            let _ = (fun_term, args);
+            Err(Exception::system_limit_no_interner())
         }
     }
 

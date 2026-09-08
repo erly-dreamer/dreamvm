@@ -597,83 +597,6 @@ impl Scheduler {
         self.advance_autoload_coordinator_admission();
     }
 
-    fn validate_autoload_candidate(
-        &self,
-        module: &Arc<dreamvm_ir::DreamModule>,
-    ) -> Result<(), String> {
-        let module_name = module.module_name().as_str();
-        let missing = self
-            .env
-            .native_imports
-            .validate_module_reload(module_name, |_, function, arity| {
-                if module
-                    .metadata
-                    .exports
-                    .iter()
-                    .any(|(export, export_arity)| {
-                        module
-                            .atom(*export)
-                            .expect("an export belongs to its module atom image")
-                            .as_str()
-                            == function
-                            && *export_arity == arity
-                    })
-                {
-                    dreamvm_nif::imports::ImportTargetStatus::Ok
-                } else {
-                    dreamvm_nif::imports::ImportTargetStatus::MissingExport
-                }
-            })
-            .map_err(|error| error.to_string())?;
-        if !missing.is_empty() {
-            let targets = missing
-                .iter()
-                .map(|registration| {
-                    format!(
-                        "{}:{}/{}",
-                        registration.module, registration.function, registration.arity
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            tracing::warn!(
-                module = module_name,
-                targets,
-                "loaded module breaks native imports"
-            );
-        }
-        Ok(())
-    }
-
-    fn check_autoload_candidate(
-        &self,
-        module: &Arc<dreamvm_ir::DreamModule>,
-    ) -> Result<(), String> {
-        self.env
-            .native_imports
-            .check_module_reload(module.module_name().as_str(), |_, function, arity| {
-                if module
-                    .metadata
-                    .exports
-                    .iter()
-                    .any(|(export, export_arity)| {
-                        module
-                            .atom(*export)
-                            .expect("an export belongs to its module atom image")
-                            .as_str()
-                            == function
-                            && *export_arity == arity
-                    })
-                {
-                    dreamvm_nif::imports::ImportTargetStatus::Ok
-                } else {
-                    dreamvm_nif::imports::ImportTargetStatus::MissingExport
-                }
-            })
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    }
-
     fn finish_autoload_flight(
         &mut self,
         module: &AtomIndex,
@@ -1237,9 +1160,10 @@ mod tests {
         assert!(!registry.is_etf_export_entry_active(&staged_module, &staged_function, 0));
 
         let unrelated = prepared_fixture(&scheduler, "factorial").candidate;
-        let unrelated = Arc::try_unwrap(unrelated)
-            .ok()
-            .expect("the unrelated fixture has one portable owner");
+        let unrelated = match Arc::try_unwrap(unrelated) {
+            Ok(unrelated) => unrelated,
+            Err(_) => panic!("the unrelated fixture has one portable owner"),
+        };
         scheduler
             .activate_portable_module(Arc::new(unrelated))
             .expect("the unrelated fixture publishes atomically");
@@ -1350,9 +1274,10 @@ mod tests {
             .atom_table
             .intern(wrapper.module_name().as_str())
             .expect("wrapper module atom belongs to the scheduler VM");
-        let wrapper = Arc::try_unwrap(wrapper)
-            .ok()
-            .expect("the wrapper fixture has one portable owner");
+        let wrapper = match Arc::try_unwrap(wrapper) {
+            Ok(wrapper) => wrapper,
+            Err(_) => panic!("the wrapper fixture has one portable owner"),
+        };
         let wrapper = scheduler.activate_test_module_unpublished(wrapper);
         scheduler.register_module(wrapper);
 

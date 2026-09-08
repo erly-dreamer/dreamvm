@@ -428,6 +428,48 @@ fn raw_introspection_requests_and_code_checks_are_default_only() {
 }
 
 #[test]
+fn legacy_introspection_builders_and_reply_cell_are_default_only() {
+    let routing = include_str!("../src/routing.rs");
+    assert!(!routing.contains(
+        "Channel, CrossSchedSignal, IntrospectItems, IntrospectReply, MigrationOverride"
+    ));
+    let reply_export = routing
+        .find("pub use dreamvm_resources::cross_sched::IntrospectReply;")
+        .expect("the default scheduler facade retains its legacy reply cell");
+    let reply_cfg = routing[..reply_export]
+        .rfind("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
+        .expect("the legacy reply-cell export is default-only");
+    assert!(reply_export - reply_cfg < 96);
+
+    let drain = include_str!("../src/run_loop/drain.rs");
+    for declaration in [
+        "fn frameless_introspect_reply(",
+        "fn resolve_owner_layer6_keylist(",
+        "fn resolve_owner_layer6_single(",
+    ] {
+        let declaration_at = drain
+            .find(declaration)
+            .unwrap_or_else(|| panic!("missing legacy helper: {declaration}"));
+        let cfg_at = drain[..declaration_at]
+            .rfind("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
+            .unwrap_or_else(|| panic!("legacy helper lacks default-only cfg: {declaration}"));
+        assert!(
+            declaration_at - cfg_at < 128,
+            "stale cfg before {declaration}"
+        );
+    }
+
+    let selected_reply = declaration_body(
+        drain,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    fn route_introspect_reply_back(",
+    );
+    assert!(selected_reply.contains("result: dreamvm_term::OwnedTerm"));
+    assert!(selected_reply.contains("residents.target_is_home_local(requester)"));
+    assert!(!selected_reply.contains("OffHeapTerm"));
+    assert!(!selected_reply.contains("Term::"));
+}
+
+#[test]
 fn selected_purge_uses_canonical_internal_cpc_and_resume_completion() {
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
     let selected = declaration_body(
