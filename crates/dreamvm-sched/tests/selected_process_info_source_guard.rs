@@ -238,11 +238,15 @@ fn taskless_and_parked_success_settle_after_the_consuming_restore_attempt() {
                 "Ok(Some((reply, source))) => Some(SelectedIntrospectCompletion::new(reply, source))",
             )
             .unwrap_or_else(|| panic!("{declaration} preserves reply and source together"));
+        let owner_at = body
+            .find("self.with_resident_owner(|owner|")
+            .unwrap_or_else(|| panic!("{declaration} enters the exact resident owner scope"));
         let settle_at = body
-            .find("commit_selected_introspect_completion(self, completion)")
+            .find("commit_selected_introspect_completion(owner, completion)")
             .unwrap_or_else(|| panic!("{declaration} settles every successful completion"));
         assert!(restore_at < completion_at);
-        assert!(completion_at < successful_at && successful_at < settle_at);
+        assert!(completion_at < successful_at && successful_at < owner_at);
+        assert!(owner_at < settle_at);
         assert!(
             !body.contains("lease.restore_origin()?"),
             "{declaration} must not abandon a successful completion on restore failure"
@@ -291,7 +295,9 @@ fn stable_ingress_stops_after_the_committed_request_front() {
     }
     let compact = drain.split_whitespace().collect::<String>();
     assert!(compact.contains("installed.publish(resident.process_mut());transaction.commit();"));
-    assert!(compact.contains("installed.publish(process);transaction.commit();"));
+    assert!(compact.contains(
+        "prepare_scheduler_resident_inbox_postcommit(postcommit,).publish();transaction.commit();"
+    ));
 }
 
 #[test]

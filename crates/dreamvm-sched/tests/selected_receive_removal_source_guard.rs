@@ -377,7 +377,7 @@ fn gen_call_reply_selection_precedes_trace_and_exact_removal() {
     assert!(receive.contains("cleanup_selected_fiber_gen_call_monitor"));
 
     let cleanup = rust_item(&kernel, "fn cleanup_selected_fiber_gen_call_monitor(");
-    assert!(cleanup.contains("ResidentCallbackContext::demonitor"));
+    assert!(cleanup.contains("ResidentCallbackContext::commit_selected_process_demonitor"));
     assert!(cleanup.contains("commit_prepared_resident_signal_delivery"));
     assert!(cleanup.contains("take_selected_process_monitor_origin"));
 }

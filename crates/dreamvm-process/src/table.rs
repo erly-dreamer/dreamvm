@@ -3438,6 +3438,12 @@ macro_rules! selected_owned_reason_role {
 
         #[cfg(feature = "term-heap-kernel-migration")]
         impl $name {
+            /// Seal one already-detached source as this exact reason role.
+            #[doc(hidden)]
+            pub fn from_owned(reason: OwnedTerm) -> Self {
+                Self(reason)
+            }
+
             /// Consume this exact role into its destination-owned carrier.
             #[doc(hidden)]
             pub fn into_owned(self) -> OwnedTerm {
@@ -20479,6 +20485,49 @@ mod selected_tests {
             Arc::new(PendingWorkDefaultsStore::new()),
             crate::ProcessLimit::new(64).expect("the fixture process limit is valid"),
         )
+    }
+
+    #[test]
+    fn selected_resident_close_retries_before_directory_retirement() {
+        let mut state = process_state();
+        let directory = state.pid_directory_handle();
+        let mut reservation = directory
+            .reserve_fresh()
+            .expect("the fixture reserves one private process identity");
+        let pid = reservation.pid().clone();
+        let generation = reservation
+            .prepare_publication(None, PublicationPhase::Active)
+            .expect("the fixture prepares one active directory generation");
+        reservation.publish();
+
+        for refusal in ["first refusal", "second refusal"] {
+            let result = state.prepare_selected_resident_close(
+                &pid,
+                generation,
+                false,
+                |_, _| -> Result<((), Vec<CompletionSender>), &'static str> { Err(refusal) },
+            );
+            let Err(observed) = result else {
+                panic!("the injected preparation must refuse");
+            };
+            assert_eq!(observed, refusal);
+            assert_eq!(
+                directory.directory_generation(&pid),
+                Some(generation),
+                "a preparation refusal conserves the same live generation"
+            );
+        }
+
+        let (mut close, marker) = state
+            .prepare_selected_resident_close(&pid, generation, false, |_, _| -> Result<_, ()> {
+                Ok((37_u8, Vec::<CompletionSender>::new()))
+            })
+            .expect("the admitted retry prepares the exact close");
+        assert_eq!(marker, 37);
+        let claim = close.take_directory_claim();
+        assert!(claim.matches(&directory, &pid, generation));
+        assert!(claim.finish(), "the exact generation retires once");
+        assert_eq!(directory.directory_generation(&pid), None);
     }
 
     #[test]

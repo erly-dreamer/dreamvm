@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-09-08T00:28:39Z"
-git_commit       = "f19fd1b2e533e4e68867cb9fb5e0621de5545721"
+generated_at     = "2026-09-08T06:39:06Z"
+git_commit       = "cae7eb02bda934b46e8390a528aa8b3db723374e"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -273,6 +273,7 @@ password_fairness_probe = "d735c548709eeed6b9f00a51cc4406daec7cf0316288e22ffb5fa
 pending_spawn_suspend = "dd5a7702f3024fb8265d456a1fdd1cee33095365ed4317352c3114e3bddf5b9e"
 phx_channel_stress = "5b4471f8210de2677787c1c65738047be253643c96ff0160900ad0f436b00d19"
 ping_pong_bench = "fb52bd404e6c49981dc492cbf0f25d6e6202303df8ede2c2f962d25b6bad9cd8"
+portable_hash_sites = "2232afbaef0b15946fae7e3522c9f185654267a1677799ede355690685b329eb"
 proc_info_self_my_info = "1c37b576a37e67d5554721c9bde5e82e630307530245e1d3f5f7ce229e993087"
 proc_lib_adv_driver = "abdd5359926e82a8882453e3b7af93ab57e036e783ddd86d5db8bc379fb7d29c"
 proc_lib_ext_driver = "35f9552b54109b2ab61101141e8581463f2f077bab2b4b71c746577f76126ab3"

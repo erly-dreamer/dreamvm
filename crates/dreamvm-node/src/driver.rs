@@ -3989,7 +3989,7 @@ mod tests {
             .expect("activate test distribution identity");
     }
 
-    fn lower_monitor_failure_probe(bytes: &[u8], scheduler: &Scheduler) -> dreamvm_ir::DreamModule {
+    fn lower_monitor_failure_probe(bytes: &[u8]) -> dreamvm_ir::DreamModule {
         use dreamvm_ir::lower;
 
         let repr = dreamvm_loader::parse_beam(bytes).expect("parse monitor probe");
@@ -4017,7 +4017,7 @@ mod tests {
         dreamvm_bif_erlang::lifecycle::seed_node_alive(&scheduler.vm_registries(), true);
         dreamvm_bif_erlang::lifecycle::seed_dynamic_node_name(&scheduler.vm_registries(), true);
         activate_test_identity(&scheduler, local_node, 0);
-        let module = lower_monitor_failure_probe(bytes, &scheduler);
+        let module = lower_monitor_failure_probe(bytes);
         let parent = scheduler.test_admit_resident(SpawnOpts::default());
         let run = scheduler.atom_table().intern("run").expect("run atom");
         let watcher = scheduler.spawn(

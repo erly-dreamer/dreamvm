@@ -643,7 +643,8 @@ impl OwnedTermBoundedVisitor for SelectedEtfChunkVisitor {
                 is_exported,
                 field_count,
             } => self.begin_native_record(module, name, is_exported, field_count),
-            OwnedTermBoundedVisitEvent::NativeRecordField(field) => self.atom(field),
+            OwnedTermBoundedVisitEvent::NativeRecordField { atom, .. } => self.atom(atom),
+            OwnedTermBoundedVisitEvent::NativeRecordValue { .. } => Ok(()),
             OwnedTermBoundedVisitEvent::End => self.end_frame(),
         }
     }

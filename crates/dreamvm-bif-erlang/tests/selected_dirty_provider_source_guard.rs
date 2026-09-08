@@ -1,3 +1,10 @@
+//! Source guard for selected Rustler dirty-provider containment.
+//!
+//! The selected term-heap kernel excludes the legacy dirty registration and
+//! execution authority while retaining the process query and effect traits
+//! used by runtime assembly. The BIF macro must also reject dirty declarations
+//! at compile time in the selected configuration.
+
 fn assert_selected_hidden(source: &str, declaration: &str) {
     let selector = "#[cfg(not(feature = \"term-heap-kernel-migration\"))]";
     let offset = source

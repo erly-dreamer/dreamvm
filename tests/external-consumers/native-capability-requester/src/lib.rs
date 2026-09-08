@@ -35,6 +35,7 @@ pub fn config() -> VmConfig {
 pub fn classify_call_error(error: &CallError) -> &'static str {
     match error {
         CallError::VmStopped => "vm_stopped",
+        CallError::CodecUnavailable => "codec_unavailable",
         CallError::Timeout => "timeout",
         CallError::ServerDown(_) => "server_down",
         CallError::Decode(_) => "decode",

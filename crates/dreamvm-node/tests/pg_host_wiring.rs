@@ -10,6 +10,7 @@
 //!    resident process, which the host registered the name to -- whose mail the
 //!    scheduler feeds into `PgHost::handle_peer_message`. We observe the remote
 //!    member appear in the host's `get_members` overlay.
+//!
 //! No mocking: a real supervised `erly-pg-host-core` registry runs behind the
 //! handle. The two-node convergence test proves the outbound registered-name
 //! queue over real distribution.

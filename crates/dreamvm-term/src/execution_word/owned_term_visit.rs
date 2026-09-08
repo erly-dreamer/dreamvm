@@ -215,8 +215,19 @@ pub enum OwnedTermBoundedVisitEvent {
         /// Exact definition-order field count.
         field_count: usize,
     },
-    /// One definition-order native-record field name.
-    NativeRecordField(Atom),
+    /// One definition-order native-record field name and its runtime table
+    /// index.
+    NativeRecordField {
+        /// Canonical field identity.
+        atom: Atom,
+        /// Process-wide atom-table index that fixes OTP's value order.
+        atom_table_index: u32,
+    },
+    /// Announce the atom-table index of the next native-record value.
+    NativeRecordValue {
+        /// Process-wide atom-table index of the selected field.
+        atom_table_index: u32,
+    },
     /// End the most recently begun compound container.
     End,
 }
@@ -519,6 +530,15 @@ enum BoundedVisitWork {
         next: usize,
         count: usize,
     },
+    NativeRecordValues {
+        owner: SharedFragmentRoot,
+        resolved: ResolvedFragmentRoot,
+        remaining: usize,
+        scan: usize,
+        count: usize,
+        after: Option<u32>,
+        best: Option<(u32, usize)>,
+    },
     EndBigInt,
     EndBinary,
     End,
@@ -536,6 +556,7 @@ pub struct OwnedTermVisitCursor {
     work: Vec<BoundedVisitWork>,
     deferred_magic: Option<Vec<DeferredMagicReferenceSave>>,
     observe_only: bool,
+    native_record_atom_index_order: bool,
     started: bool,
     terminal: bool,
 }
@@ -794,6 +815,7 @@ impl OwnedTermVisitCursor {
             work: Vec::new(),
             deferred_magic: None,
             observe_only: false,
+            native_record_atom_index_order: false,
             started: false,
             terminal: false,
         }
@@ -807,6 +829,7 @@ impl OwnedTermVisitCursor {
             work: Vec::new(),
             deferred_magic: Some(Vec::new()),
             observe_only: false,
+            native_record_atom_index_order: false,
             started: false,
             terminal: false,
         }
@@ -826,6 +849,26 @@ impl OwnedTermVisitCursor {
             work: Vec::new(),
             deferred_magic: None,
             observe_only: true,
+            native_record_atom_index_order: false,
+            started: false,
+            terminal: false,
+        }
+    }
+
+    /// Retain one source for portable hashing in OTP native-record value
+    /// order.
+    ///
+    /// Ordinary serialization cursors keep definition-order children. This
+    /// purpose cursor emits native-record value announcements and children in
+    /// ascending atom-table-index order without buffering source terms.
+    #[must_use]
+    pub(crate) fn new_for_portable_hash(source: OwnedTerm) -> Self {
+        Self {
+            source,
+            work: Vec::new(),
+            deferred_magic: None,
+            observe_only: false,
+            native_record_atom_index_order: true,
             started: false,
             terminal: false,
         }
@@ -1283,7 +1326,8 @@ impl OwnedTermVisitCursor {
                                 }
                             };
                             let count = record.field_count();
-                            let additional = 1 + usize::from(count != 0) * 2;
+                            let additional = 1 + usize::from(count != 0)
+                                * (1 + usize::from(self.native_record_atom_index_order));
                             require_slots!(
                                 self.work.len() + additional,
                                 BoundedVisitWork::Node(PortableNode::Fragment {
@@ -1294,12 +1338,24 @@ impl OwnedTermVisitCursor {
                             );
                             self.work.push(BoundedVisitWork::End);
                             if count != 0 {
-                                self.work.push(BoundedVisitWork::FragmentChildren {
-                                    owner: owner.clone(),
-                                    resolved,
-                                    next: 0,
-                                    count,
-                                });
+                                if self.native_record_atom_index_order {
+                                    self.work.push(BoundedVisitWork::NativeRecordValues {
+                                        owner: owner.clone(),
+                                        resolved,
+                                        remaining: count,
+                                        scan: 0,
+                                        count,
+                                        after: None,
+                                        best: None,
+                                    });
+                                } else {
+                                    self.work.push(BoundedVisitWork::FragmentChildren {
+                                        owner: owner.clone(),
+                                        resolved,
+                                        next: 0,
+                                        count,
+                                    });
+                                }
                                 self.work.push(BoundedVisitWork::NativeRecordFields {
                                     owner: owner.clone(),
                                     resolved,
@@ -1645,7 +1701,7 @@ impl OwnedTermVisitCursor {
                         .native_record_projection(resolved)
                         .ok()
                         .and_then(|record| record.field_name(next))
-                        .map(|atom| atom.atom().clone());
+                        .map(|atom| (atom.atom().clone(), atom.index()));
                     let Some(field) = field else {
                         fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
                     };
@@ -1658,7 +1714,93 @@ impl OwnedTermVisitCursor {
                         });
                     }
                     emit!(
-                        OwnedTermBoundedVisitEvent::NativeRecordField(field),
+                        OwnedTermBoundedVisitEvent::NativeRecordField {
+                            atom: field.0,
+                            atom_table_index: field.1,
+                        },
+                        work_charged
+                    );
+                }
+                BoundedVisitWork::NativeRecordValues {
+                    owner,
+                    resolved,
+                    remaining,
+                    scan,
+                    count,
+                    after,
+                    mut best,
+                } => {
+                    if remaining == 0 || scan > count {
+                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                    }
+                    let (backing, _) = match owner.projection() {
+                        Ok(value) => value,
+                        Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                    };
+                    let record = match backing.native_record_projection(resolved) {
+                        Ok(record) if record.field_count() == count => record,
+                        _ => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                    };
+                    if scan < count {
+                        let Some(field) = record.field_name(scan) else {
+                            fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                        };
+                        let index = field.index();
+                        if after.is_none_or(|after| index > after)
+                            && best.is_none_or(|(best, _)| index < best)
+                        {
+                            best = Some((index, scan));
+                        }
+                        self.work.push(BoundedVisitWork::NativeRecordValues {
+                            owner,
+                            resolved,
+                            remaining,
+                            scan: scan + 1,
+                            count,
+                            after,
+                            best,
+                        });
+                        work_charged += 1;
+                        continue;
+                    }
+                    let Some((atom_table_index, field)) = best else {
+                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                    };
+                    let additional = 1 + usize::from(remaining > 1);
+                    require_slots!(
+                        self.work.len() + additional,
+                        BoundedVisitWork::NativeRecordValues {
+                            owner: owner.clone(),
+                            resolved,
+                            remaining,
+                            scan,
+                            count,
+                            after,
+                            best: Some((atom_table_index, field)),
+                        },
+                        work_charged
+                    );
+                    let Some(word) = record.values.get(field).copied() else {
+                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                    };
+                    let node = match node_from_word::<()>(&owner, backing, word) {
+                        Ok(node) => node,
+                        Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
+                    };
+                    if remaining > 1 {
+                        self.work.push(BoundedVisitWork::NativeRecordValues {
+                            owner,
+                            resolved,
+                            remaining: remaining - 1,
+                            scan: 0,
+                            count,
+                            after: Some(atom_table_index),
+                            best: None,
+                        });
+                    }
+                    self.work.push(BoundedVisitWork::Node(node));
+                    emit!(
+                        OwnedTermBoundedVisitEvent::NativeRecordValue { atom_table_index },
                         work_charged
                     );
                 }

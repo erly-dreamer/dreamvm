@@ -275,7 +275,8 @@ impl OwnedTermBoundedVisitor for PersistentTermWordMeter {
             | OwnedTermBoundedVisitEvent::EndBigInt
             | OwnedTermBoundedVisitEvent::BinaryChunk { .. }
             | OwnedTermBoundedVisitEvent::EndBinary
-            | OwnedTermBoundedVisitEvent::NativeRecordField(_)
+            | OwnedTermBoundedVisitEvent::NativeRecordField { .. }
+            | OwnedTermBoundedVisitEvent::NativeRecordValue { .. }
             | OwnedTermBoundedVisitEvent::End => {}
             OwnedTermBoundedVisitEvent::Float(_) => self.add(3)?,
             OwnedTermBoundedVisitEvent::BeginBigInt { limb_count, .. } => {

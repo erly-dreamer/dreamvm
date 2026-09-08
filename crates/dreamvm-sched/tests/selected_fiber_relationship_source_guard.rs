@@ -190,12 +190,54 @@ fn demonitor_prepares_teardown_before_removing_the_origin() {
     let demonitor = &settle[position(settle, "Pending::Demonitor")..];
     let remote_prepare = position(demonitor, "prepare_selected_dist_demonitor(");
     let remote_commit = position(demonitor, "commit_selected_dist_demonitor(admission)");
-    let origin_remove = position(demonitor, "ResidentCallbackContext::demonitor(");
+    let origin_remove = position(
+        demonitor,
+        "ResidentCallbackContext::commit_selected_process_demonitor(",
+    );
     assert!(remote_prepare < remote_commit && remote_commit < origin_remove);
     assert!(demonitor.contains("prepare_process_demonitor("));
     assert!(demonitor.contains("commit_prepared_resident_signal_delivery("));
     assert!(demonitor.contains("FiberDeliver::Demonitored(active)"));
     assert!(!settle.contains("apply_process_demonitor("));
+
+    let terminal = rust_item(&kernel, "fn commit_selected_process_demonitor(");
+    assert!(terminal.contains("remove_incoming_monitor(monitor_ref)"));
+    assert!(terminal.contains("commit_selected_process_demonitor_origin(monitor_ref, flush)"));
+    assert!(terminal.contains("retire_selected_monitor_tag(observer, monitor_ref)"));
+    assert!(
+        position(terminal, "remove_incoming_monitor(monitor_ref)")
+            < position(
+                terminal,
+                "commit_selected_process_demonitor_origin(monitor_ref, flush)",
+            )
+    );
+    for forbidden in ["Term", "ExecutionWord", "ProcessHome"] {
+        assert!(
+            !terminal.contains(forbidden),
+            "selected demonitor terminal exposes forbidden authority: {forbidden}"
+        );
+    }
+
+    let process = read(root.join("crates/dreamvm-process/src/process.rs"));
+    let origin = rust_item(&process, "pub fn commit_selected_process_demonitor_origin(");
+    for required in [
+        "monitors_out.remove(monitor_ref)",
+        "priority_monitors_out.remove(monitor_ref)",
+        "alias_monitors_out.remove(monitor_ref)",
+        "remove_delivered_monitor_down(monitor_ref)",
+        "flush_down_signal(monitor_ref)",
+    ] {
+        assert!(
+            origin.contains(required),
+            "missing origin cleanup: {required}"
+        );
+    }
+    for forbidden in ["Term", "ExecutionWord", "ProcessHome"] {
+        assert!(
+            !origin.contains(forbidden),
+            "selected origin cleanup exposes forbidden authority: {forbidden}"
+        );
+    }
 }
 
 #[test]

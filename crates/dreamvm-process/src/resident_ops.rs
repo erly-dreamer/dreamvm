@@ -2014,6 +2014,29 @@ trait CurrentProcessHeapBackend {
         dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
         dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
     >;
+    fn start_portable_hash_session(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+        algorithm: dreamvm_term::RegionSetPortableHashAlgorithm,
+    ) -> Result<
+        dreamvm_term::RegionSetPortableHashSession,
+        dreamvm_term::RegionSetPortableHashRejection,
+    >;
+    fn refresh_portable_hash_session_after_collection(
+        &mut self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_term::RegionSetPortableHashSession,
+    ) -> Result<usize, dreamvm_term::RegionSetPortableHashRejection>;
+    fn advance_portable_hash_session(
+        &mut self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_term::RegionSetPortableHashSession,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::RegionSetPortableHashProgress,
+        dreamvm_term::RegionSetPortableHashRejection,
+    >;
     #[allow(clippy::too_many_arguments)]
     fn start_or_resume_map_update_semantic_pair(
         &mut self,
@@ -2484,6 +2507,38 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
             capability,
             work_budget,
         )
+    }
+
+    fn start_portable_hash_session(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+        algorithm: dreamvm_term::RegionSetPortableHashAlgorithm,
+    ) -> Result<
+        dreamvm_term::RegionSetPortableHashSession,
+        dreamvm_term::RegionSetPortableHashRejection,
+    > {
+        self.start_portable_hash_session(lease, source, algorithm)
+    }
+
+    fn refresh_portable_hash_session_after_collection(
+        &mut self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_term::RegionSetPortableHashSession,
+    ) -> Result<usize, dreamvm_term::RegionSetPortableHashRejection> {
+        self.refresh_portable_hash_session_after_collection(lease, session)
+    }
+
+    fn advance_portable_hash_session(
+        &mut self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_term::RegionSetPortableHashSession,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::RegionSetPortableHashProgress,
+        dreamvm_term::RegionSetPortableHashRejection,
+    > {
+        self.advance_portable_hash_session(lease, session, work_budget)
     }
 
     fn start_or_resume_map_update_semantic_pair(
@@ -3342,6 +3397,50 @@ impl<'scope> ProcessTermContext<'scope> {
                 capability,
                 work_budget,
             )
+    }
+
+    /// Start one source-preserving resident portable-hash cursor.
+    #[doc(hidden)]
+    pub fn start_portable_hash_session(
+        &self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+        algorithm: dreamvm_term::RegionSetPortableHashAlgorithm,
+    ) -> Result<
+        dreamvm_term::RegionSetPortableHashSession,
+        dreamvm_term::RegionSetPortableHashRejection,
+    > {
+        self.heap
+            .borrow_mut()
+            .start_portable_hash_session(lease, source, algorithm)
+    }
+
+    /// Refresh one inventoried portable-hash cursor after collection.
+    #[doc(hidden)]
+    pub fn refresh_portable_hash_session_after_collection(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_term::RegionSetPortableHashSession,
+    ) -> Result<usize, dreamvm_term::RegionSetPortableHashRejection> {
+        self.heap
+            .borrow_mut()
+            .refresh_portable_hash_session_after_collection(lease, session)
+    }
+
+    /// Advance one bounded resident portable-hash slice.
+    #[doc(hidden)]
+    pub fn advance_portable_hash_session(
+        &self,
+        lease: &SchedulerTermLease,
+        session: &mut dreamvm_term::RegionSetPortableHashSession,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::RegionSetPortableHashProgress,
+        dreamvm_term::RegionSetPortableHashRejection,
+    > {
+        self.heap
+            .borrow_mut()
+            .advance_portable_hash_session(lease, session, work_budget)
     }
 
     /// Resume one bounded pair over exact map-update operand loci.

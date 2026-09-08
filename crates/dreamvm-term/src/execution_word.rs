@@ -26,6 +26,7 @@ mod persistent_map;
 )]
 mod persistent_map_store;
 mod persistent_term_store;
+mod portable_hash_stream;
 mod region_set;
 
 pub(in crate::execution_word) use region_set::prepare_activated_module_literal_hamt_cohort;
@@ -188,7 +189,10 @@ pub use region_set::{
     RegionSetPersistentMapPairRejection, RegionSetPersistentMapSnapshotCheckpoint,
     RegionSetPersistentMapSnapshotDirection, RegionSetPersistentMapSnapshotRole,
     RegionSetPersistentMapSnapshotStep, RegionSetPinnedTerm, RegionSetPinnedTermBatchRejection,
-    RegionSetPinnedTermRejection, RegionSetResidentListCell, RegionSetTermBuildCommit,
+    RegionSetPinnedTermRejection, RegionSetPortableHashAlgorithm,
+    RegionSetPortableHashCapacityNeed, RegionSetPortableHashProgress,
+    RegionSetPortableHashRejection, RegionSetPortableHashSemanticRootAdmission,
+    RegionSetPortableHashSession, RegionSetResidentListCell, RegionSetTermBuildCommit,
     RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermRef,
     RegionSetTermRefRejection, RegionSetTermWalkControl, RegionSetTermWalkEdge,
     RegionSetTermWalkEvent, RegionSetTermWalkVisit, ResidentBinaryMatchFlags,

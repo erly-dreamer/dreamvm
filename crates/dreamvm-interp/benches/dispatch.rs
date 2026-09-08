@@ -20,34 +20,41 @@
 #![allow(missing_docs)]
 
 use std::hint::black_box;
+use std::sync::Arc;
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_code_server::{ActivatedExecutionModule, CodeServer};
 use dreamvm_interp::{LatencyPolicy, call_function_with_policy};
 use dreamvm_ir::{
-    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register, lower,
+    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, ModuleValue, Operand,
+    PortableModuleAtomImage, Register, lower,
 };
 use dreamvm_loader::parse_beam;
-use dreamvm_term::{AtomIndex, OffHeapTerm, ReprView, Term};
+use dreamvm_term::{AtomIndex, ReprView, Term, VmIdentityDomain};
+use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Setup helpers (outside the timed region)
 // ---------------------------------------------------------------------------
 
 struct BenchFixture {
-    module: DreamModule,
+    module: Arc<ActivatedExecutionModule>,
     bif_table: BifTable,
     fact_atom: AtomIndex,
 }
 
 impl BenchFixture {
     fn new() -> Self {
-        let atom_table = AtomTable::default();
+        let atom_table = Arc::new(AtomTable::default());
         let bif_table = BifTable::new();
         let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
         let module_repr = parse_beam(bytes).expect("parse_beam must succeed");
-        let module = lower(&module_repr, &bif_table).expect("lower must succeed");
+        let module = activate_default(
+            lower(&module_repr, &bif_table).expect("lower must succeed"),
+            &atom_table,
+        );
         let fact_atom = atom_table.intern("fact").expect("intern must succeed");
         Self {
             module,
@@ -62,17 +69,20 @@ impl BenchFixture {
 /// micro-benchmarks (no cross-module calls; the whole workload stays inside the
 /// dispatch loop).
 struct ModuleFixture {
-    module: DreamModule,
+    module: Arc<ActivatedExecutionModule>,
     bif_table: BifTable,
     entry_atom: AtomIndex,
 }
 
 impl ModuleFixture {
     fn from_bytes(bytes: &[u8], entry: &str) -> Self {
-        let atom_table = AtomTable::default();
+        let atom_table = Arc::new(AtomTable::default());
         let bif_table = BifTable::new();
         let module_repr = parse_beam(bytes).expect("parse_beam must succeed");
-        let module = lower(&module_repr, &bif_table).expect("lower must succeed");
+        let module = activate_default(
+            lower(&module_repr, &bif_table).expect("lower must succeed"),
+            &atom_table,
+        );
         let entry_atom = atom_table.intern(entry).expect("intern entry must succeed");
         Self {
             module,
@@ -80,6 +90,12 @@ impl ModuleFixture {
             entry_atom,
         }
     }
+}
+
+fn activate_default(module: DreamModule, atoms: &Arc<AtomTable>) -> Arc<ActivatedExecutionModule> {
+    CodeServer::new(VmIdentityDomain::new(), Arc::clone(atoms))
+        .activate_default_direct(Arc::new(module))
+        .expect("benchmark module activates in its exact VM")
 }
 
 // ---------------------------------------------------------------------------
@@ -221,15 +237,25 @@ const SELECT_VAL_CASES: usize = 64;
 const SELECT_VAL_REPETITIONS: usize = 1000;
 
 struct SelectValFixture {
-    module: DreamModule,
+    module: Arc<ActivatedExecutionModule>,
     bif_table: BifTable,
     entry_atom: AtomIndex,
 }
 
 impl SelectValFixture {
     fn new(value: i64) -> Self {
-        let atom_table = AtomTable::default();
-        let module_name = atom_table.intern("select_val_big").expect("intern module");
+        let module_atom = Atom::from_utf8(b"select_val_big").expect("static module atom");
+        let function_atom = Atom::from_utf8(b"run").expect("static function atom");
+        let atom_image =
+            PortableModuleAtomImage::new(vec![module_atom.clone(), function_atom.clone()])
+                .expect("unique benchmark atom image");
+        let module_name = atom_image
+            .locus_of(&module_atom)
+            .expect("module atom belongs to its image");
+        let function_name = atom_image
+            .locus_of(&function_atom)
+            .expect("function atom belongs to its image");
+        let atom_table = Arc::new(AtomTable::default());
         let entry_atom = atom_table.intern("run").expect("intern function");
         let entry_label = Label(1);
 
@@ -238,14 +264,14 @@ impl SelectValFixture {
         label_offsets.insert(entry_label, 0);
         instructions.push(Instruction::Label { n: entry_label.0 });
         instructions.push(Instruction::Move {
-            src: Operand::Literal(dreamvm_term::OffHeapTerm::detach(&Term::from(value))),
+            src: Operand::Literal(Box::new(ModuleValue::Small(value))),
             dst: Register::X(0),
         });
 
         for i in 0..SELECT_VAL_REPETITIONS {
             let after = Label(2 + i as u32);
             let cases = (0..SELECT_VAL_CASES)
-                .map(|case| (OffHeapTerm::detach(&Term::from(case as i64)), after))
+                .map(|case| (ModuleValue::Small(case as i64), after))
                 .collect();
             instructions.push(Instruction::SelectVal {
                 src: Operand::Register(Register::X(0)),
@@ -259,12 +285,18 @@ impl SelectValFixture {
         instructions.push(Instruction::Return);
 
         let functions = vec![FunctionIr {
-            name: entry_atom.clone(),
+            name: function_name,
             arity: 0,
             entry: entry_label,
         }];
-        let module =
-            DreamModule::with_defaults(module_name, functions, instructions, label_offsets);
+        let module = DreamModule::with_defaults(
+            atom_image,
+            module_name,
+            functions,
+            instructions,
+            label_offsets,
+        );
+        let module = activate_default(module, &atom_table);
 
         Self {
             module,
@@ -340,21 +372,33 @@ const RESOLVE_MODULE_FUNCS: u32 = 200;
 
 struct ResolveFixture {
     module: DreamModule,
-    target_name: AtomIndex,
+    target_name: Atom,
     target_arity: u32,
 }
 
 impl ResolveFixture {
     fn new() -> Self {
-        let atom_table = AtomTable::default();
-        let mod_name = atom_table.intern("big_module").expect("intern module");
+        let module_atom = Atom::from_utf8(b"big_module").expect("static module atom");
+        let target_name = Atom::from_utf8(format!("fun_{}", RESOLVE_MODULE_FUNCS - 1).as_bytes())
+            .expect("generated target atom");
+        let mut atoms = Vec::with_capacity(RESOLVE_MODULE_FUNCS as usize + 1);
+        atoms.push(module_atom.clone());
+        for i in 0..RESOLVE_MODULE_FUNCS {
+            atoms.push(Atom::from_utf8(format!("fun_{i}").as_bytes()).expect("generated function"));
+        }
+        let atom_image = PortableModuleAtomImage::new(atoms).expect("unique benchmark atom image");
+        let mod_name = atom_image
+            .locus_of(&module_atom)
+            .expect("module atom belongs to its image");
 
         let mut functions = Vec::with_capacity(RESOLVE_MODULE_FUNCS as usize);
         let mut label_offsets = LabelOffsets::new();
         for i in 0..RESOLVE_MODULE_FUNCS {
-            let name = atom_table
-                .intern(&format!("fun_{i}"))
-                .expect("intern function name");
+            let name =
+                Atom::from_utf8(format!("fun_{i}").as_bytes()).expect("generated function atom");
+            let name = atom_image
+                .locus_of(&name)
+                .expect("function atom belongs to its image");
             // Label numbering starts at 1 (0 is NO_FAIL); offset is arbitrary
             // but distinct so resolution returns a stable, unique entry_ip.
             let label = Label(i + 1);
@@ -367,10 +411,8 @@ impl ResolveFixture {
         }
 
         // The LAST function: worst case for the linear scan.
-        let target_name = atom_table
-            .intern(&format!("fun_{}", RESOLVE_MODULE_FUNCS - 1))
-            .expect("intern target");
         let module = DreamModule::with_defaults(
+            atom_image,
             mod_name,
             functions,
             vec![], // no instruction body needed; resolution reads functions + label_offsets
@@ -387,11 +429,11 @@ impl ResolveFixture {
 /// The pre-optimization resolution: linear scan of `functions` then a
 /// `label_offsets` probe. Mirrors exactly what the dispatch ops did before
 /// `resolve_function`. Kept here only as the bench baseline.
-fn scan_resolve(module: &DreamModule, name: &AtomIndex, arity: u32) -> Option<usize> {
+fn scan_resolve(module: &DreamModule, name: &Atom, arity: u32) -> Option<usize> {
     module
         .functions
         .iter()
-        .find(|f| f.name == *name && f.arity == arity)
+        .find(|f| module.atom(f.name) == Some(name) && f.arity == arity)
         .and_then(|f| module.label_offsets.get(&f.entry).copied())
 }
 

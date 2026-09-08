@@ -36,6 +36,7 @@ static REMOVED_GET_STACKTRACE_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/removed_get_stacktrace_probe.beam");
 static COMPARE_BEAM: &[u8] = include_bytes!("../fixtures/compare.beam");
 static COMPARISON_BIF_SITES_BEAM: &[u8] = include_bytes!("../fixtures/comparison_bif_sites.beam");
+static PORTABLE_HASH_SITES_BEAM: &[u8] = include_bytes!("../fixtures/portable_hash_sites.beam");
 static COMPILED_MAGIC_REF_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/compiled_magic_ref_test.beam");
 // cprof differential driver: runs the OTP `cprof` profiler (call-count
@@ -2139,6 +2140,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "call_ext_append_probe" => CALL_EXT_APPEND_PROBE_BEAM,
         "callext_bif_loop" => CALLEXT_BIF_LOOP_BEAM,
         "ping_pong_bench" => PING_PONG_BENCH_BEAM,
+        "portable_hash_sites" => PORTABLE_HASH_SITES_BEAM,
         // Multi-scheduler fairness fixtures.
         "fairness_balanced" => FAIRNESS_BALANCED_BEAM,
         "fairness_length" => FAIRNESS_LENGTH_BEAM,
@@ -2888,9 +2890,9 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "native_wrapper_call",
         "nested_ho_bif_test",
         "nested_receive_saveptr",
+        "net_kernel_value_probe",
         "nif_convert_fixture",
         "nif_resource_fixture",
-        "net_kernel_value_probe",
         "node_eval_probe",
         "node_import_probe",
         "on_load_fail",
@@ -2935,6 +2937,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "pending_spawn_suspend",
         "phx_channel_stress",
         "ping_pong_bench",
+        "portable_hash_sites",
         "proc_info_self_my_info",
         "process_info_cross_list",
         "process_info_cross_o4b",

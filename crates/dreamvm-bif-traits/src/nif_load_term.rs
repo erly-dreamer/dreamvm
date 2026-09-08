@@ -347,15 +347,16 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
                     },
                 )?;
             }
-            OwnedTermBoundedVisitEvent::NativeRecordField(field) => {
+            OwnedTermBoundedVisitEvent::NativeRecordField { atom, .. } => {
                 let Some(frame) = self.frames.last() else {
                     return Err(NifLoadTermDocumentRejection::Unbalanced);
                 };
                 if !matches!(frame.kind, OpenFrameKind::NativeRecord { .. }) {
                     return Err(NifLoadTermDocumentRejection::Unbalanced);
                 }
-                self.native_field_names.push(field);
+                self.native_field_names.push(atom);
             }
+            OwnedTermBoundedVisitEvent::NativeRecordValue { .. } => {}
             OwnedTermBoundedVisitEvent::End => {
                 let frame = self
                     .frames

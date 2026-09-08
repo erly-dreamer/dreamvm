@@ -1,6 +1,12 @@
-#![cfg(feature = "term-heap-kernel-migration")]
-
 //! Atomic selected trace-pattern publication evidence.
+//!
+//! The selected trace registry admits a call-pattern replacement only at the
+//! generation observed by its caller. This test proves that a stale attempt
+//! returns the exact match-program owner without disturbing the published
+//! route, and that retrying with the returned generation publishes that same
+//! owner atomically.
+
+#![cfg(feature = "term-heap-kernel-migration")]
 
 use std::any::Any;
 use std::sync::Arc;

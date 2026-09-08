@@ -471,5 +471,5 @@ pub use table::{
     SelectedRustHostAttachmentReason, SelectedRustHostCallbackReason, SelectedStartupCloseReason,
     commit_prepared_resident_port_exit, commit_prepared_resident_signal_delivery,
     commit_prepared_selected_owner_exit_lifecycle, commit_selected_owner_exit,
-    prepare_selected_owner_exit,
+    contain_prepared_selected_owner_exit, prepare_selected_owner_exit,
 };

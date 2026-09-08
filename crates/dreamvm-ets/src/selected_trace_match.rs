@@ -1399,7 +1399,7 @@ impl SourceIndexBuilder {
                     visited_fields: 0,
                 },
             ),
-            OwnedTermBoundedVisitEvent::NativeRecordField(_) => {
+            OwnedTermBoundedVisitEvent::NativeRecordField { .. } => {
                 let Some(frame) = self.frames.last_mut() else {
                     return Err(SelectedTraceMatchCompileRejection::SourceProjection);
                 };
@@ -1421,6 +1421,7 @@ impl SourceIndexBuilder {
                 }
                 Ok(())
             }
+            OwnedTermBoundedVisitEvent::NativeRecordValue { .. } => Ok(()),
             OwnedTermBoundedVisitEvent::End => self.finish(|kind| match kind {
                 SourceFrameKind::Compound => true,
                 SourceFrameKind::NativeRecord {

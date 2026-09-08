@@ -1809,6 +1809,30 @@ pub enum YieldingSemanticStep {
     },
 }
 
+/// OTP portable-hash algorithm advanced by one selected continuation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingPortableHashAlgorithm {
+    /// `erlang:phash2/1,2`.
+    Hash2,
+    /// Legacy `erlang:phash/2`.
+    Legacy,
+}
+
+/// Progress from one bounded resident portable-hash slice.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingPortableHashStep {
+    /// More source work or allocation-only retry remains at the same site.
+    Pending { reductions: u32 },
+    /// The source contains a value family with no OTP portable hash.
+    Badarg { reductions: u32 },
+    /// The complete full-width OTP hash is ready.
+    Ready { hash: u32, reductions: u32 },
+}
+
 /// Direction through one exact resident map snapshot.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -1954,6 +1978,26 @@ pub trait YieldingResumeDestination {
         work_budget: u32,
     ) -> Result<YieldingSemanticStep, YieldingResumeFailure> {
         let _ = (left, right, purpose, work_budget);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Read one portable-hash range from an exact retained integer root.
+    fn portable_hash_range(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<u64>, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Advance one bounded portable hash over the exact retained source.
+    fn advance_portable_hash(
+        &mut self,
+        source: YieldingRootId,
+        algorithm: YieldingPortableHashAlgorithm,
+        work_budget: u32,
+    ) -> Result<YieldingPortableHashStep, YieldingResumeFailure> {
+        let _ = (source, algorithm, work_budget);
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
@@ -2258,6 +2302,27 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.require_active()?;
         self.destination
             .advance_semantic_pair(left, right, purpose, work_budget)
+    }
+
+    /// Read a positive portable-hash range from one retained integer root.
+    pub fn portable_hash_range(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<u64>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.portable_hash_range(root)
+    }
+
+    /// Advance one bounded portable hash over the exact retained source.
+    pub fn advance_portable_hash(
+        &mut self,
+        source: YieldingRootId,
+        algorithm: YieldingPortableHashAlgorithm,
+        work_budget: u32,
+    ) -> Result<YieldingPortableHashStep, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .advance_portable_hash(source, algorithm, work_budget)
     }
 
     /// Hash one retained root using BEAM exact term semantics.

@@ -44,8 +44,6 @@ fn complete_old(server: &mut CodeServer, module: &Atom) {
         .expect("the exact prepared purge completes");
 }
 
-/// Production-path atom lowerer over a real `AtomTable`.
-
 /// Parse + lower a committed real-`.beam` fixture into an executable and its
 /// durable loaded metadata. `factorial` is the v0.1
 /// success-criterion fixture: real OTP-compiled bytes that lower cleanly.

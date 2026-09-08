@@ -5191,6 +5191,20 @@ impl<'store> RunLease<'store> {
             .is_some_and(|cleanup| cleanup.matches_close(pid, generation, kind, ticket))
     }
 
+    /// Match an already-claimed runtime close to its resident startup owner.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn startup_cleanup_matches_claimed_close(
+        &self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        ticket: &Arc<StartupCloseTicket>,
+    ) -> bool {
+        self.body()
+            .startup_cleanup
+            .as_ref()
+            .is_some_and(|cleanup| cleanup.matches_claimed_close(pid, generation, ticket))
+    }
+
     /// Select the exact startup terminal before the one-way PID close claim.
     ///
     /// A runtime which already published `Ready` won the startup race. Its

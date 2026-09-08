@@ -4013,6 +4013,31 @@ impl Scheduler {
         self.drive_rust_hosts();
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn finish_claimed_owner_child_close(
+        &mut self,
+        pid: &dreamvm_term::Pid,
+        generation: dreamvm_process::DirectoryGeneration,
+        close: crate::spawn_child::OwnerChildClose,
+    ) {
+        let (reason, ticket) = close.into_parts();
+        let terminal = self
+            .kernel
+            .select_claimed_startup_close_request(pid, generation, reason, &ticket)
+            .expect("an exact claimed child close retains terminal authority");
+        match terminal {
+            crate::process_kernel::ResidentTerminalStart::Ready(selected) => {
+                self.finish_selected_process_immediately(selected, 0);
+            }
+            crate::process_kernel::ResidentTerminalStart::Prepared(prepared) => {
+                let _ = self.finish_prepared_selected_process_immediately(prepared);
+            }
+            crate::process_kernel::ResidentTerminalStart::Deferred
+            | crate::process_kernel::ResidentTerminalStart::Missing => {}
+        }
+        self.reap_pending_fiber_bootstrap(pid);
+    }
+
     /// Run queued child factories and cleanup requests under `&mut Scheduler`.
     ///
     /// Rust hosts cannot borrow the scheduler, so they enqueue a
@@ -4093,20 +4118,28 @@ impl Scheduler {
                         && let Ok(receipt) = *result
                     {
                         let (pid, generation, close) = receipt.disarm_for_immediate_close();
-                        if self
+                        let current = self
                             .kernel
                             .state()
                             .pid_directory_handle()
                             .directory_generation(&pid)
-                            == Some(generation)
-                        {
+                            == Some(generation);
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        if current {
                             self.reap_pending_fiber_bootstrap(&pid);
                             self.terminate_process_immediately(
                                 &pid,
                                 close.reason().into_exit_reason(),
                             );
                         }
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         close.complete();
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        if current {
+                            self.finish_claimed_owner_child_close(&pid, generation, close);
+                        } else {
+                            close.complete();
+                        }
                     }
                 }
                 crate::spawn_child::SpawnChildRequestKind::Close {
@@ -4116,30 +4149,73 @@ impl Scheduler {
                     reason,
                     ticket,
                 } => {
-                    let reason = reason.into_exit_reason();
                     #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    let selected_reason = reason.clone();
-                    #[cfg(feature = "term-heap-kernel-migration")]
-                    let selected_reason = reason;
-                    if let Some(selected) = self
-                        .kernel
-                        .select_startup_close_request(
-                            &pid,
-                            generation,
-                            kind,
-                            selected_reason,
-                            &ticket,
-                        )
-                        .expect("a matching startup close retains its exact terminal authority")
                     {
-                        self.reap_pending_fiber_bootstrap(&pid);
-                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        let reason = reason.into_exit_reason();
+                        if let Some(selected) = self
+                            .kernel
+                            .select_startup_close_request(
+                                &pid,
+                                generation,
+                                kind,
+                                reason.clone(),
+                                &ticket,
+                            )
+                            .expect("a matching startup close retains its exact terminal authority")
                         {
+                            self.reap_pending_fiber_bootstrap(&pid);
                             let reason_term = reason.term_clone(&self.env.atom_table);
                             self.finish_selected_process_immediately(&pid, reason_term, selected);
                         }
-                        #[cfg(feature = "term-heap-kernel-migration")]
-                        self.finish_selected_process_immediately(selected, 0);
+                    }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        if matches!(
+                            reason,
+                            crate::spawn_child::ChildCloseReason::RuntimeSelected
+                        ) {
+                            if let Some(close) = ticket.claim_runtime_close() {
+                                self.finish_claimed_owner_child_close(&pid, generation, close);
+                            }
+                            continue;
+                        }
+                        let terminal = match reason {
+                            crate::spawn_child::ChildCloseReason::Kill => self
+                                .kernel
+                                .select_startup_close_request(
+                                    &pid,
+                                    generation,
+                                    kind,
+                                    dreamvm_process::ExitReason::Kill,
+                                    &ticket,
+                                )
+                                .map(|terminal| {
+                                    terminal.map_or(
+                                        crate::process_kernel::ResidentTerminalStart::Missing,
+                                        crate::process_kernel::ResidentTerminalStart::Ready,
+                                    )
+                                }),
+                            crate::spawn_child::ChildCloseReason::Owned(reason) => {
+                                self.kernel.select_owned_startup_close_request(
+                                    &pid, generation, kind, reason, &ticket,
+                                )
+                            }
+                            crate::spawn_child::ChildCloseReason::RuntimeSelected => {
+                                unreachable!("the selected runtime marker is handled above")
+                            }
+                        }
+                        .expect("a matching startup close retains its exact terminal authority");
+                        match terminal {
+                            crate::process_kernel::ResidentTerminalStart::Ready(selected) => {
+                                self.finish_selected_process_immediately(selected, 0);
+                            }
+                            crate::process_kernel::ResidentTerminalStart::Prepared(prepared) => {
+                                let _ = self.finish_prepared_selected_process_immediately(prepared);
+                            }
+                            crate::process_kernel::ResidentTerminalStart::Deferred
+                            | crate::process_kernel::ResidentTerminalStart::Missing => {}
+                        }
+                        self.reap_pending_fiber_bootstrap(&pid);
                     }
                 }
                 crate::spawn_child::SpawnChildRequestKind::Activate {
@@ -4191,20 +4267,28 @@ impl Scheduler {
                         close
                     };
                     if let Some(close) = owner_close.take() {
-                        if self
+                        let current = self
                             .kernel
                             .state()
                             .pid_directory_handle()
                             .directory_generation(&pid)
-                            == Some(generation)
-                        {
+                            == Some(generation);
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        if current {
                             self.reap_pending_fiber_bootstrap(&pid);
                             self.terminate_process_immediately(
                                 &pid,
                                 close.reason().into_exit_reason(),
                             );
                         }
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         close.complete();
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        if current {
+                            self.finish_claimed_owner_child_close(&pid, generation, close);
+                        } else {
+                            close.complete();
+                        }
                     }
                 }
                 crate::spawn_child::SpawnChildRequestKind::ReleaseDrive {
@@ -4259,6 +4343,7 @@ impl Scheduler {
                         if let Some(close) = runtime_slot
                             .claim_close_for_owner(crate::spawn_child::ChildCloseReason::Kill)
                         {
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
                             if current {
                                 self.reap_pending_fiber_bootstrap(&pid);
                                 self.terminate_process_immediately(
@@ -4266,7 +4351,14 @@ impl Scheduler {
                                     close.reason().into_exit_reason(),
                                 );
                             }
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
                             close.complete();
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            if current {
+                                self.finish_claimed_owner_child_close(&pid, generation, close);
+                            } else {
+                                close.complete();
+                            }
                         }
                         continue;
                     }
@@ -4278,36 +4370,52 @@ impl Scheduler {
                         runtime_slot,
                     );
                     if let Some(close) = terminal.take_failure_close() {
-                        if self
+                        let current = self
                             .kernel
                             .state()
                             .pid_directory_handle()
                             .directory_generation(&pid)
-                            == Some(generation)
-                        {
+                            == Some(generation);
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        if current {
                             self.reap_pending_fiber_bootstrap(&pid);
                             self.terminate_process_immediately(
                                 &pid,
                                 close.reason().into_exit_reason(),
                             );
                         }
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         close.complete();
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        if current {
+                            self.finish_claimed_owner_child_close(&pid, generation, close);
+                        } else {
+                            close.complete();
+                        }
                     }
                     if let Some(close) = terminal.acknowledge(reply) {
-                        if self
+                        let current = self
                             .kernel
                             .state()
                             .pid_directory_handle()
                             .directory_generation(&pid)
-                            == Some(generation)
-                        {
+                            == Some(generation);
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        if current {
                             self.reap_pending_fiber_bootstrap(&pid);
                             self.terminate_process_immediately(
                                 &pid,
                                 close.reason().into_exit_reason(),
                             );
                         }
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         close.complete();
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        if current {
+                            self.finish_claimed_owner_child_close(&pid, generation, close);
+                        } else {
+                            close.complete();
+                        }
                     }
                 }
             }

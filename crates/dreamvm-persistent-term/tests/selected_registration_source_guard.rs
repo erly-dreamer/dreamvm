@@ -1,3 +1,10 @@
+//! Selected persistent-term registration authority guard.
+//!
+//! This test proves that the heap-kernel migration feature reaches every
+//! registration dependency and the interpreter consumer. It also verifies
+//! that the selected inventory exposes only the resident `NativeCall` and
+//! `BifArgs` surface, with no owning `Term` adapter or legacy `BifFn` provider.
+
 use std::fs;
 use std::path::PathBuf;
 

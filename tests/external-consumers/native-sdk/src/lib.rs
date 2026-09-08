@@ -1298,6 +1298,7 @@ pub fn classify_import_error(error: &ImportError) -> &'static str {
         ImportError::InlineSuspended { .. } => "inline_suspended",
         ImportError::Timeout => "timeout",
         ImportError::Unavailable => "unavailable",
+        ImportError::EncodingUnavailable => "encoding_unavailable",
         ImportError::Decode(_) => "decode",
         ImportError::Dispatch { .. } => "dispatch",
         ImportError::VmStopped => "vm_stopped",
@@ -1871,7 +1872,8 @@ mod tests {
     #[test]
     fn configured_test_vm_starts_a_persistent_runtime() {
         let configured = dreamvm_test::Vm::new();
-        let vm = dreamvm_test::LiveVm::start(configured);
+        let vm = dreamvm_test::LiveVm::start(configured)
+            .expect("configured test VM starts its persistent runtime");
 
         assert_eq!(vm.sink().as_str(), "dreamvm_test_sink");
         let initial = vm.try_receive::<i64>();
@@ -2024,6 +2026,10 @@ mod tests {
             .expect_err("a stopped VM cannot run an import");
         assert!(matches!(error, ImportError::VmStopped));
         assert_eq!(crate::classify_import_error(&error), "vm_stopped");
+        assert_eq!(
+            crate::classify_import_error(&ImportError::EncodingUnavailable),
+            "encoding_unavailable"
+        );
     }
 
     #[test]

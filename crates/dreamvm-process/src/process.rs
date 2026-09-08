@@ -8342,6 +8342,33 @@ impl Process {
         self.rare_opt_mut()?.monitors_out.remove(monitor_ref)
     }
 
+    /// Commit the observer half of one selected process demonitor.
+    ///
+    /// The scheduler prepares and publishes any target-side or distributed
+    /// teardown before calling this terminal. The terminal is allocation-free:
+    /// it removes the exact origin and its scalar overlays, then optionally
+    /// scrubs both delivered and not-yet-folded `DOWN` forms without exposing a
+    /// mailbox word.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_process_demonitor_origin(
+        &mut self,
+        monitor_ref: &DreamRef,
+        flush: bool,
+    ) -> bool {
+        let active = self.rare_opt_mut().is_some_and(|rare| {
+            let active = rare.monitors_out.remove(monitor_ref).is_some();
+            rare.priority_monitors_out.remove(monitor_ref);
+            rare.alias_monitors_out.remove(monitor_ref);
+            active
+        });
+        if flush {
+            self.inbox.remove_delivered_monitor_down(monitor_ref);
+            self.inbox.flush_down_signal(monitor_ref);
+        }
+        active
+    }
+
     /// Reserve the target half of one selected process monitor.
     ///
     /// A registered-name monitor reserves both maps before its signal leaves
@@ -9654,6 +9681,37 @@ mod migration_tests {
             process.take_selected_port_monitor_origin(&monitor_ref),
             None
         );
+    }
+
+    #[test]
+    fn selected_process_demonitor_terminal_retires_origin_overlays_once() {
+        let mut fixture = process_admission();
+        let process = fixture.0.process_mut();
+        let domain = process.identity_domain.clone();
+        let monitor_ref = domain
+            .mint_ref([47, 0, 0])
+            .expect("valid selected monitor ref");
+        let target = domain
+            .mint_pid(19, 0)
+            .expect("the monitor target belongs to the process VM");
+        process.commit_selected_process_monitor_origin(monitor_ref.clone(), target);
+        process
+            .rare_mut()
+            .priority_monitors_out
+            .insert(monitor_ref.clone());
+        process
+            .rare_mut()
+            .alias_monitors_out
+            .insert(monitor_ref.clone(), AliasMonitorMode::Demonitor);
+
+        assert!(process.commit_selected_process_demonitor_origin(&monitor_ref, false));
+        let rare = process
+            .rare_opt()
+            .expect("the monitor state remains materialised");
+        assert!(!rare.monitors_out.contains_key(&monitor_ref));
+        assert!(!rare.priority_monitors_out.contains(&monitor_ref));
+        assert!(!rare.alias_monitors_out.contains_key(&monitor_ref));
+        assert!(!process.commit_selected_process_demonitor_origin(&monitor_ref, false));
     }
 
     #[test]
