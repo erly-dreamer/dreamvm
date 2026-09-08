@@ -679,10 +679,12 @@ and diagnostic rendering cannot recover raw resident storage.
 The terminal boot-wedge diagnostic now follows that owned boundary too. Every
 current caller holds `&mut Scheduler` after a scheduler step has returned. The
 renderer binds `ResidentOps` once, captures owned PID, registered-name, status,
-queue, and message facts, ends resident authority, and only then reads
-Store-owned Tasks for current functions and callers. Its broad
-`ResidentInfoSnapshot` clone
-is accepted as bounded terminal-diagnostic work; it adds no cache, process
+and queue facts, ends resident authority, and only then reads Store-owned Tasks
+for current functions and callers. The default representation also retains
+message previews through its broad `ResidentInfoSnapshot`. The selected
+representation uses the scalar-only `ProcessSummary`, so it reports exact
+folded and staged queue counts without detaching arbitrary resident message
+graphs solely for a terminal diagnostic. Neither path adds a cache, process
 field, or steady-state probe.
 
 That diagnostic reports the execution owner rather than only whether a BEAM
@@ -1868,6 +1870,15 @@ PID order. System info gathers only the process-owned totals while
 snapshotting shared atom, code, module, and ETS state once. ETS and port break
 views still need an ownership-aware node-wide strategy. A host must not take a
 lock around ProcessState or ResidentStore or invent a second name, pid, or mailbox registry.
+
+Within the stopped scheduler's local port view, the selected runtime formats
+opaque `Port Data` from its immutable `OwnedTerm` snapshot. Conversion ends at
+ETF and the canonical erly formatter; it does not reconstruct a process-heap
+`Term`. The scheduler supplies the local-node channel `0` and resolves remote
+identity nodes through its append-only atom table, so nested pid, port, and
+reference text matches OTP. If a stored identity names a node absent from that
+table, only that optional data line is omitted. The port entry and every other
+break-info section remain available.
 
 Crashdump capture follows the same ownership rule through a dedicated
 diagnostic lane. A thread-safe handle asks each scheduler to snapshot its own

@@ -107,14 +107,14 @@ pub enum ExitReason {
 }
 
 impl ExitReason {
-    /// Seal one unpublished child-heap build as an abnormal spawn reason.
+    /// Seal one unpublished process-heap build as an abnormal exit reason.
     ///
     /// The opaque build and its owner scope are produced by the same stopped
     /// child transaction. Only the resulting reason can escape this method;
     /// the resident word remains private to the process signal authority.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn from_selected_spawn_build(
+    pub fn from_selected_process_build(
         scope: &dreamvm_gc::ProcessTermScope<'_>,
         built: dreamvm_gc::ProcessBuiltTerm,
     ) -> Self {

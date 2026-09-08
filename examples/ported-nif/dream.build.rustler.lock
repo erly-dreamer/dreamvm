@@ -2009,6 +2009,7 @@ dependencies = [
  "dreamvm-trace",
  "erly-app-resource",
  "erly-etf",
+ "erly-io-lib",
  "erly-symbols",
  "futures-util",
  "thiserror",

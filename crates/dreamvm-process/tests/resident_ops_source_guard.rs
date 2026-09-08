@@ -777,8 +777,9 @@ fn scheduler_wedge_diagnostic_uses_one_owned_semantic_capture() {
     for expected in [
         ".resident_pids()",
         "residents.resident_pid(&listed_pid)",
-        "residents.resident_info(&listed_pid)",
         "residents.name_of_pid(pid)",
+        "residents.process_summary(&listed_pid)",
+        "residents.resident_info(&listed_pid)",
     ] {
         assert!(
             snapshot.contains(expected),
@@ -786,6 +787,10 @@ fn scheduler_wedge_diagnostic_uses_one_owned_semantic_capture() {
         );
     }
     assert!(snapshot.contains("(\"<gone>\".to_string(), 0, Vec::new(), None)"));
+    assert!(snapshot.contains(
+        "let (status, mailbox_len, messages, initial_call) = summary.as_ref().map_or_else("
+    ));
+    assert!(snapshot.contains("Vec::<String>::new()"));
     assert!(
         !snapshot.contains("self.kernel.table") && !snapshot.contains("ResidentOps::bind"),
         "owned wedge rendering must not name resident storage or bind it itself"
@@ -813,6 +818,50 @@ fn scheduler_wedge_diagnostic_uses_one_owned_semantic_capture() {
     assert!(probe.contains("fn drive_to_exit(\n    sched: &mut Scheduler,"));
     assert!(probe.contains("Scheduler::render_process_snapshot(sched)"));
     assert!(!probe.contains("sched.render_process_snapshot()"));
+}
+
+#[test]
+fn selected_port_break_data_uses_the_owned_context_formatter() {
+    let source = read(workspace_root().join("crates/dreamvm-sched/src/break_info.rs"));
+    let projection = function_body(&source, "fn render_selected_port_data(");
+    assert!(projection.contains("dreamvm_etf::owned_to_etf(data).ok()?"));
+    assert!(projection.contains("render_selected_port_data_etf(term, local_node, atom_table)"));
+    assert!(!projection.contains("dreamvm_term::Term"));
+
+    let formatting = function_body(&source, "fn render_selected_port_data_etf(");
+    for expected in [
+        "erly_io_lib::format_with_node_channels(\"~p\", &[term], |node|",
+        "if node == local_node",
+        "Some(0)",
+        "atom_table.existing(node).map(|atom| atom.index())",
+        ".ok()",
+    ] {
+        assert!(
+            formatting.contains(expected),
+            "selected port-data formatting must retain {expected}"
+        );
+    }
+    assert!(!formatting.contains("unwrap"));
+    assert!(!formatting.contains("panic!"));
+
+    let consumer = function_body(&source, "pub(crate) fn render_break_port_entries(&self)");
+    for expected in [
+        "table.get_port_data_owned(&id)",
+        "SelectedPortDataSnapshot::Value(data)",
+        "&& let Some(rendered)",
+        "writeln!(info, \"Port Data: {rendered}\")",
+        "entries.push(BreakInfoEntry",
+    ] {
+        assert!(
+            consumer.contains(expected),
+            "selected port-data consumer must retain {expected}"
+        );
+    }
+    assert!(
+        consumer.find("&& let Some(rendered)").unwrap()
+            < consumer.find("entries.push(BreakInfoEntry").unwrap(),
+        "an omitted optional data line must not omit the enclosing port entry"
+    );
 }
 
 #[test]

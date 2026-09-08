@@ -347,6 +347,32 @@ impl Scheduler {
         self.finish_selected_process_immediately(selected, 0);
     }
 
+    /// Select a queue-cap owner exit without constructing its reason outside
+    /// the target resident heap.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn terminate_pending_work_overflow_immediately(
+        &mut self,
+        pid: &DreamPid,
+        kind: dreamvm_process::PendingWorkKind,
+        limit: dreamvm_process::PendingWorkLimit,
+    ) {
+        if !self.kernel.contains_resident(pid) {
+            return;
+        }
+        match self
+            .kernel
+            .select_pending_work_overflow_exit(pid, kind, limit)
+            .expect("pending-work terminal prevalidation must match exact authority")
+        {
+            crate::process_kernel::ResidentTerminalStart::Missing
+            | crate::process_kernel::ResidentTerminalStart::Deferred => {}
+            crate::process_kernel::ResidentTerminalStart::Ready(_)
+            | crate::process_kernel::ResidentTerminalStart::Prepared(_) => {
+                unreachable!("an overflow terminal parks until its target heap builds the reason")
+            }
+        }
+    }
+
     /// Terminate after a durable reply publication caught one incident.
     ///
     /// The exact payload joins the selected owner-exit transaction and is

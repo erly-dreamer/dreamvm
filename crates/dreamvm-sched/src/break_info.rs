@@ -34,6 +34,32 @@ use dreamvm_node_substrate::{
 
 use crate::Scheduler;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn render_selected_port_data(
+    data: dreamvm_term::OwnedTerm,
+    local_node: &str,
+    atom_table: &dreamvm_atom_table::AtomTable,
+) -> Option<String> {
+    let term = dreamvm_etf::owned_to_etf(data).ok()?;
+    render_selected_port_data_etf(term, local_node, atom_table)
+}
+
+#[cfg(any(feature = "term-heap-kernel-migration", test))]
+fn render_selected_port_data_etf(
+    term: erly_etf::Term,
+    local_node: &str,
+    atom_table: &dreamvm_atom_table::AtomTable,
+) -> Option<String> {
+    erly_io_lib::format_with_node_channels("~p", &[term], |node| {
+        if node == local_node {
+            Some(0)
+        } else {
+            atom_table.existing(node).map(|atom| atom.index())
+        }
+    })
+    .ok()
+}
+
 impl Scheduler {
     /// Render the break-menu state dump selected by `kind` from live VM state.
     ///
@@ -404,6 +430,8 @@ impl Scheduler {
     /// Render the records owned by this scheduler's port table.
     pub(crate) fn render_break_port_entries(&self) -> Vec<BreakInfoEntry> {
         let table = &self.io.port_table;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let local_node = self.kernel.local_node();
         let mut entries = Vec::new();
         for id in table.port_ids() {
             let mut info = String::new();
@@ -431,12 +459,23 @@ impl Scheduler {
                 );
             }
             // The opaque `port_set_data/2` slot (`Port Data: %T`, `io.c:5192`).
-            // `get_port_data` returns `undefined` for a live port with no data
-            // set; OTP only prints the line when the data is not `undefined`.
+            // OTP only prints the line after a value has replaced the initial
+            // `undefined`. The selected table returns its immutable owner and
+            // formats its semantic ETF projection directly, without rebuilding
+            // a legacy `Term` or exposing a Fragment root.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             if let Ok(Some(data)) = table.get_port_data(&id)
                 && !matches!(data.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "undefined")
             {
                 let _ = writeln!(info, "Port Data: {data}");
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if let Ok(Some(dreamvm_port::SelectedPortDataSnapshot::Value(data))) =
+                table.get_port_data_owned(&id)
+                && let Some(rendered) =
+                    render_selected_port_data(data, local_node.as_str(), self.atom_table())
+            {
+                let _ = writeln!(info, "Port Data: {rendered}");
             }
             entries.push(BreakInfoEntry {
                 sort_key: id.id(),
@@ -449,6 +488,7 @@ impl Scheduler {
 
 #[cfg(test)]
 mod tests {
+    use super::render_selected_port_data_etf;
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
     use dreamvm_node_substrate::BreakInfoKind;
@@ -762,5 +802,115 @@ mod tests {
 
         // Close the port so the reader task tears down cleanly.
         let _ = sched.port_table_mut().remove_port(&port_id);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn port_info_formats_selected_owned_data_without_rebuilding_a_term() {
+        let mut sched = scheduler();
+        let owner = sched
+            .vm_identity_domain()
+            .mint_pid(7, 0)
+            .expect("valid local port owner");
+        let port = sched
+            .port_table_mut()
+            .register_ram_file(true, owner)
+            .expect("register selected RAM-file port");
+        let update = sched
+            .port_table_mut()
+            .set_port_data_owned(
+                &port,
+                dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("opaque_data")),
+            )
+            .expect("local port identity");
+        match update {
+            dreamvm_port::SelectedPortDataSet::Stored(update) => update
+                .retire()
+                .expect("the first selected data write displaces no owner"),
+            dreamvm_port::SelectedPortDataSet::Missing(_) => {
+                panic!("the registered RAM-file port remains live")
+            }
+        }
+
+        let out = sched.render_break_info(BreakInfoKind::PortInfo);
+        assert!(out.contains(&format!("=port:{port}")));
+        assert!(out.contains("Port Data: opaque_data"));
+    }
+
+    #[test]
+    fn selected_port_data_formatter_matches_the_prior_stopped_identity_output() {
+        let sched = scheduler();
+        let domain = sched.vm_identity_domain();
+        let pid = domain.mint_pid(7, 0).expect("valid local pid");
+        let port = domain.mint_port(8).expect("valid local port");
+        let reference = domain.mint_ref([9, 10, 11]).expect("valid local reference");
+        let expected = dreamvm_term::Term::tuple(vec![
+            dreamvm_term::Term::pid(pid.clone()),
+            dreamvm_term::Term::port(port.clone()),
+            dreamvm_term::Term::reference(reference.clone()),
+        ])
+        .to_string();
+        let term = erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Pid(pid.to_erly()),
+            erly_etf::Term::Port(port.to_erly()),
+            erly_etf::Term::Reference(reference.to_erly()),
+        ]);
+
+        assert_eq!(
+            render_selected_port_data_etf(
+                term,
+                domain.wire_identity().node().as_atom().as_str(),
+                sched.atom_table(),
+            )
+            .as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn selected_port_data_formatter_uses_remote_atom_channel_at_any_depth() {
+        let sched = scheduler();
+        let wire_identity = sched.vm_identity_domain().wire_identity();
+        let local_node = wire_identity.node();
+        let remote = sched.atom_table().intern("remote@host").unwrap();
+        let reference = erly_symbols::Ref::new(remote.atom().clone(), 0, &[9, 10, 11]).unwrap();
+        let term = erly_etf::Term::Tuple(vec![erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Reference(reference),
+        ])]);
+
+        let expected = format!("{{{{#Ref<{}.11.10.9>}}}}", remote.index());
+        assert_eq!(
+            render_selected_port_data_etf(term, local_node.as_atom().as_str(), sched.atom_table(),)
+                .as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn selected_port_data_formatter_omits_only_the_unadmitted_value() {
+        let sched = scheduler();
+        let wire_identity = sched.vm_identity_domain().wire_identity();
+        let local_node = wire_identity.node();
+        let reference =
+            erly_symbols::Ref::new(erly_symbols::Atom::known("missing@host"), 0, &[1]).unwrap();
+
+        assert_eq!(
+            render_selected_port_data_etf(
+                erly_etf::Term::Reference(reference),
+                local_node.as_atom().as_str(),
+                sched.atom_table(),
+            ),
+            None,
+        );
+        assert_eq!(
+            render_selected_port_data_etf(
+                erly_etf::Term::Atom(erly_symbols::Atom::known("next_port_data")),
+                local_node.as_atom().as_str(),
+                sched.atom_table(),
+            )
+            .as_deref(),
+            Some("next_port_data"),
+            "one omitted data line must not poison later port entries",
+        );
     }
 }

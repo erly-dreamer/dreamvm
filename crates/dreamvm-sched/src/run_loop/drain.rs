@@ -711,29 +711,40 @@ impl Scheduler {
                     let message_limit = limits.pending_messages();
                     signal_limit
                         .filter(|limit| process.pending_signal_len() as u64 >= limit.get())
-                        .map(|limit| ("signal_queue_overflow", limit))
+                        .map(|limit| (dreamvm_process::PendingWorkKind::PendingSignals, limit))
                         .or_else(|| {
                             message_limit
                                 .filter(|limit| process.pending_message_len() as u64 >= limit.get())
-                                .map(|limit| ("message_queue_overflow", limit))
+                                .map(|limit| {
+                                    (dreamvm_process::PendingWorkKind::PendingMessages, limit)
+                                })
                         })
                 })
                 .flatten();
-            let Some((reason_name, cap)) = overflow else {
+            let Some((kind, cap)) = overflow else {
                 continue;
             };
-            let atom = self
-                .env
-                .atom_table
-                .intern(reason_name)
-                .expect("atom table cap");
-            let reason = Term::tuple(vec![Term::atom_indexed(atom), Term::int(i64::from(cap))]);
             // Re-read residency here rather than trusting the candidate list:
             // an earlier iteration's termination can have retired this pid.
             let Some(pid) = self.kernel.resident_pid(&pid) else {
                 continue;
             };
-            self.terminate_process_immediately(&pid, ExitReason::Abnormal(reason));
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let reason_name = match kind {
+                    dreamvm_process::PendingWorkKind::PendingSignals => "signal_queue_overflow",
+                    dreamvm_process::PendingWorkKind::PendingMessages => "message_queue_overflow",
+                };
+                let atom = self
+                    .env
+                    .atom_table
+                    .intern(reason_name)
+                    .expect("atom table cap");
+                let reason = Term::tuple(vec![Term::atom_indexed(atom), Term::int(i64::from(cap))]);
+                self.terminate_process_immediately(&pid, ExitReason::Abnormal(reason));
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.terminate_pending_work_overflow_immediately(&pid, kind, cap);
         }
     }
 
@@ -1987,11 +1998,20 @@ impl Scheduler {
         if let Some(limit) =
             self.taskless_queue_limit_reached(pid, dreamvm_process::PendingWorkKind::PendingSignals)
         {
-            let reason = Term::tuple2(
-                Term::atom(erly_symbols::Atom::known("signal_queue_overflow")),
-                Term::int(i64::from(limit)),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let reason = Term::tuple2(
+                    Term::atom(erly_symbols::Atom::known("signal_queue_overflow")),
+                    Term::int(i64::from(limit)),
+                );
+                self.terminate_process_immediately(pid, ExitReason::Abnormal(reason));
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.terminate_pending_work_overflow_immediately(
+                pid,
+                dreamvm_process::PendingWorkKind::PendingSignals,
+                limit,
             );
-            self.terminate_process_immediately(pid, ExitReason::Abnormal(reason));
             return;
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -2021,11 +2041,20 @@ impl Scheduler {
         if let Some(limit) = self
             .taskless_queue_limit_reached(pid, dreamvm_process::PendingWorkKind::PendingMessages)
         {
-            let reason = Term::tuple2(
-                Term::atom(erly_symbols::Atom::known("message_queue_overflow")),
-                Term::int(i64::from(limit)),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let reason = Term::tuple2(
+                    Term::atom(erly_symbols::Atom::known("message_queue_overflow")),
+                    Term::int(i64::from(limit)),
+                );
+                self.terminate_process_immediately(pid, ExitReason::Abnormal(reason));
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.terminate_pending_work_overflow_immediately(
+                pid,
+                dreamvm_process::PendingWorkKind::PendingMessages,
+                limit,
             );
-            self.terminate_process_immediately(pid, ExitReason::Abnormal(reason));
             return;
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -3949,13 +3978,23 @@ impl Scheduler {
             })
             .collect();
         for (pid, limit) in overloaded {
-            let atom = self
-                .env
-                .atom_table
-                .intern("signal_queue_overflow")
-                .expect("atom table cap");
-            let reason = Term::tuple(vec![Term::atom_indexed(atom), Term::int(i64::from(limit))]);
-            self.terminate_process_immediately(&pid, ExitReason::Abnormal(reason));
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let atom = self
+                    .env
+                    .atom_table
+                    .intern("signal_queue_overflow")
+                    .expect("atom table cap");
+                let reason =
+                    Term::tuple(vec![Term::atom_indexed(atom), Term::int(i64::from(limit))]);
+                self.terminate_process_immediately(&pid, ExitReason::Abnormal(reason));
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.terminate_pending_work_overflow_immediately(
+                &pid,
+                dreamvm_process::PendingWorkKind::PendingSignals,
+                limit,
+            );
         }
 
         if self.kernel.native_drivers_are_empty() {
@@ -3986,13 +4025,23 @@ impl Scheduler {
             })
             .collect();
         for (pid, limit) in overloaded {
-            let atom = self
-                .env
-                .atom_table
-                .intern("message_queue_overflow")
-                .expect("atom table cap");
-            let reason = Term::tuple(vec![Term::atom_indexed(atom), Term::int(i64::from(limit))]);
-            self.terminate_process_immediately(&pid, ExitReason::Abnormal(reason));
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let atom = self
+                    .env
+                    .atom_table
+                    .intern("message_queue_overflow")
+                    .expect("atom table cap");
+                let reason =
+                    Term::tuple(vec![Term::atom_indexed(atom), Term::int(i64::from(limit))]);
+                self.terminate_process_immediately(&pid, ExitReason::Abnormal(reason));
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.terminate_pending_work_overflow_immediately(
+                &pid,
+                dreamvm_process::PendingWorkKind::PendingMessages,
+                limit,
+            );
         }
 
         if self.kernel.native_drivers_are_empty() {

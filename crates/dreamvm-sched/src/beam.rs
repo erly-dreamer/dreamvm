@@ -91,6 +91,7 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_bif_erlang::VmRegistries;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_bif_erlang::dirty_rustler_vm::{
     RustlerDirtyProcessEffectError, RustlerDirtyProcessQueryError,
 };
@@ -237,12 +238,14 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct SchedulerRustlerDirtyProcessQueries {
     tx: std::sync::mpsc::Sender<SubstrateQuery>,
     wake: Arc<tokio::sync::Notify>,
     identity_domain: dreamvm_term::VmIdentityDomain,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl SchedulerRustlerDirtyProcessQueries {
     fn submit_and_wait<T>(
         &self,
@@ -263,6 +266,7 @@ impl SchedulerRustlerDirtyProcessQueries {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueries
     for SchedulerRustlerDirtyProcessQueries
 {
@@ -303,12 +307,14 @@ impl dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueries
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct SchedulerRustlerDirtyProcessEffects {
     tx: std::sync::mpsc::Sender<SubstrateQuery>,
     wake: Arc<tokio::sync::Notify>,
     identity_domain: dreamvm_term::VmIdentityDomain,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessEffects
     for SchedulerRustlerDirtyProcessEffects
 {
@@ -318,35 +324,27 @@ impl dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessEffects
         target: &dreamvm_term::Pid,
         msg: Term,
     ) -> Result<bool, RustlerDirtyProcessEffectError> {
-        #[cfg(feature = "term-heap-kernel-migration")]
+        if caller.local_parts(&self.identity_domain).is_none()
+            || target.local_parts(&self.identity_domain).is_none()
         {
-            let _ = (caller, target, msg);
-            return Err(RustlerDirtyProcessEffectError::route_closed());
+            return Ok(false);
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            if caller.local_parts(&self.identity_domain).is_none()
-                || target.local_parts(&self.identity_domain).is_none()
-            {
-                return Ok(false);
-            }
-            let (reply, reply_rx) = std::sync::mpsc::channel();
-            self.tx
-                .send(SubstrateQuery::RustlerNifSend {
-                    caller: caller.clone(),
-                    target: target.clone(),
-                    msg: dreamvm_term::OffHeapTerm::detach(&msg),
-                    reply,
-                })
-                .map_err(|_| RustlerDirtyProcessEffectError::route_closed())?;
-            // The worker waits for the scheduler-owned prepare/trace/commit. Wake
-            // after every successful enqueue, and let a dropped queued request
-            // close its reply so shutdown cannot strand the worker.
-            self.wake.notify_one();
-            reply_rx
-                .recv()
-                .map_err(|_| RustlerDirtyProcessEffectError::route_closed())
-        }
+        let (reply, reply_rx) = std::sync::mpsc::channel();
+        self.tx
+            .send(SubstrateQuery::RustlerNifSend {
+                caller: caller.clone(),
+                target: target.clone(),
+                msg: dreamvm_term::OffHeapTerm::detach(&msg),
+                reply,
+            })
+            .map_err(|_| RustlerDirtyProcessEffectError::route_closed())?;
+        // The worker waits for the scheduler-owned prepare/trace/commit. Wake
+        // after every successful enqueue, and let a dropped queued request
+        // close its reply so shutdown cannot strand the worker.
+        self.wake.notify_one();
+        reply_rx
+            .recv()
+            .map_err(|_| RustlerDirtyProcessEffectError::route_closed())
     }
 
     fn nif_send_selected(
@@ -355,33 +353,8 @@ impl dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessEffects
         target: &dreamvm_term::Pid,
         msg: std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>,
     ) -> Result<bool, RustlerDirtyProcessEffectError> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let _ = (caller, target, msg);
-            Err(RustlerDirtyProcessEffectError::route_closed())
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            if caller.local_parts(&self.identity_domain).is_none()
-                || target.local_parts(&self.identity_domain).is_none()
-            {
-                drop(msg);
-                return Ok(false);
-            }
-            let (reply, reply_rx) = std::sync::mpsc::channel();
-            self.tx
-                .send(SubstrateQuery::RustlerNifSend {
-                    caller: caller.clone(),
-                    target: target.clone(),
-                    msg: dreamvm_nif::SelectedEncodeSource::from_owned(msg),
-                    reply,
-                })
-                .map_err(|_| RustlerDirtyProcessEffectError::route_closed())?;
-            self.wake.notify_one();
-            reply_rx
-                .recv()
-                .map_err(|_| RustlerDirtyProcessEffectError::route_closed())
-        }
+        let _ = (caller, target, msg);
+        Err(RustlerDirtyProcessEffectError::route_closed())
     }
 }
 
@@ -1350,10 +1323,26 @@ struct ProcessSnapshotRow {
     name: Option<String>,
     status: String,
     mailbox_len: usize,
-    messages: Vec<Term>,
-    initial_call: Option<(dreamvm_term::AtomIndex, dreamvm_term::AtomIndex, u32)>,
+    messages: Vec<String>,
+    initial_call: Option<(String, String, u32)>,
     pending_signals: usize,
     staged_messages: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn wedge_status_name(status: &str) -> &'static str {
+    match status {
+        "created" => "Created",
+        "runnable" => "Runnable",
+        "running" => "Running",
+        "waiting" => "Waiting",
+        "trap_waiting" => "TrapWaiting",
+        "hibernated" => "Hibernated",
+        "suspended" => "Suspended",
+        "exiting" => "Exiting",
+        "exited" => "Exited",
+        _ => "<unknown>",
+    }
 }
 
 impl Scheduler {
@@ -1610,6 +1599,7 @@ impl Scheduler {
         // point; trace term construction and routing remain in bif-erlang.
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         state.set_receive_trace_hook(dreamvm_bif_erlang::trace::emit_receive_on_enqueue);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         bif_table.bind_rustler_dirty_vm(
             Arc::clone(&atom_table),
             export_lookup,
@@ -1674,6 +1664,7 @@ impl Scheduler {
         // safety-net timeout. Dropping the scheduler receiver closes either
         // channel and turns shutdown into a loud NIF failure instead of a
         // stranded worker.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         bif_table.bind_rustler_dirty_process_queries(Arc::new(
             SchedulerRustlerDirtyProcessQueries {
                 tx: kernel.substrate_query_sender(),
@@ -1681,6 +1672,7 @@ impl Scheduler {
                 identity_domain: kernel.state().identity_domain().clone(),
             },
         ));
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         bif_table.bind_rustler_dirty_process_effects(Arc::new(
             SchedulerRustlerDirtyProcessEffects {
                 tx: kernel.substrate_query_sender(),
@@ -3272,10 +3264,12 @@ impl Scheduler {
     /// The caller must hold the stopped scheduler exclusively. Resident facts
     /// become owned values before task rendering begins, so the live
     /// diagnostic never joins raw resident and execution authority.
-    /// Capturing [`dreamvm_process::ResidentInfoSnapshot`] clones broader
-    /// process-control metadata than this renderer needs. That bounded work is
-    /// accepted only on the terminal wedge path instead of introducing a
-    /// parallel snapshot API or steady-state cache.
+    /// The default representation captures the broad owned
+    /// [`dreamvm_process::ResidentInfoSnapshot`] needed for mailbox previews.
+    /// The selected representation uses its existing scalar-only
+    /// [`dreamvm_bif_traits::ProcessSummary`]. It reports exact queue depth and
+    /// pending-work counts but does not detach arbitrary message graphs merely
+    /// for a terminal diagnostic.
     ///
     /// Resident and Task snapshots are by-pid scans, cost O(n_processes), and
     /// are only emitted on the wedge path.
@@ -3295,12 +3289,11 @@ impl Scheduler {
                 .into_iter()
                 .map(|listed_pid| {
                     let resident_pid = residents.resident_pid(&listed_pid);
-                    let info = residents.resident_info(&listed_pid);
                     let name = resident_pid
                         .as_ref()
                         .and_then(|pid| residents.name_of_pid(pid))
                         .map(|name| name.atom().as_str().to_owned());
-                    // `resident_info` reports the FOLDED mailbox only:
+                    // The resident observation reports the FOLDED mailbox only:
                     // `Inbox::message_len` excludes `InboxEntry::Signal` and
                     // `Inbox::peek_all` skips them, and neither sees the
                     // cross-scheduler staging buffer. The summary carries both,
@@ -3313,14 +3306,47 @@ impl Scheduler {
                     let pending_messages = summary
                         .as_ref()
                         .map_or(0, |summary| summary.pending_message_count);
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    let info = residents.resident_info(&listed_pid);
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     let (status, mailbox_len, messages, initial_call) = info.map_or_else(
                         || ("<gone>".to_string(), 0, Vec::new(), None),
                         |snapshot| {
                             (
                                 format!("{:?}", snapshot.status),
                                 snapshot.message_queue_len,
-                                snapshot.messages,
-                                snapshot.initial_call,
+                                snapshot
+                                    .messages
+                                    .into_iter()
+                                    .map(|message| format!("{message}"))
+                                    .collect(),
+                                snapshot.initial_call.map(|(module, function, arity)| {
+                                    (
+                                        module.atom().as_str().to_owned(),
+                                        function.atom().as_str().to_owned(),
+                                        arity,
+                                    )
+                                }),
+                            )
+                        },
+                    );
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    let (status, mailbox_len, messages, initial_call) = summary.as_ref().map_or_else(
+                        || ("<gone>".to_string(), 0, Vec::<String>::new(), None),
+                        |snapshot| {
+                            (
+                                wedge_status_name(snapshot.status).to_owned(),
+                                snapshot.message_queue_len,
+                                Vec::new(),
+                                snapshot.initial_call.as_ref().map(
+                                    |(module, function, arity)| {
+                                        (
+                                            module.as_str().to_owned(),
+                                            function.as_str().to_owned(),
+                                            *arity,
+                                        )
+                                    },
+                                ),
                             )
                         },
                     );
@@ -3402,11 +3428,7 @@ impl Scheduler {
                     let label = initial_call.as_ref().map_or_else(
                         || "<no-task>".to_string(),
                         |(module, function, arity)| {
-                            format!(
-                                "{}:{}/{arity}",
-                                module.atom().as_str(),
-                                function.atom().as_str()
-                            )
+                            format!("{module}:{function}/{arity}")
                         },
                     );
                     match owner {
@@ -3465,7 +3487,7 @@ impl Scheduler {
             // panic message length out.
             if mailbox_len > 0 {
                 for (i, msg) in messages.into_iter().enumerate() {
-                    let rendered = format!("{msg}");
+                    let rendered = msg;
                     // Cap at 2KB per message: long enough for a 6-8 frame
                     // stacktrace with `[{ip, N}]` slots; short enough that
                     // a panic body with a few wedged processes stays
@@ -6290,6 +6312,7 @@ mod tests {
         assert!(!domain.has_pending_finalizers());
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[tokio::test]
     async fn dirty_process_queries_wake_for_every_synchronous_query() {
         use dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueries;
@@ -6368,6 +6391,7 @@ mod tests {
         assert_eq!(whereis_worker.join().unwrap().unwrap(), Some(pid));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn dirty_process_query_shutdown_releases_waiting_worker() {
         use dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessQueries;
@@ -6405,6 +6429,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[tokio::test]
     async fn dirty_process_effect_wakes_and_preserves_typed_send() {
         use dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessEffects;
@@ -6450,6 +6475,7 @@ mod tests {
         assert!(worker.join().unwrap().unwrap());
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn dirty_process_effect_shutdown_releases_waiting_worker() {
         use dreamvm_bif_erlang::dirty_rustler_vm::RustlerDirtyProcessEffects;
@@ -7020,6 +7046,7 @@ mod tests {
         assert!(Arc::ptr_eq(&after, &second));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn wedge_snapshot_preserves_owned_taskless_facts_and_message_order() {
         let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
@@ -7057,6 +7084,38 @@ mod tests {
                 "module=<no-task> ip=0 mbox=2\n",
                 "      msg[0]={{wedge_message,11}}\n",
                 "      msg[1]={{wedge_message,22}}\n",
+            ),
+            placeholder.id(),
+            taskless.id(),
+        );
+        assert_eq!(Scheduler::render_process_snapshot(&mut scheduler), expected);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_wedge_snapshot_uses_the_owned_process_summary() {
+        let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
+        let placeholder = scheduler.runtime_helper_pid.clone();
+        let taskless = scheduler.test_admit_resident(SpawnOpts::default());
+        assert!(placeholder.id() < taskless.id());
+
+        let name = scheduler.atom_table().intern("wedge_named").unwrap();
+        scheduler
+            .test_with_resident_ops(|residents| residents.register_name(name, taskless.clone()))
+            .unwrap();
+        scheduler
+            .test_with_resident_mut_rescheduled(&taskless, |process| {
+                process.status = ProcessStatus::Suspended;
+            })
+            .unwrap();
+
+        let expected = format!(
+            concat!(
+                "live processes:\n",
+                "  pid={} kind=placeholder status=Runnable ",
+                "module=<internal-placeholder> ip=0 mbox=0\n",
+                "  pid={} name=wedge_named kind=task status=Suspended ",
+                "module=<no-task> ip=0 mbox=0\n",
             ),
             placeholder.id(),
             taskless.id(),
