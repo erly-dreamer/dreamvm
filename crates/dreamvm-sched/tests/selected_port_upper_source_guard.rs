@@ -272,6 +272,30 @@ fn selected_scheduler_commits_guarded_port_sources_only_after_publication() {
 }
 
 #[test]
+fn selected_active_slot_retires_every_closed_port_owner() {
+    let start = RUN_LOOP_SOURCE
+        .rfind("fn close_owned_ports_with_reason(")
+        .expect("selected active-slot close helper");
+    let close = declaration_body(
+        &RUN_LOOP_SOURCE[start..],
+        "fn close_owned_ports_with_reason(",
+    );
+    for required in [
+        "close_ports_for_owner_owned_reason",
+        "closed.into_parts()",
+        "unregister_port(&port)",
+        "catch_unwind",
+        "drop(port_data)",
+        "retire_panic_contained(incident)",
+    ] {
+        assert!(
+            close.contains(required),
+            "active-slot close lost selected retirement law: {required}"
+        );
+    }
+}
+
+#[test]
 fn selected_port_exit_prepares_stable_publication_before_close() {
     let prepare = declaration_body(PROCESS_TABLE_SOURCE, "pub fn prepare_resident_port_exit");
     assert!(prepare.contains("prepare_resident_delivery_route(target)"));

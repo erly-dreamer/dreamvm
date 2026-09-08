@@ -301,6 +301,18 @@ fn selected_eval_child_import_uses_fresh_zero_root_authority() {
         spawn.find("install_import_batch()").unwrap()
             < spawn.find("reserved.publish(&mut self.kernel)").unwrap()
     );
+    let scope = spawn
+        .find("let import = process.with_selected_fiber_eval_term_scope")
+        .expect("the private child owns one lexical import scope");
+    let install = spawn
+        .find("installer.install_import_batch()")
+        .expect("the import commits before its heap scope ends");
+    let finish = spawn
+        .find("match import")
+        .expect("the scope returns only a typed terminal");
+    assert!(scope < install && install < finish);
+    assert!(spawn.contains("|atom: erly_symbols::Atom|"));
+    assert!(spawn.contains("SelectedFreshChildImport::Retry"));
 }
 
 #[test]

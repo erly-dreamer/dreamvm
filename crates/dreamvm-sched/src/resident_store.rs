@@ -6690,6 +6690,11 @@ impl ActiveBeamResidentScope<'_> {
         self.store.commit_prepared_fiber_apply_cancels(runners);
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_prepared_wakeup(&mut self, wake: PreparedOwnedBatch<Pid>) {
+        self.store.commit_prepared_wakeup(wake);
+    }
+
     pub(crate) fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
         self.monitor_tags.insert(monitor_ref, tag);
     }

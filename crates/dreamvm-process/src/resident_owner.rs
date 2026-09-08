@@ -37,8 +37,6 @@ use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, Port as DreamPort, Ref as DreamR
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::MsgToken;
-#[cfg(feature = "term-heap-kernel-migration")]
-use crate::ResidentSignalPublicationRecipe;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::SendError;
 use crate::{Process, ProcessState, ProcessStatus, TrapFuture};
@@ -99,23 +97,6 @@ pub trait ResidentOwner {
     /// Commit allocation-complete abandoned fiber runners.
     #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_prepared_fiber_apply_cancels(&mut self, runners: PreparedOwnedBatch<Pid>);
-
-    /// Stage one selected signal recipe on the target's stable producer and
-    /// nominate its exact owner after publication.
-    ///
-    /// The recipe is already heap-independent. This operation never installs
-    /// it directly in a resident inbox; the target scheduler remains the sole
-    /// destination-heap and root-inventory authority.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn stage_resident_signal_recipe(
-        &mut self,
-        target: &Pid,
-        recipe: ResidentSignalPublicationRecipe,
-    ) -> bool;
-
-    /// Stage one rootless relationship response on the same stable FIFO.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn stage_resident_identity_signal(&mut self, target: &Pid, signal: crate::Signal) -> bool;
 
     /// Commit one allocation-complete local wake nomination.
     ///

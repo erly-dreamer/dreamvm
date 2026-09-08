@@ -8426,17 +8426,6 @@ impl InboxProducer {
         true
     }
 
-    /// Stage one complete resident signal purpose while owner admission is open.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    #[allow(dead_code)]
-    pub(crate) fn stage_resident_signal_recipe(
-        &self,
-        recipe: ResidentSignalPublicationRecipe,
-    ) -> bool {
-        self.stage_detached_signal(StagedSignal::from_resident_recipe(recipe))
-    }
-
     /// Commit one allocation-complete selected signal entry.
     ///
     /// Rejection returns ownership out of the staging lock before destruction.
@@ -14650,6 +14639,70 @@ mod migration_tests {
             domain.mint_port(1).expect("fixture port"),
         )
         .expect("a normal port exit has no resident roots")
+    }
+
+    #[test]
+    fn prepared_signal_abort_recovers_the_exact_source() {
+        let inbox = Inbox::new();
+        let producer = inbox.producer();
+        let source = dreamvm_term::VmIdentityDomain::new()
+            .mint_pid(90, 0)
+            .expect("source fixture pid");
+        let prepared = PreparedResidentSignalBatch::try_identity(link_signal(source.clone()))
+            .expect("one signal batch preallocates");
+
+        let Ok(commit) = producer.begin_prepared_resident_signal_commit(prepared) else {
+            panic!("the live producer admits one prepared signal")
+        };
+        let entries = commit.abort();
+        let [entry] = entries
+            .try_into()
+            .unwrap_or_else(|_: Vec<StagedEntry>| panic!("abort returns one exact source"));
+        assert_eq!(staged_identity_pid(entry), source);
+        assert!(inbox.take_staged().is_empty());
+    }
+
+    #[test]
+    fn closed_producer_returns_the_exact_prepared_signal() {
+        let inbox = Inbox::new();
+        let producer = inbox.producer();
+        drop(inbox.close_and_take_staged());
+        let source = dreamvm_term::VmIdentityDomain::new()
+            .mint_pid(91, 0)
+            .expect("source fixture pid");
+        let prepared = PreparedResidentSignalBatch::try_identity(link_signal(source.clone()))
+            .expect("one signal batch preallocates");
+
+        let Err(rejected) = producer.begin_prepared_resident_signal_commit(prepared) else {
+            panic!("a closed producer rejects without erasing its source")
+        };
+        let entry = rejected
+            .into_uncommitted_entry()
+            .expect("the rejected batch retains one exact entry");
+        assert_eq!(staged_identity_pid(entry), source);
+        assert!(inbox.take_staged().is_empty());
+    }
+
+    #[test]
+    fn prepared_signal_commit_publishes_once() {
+        let inbox = Inbox::new();
+        let producer = inbox.producer();
+        let source = dreamvm_term::VmIdentityDomain::new()
+            .mint_pid(92, 0)
+            .expect("source fixture pid");
+        let prepared = PreparedResidentSignalBatch::try_identity(link_signal(source.clone()))
+            .expect("one signal batch preallocates");
+
+        let Ok(commit) = producer.begin_prepared_resident_signal_commit(prepared) else {
+            panic!("the live producer admits one prepared signal")
+        };
+        commit.commit();
+        let [entry] = inbox
+            .take_staged()
+            .try_into()
+            .unwrap_or_else(|_: Vec<StagedEntry>| panic!("commit publishes one exact source"));
+        assert_eq!(staged_identity_pid(entry), source);
+        assert!(inbox.take_staged().is_empty());
     }
 
     #[test]

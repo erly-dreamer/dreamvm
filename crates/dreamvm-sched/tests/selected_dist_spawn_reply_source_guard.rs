@@ -55,6 +55,57 @@ fn spawn_reply_keeps_the_exact_state_until_precommit_is_complete() {
 }
 
 #[test]
+fn resident_lease_disposition_is_consumed_once_at_both_terminals() {
+    let kernel = include_str!("../src/process_kernel.rs");
+    let finish = rust_item(kernel, "fn finish_selected_lease_disposition(");
+    for terminal in [
+        "lease.restore_origin()",
+        "lease.finish_parked()",
+        "lease.finish_queued(front)",
+    ] {
+        assert!(
+            finish.contains(terminal),
+            "missing lease terminal: {terminal}"
+        );
+    }
+
+    for declaration in [
+        "pub(crate) fn publish_selected_dist_spawn_reply(",
+        "fn publish_selected_mailbox_payload(",
+    ] {
+        let publish = rust_item(kernel, declaration);
+        assert!(publish.contains("finish_selected_lease_disposition(lease,"));
+        assert!(!publish.contains("*disposition"));
+        assert!(!publish.contains("map_or(PeerDisposition::Restore"));
+    }
+}
+
+#[test]
+fn dist_spawn_ticket_has_one_yielding_owner_and_no_direct_delivery_fallback() {
+    let kernel = include_str!("../src/process_kernel.rs");
+    let settle = rust_item(kernel, "pub(crate) fn settle_running_direct_process_bif(");
+    let claim = settle
+        .find("ResidentStatelessBifInvocation::Yielding(start)")
+        .expect("the yielding invocation pairs with the ticket");
+    let store = settle
+        .find("task.pending_selected_dist_spawn = Some(ticket)")
+        .expect("the task owns the ticket before yielding");
+    let finish = settle
+        .find("finish_direct_process_bif_yielding(call, start)")
+        .expect("the lexical call installs its yielding continuation");
+    assert!(claim < store && store < finish);
+
+    let generic = rust_item(kernel, "fn prepare_running_selected_process_bif_effect(");
+    let rejected = generic
+        .split_once("SelectedProcessBifEffect::DistSpawnRequest(ticket)")
+        .expect("the generic preparer is exhaustive")
+        .1;
+    assert!(rejected.contains("drop(ticket)"));
+    assert!(rejected.contains("Err(ResidentStatelessBifFailure::Dispatch)"));
+    assert!(!rejected.contains("prepare_resident_delivery_route"));
+}
+
+#[test]
 fn spawn_reply_is_the_durable_distribution_front() {
     let drain = include_str!("../src/run_loop/drain.rs");
     let apply = rust_item(drain, "fn apply_selected_dist_event(");
@@ -70,6 +121,29 @@ fn spawn_reply_is_the_durable_distribution_front() {
         .map(|offset| publish + offset)
         .expect("retry restores the exact event front");
     assert!(reply < publish && publish < retry);
+}
+
+#[test]
+fn host_spawn_reply_uses_canonical_selected_reason_atoms() {
+    let drain = include_str!("../src/run_loop/drain.rs");
+    let host = rust_item(drain, "fn apply_host_op(");
+    let reply = host
+        .split_once("HostOp::SpawnReply {")
+        .expect("host spawn replies reach the scheduler")
+        .1
+        .split_once("HostOp::ApplyMfa {")
+        .expect("the spawn reply arm remains bounded")
+        .0;
+    for required in [
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n                        error_reason: Atom::known(\"undefined\")",
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n                        error_reason: reason",
+    ] {
+        assert!(
+            reply.contains(required),
+            "selected host reply lost its canonical atom mapping: {required}"
+        );
+    }
+    assert!(reply.contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]"));
 }
 
 #[test]

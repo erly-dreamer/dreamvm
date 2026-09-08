@@ -3691,6 +3691,90 @@ impl<'roots> RunningRootInventory<'roots> {
         )
     }
 
+    /// Detach one direct process-BIF argument while its complete running
+    /// inventory remains withdrawn.
+    ///
+    /// The scheduler supplies only the validated lexical call and argument
+    /// coordinate. The owned scope resolves that coordinate through its
+    /// enclosed interpreter and retains every process, execution, and table
+    /// root until immutable ownership exists. No process word or owner escapes
+    /// this terminal.
+    pub(crate) fn detach_direct_process_bif_argument(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        call: &dreamvm_interp::ResidentProcessBifCall,
+        argument: usize,
+    ) -> Result<dreamvm_term::OwnedTerm, dreamvm_interp::ResidentStatelessBifFailure> {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a direct process-BIF detach requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a direct process-BIF detach retains its complete running root plan"
+        );
+        let detached =
+            interp.detach_direct_process_bif_argument(call, heap_scope, term_lease, argument);
+        drop((process, zero, table));
+        detached
+    }
+
+    /// Detach one tuple child from a direct process-BIF argument while its
+    /// complete running inventory remains withdrawn.
+    ///
+    /// The lexical argument and child coordinates stay opaque to the
+    /// scheduler. The enclosed interpreter resolves both while every root
+    /// authority remains owned by this one-shot scope.
+    pub(crate) fn detach_direct_process_bif_tuple_element(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        call: &dreamvm_interp::ResidentProcessBifCall,
+        argument: usize,
+        element: usize,
+    ) -> Result<dreamvm_term::OwnedTerm, dreamvm_interp::ResidentStatelessBifFailure> {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a direct process-BIF detach requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a direct process-BIF detach retains its complete running root plan"
+        );
+        let detached = interp.detach_direct_process_bif_tuple_element(
+            call, heap_scope, term_lease, argument, element,
+        );
+        drop((process, zero, table));
+        detached
+    }
+
     /// Detach one exact yielding-root cohort while every running root remains
     /// in the withdrawn resident inventory.
     ///

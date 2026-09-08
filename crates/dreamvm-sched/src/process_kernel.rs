@@ -1275,7 +1275,7 @@ impl ResidentAccess<'_> {
     /// no slice at all. That is a different admission with its own name,
     /// [`Self::admit_boundary_beam_child`], rather than a parentless arm of
     /// this one -- the check here is real for the case it was written for.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     fn admit_beam_child(
         &mut self,
         state: &mut ProcessState,
@@ -1400,6 +1400,14 @@ impl ResidentAccess<'_> {
         match self {
             Self::Current(lease) => lease.commit_prepared_fiber_apply_cancels(runners),
             Self::Unleased(store) => store.commit_prepared_fiber_apply_cancels(runners),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_prepared_wakeup(&mut self, wake: dreamvm_resources::PreparedOwnedBatch<DreamPid>) {
+        match self {
+            Self::Current(lease) => lease.commit_prepared_wakeup(wake),
+            Self::Unleased(store) => store.commit_prepared_wakeup(wake),
         }
     }
 
@@ -2453,6 +2461,29 @@ fn membership_for_status(before: &ProcessStatus, after: &ProcessStatus) -> PeerD
         return PeerDisposition::Parked;
     }
     PeerDisposition::Restore
+}
+
+/// Consume one selected resident lease into its already classified membership.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn finish_selected_lease_disposition(
+    lease: RunLease<'_>,
+    disposition: PeerDisposition,
+) -> Result<(), ResidentSeatError> {
+    match disposition {
+        PeerDisposition::Restore => lease.restore_origin(),
+        PeerDisposition::Parked => {
+            lease.finish_parked();
+            Ok(())
+        }
+        PeerDisposition::Queued { front } => {
+            let _queued = lease.finish_queued(front);
+            Ok(())
+        }
+        #[cfg(all(test, feature = "test-observability"))]
+        PeerDisposition::Close => {
+            unreachable!("a selected publication cannot close its destination resident")
+        }
+    }
 }
 
 struct ResidentDeliveryOutcome {
@@ -5406,42 +5437,6 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         runners: dreamvm_resources::PreparedOwnedBatch<DreamPid>,
     ) {
         self.residents.commit_prepared_fiber_apply_cancels(runners);
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn stage_resident_signal_recipe(
-        &mut self,
-        target: &DreamPid,
-        recipe: dreamvm_process::ResidentSignalPublicationRecipe,
-    ) -> bool {
-        if let Some(producer) = self.read_process(target, |process| {
-            process.map(|process| process.inbox.producer())
-        }) {
-            if !producer.stage_resident_signal_recipe(recipe) {
-                return false;
-            }
-            self.residents.queue_wakeup(target.clone());
-            return true;
-        }
-        self.state.stage_nonresident_signal_recipe(target, recipe)
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn stage_resident_identity_signal(
-        &mut self,
-        target: &DreamPid,
-        signal: dreamvm_process::Signal,
-    ) -> bool {
-        if let Some(producer) = self.read_process(target, |process| {
-            process.map(|process| process.inbox.producer())
-        }) {
-            if !producer.stage_relationship_signal(signal) {
-                return false;
-            }
-            self.residents.queue_wakeup(target.clone());
-            return true;
-        }
-        self.state.stage_nonresident_identity_signal(target, signal)
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -14119,36 +14114,34 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .expect("one prepared inet forward retains its exact source");
         if let Some(trace) = forward.trace.take() {
             let (tracer, recipe) = trace.into_parts();
-            let route = match self.context.state.prepare_resident_delivery_route(&tracer) {
-                Ok(Some(route)) => Some(route),
+            match self.context.state.prepare_resident_delivery_route(&tracer) {
+                Ok(Some(route)) => {
+                    let delivery = match route.prepare_seq_trace_receive(recipe) {
+                        Ok(delivery) => delivery,
+                        Err(failure) => {
+                            forward.trace = Some(PendingResidentReceiveTrace::new(
+                                tracer,
+                                failure.into_recipe(),
+                            ));
+                            pending.forward = Some(forward);
+                            return RunningResidentInetControlSettlement::Retry(pending);
+                        }
+                    };
+                    if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
+                        &mut self.context,
+                        delivery,
+                    ) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                        return RunningResidentInetControlSettlement::Fatal(Failure::Publication);
+                    }
+                }
                 Ok(None) => {
                     drop(PendingResidentReceiveTrace::new(tracer, recipe));
-                    None
                 }
                 Err(()) => {
                     forward.trace = Some(PendingResidentReceiveTrace::new(tracer, recipe));
                     pending.forward = Some(forward);
                     return RunningResidentInetControlSettlement::Retry(pending);
-                }
-            };
-            if let Some(route) = route {
-                let delivery = match route.prepare_seq_trace_receive(recipe) {
-                    Ok(delivery) => delivery,
-                    Err(failure) => {
-                        forward.trace = Some(PendingResidentReceiveTrace::new(
-                            tracer,
-                            failure.into_recipe(),
-                        ));
-                        pending.forward = Some(forward);
-                        return RunningResidentInetControlSettlement::Retry(pending);
-                    }
-                };
-                if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
-                    &mut self.context,
-                    delivery,
-                ) {
-                    crate::host_attachment::retire_panic_contained(incident);
-                    return RunningResidentInetControlSettlement::Fatal(Failure::Publication);
                 }
             }
         }
@@ -24295,14 +24288,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 y_extent,
                                 root_plan,
                                 |term_lease, inventory| {
-                                    let detached = task.interp.detach_direct_process_bif_argument(
-                                        call,
+                                    inventory.detach_direct_process_bif_argument(
                                         heap_scope,
                                         term_lease,
+                                        call,
                                         group_argument,
-                                    );
-                                    drop(inventory);
-                                    detached
+                                    )
                                 },
                             )
                             .map_err(|_| ResidentStatelessBifFailure::RootInventory)??,
@@ -24343,15 +24334,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         y_extent,
                         root_plan,
                         |term_lease, inventory| {
-                            let detached = task.interp.detach_direct_process_bif_tuple_element(
-                                call,
+                            inventory.detach_direct_process_bif_tuple_element(
                                 heap_scope,
                                 term_lease,
+                                call,
                                 request_argument,
                                 1,
-                            );
-                            drop(inventory);
-                            detached
+                            )
                         },
                     )
                     .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
@@ -24493,16 +24482,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 y_extent,
                                 root_plan,
                                 |term_lease, inventory| {
-                                    let detached =
-                                        task.interp.detach_direct_process_bif_tuple_element(
-                                            call,
-                                            heap_scope,
-                                            term_lease,
-                                            request_argument,
-                                            tuple_element,
-                                        );
-                                    drop(inventory);
-                                    detached
+                                    inventory.detach_direct_process_bif_tuple_element(
+                                        heap_scope,
+                                        term_lease,
+                                        call,
+                                        request_argument,
+                                        tuple_element,
+                                    )
                                 },
                             )
                             .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
@@ -24523,14 +24509,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 y_extent,
                                 root_plan,
                                 |term_lease, inventory| {
-                                    let detached = task.interp.detach_direct_process_bif_argument(
-                                        call,
+                                    inventory.detach_direct_process_bif_argument(
                                         heap_scope,
                                         term_lease,
+                                        call,
                                         request_argument,
-                                    );
-                                    drop(inventory);
-                                    detached
+                                    )
                                 },
                             )
                             .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
@@ -24553,14 +24537,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 y_extent,
                                 root_plan,
                                 |term_lease, inventory| {
-                                    let detached = task.interp.detach_direct_process_bif_argument(
-                                        call,
+                                    inventory.detach_direct_process_bif_argument(
                                         heap_scope,
                                         term_lease,
+                                        call,
                                         request_argument,
-                                    );
-                                    drop(inventory);
-                                    detached
+                                    )
                                 },
                             )
                             .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
@@ -24583,6 +24565,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         pg_request: None,
                     }),
                 }
+            }
+            dreamvm_process::SelectedProcessBifEffect::DistSpawnRequest(ticket) => {
+                // The validated yielding pair is consumed before generic effect
+                // preparation. A mismatched pair fails closed without reviving
+                // the retired direct-delivery path.
+                drop(ticket);
+                Err(ResidentStatelessBifFailure::Dispatch)
             }
         }
     }
@@ -31555,46 +31544,47 @@ impl ProcessKernel {
                 retirement_incident: false,
             });
 
-        let disposition = match &transaction {
-            Transaction::Retry => PeerDisposition::Restore,
-            Transaction::Installed { disposition, .. } | Transaction::Fatal { disposition, .. } => {
-                *disposition
-            }
-        };
-        match disposition {
-            PeerDisposition::Restore => {
-                if lease.restore_origin().is_err() {
+        match transaction {
+            Transaction::Retry => {
+                if finish_selected_lease_disposition(lease, PeerDisposition::Restore).is_err() {
                     return SelectedDistSpawnReplyPublication::Fatal {
                         incident: None,
                         retirement_incident: false,
                     };
                 }
+                SelectedDistSpawnReplyPublication::Retry
             }
-            PeerDisposition::Parked => lease.finish_parked(),
-            PeerDisposition::Queued { front } => {
-                let _ = lease.finish_queued(front);
-            }
-        }
-
-        match transaction {
-            Transaction::Retry => SelectedDistSpawnReplyPublication::Retry,
             Transaction::Fatal {
+                disposition,
                 incident,
                 retirement_incident,
-                ..
-            } => SelectedDistSpawnReplyPublication::Fatal {
-                incident,
-                retirement_incident,
-            },
+            } => {
+                if finish_selected_lease_disposition(lease, disposition).is_err() {
+                    return SelectedDistSpawnReplyPublication::Fatal {
+                        incident: None,
+                        retirement_incident: false,
+                    };
+                }
+                SelectedDistSpawnReplyPublication::Fatal {
+                    incident,
+                    retirement_incident,
+                }
+            }
             Transaction::Installed {
                 target,
                 wake,
+                disposition,
                 retirement_incident,
                 link,
                 monitor,
                 unused_tag,
-                ..
             } => {
+                if finish_selected_lease_disposition(lease, disposition).is_err() {
+                    return SelectedDistSpawnReplyPublication::Fatal {
+                        incident: None,
+                        retirement_incident: false,
+                    };
+                }
                 if let Some(link) = link {
                     state.pending_dist_spawn_links.push(link);
                 }
@@ -31905,19 +31895,16 @@ impl ProcessKernel {
             ),
         };
 
-        let disposition = transaction
-            .as_ref()
-            .map_or(PeerDisposition::Restore, |(_, _, disposition)| *disposition);
-        match disposition {
-            PeerDisposition::Restore => lease
-                .restore_origin()
-                .map_err(ResidentMailboxPublicationFailure::Resident)?,
-            PeerDisposition::Parked => lease.finish_parked(),
-            PeerDisposition::Queued { front } => {
-                let _queued = lease.finish_queued(front);
+        let (outcome, wake, disposition) = match transaction {
+            Ok(transaction) => transaction,
+            Err(failure) => {
+                finish_selected_lease_disposition(lease, PeerDisposition::Restore)
+                    .map_err(ResidentMailboxPublicationFailure::Resident)?;
+                return Err(failure);
             }
-        }
-        let (outcome, wake, _) = transaction?;
+        };
+        finish_selected_lease_disposition(lease, disposition)
+            .map_err(ResidentMailboxPublicationFailure::Resident)?;
         if wake == ResidentDeliveryWake::Owner {
             residents.queue_wakeup(outcome.target.clone());
         }

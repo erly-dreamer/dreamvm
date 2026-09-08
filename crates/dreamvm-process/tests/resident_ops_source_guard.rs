@@ -16,28 +16,6 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn rust_source_occurrences(path: &Path, needle: &str) -> usize {
-    let mut occurrences = 0;
-    for entry in fs::read_dir(path)
-        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()))
-    {
-        let entry = entry.expect("workspace source directory entry must remain readable");
-        let child = entry.path();
-        if child.is_dir() {
-            if matches!(
-                child.file_name().and_then(|name| name.to_str()),
-                Some(".git" | "target")
-            ) {
-                continue;
-            }
-            occurrences += rust_source_occurrences(&child, needle);
-        } else if child.extension().and_then(|extension| extension.to_str()) == Some("rs") {
-            occurrences += read(&child).matches(needle).count();
-        }
-    }
-    occurrences
-}
-
 #[test]
 fn process_bif_function_pointer_names_only_resident_ops() {
     let source = read(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/process_bif.rs"));
@@ -269,6 +247,8 @@ fn migration_mailbox_roots_and_io_replies_keep_one_typed_owner_surface() {
     let process = read(manifest.join("src/process.rs"));
     let residents = read(manifest.join("src/resident_ops.rs"));
     let signals = read(manifest.join("src/signal_queue.rs"));
+    let owner = read(manifest.join("src/resident_owner.rs"));
+    let table = read(manifest.join("src/table.rs"));
 
     let inner_entry = function_body(&inbox, "pub enum InboxEntry");
     for required in [
@@ -337,13 +317,16 @@ fn migration_mailbox_roots_and_io_replies_keep_one_typed_owner_surface() {
     assert!(residents.contains("pub fn detach_exact_current_preserving_message("));
     assert!(residents.contains("pub fn detach_exact_current_resetting_message("));
     assert!(!heap_detach.contains("MsgToken"));
-    let method = "stage_resident_signal_recipe";
-    assert!(inbox.contains(&format!("pub(crate) fn {method}(")));
-    assert!(!inbox.contains(&format!("pub fn {method}(")));
-    assert_eq!(
-        rust_source_occurrences(&workspace_root(), &format!(".{method}(")),
-        3,
-        "rooted staging stays crate-private at exact process and scheduler owners"
+    assert!(!inbox.contains("fn stage_resident_signal_recipe("));
+    assert!(
+        !owner.contains("fn stage_resident_signal_recipe(")
+            && !owner.contains("fn stage_resident_identity_signal("),
+        "the stable owner cannot expose an erasing direct-stage authority"
+    );
+    assert!(
+        !table.contains("stage_nonresident_signal_recipe(")
+            && !table.contains("stage_nonresident_identity_signal("),
+        "the process table cannot retain an inactive direct-stage shadow"
     );
     assert!(inbox.contains("fn stage_relationship_signal("));
     let relationship = function_body(&inbox, "fn stage_relationship_signal(");

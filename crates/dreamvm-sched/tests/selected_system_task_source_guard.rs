@@ -103,6 +103,47 @@ fn selected_system_task_effect_detaches_only_after_return_validation() {
 }
 
 #[test]
+fn direct_process_bif_detach_remains_inside_the_complete_running_scope() {
+    let inventory = source("crates/dreamvm-sched/src/root_inventory.rs");
+    for (declaration, terminal) in [
+        (
+            "pub(crate) fn detach_direct_process_bif_argument(",
+            "interp.detach_direct_process_bif_argument(",
+        ),
+        (
+            "pub(crate) fn detach_direct_process_bif_tuple_element(",
+            "interp.detach_direct_process_bif_tuple_element(",
+        ),
+    ] {
+        let body = declaration_body(&inventory, declaration);
+        let scope = body
+            .find("let RootScope {")
+            .expect("the terminal consumes its complete root scope");
+        let running = body
+            .find("let ExecutionRoots::Running {")
+            .expect("the terminal requires a running interpreter");
+        let exact_plan = body
+            .find("RootCountPlan::running(process, interp, x_extent, y_extent)")
+            .expect("the terminal verifies its original root plan");
+        let detach = body
+            .find(terminal)
+            .expect("the enclosed interpreter resolves the lexical source");
+        let retain = body
+            .find("drop((process, zero, table))")
+            .expect("all zero-root owners outlive detachment");
+        assert!(scope < running && running < exact_plan && exact_plan < detach && detach < retain);
+        for forbidden in [
+            "ProcessWord",
+            "ExecutionWord",
+            "direct_process_bif_argument_word",
+            ".x_regs",
+        ] {
+            assert!(!body.contains(forbidden), "raw source escape: {forbidden}");
+        }
+    }
+}
+
+#[test]
 fn selected_system_task_reply_has_typed_retry_and_fatal_preparation() {
     let inbox = source("crates/dreamvm-process/src/inbox.rs");
     let preparation =

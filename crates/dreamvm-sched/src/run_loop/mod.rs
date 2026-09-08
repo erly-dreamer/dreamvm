@@ -151,6 +151,13 @@ enum SelectedFiberResolverAdmission {
     Fatal,
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedFreshChildImport {
+    Installed,
+    Retry,
+    Fatal,
+}
+
 fn direct_placement_reservation_error(
     error: MigrationOverrideReservationError,
 ) -> DirectSpawnError {
@@ -1270,8 +1277,14 @@ impl BeamSlotDriver<'_> {
                 .port_table
                 .close_ports_for_owner_owned_reason(&term_pid, &handle, reason)
             {
-                for (port, _) in closed_ports {
+                for closed in closed_ports {
+                    let (port, _owner, port_data) = closed.into_parts();
                     let _ = active.services().unregister_port(&port);
+                    if let Err(incident) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data)))
+                    {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
                 }
             }
             dreamvm_bif_inet::close_owned_sockets_for_owner_with_owned_reason(
@@ -2471,7 +2484,7 @@ impl Scheduler {
         {
             module
         } else {
-            let Some(module) = self.acquire_current_dispatch_module(&module_idx) else {
+            let Some(module_owner) = self.acquire_current_dispatch_module(&module_idx) else {
                 return SelectedFiberEvalAdmission::Unavailable(
                     crate::task::PreparedResidentFiberEval {
                         module,
@@ -2481,7 +2494,7 @@ impl Scheduler {
                     },
                 );
             };
-            if module
+            if module_owner
                 .module()
                 .resolve_function(function_idx.atom(), arity)
                 .is_none()
@@ -2495,7 +2508,7 @@ impl Scheduler {
                     },
                 );
             }
-            module
+            module_owner
         };
         if !activated.belongs_to_vm(self.kernel.state().identity_domain()) {
             drop(arguments);
@@ -2560,24 +2573,46 @@ impl Scheduler {
         if argument_count != 0 {
             let atom_table = self.kernel.state().arc_atom_table();
             let lease = self.kernel.state().term_domain_lease();
-            let prepared = process.with_selected_fiber_eval_term_scope(|mut scope, roots| {
+            let import = process.with_selected_fiber_eval_term_scope(|mut scope, roots| {
                 interp
                     .with_selected_fiber_eval_argument_slots(argument_count, |outputs| {
-                        scope.prepare_guarded_owned_term_import_batch_install(
+                        let prepared = scope.prepare_guarded_owned_term_import_batch_install(
                             lease,
                             &mut arguments,
-                            |atom| atom_table.intern(atom.as_str()),
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                             outputs,
-                            |admission| Ok::<_, core::convert::Infallible>(roots.admit(admission)),
-                        )
+                            |admission| {
+                                let admitted = roots.admit(admission);
+                                debug_assert!(admitted.is_empty());
+                                Ok::<_, core::convert::Infallible>(
+                                    dreamvm_gc::Rootset::with_capacity(0),
+                                )
+                            },
+                        );
+                        let installer = match prepared {
+                            Ok(installer) => installer,
+                            Err(
+                                ImportFailure::Inventory(_)
+                                | ImportFailure::RootScratchAllocationFailure,
+                            ) => return SelectedFreshChildImport::Retry,
+                            Err(
+                                ImportFailure::TermDomain(_)
+                                | ImportFailure::OwnedTerm(_)
+                                | ImportFailure::OutputArity { .. },
+                            ) => return SelectedFreshChildImport::Fatal,
+                        };
+                        match installer.install_import_batch() {
+                            Ok(commit) if !commit.retirement_incident => {
+                                SelectedFreshChildImport::Installed
+                            }
+                            Ok(_) | Err(_) => SelectedFreshChildImport::Fatal,
+                        }
                     })
                     .expect("a validated BEAM arity fits the resident X bank")
             });
-            let installer = match prepared {
-                Ok(Ok(installer)) => installer,
-                Ok(Err(
-                    ImportFailure::Inventory(_) | ImportFailure::RootScratchAllocationFailure,
-                )) => {
+            match import {
+                Ok(SelectedFreshChildImport::Installed) => {}
+                Ok(SelectedFreshChildImport::Retry) => {
                     return SelectedFiberEvalAdmission::Retry(
                         crate::task::PreparedResidentFiberEval {
                             module,
@@ -2589,16 +2624,9 @@ impl Scheduler {
                         },
                     );
                 }
-                Ok(Err(
-                    ImportFailure::TermDomain(_)
-                    | ImportFailure::OwnedTerm(_)
-                    | ImportFailure::OutputArity { .. },
-                ))
-                | Err(_) => return SelectedFiberEvalAdmission::Fatal,
-            };
-            match installer.install_import_batch() {
-                Ok(commit) if !commit.retirement_incident => {}
-                Ok(_) | Err(_) => return SelectedFiberEvalAdmission::Fatal,
+                Ok(SelectedFreshChildImport::Fatal) | Err(_) => {
+                    return SelectedFiberEvalAdmission::Fatal;
+                }
             }
         }
         debug_assert!(arguments.as_ref().is_none_or(Vec::is_empty));
@@ -2723,22 +2751,46 @@ impl Scheduler {
         let mut arguments = Some(arguments);
         let atom_table = self.kernel.state().arc_atom_table();
         let lease = self.kernel.state().term_domain_lease();
-        let prepared = process.with_selected_fiber_resolver_term_scope(|mut scope, roots| {
+        let import = process.with_selected_fiber_resolver_term_scope(|mut scope, roots| {
             interp
                 .with_selected_fiber_resolver_argument_slot(|outputs| {
-                    scope.prepare_guarded_owned_term_import_batch_install(
+                    let prepared = scope.prepare_guarded_owned_term_import_batch_install(
                         lease,
                         &mut arguments,
-                        |atom| atom_table.intern(atom.as_str()),
+                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
                         outputs,
-                        |admission| Ok::<_, core::convert::Infallible>(roots.admit(admission)),
-                    )
+                        |admission| {
+                            let admitted = roots.admit(admission);
+                            debug_assert!(admitted.is_empty());
+                            Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(
+                                0,
+                            ))
+                        },
+                    );
+                    let installer = match prepared {
+                        Ok(installer) => installer,
+                        Err(
+                            ImportFailure::Inventory(_)
+                            | ImportFailure::RootScratchAllocationFailure,
+                        ) => return SelectedFreshChildImport::Retry,
+                        Err(
+                            ImportFailure::TermDomain(_)
+                            | ImportFailure::OwnedTerm(_)
+                            | ImportFailure::OutputArity { .. },
+                        ) => return SelectedFreshChildImport::Fatal,
+                    };
+                    match installer.install_import_batch() {
+                        Ok(commit) if !commit.retirement_incident => {
+                            SelectedFreshChildImport::Installed
+                        }
+                        Ok(_) | Err(_) => SelectedFreshChildImport::Fatal,
+                    }
                 })
                 .expect("one resolver argument fits the resident X bank")
         });
-        let installer = match prepared {
-            Ok(Ok(installer)) => installer,
-            Ok(Err(ImportFailure::Inventory(_) | ImportFailure::RootScratchAllocationFailure)) => {
+        match import {
+            Ok(SelectedFreshChildImport::Installed) => {}
+            Ok(SelectedFreshChildImport::Retry) => {
                 return SelectedFiberResolverAdmission::Retry(
                     crate::task::PreparedResidentFiberResolver {
                         module,
@@ -2750,16 +2802,9 @@ impl Scheduler {
                     },
                 );
             }
-            Ok(Err(
-                ImportFailure::TermDomain(_)
-                | ImportFailure::OwnedTerm(_)
-                | ImportFailure::OutputArity { .. },
-            ))
-            | Err(_) => return SelectedFiberResolverAdmission::Fatal,
-        };
-        match installer.install_import_batch() {
-            Ok(commit) if !commit.retirement_incident => {}
-            Ok(_) | Err(_) => return SelectedFiberResolverAdmission::Fatal,
+            Ok(SelectedFreshChildImport::Fatal) | Err(_) => {
+                return SelectedFiberResolverAdmission::Fatal;
+            }
         }
         debug_assert!(arguments.as_ref().is_none_or(Vec::is_empty));
         interp.ip = entry_ip;

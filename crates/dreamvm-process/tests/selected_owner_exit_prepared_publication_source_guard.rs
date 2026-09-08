@@ -35,6 +35,7 @@ fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'sourc
 #[test]
 fn signal_and_wake_hold_both_admissions_until_durable() {
     let inbox = source("inbox.rs");
+    let owner = source("resident_owner.rs");
     let table = source("table.rs");
     let admission = declaration_body(&inbox, "pub(crate) struct PreparedResidentSignalCommit");
     assert!(admission.contains("MutexGuard"));
@@ -69,6 +70,12 @@ fn signal_and_wake_hold_both_admissions_until_durable() {
         .expect("publication notifies after durable commit");
     assert!(producer_at < commit.len());
     assert!(channel_at < signal_at && signal_at < wake_at && wake_at < notify_at);
+    assert!(routed.contains("let entries = signal_commit.abort();"));
+    assert!(routed.contains("retire_unpublished_selected_signal_entry(owner, entry"));
+    assert!(commit.contains("Err(signal)"));
+    assert!(commit.contains("signal.into_uncommitted_entry()"));
+    assert!(!owner.contains("fn stage_resident_signal_recipe("));
+    assert!(!owner.contains("fn stage_resident_identity_signal("));
 }
 
 #[test]

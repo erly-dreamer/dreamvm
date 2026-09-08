@@ -48,12 +48,12 @@ use erly_symbols::Pid as ErlPid;
 use erly_symbols::{Atom, NodeName};
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
+use super::helpers::term_to_exit_reason_sched;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use super::helpers::{
     apply_nodedown_to_kernel, apply_nodeup_to_subscribers, forward_node_event_to_net_kernel,
 };
 use super::helpers::{build_busy_port_monitor_msg, collect_list_terms};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use super::helpers::term_to_exit_reason_sched;
 use crate::{NoprocReply, Scheduler, Task};
 
 #[cfg(test)]
@@ -4754,9 +4754,8 @@ impl Scheduler {
                         return;
                     }
                     dreamvm_node_substrate::ResidentHostOp::ExitSource { to, source, ack } => {
-                        self.kernel.accept_selected_host_exit_source(
-                            subject, generation, to, source, ack,
-                        );
+                        self.kernel
+                            .accept_selected_host_exit_source(subject, generation, to, source, ack);
                         return;
                     }
                     dreamvm_node_substrate::ResidentHostOp::ReplySource { target, source } => {
@@ -5079,7 +5078,10 @@ impl Scheduler {
                         to,
                         request_id: request_ref,
                         result: Some(pid),
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         error_reason: String::new(),
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        error_reason: Atom::known("undefined"),
                         link_setup: false,
                         monitor_setup: false,
                     },
@@ -5088,7 +5090,10 @@ impl Scheduler {
                         to,
                         request_id: request_ref,
                         result: None,
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         error_reason: reason.as_str().to_owned(),
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        error_reason: reason,
                         link_setup: false,
                         monitor_setup: false,
                     },
@@ -5984,16 +5989,15 @@ impl Scheduler {
                 }
                 let (target, mut remaining) = source.into_parts();
                 remaining.reverse();
-                self.io.pending_selected_native_apply_fun =
-                    Some(PendingSelectedNativeApplyFun {
-                        state: PendingSelectedNativeApplyFunState::Build {
-                            target,
-                            remaining,
-                            current: None,
-                            values,
-                        },
-                        route,
-                    });
+                self.io.pending_selected_native_apply_fun = Some(PendingSelectedNativeApplyFun {
+                    state: PendingSelectedNativeApplyFunState::Build {
+                        target,
+                        remaining,
+                        current: None,
+                        values,
+                    },
+                    route,
+                });
             }
             PendingSelectedNativeApplyFunState::Build {
                 target,
@@ -6005,10 +6009,7 @@ impl Scheduler {
                     let Some(source) = remaining.pop() else {
                         self.io.pending_selected_native_apply_fun =
                             Some(PendingSelectedNativeApplyFun {
-                                state: PendingSelectedNativeApplyFunState::Ready {
-                                    target,
-                                    values,
-                                },
+                                state: PendingSelectedNativeApplyFunState::Ready { target, values },
                                 route,
                             });
                         return;
@@ -6043,7 +6044,9 @@ impl Scheduler {
                     self.kernel.state().term_domain_lease(),
                     owned,
                     plan,
-                    |atom: erly_symbols::Atom| self.kernel.state().atom_table().intern(atom.as_str()),
+                    |atom: erly_symbols::Atom| {
+                        self.kernel.state().atom_table().intern(atom.as_str())
+                    },
                 ) {
                     Ok((value, retirement_incident)) => {
                         if retirement_incident {
@@ -6072,16 +6075,15 @@ impl Scheduler {
                         return;
                     }
                 }
-                self.io.pending_selected_native_apply_fun =
-                    Some(PendingSelectedNativeApplyFun {
-                        state: PendingSelectedNativeApplyFunState::Build {
-                            target,
-                            remaining,
-                            current,
-                            values,
-                        },
-                        route,
-                    });
+                self.io.pending_selected_native_apply_fun = Some(PendingSelectedNativeApplyFun {
+                    state: PendingSelectedNativeApplyFunState::Build {
+                        target,
+                        remaining,
+                        current,
+                        values,
+                    },
+                    route,
+                });
             }
             PendingSelectedNativeApplyFunState::Ready { target, values } => {
                 self.continue_selected_native_apply_fun(target, values, route, true);
@@ -6118,7 +6120,8 @@ impl Scheduler {
                 values,
                 route,
             };
-            let Some(operation) = self.park_host_apply_for_autoload(&module_index, operation) else {
+            let Some(operation) = self.park_host_apply_for_autoload(&module_index, operation)
+            else {
                 return;
             };
             let crate::io::PendingHostApply::Fun {
@@ -7660,10 +7663,7 @@ impl Scheduler {
                         incident: None,
                         ..
                     } => {
-                        self.terminate_process_immediately(
-                            &watcher_key,
-                            ExitReason::SystemLimit,
-                        );
+                        self.terminate_process_immediately(&watcher_key, ExitReason::SystemLimit);
                     }
                 }
             }
@@ -8238,8 +8238,9 @@ impl Scheduler {
                         }
                     }
                     #[cfg(feature = "term-heap-kernel-migration")]
-                    (None, Err(ProcessEffectError::EncodingUnavailable)) => self
-                        .terminate_process_immediately(&from_key, ExitReason::SystemLimit),
+                    (None, Err(ProcessEffectError::EncodingUnavailable)) => {
+                        self.terminate_process_immediately(&from_key, ExitReason::SystemLimit)
+                    }
                     (None, _) => {}
                 }
             }
@@ -8259,12 +8260,8 @@ impl Scheduler {
                     #[cfg(not(feature = "term-heap-kernel-migration"))]
                     {
                         self.kernel.with_resident_ops(|residents| {
-                            residents.deliver_immediate_named_down(
-                                &from_key,
-                                &ref_,
-                                &name_idx,
-                                "noproc",
-                            )
+                            residents
+                                .deliver_immediate_named_down(&from_key, &ref_, &name_idx, "noproc")
                         });
                         Ok(ProcessEffectOutcome::Done)
                     }
@@ -8320,8 +8317,9 @@ impl Scheduler {
                 match (ack, outcome) {
                     (Some(ack), outcome) => ack.complete(outcome),
                     #[cfg(feature = "term-heap-kernel-migration")]
-                    (None, Err(ProcessEffectError::EncodingUnavailable)) => self
-                        .terminate_process_immediately(&from_key, ExitReason::SystemLimit),
+                    (None, Err(ProcessEffectError::EncodingUnavailable)) => {
+                        self.terminate_process_immediately(&from_key, ExitReason::SystemLimit)
+                    }
                     (None, _) => {}
                 }
             }
@@ -9418,7 +9416,9 @@ impl Scheduler {
                 is_hidden,
             } => {
                 let node = node.clone();
-                self.apply_selected_nodeup_event(event, node, *connection_id, *is_hidden, true)
+                let connection_id = *connection_id;
+                let is_hidden = *is_hidden;
+                self.apply_selected_nodeup_event(event, node, connection_id, is_hidden, true)
             }
             DistEvent::NodeUpShard {
                 node,
@@ -9426,7 +9426,9 @@ impl Scheduler {
                 is_hidden,
             } => {
                 let node = node.clone();
-                self.apply_selected_nodeup_event(event, node, *connection_id, *is_hidden, false)
+                let connection_id = *connection_id;
+                let is_hidden = *is_hidden;
+                self.apply_selected_nodeup_event(event, node, connection_id, is_hidden, false)
             }
             DistEvent::NodeDown { .. } => self.apply_selected_nodedown_event(event, true),
             DistEvent::NodeDownShard { .. } => self.apply_selected_nodedown_event(event, false),

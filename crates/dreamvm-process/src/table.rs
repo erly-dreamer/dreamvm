@@ -1806,9 +1806,10 @@ pub struct PendingDistSpawnReply {
 }
 
 impl PendingDistSpawnReply {
-    /// No collectable `Term`: node-string, pids, ref, an optional pid, an
-    /// error-reason `String`, and two bools. Exhaustive destructure -- see
-    /// the other pending-record proofs.
+    /// No collectable `Term`: node-string, pids, ref, an optional pid, a
+    /// default-runtime reason `String` or selected canonical reason `Atom`, and
+    /// two bools. Exhaustive destructure follows the other pending-record
+    /// proofs.
     fn assert_detached_root_contract(&self) {
         let Self {
             peer_node,
@@ -7253,60 +7254,6 @@ impl ResidentRetirement {
 }
 
 impl ProcessState {
-    /// Stage one selected resident signal after the concrete owner proved the
-    /// target is not resident on its own scheduler.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    pub fn stage_nonresident_signal_recipe(
-        &self,
-        target: &Pid,
-        recipe: crate::ResidentSignalPublicationRecipe,
-    ) -> bool {
-        let Some(outbox) = self.cross_sched.as_ref() else {
-            return false;
-        };
-        let Ok(route) = self.pid_directory.resolve_route(target) else {
-            return false;
-        };
-        let Some(home) = outbox.staged_wake_home(&route) else {
-            return false;
-        };
-        if !route.producer().stage_resident_signal_recipe(recipe) {
-            return false;
-        }
-        outbox.record_activity();
-        outbox.record_delivery_stage();
-        assert!(
-            outbox.post_routed_wake(home, route),
-            "an admitted resident signal lost its exact-route lane"
-        );
-        true
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    pub fn stage_nonresident_identity_signal(&self, target: &Pid, signal: Signal) -> bool {
-        let Some(outbox) = self.cross_sched.as_ref() else {
-            return false;
-        };
-        let Ok(route) = self.pid_directory.resolve_route(target) else {
-            return false;
-        };
-        let Some(home) = outbox.staged_wake_home(&route) else {
-            return false;
-        };
-        if !route.producer().stage_relationship_signal(signal) {
-            return false;
-        }
-        outbox.record_activity();
-        outbox.record_delivery_stage();
-        assert!(
-            outbox.post_routed_wake(home, route),
-            "an admitted relationship response lost its exact-route lane"
-        );
-        true
-    }
-
     /// Install the VM-shared late-spawn cleanup registry on this scheduler's
     /// resident-independent state.
     pub fn install_dist_spawn_cleanup_registry(&mut self, registry: Arc<DistSpawnCleanupRegistry>) {
@@ -11047,34 +10994,6 @@ impl crate::ResidentOwner for ProcessTable {
     #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_prepared_fiber_apply_cancels(&mut self, runners: PreparedOwnedBatch<Pid>) {
         self.pending_fiber_apply_cancels.commit_prepared(runners);
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn stage_resident_signal_recipe(
-        &mut self,
-        target: &Pid,
-        recipe: crate::ResidentSignalPublicationRecipe,
-    ) -> bool {
-        if let Some(producer) = self.get(target).map(|process| process.inbox.producer()) {
-            if !producer.stage_resident_signal_recipe(recipe) {
-                return false;
-            }
-            self.pending_wakeups.push(target.clone());
-            return true;
-        }
-        self.state.stage_nonresident_signal_recipe(target, recipe)
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn stage_resident_identity_signal(&mut self, target: &Pid, signal: Signal) -> bool {
-        if let Some(producer) = self.get(target).map(|process| process.inbox.producer()) {
-            if !producer.stage_relationship_signal(signal) {
-                return false;
-            }
-            self.pending_wakeups.push(target.clone());
-            return true;
-        }
-        self.state.stage_nonresident_identity_signal(target, signal)
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]

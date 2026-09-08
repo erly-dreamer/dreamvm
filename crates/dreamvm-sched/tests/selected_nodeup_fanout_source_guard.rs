@@ -122,6 +122,33 @@ fn nodeup_snapshot_precedes_every_visible_effect() {
 }
 
 #[test]
+fn nodeup_dispatch_ends_every_borrow_before_transferring_the_fifo_front() {
+    let drain = include_str!("../src/run_loop/drain.rs");
+    let dispatch = rust_item(drain, "fn apply_selected_dist_event(");
+    assert_eq!(
+        dispatch
+            .matches("let connection_id = *connection_id;")
+            .count(),
+        2,
+        "primary and shard node-up events copy their scalar coordinates"
+    );
+    assert_eq!(
+        dispatch.matches("let is_hidden = *is_hidden;").count(),
+        2,
+        "primary and shard node-up events copy their visibility bit"
+    );
+    for primary in ["true)", "false)"] {
+        let call = format!(
+            "self.apply_selected_nodeup_event(event, node, connection_id, is_hidden, {primary}"
+        );
+        assert!(
+            dispatch.contains(&call),
+            "the exact FIFO front must move only after its borrowed fields are copied"
+        );
+    }
+}
+
+#[test]
 fn nodeup_builds_each_otp_message_shape_without_legacy_terms() {
     let drain = include_str!("../src/run_loop/drain.rs");
     let build = rust_item(drain, "fn prepare_selected_nodeup_message_plan(");

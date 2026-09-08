@@ -162,6 +162,18 @@ fn private_child_import_has_one_empty_inventory_and_one_result_route() {
     ] {
         assert!(child.contains(required), "missing child step {required}");
     }
+    let scope = child
+        .find("let import = process.with_selected_fiber_resolver_term_scope")
+        .expect("the private resolver owns one lexical import scope");
+    let install = child
+        .find("installer.install_import_batch()")
+        .expect("the import commits before its heap scope ends");
+    let finish = child
+        .find("match import")
+        .expect("the scope returns only a typed terminal");
+    assert!(scope < install && install < finish);
+    assert!(child.contains("|atom: erly_symbols::Atom|"));
+    assert!(child.contains("SelectedFreshChildImport::Retry"));
 
     let drain = read(root.join("crates/dreamvm-sched/src/run_loop/drain.rs"));
     let start = item(&drain, "pub(super) fn start_selected_fiber_resolver(");

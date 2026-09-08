@@ -329,8 +329,10 @@ fn selected_preparation_validates_every_staged_variant_before_install() {
     assert!(prepared.contains("Message("));
     assert!(prepared.contains("Signal("));
     assert!(prepared.contains("Identity("));
-    assert!(source.contains("pub(crate) fn stage_resident_signal_recipe("));
-    assert!(!source.contains("pub fn stage_resident_signal_recipe("));
+    assert!(!source.contains("fn stage_resident_signal_recipe("));
+    let owner = include_str!("../../dreamvm-process/src/resident_owner.rs");
+    assert!(!owner.contains("fn stage_resident_signal_recipe("));
+    assert!(!owner.contains("fn stage_resident_identity_signal("));
 }
 
 #[test]
