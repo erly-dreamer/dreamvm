@@ -385,13 +385,14 @@ pub use resident_ops::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub use resident_ops::{ResidentHibernate3ArgumentFailure, ResidentHibernate3ArgumentShape};
+pub use resident_ops::{
+    PreparedResidentInetControlForward, ResidentInetControlMailboxPreparation,
+    ResidentInetControlMailboxPreparationFailure, ResidentNativeMailboxDetachRequest,
+    ResidentNativeMailboxDetachSession,
+};
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub use resident_ops::{
-    ResidentInetControlMailboxPreparation, ResidentInetControlMailboxPreparationFailure,
-    ResidentNativeMailboxDetachRequest, ResidentNativeMailboxDetachSession,
-};
+pub use resident_ops::{ResidentHibernate3ArgumentFailure, ResidentHibernate3ArgumentShape};
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use resident_ops::{ResidentNativeMailboxTakeFailure, ResidentNativeMailboxTermScope};

@@ -36145,6 +36145,7 @@ impl ProcessKernel {
     /// native owner invariant fails while the bounded pass is driven. It also
     /// propagates the first panic from contained native payload or
     /// [`FiberFuture`] destruction during composite cancellation or close.
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     pub fn run_one(&mut self) -> RunResult {
         self.residents
             .claim_current_thread()
@@ -36240,6 +36241,7 @@ impl ProcessKernel {
             .unwrap_or(0)
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     fn enforce_pending_limits(&mut self) -> bool {
         let defaults = self.state().pending_work_defaults().get();
         if defaults.is_empty() && !self.has_pending_work_limited_residents() {
@@ -36264,6 +36266,7 @@ impl ProcessKernel {
         !overloaded.is_empty()
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     fn collect_queue_overloads(
         kernel: &Self,
         pids: impl Iterator<Item = DreamPid>,
@@ -37136,6 +37139,7 @@ impl ProcessKernel {
         self.bounded_rx.len()
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     fn drain_host_ops(&mut self) -> bool {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         {
@@ -37189,6 +37193,7 @@ impl ProcessKernel {
         }
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     fn apply_host_op(&mut self, op: HostOp) {
         let op = match op {
             HostOp::Resident {
@@ -37972,6 +37977,7 @@ impl ProcessKernel {
         self.with_resident(pid, dreamvm_process::Process::memory_bytes)
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     fn send(&mut self, from: DreamPid, dest: SendDest, msg: Term) {
         let Some(from_key) = self.local_pid_key(&from) else {
             return;
@@ -37989,6 +37995,7 @@ impl ProcessKernel {
             .with_resident_ops(|residents| residents.deliver_send(&from_key, &target, &msg, true));
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     fn off_vm_send(&mut self, from: DreamPid, dest: SendDest, msg: Term) {
         if from.local_parts(self.state().identity_domain()).is_none() {
             return;
@@ -38020,6 +38027,7 @@ impl ProcessKernel {
         self.query_rx.try_iter().collect()
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     fn drain_queries(&mut self) -> bool {
         let queries = self.take_queries();
         let progressed = !queries.is_empty();
@@ -38385,6 +38393,7 @@ impl ProcessKernel {
         false
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     fn drain_native_signals(&mut self) -> bool {
         let pids: Vec<_> = self
             .rust_host_pids()
@@ -44595,6 +44604,43 @@ mod tests {
         kernel
     }
 
+    #[test]
+    fn selected_beam_excludes_the_duplicate_process_kernel_driver() {
+        let process_kernel = include_str!("process_kernel.rs");
+        let selected_beam_exclusion =
+            "#[cfg(not(all(feature = \"beam\", feature = \"term-heap-kernel-migration\")))]";
+        for signature in [
+            "    pub fn run_one(&mut self) -> RunResult {",
+            "    fn enforce_pending_limits(&mut self) -> bool {",
+            "    fn collect_queue_overloads(",
+            "    fn drain_host_ops(&mut self) -> bool {",
+            "    fn apply_host_op(&mut self, op: HostOp) {",
+            "    fn send(&mut self, from: DreamPid, dest: SendDest, msg: Term) {",
+            "    fn off_vm_send(&mut self, from: DreamPid, dest: SendDest, msg: Term) {",
+            "    fn drain_queries(&mut self) -> bool {",
+            "    fn drain_native_signals(&mut self) -> bool {",
+        ] {
+            assert!(
+                process_kernel.contains(&format!("{selected_beam_exclusion}\n{signature}")),
+                "selected BEAM must exclude the duplicate driver item {signature}"
+            );
+        }
+
+        let selected_driver = include_str!("run_loop/drain.rs");
+        for authority in [
+            "pub(super) fn drain_host_ops(&mut self)",
+            "self.kernel.drive_selected_off_vm_send()",
+            "self.kernel.drive_selected_off_vm_call()",
+            "self.kernel.take_one_trusted_host_op()",
+            "self.kernel.take_one_bounded_host_op()",
+        ] {
+            assert!(
+                selected_driver.contains(authority),
+                "the selected scheduler driver must retain {authority}"
+            );
+        }
+    }
+
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     struct TraceBlockedSelectedHost {
         pid: DreamPid,
@@ -44756,97 +44802,6 @@ mod tests {
             }
         };
         kernel.finish_prepared_selected_resident_terminal(prepared);
-        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
-        assert_eq!(exits.load(Ordering::SeqCst), 1);
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-        assert_eq!(retired_messages.load(Ordering::SeqCst), 1);
-        assert!(kernel.resident_pid(&pid).is_none());
-    }
-
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn selected_host_op_reply_head_blocks_later_ingress_and_callback() {
-        let mut kernel = claimed_kernel();
-        kernel.set_vm_registries(Arc::new(dreamvm_bif_erlang::VmRegistries::new()));
-        let pid = kernel.spawn_resident(SpawnOpts::default());
-        let directory = kernel
-            .state()
-            .pid_directory_handle()
-            .directory_generation(&pid)
-            .expect("the selected host has one directory generation");
-        let callbacks = Arc::new(AtomicUsize::new(0));
-        let exits = Arc::new(AtomicUsize::new(0));
-        let drops = Arc::new(AtomicUsize::new(0));
-        let retired_messages = Arc::new(AtomicUsize::new(0));
-        let prepared = kernel
-            .host_attachments
-            .prepare_active(
-                Box::new(TraceBlockedSelectedHost {
-                    pid: pid.clone(),
-                    pending_message: Some(OwnedTerm::portable_atom(erly_symbols::Atom::known(
-                        "retained_callback_message",
-                    ))),
-                    callbacks: Arc::clone(&callbacks),
-                    exits: Arc::clone(&exits),
-                    drops: Arc::clone(&drops),
-                    retired_messages: Arc::clone(&retired_messages),
-                }),
-                directory,
-            )
-            .expect("the selected host attachment reserves");
-        let key = kernel.host_attachments.install_prepared_active(prepared);
-        let mut lease = kernel
-            .residents
-            .lease_pid(&pid)
-            .expect("the fixture Store remains coherent")
-            .expect("the selected host remains resident");
-        lease.replace_execution_for_test(ResidentExecution::Active(ActiveExecution::RustHost(key)));
-        lease.finish_parked();
-
-        let reply = dreamvm_messaging::ReplyTo::from_selected_parts(
-            pid.clone(),
-            kernel.state().mint_ref(),
-            OwnedTerm::portable_atom(erly_symbols::Atom::known("reply_tag")),
-            false,
-        );
-        let (target, source) = reply
-            .into_unscoped_node_reply_source(23_i64)
-            .expect("the unscoped reply retains one semantic source");
-        let ingress = kernel.host_op_sender();
-        ingress
-            .send(HostOp::Resident {
-                subject: pid.clone(),
-                generation: directory,
-                op: ResidentHostOp::ReplySource { target, source },
-            })
-            .expect("the semantic reply reaches the owner lane");
-        ingress
-            .send(HostOp::Resident {
-                subject: pid.clone(),
-                generation: directory,
-                op: ResidentHostOp::TerminateSelf { reason: None },
-            })
-            .expect("one later HostOp waits behind the semantic reply");
-
-        assert!(kernel.drain_host_ops());
-        assert!(kernel.selected_host_op_cutoff_active());
-        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
-        let (progressed, fatal) = kernel.drive_rust_hosts_with(|_, _, _| {});
-        assert!(progressed, "a restored retry nominates another host pass");
-        assert!(fatal.is_empty());
-        assert!(kernel.selected_host_op_cutoff_active());
-        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
-
-        assert!(matches!(
-            kernel.host_op_rx.try_recv(),
-            Ok(HostOp::Resident {
-                subject,
-                generation,
-                op: ResidentHostOp::TerminateSelf { reason: None },
-            }) if subject == pid && generation == directory
-        ));
-        kernel.exit_process(&pid, ExitReason::Kill);
-        assert!(!kernel.selected_host_op_cutoff_active());
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
         assert_eq!(exits.load(Ordering::SeqCst), 1);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
@@ -50807,6 +50762,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     #[test]
     fn host_name_monitor_demonitors_the_creation_time_target_after_reassignment() {
         let mut kernel = ProcessKernel::with_atom_table(AtomTable::new(0));
@@ -50928,6 +50884,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     #[test]
     fn deferred_dead_monitor_has_no_down_until_commit() {
         let mut kernel = claimed_kernel();
@@ -50982,6 +50939,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     #[test]
     fn stale_resident_effects_are_inert_and_complete_owned_terminals() {
         let mut kernel = claimed_kernel();
@@ -51088,6 +51046,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     #[test]
     fn deferred_link_validates_without_publishing_and_commits_target_loss_as_noproc() {
         let mut kernel = claimed_kernel();
@@ -51148,6 +51107,7 @@ mod tests {
             .expect("source remains alive");
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     #[test]
     fn deferred_link_commit_does_not_overtake_an_older_fatal_exit() {
         let mut kernel = claimed_kernel();
@@ -51210,6 +51170,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     #[test]
     fn deferred_link_rejects_a_target_dead_at_prepare() {
         let mut kernel = claimed_kernel();
@@ -51234,6 +51195,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     #[test]
     fn deferred_link_rejects_a_pending_fatal_exit_at_prepare() {
         let mut kernel = claimed_kernel();
@@ -51267,6 +51229,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     #[test]
     fn fire_and_forget_exit_remains_available_during_source_termination() {
         let mut kernel = claimed_kernel();
@@ -51293,6 +51256,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     #[test]
     fn native_signal_limit_uses_typed_overflow_reason() {
         let mut kernel = claimed_kernel();
@@ -51346,6 +51310,7 @@ mod tests {
         assert!(matches!(parts[1].view(), ReprView::Int(1)));
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     #[test]
     fn unbounded_queue_policy_keeps_native_scan_fast_path_disarmed() {
         let mut kernel = claimed_kernel();
@@ -51364,6 +51329,7 @@ mod tests {
         assert!(kernel.state().pending_work_defaults().get().is_empty());
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     #[test]
     fn per_process_limit_is_enforced_under_unbounded_vm_default() {
         let mut kernel = claimed_kernel();
@@ -51620,6 +51586,7 @@ mod tests {
         assert_eq!(kernel.resolve_fiber_dest(&destination), None);
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     #[test]
     fn native_process_kernel_rejects_remote_lifecycle_effects() {
         let mut kernel = claimed_kernel();
@@ -51665,6 +51632,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     #[test]
     fn ackless_remote_monitor_without_distribution_delivers_noconnection_down() {
         let mut kernel = claimed_kernel();
@@ -51713,6 +51681,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     #[test]
     fn native_liveness_query_preserves_local_and_nonlocal_terminals() {
         let mut kernel = claimed_kernel();
@@ -51780,6 +51749,7 @@ mod tests {
         assert!(!dead_rx.recv().expect("the dead query replies"));
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     #[test]
     fn query_authority_rejects_foreign_domain_pid_with_matching_wire_fields() {
         let mut kernel = claimed_kernel();
@@ -51841,6 +51811,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
     #[test]
     fn native_process_summary_query_preserves_owned_fields_and_terminal_none() {
         let mut kernel = claimed_kernel();

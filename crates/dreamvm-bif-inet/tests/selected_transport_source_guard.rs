@@ -432,3 +432,29 @@ fn selected_controlling_process_traces_receive_before_forward_send() {
         .expect("selected SEND continuation");
     assert!(prepare_receive < commit_receive && commit_receive < remove && remove < send);
 }
+
+#[test]
+fn selected_inet_forward_carrier_keeps_the_removal_proof_opaque_and_owned() {
+    let process_facade = include_str!("../../dreamvm-process/src/lib.rs");
+    let task = include_str!("../../dreamvm-sched/src/task.rs");
+    let export = process_facade
+        .find("PreparedResidentInetControlForward")
+        .expect("selected inet removal proof facade");
+    let cfg = process_facade[..export]
+        .rfind("#[cfg(feature = \"term-heap-kernel-migration\")]")
+        .expect("selected inet removal proof cfg");
+    assert!(export - cfg < 250);
+
+    let carrier = task
+        .split_once("pub(crate) struct PendingResidentInetControlForward")
+        .expect("selected inet forward carrier")
+        .1
+        .split_once("/// Postcommit native-fiber outcome")
+        .expect("selected inet forward carrier boundary")
+        .0;
+    assert!(carrier.contains("dreamvm_process::PreparedResidentInetControlForward"));
+    assert!(carrier.contains("message: dreamvm_term::OwnedTerm"));
+    assert!(carrier.contains("trace: Option<PendingResidentReceiveTrace>"));
+    assert!(!carrier.contains("OffHeapTerm"));
+    assert!(!carrier.contains("message: dreamvm_term::Term"));
+}

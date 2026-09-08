@@ -813,8 +813,10 @@ impl BeamSlotDriver<'_> {
             active.retain_active_terminal_contained_incident(incident);
         }
     }
+}
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Scheduler {
     fn settle_active_beam_completion(
         &mut self,
         completion: (Option<RunResult>, PostBeamSlotEffect),
@@ -862,7 +864,9 @@ impl BeamSlotDriver<'_> {
         }
         result.expect("a non-node active completion retains its scheduler result")
     }
+}
 
+impl BeamSlotDriver<'_> {
     /// Apply one completed autoload to the exact Task and Process leased for
     /// this slot before interpreter dispatch resumes.
     fn apply_autoload_completion(
@@ -1768,7 +1772,7 @@ impl Scheduler {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
     fn resolve_system_logger(&mut self) -> Option<DreamPid> {
         let flag = self.env.vm_registries.system_flags.system_logger();
         self.resolve_system_logger_destination(&flag)
@@ -1806,6 +1810,7 @@ impl Scheduler {
     /// A no-op when no system logger is reachable (the bare-VM unit-test path
     /// without a kernel boot, or a proxy parked on `undefined`): there is
     /// nowhere to route to, matching OTP's `drop_sys_msg`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn emit_uncaught_error_report(
         &mut self,
         report: PendingEmulatorErrorReport,

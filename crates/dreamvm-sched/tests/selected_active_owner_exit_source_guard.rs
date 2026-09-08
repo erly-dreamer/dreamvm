@@ -115,6 +115,15 @@ fn selected_active_exit_retains_one_post_close_completion() {
         .find("pending_node_termination.take()")
         .expect("node termination overrides the active result");
     assert!(post_effect < node_override);
+    assert!(run_loop.contains(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\nimpl Scheduler {\n    fn settle_active_beam_completion("
+    ));
+    assert!(settle.contains("self.route_transient_apply_result(&pid, result)"));
+    assert!(settle.contains("self.route_transient_apply_exception("));
+    assert!(settle.contains("self.emit_selected_uncaught_error_report(report)"));
+    assert!(run_loop.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    fn emit_uncaught_error_report("
+    ));
 }
 
 #[test]

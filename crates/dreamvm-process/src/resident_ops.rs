@@ -10249,6 +10249,53 @@ mod native_mailbox_tests {
     use dreamvm_gc::{ProcessHeap, Rootset};
     use dreamvm_term::{PreparedTermBuildPlan, TermBuildRootMap};
 
+    struct ForwardAllInetSource {
+        socket: dreamvm_term::ResourceRef,
+        old_owner: Pid,
+    }
+
+    impl dreamvm_resources::inet_control::SelectedPausedInetControlSource for ForwardAllInetSource {
+        fn socket(&self) -> &dreamvm_term::ResourceRef {
+            &self.socket
+        }
+
+        fn protocol(&self) -> dreamvm_resources::inet_control::SelectedInetControlProtocol {
+            dreamvm_resources::inet_control::SelectedInetControlProtocol::Tcp
+        }
+
+        fn old_owner(&self) -> &Pid {
+            &self.old_owner
+        }
+
+        fn prior_active(&self) -> dreamvm_resources::socket_delivery::ActiveMode {
+            dreamvm_resources::socket_delivery::ActiveMode::Passive
+        }
+
+        fn classify_message(
+            &self,
+            _message: &dreamvm_term::RegionSetTermRef<'_>,
+        ) -> Result<
+            dreamvm_resources::inet_control::SelectedInetMailboxDisposition,
+            dreamvm_term::RegionSetTermProjectionRejection,
+        > {
+            Ok(dreamvm_resources::inet_control::SelectedInetMailboxDisposition::Forward)
+        }
+
+        fn retarget(
+            self: Box<Self>,
+            _new_owner: Pid,
+        ) -> dreamvm_resources::inet_control::SelectedInetControlResult {
+            dreamvm_resources::inet_control::SelectedInetControlResult::Ok
+        }
+
+        fn finish_passive(
+            self: Box<Self>,
+            result: dreamvm_resources::inet_control::SelectedInetControlResult,
+        ) -> dreamvm_resources::inet_control::SelectedInetControlResult {
+            result
+        }
+    }
+
     fn fixture_process() -> (Process, ProcessHeap, ProcessTable) {
         let table = ProcessTable::new(Arc::new(AtomTable::default()));
         let identity_domain = table.identity_domain().clone();
@@ -10407,6 +10454,53 @@ mod native_mailbox_tests {
         process
             .inbox
             .publish_reserved_messages(reservation, roots.into_boxed_slice(), None);
+    }
+
+    #[test]
+    fn selected_inet_forward_proof_is_public_and_commits_only_at_the_terminal() {
+        let proof = dreamvm_term::execution_word_proof();
+        let payload = proof.small(29).expect("fixture inet payload");
+        let (mut process, mut heap, table) = fixture_process();
+        publish_message(
+            &mut process,
+            payload,
+            None,
+            InboxMessageTokenPurpose::Preserve,
+            false,
+        );
+        let before = process.inbox.resident_root_counts();
+        let source = ForwardAllInetSource {
+            socket: dreamvm_resources::Resource::new_unregistered(()).as_resource_ref(),
+            old_owner: process.pid.clone(),
+        };
+
+        let prepared = heap.with_term_scope(|mut scope| {
+            ProcessTermContext::new(&mut scope).prepare_next_exact_resident_inet_control_message(
+                &mut process,
+                table.term_domain_lease(),
+                &source,
+                table.identity_domain(),
+            )
+        });
+        let ResidentInetControlMailboxPreparation::Forward {
+            removal,
+            message,
+            trace,
+            saw_tcp_closed,
+        } = prepared.expect("fixture inet message is valid")
+        else {
+            panic!("fixture inet message must prepare one forward")
+        };
+        let removal: crate::PreparedResidentInetControlForward = removal;
+        assert_eq!(process.inbox.resident_root_counts(), before);
+        assert!(process.inbox.has_unscanned_message());
+        assert!(trace.is_none());
+        assert!(!saw_tcp_closed);
+        drop(message);
+
+        commit_prepared_resident_receive_payload_from(&mut process, removal.removal);
+        assert_eq!(process.inbox.resident_root_counts(), (0, 0));
+        assert!(!process.inbox.has_unscanned_message());
     }
 
     fn take(
