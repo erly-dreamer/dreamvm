@@ -17,6 +17,13 @@
 use std::borrow::Cow;
 use std::fmt;
 
+mod streaming;
+
+pub use streaming::{
+    PortableHashAlgorithm, PortableHashCapacityRejection, PortableHashEvent,
+    PortableHashEventRejection, PortableHashStream,
+};
+
 /// A value-normalized arbitrary-precision integer.
 ///
 /// `magnitude_le` is the absolute value in little-endian base-256. Leading

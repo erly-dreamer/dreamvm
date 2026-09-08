@@ -17,10 +17,10 @@ typed limits once. A concrete term crate supplies a borrowed structural view
 through `TermSource`; the hashing core does not require terms to be copied or
 converted into `erly_etf::Term`.
 
-The first adapter lives in `erly-etf`. DREAM's tagged in-VM term will use the
-same core through its own adapter. This separation is deliberate: placing the
-algorithm in `erly-etf` would make an in-memory VM allocate an owned wire-term
-graph before hashing and would encourage parallel implementations.
+The first adapter lives in `erly-etf`. DREAM's tagged in-VM term uses the same
+core through the bounded event stream. This separation is deliberate: placing
+the algorithm in `erly-etf` would make an in-memory VM allocate an owned
+wire-term graph before hashing and would encourage parallel implementations.
 
 ## Start here
 
@@ -56,6 +56,13 @@ time.
   atom-table-index record storage order from one that cannot.
 - `HashOutcome { hash, nodes }` returns the full 32-bit hash and traversal
   work count.
+- `PortableHashStream` accepts serialization-complete semantic events and
+  retains the distinct `make_hash2` or legacy `make_hash` continuation across
+  bounded slices. `try_reserve_events` prepares the exact frame growth before
+  a slice; a capacity refusal consumes no event and changes no hash state.
+- Native-record streams announce each value's atom-table index. The stream
+  rejects a non-increasing value schedule instead of silently hashing
+  definition-order values.
 - `HashError` reports an unsupported additive term, missing native-record
   ordering information, or a broken adapter invariant. It never substitutes
   a plausible-looking hash.
@@ -103,8 +110,9 @@ exact fallback instead of inventing a value.
   protocol values, not a denial-of-service-resistant host hash.
 - Hash table, DETS, ETS, or routing policy. This crate calculates the exact
   hash word; consumers decide how to use it.
-- Scheduler trapping and reduction policy. The node count is returned, while
-  the VM owns yielding.
+- Scheduler trapping and reduction policy. The whole-call API returns a node
+  count and the event API exposes bounded progress, while the VM owns slice
+  size, reduction charging, source rooting, cancellation, and retry policy.
 - I/O, async, logging, global atom tables, or runtime state.
 - DREAM-only resources and internal sentinels. A concrete adapter reports
   them as unsupported or applies an explicit higher-level additive policy.
@@ -142,5 +150,6 @@ them.
 - `erly-etf` exposes a friendly convenience module without copying algorithm
   constants or traversal logic.
 
-Migration of DREAM and indexed DETS lookup are consumer work. They are named
-reasons this shared crate exists, not unfinished surface inside this crate.
+Indexed DETS lookup remains consumer work. DREAM supplies the first live
+bounded-stream consumer without moving its scheduler or root policy into this
+crate.
