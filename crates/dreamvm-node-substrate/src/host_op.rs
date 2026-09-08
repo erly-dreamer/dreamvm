@@ -5,9 +5,11 @@
 //! preserves channel order and wakes an idle scheduler after a successful
 //! enqueue. The scheduler drains each value while it owns both authorities.
 //!
-//! Effects retain DREAM identity provenance and carry detached DREAM terms.
-//! Canonical identities are imported at the native boundary before an effect
-//! becomes visible to the scheduler.
+//! Effects retain DREAM identity provenance. The default runtime carries
+//! detached DREAM terms. The selected runtime instead carries move-only
+//! semantic sources and constructs resident terms only after scheduler
+//! admission. Canonical identities are imported at the native boundary before
+//! an effect becomes visible to the scheduler.
 
 use dreamvm_bif_traits::Sig;
 use dreamvm_messaging::{ProcessEffectError, ReplyScope};
@@ -25,6 +27,333 @@ use dreamvm_term::{OwnedTerm, PreparedTermBuildPlan};
 use erly_symbols::{Atom, NodeName};
 
 use crate::{EvalArgs, LiveNodeIdentity};
+
+/// Shared admission fence for scheduler-owned native ingress.
+///
+/// The gate is held across the open check and channel enqueue. Scheduler
+/// shutdown can therefore close it before swapping receivers without racing a
+/// producer that observed an earlier open state.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct SelectedIngressGate(std::sync::Arc<std::sync::Mutex<bool>>);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedIngressGate {
+    #[must_use]
+    pub fn new() -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(true)))
+    }
+
+    /// Run one enqueue while shutdown admission remains open.
+    ///
+    /// Returns `None` once shutdown seals this gate.
+    pub fn with_open<R>(&self, enqueue: impl FnOnce() -> R) -> Option<R> {
+        let open = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*open {
+            return None;
+        }
+        Some(enqueue())
+    }
+
+    /// Seal all current and future clones before scheduler-owned receivers are
+    /// drained.
+    pub fn close(&self) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Default for SelectedIngressGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Opaque bounded scheduler ingress joined to the selected shutdown fence.
+///
+/// Capacity may be reserved without holding the synchronous shutdown mutex.
+/// The resulting permit rechecks the gate while publishing, so a permit which
+/// predates shutdown either publishes before the sealed drain or returns its
+/// exact operation to the caller.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct SelectedBoundedHostOpSender {
+    sender: tokio::sync::mpsc::Sender<HostOp>,
+    gate: SelectedIngressGate,
+}
+
+/// Exact host operation rejected before scheduler publication.
+///
+/// The recovery envelope is pointer-sized. Dropping it without recovering the
+/// operation retires the complete value under panic containment.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a rejected host operation must be recovered or retired"]
+pub struct SelectedHostOpRejected(Option<Box<HostOp>>);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedHostOpRejected {
+    fn new(op: HostOp) -> Self {
+        Self(Some(Box::new(op)))
+    }
+
+    /// Recover the exact operation rejected before scheduler publication.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if an internal caller violates the one-shot recovery
+    /// invariant after taking the operation.
+    #[must_use]
+    pub fn into_op(mut self) -> HostOp {
+        *self
+            .0
+            .take()
+            .expect("one rejected HostOp is recovered once")
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for SelectedHostOpRejected {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("SelectedHostOpRejected")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for SelectedHostOpRejected {
+    fn drop(&mut self) {
+        let Some(op) = self.0.take() else {
+            return;
+        };
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(op)))
+            && let Err(replacement) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+        {
+            std::mem::forget(replacement);
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedBoundedHostOpTryFailure {
+    Full(SelectedHostOpRejected),
+    Closed(SelectedHostOpRejected),
+}
+
+/// Bounded-ingress refusal with exact, pointer-sized operation recovery.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a rejected bounded HostOp must be recovered or retired"]
+pub struct SelectedBoundedHostOpTryError(Box<SelectedBoundedHostOpTryFailure>);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedBoundedHostOpTryError {
+    fn full(op: HostOp) -> Self {
+        Self(Box::new(SelectedBoundedHostOpTryFailure::Full(
+            SelectedHostOpRejected::new(op),
+        )))
+    }
+
+    fn closed(op: HostOp) -> Self {
+        Self(Box::new(SelectedBoundedHostOpTryFailure::Closed(
+            SelectedHostOpRejected::new(op),
+        )))
+    }
+
+    /// Whether capacity, rather than shutdown, refused the operation.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        matches!(&*self.0, SelectedBoundedHostOpTryFailure::Full(_))
+    }
+
+    /// Recover the exact operation rejected before scheduler publication.
+    #[must_use]
+    pub fn into_op(self) -> HostOp {
+        match *self.0 {
+            SelectedBoundedHostOpTryFailure::Full(rejected)
+            | SelectedBoundedHostOpTryFailure::Closed(rejected) => rejected.into_op(),
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for SelectedBoundedHostOpTryError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("SelectedBoundedHostOpTryError")
+            .field("full", &self.is_full())
+            .finish()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedBoundedHostOpSender {
+    #[must_use]
+    pub fn new(sender: tokio::sync::mpsc::Sender<HostOp>, gate: SelectedIngressGate) -> Self {
+        Self { sender, gate }
+    }
+
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.sender.is_closed() || self.gate.with_open(|| ()).is_none()
+    }
+
+    /// Reserve bounded capacity without crossing the shutdown fence.
+    ///
+    /// # Errors
+    ///
+    /// Returns a channel error when the scheduler has closed bounded ingress.
+    pub async fn reserve(
+        &self,
+    ) -> Result<SelectedBoundedHostOpPermit<'_>, tokio::sync::mpsc::error::SendError<()>> {
+        let permit = self.sender.reserve().await?;
+        Ok(SelectedBoundedHostOpPermit {
+            permit: Some(permit),
+            gate: self.gate.clone(),
+        })
+    }
+
+    /// Wait for capacity, then publish one operation through the shutdown
+    /// fence.
+    ///
+    /// # Errors
+    ///
+    /// Returns a pointer-sized envelope containing the exact operation when
+    /// bounded ingress closes or shutdown seals admission.
+    pub async fn send(&self, op: HostOp) -> Result<(), SelectedHostOpRejected> {
+        let permit = match self.reserve().await {
+            Ok(permit) => permit,
+            Err(_) => return Err(SelectedHostOpRejected::new(op)),
+        };
+        permit.send(op)
+    }
+
+    /// Attempt immediate publication through the bounded shutdown fence.
+    ///
+    /// # Errors
+    ///
+    /// Returns a pointer-sized error which distinguishes capacity refusal
+    /// from closed ingress and preserves the exact operation.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the internal one-shot operation slot is unexpectedly
+    /// empty while this method owns it.
+    pub fn try_send(&self, op: HostOp) -> Result<(), SelectedBoundedHostOpTryError> {
+        let mut pending = Some(op);
+        let mut full = false;
+        match self.gate.with_open(|| {
+            match self.sender.try_send(
+                pending
+                    .take()
+                    .expect("one gated bounded HostOp publication"),
+            ) {
+                Ok(()) => true,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(op)) => {
+                    full = true;
+                    pending = Some(op);
+                    false
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(op)) => {
+                    pending = Some(op);
+                    false
+                }
+            }
+        }) {
+            Some(true) => Ok(()),
+            Some(false) => {
+                let op = pending
+                    .take()
+                    .expect("a bounded refusal preserves its exact HostOp");
+                if full {
+                    Err(SelectedBoundedHostOpTryError::full(op))
+                } else {
+                    Err(SelectedBoundedHostOpTryError::closed(op))
+                }
+            }
+            None => Err(SelectedBoundedHostOpTryError::closed(
+                pending
+                    .take()
+                    .expect("a sealed bounded gate preserves its HostOp"),
+            )),
+        }
+    }
+
+    /// Wait synchronously for capacity, then publish through the shutdown
+    /// fence.
+    ///
+    /// # Errors
+    ///
+    /// Returns a pointer-sized envelope containing the exact operation when
+    /// bounded ingress closes or shutdown seals admission.
+    pub fn blocking_send(&self, op: HostOp) -> Result<(), SelectedHostOpRejected> {
+        loop {
+            match self.sender.try_reserve() {
+                Ok(permit) => {
+                    return SelectedBoundedHostOpPermit {
+                        permit: Some(permit),
+                        gate: self.gate.clone(),
+                    }
+                    .send(op);
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
+                    if self.gate.with_open(|| ()).is_none() {
+                        return Err(SelectedHostOpRejected::new(op));
+                    }
+                    std::thread::yield_now();
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
+                    return Err(SelectedHostOpRejected::new(op));
+                }
+            }
+        }
+    }
+}
+
+/// One reserved bounded slot whose final publication remains shutdown-fenced.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedBoundedHostOpPermit<'sender> {
+    permit: Option<tokio::sync::mpsc::Permit<'sender, HostOp>>,
+    gate: SelectedIngressGate,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedBoundedHostOpPermit<'_> {
+    /// Publish the reserved operation through the shutdown fence.
+    ///
+    /// # Errors
+    ///
+    /// Returns a pointer-sized envelope containing the exact operation when
+    /// shutdown sealed admission after capacity was reserved.
+    pub fn send(mut self, op: HostOp) -> Result<(), SelectedHostOpRejected> {
+        let mut pending = Some(op);
+        self.gate
+            .with_open(|| {
+                self.permit
+                    .take()
+                    .expect("one bounded permit publishes once")
+                    .send(pending.take().expect("one bounded HostOp publication"));
+            })
+            .ok_or_else(|| {
+                SelectedHostOpRejected::new(
+                    pending
+                        .take()
+                        .expect("a sealed permit preserves its exact HostOp"),
+                )
+            })
+    }
+}
 
 /// Maximum semantic nodes accepted by one selected native-host send.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -54,6 +383,175 @@ pub struct SelectedHostSendSource {
 enum SelectedHostSendSourceKind {
     Etf(dreamvm_etf::SelectedEtfTermBuildRecipe),
     Typed(SelectedNodeMessageSource),
+    RustPanic(RustPanicMessage),
+}
+
+/// Rootless terminal reason produced by one selected native process home.
+///
+/// The source may cross from an async task or OS thread into the scheduler,
+/// but never contains a resident word, heap borrow, prepared lexical plan, or
+/// detached compatibility term. Its semantic arm may move one immutable
+/// `OwnedTerm` encoder, but the source never clones that owner or creates a
+/// second reason authority. The scheduler builds the exact immutable reason
+/// only after it retains the destination process and its complete root
+/// inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a selected native exit source must be published or retired"]
+pub struct SelectedNativeExitSource {
+    kind: SelectedNativeExitSourceKind,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedNativeExitSourceKind {
+    Normal,
+    Kill,
+    SystemLimit,
+    Semantic(SelectedHostSendSource),
+    RustPanic(RustPanicMessage),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedNativeExitSource {
+    /// Retain an arbitrary typed terminal reason for scheduler-local encoding.
+    pub fn from_typed<T: dreamvm_messaging::runtime::Encode + Send + 'static>(reason: T) -> Self {
+        Self {
+            kind: SelectedNativeExitSourceKind::Semantic(SelectedHostSendSource::from_typed(
+                reason,
+            )),
+        }
+    }
+
+    /// Construct a clean native-process terminal.
+    pub const fn normal() -> Self {
+        Self {
+            kind: SelectedNativeExitSourceKind::Normal,
+        }
+    }
+
+    /// Construct an untrappable owner termination, observed by peers as
+    /// `killed`.
+    pub const fn kill() -> Self {
+        Self {
+            kind: SelectedNativeExitSourceKind::Kill,
+        }
+    }
+
+    /// Construct one bounded runtime-containment terminal.
+    pub const fn system_limit() -> Self {
+        Self {
+            kind: SelectedNativeExitSourceKind::SystemLimit,
+        }
+    }
+
+    /// Retain `{shutdown, Reason}` for supervisor-compatible graceful stop.
+    pub fn shutdown<T: dreamvm_messaging::runtime::Encode + Send + 'static>(reason: T) -> Self {
+        Self::from_typed((Atom::known("shutdown"), reason))
+    }
+
+    /// Retain an arbitrary abnormal native-process exit reason.
+    pub fn stop<T: dreamvm_messaging::runtime::Encode + Send + 'static>(reason: T) -> Self {
+        Self::from_typed(reason)
+    }
+
+    /// Retain one bounded panic message without constructing a term off-slot.
+    pub fn rust_panic(message: &str) -> Self {
+        Self {
+            kind: SelectedNativeExitSourceKind::RustPanic(RustPanicMessage::new(message)),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn is_normal(&self) -> bool {
+        matches!(&self.kind, SelectedNativeExitSourceKind::Normal)
+    }
+
+    #[doc(hidden)]
+    pub fn is_kill(&self) -> bool {
+        matches!(&self.kind, SelectedNativeExitSourceKind::Kill)
+    }
+
+    #[doc(hidden)]
+    pub fn is_system_limit(&self) -> bool {
+        matches!(&self.kind, SelectedNativeExitSourceKind::SystemLimit)
+    }
+
+    /// Convert an unpublished terminal into the ordinary selected build
+    /// source after scheduler admission.
+    ///
+    #[doc(hidden)]
+    pub fn into_host_send_source(self) -> SelectedHostSendSource {
+        match self.kind {
+            SelectedNativeExitSourceKind::Normal => {
+                SelectedHostSendSource::from_typed(Atom::known("normal"))
+            }
+            SelectedNativeExitSourceKind::Kill => {
+                SelectedHostSendSource::from_typed(Atom::known("killed"))
+            }
+            SelectedNativeExitSourceKind::SystemLimit => {
+                SelectedHostSendSource::from_typed(Atom::known("system_limit"))
+            }
+            SelectedNativeExitSourceKind::Semantic(source) => source,
+            SelectedNativeExitSourceKind::RustPanic(message) => SelectedHostSendSource {
+                source: SelectedHostSendSourceKind::RustPanic(message),
+            },
+        }
+    }
+
+    /// Retire an unpublished terminal source and preserve the first hostile
+    /// semantic-source destructor incident.
+    #[doc(hidden)]
+    pub fn retire_with_incident(self) -> Option<dreamvm_messaging::SelectedNodeReplyPanic> {
+        match self.kind {
+            SelectedNativeExitSourceKind::Semantic(source) => source.retire_with_incident(),
+            SelectedNativeExitSourceKind::Normal
+            | SelectedNativeExitSourceKind::Kill
+            | SelectedNativeExitSourceKind::SystemLimit
+            | SelectedNativeExitSourceKind::RustPanic(_) => None,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for SelectedNativeExitSource {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let kind = match &self.kind {
+            SelectedNativeExitSourceKind::Normal => "Normal",
+            SelectedNativeExitSourceKind::Kill => "Kill",
+            SelectedNativeExitSourceKind::SystemLimit => "SystemLimit",
+            SelectedNativeExitSourceKind::Semantic(_) => "Semantic",
+            SelectedNativeExitSourceKind::RustPanic(_) => "RustPanic",
+        };
+        formatter
+            .debug_tuple("SelectedNativeExitSource")
+            .field(&kind)
+            .finish()
+    }
+}
+
+/// Opaque generation-bound ingress payload for one selected native terminal.
+///
+/// Only the source-recovering resident methods can construct this wrapper, so
+/// generic resident operation ingress cannot bypass generation admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedNativeExitEnvelope(SelectedNativeExitSource);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedNativeExitEnvelope {
+    #[doc(hidden)]
+    pub fn into_source(self) -> SelectedNativeExitSource {
+        self.0
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for SelectedNativeExitEnvelope {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("SelectedNativeExitEnvelope")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Send-safe source for one callback-requested hosted exit reason.
@@ -95,6 +593,19 @@ impl SelectedHostedExitSource {
     #[doc(hidden)]
     pub fn from_typed<T: dreamvm_messaging::runtime::Encode + Send + 'static>(source: T) -> Self {
         Self::Semantic(SelectedHostSendSource::from_typed(source))
+    }
+
+    /// Retire an unpublished hosted-exit source under its semantic owner's
+    /// containment contract.
+    #[doc(hidden)]
+    pub fn retire_with_incident(self) -> Option<dreamvm_messaging::SelectedNodeReplyPanic> {
+        match self {
+            Self::Etf(source) | Self::Semantic(source) => source.retire_with_incident(),
+            Self::Owned(source) => {
+                drop(source);
+                None
+            }
+        }
     }
 }
 
@@ -171,6 +682,34 @@ impl SelectedHostSendSource {
                     incident,
                 } => SelectedHostSendPreparation::Fatal { incident },
             },
+            SelectedHostSendSourceKind::RustPanic(message) => {
+                let bytes = match message.try_snapshot_bytes() {
+                    Ok(bytes) => bytes,
+                    Err(_) => return SelectedHostSendPreparation::Retry,
+                };
+                let mut source = SelectedNodeMessageSource::new((
+                    Atom::known("rust_panic"),
+                    dreamvm_nif::Bytes::from(bytes),
+                ));
+                match source.prepare() {
+                    SelectedNodeReplyPreparation::Ready {
+                        recipe,
+                        retirement_incident,
+                    } => {
+                        let (owned, plan) = recipe.into_parts();
+                        SelectedHostSendPreparation::Ready {
+                            owned,
+                            plan,
+                            retirement_incident,
+                        }
+                    }
+                    SelectedNodeReplyPreparation::Retry(_) => SelectedHostSendPreparation::Retry,
+                    SelectedNodeReplyPreparation::Fatal {
+                        rejection: _,
+                        incident,
+                    } => SelectedHostSendPreparation::Fatal { incident },
+                }
+            }
         }
     }
 
@@ -183,6 +722,10 @@ impl SelectedHostSendSource {
                 None
             }
             SelectedHostSendSourceKind::Typed(source) => source.retire_with_incident(),
+            SelectedHostSendSourceKind::RustPanic(message) => {
+                drop(message);
+                None
+            }
         }
     }
 }
@@ -315,6 +858,42 @@ fn retire_selected_node_reply_source(source: SelectedNodeReplySource) {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retire_selected_host_send_source(source: SelectedHostSendSource) {
+    let Some(incident) = source.retire_with_incident() else {
+        return;
+    };
+    if let Err(replacement) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+    {
+        std::mem::forget(replacement);
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retire_selected_hosted_exit_source(source: SelectedHostedExitSource) {
+    let Some(incident) = source.retire_with_incident() else {
+        return;
+    };
+    if let Err(replacement) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+    {
+        std::mem::forget(replacement);
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retire_selected_native_exit_source(source: SelectedNativeExitSource) {
+    let Some(incident) = source.retire_with_incident() else {
+        return;
+    };
+    if let Err(replacement) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+    {
+        std::mem::forget(replacement);
+    }
+}
+
 /// A trusted host-effect sender that wakes the scheduler after queueing work.
 ///
 /// The underlying channel remains the unbounded `std::sync::mpsc` lane used by
@@ -328,6 +907,8 @@ pub struct HostOpSender {
     reply_scope: ReplyScope,
     live_node: LiveNodeIdentity,
     pid_directory: Option<std::sync::Arc<PidDirectory>>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ingress_gate: Option<SelectedIngressGate>,
 }
 
 /// The scheduler dropped its trusted host-effect receiver.
@@ -400,6 +981,8 @@ impl HostOpSender {
             reply_scope,
             live_node,
             pid_directory: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            ingress_gate: None,
         }
     }
 
@@ -419,7 +1002,18 @@ impl HostOpSender {
             reply_scope: ReplyScope::from_domain(identity_domain.clone()),
             live_node: LiveNodeIdentity::from_domain(identity_domain),
             pid_directory: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            ingress_gate: None,
         }
+    }
+
+    /// Bind this sender to the scheduler's one shutdown admission fence.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_selected_ingress_gate(mut self, ingress_gate: SelectedIngressGate) -> Self {
+        self.ingress_gate = Some(ingress_gate);
+        self
     }
 
     /// Bind process-creating host operations to the VM's joined PID directory.
@@ -462,6 +1056,11 @@ impl HostOpSender {
     ///
     /// Returns [`HostOpSendError`] when the scheduler has dropped the receiver.
     pub fn send(&self, op: HostOp) -> Result<(), HostOpSendError> {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.send_recovering(op).map_err(|_| HostOpSendError)?;
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.tx.send(op).map_err(|_| HostOpSendError)?;
         if let Some(notify) = &self.notify {
             notify.notify_one();
@@ -470,16 +1069,56 @@ impl HostOpSender {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
-    fn send_recover(&self, op: HostOp) -> Result<(), HostOp> {
-        self.tx.send(op).map_err(|failure| failure.0)?;
+    fn send_recover(&self, op: HostOp) -> Result<(), SelectedHostOpRejected> {
+        if let Some(gate) = &self.ingress_gate {
+            let mut pending = Some(op);
+            let accepted = gate
+                .with_open(|| {
+                    match self
+                        .tx
+                        .send(pending.take().expect("one guarded HostOp publication"))
+                    {
+                        Ok(()) => true,
+                        Err(failure) => {
+                            pending = Some(failure.0);
+                            false
+                        }
+                    }
+                })
+                .unwrap_or_default();
+            if !accepted {
+                return Err(SelectedHostOpRejected::new(
+                    pending
+                        .take()
+                        .expect("a rejected guarded enqueue preserves its exact HostOp"),
+                ));
+            }
+        } else {
+            self.tx
+                .send(op)
+                .map_err(|failure| SelectedHostOpRejected::new(failure.0))?;
+        }
         if let Some(notify) = &self.notify {
             notify.notify_one();
         }
         Ok(())
     }
 
+    /// Queue one operation through the shutdown fence and return it unchanged
+    /// when the lane is sealed or disconnected.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn send_recovering(&self, op: HostOp) -> Result<(), SelectedHostOpRejected> {
+        self.send_recover(op)
+    }
+
     /// Queue one move-only semantic send for the subject's exact current
     /// resident generation, returning the source unchanged on rejection.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source when the subject has no current generation or
+    /// scheduler ingress is closed.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn send_selected_host_source(
         &self,
@@ -499,6 +1138,7 @@ impl HostOpSender {
             op: ResidentHostOp::SendSource { dest, source },
         };
         self.send_recover(wrapped).map_err(|rejected| {
+            let rejected = rejected.into_op();
             let HostOp::Resident {
                 op: ResidentHostOp::SendSource { source, .. },
                 ..
@@ -510,8 +1150,53 @@ impl HostOpSender {
         })
     }
 
+    /// Queue one rootless native-process terminal for the subject's exact
+    /// current resident generation, returning the source unchanged when the
+    /// generation is stale or scheduler ingress is closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact terminal source when the subject has no current
+    /// generation or scheduler ingress is closed.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn send_selected_native_exit_source(
+        &self,
+        subject: Pid,
+        source: SelectedNativeExitSource,
+    ) -> Result<(), SelectedNativeExitSource> {
+        let Some(directory) = self.pid_directory_handle() else {
+            return Err(source);
+        };
+        let Some(generation) = directory.directory_generation(&subject) else {
+            return Err(source);
+        };
+        let wrapped = HostOp::Resident {
+            subject,
+            generation,
+            op: ResidentHostOp::TerminateSelfSource {
+                envelope: SelectedNativeExitEnvelope(source),
+            },
+        };
+        self.send_recover(wrapped).map_err(|rejected| {
+            let rejected = rejected.into_op();
+            let HostOp::Resident {
+                op: ResidentHostOp::TerminateSelfSource { envelope },
+                ..
+            } = rejected
+            else {
+                unreachable!("the selected native exit lane returns its exact source")
+            };
+            envelope.into_source()
+        })
+    }
+
     /// Queue one move-only semantic reply for the subject's exact current
     /// resident generation, returning both target and source on rejection.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact target and source when the subject has no current
+    /// generation or scheduler ingress is closed.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn send_selected_reply_source(
         &self,
@@ -531,6 +1216,7 @@ impl HostOpSender {
             op: ResidentHostOp::ReplySource { target, source },
         };
         self.send_recover(wrapped).map_err(|rejected| {
+            let rejected = rejected.into_op();
             let HostOp::Resident {
                 op: ResidentHostOp::ReplySource { target, source },
                 ..
@@ -544,6 +1230,12 @@ impl HostOpSender {
 
     /// Queue one move-only direct-exit reason for the subject's exact current
     /// resident generation, returning the source unchanged on rejection.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source when the subject has no current generation or
+    /// scheduler ingress is closed. Any acknowledgement receives the matching
+    /// process-gone or VM-stopped outcome.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn send_selected_exit_source(
         &self,
@@ -570,6 +1262,7 @@ impl HostOpSender {
             op: ResidentHostOp::ExitSource { to, source, ack },
         };
         self.send_recover(wrapped).map_err(|rejected| {
+            let rejected = rejected.into_op();
             let HostOp::Resident {
                 op: ResidentHostOp::ExitSource { source, ack, .. },
                 ..
@@ -586,6 +1279,11 @@ impl HostOpSender {
 
     /// Queue one move-only hosted-exit source for the subject's exact current
     /// resident generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source when the subject has no current generation or
+    /// scheduler ingress is closed. Any acknowledgement is rejected.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn send_selected_hosted_exit_source(
         &self,
@@ -611,6 +1309,7 @@ impl HostOpSender {
             op: ResidentHostOp::BeginHostedExitSource { source, ack },
         };
         self.send_recover(wrapped).map_err(|rejected| {
+            let rejected = rejected.into_op();
             let HostOp::Resident {
                 op: ResidentHostOp::BeginHostedExitSource { source, ack },
                 ..
@@ -862,13 +1561,13 @@ pub enum ProcessEffectOutcome {
     /// For deferred monitor and timer creation, this acknowledges preparation;
     /// the process home still has to queue the matching commit.
     Done,
-    /// A selected direct exit was published. A self-directed exit returns the
-    /// exact canonical reason so the native process home can preserve its
-    /// fatal self-exit unwind without retaining a raw term word.
+    /// A selected direct exit was published.
     #[cfg(feature = "term-heap-kernel-migration")]
     ExitAccepted {
-        /// Exact reason for a self-directed exit, absent for every other target.
-        self_reason: Option<OwnedTerm>,
+        /// Whether the accepted self-directed signal was fatal. The scheduler
+        /// already owns and published the exact reason, so the native caller
+        /// needs only this rootless unwind decision.
+        fatal_self: bool,
     },
     /// A deferred link validated; `commit` is false when the link already
     /// existed and must be left untouched.
@@ -1008,6 +1707,10 @@ impl SelectedHostedExitAck {
     /// outcome. A closed receiver is observable so the scheduler can consume
     /// or cancel the already-selected owner-exit transaction instead of
     /// leaving its resident holder parked indefinitely.
+    ///
+    /// # Panics
+    ///
+    /// Panics if another thread poisoned the acknowledgement mutex.
     pub fn complete(&self, outcome: SelectedHostedExitBuildOutcome) -> bool {
         let mut state = self
             .0
@@ -1030,6 +1733,10 @@ impl SelectedHostedExitAck {
     }
 
     /// Whether the host callback abandoned its one-shot result.
+    ///
+    /// # Panics
+    ///
+    /// Panics if another thread poisoned the acknowledgement mutex.
     #[must_use]
     pub fn is_closed(&self) -> bool {
         let state = self
@@ -1304,16 +2011,13 @@ pub enum HostOp {
     ///   through `ExitReason::from_exit_term`, so any non-sentinel term is an
     ///   `Abnormal`). The drain's `exit_process` then propagates `{'EXIT', ..,
     ///   term}` to links and `{'DOWN', .., term}` to monitors.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     TerminateLocal {
         /// The local pid to terminate.
         pid: Pid,
         /// The exit reason: `None` for a `Normal` teardown, `Some(term)` for an
         /// abnormal exit carrying `term`.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
         reason: Option<OffHeapTerm>,
-        /// Exact canonical selected reason, or `None` for normal teardown.
-        #[cfg(feature = "term-heap-kernel-migration")]
-        reason: Option<OwnedTerm>,
     },
 
     /// Start an orderly exit initiated by the hosted service itself.
@@ -1896,13 +2600,17 @@ pub enum ResidentHostOp {
         tag: OffHeapTerm,
     },
     /// Terminate this exact resident.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     TerminateSelf {
         /// Optional abnormal reason.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
         reason: Option<OffHeapTerm>,
-        /// Exact canonical selected reason.
-        #[cfg(feature = "term-heap-kernel-migration")]
-        reason: Option<OwnedTerm>,
+    },
+    /// Terminate this exact selected resident from one rootless source.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    TerminateSelfSource {
+        /// Move-only terminal source built under the resident's inventory.
+        envelope: SelectedNativeExitEnvelope,
     },
     /// Begin this resident's orderly hosted exit.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -2111,7 +2819,13 @@ impl ResidentHostOp {
                 requester: pid,
                 tag,
             },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::TerminateSelf { reason } => HostOp::TerminateLocal { pid, reason },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::TerminateSelfSource { envelope } => {
+                retire_selected_native_exit_source(envelope.into_source());
+                panic!("a selected native exit source must enter its resident terminal")
+            }
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::BeginHostedExit { reason } => HostOp::BeginHostedExit { pid, reason },
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -2235,9 +2949,20 @@ impl ResidentHostOp {
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::ReplySource { source, .. } => retire_selected_node_reply_source(source),
             #[cfg(feature = "term-heap-kernel-migration")]
-            Self::SendSource { .. } => {}
+            Self::SendSource { source, .. } => retire_selected_host_send_source(source),
             #[cfg(feature = "term-heap-kernel-migration")]
-            Self::ExitSource { ack: Some(ack), .. } => reject(ack),
+            Self::ExitSource {
+                source,
+                ack: Some(ack),
+                ..
+            } => {
+                reject(ack);
+                retire_selected_host_send_source(source);
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ExitSource {
+                source, ack: None, ..
+            } => retire_selected_host_send_source(source),
             Self::Monitor { ack: Some(ack), .. }
             | Self::Demonitor { ack: Some(ack), .. }
             | Self::Link { ack: Some(ack), .. }
@@ -2250,8 +2975,13 @@ impl ResidentHostOp {
             Self::ArmSubstrateTimer { ack, .. } | Self::CancelSubstrateTimer { ack, .. } => {
                 ack.complete(SubstrateTimerOutcome::Rejected);
             }
-            Self::TerminateSelf { .. }
-            | Self::SupervisedHostTaskStopped { .. }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::TerminateSelfSource { envelope } => {
+                retire_selected_native_exit_source(envelope.into_source())
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            Self::TerminateSelf { .. } => {}
+            Self::SupervisedHostTaskStopped { .. }
             | Self::Monitor { ack: None, .. }
             | Self::CommitMonitor { .. }
             | Self::Demonitor { ack: None, .. }
@@ -2270,12 +3000,13 @@ impl ResidentHostOp {
             | Self::BeginHostedExit { .. }
             | Self::CompleteHostedExit { .. } => {}
             #[cfg(feature = "term-heap-kernel-migration")]
-            Self::CompleteHostedExitOwned | Self::ExitSource { ack: None, .. } => {}
+            Self::CompleteHostedExitOwned => {}
             #[cfg(feature = "term-heap-kernel-migration")]
-            Self::BeginHostedExitSource { ack, .. } => {
+            Self::BeginHostedExitSource { source, ack } => {
                 if let Some(ack) = ack {
                     ack.complete(SelectedHostedExitBuildOutcome::Rejected);
                 }
+                retire_selected_hosted_exit_source(source);
             }
         }
     }
@@ -2292,6 +3023,53 @@ pub struct ResidentHostEffects {
     pid: Pid,
     generation: DirectoryGeneration,
     directory: std::sync::Arc<PidDirectory>,
+}
+
+/// Exact resident operation rejected before scheduler publication.
+///
+/// The boxed representation keeps generic recovery errors pointer-sized. A
+/// caller must consume the operation through [`Self::into_op`] and settle its
+/// purpose-specific acknowledgement or semantic source.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a rejected resident operation must be recovered and settled"]
+pub struct ResidentHostOpRejected(Option<Box<ResidentHostOp>>);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentHostOpRejected {
+    /// Recover the exact operation rejected before scheduler publication.
+    #[must_use]
+    pub fn into_op(mut self) -> ResidentHostOp {
+        *self
+            .0
+            .take()
+            .expect("one rejected resident HostOp is recovered once")
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for ResidentHostOpRejected {
+    fn drop(&mut self) {
+        let Some(op) = self.0.take() else {
+            return;
+        };
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op.reject_process_gone()))
+            && let Err(replacement) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+        {
+            std::mem::forget(replacement);
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for ResidentHostOpRejected {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("ResidentHostOpRejected")
+            .finish_non_exhaustive()
+    }
 }
 
 impl ResidentHostEffects {
@@ -2373,6 +3151,7 @@ impl ResidentHostEffects {
     ///
     /// Returns [`HostOpSendError`] after the exact resident generation stops
     /// being current or the scheduler drops its receiver.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn send(&self, op: ResidentHostOp) -> Result<(), HostOpSendError> {
         if self.directory.directory_generation(&self.pid) != Some(self.generation) {
             return Err(HostOpSendError);
@@ -2384,12 +3163,20 @@ impl ResidentHostEffects {
         })
     }
 
+    /// Queue one selected operation, returning the complete operation in a
+    /// pointer-sized recovery envelope on stale generation or closed ingress.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn send_recovering(&self, op: ResidentHostOp) -> Result<(), ResidentHostOpRejected> {
+        self.send_recover(op)
+    }
+
     /// Queue one move-only selected resident effect, returning it unchanged on
     /// a stale generation or closed scheduler lane.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn send_recover(&self, op: ResidentHostOp) -> Result<(), ResidentHostOp> {
+    pub(crate) fn send_recover(&self, op: ResidentHostOp) -> Result<(), ResidentHostOpRejected> {
         if self.directory.directory_generation(&self.pid) != Some(self.generation) {
-            return Err(op);
+            return Err(ResidentHostOpRejected(Some(Box::new(op))));
         }
         let wrapped = HostOp::Resident {
             subject: self.pid.clone(),
@@ -2397,15 +3184,21 @@ impl ResidentHostEffects {
             op,
         };
         self.sender.send_recover(wrapped).map_err(|rejected| {
+            let rejected = rejected.into_op();
             let HostOp::Resident { op, .. } = rejected else {
                 unreachable!("the resident recovery lane returns its exact wrapper")
             };
-            op
+            ResidentHostOpRejected(Some(Box::new(op)))
         })
     }
 
     /// Queue one selected semantic send, returning its exact source on stale
     /// generation or closed scheduler ingress.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source when this resident generation is stale or
+    /// scheduler ingress is closed.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn send_selected_host_source(
         &self,
@@ -2414,6 +3207,7 @@ impl ResidentHostEffects {
     ) -> Result<(), SelectedHostSendSource> {
         self.send_recover(ResidentHostOp::SendSource { dest, source })
             .map_err(|rejected| {
+                let rejected = rejected.into_op();
                 let ResidentHostOp::SendSource { source, .. } = rejected else {
                     unreachable!("the selected resident send lane returns its exact source")
                 };
@@ -2421,8 +3215,38 @@ impl ResidentHostEffects {
             })
     }
 
+    /// Queue one rootless terminal source for this exact resident, returning
+    /// it unchanged on stale generation or closed scheduler ingress.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact terminal source when this resident generation is
+    /// stale or scheduler ingress is closed.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn send_selected_native_exit_source(
+        &self,
+        source: SelectedNativeExitSource,
+    ) -> Result<(), SelectedNativeExitSource> {
+        self.send_recover(ResidentHostOp::TerminateSelfSource {
+            envelope: SelectedNativeExitEnvelope(source),
+        })
+        .map_err(|rejected| {
+            let rejected = rejected.into_op();
+            let ResidentHostOp::TerminateSelfSource { envelope } = rejected else {
+                unreachable!("the selected native exit lane returns its exact source")
+            };
+            envelope.into_source()
+        })
+    }
+
     /// Queue one selected direct-exit reason, returning its exact source on
     /// stale generation or closed scheduler ingress.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source when this resident generation is stale or
+    /// scheduler ingress is closed. Any acknowledgement receives the matching
+    /// process-gone or VM-stopped outcome.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn send_selected_exit_source(
         &self,
@@ -2442,6 +3266,7 @@ impl ResidentHostEffects {
             op: ResidentHostOp::ExitSource { to, source, ack },
         };
         self.sender.send_recover(wrapped).map_err(|rejected| {
+            let rejected = rejected.into_op();
             let HostOp::Resident {
                 op: ResidentHostOp::ExitSource { source, ack, .. },
                 ..
@@ -2457,6 +3282,11 @@ impl ResidentHostEffects {
     }
 
     /// Queue one selected hosted-exit source, returning it on rejection.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source when this resident generation is stale or
+    /// scheduler ingress is closed. Any acknowledgement is rejected.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn send_selected_hosted_exit_source(
         &self,
@@ -2465,6 +3295,7 @@ impl ResidentHostEffects {
     ) -> Result<(), SelectedHostedExitSource> {
         self.send_recover(ResidentHostOp::BeginHostedExitSource { source, ack })
             .map_err(|rejected| {
+                let rejected = rejected.into_op();
                 let ResidentHostOp::BeginHostedExitSource { source, ack } = rejected else {
                     unreachable!("the selected resident exit lane returns its exact source")
                 };
@@ -2490,6 +3321,7 @@ impl ResidentHostEffects {
             HostOp::LargestProcessMemory { requester, tag } if &requester == resident => {
                 ResidentHostOp::LargestProcessMemory { tag }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::TerminateLocal { pid, reason } if &pid == resident => {
                 ResidentHostOp::TerminateSelf { reason }
             }
@@ -2610,7 +3442,17 @@ impl ResidentHostEffects {
             HostOp::ReadNativeTimer { ref_, ack } => ResidentHostOp::ReadNativeTimer { ref_, ack },
             _ => return Err(HostOpSendError),
         };
-        self.send(op)
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            self.send(op)
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.send_recovering(op).map_err(|rejected| {
+                rejected.into_op().reject_process_gone();
+                HostOpSendError
+            })
+        }
     }
 }
 
@@ -2649,9 +3491,12 @@ pub enum SpawnReplyResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProcessEffectAck, ProcessEffectOutcome, QuiescenceAck, QuiescenceWaitOutcome};
     #[cfg(feature = "term-heap-kernel-migration")]
-    use super::{SelectedHostedExitAck, SelectedHostedExitBuildOutcome};
+    use super::{
+        HostOp, SelectedBoundedHostOpSender, SelectedHostedExitAck, SelectedHostedExitBuildOutcome,
+        SelectedIngressGate,
+    };
+    use super::{ProcessEffectAck, ProcessEffectOutcome, QuiescenceAck, QuiescenceWaitOutcome};
     use std::time::Duration;
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -2671,6 +3516,72 @@ mod tests {
         assert!(abandoned.is_closed());
         assert!(!abandoned.complete(SelectedHostedExitBuildOutcome::Rejected));
         assert!(abandoned.is_closed());
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[tokio::test]
+    async fn bounded_permit_acquired_before_shutdown_returns_exact_operation() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let gate = SelectedIngressGate::new();
+        let sender = SelectedBoundedHostOpSender::new(sender, gate.clone());
+        let permit = sender.reserve().await.expect("the empty lane has capacity");
+        gate.close();
+        let ack = QuiescenceAck::new();
+        let rejected = permit
+            .send(HostOp::QuiescenceFence { ack: ack.clone() })
+            .expect_err("a pre-shutdown permit cannot publish after sealing")
+            .into_op();
+        assert!(matches!(rejected, HostOp::QuiescenceFence { .. }));
+        assert!(receiver.try_recv().is_err());
+        assert!(matches!(
+            ack.wait_timeout(Duration::ZERO),
+            QuiescenceWaitOutcome::TimedOut
+        ));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn blocking_bounded_send_cannot_publish_after_shutdown_drain() {
+        let (raw, mut receiver) = tokio::sync::mpsc::channel(1);
+        let gate = SelectedIngressGate::new();
+        let sender = SelectedBoundedHostOpSender::new(raw, gate.clone());
+        let first_ack = QuiescenceAck::new();
+        sender
+            .try_send(HostOp::QuiescenceFence {
+                ack: first_ack.clone(),
+            })
+            .expect("the first marker fills the bounded lane");
+
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+        let second_ack = QuiescenceAck::new();
+        let thread_ack = second_ack.clone();
+        let publisher = std::thread::spawn(move || {
+            started_tx.send(()).expect("the publisher announces entry");
+            sender.blocking_send(HostOp::QuiescenceFence { ack: thread_ack })
+        });
+        started_rx
+            .recv()
+            .expect("the publisher entered blocking send");
+        for _ in 0..32 {
+            std::thread::yield_now();
+        }
+        gate.close();
+
+        let rejected = publisher
+            .join()
+            .expect("the blocking publisher does not panic")
+            .expect_err("a sealed full lane returns the waiting operation")
+            .into_op();
+        assert!(matches!(rejected, HostOp::QuiescenceFence { .. }));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(HostOp::QuiescenceFence { .. })
+        ));
+        assert!(receiver.try_recv().is_err());
+        assert!(matches!(
+            second_ack.wait_timeout(Duration::ZERO),
+            QuiescenceWaitOutcome::TimedOut
+        ));
     }
 
     #[test]

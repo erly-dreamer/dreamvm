@@ -105,7 +105,7 @@ impl ServiceSpec {
                     move || {
                         factory()
                             .into_service_init()
-                            .map_err(OwnedTerm::into_off_heap)
+                            .map_err(hosted_owned_init_reason)
                     },
                 )
                 .map_err(map_typed_child_boot_error)
@@ -169,7 +169,7 @@ impl ServiceSpec {
                         factory()
                             .await
                             .into_service_init()
-                            .map_err(OwnedTerm::into_off_heap)
+                            .map_err(hosted_owned_init_reason)
                     },
                 )
                 .map_err(map_typed_child_boot_error)
@@ -199,7 +199,7 @@ impl ServiceSpec {
                     move || {
                         factory()
                             .into_service_init()
-                            .map_err(OwnedTerm::into_off_heap)
+                            .map_err(hosted_owned_init_reason)
                     },
                 )
                 .map_err(map_typed_child_boot_error)
@@ -275,7 +275,7 @@ impl ServiceSpec {
                         factory()
                             .await
                             .into_service_init()
-                            .map_err(OwnedTerm::into_off_heap)
+                            .map_err(hosted_owned_init_reason)
                     },
                 )
                 .map_err(map_typed_child_boot_error)
@@ -361,6 +361,17 @@ fn spawn_opts(pending_work_limits: PendingWorkLimits) -> SpawnOpts {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn hosted_owned_init_reason(reason: OwnedTerm) -> dreamvm_term::OffHeapTerm {
+    reason.into_off_heap()
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn hosted_owned_init_reason(reason: OwnedTerm) -> OwnedTerm {
+    reason
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn map_typed_child_boot_error(
     error: crate::gen_server_host::ChildGenServerBootError<dreamvm_term::OffHeapTerm>,
 ) -> ChildSpawnError {
@@ -369,6 +380,18 @@ pub(crate) fn map_typed_child_boot_error(
             Box::new(SpawnError::InitFailed {
                 reason: OwnedTerm::from_off_heap(reason),
             })
+        }
+        crate::gen_server_host::ChildGenServerBootError::Admission(source) => source,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn map_typed_child_boot_error(
+    error: crate::gen_server_host::ChildGenServerBootError<OwnedTerm>,
+) -> ChildSpawnError {
+    match error {
+        crate::gen_server_host::ChildGenServerBootError::Init(reason) => {
+            Box::new(SpawnError::InitFailed { reason })
         }
         crate::gen_server_host::ChildGenServerBootError::Admission(source) => source,
     }

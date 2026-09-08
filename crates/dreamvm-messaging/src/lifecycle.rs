@@ -85,7 +85,7 @@ impl std::fmt::Display for ProcessEffectError {
             Self::VmStopped => f.write_str("the VM stopped before applying the effect"),
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::EncodingUnavailable => {
-                f.write_str("selected message encoding storage was unavailable")
+                f.write_str("selected effect construction or publication failed")
             }
             Self::ReplyScope(error) => error.fmt(f),
         }

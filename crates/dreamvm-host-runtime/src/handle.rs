@@ -31,7 +31,7 @@ use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender, channel as s
 use dreamvm_atom_table::AtomTable;
 use dreamvm_node_substrate::HostOpSender;
 use dreamvm_process::PidGenerator;
-use dreamvm_sched::{Scheduler, SpawnChildRequest};
+use dreamvm_sched::Scheduler;
 use dreamvm_term::{
     Pid as DreamPid, Ref as DreamRef, VmActiveIdentityError, VmIdentityDomain, VmWireIdentity,
 };
@@ -68,7 +68,7 @@ pub struct PgSchedulerWiring {
     pub atom_table: Arc<AtomTable>,
     /// Scheduler-owned child-spawn lane: each scope's resident process is
     /// created through it.
-    pub spawn_child_tx: StdSender<SpawnChildRequest>,
+    pub spawn_child_tx: dreamvm_sched::ChildRequestSender,
 }
 
 impl PgSchedulerWiring {

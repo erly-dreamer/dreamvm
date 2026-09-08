@@ -402,8 +402,7 @@ fn wire_scheduler_refs(
         .iter()
         .map(|scheduler| scheduler.substrate_query_sender())
         .collect();
-    let host_op_senders: Vec<std::sync::mpsc::Sender<dreamvm_node_substrate::HostOp>> =
-        scheds.iter().map(|s| s.raw_host_op_sender()).collect();
+    let host_op_senders: Vec<_> = scheds.iter().map(|s| s.raw_host_op_sender()).collect();
     let quiescence_wakes: Vec<_> = scheds
         .iter()
         .map(|scheduler| scheduler.quiescence_wake_handle())

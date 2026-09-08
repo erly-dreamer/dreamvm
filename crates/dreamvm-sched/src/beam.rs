@@ -88,6 +88,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type RoutedHostOpSender = std::sync::mpsc::Sender<dreamvm_node_substrate::HostOp>;
+#[cfg(feature = "term-heap-kernel-migration")]
+type RoutedHostOpSender = dreamvm_node_substrate::HostOpSender;
+
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_bif_erlang::VmRegistries;
@@ -1175,6 +1180,13 @@ impl Drop for Scheduler {
 
         {
             let mut shutdown = self.kernel.consume_embedded_shutdown_authority();
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    shutdown.retire_selected_ingress();
+                }));
+                retain_first_panic(retired, &mut first_panic);
+            }
             let recovery = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 shutdown
                     .settle_resident_recovery()
@@ -1206,6 +1218,14 @@ impl Drop for Scheduler {
                     shutdown.halt_resident(&pid);
                 }));
                 retain_first_panic(terminal, &mut first_panic);
+            }
+
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    shutdown.retire_selected_ingress();
+                }));
+                retain_first_panic(retired, &mut first_panic);
             }
 
             let empty = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -4435,9 +4455,15 @@ impl Scheduler {
         self.kernel.host_op_sender()
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn raw_host_op_sender(
         &self,
     ) -> std::sync::mpsc::Sender<dreamvm_node_substrate::HostOp> {
+        self.kernel.raw_host_op_sender()
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn raw_host_op_sender(&self) -> dreamvm_node_substrate::HostOpSender {
         self.kernel.raw_host_op_sender()
     }
 
@@ -4448,7 +4474,7 @@ impl Scheduler {
     pub(crate) fn install_host_op_router(
         &mut self,
         home: usize,
-        senders: Vec<std::sync::mpsc::Sender<dreamvm_node_substrate::HostOp>>,
+        senders: Vec<RoutedHostOpSender>,
         notifies: Vec<Arc<tokio::sync::Notify>>,
         home_of: Arc<dyn Fn(&dreamvm_term::Pid) -> usize + Send + Sync>,
         activity: Arc<dreamvm_resources::CrossSchedulerActivity>,
@@ -4471,7 +4497,7 @@ impl Scheduler {
     /// off the scheduler thread. The scheduler runs the factory under
     /// `&mut Scheduler` at a slot boundary. Unclaimed successful replies retain
     /// cleanup ownership and queue a reap request when dropped.
-    pub fn spawn_child_sender(&self) -> std::sync::mpsc::Sender<SpawnChildRequest> {
+    pub fn spawn_child_sender(&self) -> crate::ChildRequestSender {
         self.kernel.spawn_child_sender()
     }
 
@@ -4489,9 +4515,17 @@ impl Scheduler {
     /// external sender is handed out the bounded lane is provably empty and the
     /// drain skips it for a single relaxed atomic load, so a first-party-only
     /// node pays nothing for the second lane.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn host_op_bounded_sender(
         &self,
     ) -> tokio::sync::mpsc::Sender<dreamvm_node_substrate::HostOp> {
+        self.kernel.host_op_bounded_sender()
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn host_op_bounded_sender(
+        &self,
+    ) -> dreamvm_node_substrate::SelectedBoundedHostOpSender {
         self.kernel.host_op_bounded_sender()
     }
 

@@ -430,7 +430,7 @@ macro_rules! register_native_fiber {
 /// installed through `Scheduler` rather than kept in a process-wide static: a
 /// BIF must push to the scheduler it is executing on.
 pub struct SchedulerNativeSpawner {
-    spawn_child: std::sync::mpsc::Sender<SpawnChildRequest>,
+    spawn_child: dreamvm_sched::ChildRequestSender,
     runtime: Handle,
 }
 
@@ -498,12 +498,33 @@ impl NativeSpawner for SchedulerNativeSpawner {
             if let Some(init_ack) = init_ack {
                 match init_ack.await {
                     Ok(crate::process_tier::InitAck::Ready) => {}
-                    Ok(crate::process_tier::InitAck::Failed { reason, cleanup }) => {
+                    Ok(crate::process_tier::InitAck::Failed {
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        reason,
+                        cleanup,
+                    }) => {
                         drop(active);
-                        if let Some(cleanup) = cleanup {
-                            cleanup.wait().await;
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        {
+                            if let Some(cleanup) = cleanup {
+                                cleanup.wait().await;
+                            }
+                            return Err(reason.into_off_heap());
                         }
-                        return Err(reason.into_off_heap());
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        {
+                            let cleanup = cleanup.ok_or_else(|| {
+                                text_reason(
+                                    "scheduler stopped before publishing the child init failure",
+                                )
+                            })?;
+                            let reason = cleanup.wait_reason().await.map_err(|_| {
+                                text_reason(
+                                    "scheduler stopped before publishing the child init failure",
+                                )
+                            })?;
+                            return Err(reason.into_off_heap());
+                        }
                     }
                     Ok(crate::process_tier::InitAck::FactoryPanicked { message, cleanup }) => {
                         drop(active);

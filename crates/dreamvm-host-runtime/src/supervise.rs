@@ -56,12 +56,16 @@ impl HostExitRoute {
     }
 
     fn stopped(self, outcome: SupervisedHostTaskOutcome) {
-        let _ = self
-            .effects
-            .send(ResidentHostOp::SupervisedHostTaskStopped {
-                role: self.role,
-                outcome,
-            });
+        let op = ResidentHostOp::SupervisedHostTaskStopped {
+            role: self.role,
+            outcome,
+        };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let _ = self.effects.send(op);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Err(rejected) = self.effects.send_recovering(op) {
+            rejected.into_op().reject_process_gone();
+        }
     }
 }
 

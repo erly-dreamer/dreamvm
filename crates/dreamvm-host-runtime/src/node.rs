@@ -46,7 +46,6 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::mpsc::Sender as StdSender;
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
@@ -360,7 +359,7 @@ pub struct Node {
 
 #[derive(Clone)]
 enum ChildSpawnLane {
-    External(StdSender<SpawnChildRequest>),
+    External(dreamvm_sched::ChildRequestSender),
     #[cfg(feature = "beam")]
     Resident(ResidentChildSpawner),
 }
@@ -1600,7 +1599,7 @@ impl Node {
     pub(crate) fn assemble(
         eval: EvalHandle,
         query: QueryHandle,
-        spawn_child: StdSender<SpawnChildRequest>,
+        spawn_child: dreamvm_sched::ChildRequestSender,
         atom_table: Arc<dreamvm_atom_table::AtomTable>,
         thread_pool: Arc<ThreadTierPool>,
         runtime: Option<tokio::runtime::Handle>,
@@ -4101,11 +4100,26 @@ impl Node {
         };
         match ack {
             InitAck::Ready => Ok(receipt),
-            InitAck::Failed { reason, cleanup } => {
-                if let Some(cleanup) = cleanup {
-                    cleanup.wait_blocking();
+            InitAck::Failed {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                reason,
+                cleanup,
+            } => {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    if let Some(cleanup) = cleanup {
+                        cleanup.wait_blocking();
+                    }
+                    Err(SpawnError::InitFailed { reason })
                 }
-                Err(SpawnError::InitFailed { reason })
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let cleanup = cleanup.ok_or(SpawnError::InitInterrupted)?;
+                    let reason = cleanup
+                        .wait_reason_blocking()
+                        .map_err(|_| SpawnError::InitInterrupted)?;
+                    Err(SpawnError::InitFailed { reason })
+                }
             }
             InitAck::FactoryPanicked { message, cleanup } => {
                 if let Some(cleanup) = cleanup {
@@ -4388,11 +4402,27 @@ impl Node {
         };
         match ack {
             InitAck::Ready => Ok(receipt),
-            InitAck::Failed { reason, cleanup } => {
-                if let Some(cleanup) = cleanup {
-                    cleanup.wait().await;
+            InitAck::Failed {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                reason,
+                cleanup,
+            } => {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    if let Some(cleanup) = cleanup {
+                        cleanup.wait().await;
+                    }
+                    Err(SpawnError::InitFailed { reason })
                 }
-                Err(SpawnError::InitFailed { reason })
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let cleanup = cleanup.ok_or(SpawnError::InitInterrupted)?;
+                    let reason = cleanup
+                        .wait_reason()
+                        .await
+                        .map_err(|_| SpawnError::InitInterrupted)?;
+                    Err(SpawnError::InitFailed { reason })
+                }
             }
             InitAck::FactoryPanicked { message, cleanup } => {
                 if let Some(cleanup) = cleanup {
@@ -4424,11 +4454,26 @@ impl Node {
         };
         match ack {
             InitAck::Ready => Ok(receipt),
-            InitAck::Failed { reason, cleanup } => {
-                if let Some(cleanup) = cleanup {
-                    cleanup.wait_blocking();
+            InitAck::Failed {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                reason,
+                cleanup,
+            } => {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    if let Some(cleanup) = cleanup {
+                        cleanup.wait_blocking();
+                    }
+                    Err(SpawnError::InitFailed { reason })
                 }
-                Err(SpawnError::InitFailed { reason })
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let cleanup = cleanup.ok_or(SpawnError::InitInterrupted)?;
+                    let reason = cleanup
+                        .wait_reason_blocking()
+                        .map_err(|_| SpawnError::InitInterrupted)?;
+                    Err(SpawnError::InitFailed { reason })
+                }
             }
             InitAck::FactoryPanicked { message, cleanup } => {
                 if let Some(cleanup) = cleanup {
@@ -6447,9 +6492,14 @@ mod detached_reply_tests {
     use dreamvm_node_substrate::{EvalHandle, EvalPending, HostOp, LiveNodeIdentity, QueryHandle};
     use dreamvm_term::{NodeIdentityReservation, VmIdentityDomain};
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    type TestIngress = tokio::sync::mpsc::Sender<HostOp>;
+    #[cfg(feature = "term-heap-kernel-migration")]
+    type TestIngress = dreamvm_node_substrate::SelectedBoundedHostOpSender;
+
     fn fixture() -> (
         Node,
-        tokio::sync::mpsc::Sender<HostOp>,
+        TestIngress,
         tokio::sync::mpsc::Receiver<HostOp>,
         VmIdentityDomain,
         ReplyScope,
@@ -6469,19 +6519,43 @@ mod detached_reply_tests {
         let caller = domain.mint_pid(1, 0).expect("valid local caller");
         let target = domain.mint_pid(2, 0).expect("valid local target");
         let scope = ReplyScope::from_domain(domain.clone());
-        let (ingress, ingress_rx) = tokio::sync::mpsc::channel(1);
+        let (raw_ingress, ingress_rx) = tokio::sync::mpsc::channel(1);
         let (cleanup, _cleanup_rx) = std::sync::mpsc::channel();
+        let live_node = LiveNodeIdentity::from_domain(domain.clone());
+        let notify = Arc::new(tokio::sync::Notify::new());
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let (ingress, cleanup) = (raw_ingress, cleanup);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let (ingress, cleanup, child_gate) = {
+            let gate = dreamvm_node_substrate::SelectedIngressGate::new();
+            (
+                dreamvm_node_substrate::SelectedBoundedHostOpSender::new(raw_ingress, gate.clone()),
+                dreamvm_node_substrate::HostOpSender::new(
+                    cleanup,
+                    Arc::clone(&notify),
+                    scope.clone(),
+                    live_node.clone(),
+                )
+                .with_selected_ingress_gate(gate.clone()),
+                gate,
+            )
+        };
         let eval = EvalHandle::with_live_node(
             ingress.clone(),
             cleanup,
             EvalPending::default(),
-            LiveNodeIdentity::from_domain(domain.clone()),
+            live_node,
             caller,
-            Arc::new(tokio::sync::Notify::new()),
+            notify,
             scope.clone(),
         );
         let (query, _query_rx) = std::sync::mpsc::channel();
         let (spawn_child, _spawn_child_rx) = std::sync::mpsc::channel();
+        let spawn_child = dreamvm_sched::ChildRequestSender::new(
+            spawn_child,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            child_gate,
+        );
         let node = Node::assemble(
             eval,
             QueryHandle::new(query),

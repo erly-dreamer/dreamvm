@@ -4083,6 +4083,19 @@ impl Scheduler {
         close: crate::spawn_child::OwnerChildClose,
     ) {
         let (reason, ticket) = close.into_parts();
+        let reason = match reason {
+            crate::spawn_child::ChildCloseReason::Source(source) => {
+                self.kernel.accept_selected_native_exit_source(
+                    pid.clone(),
+                    generation,
+                    source,
+                    Some((None, ticket)),
+                );
+                self.reap_pending_fiber_bootstrap(pid);
+                return;
+            }
+            reason => reason,
+        };
         let terminal = self
             .kernel
             .select_claimed_startup_close_request(pid, generation, reason, &ticket)
@@ -4261,6 +4274,15 @@ impl Scheduler {
                                 self.kernel.select_owned_startup_close_request(
                                     &pid, generation, kind, reason, &ticket,
                                 )
+                            }
+                            crate::spawn_child::ChildCloseReason::Source(source) => {
+                                self.kernel.accept_selected_native_exit_source(
+                                    pid.clone(),
+                                    generation,
+                                    source,
+                                    Some((Some(kind), Arc::clone(&ticket))),
+                                );
+                                continue;
                             }
                             crate::spawn_child::ChildCloseReason::RuntimeSelected => {
                                 unreachable!("the selected runtime marker is handled above")
@@ -4743,6 +4765,15 @@ impl Scheduler {
                         );
                         return;
                     }
+                    dreamvm_node_substrate::ResidentHostOp::TerminateSelfSource { envelope } => {
+                        self.kernel.accept_selected_native_exit_source(
+                            subject,
+                            generation,
+                            envelope.into_source(),
+                            None,
+                        );
+                        return;
+                    }
                     dreamvm_node_substrate::ResidentHostOp::BeginHostedExitSource {
                         source,
                         ack,
@@ -4844,19 +4875,15 @@ impl Scheduler {
             // tuple) so links see `{'EXIT', .., term}` and monitors see
             // `{'DOWN', .., term}`. `from_exit_term` (via `term_to_exit_reason_
             // sched`) maps any non-sentinel term to `Abnormal`.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::TerminateLocal { pid, reason } => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    let exit_reason = match reason {
-                        None => ExitReason::Normal,
-                        Some(term) => term_to_exit_reason_sched(term.into_term()),
-                    };
-                    if self.local_pid_key(&pid).is_some() {
-                        self.terminate_process_immediately(&pid, exit_reason);
-                    }
+                let exit_reason = match reason {
+                    None => ExitReason::Normal,
+                    Some(term) => term_to_exit_reason_sched(term.into_term()),
+                };
+                if self.local_pid_key(&pid).is_some() {
+                    self.terminate_process_immediately(&pid, exit_reason);
                 }
-                #[cfg(feature = "term-heap-kernel-migration")]
-                self.kernel.exit_process_owned(&pid, reason);
             }
 
             #[cfg(not(feature = "term-heap-kernel-migration"))]

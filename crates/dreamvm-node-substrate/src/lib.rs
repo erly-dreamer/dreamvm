@@ -15,8 +15,11 @@
 //!
 //! # Example
 //!
-//! A push-only handle converts an ETF payload into a DREAM term and queues a
-//! typed effect for the scheduler drain:
+//! The following default-feature example wires a push-only handle that
+//! validates an ETF payload and queues a typed effect for the scheduler drain.
+//! A selected integration instead obtains its generation-bound sender and PID
+//! directory from the scheduler, then carries a move-only semantic source and
+//! constructs the resident term only after scheduler admission:
 //!
 //! ```no_run
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -48,8 +51,8 @@
 //!     atoms,
 //! );
 //!
-//! // `send` converts the ETF payload into a DREAM term and queues a
-//! // `HostOp::Send` for the scheduler drain.
+//! // `send` queues the payload through the feature's authoritative host
+//! // effect carrier. The scheduler performs the resident mutation.
 //! let dest = SendTarget::LocalName(Atom::from_utf8(b"logger").expect("valid atom"));
 //! substrate.send(dest, EtfTerm::Atom(Atom::from_utf8(b"hello").expect("valid atom")))?;
 //! # Ok(())
@@ -67,8 +70,9 @@
 //! set of synchronous operations (spawn, send, monitor, link, exit, register,
 //! read liveness) that a concrete runtime implements. [`DreamSubstrateTx`] is
 //! that implementation for DREAM. It performs the work that is safe off-thread
-//! (pid and reference allocation, ETF conversion) and turns every state change
-//! into a [`HostOp`] the scheduler applies while it owns both authorities. This
+//! (pid and reference allocation, plus structural payload validation) and
+//! turns every state change into a [`HostOp`] the scheduler applies while it
+//! owns both authorities. This
 //! decouples host behavior from a concrete scheduler, so the same host crates
 //! run over any runtime that implements the seam.
 //!
@@ -152,9 +156,11 @@ pub use host_op::{
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use host_op::{
+    SelectedBoundedHostOpSender, SelectedBoundedHostOpTryError, SelectedHostOpRejected,
     SelectedHostSendPreparation, SelectedHostSendSource, SelectedHostedExitAck,
-    SelectedHostedExitBuildOutcome, SelectedHostedExitSource, SelectedOffVmCallRecipe,
-    SelectedOffVmCallRecipeSealFailure, SelectedOffVmCallSealFailure,
+    SelectedHostedExitBuildOutcome, SelectedHostedExitSource, SelectedIngressGate,
+    SelectedNativeExitSource, SelectedOffVmCallRecipe, SelectedOffVmCallRecipeSealFailure,
+    SelectedOffVmCallSealFailure,
 };
 pub use native_callback::{
     NativeApplyPending, NativeCallbackError, NativeCallbackHandle,
@@ -325,7 +331,10 @@ pub struct SelectedHostedExitReady {
 #[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedHostedExitReady {
     /// Take the exact callback reason while retaining the completion terminal.
-    #[must_use]
+    ///
+    /// # Panics
+    ///
+    /// Panics if the callback reason was already taken.
     pub fn take_reason(&mut self) -> dreamvm_term::OwnedTerm {
         self.reason
             .take()
@@ -386,6 +395,7 @@ impl HostEffectLane {
         sender
             .send_recover(ResidentHostOp::ReplySource { target, source })
             .map_err(|rejected| {
+                let rejected = rejected.into_op();
                 let ResidentHostOp::ReplySource { target, source } = rejected else {
                     unreachable!("the selected reply lane returns its exact source")
                 };
@@ -428,6 +438,21 @@ impl HostEffectLane {
                 }
                 Err(source)
             }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn send_native_exit_source(
+        &self,
+        subject: DreamPid,
+        source: SelectedNativeExitSource,
+    ) -> Result<(), SelectedNativeExitSource> {
+        match self {
+            Self::Trusted(sender) => sender.send_selected_native_exit_source(subject, source),
+            Self::Resident(sender) if sender.pid() == &subject => {
+                sender.send_selected_native_exit_source(source)
+            }
+            Self::Resident(_) => Err(source),
         }
     }
 
@@ -1227,7 +1252,15 @@ impl NodeSubstrate for DreamSubstrateTx {
         // clean `Normal` exit. The abnormal `{rust_panic, Msg}` exit-to-peers
         // path is minted by the host-runtime supervisor's watcher, not
         // here.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _ = self.push(HostOp::TerminateLocal { pid, reason: None });
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Err(source) = self
+            .tx
+            .send_native_exit_source(pid, SelectedNativeExitSource::normal())
+        {
+            let _ = source.retire_with_incident();
+        }
     }
 
     fn send(&mut self, target: SendTarget, message: EtfTerm) -> Result<(), Self::Error> {
@@ -1250,7 +1283,7 @@ impl NodeSubstrate for DreamSubstrateTx {
         };
         #[cfg(feature = "term-heap-kernel-migration")]
         {
-            return self.push_selected_send(dest, &message);
+            self.push_selected_send(dest, &message)
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         {
@@ -1339,13 +1372,12 @@ impl NodeSubstrate for DreamSubstrateTx {
         {
             let source = SelectedHostSendSource::from_etf(&reason, &self.identity_domain)
                 .map_err(|error| SubstrateError::TermConversion(error.to_string()))?;
-            return self
-                .tx
+            self.tx
                 .send_exit_source(self.send_from(), dream_to, source, None)
                 .map_err(|source| {
                     drop(source);
                     SubstrateError::ChannelClosed
-                });
+                })
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         {
@@ -1460,7 +1492,7 @@ impl NodeSubstrate for DreamSubstrateTx {
                     SendDest::RemotePid(DreamPid::external(envelope.from_pid.clone()))
                 }
             };
-            return self.push_selected_send(dest, &message);
+            self.push_selected_send(dest, &message)
         }
 
         #[cfg(not(feature = "term-heap-kernel-migration"))]

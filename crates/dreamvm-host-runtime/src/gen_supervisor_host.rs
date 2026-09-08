@@ -33,6 +33,8 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_etf::owned_to_etf;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_node_substrate::SelectedNativeExitSource;
 use dreamvm_node_substrate::{
     DreamSubstrateTx, HostExitControl, HostMailbox, HostOp, SubstrateError,
 };
@@ -880,13 +882,34 @@ async fn spawn_child_via_scheduler(
             };
             match ack {
                 Ok(InitAck::Ready) => Ok(()),
-                Ok(InitAck::Failed { reason, cleanup }) => {
-                    if let Some(cleanup) = cleanup {
-                        cleanup.wait().await;
+                Ok(InitAck::Failed {
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    reason,
+                    cleanup,
+                }) => {
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    {
+                        if let Some(cleanup) = cleanup {
+                            cleanup.wait().await;
+                        }
+                        Err(SupervisorChildStartError::Spawn {
+                            source: SpawnError::InitFailed { reason },
+                        })
                     }
-                    Err(SupervisorChildStartError::Spawn {
-                        source: SpawnError::InitFailed { reason },
-                    })
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        let cleanup = cleanup.ok_or(SupervisorChildStartError::Spawn {
+                            source: SpawnError::InitInterrupted,
+                        })?;
+                        let reason = cleanup.wait_reason().await.map_err(|_| {
+                            SupervisorChildStartError::Spawn {
+                                source: SpawnError::InitInterrupted,
+                            }
+                        })?;
+                        Err(SupervisorChildStartError::Spawn {
+                            source: SpawnError::InitFailed { reason },
+                        })
+                    }
                 }
                 Ok(InitAck::FactoryPanicked { message, cleanup }) => {
                     if let Some(cleanup) = cleanup {
@@ -1512,8 +1535,15 @@ async fn drive(
             dreamvm_process::ExitReason::Abnormal(exit_atom("shutdown")),
         );
         #[cfg(feature = "term-heap-kernel-migration")]
-        let cleanup = runtime_authority
-            .fail_initialization_claim(OwnedTerm::portable_atom(Atom::known("shutdown")));
+        let cleanup = match runtime_authority
+            .fail_initialization_claim(SelectedNativeExitSource::stop(Atom::known("shutdown")))
+        {
+            Ok(cleanup) => Some(cleanup),
+            Err(source) => {
+                crate::retire_selected_native_exit_source(source);
+                None
+            }
+        };
         if let Some(cleanup) = cleanup {
             cleanup.wait().await;
         }
@@ -1553,8 +1583,15 @@ async fn drive(
                 dreamvm_process::ExitReason::Abnormal(exit_atom("shutdown")),
             );
             #[cfg(feature = "term-heap-kernel-migration")]
-            let cleanup = runtime_authority
-                .fail_initialization_claim(OwnedTerm::portable_atom(Atom::known("shutdown")));
+            let cleanup = match runtime_authority
+                .fail_initialization_claim(SelectedNativeExitSource::stop(Atom::known("shutdown")))
+            {
+                Ok(cleanup) => Some(cleanup),
+                Err(source) => {
+                    crate::retire_selected_native_exit_source(source);
+                    None
+                }
+            };
             if let Some(cleanup) = cleanup {
                 cleanup.wait().await;
             }

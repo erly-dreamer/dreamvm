@@ -234,6 +234,18 @@ fn retire_selected_host_send_source(source: dreamvm_node_substrate::SelectedHost
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn retire_selected_native_exit_source(source: dreamvm_node_substrate::SelectedNativeExitSource) {
+    let Some(incident) = source.retire_with_incident() else {
+        return;
+    };
+    if let Err(replacement) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+    {
+        std::mem::forget(replacement);
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 fn retire_selected_node_reply_source(source: dreamvm_messaging::SelectedNodeReplySource) {
     let Some(incident) = source.retire_with_incident() else {
         return;
@@ -344,6 +356,7 @@ impl RuntimeHostEffects {
             HostOp::LargestProcessMemory { requester, tag } if &requester == resident => {
                 ResidentHostOp::LargestProcessMemory { tag }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::TerminateLocal { pid, reason } if &pid == resident => {
                 ResidentHostOp::TerminateSelf { reason }
             }
@@ -460,7 +473,17 @@ impl RuntimeHostEffects {
             HostOp::ReadNativeTimer { ref_, ack } => ResidentHostOp::ReadNativeTimer { ref_, ack },
             _ => return Err(dreamvm_node_substrate::HostOpSendError),
         };
-        effects.send(op)
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            effects.send(op)
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            effects.send_recovering(op).map_err(|rejected| {
+                rejected.into_op().reject_process_gone();
+                dreamvm_node_substrate::HostOpSendError
+            })
+        }
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -474,6 +497,21 @@ impl RuntimeHostEffects {
             Self::Trusted(sender) => sender.send_selected_host_source(subject, dest, source),
             Self::Resident(effects) if effects.pid() == &subject => {
                 effects.send_selected_host_source(dest, source)
+            }
+            Self::Resident(_) => Err(source),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn send_selected_native_exit_source(
+        &self,
+        subject: dreamvm_term::Pid,
+        source: dreamvm_node_substrate::SelectedNativeExitSource,
+    ) -> Result<(), dreamvm_node_substrate::SelectedNativeExitSource> {
+        match self {
+            Self::Trusted(sender) => sender.send_selected_native_exit_source(subject, source),
+            Self::Resident(effects) if effects.pid() == &subject => {
+                effects.send_selected_native_exit_source(source)
             }
             Self::Resident(_) => Err(source),
         }
@@ -500,6 +538,7 @@ impl RuntimeHostEffects {
                     source,
                 })
                 .map_err(|rejected| {
+                    let rejected = rejected.into_op();
                     let dreamvm_node_substrate::ResidentHostOp::ReplySource { target, source } =
                         rejected
                     else {
@@ -794,6 +833,8 @@ pub use process_tier::{
 // Re-export the process `ExitReason` a tier body returns (`Result<(), ExitReason>`),
 // so authors reach it (and `ExitReasonExt`'s ergonomic constructors) from here.
 pub use dreamvm_messaging::{ProcessEffectError, ProcessMonitor};
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use dreamvm_node_substrate::SelectedNativeExitSource;
 pub use dreamvm_process::ExitReason;
 // Re-export the io sink trait + decoded request enum so consumers can supply a
 // device backend. `IoSink` is the renderer the io device hands

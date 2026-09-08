@@ -34,6 +34,26 @@ use dreamvm_term::{
 };
 use erly_symbols::{Atom, NodeName};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type BoundedHostOpSender = tokio::sync::mpsc::Sender<HostOp>;
+#[cfg(feature = "term-heap-kernel-migration")]
+type BoundedHostOpSender = crate::SelectedBoundedHostOpSender;
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type BoundedHostOpPermit<'sender> = tokio::sync::mpsc::Permit<'sender, HostOp>;
+#[cfg(feature = "term-heap-kernel-migration")]
+type BoundedHostOpPermit<'sender> = crate::host_op::SelectedBoundedHostOpPermit<'sender>;
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type BoundedHostOpTryError = tokio::sync::mpsc::error::TrySendError<HostOp>;
+#[cfg(feature = "term-heap-kernel-migration")]
+type BoundedHostOpTryError = crate::SelectedBoundedHostOpTryError;
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type TrustedHostOpSender = std::sync::mpsc::Sender<HostOp>;
+#[cfg(feature = "term-heap-kernel-migration")]
+type TrustedHostOpSender = crate::HostOpSender;
+
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::SelectedHostSendSource;
 use crate::{HostOp, OffVmCallSource, SendDest};
@@ -136,8 +156,8 @@ impl From<TermTransferError> for EvalDispatchError {
 /// no on-slot `Env` receives the outcome.
 #[derive(Clone)]
 pub struct EvalHandle {
-    ingress: tokio::sync::mpsc::Sender<HostOp>,
-    cleanup: std::sync::mpsc::Sender<HostOp>,
+    ingress: BoundedHostOpSender,
+    cleanup: TrustedHostOpSender,
     pending: EvalPending,
     live_node: LiveNodeIdentity,
     caller: Pid,
@@ -163,8 +183,8 @@ impl EvalHandle {
     /// Build a handle which shares a VM's live node identity.
     #[doc(hidden)]
     pub fn with_live_node(
-        ingress: tokio::sync::mpsc::Sender<HostOp>,
-        cleanup: std::sync::mpsc::Sender<HostOp>,
+        ingress: BoundedHostOpSender,
+        cleanup: TrustedHostOpSender,
         pending: EvalPending,
         live_node: LiveNodeIdentity,
         caller: Pid,
@@ -285,7 +305,15 @@ impl EvalHandle {
     ) -> Result<(), EvalDispatchError> {
         let args = self.transfer_args(args)?;
         let permit = self.reserve_ingress().await?;
-        permit.send(self.deposit(alias, reply, module, function, args));
+        if publish_reserved(
+            permit,
+            self.deposit(alias.clone(), reply, module, function, args),
+        )
+        .is_err()
+        {
+            self.reclaim(&alias);
+            return Err(EvalDispatchError::SchedulerGone);
+        }
         self.wake();
         Ok(())
     }
@@ -311,12 +339,7 @@ impl EvalHandle {
         self.wake();
         result.map_err(|e| {
             self.reclaim(&alias);
-            match e {
-                tokio::sync::mpsc::error::TrySendError::Full(_) => EvalDispatchError::Full,
-                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                    EvalDispatchError::SchedulerGone
-                }
-            }
+            bounded_dispatch_error(e)
         })
     }
 
@@ -344,6 +367,9 @@ impl EvalHandle {
 
     fn queue_cancel(&self, alias: Ref) {
         self.reclaim(&alias);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let _ = self.cleanup.send(HostOp::CancelChannelAlias { alias });
+        #[cfg(feature = "term-heap-kernel-migration")]
         let _ = self.cleanup.send(HostOp::CancelChannelAlias { alias });
         self.wake();
     }
@@ -371,7 +397,10 @@ impl EvalHandle {
         target: Pid,
     ) -> Result<(), EvalDispatchError> {
         let permit = self.reserve_ingress().await?;
-        permit.send(self.deposit_wait(alias, reply, target));
+        if publish_reserved(permit, self.deposit_wait(alias.clone(), reply, target)).is_err() {
+            self.reclaim(&alias);
+            return Err(EvalDispatchError::SchedulerGone);
+        }
         self.wake();
         Ok(())
     }
@@ -435,7 +464,15 @@ impl EvalHandle {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let envelope = transfer_off_heap_term_to_vm(envelope, self.vm_identity_domain())?;
         let permit = self.reserve_ingress().await?;
-        permit.send(self.deposit_call(alias, reply, dest, envelope));
+        if publish_reserved(
+            permit,
+            self.deposit_call(alias.clone(), reply, dest, envelope),
+        )
+        .is_err()
+        {
+            self.reclaim(&alias);
+            return Err(EvalDispatchError::SchedulerGone);
+        }
         self.wake();
         Ok(())
     }
@@ -460,12 +497,7 @@ impl EvalHandle {
         self.wake();
         result.map_err(|e| {
             self.reclaim(&alias);
-            match e {
-                tokio::sync::mpsc::error::TrySendError::Full(_) => EvalDispatchError::Full,
-                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                    EvalDispatchError::SchedulerGone
-                }
-            }
+            bounded_dispatch_error(e)
         })
     }
 
@@ -499,6 +531,11 @@ impl EvalHandle {
 
     /// Selected counterpart to [`Self::send`] retaining one semantic source
     /// until bounded ingress accepts the exact HostOp FIFO head.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalDispatchError::SchedulerGone`] if shutdown seals or
+    /// disconnects bounded scheduler ingress before publication.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub async fn send(
         &self,
@@ -544,6 +581,11 @@ impl EvalHandle {
     }
 
     /// Selected blocking counterpart to [`Self::send`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalDispatchError::SchedulerGone`] if shutdown seals or
+    /// disconnects bounded scheduler ingress before publication.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn send_blocking(
         &self,
@@ -575,13 +617,15 @@ impl EvalHandle {
             msg,
         });
         self.wake();
-        result.map_err(|e| match e {
-            tokio::sync::mpsc::error::TrySendError::Full(_) => EvalDispatchError::Full,
-            tokio::sync::mpsc::error::TrySendError::Closed(_) => EvalDispatchError::SchedulerGone,
-        })
+        result.map_err(bounded_dispatch_error)
     }
 
     /// Selected non-blocking counterpart to [`Self::send`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EvalDispatchError::Full`] when bounded ingress has no
+    /// capacity, or [`EvalDispatchError::SchedulerGone`] once it closes.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn try_send(
         &self,
@@ -594,10 +638,7 @@ impl EvalHandle {
             source,
         });
         self.wake();
-        result.map_err(|e| match e {
-            tokio::sync::mpsc::error::TrySendError::Full(_) => EvalDispatchError::Full,
-            tokio::sync::mpsc::error::TrySendError::Closed(_) => EvalDispatchError::SchedulerGone,
-        })
+        result.map_err(bounded_dispatch_error)
     }
 
     /// Deposit the reply sender under `alias` and build the [`HostOp::Call`].
@@ -653,9 +694,7 @@ impl EvalHandle {
     /// wait leaves nothing in the eval registry. `Permit::send` is synchronous
     /// and infallible, which is what lets the deposit and the queue happen with
     /// no suspension point between them.
-    async fn reserve_ingress(
-        &self,
-    ) -> Result<tokio::sync::mpsc::Permit<'_, HostOp>, EvalDispatchError> {
+    async fn reserve_ingress(&self) -> Result<BoundedHostOpPermit<'_>, EvalDispatchError> {
         self.ingress
             .reserve()
             .await
@@ -693,6 +732,37 @@ impl EvalHandle {
             .lock()
             .expect("eval registry poisoned")
             .remove(alias);
+    }
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn publish_reserved(permit: BoundedHostOpPermit<'_>, op: HostOp) -> Result<(), HostOp> {
+    permit.send(op);
+    Ok(())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn publish_reserved(
+    permit: BoundedHostOpPermit<'_>,
+    op: HostOp,
+) -> Result<(), crate::SelectedHostOpRejected> {
+    permit.send(op)
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn bounded_dispatch_error(error: BoundedHostOpTryError) -> EvalDispatchError {
+    match error {
+        tokio::sync::mpsc::error::TrySendError::Full(_) => EvalDispatchError::Full,
+        tokio::sync::mpsc::error::TrySendError::Closed(_) => EvalDispatchError::SchedulerGone,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn bounded_dispatch_error(error: BoundedHostOpTryError) -> EvalDispatchError {
+    if error.is_full() {
+        EvalDispatchError::Full
+    } else {
+        EvalDispatchError::SchedulerGone
     }
 }
 
@@ -734,6 +804,38 @@ impl Drop for EvalCancellationGuard {
 mod cancellation_guard_tests {
     use super::*;
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn test_ingress(
+        ingress: tokio::sync::mpsc::Sender<HostOp>,
+        cleanup: std::sync::mpsc::Sender<HostOp>,
+        _live_node: &LiveNodeIdentity,
+        _reply_scope: &ReplyScope,
+        _notify: &Arc<tokio::sync::Notify>,
+    ) -> (BoundedHostOpSender, TrustedHostOpSender) {
+        (ingress, cleanup)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn test_ingress(
+        ingress: tokio::sync::mpsc::Sender<HostOp>,
+        cleanup: std::sync::mpsc::Sender<HostOp>,
+        live_node: &LiveNodeIdentity,
+        reply_scope: &ReplyScope,
+        notify: &Arc<tokio::sync::Notify>,
+    ) -> (BoundedHostOpSender, TrustedHostOpSender) {
+        let gate = crate::SelectedIngressGate::new();
+        (
+            crate::SelectedBoundedHostOpSender::new(ingress, gate.clone()),
+            crate::HostOpSender::new(
+                cleanup,
+                Arc::clone(notify),
+                reply_scope.clone(),
+                live_node.clone(),
+            )
+            .with_selected_ingress_gate(gate),
+        )
+    }
+
     fn handle() -> (EvalHandle, std::sync::mpsc::Receiver<HostOp>) {
         let (ingress, _ingress_rx) = tokio::sync::mpsc::channel(1);
         let (cleanup, cleanup_rx) = std::sync::mpsc::channel();
@@ -753,14 +855,17 @@ mod cancellation_guard_tests {
             .classify_pid(caller, None)
             .expect("the activated test domain classifies its caller");
         let reply_scope = ReplyScope::from_domain(domain.clone());
+        let live_node = LiveNodeIdentity::from_domain(domain);
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let (ingress, cleanup) = test_ingress(ingress, cleanup, &live_node, &reply_scope, &notify);
         (
             EvalHandle::with_live_node(
                 ingress,
                 cleanup,
                 EvalPending::default(),
-                LiveNodeIdentity::from_domain(domain),
+                live_node,
                 caller,
-                Arc::new(tokio::sync::Notify::new()),
+                notify,
                 reply_scope,
             ),
             cleanup_rx,
@@ -779,14 +884,17 @@ mod cancellation_guard_tests {
             .classify_pid(caller, None)
             .expect("an unnamed test domain classifies its caller");
         let reply_scope = ReplyScope::from_domain(domain.clone());
+        let live_node = LiveNodeIdentity::from_domain(domain);
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let (ingress, cleanup) = test_ingress(ingress, cleanup, &live_node, &reply_scope, &notify);
         (
             EvalHandle::with_live_node(
                 ingress,
                 cleanup,
                 EvalPending::default(),
-                LiveNodeIdentity::from_domain(domain),
+                live_node,
                 caller,
-                Arc::new(tokio::sync::Notify::new()),
+                notify,
                 reply_scope,
             ),
             ingress_rx,

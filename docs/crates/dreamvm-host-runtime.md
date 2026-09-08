@@ -681,6 +681,16 @@ pids and registered names, plus the same pid lifecycle operations: `exit`,
 lifecycle operations are awaited; thread and fiber operations follow their
 homes' blocking-looking style. A link to a missing local pid returns
 `ProcessEffectError::NoProcess`.
+With `term-heap-kernel-migration`, async and thread send, reply, and exit
+payloads must implement `Encode + Send + 'static`. The selected runtime moves
+that one semantic source to the scheduler without a resident word, heap borrow,
+or prepared build plan. Borrowed payloads, `Rc` values, and thread-local
+encoders are therefore not accepted. Send and reply report enqueue errors only.
+Once accepted, the source owns its FIFO position; a later construction or
+publication failure exits the source process rather than retroactively changing
+the return value. Exit keeps an acknowledgement and can report a scheduler-side
+construction or publication failure. The default runtime continues to accept
+any `Encode` payload and encodes it before enqueue.
 An async link validates without publishing state, then queues its commit in the
 same poll that returns success. Dropping the pending future therefore creates
 no link. If the target exits between validation and commit, the source observes

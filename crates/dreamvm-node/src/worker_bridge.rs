@@ -57,7 +57,10 @@ struct ActiveCapability {
 
 #[derive(Clone)]
 struct PrimaryFenceCapability {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     ingress: tokio::sync::mpsc::Sender<HostOp>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ingress: dreamvm_node_substrate::SelectedBoundedHostOpSender,
     notify: Arc<tokio::sync::Notify>,
 }
 
@@ -459,12 +462,25 @@ impl DistributionWorkerBridge {
         capability
             .ingress
             .try_send(HostOp::QuiescenceFence { ack: ack.clone() })
-            .map_err(|error| match error {
-                tokio::sync::mpsc::error::TrySendError::Full(_) => {
-                    DistributionWorkerTransitionError::PrimaryIngressFull
+            .map_err(|error| {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    match error {
+                        tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                            DistributionWorkerTransitionError::PrimaryIngressFull
+                        }
+                        tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                            DistributionWorkerTransitionError::PrimaryClosed
+                        }
+                    }
                 }
-                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                    DistributionWorkerTransitionError::PrimaryClosed
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    if error.is_full() {
+                        DistributionWorkerTransitionError::PrimaryIngressFull
+                    } else {
+                        DistributionWorkerTransitionError::PrimaryClosed
+                    }
                 }
             })?;
         capability.notify.notify_one();

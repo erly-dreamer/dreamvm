@@ -160,6 +160,11 @@ impl SelectedNativeApplyFunSource {
     }
 
     /// Compile one fun and argument cohort into scheduler-neutral recipes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the recipe construction failure when the fun or an argument
+    /// exceeds selected encoding limits or has invalid VM identity.
     pub fn from_etf(
         fun: &EtfTerm,
         args: &[EtfTerm],

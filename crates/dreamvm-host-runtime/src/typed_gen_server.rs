@@ -141,7 +141,7 @@ impl<'a> ServiceContext<'a> {
     pub fn send(
         &mut self,
         destination: impl IntoDest,
-        message: impl Encode + Send + 'static,
+        message: impl Encode,
     ) -> Result<(), ProcessEffectError> {
         crate::process_tier::send_from_process_home(
             self.service_pid,
@@ -151,7 +151,22 @@ impl<'a> ServiceContext<'a> {
         )
     }
 
-    /// Queue a typed message without constructing a DREAM term off-slot.
+    /// Queue an owned typed message without constructing a resident term
+    /// off-slot.
+    ///
+    /// A successful return means the selected scheduler accepted one semantic
+    /// source at its FIFO cutoff. Encoding and publication happen later under
+    /// the service's resident authority. A later fatal failure exits the
+    /// service; it cannot retroactively fail this enqueue-only call.
+    ///
+    /// Borrowed payloads, `Rc` values, and encoders tied to thread-local state
+    /// cannot cross this boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessEffectError::UnroutableDestination`] for `global` or
+    /// `via` destinations and [`ProcessEffectError::VmStopped`] when the
+    /// scheduler cannot accept the source.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn send(
         &mut self,
@@ -1437,18 +1452,18 @@ pub(crate) fn seat_typed_gen_server_with_init<T, F>(
     init: F,
 ) -> Result<
     (ChildSeat, crate::gen_supervisor_host::StartedChild),
-    crate::gen_server_host::ChildGenServerBootError<OffHeapTerm>,
+    crate::gen_server_host::ChildGenServerBootError<crate::gen_server_host::HostedOwnedInitReason>,
 >
 where
     T: TypedGenServer,
-    F: FnOnce() -> Result<T, OffHeapTerm> + Send + 'static,
+    F: FnOnce() -> Result<T, crate::gen_server_host::HostedOwnedInitReason> + Send + 'static,
 {
     let init_runtime = runtime.clone();
     crate::gen_server_host::seat_gen_server_with_init_reason_driver::<
         TypedAdapter<T>,
         TypedDriver<T>,
         _,
-        OffHeapTerm,
+        crate::gen_server_host::HostedOwnedInitReason,
     >(
         admission,
         runtime_receiver,
@@ -1473,12 +1488,12 @@ pub(crate) fn seat_typed_gen_server_with_async_init<T, F, Fut>(
     init: F,
 ) -> Result<
     (ChildSeat, crate::gen_supervisor_host::StartedChild),
-    crate::gen_server_host::ChildGenServerBootError<OffHeapTerm>,
+    crate::gen_server_host::ChildGenServerBootError<crate::gen_server_host::HostedOwnedInitReason>,
 >
 where
     T: TypedGenServer,
     F: FnOnce() -> Fut + Send + 'static,
-    Fut: Future<Output = Result<T, OffHeapTerm>> + Send + 'static,
+    Fut: Future<Output = Result<T, crate::gen_server_host::HostedOwnedInitReason>> + Send + 'static,
 {
     let init_runtime = runtime.clone();
     crate::gen_server_host::seat_gen_server_with_async_owned_init_driver::<
@@ -1513,18 +1528,18 @@ pub(crate) fn seat_hibernating_typed_gen_server_with_init<T, F>(
     init: F,
 ) -> Result<
     (ChildSeat, crate::gen_supervisor_host::StartedChild),
-    crate::gen_server_host::ChildGenServerBootError<OffHeapTerm>,
+    crate::gen_server_host::ChildGenServerBootError<crate::gen_server_host::HostedOwnedInitReason>,
 >
 where
     T: TypedHibernate,
-    F: FnOnce() -> Result<T, OffHeapTerm> + Send + 'static,
+    F: FnOnce() -> Result<T, crate::gen_server_host::HostedOwnedInitReason> + Send + 'static,
 {
     let init_runtime = runtime.clone();
     crate::gen_server_host::seat_hibernating_gen_server_with_init_reason_driver::<
         TypedAdapter<T>,
         TypedDriver<T>,
         _,
-        OffHeapTerm,
+        crate::gen_server_host::HostedOwnedInitReason,
     >(
         admission,
         runtime_receiver,
@@ -1551,12 +1566,12 @@ pub(crate) fn seat_hibernating_typed_gen_server_with_async_init<T, F, Fut>(
     init: F,
 ) -> Result<
     (ChildSeat, crate::gen_supervisor_host::StartedChild),
-    crate::gen_server_host::ChildGenServerBootError<OffHeapTerm>,
+    crate::gen_server_host::ChildGenServerBootError<crate::gen_server_host::HostedOwnedInitReason>,
 >
 where
     T: TypedHibernate,
     F: FnOnce() -> Fut + Send + 'static,
-    Fut: Future<Output = Result<T, OffHeapTerm>> + Send + 'static,
+    Fut: Future<Output = Result<T, crate::gen_server_host::HostedOwnedInitReason>> + Send + 'static,
 {
     let init_runtime = runtime.clone();
     crate::gen_server_host::seat_hibernating_gen_server_with_async_owned_init_driver::<

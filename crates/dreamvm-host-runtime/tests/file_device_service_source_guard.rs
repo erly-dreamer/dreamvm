@@ -231,6 +231,7 @@ fn selected_file_replies_and_device_sends_use_common_semantic_authority() {
     let root = workspace_root();
     let file = read(root.join("crates/dreamvm-host-runtime/src/file_host.rs"));
     let substrate = read(root.join("crates/dreamvm-node-substrate/src/lib.rs"));
+    let host_op = read(root.join("crates/dreamvm-node-substrate/src/host_op.rs"));
     let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
 
     let drive = rust_item(&file, "async fn drive(");
@@ -244,12 +245,41 @@ fn selected_file_replies_and_device_sends_use_common_semantic_authority() {
 
     let substrate_impl = rust_item(&substrate, "impl NodeSubstrate for DreamSubstrateTx");
     let send = rust_item(substrate_impl, "fn send(");
-    assert!(send.contains("return self.push_selected_send(dest, &message)"));
+    assert!(send.contains("self.push_selected_send(dest, &message)"));
     let reply = rust_item(substrate_impl, "fn reply_gen_call(");
-    assert!(reply.contains("return self.push_selected_send(dest, &message)"));
+    assert!(reply.contains("self.push_selected_send(dest, &message)"));
     let selected = rust_item(&substrate, "fn push_selected_send(");
     assert!(selected.contains("SelectedHostSendSource::from_etf"));
     assert!(selected.contains("send_host_source(self.send_from(), dest, source)"));
+    assert!(selected.contains("map_err(|source|"));
+    assert!(selected.contains("drop(source)"));
+
+    let lane = rust_item(&substrate, "fn send_host_source(");
+    assert!(lane.contains("sender.send_selected_host_source(subject, dest, source)"));
+    assert!(lane.contains("sender.send_selected_host_source(dest, source)"));
+    assert!(lane.contains("Self::Resident(_) => Err(source)"));
+
+    let trusted = rust_item(
+        &host_op[host_op
+            .find("impl HostOpSender")
+            .expect("HostOpSender impl")..],
+        "pub fn send_selected_host_source(",
+    );
+    assert!(trusted.contains("directory_generation(&subject)"));
+    assert!(trusted.contains("ResidentHostOp::SendSource { dest, source }"));
+    assert!(trusted.contains("self.send_recover(wrapped)"));
+    assert!(trusted.contains("rejected.into_op()"));
+    assert!(trusted.contains("ResidentHostOp::SendSource { source, .. }"));
+
+    let resident = rust_item(
+        &host_op[host_op
+            .find("impl ResidentHostEffects")
+            .expect("ResidentHostEffects impl")..],
+        "pub fn send_selected_host_source(",
+    );
+    assert!(resident.contains("self.send_recover(ResidentHostOp::SendSource { dest, source })"));
+    assert!(resident.contains("rejected.into_op()"));
+    assert!(resident.contains("ResidentHostOp::SendSource { source, .. }"));
 
     let ingress = rust_item(&kernel, "fn apply_host_op(&mut self, op: HostOp)");
     assert!(ingress.contains("ResidentHostOp::SendSource { dest, source }"));

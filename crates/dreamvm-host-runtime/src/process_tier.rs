@@ -39,11 +39,11 @@ use dreamvm_messaging::{
 use dreamvm_nif::{Decode, Encode, OwnedTerm, encode_owned_to_term};
 #[cfg(test)]
 use dreamvm_node_substrate::HostOpSender;
-#[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_node_substrate::SelectedHostSendSource;
 use dreamvm_node_substrate::{
     HostMonitorTarget, HostOp, ProcessEffectAck, ProcessEffectOutcome, SendDest,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_node_substrate::{SelectedHostSendSource, SelectedNativeExitSource};
 use dreamvm_process::{
     ExitReason, PendingMessage, PendingMessageTracker, PendingWorkLimits, SpawnOpts,
 };
@@ -62,18 +62,36 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::gen_supervisor_host::{ChildFactory, PlannedChild, StartedChild};
 
 /// A body's boxed async closure: `FnOnce(AsyncCtx) -> impl Future`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) type AsyncBody = Box<
     dyn FnOnce(AsyncCtx) -> Pin<Box<dyn Future<Output = Result<(), ExitReason>> + Send>> + Send,
 >;
 
+/// A selected async body returns one rootless scheduler-buildable terminal.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) type AsyncBody = Box<
+    dyn FnOnce(
+            AsyncCtx,
+        )
+            -> Pin<Box<dyn Future<Output = Result<(), SelectedNativeExitSource>> + Send>>
+        + Send,
+>;
+
 /// A body's boxed blocking closure: `FnOnce(ThreadCtx) -> Result<(), ExitReason>`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) type ThreadBody = Box<dyn FnOnce(ThreadCtx) -> Result<(), ExitReason> + Send>;
+
+/// A selected thread body returns one rootless scheduler-buildable terminal.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) type ThreadBody =
+    Box<dyn FnOnce(ThreadCtx) -> Result<(), SelectedNativeExitSource> + Send>;
 
 /// A fiber body's boxed closure: `FnOnce(&mut Fiber) -> Result<(), ExitReason>`
 /// The body's argument is `&mut Fiber`;
 /// it waits on its mailbox with the `Fiber` receive verbs (`recv` / `recv_timeout`
 /// / `recv_refs` / `sleep`) and returns `Result<(), ExitReason>` -- the
-/// closure's return is the exit reason, like the async and thread homes.
+/// closure's return is the process-owned exit reason. Selected async and
+/// thread homes instead return a rootless native exit source.
 pub(crate) type FiberBody =
     Box<dyn for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), ExitReason> + Send>;
 
@@ -148,6 +166,7 @@ pub(crate) enum InitAck {
     /// distinguished from a running child that crashed (`proc_lib`'s
     /// init-failure-vs-crash distinction). `reason` is the exact BEAM reason.
     Failed {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         reason: OwnedTerm,
         cleanup: Option<dreamvm_sched::StartupCloseClaim>,
     },
@@ -206,6 +225,7 @@ impl AckLatch {
         false
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn fail_initialization(&self, reason: OwnedTerm) -> bool {
         let Some(runtime) = self.runtime.get() else {
             return false;
@@ -213,11 +233,8 @@ impl AckLatch {
         let Some(tx) = self.sender.lock().expect("ack latch poisoned").take() else {
             return false;
         };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let cleanup = runtime
             .fail_initialization_claim(ExitReason::from_exit_term(reason.clone().into_raw()));
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let cleanup = runtime.fail_initialization_claim(reason.clone());
         let selected = cleanup.is_some();
         match tx {
             InitAckSender::Blocking(tx) => {
@@ -230,6 +247,63 @@ impl AckLatch {
         selected
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn fail_initialization(
+        &self,
+        source: SelectedNativeExitSource,
+    ) -> Result<(), SelectedNativeExitSource> {
+        let Some(runtime) = self.runtime.get() else {
+            return Err(source);
+        };
+        let mut sender = self.sender.lock().expect("ack latch poisoned");
+        let Some(tx) = sender.take() else {
+            return Err(source);
+        };
+        let cleanup = match runtime.fail_initialization_claim(source) {
+            Ok(cleanup) => cleanup,
+            Err(source) => {
+                *sender = Some(tx);
+                return Err(source);
+            }
+        };
+        drop(sender);
+        match tx {
+            InitAckSender::Blocking(tx) => {
+                let _ = tx.send(InitAck::Failed {
+                    cleanup: Some(cleanup),
+                });
+            }
+            InitAckSender::Async(tx) => {
+                let _ = tx.send(InitAck::Failed {
+                    cleanup: Some(cleanup),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn fail_fiber_initialization(&self, reason: OwnedTerm) -> bool {
+        let Some(runtime) = self.runtime.get() else {
+            return false;
+        };
+        let Some(tx) = self.sender.lock().expect("ack latch poisoned").take() else {
+            return false;
+        };
+        let cleanup = runtime.fail_fiber_initialization_claim(reason.clone());
+        let selected = cleanup.is_some();
+        match tx {
+            InitAckSender::Blocking(tx) => {
+                let _ = tx.send(InitAck::Failed { cleanup });
+            }
+            InitAckSender::Async(tx) => {
+                let _ = tx.send(InitAck::Failed { cleanup });
+            }
+        }
+        selected
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn fail_factory(&self, message: String) -> bool {
         let Some(runtime) = self.runtime.get() else {
             return false;
@@ -249,6 +323,43 @@ impl AckLatch {
             }
         }
         selected
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn fail_factory(&self, message: String) -> bool {
+        let Some(runtime) = self.runtime.get() else {
+            return false;
+        };
+        let mut sender = self.sender.lock().expect("ack latch poisoned");
+        let Some(tx) = sender.take() else {
+            return false;
+        };
+        let cleanup = match runtime
+            .fail_initialization_claim(SelectedNativeExitSource::rust_panic(&message))
+        {
+            Ok(cleanup) => cleanup,
+            Err(source) => {
+                crate::retire_selected_native_exit_source(source);
+                *sender = Some(tx);
+                return false;
+            }
+        };
+        drop(sender);
+        match tx {
+            InitAckSender::Blocking(tx) => {
+                let _ = tx.send(InitAck::FactoryPanicked {
+                    message,
+                    cleanup: Some(cleanup),
+                });
+            }
+            InitAckSender::Async(tx) => {
+                let _ = tx.send(InitAck::FactoryPanicked {
+                    message,
+                    cleanup: Some(cleanup),
+                });
+            }
+        }
+        true
     }
 
     async fn wait_startup_ready(&self) -> bool {
@@ -1583,13 +1694,9 @@ impl AsyncCtx {
     /// Does not panic in the ordinary sense. When `target` is this process's
     /// own pid and the signal is fatal to it (`kill`, or any reason while not
     /// trapping exits), the acknowledged signal unwinds the calling task via
-    /// [`std::panic::resume_unwind`] carrying the exit reason; the drive
-    /// loop's catch point in `finalize` converts that unwind into an
-    /// ordinary process exit rather than a `{rust_panic, _}` exit. The
-    /// `self_exit_term.expect(...)` below that reads the carried reason cannot
-    /// fail: `self_exit_term` is set to `Some` in exactly the branch where
-    /// `fatal_self_exit` is `true`, computed once and never mutated, and only
-    /// that same branch reads it.
+    /// [`std::panic::resume_unwind`] with a private rootless marker. The drive
+    /// loop recognizes that marker as an already-published terminal, rather
+    /// than reporting a second `{rust_panic, _}` exit.
     ///
     /// # Cancellation
     ///
@@ -1618,12 +1725,13 @@ impl AsyncCtx {
                 Some(ack),
             ) {
                 crate::retire_selected_host_send_source(source);
+                return Err(ProcessEffectError::VmStopped);
             }
             return match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
-                ProcessEffectOutcome::ExitAccepted {
-                    self_reason: Some(reason),
-                } => raise_process_home_self_exit(reason),
-                ProcessEffectOutcome::ExitAccepted { self_reason: None } => Ok(()),
+                ProcessEffectOutcome::ExitAccepted { fatal_self: true } => {
+                    raise_process_home_self_exit()
+                }
+                ProcessEffectOutcome::ExitAccepted { fatal_self: false } => Ok(()),
                 other => unreachable!("exit returned {other:?}"),
             };
         }
@@ -2339,13 +2447,9 @@ impl ThreadCtx {
     /// Does not panic in the ordinary sense. When `target` is this process's
     /// own pid and the signal is fatal to it (`kill`, or any reason while not
     /// trapping exits), the acknowledged signal unwinds the calling thread via
-    /// [`std::panic::resume_unwind`] carrying the exit reason; the drive
-    /// loop's catch point in `finalize` converts that unwind into an
-    /// ordinary process exit rather than a `{rust_panic, _}` exit. The
-    /// `self_exit_term.expect(...)` below that reads the carried reason cannot
-    /// fail: `self_exit_term` is set to `Some` in exactly the branch where
-    /// `fatal_self_exit` is `true`, computed once and never mutated, and only
-    /// that same branch reads it.
+    /// [`std::panic::resume_unwind`] with a private rootless marker. The thread
+    /// finalizer recognizes that marker as an already-published terminal,
+    /// rather than reporting a second `{rust_panic, _}` exit.
     ///
     /// The selected runtime moves the owned encoder to the scheduler and
     /// acknowledges destination construction and publication. It may return
@@ -2368,15 +2472,16 @@ impl ThreadCtx {
                 Some(ack),
             ) {
                 crate::retire_selected_host_send_source(source);
+                return Err(ProcessEffectError::VmStopped);
             }
             return match rx
                 .blocking_recv()
                 .map_err(|_| ProcessEffectError::VmStopped)??
             {
-                ProcessEffectOutcome::ExitAccepted {
-                    self_reason: Some(reason),
-                } => raise_process_home_self_exit(reason),
-                ProcessEffectOutcome::ExitAccepted { self_reason: None } => Ok(()),
+                ProcessEffectOutcome::ExitAccepted { fatal_self: true } => {
+                    raise_process_home_self_exit()
+                }
+                ProcessEffectOutcome::ExitAccepted { fatal_self: false } => Ok(()),
                 other => unreachable!("exit returned {other:?}"),
             };
         }
@@ -2661,10 +2766,15 @@ impl ThreadCtx {
 // ---------------------------------------------------------------------------
 
 /// A tier body's terminal fault (an `Err` return or a caught panic).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type NativeBodyExitSource = ExitReason;
+#[cfg(feature = "term-heap-kernel-migration")]
+type NativeBodyExitSource = SelectedNativeExitSource;
+
 enum TaskFault {
-    Exit(ExitReason),
+    Exit(NativeBodyExitSource),
     #[cfg(feature = "term-heap-kernel-migration")]
-    PublishedSelfExit(OwnedTerm),
+    AlreadyPublished,
     Panic(String),
 }
 
@@ -2682,18 +2792,18 @@ fn raise_process_home_self_exit(reason: OffHeapTerm) -> ! {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
-struct SelectedProcessHomeSelfExit(OwnedTerm);
+struct SelectedNativeSelfExit;
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn raise_process_home_self_exit(reason: OwnedTerm) -> ! {
-    std::panic::resume_unwind(Box::new(SelectedProcessHomeSelfExit(reason)))
+fn raise_process_home_self_exit() -> ! {
+    std::panic::resume_unwind(Box::new(SelectedNativeSelfExit))
 }
 
 fn task_fault_from_panic(payload: Box<dyn std::any::Any + Send>) -> TaskFault {
     #[cfg(feature = "term-heap-kernel-migration")]
     {
-        return match payload.downcast::<SelectedProcessHomeSelfExit>() {
-            Ok(exit) => TaskFault::PublishedSelfExit(exit.0),
+        return match payload.downcast::<SelectedNativeSelfExit>() {
+            Ok(_) => TaskFault::AlreadyPublished,
             Err(payload) => TaskFault::Panic(
                 dreamvm_resources::truncate_panic_message(&payload_string(payload)).to_owned(),
             ),
@@ -2709,6 +2819,7 @@ fn task_fault_from_panic(payload: Box<dyn std::any::Any + Send>) -> TaskFault {
 }
 
 /// Select the one post-ready process exit, or consume a pre-ready failure.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn select_terminal_reason(
     outcome: Result<(), TaskFault>,
     latch: &AckLatch,
@@ -2724,11 +2835,6 @@ fn select_terminal_reason(
         Err(fault) => {
             let reason = match fault {
                 TaskFault::Exit(r) => exit_reason_to_owned(r),
-                #[cfg(feature = "term-heap-kernel-migration")]
-                TaskFault::PublishedSelfExit(reason) => {
-                    drop(reason);
-                    return None;
-                }
                 TaskFault::Panic(msg) => {
                     // Loud, like the supervised host watcher: a native-process
                     // panic is never silent.
@@ -2750,7 +2856,38 @@ fn select_terminal_reason(
     }
 }
 
+/// Select one rootless selected terminal or consume it into the sole
+/// pre-ready startup close transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn select_terminal_reason(
+    outcome: Result<(), TaskFault>,
+    latch: &AckLatch,
+    service: &str,
+) -> Option<SelectedNativeExitSource> {
+    let source = match outcome {
+        Ok(()) => {
+            let _ = latch.fire(InitAck::Ready);
+            return Some(SelectedNativeExitSource::normal());
+        }
+        Err(TaskFault::AlreadyPublished) => return None,
+        Err(TaskFault::Exit(source)) => source,
+        Err(TaskFault::Panic(message)) => {
+            tracing::error!(
+                service,
+                payload = %message,
+                "native tier process panicked; exiting {{rust_panic, Msg}}"
+            );
+            SelectedNativeExitSource::rust_panic(&message)
+        }
+    };
+    match latch.fail_initialization(source) {
+        Ok(()) => None,
+        Err(source) => Some(source),
+    }
+}
+
 /// Publish one already-selected body exit after ready becomes authoritative.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 async fn publish_terminal(
     reason: Option<OffHeapTerm>,
     latch: &AckLatch,
@@ -2766,10 +2903,27 @@ async fn publish_terminal(
     });
 }
 
+/// Publish one selected rootless terminal after ready becomes authoritative.
+#[cfg(feature = "term-heap-kernel-migration")]
+async fn publish_terminal(
+    source: SelectedNativeExitSource,
+    latch: &AckLatch,
+    host_op_tx: &RuntimeHostEffects,
+    pid: &DreamPid,
+) {
+    if !latch.wait_startup_ready().await {
+        crate::retire_selected_native_exit_source(source);
+        return;
+    }
+    if let Err(source) = host_op_tx.send_selected_native_exit_source(pid.clone(), source) {
+        crate::retire_selected_native_exit_source(source);
+    }
+}
+
 /// Drive an async-tier body to completion, catching a panic so it becomes the
 /// `{rust_panic, Msg}` exit rather than aborting a runtime worker.
 async fn drive_async(
-    fut: Pin<Box<dyn Future<Output = Result<(), ExitReason>> + Send>>,
+    fut: Pin<Box<dyn Future<Output = Result<(), NativeBodyExitSource>> + Send>>,
     latch: AckLatch,
     host_op_tx: RuntimeHostEffects,
     pid: DreamPid,
@@ -2780,14 +2934,6 @@ async fn drive_async(
         Ok(Ok(())) => Ok(()),
         Ok(Err(reason)) => Err(TaskFault::Exit(reason)),
         Err(payload) => Err(task_fault_from_panic(payload)),
-    };
-    #[cfg(feature = "term-heap-kernel-migration")]
-    let outcome = match outcome {
-        Err(TaskFault::PublishedSelfExit(reason)) => {
-            let _ = latch.fail_initialization(reason);
-            return;
-        }
-        outcome => outcome,
     };
     let Some(reason) = select_terminal_reason(outcome, &latch, &service) else {
         return;
@@ -2835,10 +2981,32 @@ impl ProcessSpec<crate::home::AsyncTask> {
     /// addressed through the handle [`Node::spawn_process`](crate::Node::spawn_process)
     /// returns. Use [`registered`](Self::registered) when BEAM code or another
     /// process needs to find it by name.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn async_task<F, Fut>(body: F) -> Self
     where
         F: FnOnce(AsyncCtx) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(), ExitReason>> + Send + 'static,
+    {
+        Self {
+            registration: None,
+            home: crate::home::AsyncTask {
+                body: Box::new(move |ctx| Box::pin(body(ctx))),
+            },
+            link_to_parent: None,
+            trap_exit: false,
+            init_timeout: None,
+            pending_work_limits: PendingWorkLimits::new(),
+        }
+    }
+
+    /// Create a selected process whose Tokio body returns one rootless native
+    /// exit source. The scheduler constructs the exact terminal reason under
+    /// the process's resident heap authority.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn async_task<F, Fut>(body: F) -> Self
+    where
+        F: FnOnce(AsyncCtx) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), SelectedNativeExitSource>> + Send + 'static,
     {
         Self {
             registration: None,
@@ -2861,9 +3029,30 @@ impl ProcessSpec<crate::home::Thread> {
     /// `Result<(), ExitReason>`. Spawning past the configured thread ceiling
     /// returns [`SpawnError::ThreadPoolSaturated`](crate::SpawnError)
     /// instead of queueing an unbounded thread.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn thread<F>(body: F) -> Self
     where
         F: FnOnce(ThreadCtx) -> Result<(), ExitReason> + Send + 'static,
+    {
+        Self {
+            registration: None,
+            home: crate::home::Thread {
+                body: Box::new(body),
+            },
+            link_to_parent: None,
+            trap_exit: false,
+            init_timeout: None,
+            pending_work_limits: PendingWorkLimits::new(),
+        }
+    }
+
+    /// Create a selected process whose OS-thread body returns one rootless
+    /// native exit source. The scheduler constructs the exact terminal reason
+    /// under resident authority.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn thread<F>(body: F) -> Self
+    where
+        F: FnOnce(ThreadCtx) -> Result<(), SelectedNativeExitSource> + Send + 'static,
     {
         Self {
             registration: None,
@@ -3176,9 +3365,13 @@ pub(crate) fn async_spawn_factory(
                         if task_latch.fail_factory(message.clone()) {
                             return;
                         }
-                        let reason =
-                            OffHeapTerm::detach(&dreamvm_resources::rust_panic_reason(&message));
-                        publish_terminal(Some(reason), &task_latch, &host_op_tx, &task_pid).await;
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        let reason = Some(OffHeapTerm::detach(
+                            &dreamvm_resources::rust_panic_reason(&message),
+                        ));
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        let reason = SelectedNativeExitSource::rust_panic(&message);
+                        publish_terminal(reason, &task_latch, &host_op_tx, &task_pid).await;
                         return;
                     }
                 };
@@ -3327,7 +3520,7 @@ pub(crate) fn thread_spawn_factory(
 /// terminal fence as [`publish_terminal`].
 /// the same init-ack + terminating-host-op contract as the async tier.
 fn finalize_thread(
-    outcome: std::thread::Result<Result<(), ExitReason>>,
+    outcome: std::thread::Result<Result<(), NativeBodyExitSource>>,
     latch: &AckLatch,
     host_op_tx: &RuntimeHostEffects,
     pid: &DreamPid,
@@ -3338,24 +3531,23 @@ fn finalize_thread(
         Ok(Err(reason)) => Err(TaskFault::Exit(reason)),
         Err(payload) => Err(task_fault_from_panic(payload)),
     };
-    #[cfg(feature = "term-heap-kernel-migration")]
-    let mapped = match mapped {
-        Err(TaskFault::PublishedSelfExit(reason)) => {
-            let _ = latch.fail_initialization(reason);
-            return;
-        }
-        mapped => mapped,
-    };
     let Some(reason) = select_terminal_reason(mapped, latch, service) else {
         return;
     };
     if !latch.wait_startup_ready_blocking() {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        crate::retire_selected_native_exit_source(reason);
         return;
     }
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let _ = host_op_tx.send(HostOp::TerminateLocal {
         pid: pid.clone(),
         reason,
     });
+    #[cfg(feature = "term-heap-kernel-migration")]
+    if let Err(source) = host_op_tx.send_selected_native_exit_source(pid.clone(), reason) {
+        crate::retire_selected_native_exit_source(source);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3461,7 +3653,10 @@ pub(crate) fn prepare_fiber(
                 // receive verb already acked, i.e. a post-ack Err); the abnormal
                 // exit reaches links/monitors via the FiberOutcome::Err.
                 let reason = exit_reason_to_owned(reason);
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _ = done_latch.fail_initialization(reason.clone());
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let _ = done_latch.fail_fiber_initialization(reason.clone());
                 exit_outcome(reason.into_raw())
             }
             Err(payload) => {
@@ -3472,7 +3667,10 @@ pub(crate) fn prepare_fiber(
                     "native fiber panicked; exiting {{rust_panic, Msg}}"
                 );
                 let reason = OwnedTerm::from_raw(&dreamvm_resources::rust_panic_reason(&message));
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _ = done_latch.fail_initialization(reason.clone());
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let _ = done_latch.fail_fiber_initialization(reason.clone());
                 exit_outcome(reason.into_raw())
             }
         };

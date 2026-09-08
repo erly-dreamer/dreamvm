@@ -83,7 +83,7 @@ where
 pub fn node_from_runtime_parts(
     eval: dreamvm_node_substrate::EvalHandle,
     query: dreamvm_node_substrate::QueryHandle,
-    spawn_child: std::sync::mpsc::Sender<dreamvm_sched::SpawnChildRequest>,
+    spawn_child: dreamvm_sched::ChildRequestSender,
     atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
     thread_pool: std::sync::Arc<ThreadTierPool>,
 ) -> Node {

@@ -221,6 +221,114 @@ fn selected_closes_raw_timeout_reply_and_hosted_exit_surfaces() {
 }
 
 #[test]
+fn selected_native_exit_and_shutdown_ingress_keep_one_move_only_source() {
+    let host_op = source("crates/dreamvm-node-substrate/src/host_op.rs");
+    let kernel = source("crates/dreamvm-sched/src/process_kernel.rs");
+    let beam = source("crates/dreamvm-sched/src/beam.rs");
+    let child = source("crates/dreamvm-sched/src/spawn_child.rs");
+    let host = source("crates/dreamvm-host-runtime/src/process_tier.rs");
+
+    let native_kind = item_body(&host_op, "enum SelectedNativeExitSourceKind");
+    for variant in ["Normal", "Kill", "SystemLimit", "Semantic(", "RustPanic("] {
+        assert!(
+            native_kind.contains(variant),
+            "selected native exit lost semantic variant {variant}"
+        );
+    }
+    assert!(!native_kind.contains("AlreadyPublished"));
+
+    let native_impl = item_body(&host_op, "impl SelectedNativeExitSource");
+    for forbidden in [
+        "PreparedTermBuildPlan",
+        "SelectedEncodeRecipe",
+        "OffHeapTerm",
+        "ExecutionWord",
+        "into_raw",
+    ] {
+        assert!(
+            !native_impl.contains(forbidden),
+            "selected native exit regained {forbidden}"
+        );
+    }
+    assert!(!host_op.contains("impl Clone for SelectedNativeExitSource"));
+    assert!(!host_op.contains("SelectedHostSendSourceKind::Prepared"));
+    assert!(!host_op.contains("from_prepared_recipe"));
+
+    let ingress = item_body(&host_op, "pub fn send_selected_native_exit_source(");
+    assert!(ingress.contains("directory_generation(&subject)"));
+    assert!(ingress.contains("SelectedNativeExitEnvelope(source)"));
+    assert!(ingress.contains("envelope.into_source()"));
+
+    let resident_effects = item_body(&host_op, "impl ResidentHostEffects");
+    assert!(
+        resident_effects
+            .contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    pub fn send(")
+    );
+    let recovered = item_body(
+        &host_op,
+        "pub fn send_recovering(&self, op: ResidentHostOp)",
+    );
+    assert!(recovered.contains("self.send_recover(op)"));
+    assert!(host_op.contains("pub struct ResidentHostOpRejected(Option<Box<ResidentHostOp>>);"));
+    assert!(host_op.contains("pub struct SelectedHostOpRejected(Option<Box<HostOp>>);"));
+    assert!(!host_op.contains("impl Clone for SelectedHostOpRejected"));
+    let rejected = item_body(&host_op, "pub fn reject_process_gone(self)");
+    for required in [
+        "retire_selected_node_reply_source(source)",
+        "retire_selected_host_send_source(source)",
+        "retire_selected_native_exit_source(envelope.into_source())",
+        "retire_selected_hosted_exit_source(source)",
+    ] {
+        assert!(
+            rejected.contains(required),
+            "selected resident rejection lost {required}"
+        );
+    }
+
+    let bounded = item_body(&host_op, "impl SelectedBoundedHostOpPermit<'_>");
+    assert!(bounded.contains("self.gate"));
+    assert!(bounded.contains("preserves its exact HostOp"));
+    let blocking = item_body(&host_op, "pub fn blocking_send(");
+    assert!(blocking.contains("self.sender.try_reserve()"));
+    assert!(blocking.contains("SelectedBoundedHostOpPermit"));
+    assert!(!blocking.contains("self.sender.blocking_send"));
+
+    let child_sender = item_body(&child, "impl ChildRequestSender");
+    assert!(child_sender.contains("self.ingress_gate.with_open"));
+    assert!(child_sender.contains("a rejected child lane preserves its exact request"));
+
+    let shutdown = item_body(&kernel, "fn retire_selected_shutdown_ingress(&mut self)");
+    for required in [
+        "self.selected_ingress_gate.close()",
+        "self.bounded_rx.close()",
+        "std::mem::replace(&mut self.host_op_rx",
+        "std::mem::replace(&mut self.spawn_child_rx",
+    ] {
+        assert!(shutdown.contains(required), "shutdown lost {required}");
+    }
+
+    let scheduler_drop = item_body(&beam, "impl Drop for Scheduler");
+    assert_eq!(
+        scheduler_drop
+            .matches("shutdown.retire_selected_ingress()")
+            .count(),
+        2,
+        "embedded shutdown seals and drains before and after resident cleanup"
+    );
+
+    let selected_terminal = item_body(
+        &host,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\nfn select_terminal_reason(",
+    );
+    for forbidden in ["OffHeapTerm", "ExitReason", "into_raw"] {
+        assert!(
+            !selected_terminal.contains(forbidden),
+            "selected finalizer regained {forbidden}"
+        );
+    }
+}
+
+#[test]
 fn selected_typed_bad_call_builds_the_exact_reason_before_terminate() {
     let typed = source("crates/dreamvm-host-runtime/src/typed_gen_server.rs");
 

@@ -21,6 +21,11 @@ use dreamvm_sched::{RunResult, Scheduler};
 use crate::Node;
 use crate::process_tier::{DEFAULT_THREAD_CEILING, ThreadTierPool};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type RuntimeIngressSender = tokio::sync::mpsc::Sender<HostOp>;
+#[cfg(feature = "term-heap-kernel-migration")]
+type RuntimeIngressSender = dreamvm_node_substrate::SelectedBoundedHostOpSender;
+
 /// Blocking-pool ceiling configured on DREAM-owned embedded runtimes.
 const OWNED_BLOCKING_POOL_SIZE: usize = 512;
 
@@ -300,7 +305,7 @@ pub struct SchedulerRuntime {
     stop: Arc<AtomicBool>,
     shutdown_tx: Sender<ShutdownRequest>,
     quiescence_tx: Sender<QuiescenceRequest>,
-    ingress_tx: tokio::sync::mpsc::Sender<HostOp>,
+    ingress_tx: RuntimeIngressSender,
     thread: Option<JoinHandle<()>>,
     sibling_threads: Vec<JoinHandle<()>>,
     sibling_notifies: Vec<Arc<tokio::sync::Notify>>,
@@ -968,6 +973,7 @@ impl SchedulerRuntime {
         let ack = QuiescenceAck::new();
         let mut marker = HostOp::QuiescenceFence { ack: ack.clone() };
         loop {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             match self.ingress_tx.try_send(marker) {
                 Ok(()) => break,
                 Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
@@ -975,6 +981,15 @@ impl SchedulerRuntime {
                     std::thread::yield_now();
                 }
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return None,
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            match self.ingress_tx.try_send(marker) {
+                Ok(()) => break,
+                Err(error) if error.is_full() => {
+                    marker = error.into_op();
+                    std::thread::yield_now();
+                }
+                Err(_) => return None,
             }
         }
         if !ack.wait() {

@@ -135,13 +135,16 @@ pub use process_kernel::{
 pub use process_kernel::{
     SelectedFileDeviceMailboxTakeFailure, SelectedFileDeviceReceiveSettlement,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use spawn_child::StartupCloseInterrupted;
 pub use spawn_child::{
     ActiveChildReceipt, ChildActivationWiring, ChildAdmission, ChildAdmissionError, ChildBuilder,
     ChildConfig, ChildFactoryPanic, ChildPlan, ChildReadyClaim, ChildReadyError, ChildReceipt,
-    ChildReplyFuture, ChildReplyReceiver, ChildRequestSendError, ChildResult, ChildSeat,
-    ChildSpawnError, ProcessLinkWitness, ResidentChildSpawner, ResidentRuntime,
-    ResidentRuntimeInstaller, ResidentRuntimeReceiver, SpawnChildRequest, StartupCloseClaim,
-    TestStartupCompletionObservation, resident_runtime_slot,
+    ChildReplyFuture, ChildReplyReceiver, ChildRequestEnqueueError, ChildRequestSendError,
+    ChildRequestSender, ChildResult, ChildSeat, ChildSpawnError, ProcessLinkWitness,
+    ResidentChildSpawner, ResidentRuntime, ResidentRuntimeInstaller, ResidentRuntimeReceiver,
+    SpawnChildRequest, StartupCloseClaim, TestStartupCompletionObservation, resident_runtime_slot,
 };
 
 /// Scheduler-thread observer types used by the stopped runtime packet.
