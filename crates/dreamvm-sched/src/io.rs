@@ -18,6 +18,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_node_substrate::NativeApplyPending;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_node_substrate::{SelectedNativeApplyFunSource, SelectedNativeApplyFunTarget};
 use dreamvm_port::{PortIdGenerator, PortTable};
 use dreamvm_process::RoutedPidSignal;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -35,6 +37,33 @@ use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, VmIdentityDomain};
 use crate::NoprocReply;
 use crate::autoload::{AutoloadCompletion, AutoloadPrepared, ModuleLoadIntentId};
 use crate::code_service::CodeOperationPrepared;
+
+/// One selected native fun application retained at the HostOp FIFO head.
+///
+/// Each state owns its predecessor's complete semantic authority. A rejected
+/// preparation, private owner build, or child admission restores the exact
+/// state without decoding ETF again or reconstructing a runtime term.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingSelectedNativeApplyFun {
+    pub(crate) state: PendingSelectedNativeApplyFunState,
+    pub(crate) route: ApplyResultRoute,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingSelectedNativeApplyFunState {
+    Source(SelectedNativeApplyFunSource),
+    Build {
+        target: SelectedNativeApplyFunTarget,
+        remaining: Vec<dreamvm_etf::SelectedEtfTermBuildRecipe>,
+        current: Option<(Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan)>,
+        values: Vec<OwnedTerm>,
+    },
+    Ready {
+        target: SelectedNativeApplyFunTarget,
+        values: Vec<OwnedTerm>,
+    },
+    Spawn(crate::task::PreparedResidentFiberEval),
+}
 
 /// One provider-quiescence result returning to its old-owner scheduler.
 ///
@@ -530,6 +559,10 @@ pub struct SchedulerIo {
     /// [`NativeCallbackHandle::new`](dreamvm_node_substrate::NativeCallbackHandle::new).
     pub native_apply_token: Arc<std::sync::atomic::AtomicU64>,
 
+    /// Selected fun callback retained before the next HostOp may overtake it.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) pending_selected_native_apply_fun: Option<PendingSelectedNativeApplyFun>,
+
     /// The transient runner pid backing each in-flight eval, keyed by its
     /// channel-alias ref, so
     /// [`HostOp::CancelChannelAlias`](dreamvm_node_substrate::HostOp::CancelChannelAlias) can
@@ -630,8 +663,14 @@ pub(crate) enum PendingHostApply {
         route: ApplyResultRoute,
     },
     Fun {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         fun: OffHeapTerm,
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         args: Vec<OffHeapTerm>,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        target: SelectedNativeApplyFunTarget,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        values: Vec<OwnedTerm>,
         route: ApplyResultRoute,
     },
 }
@@ -755,6 +794,8 @@ impl SchedulerIo {
             apply_result_routes: HashMap::new(),
             native_apply_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             native_apply_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_selected_native_apply_fun: None,
             eval_runners: HashMap::new(),
             next_module_load_intent: 1,
             module_load_intents: HashMap::new(),

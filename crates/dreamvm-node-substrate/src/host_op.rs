@@ -1495,9 +1495,14 @@ pub enum HostOp {
         /// scheduler's native-apply registry.
         token: u64,
         /// The closure to apply (a DREAM fun term).
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         fun: OffHeapTerm,
         /// The args to apply the closure to, already DREAM-converted.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         args: Vec<OffHeapTerm>,
+        /// Rootless target and semantic values prepared before selected ingress.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        source: crate::SelectedNativeApplyFunSource,
     },
 
     /// Arm a Rust process-home timer under a caller-minted reference.

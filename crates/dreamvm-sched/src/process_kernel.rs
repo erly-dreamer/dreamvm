@@ -7079,26 +7079,6 @@ impl InstalledRunningResidentInboxPublication<'_> {
         drop(retained_zero_roots);
         (postcommit, system_task_failure)
     }
-
-    /// Bind the carrier to its withdrawn resident and publish exactly once.
-    fn publish(
-        self,
-        process: &mut dreamvm_process::Process,
-    ) -> (
-        bool,
-        Option<dreamvm_process::PreparedResidentSignalDelivery>,
-    ) {
-        let Self {
-            postcommit,
-            retained_zero_roots,
-            system_task_failure,
-        } = self;
-        let retirement_incident = process
-            .prepare_scheduler_resident_inbox_postcommit(postcommit)
-            .publish();
-        drop(retained_zero_roots);
-        (retirement_incident, system_task_failure)
-    }
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -7108,14 +7088,15 @@ fn retire_obsolete_system_task_failure(
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(failure)))
 }
 
-/// Install and publish one prepared stable-producer front under exact roots.
+/// Install one prepared stable-producer front under exact roots.
 ///
 /// The prepared variant owns all message, recipe, and identity-specific
-/// validation. Holder code supplies only its complete inventory. The retained
-/// process authority binds and publishes the installed carrier before any
-/// zero-root proof can be dropped.
+/// validation. Holder code supplies only its complete inventory. The heap
+/// install retains every root proof through its last fallible step; the
+/// withdrawn resident then binds and publishes the infallible postcommit
+/// carrier after those borrows are released.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-fn install_and_publish_running_resident_inbox<'roots>(
+fn install_running_resident_inbox_publication<'roots>(
     publication: PrevalidatedResidentStagedPublication,
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
@@ -7130,7 +7111,7 @@ fn install_and_publish_running_resident_inbox<'roots>(
 > {
     let (publication, system_task_failure) = publication.into_selected_system_task_install_parts();
     let mut retained_zero_roots = None;
-    let postcommit = match publication {
+    let installed = match publication {
         PrevalidatedResidentStagedPublication::Message(publication) => publication
             .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
                 let inventory = inventory.admit(admission)?;
@@ -7166,6 +7147,20 @@ fn install_and_publish_running_resident_inbox<'roots>(
                 retained_zero_roots = Some(zero_roots);
                 Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
             }),
+        PrevalidatedResidentStagedPublication::SendTrace(publication) => publication
+            .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
+                let inventory = inventory.admit(admission)?;
+                let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                retained_zero_roots = Some(zero_roots);
+                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+            }),
+        PrevalidatedResidentStagedPublication::SeqTraceSend(publication) => publication
+            .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
+                let inventory = inventory.admit(admission)?;
+                let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                retained_zero_roots = Some(zero_roots);
+                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+            }),
         PrevalidatedResidentStagedPublication::ExitTrace(publication) => publication
             .install_for_scheduler_terminal(heap_scope, term_lease, atom_table, |admission| {
                 let inventory = inventory.admit(admission)?;
@@ -7183,8 +7178,11 @@ fn install_and_publish_running_resident_inbox<'roots>(
         PrevalidatedResidentStagedPublication::SystemTaskRequest { .. } => {
             unreachable!("the selected request fallback separates before installation")
         }
-    }
-    .map_err(|failure| (failure, system_task_failure))?;
+    };
+    let postcommit = match installed {
+        Ok(postcommit) => postcommit,
+        Err(failure) => return Err((failure, system_task_failure)),
+    };
     let retained_zero_roots = retained_zero_roots
         .expect("a resident inbox install admitted its complete destination inventory");
     Ok(InstalledRunningResidentInboxPublication {
@@ -7215,6 +7213,12 @@ fn recover_running_resident_inbox_front(
         ResidentInboxPublicationInstallFailure::RetryCallTrace { recipe, .. } => {
             Ok(StagedEntry::ResidentCallTrace(recipe))
         }
+        ResidentInboxPublicationInstallFailure::RetrySendTrace { recipe, .. } => {
+            Ok(StagedEntry::ResidentSendTrace(recipe))
+        }
+        ResidentInboxPublicationInstallFailure::RetrySeqTraceSend { recipe, .. } => {
+            Ok(StagedEntry::ResidentSeqTraceSend(recipe))
+        }
         ResidentInboxPublicationInstallFailure::RetryExitTrace { recipe, .. } => {
             Ok(StagedEntry::ResidentExitTrace(recipe))
         }
@@ -7225,6 +7229,8 @@ fn recover_running_resident_inbox_front(
         | ResidentInboxPublicationInstallFailure::SignalPreparation
         | ResidentInboxPublicationInstallFailure::SystemTaskReplyPreparation
         | ResidentInboxPublicationInstallFailure::CallTracePreparation
+        | ResidentInboxPublicationInstallFailure::SendTracePreparation
+        | ResidentInboxPublicationInstallFailure::SeqTraceSendPreparation
         | ResidentInboxPublicationInstallFailure::ExitTracePreparation
         | ResidentInboxPublicationInstallFailure::SeqTraceReceivePreparation
         | ResidentInboxPublicationInstallFailure::Install(_) => Err(()),
@@ -11088,10 +11094,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let Some(front) = drain.claim_front() else {
                 return ActiveSelectedStagingDrain::Drained { preclose_panic };
             };
-            let mut transaction = match resident
+            let preparation = resident
                 .process_mut()
-                .prepare_running_resident_inbox(heap_scope.nil(), front)
-            {
+                .prepare_running_resident_inbox(heap_scope.nil(), front);
+            let mut transaction = match preparation {
                 dreamvm_process::ResidentStagedFrontPreparation::Prepared(transaction) => {
                     transaction
                 }
@@ -11101,7 +11107,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 dreamvm_process::ResidentStagedFrontPreparation::Fatal(front) => {
                     let retired = front.seal_admission_and_retire();
-                    drop(drain);
                     let mut containment = contain_failed_resident_staged_front(retired, None);
                     containment.preclose_panic = preclose_panic;
                     return ActiveSelectedStagingDrain::Fatal(containment);
@@ -11129,7 +11134,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 authorities,
             );
             let inventory = RunningRootInventory::new(scope, plan);
-            match install_and_publish_running_resident_inbox(
+            match install_running_resident_inbox_publication(
                 publication,
                 heap_scope,
                 context.state.term_domain_lease(),
@@ -11137,7 +11142,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 inventory,
             ) {
                 Ok(installed) => {
-                    let (incident, obsolete_failure) = installed.publish(resident.process_mut());
+                    let (postcommit, obsolete_failure) = installed.into_postcommit_parts();
+                    let incident = resident
+                        .process_mut()
+                        .prepare_scheduler_resident_inbox_postcommit(postcommit)
+                        .publish();
                     transaction.commit();
                     if incident {
                         tracing::error!(
@@ -11163,7 +11172,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                         Err(()) => {
                             let retired = transaction.seal_admission_after_source_transit();
-                            drop(drain);
                             let mut containment =
                                 contain_failed_resident_staged_front(retired, system_task_failure);
                             containment.preclose_panic = preclose_panic;
@@ -28618,10 +28626,10 @@ impl ProcessKernel {
                                         resident.process().status,
                                         ProcessStatus::Exiting(_) | ProcessStatus::Exited
                                     );
-                                let mut transaction = match resident
+                                let preparation = resident
                                     .process_mut()
-                                    .prepare_running_resident_inbox(heap_scope.nil(), front)
-                                {
+                                    .prepare_running_resident_inbox(heap_scope.nil(), front);
+                                let mut transaction = match preparation {
                                     dreamvm_process::ResidentStagedFrontPreparation::Prepared(
                                         transaction,
                                     ) => transaction,
@@ -28635,7 +28643,6 @@ impl ProcessKernel {
                                         front,
                                     ) => {
                                         let retired = front.seal_admission_and_retire();
-                                        drop(drain);
                                         break ResidentStagedDrainTransaction::Fatal(
                                             contain_failed_resident_staged_front(retired, None),
                                         );
@@ -28666,7 +28673,7 @@ impl ProcessKernel {
                                     authorities,
                                 );
                                 let inventory = RunningRootInventory::new(scope, plan);
-                                match install_and_publish_running_resident_inbox(
+                                match install_running_resident_inbox_publication(
                                     publication,
                                     &mut heap_scope,
                                     term_lease,
@@ -28674,8 +28681,12 @@ impl ProcessKernel {
                                     inventory,
                                 ) {
                                     Ok(installed) => {
-                                        let (incident, obsolete_failure) =
-                                            installed.publish(resident.process_mut());
+                                        let (postcommit, obsolete_failure) =
+                                            installed.into_postcommit_parts();
+                                        let incident = resident
+                                            .process_mut()
+                                            .prepare_scheduler_resident_inbox_postcommit(postcommit)
+                                            .publish();
                                         transaction.commit();
                                         retirement_incident |= incident;
                                         retirement_incident |= retire_obsolete_system_task_failure(
@@ -28703,7 +28714,6 @@ impl ProcessKernel {
                                             Err(()) => {
                                                 let retired = transaction
                                                     .seal_admission_after_source_transit();
-                                                drop(drain);
                                                 break ResidentStagedDrainTransaction::Fatal(
                                                     contain_failed_resident_staged_front(
                                                         retired,
@@ -28778,7 +28788,7 @@ impl ProcessKernel {
                                         },
                                     );
                                     let inventory = RunningRootInventory::new(scope, plan);
-                                    let installed = install_and_publish_running_resident_inbox(
+                                    let installed = install_running_resident_inbox_publication(
                                         publication,
                                         &mut heap_scope,
                                         term_lease,
@@ -28900,10 +28910,10 @@ impl ProcessKernel {
                                 ),
                             }
                         }
-                        let publication = match resident
+                        let preparation = resident
                             .process_mut()
-                            .prepare_running_rootless_resident_inbox(front)
-                        {
+                            .prepare_running_rootless_resident_inbox(front);
+                        let publication = match preparation {
                             dreamvm_process::ResidentRootlessStagedFrontPreparation::Prepared(
                                 publication,
                             ) => publication,
@@ -28926,25 +28936,23 @@ impl ProcessKernel {
                                 front,
                             ) => {
                                 let retired = front.seal_admission_and_retire();
-                                drop(drain);
                                 break ResidentStagedDrainTransaction::Fatal(
                                     contain_failed_resident_staged_front(retired, None),
                                 );
                             }
                         };
-                        match resident
+                        let publication = resident
                             .process_mut()
-                            .publish_running_rootless_resident_inbox(publication)
-                        {
+                            .publish_running_rootless_resident_inbox(publication);
+                        match publication {
                             Ok(_) => {}
                             Err(publication) => {
                                 let retired = publication.seal_admission_and_retire();
-                                drop(drain);
                                 break ResidentStagedDrainTransaction::Fatal(
                                     contain_failed_resident_staged_front(retired, None),
                                 );
                             }
-                        }
+                        };
                     }
                 });
                     lease
@@ -44607,6 +44615,10 @@ mod tests {
     #[test]
     fn selected_beam_excludes_the_duplicate_process_kernel_driver() {
         let process_kernel = include_str!("process_kernel.rs");
+        let production = process_kernel
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("the scheduler source retains one private test module")
+            .0;
         let selected_beam_exclusion =
             "#[cfg(not(all(feature = \"beam\", feature = \"term-heap-kernel-migration\")))]";
         for signature in [
@@ -44621,7 +44633,7 @@ mod tests {
             "    fn drain_native_signals(&mut self) -> bool {",
         ] {
             assert!(
-                process_kernel.contains(&format!("{selected_beam_exclusion}\n{signature}")),
+                production.contains(&format!("{selected_beam_exclusion}\n{signature}")),
                 "selected BEAM must exclude the duplicate driver item {signature}"
             );
         }
@@ -44639,6 +44651,39 @@ mod tests {
                 "the selected scheduler driver must retain {authority}"
             );
         }
+    }
+
+    #[test]
+    fn selected_staged_publication_join_covers_trace_variants_and_postcommit_order() {
+        let source = include_str!("process_kernel.rs");
+        let production = source
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("the scheduler source retains one private test module")
+            .0;
+        for required in [
+            "PrevalidatedResidentStagedPublication::SendTrace(publication) => publication",
+            "PrevalidatedResidentStagedPublication::SeqTraceSend(publication) => publication",
+            "ResidentInboxPublicationInstallFailure::RetrySendTrace { recipe, .. }",
+            "ResidentInboxPublicationInstallFailure::RetrySeqTraceSend { recipe, .. }",
+            "ResidentInboxPublicationInstallFailure::SendTracePreparation",
+            "ResidentInboxPublicationInstallFailure::SeqTraceSendPreparation",
+        ] {
+            assert!(
+                production.contains(required),
+                "the stable-producer join must retain {required}"
+            );
+        }
+        assert!(
+            !production.contains("installed.publish(resident.process_mut())"),
+            "the complete inventory must release before resident postcommit publication"
+        );
+        assert!(
+            production
+                .matches("installed.into_postcommit_parts()")
+                .count()
+                >= 2,
+            "both running BEAM joins must consume their complete inventory before publication"
+        );
     }
 
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]

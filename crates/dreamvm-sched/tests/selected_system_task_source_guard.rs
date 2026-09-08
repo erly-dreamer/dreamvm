@@ -186,9 +186,14 @@ fn selected_service_retry_is_preallocated_exact_and_post_ingress() {
     assert!(seat.contains("pending_service.prepare_insert(slot)"));
 
     let nominate = declaration_body(&store, "pub(crate) fn nominate_pending_service(");
-    assert!(nominate.contains("pending.attempt.max(attempt)"));
-    assert!(nominate.contains("pending.retry_not_before_ms.min(retry_not_before_ms)"));
-    assert!(nominate.contains("ProcessStatus::Exiting(_) | ProcessStatus::Exited"));
+    let compact_nominate = nominate.split_whitespace().collect::<String>();
+    assert!(compact_nominate.contains(
+        "self.nominate_pending_service_kind(pid,PendingResidentServiceKind::General,attempt,retry_not_before_ms,)"
+    ));
+    let coalesce = declaration_body(&store, "fn nominate_pending_service_kind(");
+    assert!(coalesce.contains("pending.attempt = pending.attempt.max(attempt)"));
+    assert!(coalesce.contains("pending.retry_not_before_ms.min(retry_not_before_ms)"));
+    assert!(coalesce.contains("ProcessStatus::Exiting(_) | ProcessStatus::Exited"));
 
     for exact in [
         declaration_body(&store, "pub(crate) fn renew_pending_service_front("),
@@ -254,6 +259,27 @@ fn selected_service_retry_is_preallocated_exact_and_post_ingress() {
 }
 
 #[test]
+fn selected_service_invariant_diagnostics_preserve_exact_error_variants() {
+    let drain = source("crates/dreamvm-sched/src/run_loop/drain.rs");
+    for nominate in [
+        declaration_body(&drain, "pub(super) fn nominate_selected_resident_service("),
+        declaration_body(
+            &drain,
+            "pub(super) fn nominate_selected_lexical_semantic_service(",
+        ),
+        declaration_body(
+            &drain,
+            "pub(super) fn nominate_selected_receive_removal_service(",
+        ),
+    ] {
+        assert!(nominate.contains("{error:?}"));
+    }
+
+    let service = declaration_body(&drain, "pub(super) fn drain_pending_resident_services(");
+    assert_eq!(service.matches("{error:?}").count(), 2);
+}
+
+#[test]
 fn selected_process_liveness_uses_two_way_stable_ingress() {
     let bif = source("crates/dreamvm-bif-erlang/src/process.rs");
     let body = declaration_body(&bif, "fn bif_is_process_alive_selected");
@@ -307,18 +333,31 @@ fn selected_process_liveness_uses_two_way_stable_ingress() {
         "pub fn commit_prepared_selected_owner_exit_lifecycle(",
     );
     assert!(lifecycle.contains("commit_selected_exit_process_liveness"));
+    let prepare_reply = declaration_body(&table, "pub fn prepare_process_liveness_reply(");
+    assert!(prepare_reply.contains("Signal::ProcessLivenessReply"));
+    assert!(prepare_reply.contains("fence: ack.into_reply_fence()"));
+
+    let resources = source("crates/dreamvm-resources/src/cross_sched.rs");
+    let default_fence = declaration_body(
+        &resources,
+        "pub fn into_reply_fence(mut self) -> ProcessLivenessReplyFence",
+    );
+    assert!(default_fence.contains("result: false"));
+
     let commit = declaration_body(&table, "pub fn commit_selected_owner_exit(");
+    assert!(commit.contains("let mut queued_boolean = process_liveness_failures.into_iter()"));
     let liveness_at = commit
-        .find("for failure in process_liveness_failures")
-        .expect("owner exit publishes default-false replies");
+        .find("SelectedQueuedExitReplyOrder::ProcessLiveness")
+        .expect("owner exit publishes liveness replies in accepted FIFO order");
     let cleanup_at = commit
         .find("cleanup_prepared_selected_owner_exit_metadata")
         .expect("owner exit retains cleanup");
     let relationship_at = commit
         .find("for publication in publications")
         .expect("owner exit retains relationship publication");
-    assert!(liveness_at < cleanup_at);
+    assert!(cleanup_at < liveness_at);
     assert!(liveness_at < relationship_at);
+    assert!(commit.contains("queued_boolean.next().is_none()"));
 
     let inbox = source("crates/dreamvm-process/src/inbox.rs");
     let retire = declaration_body(&inbox, "pub fn retire_selected_process_liveness_request(");

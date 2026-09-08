@@ -159,6 +159,9 @@ pub use native_callback::{
     clear_current_native_callback_handle, current_native_callback_handle,
     set_current_native_callback_handle,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use native_callback::{SelectedNativeApplyFunSource, SelectedNativeApplyFunTarget};
 pub use query::{
     BreakInfoEntry, BreakInfoKind, BreakInfoQueryAggregation, LargestProcessMemoryAggregation,
     MemoryQueryAggregation, ProcessKillEntry, ProcessListQueryAggregation, QueryError, QueryHandle,

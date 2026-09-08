@@ -1207,7 +1207,7 @@ impl Scheduler {
         {
             Ok(()) | Err(crate::resident_store::ResidentSeatError::StaleDirectory) => {}
             Err(error) => {
-                panic!("a live resident service nomination was pre-reserved: {error}")
+                panic!("a live resident service nomination was pre-reserved: {error:?}")
             }
         }
         self.schedule_timer_wake(delay);
@@ -1231,7 +1231,7 @@ impl Scheduler {
         {
             Ok(()) | Err(crate::resident_store::ResidentSeatError::StaleDirectory) => {}
             Err(error) => {
-                panic!("a lexical semantic Service nomination was pre-reserved: {error}")
+                panic!("a lexical semantic Service nomination was pre-reserved: {error:?}")
             }
         }
         self.schedule_timer_wake(delay);
@@ -1251,7 +1251,7 @@ impl Scheduler {
         {
             Ok(()) | Err(crate::resident_store::ResidentSeatError::StaleDirectory) => {}
             Err(error) => {
-                panic!("a receive-removal Service nomination was pre-reserved: {error}")
+                panic!("a receive-removal Service nomination was pre-reserved: {error:?}")
             }
         }
         self.schedule_timer_wake(delay);
@@ -1429,7 +1429,7 @@ impl Scheduler {
                 {
                     Ok(()) | Err(crate::resident_store::ResidentSeatError::StaleDirectory) => {}
                     Err(error) => {
-                        panic!("a semantic Service retained Store authority: {error}")
+                        panic!("a semantic Service retained Store authority: {error:?}")
                     }
                 }
                 self.schedule_timer_wake(delay);
@@ -1481,7 +1481,9 @@ impl Scheduler {
                 .renew_pending_resident_service(&observed, next_attempt, deadline)
             {
                 Ok(()) | Err(crate::resident_store::ResidentSeatError::StaleDirectory) => {}
-                Err(error) => panic!("a due resident service retained Store authority: {error}"),
+                Err(error) => {
+                    panic!("a due resident service retained Store authority: {error:?}")
+                }
             }
             self.schedule_timer_wake(delay);
         }
@@ -3819,6 +3821,10 @@ impl Scheduler {
             let mut external_taken = 0usize;
             loop {
                 let mut progressed = false;
+                if self.io.pending_selected_native_apply_fun.is_some() {
+                    self.drive_pending_selected_native_apply_fun();
+                    break;
+                }
                 if self.kernel.selected_off_vm_eval_pending() {
                     if let Some(request) = self.kernel.drive_selected_off_vm_eval() {
                         self.admit_selected_off_vm_eval(request);
@@ -3838,6 +3844,9 @@ impl Scheduler {
                     self.apply_host_op(op);
                     progressed = true;
                 }
+                if self.io.pending_selected_native_apply_fun.is_some() {
+                    break;
+                }
                 if self.kernel.selected_host_op_cutoff_active() {
                     break;
                 }
@@ -3847,6 +3856,9 @@ impl Scheduler {
                     self.apply_host_op(op);
                     external_taken += 1;
                     progressed = true;
+                }
+                if self.io.pending_selected_native_apply_fun.is_some() {
+                    break;
                 }
                 if self.kernel.selected_host_op_cutoff_active() || !progressed {
                     break;
@@ -5035,6 +5047,7 @@ impl Scheduler {
             // -- a closure value, not an `M:F`): enter the closure body and hand
             // the outcome back through a native one-shot channel. See
             // `apply_host_apply_fun_native`.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::ApplyFunNative { token, fun, args } => self.apply_host_apply_fun_native(
                 token,
                 fun.into_term(),
@@ -5042,6 +5055,10 @@ impl Scheduler {
                     .map(dreamvm_term::OffHeapTerm::into_term)
                     .collect(),
             ),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            HostOp::ApplyFunNative { token, source } => {
+                self.apply_host_apply_fun_native(token, source)
+            }
 
             // Arm a native timer in this scheduler's wheel under the ref minted
             // by the caller. Process-home calls receive the result through
@@ -5717,6 +5734,7 @@ impl Scheduler {
     /// fun-spawn path (`decompose_spawn_target`) already relies on this same
     /// `(lambda function, env)` entry, so no new closure-entry machinery is
     /// introduced here.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn apply_host_apply_fun_native(&mut self, token: u64, fun: Term, args: Vec<Term>) {
         let reply = self
             .io
@@ -5732,6 +5750,7 @@ impl Scheduler {
         self.spawn_apply_fun_trampoline(fun, args, crate::io::ApplyResultRoute::Native { reply });
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn spawn_apply_fun_trampoline(
         &mut self,
         fun: Term,
@@ -5774,6 +5793,7 @@ impl Scheduler {
         self.spawn_apply_fun_trampoline_ready(fun, args, route)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn spawn_apply_fun_trampoline_ready(
         &mut self,
         fun: Term,
@@ -5814,6 +5834,306 @@ impl Scheduler {
             combined,
             route,
         )
+    }
+
+    /// Retain one selected native fun callback at the scheduler FIFO head.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn apply_host_apply_fun_native(
+        &mut self,
+        token: u64,
+        source: dreamvm_node_substrate::SelectedNativeApplyFunSource,
+    ) {
+        let reply = self
+            .io
+            .native_apply_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&token);
+        let Some(reply) = reply else {
+            drop(source);
+            return;
+        };
+        assert!(
+            self.io.pending_selected_native_apply_fun.is_none(),
+            "one selected native fun callback owns the HostOp FIFO head"
+        );
+        self.io.pending_selected_native_apply_fun =
+            Some(crate::io::PendingSelectedNativeApplyFun {
+                state: crate::io::PendingSelectedNativeApplyFunState::Source(source),
+                route: crate::io::ApplyResultRoute::Native { reply },
+            });
+    }
+
+    /// Advance one selected native fun state transition without allowing a
+    /// later HostOp to overtake a recoverable preparation or admission retry.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn drive_pending_selected_native_apply_fun(&mut self) {
+        use crate::io::{PendingSelectedNativeApplyFun, PendingSelectedNativeApplyFunState};
+
+        let Some(pending) = self.io.pending_selected_native_apply_fun.take() else {
+            return;
+        };
+        let PendingSelectedNativeApplyFun { state, route } = pending;
+        match state {
+            PendingSelectedNativeApplyFunState::Source(source) => {
+                let mut values = Vec::new();
+                if values.try_reserve_exact(source.value_count()).is_err() {
+                    self.io.pending_selected_native_apply_fun =
+                        Some(PendingSelectedNativeApplyFun {
+                            state: PendingSelectedNativeApplyFunState::Source(source),
+                            route,
+                        });
+                    return;
+                }
+                let (target, mut remaining) = source.into_parts();
+                remaining.reverse();
+                self.io.pending_selected_native_apply_fun =
+                    Some(PendingSelectedNativeApplyFun {
+                        state: PendingSelectedNativeApplyFunState::Build {
+                            target,
+                            remaining,
+                            current: None,
+                            values,
+                        },
+                        route,
+                    });
+            }
+            PendingSelectedNativeApplyFunState::Build {
+                target,
+                mut remaining,
+                mut current,
+                mut values,
+            } => {
+                if current.is_none() {
+                    let Some(source) = remaining.pop() else {
+                        self.io.pending_selected_native_apply_fun =
+                            Some(PendingSelectedNativeApplyFun {
+                                state: PendingSelectedNativeApplyFunState::Ready {
+                                    target,
+                                    values,
+                                },
+                                route,
+                            });
+                        return;
+                    };
+                    match source.prepare_plan() {
+                        Ok(plan) => current = Some((Vec::new(), plan)),
+                        Err(RegionSetTermBuildRejection::Allocation) => {
+                            remaining.push(source);
+                            self.io.pending_selected_native_apply_fun =
+                                Some(PendingSelectedNativeApplyFun {
+                                    state: PendingSelectedNativeApplyFunState::Build {
+                                        target,
+                                        remaining,
+                                        current: None,
+                                        values,
+                                    },
+                                    route,
+                                });
+                            return;
+                        }
+                        Err(_) => {
+                            drop((source, target, remaining, values));
+                            self.fail_selected_apply_result_route(route);
+                            return;
+                        }
+                    }
+                }
+                let (owned, plan) = current
+                    .take()
+                    .expect("one selected native fun value build is current");
+                match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                    self.kernel.state().term_domain_lease(),
+                    owned,
+                    plan,
+                    |atom: erly_symbols::Atom| self.kernel.state().atom_table().intern(atom.as_str()),
+                ) {
+                    Ok((value, retirement_incident)) => {
+                        if retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::native_apply_fun",
+                                "selected native fun value retirement contained a panic"
+                            );
+                        }
+                        values.push(value);
+                    }
+                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry {
+                        owned,
+                        plan,
+                    }) => current = Some((owned, plan)),
+                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                        retirement_incident,
+                    }) => {
+                        if retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::native_apply_fun",
+                                "selected native fun publication contained a panic"
+                            );
+                        }
+                        drop((target, remaining, values));
+                        self.fail_selected_apply_result_route(route);
+                        return;
+                    }
+                }
+                self.io.pending_selected_native_apply_fun =
+                    Some(PendingSelectedNativeApplyFun {
+                        state: PendingSelectedNativeApplyFunState::Build {
+                            target,
+                            remaining,
+                            current,
+                            values,
+                        },
+                        route,
+                    });
+            }
+            PendingSelectedNativeApplyFunState::Ready { target, values } => {
+                self.continue_selected_native_apply_fun(target, values, route, true);
+            }
+            PendingSelectedNativeApplyFunState::Spawn(request) => {
+                self.admit_selected_native_apply_fun(request, route);
+            }
+        }
+    }
+
+    /// Resolve or autoload one fully owner-built selected native fun target.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn continue_selected_native_apply_fun(
+        &mut self,
+        mut target: dreamvm_node_substrate::SelectedNativeApplyFunTarget,
+        mut values: Vec<OwnedTerm>,
+        route: crate::io::ApplyResultRoute,
+        allow_autoload: bool,
+    ) {
+        use dreamvm_node_substrate::SelectedNativeApplyFunTarget;
+
+        let Some(module) = target.module().cloned() else {
+            drop(values);
+            self.fail_selected_apply_result_route(route);
+            return;
+        };
+        let module_index = AtomIndex::pack(module, 0, 0);
+        if allow_autoload
+            && self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
+            && !self.env.modules.contains(&module_index)
+        {
+            let operation = crate::io::PendingHostApply::Fun {
+                target,
+                values,
+                route,
+            };
+            let Some(operation) = self.park_host_apply_for_autoload(&module_index, operation) else {
+                return;
+            };
+            let crate::io::PendingHostApply::Fun {
+                target: ready_target,
+                values: ready_values,
+                route: ready_route,
+            } = operation
+            else {
+                unreachable!("ready selected fun apply retains its typed operation")
+            };
+            target = ready_target;
+            values = ready_values;
+            return self.continue_selected_native_apply_fun(target, values, ready_route, false);
+        }
+
+        let (module, function) = match target {
+            SelectedNativeApplyFunTarget::Invalid => {
+                drop(values);
+                self.fail_selected_apply_result_route(route);
+                return;
+            }
+            SelectedNativeApplyFunTarget::External {
+                module,
+                function,
+                arity: _,
+            } => (module, function),
+            SelectedNativeApplyFunTarget::Local {
+                module,
+                arity,
+                index,
+                new_uniq,
+                environment_len,
+            } => {
+                if environment_len > values.len() {
+                    drop(values);
+                    self.fail_selected_apply_result_route(route);
+                    return;
+                }
+                let module_index = AtomIndex::pack(module.clone(), 0, 0);
+                let Some(activated) = self.acquire_current_dispatch_module(&module_index) else {
+                    drop(values);
+                    self.fail_selected_apply_result_route(route);
+                    return;
+                };
+                let Some(resolution) = activated
+                    .module()
+                    .resolve_wire_lambda(index, arity, new_uniq)
+                else {
+                    drop(values);
+                    self.fail_selected_apply_result_route(route);
+                    return;
+                };
+                let Some(function) = activated.atom(resolution.function) else {
+                    drop(values);
+                    self.fail_selected_apply_result_route(route);
+                    return;
+                };
+                (module, function.atom().clone())
+            }
+        };
+        self.io.pending_selected_native_apply_fun =
+            Some(crate::io::PendingSelectedNativeApplyFun {
+                state: crate::io::PendingSelectedNativeApplyFunState::Spawn(
+                    crate::task::PreparedResidentFiberEval {
+                        module,
+                        function,
+                        deadline_ms: u64::MAX,
+                        arguments: values,
+                    },
+                ),
+                route,
+            });
+    }
+
+    /// Publish one private selected callback runner after reserving its route.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn admit_selected_native_apply_fun(
+        &mut self,
+        request: crate::task::PreparedResidentFiberEval,
+        route: crate::io::ApplyResultRoute,
+    ) {
+        if self.io.apply_result_routes.try_reserve(1).is_err() {
+            self.io.pending_selected_native_apply_fun =
+                Some(crate::io::PendingSelectedNativeApplyFun {
+                    state: crate::io::PendingSelectedNativeApplyFunState::Spawn(request),
+                    route,
+                });
+            return;
+        }
+        match self.spawn_selected_fiber_eval_runner(request) {
+            super::SelectedFiberEvalAdmission::Ready(runner) => {
+                let key = self
+                    .apply_result_route_key(&runner)
+                    .expect("a selected native fun runner belongs to this VM");
+                self.register_apply_runner_for_route(&route, &runner);
+                self.io.apply_result_routes.insert(key, route);
+            }
+            super::SelectedFiberEvalAdmission::Retry(request) => {
+                self.io.pending_selected_native_apply_fun =
+                    Some(crate::io::PendingSelectedNativeApplyFun {
+                        state: crate::io::PendingSelectedNativeApplyFunState::Spawn(request),
+                        route,
+                    });
+            }
+            super::SelectedFiberEvalAdmission::Unavailable(request) => {
+                drop(request);
+                self.fail_selected_apply_result_route(route);
+            }
+            super::SelectedFiberEvalAdmission::Fatal => {
+                self.fail_selected_apply_result_route(route);
+            }
+        }
     }
 
     /// Shared core of the VM-apply trampoline (KA-3 file device +
@@ -6071,10 +6391,11 @@ impl Scheduler {
                 drop(args);
                 self.fail_selected_apply_result_route(route);
             }
-            crate::io::PendingHostApply::Fun { fun, args, route } => {
-                drop((fun, args));
-                self.fail_selected_apply_result_route(route);
-            }
+            crate::io::PendingHostApply::Fun {
+                target,
+                values,
+                route,
+            } => self.continue_selected_native_apply_fun(target, values, route, false),
         }
     }
 

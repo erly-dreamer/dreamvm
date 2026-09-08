@@ -55,12 +55,13 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 
 const PROBE_SRC: &str = "\
 -module(native_cb_probe).
--export([add/2, tag/1, boom/0, make_incr/0, make_adder/1, make_exiter/0]).
+-export([add/2, tag/1, boom/0, make_incr/0, make_adder/1, make_external/0, make_exiter/0]).
 add(A, B) -> A + B.
 tag(X) -> {ok, X}.
 boom() -> erlang:exit(byebye).
 make_incr() -> fun(X) -> X + 1 end.
 make_adder(N) -> fun(X) -> X + N end.
+make_external() -> fun erlang:length/1.
 make_exiter() -> fun() -> erlang:exit(kaboom) end.
 ";
 
@@ -306,6 +307,35 @@ fn native_callback_applies_a_closure_with_captured_environment() {
         15,
         "applying fun(X)->X+N end (N=10) to 5 must return 15"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An external fun keeps its exact module, function, and argument order.
+#[test]
+fn native_callback_applies_an_external_fun_mfa() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skip: pinned erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("external-fun");
+    let mut sched = scheduler_with_probe(&dir, &erlc);
+
+    let external = native_apply(&mut sched, "make_external", vec![]);
+    assert!(
+        matches!(external, EtfTerm::Export(_)),
+        "make_external/0 must yield an EXPORT_EXT fun, got {external:?}"
+    );
+    let list = EtfTerm::List {
+        elements: vec![
+            EtfTerm::SmallInteger(1),
+            EtfTerm::SmallInteger(2),
+            EtfTerm::SmallInteger(3),
+        ],
+        tail: Box::new(EtfTerm::Nil),
+    };
+    let result = native_apply_fun(&mut sched, external, vec![list]);
+    assert_eq!(as_int(&result), 3, "fun erlang:length/1 must return 3");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
