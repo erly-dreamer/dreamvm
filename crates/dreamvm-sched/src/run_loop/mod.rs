@@ -988,6 +988,8 @@ impl BeamSlotDriver<'_> {
     fn drain_slot_local_message_wakeups(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         wakeups: &mut Vec<dreamvm_interp::Wake>,
     ) -> usize {
         let mut woken = 0usize;
@@ -1010,9 +1012,13 @@ impl BeamSlotDriver<'_> {
                     }
                 }
                 Some(crate::resident_store::ResidentExecutionKind::Fiber) => {
-                    active.with_resident_ops(|residents| {
-                        residents.publish_pending_trap(&wake.pid);
-                    });
+                    active.with_resident_ops(
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        heap_scope,
+                        |residents| {
+                            residents.publish_pending_trap(&wake.pid);
+                        },
+                    );
                 }
                 Some(
                     crate::resident_store::ResidentExecutionKind::RustHost
@@ -1023,9 +1029,13 @@ impl BeamSlotDriver<'_> {
                     // Retain the nomination until the active lease settles;
                     // the post-slot owner drain exact-leases and services it
                     // off-lane.
-                    active.with_resident_ops(|residents| {
-                        residents.queue_wakeup(wake.pid.clone());
-                    });
+                    active.with_resident_ops(
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        heap_scope,
+                        |residents| {
+                            residents.queue_wakeup(wake.pid.clone());
+                        },
+                    );
                 }
                 Some(crate::resident_store::ResidentExecutionKind::PendingSpawn) | None => {}
             }
@@ -1036,6 +1046,8 @@ impl BeamSlotDriver<'_> {
     fn drain_slot_local_signal_wakeups(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         wakeups: &mut Vec<DreamPid>,
     ) -> bool {
         let mut woke_beam = false;
@@ -1054,18 +1066,22 @@ impl BeamSlotDriver<'_> {
                                         || process.has_pending_process_liveness_barrier()
                                 })
                                 .unwrap_or(false);
-                            active.with_resident_ops(|residents| {
-                                residents.publish_pending_trap(&pid);
-                                // A fatal or direct exit must also reach the
-                                // post-slot owner drain. That drain runs only
-                                // after the current BEAM lease settles, so it
-                                // can cancel the parked code operation through
-                                // the exact resident terminal path before a
-                                // ready completion becomes visible.
-                                if owner_service {
-                                    residents.queue_wakeup(pid.clone());
-                                }
-                            });
+                            active.with_resident_ops(
+                                #[cfg(feature = "term-heap-kernel-migration")]
+                                heap_scope,
+                                |residents| {
+                                    residents.publish_pending_trap(&pid);
+                                    // A fatal or direct exit must also reach the
+                                    // post-slot owner drain. That drain runs only
+                                    // after the current BEAM lease settles, so it
+                                    // can cancel the parked code operation through
+                                    // the exact resident terminal path before a
+                                    // ready completion becomes visible.
+                                    if owner_service {
+                                        residents.queue_wakeup(pid.clone());
+                                    }
+                                },
+                            );
                         }
                         Some(ProcessStatus::Hibernated) => {
                             let owner_service = active
@@ -1074,9 +1090,13 @@ impl BeamSlotDriver<'_> {
                                 })
                                 .unwrap_or(false);
                             if owner_service {
-                                active.with_resident_ops(|residents| {
-                                    residents.queue_wakeup(pid.clone());
-                                });
+                                active.with_resident_ops(
+                                    #[cfg(feature = "term-heap-kernel-migration")]
+                                    heap_scope,
+                                    |residents| {
+                                        residents.queue_wakeup(pid.clone());
+                                    },
+                                );
                             }
                         }
                         Some(ProcessStatus::Suspended) => {
@@ -1085,9 +1105,13 @@ impl BeamSlotDriver<'_> {
                             // this nomination until the current lease settles;
                             // the post-slot owner drain exact-leases the held
                             // peer and services it without entering a run lane.
-                            active.with_resident_ops(|residents| {
-                                residents.queue_wakeup(pid.clone());
-                            });
+                            active.with_resident_ops(
+                                #[cfg(feature = "term-heap-kernel-migration")]
+                                heap_scope,
+                                |residents| {
+                                    residents.queue_wakeup(pid.clone());
+                                },
+                            );
                         }
                         Some(_) => {
                             active.with_rescheduled_process_mut(&pid, |process| {
@@ -1103,9 +1127,13 @@ impl BeamSlotDriver<'_> {
                     }
                 }
                 Some(crate::resident_store::ResidentExecutionKind::Fiber) => {
-                    active.with_resident_ops(|residents| {
-                        residents.publish_pending_trap(&pid);
-                    });
+                    active.with_resident_ops(
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        heap_scope,
+                        |residents| {
+                            residents.publish_pending_trap(&pid);
+                        },
+                    );
                 }
                 Some(
                     crate::resident_store::ResidentExecutionKind::RustHost
@@ -1115,9 +1143,13 @@ impl BeamSlotDriver<'_> {
                     // the signal nomination on the Store owner until the
                     // active BEAM lease has settled; the post-slot owner drain
                     // then exact-leases and serves this resident off-lane.
-                    active.with_resident_ops(|residents| {
-                        residents.queue_wakeup(pid.clone());
-                    });
+                    active.with_resident_ops(
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        heap_scope,
+                        |residents| {
+                            residents.queue_wakeup(pid.clone());
+                        },
+                    );
                 }
                 Some(crate::resident_store::ResidentExecutionKind::PendingSpawn) | None => {}
             }
@@ -3457,9 +3489,12 @@ impl Scheduler {
                                 .replace(Some((erl_pid.clone(), completion)));
                             if resume_target {
                                 active_kernel.process_mut().status = ProcessStatus::Waiting;
-                                active_kernel.with_resident_ops(|residents| {
-                                    residents.queue_wakeup(erl_pid.clone());
-                                });
+                                active_kernel.with_resident_ops(
+                                    &mut heap_scope,
+                                    |residents| {
+                                        residents.queue_wakeup(erl_pid.clone());
+                                    },
+                                );
                             } else {
                                 active_kernel.process_mut().status = observed_status;
                             }
@@ -6389,9 +6424,12 @@ impl Scheduler {
                                     .replace(Some((erl_pid.clone(), completion)));
                                 if resume_target {
                                     active_kernel.process_mut().status = ProcessStatus::Waiting;
-                                    active_kernel.with_resident_ops(|residents| {
-                                        residents.queue_wakeup(erl_pid.clone());
-                                    });
+                                    active_kernel.with_resident_ops(
+                                        &mut heap_scope,
+                                        |residents| {
+                                            residents.queue_wakeup(erl_pid.clone());
+                                        },
+                                    );
                                 } else {
                                     active_kernel.process_mut().status = observed_status;
                                 }
@@ -7191,11 +7229,21 @@ impl Scheduler {
             // scratch fields so steady-state slots retain their allocation. The
             // message count feeds wake classification; typed-signal wakes use the
             // same Store-owned membership authority.
-            slot.drain_slot_local_message_wakeups(&mut active_kernel, &mut wakeups);
+            slot.drain_slot_local_message_wakeups(
+                &mut active_kernel,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                &mut heap_scope,
+                &mut wakeups,
+            );
             // Hand the drained (empty, capacity-preserved) buffer back to the
             // per-scheduler scratch so the next slot's `ProcessBifCtx` reuses it.
             *slot.wakeups_scratch = wakeups;
-            slot.drain_slot_local_signal_wakeups(&mut active_kernel, &mut signal_wakeups);
+            slot.drain_slot_local_signal_wakeups(
+                &mut active_kernel,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                &mut heap_scope,
+                &mut signal_wakeups,
+            );
             *slot.signal_wakeups_scratch = signal_wakeups;
 
             // GC trigger: slot-boundary collection between wakeup drain and spawn drain.
@@ -10140,6 +10188,59 @@ mod gc_boundary_tests {
     #[test]
     fn a_full_binary_virtual_heap_collects_on_its_own() {
         assert!(should_collect_at_boundary(false, false, false, false, true));
+    }
+}
+
+#[cfg(test)]
+mod selected_active_callback_source_tests {
+    fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
+        source
+            .split_once(signature)
+            .unwrap_or_else(|| panic!("scheduler source retains {signature}"))
+            .1
+            .split_once("\n    fn ")
+            .map_or_else(
+                || panic!("{signature} retains a following method"),
+                |(body, _)| body,
+            )
+    }
+
+    #[test]
+    fn active_wake_callbacks_retain_the_live_selected_heap_scope() {
+        let source = include_str!("mod.rs");
+        for (signature, callback_count) in [
+            ("fn drain_slot_local_message_wakeups(", 2),
+            ("fn drain_slot_local_signal_wakeups(", 5),
+        ] {
+            let body = function_body(source, signature);
+            assert!(body.contains("heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>"));
+            assert_eq!(
+                body.matches("active.with_resident_ops(").count(),
+                callback_count,
+                "{signature} keeps one callback per wake classification"
+            );
+            assert_eq!(
+                body.matches("heap_scope,").count(),
+                callback_count,
+                "every selected callback borrows the exact active heap scope"
+            );
+            assert!(
+                !body.contains("active.with_resident_ops(|residents|"),
+                "the selected helper cannot use the default callback shape"
+            );
+        }
+
+        let compact = source.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            compact
+                .matches(
+                    "active_kernel.with_resident_ops( &mut heap_scope, |residents| { \
+                     residents.queue_wakeup(erl_pid.clone()); }, );"
+                )
+                .count(),
+            2,
+            "both running introspection completions nominate through the live heap scope"
+        );
     }
 }
 

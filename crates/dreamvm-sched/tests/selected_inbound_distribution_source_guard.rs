@@ -26,6 +26,21 @@ fn rust_item<'a>(source: &'a str, marker: &str) -> &'a str {
     panic!("unterminated Rust item: {marker}")
 }
 
+fn assert_no_raw_term_constructor(source: &str, label: &str) {
+    let raw = source.match_indices("Term::").find(|(at, _)| {
+        *at == 0
+            || source
+                .as_bytes()
+                .get(at - 1)
+                .is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
+    });
+    assert!(
+        raw.is_none(),
+        "{label} rebuilt a raw Term at byte {}",
+        raw.map_or(0, |(at, _)| at)
+    );
+}
+
 #[test]
 fn selected_distribution_withdraws_and_restores_one_fifo_head() {
     let drain = include_str!("../src/run_loop/drain.rs");
@@ -166,12 +181,13 @@ fn inbound_busy_dist_port_retains_the_fifo_front_until_monitor_publication() {
     ] {
         assert!(busy.contains(required), "missing busy FIFO law: {required}");
     }
-    for forbidden in ["OffHeapTerm", "Term::", "build_busy_port_monitor_msg"] {
+    for forbidden in ["OffHeapTerm", "build_busy_port_monitor_msg"] {
         assert!(
             !busy.contains(forbidden),
             "legacy busy monitor authority escaped: {forbidden}"
         );
     }
+    assert_no_raw_term_constructor(busy, "selected busy monitor");
 
     let producer = include_str!("../../dreamvm-node/tests/daemon_busy_dist_drain.rs");
     for required in [
@@ -366,12 +382,13 @@ fn inbound_pid_exit_reserves_builds_and_publishes_one_signal() {
         .expect("the signal commits once");
     assert!(route_at < storage_at && storage_at < build_at);
     assert!(build_at < bind_at && bind_at < commit_at);
-    for forbidden in ["ProcessTable", "OffHeapTerm", "Term::"] {
+    for forbidden in ["ProcessTable", "OffHeapTerm"] {
         assert!(
             !publish.contains(forbidden),
             "legacy exit path escaped: {forbidden}"
         );
     }
+    assert_no_raw_term_constructor(publish, "selected inbound exit");
 
     let drain = include_str!("../src/run_loop/drain.rs");
     let selected = rust_item(drain, "fn apply_selected_dist_event(");
@@ -421,7 +438,7 @@ fn inbound_altact_exit_target_authority_is_one_snapshot() {
     assert!(publish.contains("SelectedInboundExitTargetKind::Alias { priority }"));
     assert!(publish.contains("selected_inbound_dist_alias_exit"));
     assert!(!publish.contains("OffHeapTerm"));
-    assert!(!publish.contains("Term::"));
+    assert_no_raw_term_constructor(publish, "selected inbound alias exit");
 
     let drain = include_str!("../src/run_loop/drain.rs");
     let selected = rust_item(drain, "fn apply_selected_dist_event(");
@@ -481,7 +498,7 @@ fn inbound_unlink_family_preserves_ack_and_idempotence_ordering() {
         assert!(item.contains("SelectedInboundRelationshipPublication::Retry"));
         assert!(!item.contains("ProcessTable"));
         assert!(!item.contains("OffHeapTerm"));
-        assert!(!item.contains("Term::"));
+        assert_no_raw_term_constructor(item, "selected unlink publication");
     }
 
     let client = include_str!("../../dreamvm-distribution/src/client.rs");
@@ -540,17 +557,20 @@ fn inbound_link_prepares_both_terminal_outcomes_before_publication() {
     assert!(noproc_at < route_at && route_at < commit_at);
     assert!(!publish.contains("ProcessTable"));
     assert!(!publish.contains("OffHeapTerm"));
-    assert!(!publish.contains("Term::"));
+    assert_no_raw_term_constructor(publish, "selected link publication");
 }
 
 #[test]
 fn inbound_monitors_reserve_exact_relationship_outcomes_before_publication() {
     let process = include_str!("../../dreamvm-process/src/table.rs");
     let monitor = rust_item(process, "pub fn prepare_process_monitor(");
-    assert!(monitor.contains("PreparedResidentSignalBatch::try_identity"));
-    assert!(monitor.contains("crate::Signal::Monitor"));
-    assert!(monitor.contains("ref_id"));
-    assert!(monitor.contains("by"));
+    assert!(monitor.contains("prepare_process_monitor_with_name(ref_id, by, None)"));
+    let monitor_with_name = rust_item(process, "pub fn prepare_process_monitor_with_name(");
+    assert!(monitor_with_name.contains("PreparedResidentSignalBatch::try_identity"));
+    assert!(monitor_with_name.contains("crate::Signal::Monitor"));
+    assert!(monitor_with_name.contains("ref_id"));
+    assert!(monitor_with_name.contains("by"));
+    assert!(monitor_with_name.contains("registered_name"));
     let demonitor = rust_item(process, "pub fn prepare_process_demonitor(");
     assert!(demonitor.contains("PreparedResidentSignalBatch::try_identity"));
     assert!(demonitor.contains("crate::Signal::Demonitor"));
@@ -644,7 +664,7 @@ fn inbound_monitors_reserve_exact_relationship_outcomes_before_publication() {
     for item in [pid_monitor, name_monitor, name_demonitor] {
         assert!(!item.contains("ProcessTable"));
         assert!(!item.contains("OffHeapTerm"));
-        assert!(!item.contains("Term::"));
+        assert_no_raw_term_constructor(item, "selected monitor publication");
     }
 
     let node = include_str!("../../dreamvm-node/src/driver.rs");
@@ -688,6 +708,26 @@ fn inbound_monitor_exit_qualifies_one_exact_origin_or_channel_terminal() {
         "monitors_out.get(ref_)",
         "OutgoingMonitorTarget::Pid(stored)",
         "OutgoingMonitorTarget::Name { name, node, .. }",
+        "publish_selected_dist_monitor_exit_object(target, ref_, object, reason, tagged)",
+    ] {
+        assert!(
+            process_down.contains(required),
+            "missing process DOWN qualification law: {required}"
+        );
+    }
+    let qualify_at = process_down
+        .find("monitors_out.get(ref_)")
+        .expect("the exact origin qualifies first");
+    let object_at = process_down
+        .find("let object = match (origin, from)")
+        .expect("the wire object must match the retained origin");
+    let delegate_at = process_down
+        .find("publish_selected_dist_monitor_exit_object(target, ref_, object, reason, tagged)")
+        .expect("the qualified object enters one publication terminal");
+    assert!(qualify_at < object_at && object_at < delegate_at);
+
+    let process_down_terminal = rust_item(kernel, "fn publish_selected_dist_monitor_exit_object(");
+    for required in [
         "prepare_resident_delivery_route(target)",
         "OwnedTermCohort::reserve_exact_storage(1)",
         "build_selected_inbound_monitor_reason(reason)",
@@ -696,27 +736,23 @@ fn inbound_monitor_exit_qualifies_one_exact_origin_or_channel_terminal() {
         "SelectedInboundMonitorExitPublication::Retry",
     ] {
         assert!(
-            process_down.contains(required),
-            "missing process DOWN law: {required}"
+            process_down_terminal.contains(required),
+            "missing process DOWN terminal law: {required}"
         );
     }
-    let qualify_at = process_down
-        .find("monitors_out.get(ref_)")
-        .expect("the exact origin qualifies first");
-    let destination_at = process_down
+    let destination_at = process_down_terminal
         .find("prepare_resident_delivery_route(target)")
-        .expect("the stable observer route is next");
-    let storage_at = process_down
+        .expect("the stable observer route is reserved first");
+    let storage_at = process_down_terminal
         .find("OwnedTermCohort::reserve_exact_storage(1)")
         .expect("the reason cohort reserves before build");
-    let build_at = process_down
+    let build_at = process_down_terminal
         .find("build_selected_inbound_monitor_reason(reason)")
         .expect("the canonical reason builds once");
-    let publish_at = process_down
+    let publish_at = process_down_terminal
         .find("commit_prepared_resident_signal_delivery")
         .expect("the DOWN signal publishes once");
-    assert!(qualify_at < destination_at && destination_at < storage_at);
-    assert!(storage_at < build_at && build_at < publish_at);
+    assert!(destination_at < storage_at && storage_at < build_at && build_at < publish_at);
 
     let channel_down = rust_item(
         kernel,
@@ -735,10 +771,10 @@ fn inbound_monitor_exit_qualifies_one_exact_origin_or_channel_terminal() {
         .find("sender.server_down_owned(reason)")
         .expect("only one owned reason reaches the callback");
     assert!(reserve_at < build_at && build_at < cleanup_at && cleanup_at < callback_at);
-    for item in [process_down, channel_down] {
+    for item in [process_down, process_down_terminal, channel_down] {
         assert!(!item.contains("ProcessTable"));
         assert!(!item.contains("OffHeapTerm"));
-        assert!(!item.contains("Term::"));
+        assert_no_raw_term_constructor(item, "selected monitor-exit publication");
     }
 
     let drain = include_str!("../src/run_loop/drain.rs");
@@ -781,7 +817,7 @@ fn channel_alias_holds_destination_authority_through_owned_publication() {
         );
     }
     assert!(!publish.contains("OffHeapTerm"));
-    assert!(!publish.contains("Term::"));
+    assert_no_raw_term_constructor(publish, "selected channel-alias publication");
 
     let reserve_at = publish
         .find("reserve_selected_channel_alias(alias)")

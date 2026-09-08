@@ -48,10 +48,11 @@ use erly_symbols::Pid as ErlPid;
 use erly_symbols::{Atom, NodeName};
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
-use super::helpers::apply_nodedown_to_kernel;
 use super::helpers::{
-    apply_nodeup_to_subscribers, build_busy_port_monitor_msg, collect_list_terms,
-    forward_node_event_to_net_kernel, term_to_exit_reason_sched,
+    apply_nodedown_to_kernel, apply_nodeup_to_subscribers, forward_node_event_to_net_kernel,
+};
+use super::helpers::{
+    build_busy_port_monitor_msg, collect_list_terms, term_to_exit_reason_sched,
 };
 use crate::{NoprocReply, Scheduler, Task};
 
@@ -7576,8 +7577,47 @@ impl Scheduler {
                 .with_resident_ops(|residents| residents.monitor(watcher, target, ref_.clone()))
                 .is_none()
             {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 self.kernel
                     .deliver_immediate_pid_down(&watcher_key, &ref_, target);
+                #[cfg(feature = "term-heap-kernel-migration")]
+                match self.kernel.publish_selected_immediate_monitor_down(
+                    &watcher_key,
+                    &ref_,
+                    MonitorObject::Pid(target.clone()),
+                    Atom::known("noproc"),
+                ) {
+                    crate::process_kernel::SelectedInboundMonitorExitPublication::Retry => {
+                        return Err(ProcessEffectError::EncodingUnavailable);
+                    }
+                    crate::process_kernel::SelectedInboundMonitorExitPublication::Settled {
+                        incident: None,
+                        ..
+                    } => {}
+                    crate::process_kernel::SelectedInboundMonitorExitPublication::Settled {
+                        incident: Some(incident),
+                        ..
+                    }
+                    | crate::process_kernel::SelectedInboundMonitorExitPublication::Fatal {
+                        incident: Some(incident),
+                        ..
+                    } => {
+                        self.terminate_process_immediately_with_incident(
+                            &watcher_key,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                    }
+                    crate::process_kernel::SelectedInboundMonitorExitPublication::Fatal {
+                        incident: None,
+                        ..
+                    } => {
+                        self.terminate_process_immediately(
+                            &watcher_key,
+                            ExitReason::SystemLimit,
+                        );
+                    }
+                }
             }
             return Ok(ProcessEffectOutcome::Done);
         }
@@ -8071,16 +8111,51 @@ impl Scheduler {
                         // has no acknowledgement channel on which to surface
                         // this scheduler-side refusal. Match monitor/2 by
                         // resolving that reference with an immediate DOWN.
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         self.kernel.deliver_immediate_pid_down_reason(
                             &from_key,
                             &ref_,
                             &target_pid,
                             "noconnection",
                         );
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        match self.kernel.publish_selected_immediate_monitor_down(
+                            &from_key,
+                            &ref_,
+                            MonitorObject::Pid(target_pid),
+                            Atom::known("noconnection"),
+                        ) {
+                            crate::process_kernel::SelectedInboundMonitorExitPublication::Settled {
+                                incident: None,
+                                ..
+                            } => {}
+                            crate::process_kernel::SelectedInboundMonitorExitPublication::Settled {
+                                incident: Some(incident),
+                                ..
+                            }
+                            | crate::process_kernel::SelectedInboundMonitorExitPublication::Fatal {
+                                incident: Some(incident),
+                                ..
+                            } => self.terminate_process_immediately_with_incident(
+                                &from_key,
+                                ExitReason::SystemLimit,
+                                incident,
+                            ),
+                            crate::process_kernel::SelectedInboundMonitorExitPublication::Retry
+                            | crate::process_kernel::SelectedInboundMonitorExitPublication::Fatal {
+                                incident: None,
+                                ..
+                            } => self.terminate_process_immediately(
+                                &from_key,
+                                ExitReason::SystemLimit,
+                            ),
+                        }
                     }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    (None, Err(ProcessEffectError::EncodingUnavailable)) => self
+                        .terminate_process_immediately(&from_key, ExitReason::SystemLimit),
                     (None, _) => {}
                 }
-                return;
             }
             HostMonitorTarget::Name(name) => {
                 // Local registered name (the seam's MonitorTarget::Name is
@@ -8091,19 +8166,79 @@ impl Scheduler {
                 // `DOWN(noproc)` (OTP `erts_monitor` resolves the name at
                 // monitor-creation time and delivers the noproc DOWN on a miss).
                 let name_idx = AtomIndex::pack(name, 0, 0);
-                if !self.kernel.monitor_by_name(&from, &name_idx, ref_.clone()) {
+                let outcome = if !self.kernel.monitor_by_name(&from, &name_idx, ref_.clone()) {
                     // Unregistered (or raced-to-exit) name: deliver the
                     // synchronous noproc DOWN carrying the `{Name, node()}`
                     // object + wake the watcher.
-                    self.kernel.with_resident_ops(|residents| {
-                        residents
-                            .deliver_immediate_named_down(&from_key, &ref_, &name_idx, "noproc")
-                    });
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    {
+                        self.kernel.with_resident_ops(|residents| {
+                            residents.deliver_immediate_named_down(
+                                &from_key,
+                                &ref_,
+                                &name_idx,
+                                "noproc",
+                            )
+                        });
+                        Ok(ProcessEffectOutcome::Done)
+                    }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        let node = AtomIndex::pack(self.kernel.state().local_node(), 0, 0);
+                        match self.kernel.publish_selected_immediate_monitor_down(
+                            &from_key,
+                            &ref_,
+                            MonitorObject::Name {
+                                name: name_idx,
+                                node,
+                            },
+                            Atom::known("noproc"),
+                        ) {
+                            crate::process_kernel::SelectedInboundMonitorExitPublication::Retry => {
+                                Err(ProcessEffectError::EncodingUnavailable)
+                            }
+                            crate::process_kernel::SelectedInboundMonitorExitPublication::Settled {
+                                incident: None,
+                                ..
+                            } => Ok(ProcessEffectOutcome::Done),
+                            crate::process_kernel::SelectedInboundMonitorExitPublication::Settled {
+                                incident: Some(incident),
+                                ..
+                            }
+                            | crate::process_kernel::SelectedInboundMonitorExitPublication::Fatal {
+                                incident: Some(incident),
+                                ..
+                            } => {
+                                self.terminate_process_immediately_with_incident(
+                                    &from_key,
+                                    ExitReason::SystemLimit,
+                                    incident,
+                                );
+                                Ok(ProcessEffectOutcome::Done)
+                            }
+                            crate::process_kernel::SelectedInboundMonitorExitPublication::Fatal {
+                                incident: None,
+                                ..
+                            } => {
+                                self.terminate_process_immediately(
+                                    &from_key,
+                                    ExitReason::SystemLimit,
+                                );
+                                Ok(ProcessEffectOutcome::Done)
+                            }
+                        }
+                    }
+                } else {
+                    Ok(ProcessEffectOutcome::Done)
+                };
+                match (ack, outcome) {
+                    (Some(ack), outcome) => ack.complete(outcome),
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    (None, Err(ProcessEffectError::EncodingUnavailable)) => self
+                        .terminate_process_immediately(&from_key, ExitReason::SystemLimit),
+                    (None, _) => {}
                 }
             }
-        }
-        if let Some(ack) = ack {
-            ack.complete(Ok(ProcessEffectOutcome::Done));
         }
     }
 

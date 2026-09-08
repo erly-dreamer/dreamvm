@@ -29470,6 +29470,125 @@ impl ProcessKernel {
         }
     }
 
+    /// Publish a monitor-creation failure without the retired raw-term owner
+    /// facade.
+    ///
+    /// The observer origin and its arrival-ordered `DOWN` become visible only
+    /// after the exact destination route, signal carrier, reason cohort, and
+    /// origin-map seat are all prepared. A retry therefore leaves no monitor
+    /// half behind. Once committed, the ordinary selected signal fold removes
+    /// that origin while publishing the `DOWN` mailbox message.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_immediate_monitor_down(
+        &mut self,
+        observer: &DreamPid,
+        monitor_ref: &DreamRef,
+        object: dreamvm_process::signal_queue::MonitorObject,
+        reason: erly_symbols::Atom,
+    ) -> SelectedInboundMonitorExitPublication {
+        enum Origin {
+            Pid(DreamPid),
+            Name { name: AtomIndex, node: AtomIndex },
+        }
+
+        let origin = match &object {
+            dreamvm_process::signal_queue::MonitorObject::Pid(pid) => Origin::Pid(pid.clone()),
+            dreamvm_process::signal_queue::MonitorObject::Name { name, node } => Origin::Name {
+                name: name.clone(),
+                node: node.clone(),
+            },
+        };
+        let route = match self.state.prepare_resident_delivery_route(observer) {
+            Ok(Some(route)) => route,
+            Ok(None) => {
+                return SelectedInboundMonitorExitPublication::Settled {
+                    retirement_incident: false,
+                    incident: None,
+                };
+            }
+            Err(()) => return SelectedInboundMonitorExitPublication::Retry,
+        };
+        let mut roots = match dreamvm_term::OwnedTermCohort::reserve_exact_storage(1) {
+            Ok(roots) => roots,
+            Err(_) => return SelectedInboundMonitorExitPublication::Retry,
+        };
+        roots.push(OwnedTerm::portable_atom(reason));
+        let roots = dreamvm_term::OwnedTermCohort::from_preallocated(roots)
+            .expect("one preallocated immediate DOWN reason forms one exact cohort");
+        let recipe = dreamvm_process::ResidentSignalPublicationRecipe::down(
+            monitor_ref.clone(),
+            object,
+            roots,
+        )
+        .expect("one immediate monitor completion retains one exact reason owner");
+        let delivery = match route.prepare_signal_recipe_recover(recipe) {
+            Ok(delivery) => delivery,
+            Err((route, recipe)) => {
+                let incident = retire_selected_send_values((route, recipe));
+                return if incident.is_some() {
+                    SelectedInboundMonitorExitPublication::Fatal {
+                        retirement_incident: false,
+                        incident,
+                    }
+                } else {
+                    SelectedInboundMonitorExitPublication::Retry
+                };
+            }
+        };
+        let reserved = self.with_resident_mut(observer, |process| {
+            process
+                .try_reserve_selected_process_monitor_origin()
+                .is_ok()
+        });
+        match reserved {
+            Some(true) => {}
+            Some(false) => {
+                let incident = retire_selected_send_values(delivery);
+                return if incident.is_some() {
+                    SelectedInboundMonitorExitPublication::Fatal {
+                        retirement_incident: false,
+                        incident,
+                    }
+                } else {
+                    SelectedInboundMonitorExitPublication::Retry
+                };
+            }
+            None => {
+                let incident = retire_selected_send_values(delivery);
+                return SelectedInboundMonitorExitPublication::Settled {
+                    retirement_incident: false,
+                    incident,
+                };
+            }
+        }
+        let committed = self.with_resident_mut(observer, |process| match origin {
+            Origin::Pid(target) => {
+                process.commit_selected_process_monitor_origin(monitor_ref.clone(), target)
+            }
+            Origin::Name { name, node } => {
+                process.commit_selected_process_name_monitor_origin(monitor_ref.clone(), name, node)
+            }
+        });
+        if committed.is_none() {
+            let incident = retire_selected_send_values(delivery);
+            return SelectedInboundMonitorExitPublication::Settled {
+                retirement_incident: false,
+                incident,
+            };
+        }
+        let mut context = ResidentCallbackContext {
+            state: &mut self.state,
+            residents: ResidentAccess::Unleased(&mut self.residents),
+            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        };
+        let incident =
+            dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery).err();
+        SelectedInboundMonitorExitPublication::Settled {
+            retirement_incident: false,
+            incident,
+        }
+    }
+
     /// Publish one local cross-scheduler monitor or its immediate `noproc`
     /// DOWN through allocation-complete resident recipes.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -42292,12 +42411,13 @@ impl ProcessKernel {
     /// Treated as an ordinary tokenless user send: no executing BEAM process
     /// owns the sender's seq-trace state, so the delivery resets the
     /// receiver's token, routes across owner boundaries, and wakes the target.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn deliver_off_vm_send(&mut self, target: &DreamPid, message: &Term) -> bool {
         self.with_resident_owner(|owner| owner.deliver_off_vm_send(target, message))
     }
 
     /// Deliver one already-staged message with an explicit token and priority.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn send_msg_token_prio(
         &mut self,
         target: &DreamPid,
@@ -42309,6 +42429,7 @@ impl ProcessKernel {
     }
 
     /// Deliver one inbound distribution message to a local alias.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn deliver_external_alias(
         &mut self,
         alias: &DreamRef,
@@ -42322,7 +42443,7 @@ impl ProcessKernel {
     }
 
     /// Deliver one inbound distribution user message to a local resident.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn deliver_external_user(
         &mut self,
         target: &DreamPid,
@@ -42332,13 +42453,14 @@ impl ProcessKernel {
         self.with_resident_owner(|owner| owner.deliver_external_user(target, msg, wire_token))
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn deliver_external(&mut self, target: &DreamPid, message: Term) -> bool {
         self.with_resident_owner(|owner| owner.deliver_external(target, message))
     }
 
     /// Deliver `{'DOWN', Ref, process, Pid, noproc}` for a monitor whose local
     /// target was already gone when it was established.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn deliver_immediate_pid_down(
         &mut self,
         observer: &DreamPid,
@@ -42350,6 +42472,7 @@ impl ProcessKernel {
 
     /// Deliver an immediate `{'DOWN', Ref, process, Pid, Reason}` for a pid
     /// monitor that resolves while it is being established.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn deliver_immediate_pid_down_reason(
         &mut self,
         observer: &DreamPid,
@@ -42378,7 +42501,7 @@ impl ProcessKernel {
     /// The arity mirrors the wire request's own fields; grouping them into a
     /// struct here would only rename the same seven values on the way through.
     #[allow(clippy::too_many_arguments)]
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn apply_dist_spawn_request(
         &mut self,
         remote_parent: &DreamPid,
@@ -42403,7 +42526,7 @@ impl ProcessKernel {
     }
 
     /// Apply one inbound `SPAWN_REPLY` to its local requester.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn apply_dist_spawn_reply(
         &mut self,
         reply: dreamvm_process::DistSpawnReplyInput,
@@ -42459,7 +42582,7 @@ impl ProcessKernel {
     }
 
     /// Cancel one caller's in-flight fiber `gen` call before its reply lands.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn cancel_pending_dist_gen_call(
         &mut self,
         caller: &DreamPid,
@@ -42970,7 +43093,7 @@ impl ProcessKernel {
     }
 
     /// Resolve every live distributed-spawn request for a disconnected peer.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn resolve_dist_spawn_nodedown(&mut self, node: &erly_symbols::NodeName) {
         self.state
             .pending_dist_spawn_requests
@@ -43576,7 +43699,7 @@ impl ProcessKernel {
     /// An owner operation, not a resident visit: it walks residents to find
     /// the armed watches and then delivers to each, so it needs both halves at
     /// once.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn fire_node_monitors(&mut self, node: &erly_symbols::Atom) -> usize {
         let armed: Vec<_> = self
             .resident_pids()

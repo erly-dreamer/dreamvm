@@ -134,3 +134,55 @@ fn selected_dead_monitor_publishes_qualified_noproc_down() {
         );
     }
 }
+
+#[test]
+fn selected_exit_policy_preserves_owned_reasons_and_retirement() {
+    let exit_policy = include_str!("../src/run_loop/exit_policy.rs");
+    let close = rust_item(exit_policy, "pub(super) fn close_owned_ports_with_reason(");
+    for required in [
+        "close_ports_for_owner_owned_reason",
+        "closed.into_parts()",
+        "unregister_port(&port)",
+        "catch_unwind",
+        "drop(port_data)",
+        "retire_panic_contained(incident)",
+    ] {
+        assert!(
+            close.contains(required),
+            "missing selected port retirement law: {required}"
+        );
+    }
+
+    let publish = rust_item(exit_policy, "fn publish_selected_node_teardown_exit(");
+    for required in [
+        "CrossSchedSignal::Exit",
+        "publish_selected_cross_sched_exit",
+        "SelectedInboundExitPublication::Retry",
+        "sched_inbox_tx.send(event)",
+        "sched_inbox_notify.notify_one()",
+        "SelectedInboundExitPublication::Settled",
+        "SelectedInboundExitPublication::Fatal",
+        "retire_panic_contained(incident)",
+    ] {
+        assert!(
+            publish.contains(required),
+            "missing selected teardown publication law: {required}"
+        );
+    }
+    for forbidden in ["Term::", "OffHeapTerm", "dreamvm_process::Signal::Exit"] {
+        assert!(
+            !publish.contains(forbidden),
+            "selected teardown rebuilt a raw signal: {forbidden}"
+        );
+    }
+
+    let teardown = rust_item(exit_policy, "pub(crate) fn deliver_node_teardown(");
+    assert!(teardown.contains("try_route_cross_sched(routed_exit)"));
+    assert_eq!(
+        teardown
+            .matches("publish_selected_node_teardown_exit(")
+            .count(),
+        2,
+        "both local teardown paths use the selected terminal"
+    );
+}

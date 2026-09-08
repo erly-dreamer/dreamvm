@@ -1,7 +1,9 @@
 //! Application-exit policy: process exit cleanup and node teardown.
 
 use dreamvm_node_substrate::{SupervisedHostTaskOutcome, SupervisedHostTaskRole};
-use dreamvm_process::{ExitReason, ProcessStatus, RegName};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_process::ProcessStatus;
+use dreamvm_process::{ExitReason, RegName};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::Pid as DreamPid;
@@ -51,8 +53,24 @@ impl Scheduler {
                 .port_table
                 .close_ports_for_owner_owned_reason(&term_pid, &handle, reason);
             if let Ok(closed_ports) = closed_ports {
-                for (port, _) in closed_ports {
-                    let _ = self.kernel.services.unregister_port(&port);
+                for closed in closed_ports {
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    {
+                        let (port, _) = closed;
+                        let _ = self.kernel.services.unregister_port(&port);
+                    }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        let (port, _owner, port_data) = closed.into_parts();
+                        let _ = self.kernel.services.unregister_port(&port);
+                        if let Err(incident) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop(port_data)
+                            }))
+                        {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                    }
                 }
             }
             // The port DOWNs this queues for processes watching the dying
@@ -880,6 +898,65 @@ impl Scheduler {
         None
     }
 
+    /// Publish one local node-teardown exit through the selected resident
+    /// signal terminal, retaining the exact carrier at the scheduler FIFO
+    /// head when destination preparation refuses capacity.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn publish_selected_node_teardown_exit(
+        &mut self,
+        target: DreamPid,
+        from: DreamPid,
+        reason: OwnedTerm,
+    ) {
+        let event = CrossSchedSignal::Exit {
+            target,
+            from,
+            reason,
+            link_exit: false,
+            priority: false,
+        };
+        let CrossSchedSignal::Exit {
+            target,
+            from,
+            reason,
+            link_exit,
+            priority,
+        } = &event
+        else {
+            unreachable!("the node-teardown carrier is an exit")
+        };
+        match self.kernel.publish_selected_cross_sched_exit(
+            target,
+            from,
+            reason.clone(),
+            *link_exit,
+            *priority,
+        ) {
+            crate::process_kernel::SelectedInboundExitPublication::Retry => {
+                self.io.sched_inbox_tx.send(event);
+                self.io.sched_inbox_notify.notify_one();
+            }
+            crate::process_kernel::SelectedInboundExitPublication::Settled {
+                retirement_incident,
+                incident,
+            }
+            | crate::process_kernel::SelectedInboundExitPublication::Fatal {
+                retirement_incident,
+                incident,
+            } => {
+                if let Some(incident) = incident {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                if retirement_incident {
+                    tracing::error!(
+                        target: "dreamvm_sched::node_teardown",
+                        "node-teardown exit publication contained a retirement panic"
+                    );
+                }
+            }
+        }
+    }
+
     /// Deliver `exit(Master, shutdown)` to every application master present in
     /// OTP's live `ac_tab`.
     ///
@@ -914,6 +991,7 @@ impl Scheduler {
             && let Some(RegName::Pid(controller)) =
                 self.kernel.services.whereis_name(&controller_name)
         {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             if let Some(()) = self.kernel.with_resident_mut(&controller, |process| {
                 process.push_signal(dreamvm_process::Signal::Exit {
                     from: parent,
@@ -924,7 +1002,10 @@ impl Scheduler {
                     priority: false,
                 });
             }) {}
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             self.wake_for_signal(controller);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.publish_selected_node_teardown_exit(controller, parent, shutdown);
             return;
         }
 
@@ -991,6 +1072,7 @@ impl Scheduler {
             }
             // Wake the (parked, in its main_loop receive) master so it
             // drains the shutdown signal and tears its tree down.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             let woke = self
                 .kernel
                 .with_rescheduled_resident_mut(&master, |master_proc| {
@@ -1008,7 +1090,46 @@ impl Scheduler {
                     }
                     false
                 });
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             let _ = woke;
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.publish_selected_node_teardown_exit(master, from.clone(), shutdown.clone());
         }
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_node_teardown_tests {
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_bif_erlang::BifTable;
+    use dreamvm_process::{ProcessStatus, SpawnOpts};
+    use dreamvm_term::OwnedTerm;
+
+    use crate::Scheduler;
+
+    #[test]
+    fn local_teardown_enters_the_resident_signal_terminal_and_wakes() {
+        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let target = scheduler.test_admit_resident(SpawnOpts::default());
+        scheduler
+            .test_with_resident_mut_rescheduled(&target, |process| {
+                process.status = ProcessStatus::Waiting;
+            })
+            .expect("the selected teardown target is resident");
+        let from = scheduler.runtime_helper_pid.clone();
+
+        scheduler.publish_selected_node_teardown_exit(
+            target.clone(),
+            from,
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("shutdown")),
+        );
+
+        let (status, signals) = scheduler
+            .test_with_resident(&target, |process| {
+                (process.status.clone(), process.inbox.signal_len())
+            })
+            .expect("the selected teardown target remains resident");
+        assert_eq!(status, ProcessStatus::Runnable);
+        assert_eq!(signals, 1);
     }
 }

@@ -4305,6 +4305,7 @@ impl Scheduler {
     ///
     /// Distinct from the `monitor_nodes` subscriber fan-out, which survives
     /// nodedown and carries an Info term.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn fire_node_monitors(&mut self, node: &erly_symbols::Atom) -> usize {
         self.kernel.fire_node_monitors(node)
     }

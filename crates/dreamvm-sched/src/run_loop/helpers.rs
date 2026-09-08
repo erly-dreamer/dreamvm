@@ -564,6 +564,7 @@ pub(super) fn collect_list_terms(term: &Term) -> Vec<Term> {
 /// `erts/emulator/beam/dist.c::send_nodes_mon_msgs`
 /// (`ERTS_NODES_MON_OPT_INFO_MAP` / `ERTS_NODES_MON_OPT_CONN_ID` / the
 /// `ERTS_NODES_MON_OPT_TYPE_*` key-inclusion conditions).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(super) fn apply_nodeup_to_subscribers(
     node: &erly_symbols::NodeName,
     connection_id: Option<u64>,
@@ -973,6 +974,7 @@ pub(super) fn apply_nodedown_to_kernel(
 ///
 /// OTP citation: `lib/kernel/src/net_kernel.erl::monitor_nodes/2`;
 /// `erts/emulator/beam/dist.c::send_nodes_mon_msgs` (the nodedown arm).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(super) fn apply_nodedown_subscriber_messages(
     node: &erly_symbols::NodeName,
     cause: dreamvm_resources::DistInboxNodeDownCause,
@@ -1153,6 +1155,7 @@ pub(super) fn apply_nodedown_subscriber_messages(
 /// `up` selects nodeup (`true`) vs nodedown (`false`); `reason` is the nodedown
 /// cause atom name (ignored for nodeup), matching the `nodedown_reason` the
 /// emulator subscriber fan-out uses.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(super) fn forward_node_event_to_net_kernel(
     node: &erly_symbols::NodeName,
     up: bool,
