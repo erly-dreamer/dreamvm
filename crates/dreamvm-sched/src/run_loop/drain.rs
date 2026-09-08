@@ -51,9 +51,9 @@ use erly_symbols::{Atom, NodeName};
 use super::helpers::{
     apply_nodedown_to_kernel, apply_nodeup_to_subscribers, forward_node_event_to_net_kernel,
 };
-use super::helpers::{
-    build_busy_port_monitor_msg, collect_list_terms, term_to_exit_reason_sched,
-};
+use super::helpers::{build_busy_port_monitor_msg, collect_list_terms};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use super::helpers::term_to_exit_reason_sched;
 use crate::{NoprocReply, Scheduler, Task};
 
 #[cfg(test)]
@@ -4697,6 +4697,7 @@ impl Scheduler {
             SubstrateQuery::MemoryPart { aggregation } => {
                 aggregation.contribute(self.kernel.resident_memory_stats());
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             SubstrateQuery::LargestProcessMemoryPart { pid, aggregation } => {
                 let Some(pid_key) = self.local_pid_key(&pid) else {
                     aggregation.unavailable();
@@ -4727,6 +4728,12 @@ impl Scheduler {
                     dreamvm_node_substrate::ResidentHostOp::SendSource { dest, source } => {
                         self.kernel.accept_selected_rust_host_send_source(
                             subject, generation, dest, source,
+                        );
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::ExitSource { to, source, ack } => {
+                        self.kernel.accept_selected_host_exit_source(
+                            subject, generation, to, source, ack,
                         );
                         return;
                     }
@@ -4775,6 +4782,7 @@ impl Scheduler {
             // Fire-and-forget send (OTP `!`). Local targets land in a mailbox +
             // wakeup; remote targets route onto the existing `pending_dist_sends`
             // queue the daemon already flushes.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::Send { from, dest, msg } => self.apply_host_send(from, dest, msg.into_term()),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::OffVmSend { from, dest, msg } => self.apply_off_vm_send(from, dest, msg),
@@ -4783,6 +4791,7 @@ impl Scheduler {
                 self.kernel.accept_selected_off_vm_send(from, dest, source)
             }
 
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::LargestProcessMemory { requester, tag } => {
                 if requester
                     .local_parts(self.kernel.state().identity_domain())
@@ -4836,13 +4845,18 @@ impl Scheduler {
             // `{'DOWN', .., term}`. `from_exit_term` (via `term_to_exit_reason_
             // sched`) maps any non-sentinel term to `Abnormal`.
             HostOp::TerminateLocal { pid, reason } => {
-                let exit_reason = match reason {
-                    None => ExitReason::Normal,
-                    Some(term) => term_to_exit_reason_sched(term.into_term()),
-                };
-                if self.local_pid_key(&pid).is_some() {
-                    self.terminate_process_immediately(&pid, exit_reason);
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    let exit_reason = match reason {
+                        None => ExitReason::Normal,
+                        Some(term) => term_to_exit_reason_sched(term.into_term()),
+                    };
+                    if self.local_pid_key(&pid).is_some() {
+                        self.terminate_process_immediately(&pid, exit_reason);
+                    }
                 }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.kernel.exit_process_owned(&pid, reason);
             }
 
             #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -4997,6 +5011,7 @@ impl Scheduler {
             // unconditionally reclaims the slot. Mirrors `do_exit_2` in
             // `dreamvm-bif-erlang`, including the self-exit `normal_kills`
             // quirk when a native host exits its own backing process.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::Exit {
                 from,
                 to,
@@ -5398,7 +5413,12 @@ impl Scheduler {
         {
             Ok(()) => {}
             Err(sender) => {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
+                #[cfg(feature = "term-heap-kernel-migration")]
+                sender.server_down_owned(OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                    "noproc",
+                )));
             }
         }
     }
@@ -7445,6 +7465,7 @@ impl Scheduler {
     /// routing local pids, registered names, and aliases to their fixed owner.
     /// Remote targets enter the same distribution queue as
     /// a BEAM `!` operation.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn apply_host_send(&mut self, from: DreamPid, dest: SendDest, msg: Term) {
         let target = match dest {
             SendDest::LocalPid(pid) | SendDest::RemotePid(pid) => Term::pid(pid),
@@ -7653,6 +7674,7 @@ impl Scheduler {
     /// distinction OTP makes in `send_exit_signal_bif`: target liveness is not
     /// an acknowledgement, but a runtime with no distribution carrier cannot
     /// accept a remote effect from the Rust API.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn apply_process_exit(
         &mut self,
         from: &DreamPid,
@@ -7728,6 +7750,7 @@ impl Scheduler {
         Ok(ProcessEffectOutcome::Done)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn apply_process_demonitor(&mut self, watcher: &DreamPid, ref_: DreamRef) -> bool {
         let Some(watcher_key) = self.local_pid_key(watcher) else {
             return false;
@@ -7940,6 +7963,42 @@ impl Scheduler {
         let Some(from_key) = self.local_pid_key(from) else {
             return;
         };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let reason = OwnedTerm::portable_atom(Atom::known("noproc"));
+            match self
+                .kernel
+                .publish_selected_cross_sched_exit(&from_key, to, reason, true, false)
+            {
+                crate::process_kernel::SelectedInboundExitPublication::Settled {
+                    incident: None,
+                    ..
+                } => {
+                    self.kernel.with_resident_mut(&from_key, |process| {
+                        process.rare_mut().links.insert(to.clone());
+                    });
+                }
+                crate::process_kernel::SelectedInboundExitPublication::Settled {
+                    incident: Some(incident),
+                    ..
+                }
+                | crate::process_kernel::SelectedInboundExitPublication::Fatal {
+                    incident: Some(incident),
+                    ..
+                } => self.terminate_process_immediately_with_incident(
+                    &from_key,
+                    ExitReason::SystemLimit,
+                    incident,
+                ),
+                crate::process_kernel::SelectedInboundExitPublication::Retry
+                | crate::process_kernel::SelectedInboundExitPublication::Fatal {
+                    incident: None,
+                    ..
+                } => self.terminate_process_immediately(&from_key, ExitReason::SystemLimit),
+            }
+            return;
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if self.kernel.with_resident_mut(&from_key, |process| {
             process.rare_mut().links.insert(to.clone());
             process.push_signal(Signal::Exit {
@@ -8268,7 +8327,20 @@ impl Scheduler {
             }
             return;
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let active = self.apply_process_demonitor(&from, ref_);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let active = match self.kernel.commit_selected_host_demonitor(&from, &ref_) {
+            Ok(active) => active,
+            Err(()) => {
+                if let Some(ack) = ack {
+                    ack.complete(Err(ProcessEffectError::EncodingUnavailable));
+                } else {
+                    self.terminate_process_immediately(&from, ExitReason::SystemLimit);
+                }
+                return;
+            }
+        };
         if let Some(ack) = ack {
             ack.complete(Ok(ProcessEffectOutcome::Demonitored(active)));
         }

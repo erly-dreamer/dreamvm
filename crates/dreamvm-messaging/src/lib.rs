@@ -135,7 +135,7 @@ pub use reply::{ReplyError, ReplyScope, ReplyScopeError, ReplyTo};
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use reply::{
     SelectedNodeMessageSource, SelectedNodeReplyPanic, SelectedNodeReplyPreparation,
-    SelectedNodeReplySource, SelectedReplyFailure,
+    SelectedNodeReplySource, SelectedNodeReplySourceFailure, SelectedReplyFailure,
 };
 pub use request::Request;
 
@@ -178,7 +178,10 @@ pub mod runtime {
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     use super::{ReplyError, ReplyScope, ReplyScopeError, ReplyTo};
     #[cfg(feature = "term-heap-kernel-migration")]
-    use super::{ReplyScope, ReplyTo, SelectedNodeReplySource, SelectedReplyFailure};
+    use super::{
+        ReplyScope, ReplyTo, SelectedNodeReplySource, SelectedNodeReplySourceFailure,
+        SelectedReplyFailure,
+    };
 
     /// Parse an OTP `{FromPid, Tag}` gen_call reply capability.
     #[must_use]
@@ -210,8 +213,18 @@ pub mod runtime {
     pub fn into_unscoped_node_reply_source<T: Encode + Send + 'static>(
         reply_to: ReplyTo,
         value: T,
-    ) -> Result<(ReplyTarget, SelectedNodeReplySource), SelectedReplyFailure<T>> {
+    ) -> Result<(ReplyTarget, SelectedNodeReplySource), SelectedNodeReplySourceFailure<T>> {
         reply_to.into_unscoped_node_reply_source(value)
+    }
+
+    /// Verify one VM scope and retain a Send semantic reply source.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn into_scoped_node_reply_source<T: Encode + Send + 'static>(
+        reply_to: ReplyTo,
+        scope: &ReplyScope,
+        value: T,
+    ) -> Result<(ReplyTarget, SelectedNodeReplySource), SelectedNodeReplySourceFailure<T>> {
+        reply_to.into_scoped_node_reply_source(scope, value)
     }
 
     /// Verify the VM scope and build a typed reply target plus wire message.

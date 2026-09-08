@@ -54,8 +54,14 @@ pub enum ProcessEffectError {
     UnroutableDestination,
     /// The VM stopped before applying the queued effect.
     VmStopped,
-    /// Host-only selected encoding storage could not be prepared before the
-    /// effect entered the scheduler.
+    /// Selected construction or publication failed after an acknowledged
+    /// effect entered its scheduler-owned transaction.
+    ///
+    /// Enqueue-only native sends and replies do not report a later failure
+    /// through this value. Once their source enters the scheduler FIFO, a
+    /// construction or publication failure becomes the source process's
+    /// terminal instead. Acknowledged effects, including direct exit, may
+    /// still return this error before their effect becomes visible.
     #[cfg(feature = "term-heap-kernel-migration")]
     EncodingUnavailable,
     /// The reply capability did not originate in this VM.

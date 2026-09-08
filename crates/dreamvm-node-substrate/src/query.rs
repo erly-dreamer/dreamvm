@@ -23,6 +23,7 @@ use dreamvm_term::OffHeapTerm;
 use dreamvm_term::Pid as DreamPid;
 use erly_symbols::{Atom, NodeName};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::{HostOp, HostOpSender, SendDest};
 
 /// Completion channel for a scheduler-owned query.
@@ -79,10 +80,12 @@ pub struct MemoryQueryAggregation {
 /// an ordinary message to the native `memsup` service; no scheduler waits for
 /// another scheduler or for the hosted callback.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub struct LargestProcessMemoryAggregation {
     state: Mutex<LargestProcessMemoryAggregationState>,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct LargestProcessMemoryAggregationState {
     remaining: usize,
     largest: Option<(DreamPid, usize)>,
@@ -92,6 +95,7 @@ struct LargestProcessMemoryAggregationState {
     completion: Option<HostOpSender>,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl std::fmt::Debug for LargestProcessMemoryAggregation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LargestProcessMemoryAggregation")
@@ -99,6 +103,7 @@ impl std::fmt::Debug for LargestProcessMemoryAggregation {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl LargestProcessMemoryAggregation {
     /// Start an aggregation with one owner-routed lookup per snapshotted pid.
     #[doc(hidden)]
@@ -958,6 +963,7 @@ pub enum SubstrateQuery {
     /// buffers the request while a handoff is in flight. Host code should never
     /// construct it directly.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     LargestProcessMemoryPart {
         /// The snapshotted process to read.
         pid: DreamPid,
@@ -979,8 +985,9 @@ impl SubstrateQuery {
             Self::RustlerNifSend { caller, .. } => Some(caller),
             Self::IsProcessAlive { pid, .. }
             | Self::KillProcess { pid, .. }
-            | Self::ProcessSummary { pid, .. }
-            | Self::LargestProcessMemoryPart { pid, .. } => Some(pid),
+            | Self::ProcessSummary { pid, .. } => Some(pid),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            Self::LargestProcessMemoryPart { pid, .. } => Some(pid),
             Self::CanonicalLocalPid { .. }
             | Self::Whereis { .. }
             | Self::BreakInfo { .. }
@@ -1169,6 +1176,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn largest_process_reduction_waits_for_every_lookup_and_uses_node_order_on_ties() {
         let (tx, rx) = channel();
         let completion =
@@ -1208,6 +1216,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn unavailable_largest_process_lookup_publishes_undefined_after_admitted_queries_finish() {
         let (tx, rx) = channel();
         let completion =

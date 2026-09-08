@@ -125,9 +125,11 @@ use std::sync::{Arc, Mutex};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::etf_to_dream_in_domain;
 use dreamvm_process::{FreshPidReservation, PidDirectory, PidGenerator};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::transfer_off_heap_term_to_vm;
 use dreamvm_term::{
     OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term as DreamTerm, VmIdentityDomain,
-    VmIdentityError, next_ref_counter, ref_counter_words, transfer_off_heap_term_to_vm,
+    VmIdentityError, next_ref_counter, ref_counter_words,
 };
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{
@@ -162,11 +164,13 @@ pub use native_callback::{
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use native_callback::{SelectedNativeApplyFunSource, SelectedNativeApplyFunTarget};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use query::LargestProcessMemoryAggregation;
 pub use query::{
-    BreakInfoEntry, BreakInfoKind, BreakInfoQueryAggregation, LargestProcessMemoryAggregation,
-    MemoryQueryAggregation, ProcessKillEntry, ProcessListQueryAggregation, QueryError, QueryHandle,
-    SubstrateQuery, SystemInfoProcessStats, SystemInfoQueryAggregation, SystemInfoShared,
-    query_break_info, query_kill_process, query_process_killer_list,
+    BreakInfoEntry, BreakInfoKind, BreakInfoQueryAggregation, MemoryQueryAggregation,
+    ProcessKillEntry, ProcessListQueryAggregation, QueryError, QueryHandle, SubstrateQuery,
+    SystemInfoProcessStats, SystemInfoQueryAggregation, SystemInfoShared, query_break_info,
+    query_kill_process, query_process_killer_list,
 };
 
 /// Tag used to forward a distribution node-up event to the native
@@ -226,8 +230,8 @@ pub enum SubstrateError {
 #[cfg(feature = "term-heap-kernel-migration")]
 #[must_use = "a rejected reply value or recipe must be retried or retired"]
 pub enum SelectedSubstrateReplyFailure<T> {
-    /// Reply capability validation or semantic-plan construction failed.
-    Prepare(dreamvm_messaging::SelectedReplyFailure<T>),
+    /// Reply capability scope validation failed before HostOp admission.
+    Prepare(dreamvm_messaging::SelectedNodeReplySourceFailure<T>),
     /// The substrate was not resident-bound or its exact scheduler lane closed.
     Submit {
         /// Exact unconsumed pid or alias target.
@@ -298,9 +302,62 @@ pub struct DreamSubstrateTx {
     query_tx: Option<Sender<SubstrateQuery>>,
 }
 
+#[derive(Clone)]
 enum HostEffectLane {
     Trusted(HostOpSender),
     Resident(ResidentHostEffects),
+}
+
+/// One selected hosted-exit callback reason with its completion terminal.
+///
+/// Taking the reason transfers only the callback's immutable owner. This guard
+/// retains the rootless completion capability, so cancellation or unwinding
+/// after the scheduler acknowledges preparation still releases the parked
+/// owner-exit transaction exactly once.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedHostedExitReady {
+    reason: Option<dreamvm_term::OwnedTerm>,
+    lane: Option<HostEffectLane>,
+    pid: DreamPid,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedHostedExitReady {
+    /// Take the exact callback reason while retaining the completion terminal.
+    #[must_use]
+    pub fn take_reason(&mut self) -> dreamvm_term::OwnedTerm {
+        self.reason
+            .take()
+            .expect("one hosted-exit callback takes its reason once")
+    }
+
+    /// Publish the completion terminal after the callback returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SubstrateError::ChannelClosed`] when the scheduler has
+    /// stopped. The terminal is consumed in either case.
+    pub fn complete(mut self) -> Result<(), SubstrateError> {
+        self.publish_completion()
+    }
+
+    fn publish_completion(&mut self) -> Result<(), SubstrateError> {
+        let Some(lane) = self.lane.take() else {
+            return Ok(());
+        };
+        lane.send(HostOp::CompleteHostedExitOwned {
+            pid: self.pid.clone(),
+        })
+        .map_err(|_| SubstrateError::ChannelClosed)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for SelectedHostedExitReady {
+    fn drop(&mut self) {
+        let _ = self.publish_completion();
+    }
 }
 
 impl HostEffectLane {
@@ -349,6 +406,28 @@ impl HostEffectLane {
                 sender.send_selected_host_source(dest, source)
             }
             Self::Resident(_) => Err(source),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn send_exit_source(
+        &self,
+        subject: DreamPid,
+        to: DreamPid,
+        source: SelectedHostSendSource,
+        ack: Option<ProcessEffectAck>,
+    ) -> Result<(), SelectedHostSendSource> {
+        match self {
+            Self::Trusted(sender) => sender.send_selected_exit_source(subject, to, source, ack),
+            Self::Resident(sender) if sender.pid() == &subject => {
+                sender.send_selected_exit_source(to, source, ack)
+            }
+            Self::Resident(_) => {
+                if let Some(ack) = ack {
+                    ack.complete(Err(ProcessEffectError::ProcessGone));
+                }
+                Err(source)
+            }
         }
     }
 
@@ -828,6 +907,7 @@ impl DreamSubstrateTx {
 
     /// Exit a process with an already encoded DREAM reason.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn exit_term(&mut self, to: Pid, reason: DreamTerm) -> Result<(), SubstrateError> {
         let to = self.import_source_erased_pid(to);
         let reason =
@@ -908,7 +988,7 @@ impl DreamSubstrateTx {
         &mut self,
         pid: Pid,
         reason: T,
-    ) -> Result<dreamvm_term::OwnedTerm, SubstrateError>
+    ) -> Result<SelectedHostedExitReady, SubstrateError>
     where
         T: dreamvm_messaging::runtime::Encode + Send + 'static,
     {
@@ -916,13 +996,17 @@ impl DreamSubstrateTx {
         let source = SelectedHostedExitSource::from_typed(reason);
         let (ack, reply) = SelectedHostedExitAck::channel();
         self.tx
-            .send_hosted_exit_source(pid, source, Some(ack))
+            .send_hosted_exit_source(pid.clone(), source, Some(ack))
             .map_err(|source| {
                 drop(source);
                 SubstrateError::ChannelClosed
             })?;
         match reply.await {
-            Ok(SelectedHostedExitBuildOutcome::Ready(reason)) => Ok(reason),
+            Ok(SelectedHostedExitBuildOutcome::Ready(reason)) => Ok(SelectedHostedExitReady {
+                reason: Some(reason),
+                lane: Some(self.tx.clone()),
+                pid,
+            }),
             Ok(SelectedHostedExitBuildOutcome::Rejected) | Err(_) => {
                 Err(SubstrateError::ChannelClosed)
             }
@@ -1251,13 +1335,28 @@ impl NodeSubstrate for DreamSubstrateTx {
         {
             return Ok(());
         }
-        let reason = self.to_dream(&reason)?;
-        self.push(HostOp::Exit {
-            from: self.send_from(),
-            to: dream_to,
-            reason: OffHeapTerm::detach(&reason),
-            ack: None,
-        })
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let source = SelectedHostSendSource::from_etf(&reason, &self.identity_domain)
+                .map_err(|error| SubstrateError::TermConversion(error.to_string()))?;
+            return self
+                .tx
+                .send_exit_source(self.send_from(), dream_to, source, None)
+                .map_err(|source| {
+                    drop(source);
+                    SubstrateError::ChannelClosed
+                });
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let reason = self.to_dream(&reason)?;
+            self.push(HostOp::Exit {
+                from: self.send_from(),
+                to: dream_to,
+                reason: OffHeapTerm::detach(&reason),
+                ack: None,
+            })
+        }
     }
 
     fn register(&mut self, name: Atom, pid: Pid) -> Result<(), Self::Error> {

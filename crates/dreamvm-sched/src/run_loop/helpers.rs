@@ -149,6 +149,7 @@ pub(super) fn max_heap_size_do_kill(
 /// Delegates to [`ExitReason::from_exit_term`] so the kill/normal-sentinel
 /// mapping lives once, on the type that owns the sentinels (the cross-scheduler
 /// `Exit` reroute derives the same conversion sender-side through it).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(super) fn term_to_exit_reason_sched(reason: Term) -> ExitReason {
     ExitReason::from_exit_term(reason)
 }

@@ -943,10 +943,10 @@ impl BeamSlotDriver<'_> {
             .expect("an active interpreter task has no native execution owner");
         #[cfg(feature = "term-heap-kernel-migration")]
         let stats = {
-            let mut retained_zero_roots = None;
             let commit = active
                 .with_hibernate_root_inventory(task, continuation, plan, |term_lease, inventory| {
-                    heap_scope.collect_with_region_root_inventory(
+                    let mut retained_zero_roots = None;
+                    let commit = heap_scope.collect_with_region_root_inventory(
                         term_lease,
                         dreamvm_term::RegionSetCollectionKind::Hibernate,
                         |admission| {
@@ -959,11 +959,12 @@ impl BeamSlotDriver<'_> {
                                 post_collection,
                             ))
                         },
-                    )
+                    );
+                    drop(retained_zero_roots);
+                    commit
                 })
                 .expect("an active interpreter task has no native execution owner")
                 .expect("the exact hibernate inventory must collect");
-            drop(retained_zero_roots);
             if commit.retirement_incident {
                 panic!("hibernate collection retired a contained destructor panic");
             }
@@ -1635,8 +1636,6 @@ impl Scheduler {
             async_bif_vm_state,
             pending_fiber_bootstraps,
             drive_ledger: _,
-            #[cfg(feature = "term-heap-kernel-migration")]
-                _term_domain_lease: _,
             _identity_runtime_owner: _,
             on_load_terminal_effects: _,
             process_capacity_notifies: _,
@@ -10241,6 +10240,34 @@ mod selected_active_callback_source_tests {
             2,
             "both running introspection completions nominate through the live heap scope"
         );
+    }
+
+    #[test]
+    fn hibernate_collection_retires_zero_roots_inside_the_inventory_scope() {
+        let source = include_str!("mod.rs");
+        let hibernate = function_body(source, "fn hibernate_park(");
+        let inventory = hibernate
+            .find(".with_hibernate_root_inventory(")
+            .expect("hibernate borrows one exact root inventory");
+        let selected = &hibernate[inventory..];
+        let retain = selected
+            .find("let mut retained_zero_roots = None;")
+            .expect("the inventory callback owns zero-root retention");
+        let collect = selected
+            .find("collect_with_region_root_inventory(")
+            .expect("the selected hibernate path collects RegionSet roots");
+        let release = selected
+            .find("drop(retained_zero_roots);")
+            .expect("the inventory callback releases zero-root retention");
+        assert!(retain < collect && collect < release);
+        assert_eq!(selected.matches("drop(retained_zero_roots);").count(), 1);
+
+        let split = function_body(source, "fn split_beam_slot_driver(");
+        assert!(
+            !split.contains("_term_domain_lease"),
+            "the scheduler split cannot name the retired lease field"
+        );
+        assert!(split.contains("_identity_runtime_owner: _"));
     }
 }
 

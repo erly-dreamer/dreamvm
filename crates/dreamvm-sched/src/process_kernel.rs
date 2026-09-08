@@ -18,11 +18,12 @@ use dreamvm_error::MailboxAwait;
 #[cfg(not(feature = "beam"))]
 use dreamvm_fiber::{Desire, TimerDeadline};
 use dreamvm_fiber::{FiberFuture, Resume};
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
+use dreamvm_node_substrate::LargestProcessMemoryAggregation;
 #[cfg(feature = "beam")]
 use dreamvm_node_substrate::{
-    BreakInfoEntry, BreakInfoKind, BreakInfoQueryAggregation, LargestProcessMemoryAggregation,
-    MemoryQueryAggregation, ProcessListQueryAggregation, SystemInfoQueryAggregation,
-    SystemInfoShared,
+    BreakInfoEntry, BreakInfoKind, BreakInfoQueryAggregation, MemoryQueryAggregation,
+    ProcessListQueryAggregation, SystemInfoQueryAggregation, SystemInfoShared,
 };
 use dreamvm_node_substrate::{
     EvalHandle, EvalPending, HostMonitorTarget, HostOp, LiveNodeIdentity, ProcessEffectError,
@@ -31,7 +32,7 @@ use dreamvm_node_substrate::{
 };
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_node_substrate::{
-    OffVmCallSource, SelectedHostSendSource, SelectedOffVmCallSealFailure,
+    OffVmCallSource, ProcessEffectAck, SelectedHostSendSource, SelectedOffVmCallSealFailure,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::MsgToken;
@@ -65,9 +66,10 @@ use dreamvm_process::{
 use dreamvm_process::{MailboxAwaitResolution, MailboxAwaitState};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::{
-    PrevalidatedResidentStagedPublication, ResidentInboxPublicationInstallFailure,
-    ResidentSignalFoldAdmission, ResidentSignalFoldReason, ResidentSignalFoldRequest,
-    ResidentSignalFoldSnapshot, SchedulerResidentInboxPostcommitPublication,
+    OutgoingMonitorTarget, PrevalidatedResidentStagedPublication,
+    ResidentInboxPublicationInstallFailure, ResidentSignalFoldAdmission, ResidentSignalFoldReason,
+    ResidentSignalFoldRequest, ResidentSignalFoldSnapshot,
+    SchedulerResidentInboxPostcommitPublication,
 };
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{ResidentRootlessStagedFrontPreparation, StagedEntry};
@@ -122,6 +124,9 @@ use crate::root_inventory::{RootCountPlan, RootInventory, RootScope};
 #[cfg(feature = "beam")]
 use crate::{LatencyPolicy, Task};
 
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
+type LargestProcessMemoryTag = OffHeapTerm;
+
 /// Capacity and per-pass drain limit for untrusted host ingress.
 ///
 /// Trusted runtime hosts use an unbounded channel because their operation rate
@@ -161,8 +166,20 @@ enum PendingSelectedOffVmCallState {
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 struct PendingSelectedOffVmSend {
     from: DreamPid,
-    dest: SendDest,
+    purpose: PendingSelectedHostPublicationPurpose,
     state: PendingSelectedOffVmSendState,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum PendingSelectedHostPublicationPurpose {
+    Send {
+        dest: SendDest,
+    },
+    Exit {
+        to: DreamPid,
+        generation: DirectoryGeneration,
+        ack: Option<ProcessEffectAck>,
+    },
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -29213,6 +29230,67 @@ impl ProcessKernel {
     /// same FIFO head. Scalar `normal` and `kill` reasons need no root role;
     /// every other reason enters the destination inventory exactly once.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn publish_selected_host_exit(
+        &mut self,
+        target: &DreamPid,
+        from: &DreamPid,
+        reason: OwnedTerm,
+        normal_kills: bool,
+    ) -> SelectedInboundExitPublication {
+        let route = match self.state.prepare_resident_delivery_route(target) {
+            Ok(Some(route)) => route,
+            Ok(None) => {
+                return SelectedInboundExitPublication::Settled {
+                    retirement_incident: false,
+                    incident: None,
+                };
+            }
+            Err(()) => return SelectedInboundExitPublication::Retry,
+        };
+        let role_count = usize::from(!matches!(
+            reason.as_portable_atom().map(|atom| atom.as_str()),
+            Some("normal" | "kill")
+        ));
+        let mut roots = Vec::new();
+        if roots.try_reserve_exact(role_count).is_err() || roots.capacity() < role_count {
+            return SelectedInboundExitPublication::Retry;
+        }
+        let recipe = ResidentOwnedSendPayload::from_owned_message(reason)
+            .into_exit_signal_with_storage(from.clone(), normal_kills, roots);
+        let delivery = match route.prepare_signal_recipe_recover(recipe) {
+            Ok(delivery) => delivery,
+            Err((route, recipe)) => {
+                let incident = retire_selected_send_values((route, recipe));
+                if incident.is_some() {
+                    return SelectedInboundExitPublication::Fatal {
+                        retirement_incident: false,
+                        incident,
+                    };
+                }
+                return SelectedInboundExitPublication::Retry;
+            }
+        };
+        let mut context = ResidentCallbackContext {
+            state: &mut self.state,
+            residents: ResidentAccess::Unleased(&mut self.residents),
+            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        };
+        let incident =
+            dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery).err();
+        SelectedInboundExitPublication::Settled {
+            retirement_incident: false,
+            incident,
+        }
+    }
+
+    /// Publish one heap-independent cross-scheduler exit through the exact
+    /// destination signal recipe authority.
+    ///
+    /// The caller retains the queued source and passes a clone here. Every
+    /// capacity rejection therefore precedes publication and can retry the
+    /// same FIFO head. Scalar `normal` and `kill` reasons need no root role;
+    /// every other reason enters the destination inventory exactly once.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn publish_selected_cross_sched_exit(
         &mut self,
         target: &DreamPid,
@@ -30325,6 +30403,98 @@ impl ProcessKernel {
             Err(()) => return SelectedInboundRelationshipPublication::Retry,
         };
         self.commit_selected_dist_relationship_delivery(delivery)
+    }
+
+    /// Commit one host-requested demonitor through the selected relationship
+    /// authority without exposing either resident endpoint.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn commit_selected_host_demonitor(
+        &mut self,
+        observer: &DreamPid,
+        reference: &DreamRef,
+    ) -> Result<bool, ()> {
+        let target = self
+            .with_resident(observer, |process| {
+                process
+                    .rare_opt()
+                    .and_then(|rare| rare.monitors_out.get(reference).cloned())
+            })
+            .flatten();
+        let Some(target) = target else {
+            return Ok(false);
+        };
+
+        let cleanup_target = match target {
+            OutgoingMonitorTarget::Pid(target)
+                if target.local_parts(self.state.identity_domain()).is_none() =>
+            {
+                let pending = dreamvm_process::PendingDistDemonitor {
+                    watcher: observer.clone(),
+                    target: dreamvm_process::DistMonitorTarget::Pid(target),
+                    ref_: reference.clone(),
+                };
+                let admission = self
+                    .state
+                    .prepare_selected_dist_demonitor(pending)
+                    .map_err(|_| ())?;
+                self.state.commit_selected_dist_demonitor(admission);
+                None
+            }
+            OutgoingMonitorTarget::Name {
+                name,
+                node,
+                resolved_local_pid: _,
+            } if node.atom() != &self.state.local_node() => {
+                let pending = dreamvm_process::PendingDistDemonitor {
+                    watcher: observer.clone(),
+                    target: dreamvm_process::DistMonitorTarget::Name {
+                        node: node.atom().clone(),
+                        name: name.atom().clone(),
+                    },
+                    ref_: reference.clone(),
+                };
+                let admission = self
+                    .state
+                    .prepare_selected_dist_demonitor(pending)
+                    .map_err(|_| ())?;
+                self.state.commit_selected_dist_demonitor(admission);
+                None
+            }
+            OutgoingMonitorTarget::Pid(target) if self.home_is_local(&target) => Some(target),
+            OutgoingMonitorTarget::Pid(target) => {
+                let route = self
+                    .state
+                    .prepare_resident_delivery_route(&target)?
+                    .ok_or(())?;
+                let delivery = route.prepare_process_demonitor(reference.clone())?;
+                let mut context = ResidentCallbackContext {
+                    state: &mut self.state,
+                    residents: ResidentAccess::Unleased(&mut self.residents),
+                    current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                };
+                if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
+                    &mut context,
+                    delivery,
+                ) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                None
+            }
+            OutgoingMonitorTarget::Name { .. } => None,
+        };
+
+        let mut context = ResidentCallbackContext {
+            state: &mut self.state,
+            residents: ResidentAccess::Unleased(&mut self.residents),
+            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        };
+        Ok(ResidentCallbackContext::commit_selected_process_demonitor(
+            &mut context,
+            observer,
+            cleanup_target.as_ref(),
+            reference,
+            false,
+        ))
     }
 
     /// Publish one inbound group-leader update after exact route preparation.
@@ -34374,10 +34544,30 @@ impl ProcessKernel {
                     PendingSelectedOwnerExitDrive::Contained(claim.commit_prepared()),
                 ),
                 ClaimedSelectedOwnerExitAdvance::Deferred => {
+                    let callback_abandoned = self
+                        .host_attachments
+                        .selected_hosted_exit_callback_abandoned(&due_pid);
                     claim.commit_deferred();
                     self.host_attachments
                         .complete_selected_hosted_exit_preparation(&due_pid);
-                    Some(PendingSelectedOwnerExitDrive::Deferred)
+                    if !callback_abandoned {
+                        return Some(PendingSelectedOwnerExitDrive::Deferred);
+                    }
+                    match self
+                        .select_hosted_exit_owned_completion(&due_pid)
+                        .expect("an abandoned hosted-exit callback retains its prepared terminal")
+                    {
+                        ResidentTerminalStart::Prepared(prepared) => {
+                            Some(PendingSelectedOwnerExitDrive::Prepared(prepared))
+                        }
+                        ResidentTerminalStart::Ready(selected) => {
+                            self.finish_selected_resident_terminal(selected);
+                            Some(PendingSelectedOwnerExitDrive::Deferred)
+                        }
+                        ResidentTerminalStart::Deferred | ResidentTerminalStart::Missing => {
+                            Some(PendingSelectedOwnerExitDrive::Deferred)
+                        }
+                    }
                 }
                 ClaimedSelectedOwnerExitAdvance::Rejected(disposition) => {
                     let attempt = match claim
@@ -34667,6 +34857,26 @@ impl ProcessKernel {
                 self.finish_selected_resident_terminal(selected)
             }
             #[cfg(feature = "term-heap-kernel-migration")]
+            ResidentTerminalStart::Prepared(prepared) => {
+                self.finish_prepared_selected_resident_terminal(prepared)
+            }
+            ResidentTerminalStart::Missing | ResidentTerminalStart::Deferred => {}
+        }
+    }
+
+    /// Select one exact canonical owner-exit reason and drive the existing
+    /// retryable resident terminal transaction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn exit_process_owned(&mut self, pid: &DreamPid, reason: Option<OwnedTerm>) {
+        let selected = match reason {
+            None => self.select_resident_exit(pid, ExitReason::Normal),
+            Some(reason) => self.select_owned_replacement_host_exit(pid, reason),
+        }
+        .expect("resident terminal prevalidation must retain exact owned authority");
+        match selected {
+            ResidentTerminalStart::Ready(selected) => {
+                self.finish_selected_resident_terminal(selected)
+            }
             ResidentTerminalStart::Prepared(prepared) => {
                 self.finish_prepared_selected_resident_terminal(prepared)
             }
@@ -35009,11 +35219,11 @@ impl ProcessKernel {
     /// when it differs from the base pid resolver. Exits after the snapshot
     /// contribute `None`, matching OTP's `processes()` followed by
     /// `process_info/2` scan.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn fanout_largest_process_memory(
         &self,
         requester: DreamPid,
-        tag: OffHeapTerm,
+        tag: LargestProcessMemoryTag,
     ) -> bool {
         let Some(router) = &self.query_router else {
             return false;
@@ -35530,7 +35740,44 @@ impl ProcessKernel {
         }
         self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
             from,
-            dest,
+            purpose: PendingSelectedHostPublicationPurpose::Send { dest },
+            state: PendingSelectedOffVmSendState::Semantic(source),
+        });
+    }
+
+    /// Retain one generation-bound direct exit at the HostOp FIFO cutoff.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn accept_selected_host_exit_source(
+        &mut self,
+        from: DreamPid,
+        generation: DirectoryGeneration,
+        to: DreamPid,
+        source: SelectedHostSendSource,
+        ack: Option<ProcessEffectAck>,
+    ) {
+        if self
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&from)
+            != Some(generation)
+            || !self.contains_resident(&from)
+            || self.selected_host_op_cutoff_active()
+        {
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::ProcessGone));
+            }
+            if let Some(incident) = source.retire_with_incident() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return;
+        }
+        self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
+            from,
+            purpose: PendingSelectedHostPublicationPurpose::Exit {
+                to,
+                generation,
+                ack,
+            },
             state: PendingSelectedOffVmSendState::Semantic(source),
         });
     }
@@ -35559,6 +35806,10 @@ impl ProcessKernel {
                     if let Some(incident) = incident {
                         crate::host_attachment::retire_panic_contained(incident);
                     }
+                    Self::complete_selected_host_publication_failure(
+                        pending.purpose,
+                        ProcessEffectError::EncodingUnavailable,
+                    );
                     return true;
                 }
             },
@@ -35597,15 +35848,38 @@ impl ProcessKernel {
                             "selected send owner construction contained a panic"
                         );
                     }
+                    Self::complete_selected_host_publication_failure(
+                        pending.purpose,
+                        ProcessEffectError::EncodingUnavailable,
+                    );
                     return true;
                 }
             },
             PendingSelectedOffVmSendState::Owned(message) => {
-                return self.settle_selected_off_vm_send(pending.from, pending.dest, message);
+                return match pending.purpose {
+                    PendingSelectedHostPublicationPurpose::Send { dest } => {
+                        self.settle_selected_off_vm_send(pending.from, dest, message)
+                    }
+                    PendingSelectedHostPublicationPurpose::Exit {
+                        to,
+                        generation,
+                        ack,
+                    } => self.settle_selected_host_exit(pending.from, generation, to, message, ack),
+                };
             }
         };
         self.pending_selected_off_vm_send = Some(pending);
         true
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn complete_selected_host_publication_failure(
+        purpose: PendingSelectedHostPublicationPurpose,
+        failure: ProcessEffectError,
+    ) {
+        if let PendingSelectedHostPublicationPurpose::Exit { ack: Some(ack), .. } = purpose {
+            ack.complete(Err(failure));
+        }
     }
 
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -35689,7 +35963,9 @@ impl ProcessKernel {
             Err(_) => {
                 self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
                     from,
-                    dest: SendDest::LocalPid(target),
+                    purpose: PendingSelectedHostPublicationPurpose::Send {
+                        dest: SendDest::LocalPid(target),
+                    },
                     state: PendingSelectedOffVmSendState::Owned(message),
                 });
                 true
@@ -35718,9 +35994,128 @@ impl ProcessKernel {
             Err(()) => {
                 self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
                     from,
-                    dest,
+                    purpose: PendingSelectedHostPublicationPurpose::Send { dest },
                     state: PendingSelectedOffVmSendState::Owned(message),
                 });
+            }
+        }
+        true
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn settle_selected_host_exit(
+        &mut self,
+        from: DreamPid,
+        generation: DirectoryGeneration,
+        to: DreamPid,
+        reason: OwnedTerm,
+        ack: Option<ProcessEffectAck>,
+    ) -> bool {
+        if self
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&from)
+            != Some(generation)
+            || !self.contains_resident(&from)
+        {
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::ProcessGone));
+            }
+            return true;
+        }
+        if to.local_parts(self.state().identity_domain()).is_none() {
+            if !self.state().has_distribution_identity() {
+                if let Some(ack) = ack {
+                    ack.complete(Err(ProcessEffectError::RemoteUnsupported));
+                }
+                return true;
+            }
+            let target_node = match erly_symbols::NodeName::parse(to.node_atom().as_str()) {
+                Ok(node) => node,
+                Err(_) => {
+                    if let Some(ack) = ack {
+                        ack.complete(Err(ProcessEffectError::RemoteUnsupported));
+                    }
+                    return true;
+                }
+            };
+            let admission = match self.state_mut().prepare_owned_dist_exit(
+                target_node,
+                from.clone(),
+                dreamvm_process::DistExitTarget::Pid(to.clone()),
+                false,
+            ) {
+                Ok(admission) => admission,
+                Err(()) => {
+                    self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
+                        from,
+                        purpose: PendingSelectedHostPublicationPurpose::Exit {
+                            to,
+                            generation,
+                            ack,
+                        },
+                        state: PendingSelectedOffVmSendState::Owned(reason),
+                    });
+                    return true;
+                }
+            };
+            self.state_mut().commit_owned_dist_exit(
+                admission,
+                ResidentOwnedSendPayload::from_owned_message(reason),
+            );
+            if let Some(ack) = ack {
+                ack.complete(Ok(ProcessEffectOutcome::ExitAccepted { self_reason: None }));
+            }
+            return true;
+        }
+
+        let fatal_self_exit = to == from
+            && self
+                .with_resident(&to, |process| {
+                    !process.flags.trap_exit
+                        || reason
+                            .as_portable_atom()
+                            .is_some_and(|atom| atom.as_str() == "kill")
+                })
+                .unwrap_or(false);
+        match self.publish_selected_host_exit(&to, &from, reason.clone(), to == from) {
+            SelectedInboundExitPublication::Retry => {
+                self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
+                    from,
+                    purpose: PendingSelectedHostPublicationPurpose::Exit {
+                        to,
+                        generation,
+                        ack,
+                    },
+                    state: PendingSelectedOffVmSendState::Owned(reason),
+                });
+            }
+            SelectedInboundExitPublication::Settled {
+                retirement_incident: false,
+                incident: None,
+            } => {
+                if let Some(ack) = ack {
+                    let self_reason = fatal_self_exit.then(|| {
+                        if reason
+                            .as_portable_atom()
+                            .is_some_and(|atom| atom.as_str() == "kill")
+                        {
+                            OwnedTerm::portable_atom(erly_symbols::Atom::known("killed"))
+                        } else {
+                            reason
+                        }
+                    });
+                    ack.complete(Ok(ProcessEffectOutcome::ExitAccepted { self_reason }));
+                }
+            }
+            SelectedInboundExitPublication::Settled { incident, .. }
+            | SelectedInboundExitPublication::Fatal { incident, .. } => {
+                if let Some(incident) = incident {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                if let Some(ack) = ack {
+                    ack.complete(Err(ProcessEffectError::EncodingUnavailable));
+                }
             }
         }
         true
@@ -36976,6 +37371,14 @@ impl ProcessKernel {
         }
 
         let (state, ack) = pending.into_parts();
+        if !matches!(state, PendingSelectedHostedExitState::Waiting)
+            && ack
+                .as_ref()
+                .is_some_and(dreamvm_node_substrate::SelectedHostedExitAck::is_closed)
+        {
+            drop(state);
+            return RustHostSelectedExitDrive::Retired;
+        }
         let next = match state {
             PendingSelectedHostedExitState::Source(source) => match source {
                 source @ (dreamvm_node_substrate::SelectedHostedExitSource::Etf(_)
@@ -37015,7 +37418,7 @@ impl ProcessKernel {
                                 crate::host_attachment::retire_panic_contained(incident);
                             }
                             if let Some(ack) = &ack {
-                                ack.complete(
+                                let _ = ack.complete(
                                     dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Rejected,
                                 );
                             }
@@ -37055,7 +37458,7 @@ impl ProcessKernel {
                     },
                     RustHostExitSourceBuildPass::Fatal => {
                         if let Some(ack) = &ack {
-                            ack.complete(
+                            let _ = ack.complete(
                                 dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Rejected,
                             );
                         }
@@ -37081,7 +37484,7 @@ impl ProcessKernel {
                 return match selected {
                     Ok(ResidentTerminalStart::Missing) | Err(_) => {
                         if let Some(ack) = &ack {
-                            ack.complete(
+                            let _ = ack.complete(
                                 dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Rejected,
                             );
                         }
@@ -37095,7 +37498,7 @@ impl ProcessKernel {
                         | ResidentTerminalStart::Prepared(_),
                     ) => {
                         if let (Some(ack), Some(callback_reason)) = (&ack, callback_reason) {
-                            ack.complete(
+                            let _ = ack.complete(
                                 dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Ready(
                                     callback_reason,
                                 ),
@@ -37673,6 +38076,20 @@ impl ProcessKernel {
                         );
                         return;
                     }
+                    dreamvm_node_substrate::ResidentHostOp::ExitSource { to, source, ack } => {
+                        #[cfg(feature = "beam")]
+                        self.accept_selected_host_exit_source(subject, generation, to, source, ack);
+                        #[cfg(not(feature = "beam"))]
+                        {
+                            if let Some(ack) = ack {
+                                ack.complete(Err(ProcessEffectError::ProcessGone));
+                            }
+                            if let Some(incident) = source.retire_with_incident() {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                        }
+                        return;
+                    }
                     op => op,
                 };
                 if self
@@ -37698,6 +38115,7 @@ impl ProcessKernel {
             HostOp::Reply { from, to, msg } => {
                 self.send(from, SendDest::LocalPid(to), msg.into_term())
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::Send { from, dest, msg } => self.send(from, dest, msg.into_term()),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::OffVmSend { from, dest, msg } => self.off_vm_send(from, dest, msg.into_term()),
@@ -37711,6 +38129,7 @@ impl ProcessKernel {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::LargestProcessMemory { requester, tag } => {
                 let message = self.largest_local_process_memory_message(tag.into_term());
                 self.send(requester.clone(), SendDest::LocalPid(requester), message);
@@ -37727,10 +38146,15 @@ impl ProcessKernel {
                 if pid.local_parts(self.state().identity_domain()).is_none() {
                     return;
                 }
-                let reason = reason.map_or(ExitReason::Normal, |term| {
-                    ExitReason::from_exit_term(term.into_term())
-                });
-                self.exit_process(&pid, reason);
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    let reason = reason.map_or(ExitReason::Normal, |term| {
+                        ExitReason::from_exit_term(term.into_term())
+                    });
+                    self.exit_process(&pid, reason);
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.exit_process_owned(&pid, reason);
             }
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::BeginHostedExit { pid, reason } => {
@@ -38065,6 +38489,7 @@ impl ProcessKernel {
             HostOp::TrapSignal { ack, .. } => {
                 ack.complete(Err(ProcessEffectError::SignalUnsupported));
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::Exit {
                 from,
                 to,
@@ -38550,6 +38975,7 @@ impl ProcessKernel {
                 SubstrateQuery::MemoryPart { aggregation } => {
                     aggregation.contribute(self.resident_memory_stats());
                 }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 SubstrateQuery::LargestProcessMemoryPart { pid, aggregation } => {
                     let Some(pid_key) = self.local_pid_key(&pid) else {
                         aggregation.unavailable();
@@ -45251,6 +45677,69 @@ mod tests {
         kernel.finish_prepared_selected_resident_terminal(prepared);
         assert!(!kernel.contains_resident(&pid));
         assert_eq!(kernel.pending_owner_exit_retry_len(), 0);
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn selected_self_exit_ack_reports_only_fatal_canonical_reasons() {
+        fn settle(reason: OwnedTerm, trap_exit: bool) -> Option<OwnedTerm> {
+            let mut kernel = claimed_kernel();
+            let pid = kernel.spawn_resident(SpawnOpts::default());
+            kernel
+                .with_resident_mut(&pid, |process| process.flags.trap_exit = trap_exit)
+                .expect("the selected self-exit target remains resident");
+            let generation = kernel
+                .state()
+                .pid_directory_handle()
+                .directory_generation(&pid)
+                .expect("the selected self-exit source has one generation");
+            let (ack, reply) = ProcessEffectAck::channel();
+
+            assert!(kernel.settle_selected_host_exit(
+                pid.clone(),
+                generation,
+                pid,
+                reason,
+                Some(ack),
+            ));
+            match reply
+                .blocking_recv()
+                .expect("the self-exit acknowledgement is delivered")
+                .expect("the self-exit publication succeeds")
+            {
+                ProcessEffectOutcome::ExitAccepted { self_reason } => self_reason,
+                other => panic!("expected an exit acknowledgement, got {other:?}"),
+            }
+        }
+
+        let killed = settle(
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("kill")),
+            true,
+        )
+        .expect("kill is fatal even while trapping exits");
+        assert_eq!(
+            killed.as_portable_atom().map(erly_symbols::Atom::as_str),
+            Some("killed")
+        );
+
+        let normal = settle(
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
+            false,
+        )
+        .expect("a non-trapping self normal is terminal");
+        assert_eq!(
+            normal.as_portable_atom().map(erly_symbols::Atom::as_str),
+            Some("normal")
+        );
+
+        assert!(
+            settle(
+                OwnedTerm::portable_atom(erly_symbols::Atom::known("shutdown")),
+                true,
+            )
+            .is_none(),
+            "a trapped self abnormal exit is delivered without unwinding its host"
+        );
     }
 
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]

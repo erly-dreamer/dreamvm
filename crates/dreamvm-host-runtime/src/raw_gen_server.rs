@@ -398,7 +398,7 @@ impl<'a> Context<'a> {
     /// If the VM's process snapshot is empty, the second element is
     /// `undefined`. The scan never blocks the callback waiting for scheduler
     /// owners. This narrow effect is private to DREAM's monitoring service.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn request_largest_process_memory(
         &mut self,
         tag: EtfTerm,

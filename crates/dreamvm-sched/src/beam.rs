@@ -2078,27 +2078,51 @@ impl Scheduler {
             return;
         }
 
-        let message = || {
-            Term::tuple(vec![
-                Term::atom(erly_symbols::Atom::from_utf8(b"init").expect("init atom is ascii")),
-                Term::atom(
-                    erly_symbols::Atom::from_utf8(b"started").expect("started atom is ascii"),
-                ),
-            ])
-        };
-        self.kernel.with_resident_ops(|residents| {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let sender = self.host_op_sender();
             for pid in subscribers {
-                let Some(local_pid) = residents.resident_pid(&pid) else {
-                    continue;
-                };
-                let target = Term::pid(local_pid);
-                if let Err(error) = residents.deliver_send(&pid, &target, &message(), true) {
-                    tracing::warn!(
-                        "failed to deliver {{init, started}} to a parked shell: {error:?}"
-                    );
+                let source = dreamvm_node_substrate::SelectedHostSendSource::from_typed((
+                    erly_symbols::Atom::known("init"),
+                    erly_symbols::Atom::known("started"),
+                ));
+                if sender
+                    .send_selected_host_source(
+                        pid.clone(),
+                        dreamvm_node_substrate::SendDest::LocalPid(pid),
+                        source,
+                    )
+                    .is_err()
+                {
+                    tracing::warn!("failed to queue {{init, started}} for a parked shell");
                 }
             }
-        });
+        }
+
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let message = || {
+                Term::tuple(vec![
+                    Term::atom(erly_symbols::Atom::from_utf8(b"init").expect("init atom is ascii")),
+                    Term::atom(
+                        erly_symbols::Atom::from_utf8(b"started").expect("started atom is ascii"),
+                    ),
+                ])
+            };
+            self.kernel.with_resident_ops(|residents| {
+                for pid in subscribers {
+                    let Some(local_pid) = residents.resident_pid(&pid) else {
+                        continue;
+                    };
+                    let target = Term::pid(local_pid);
+                    if let Err(error) = residents.deliver_send(&pid, &target, &message(), true) {
+                        tracing::warn!(
+                            "failed to deliver {{init, started}} to a parked shell: {error:?}"
+                        );
+                    }
+                }
+            });
+        }
     }
 
     /// BEAM-visible scalar settings owned by this VM.

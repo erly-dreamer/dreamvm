@@ -36,10 +36,13 @@ const SELECTED_HOST_SEND_MAX_SCALAR_BYTES: usize = 32 * 1024 * 1024;
 
 /// Send-safe semantic source for one resident native-host message.
 ///
-/// The source owns canonical identities and scalar bytes only. It crosses the
-/// HostOp channel without a term word, heap owner, or lexical plan. The
-/// scheduler prepares that plan after the exact sender generation and
-/// destination authority have both been retained.
+/// The source owns one arbitrary thread-safe typed encoder, including its
+/// destructors and owned-term roles. It crosses the HostOp channel without a
+/// resident word, heap borrow, or [`PreparedTermBuildPlan`]. The scheduler
+/// prepares the lexical plan only after retaining the exact sender generation
+/// and destination authority. Borrowed payloads, `Rc` values, and encoders
+/// tied to thread-local state are deliberately excluded by the source's
+/// `Send + 'static` boundary.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "a selected host send source must be prepared or retired"]
@@ -507,6 +510,80 @@ impl HostOpSender {
         })
     }
 
+    /// Queue one move-only semantic reply for the subject's exact current
+    /// resident generation, returning both target and source on rejection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn send_selected_reply_source(
+        &self,
+        subject: Pid,
+        target: ReplyTarget,
+        source: SelectedNodeReplySource,
+    ) -> Result<(), (ReplyTarget, SelectedNodeReplySource)> {
+        let Some(directory) = self.pid_directory_handle() else {
+            return Err((target, source));
+        };
+        let Some(generation) = directory.directory_generation(&subject) else {
+            return Err((target, source));
+        };
+        let wrapped = HostOp::Resident {
+            subject,
+            generation,
+            op: ResidentHostOp::ReplySource { target, source },
+        };
+        self.send_recover(wrapped).map_err(|rejected| {
+            let HostOp::Resident {
+                op: ResidentHostOp::ReplySource { target, source },
+                ..
+            } = rejected
+            else {
+                unreachable!("the selected host reply lane returns its exact source")
+            };
+            (target, source)
+        })
+    }
+
+    /// Queue one move-only direct-exit reason for the subject's exact current
+    /// resident generation, returning the source unchanged on rejection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn send_selected_exit_source(
+        &self,
+        subject: Pid,
+        to: Pid,
+        source: SelectedHostSendSource,
+        ack: Option<ProcessEffectAck>,
+    ) -> Result<(), SelectedHostSendSource> {
+        let Some(directory) = self.pid_directory_handle() else {
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::ProcessGone));
+            }
+            return Err(source);
+        };
+        let Some(generation) = directory.directory_generation(&subject) else {
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::ProcessGone));
+            }
+            return Err(source);
+        };
+        let wrapped = HostOp::Resident {
+            subject,
+            generation,
+            op: ResidentHostOp::ExitSource { to, source, ack },
+        };
+        self.send_recover(wrapped).map_err(|rejected| {
+            let HostOp::Resident {
+                op: ResidentHostOp::ExitSource { source, ack, .. },
+                ..
+            } = rejected
+            else {
+                unreachable!("the selected host exit lane returns its exact source")
+            };
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::VmStopped));
+            }
+            source
+        })
+    }
+
     /// Queue one move-only hosted-exit source for the subject's exact current
     /// resident generation.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -777,13 +854,22 @@ impl PartialEq for QuiescenceAck {
 impl Eq for QuiescenceAck {}
 
 /// Result of handling a process-owned effect on the scheduler thread.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(PartialEq, Eq))]
 pub enum ProcessEffectOutcome {
     /// The effect completed without a return value.
     ///
     /// For deferred monitor and timer creation, this acknowledges preparation;
     /// the process home still has to queue the matching commit.
     Done,
+    /// A selected direct exit was published. A self-directed exit returns the
+    /// exact canonical reason so the native process home can preserve its
+    /// fatal self-exit unwind without retaining a raw term word.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ExitAccepted {
+        /// Exact reason for a self-directed exit, absent for every other target.
+        self_reason: Option<OwnedTerm>,
+    },
     /// A deferred link validated; `commit` is false when the link already
     /// existed and must be left untouched.
     LinkPrepared {
@@ -892,9 +978,14 @@ type SelectedHostedExitSender = tokio::sync::oneshot::Sender<SelectedHostedExitB
 /// One-shot acknowledgement for selected semantic hosted-exit construction.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub struct SelectedHostedExitAck(
-    std::sync::Arc<std::sync::Mutex<Option<SelectedHostedExitSender>>>,
-);
+pub struct SelectedHostedExitAck(std::sync::Arc<std::sync::Mutex<SelectedHostedExitAckState>>);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedHostedExitAckState {
+    Pending(SelectedHostedExitSender),
+    Delivered,
+    Abandoned,
+}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedHostedExitAck {
@@ -904,20 +995,51 @@ impl SelectedHostedExitAck {
     ) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         (
-            Self(std::sync::Arc::new(std::sync::Mutex::new(Some(tx)))),
+            Self(std::sync::Arc::new(std::sync::Mutex::new(
+                SelectedHostedExitAckState::Pending(tx),
+            ))),
             rx,
         )
     }
 
-    /// Complete the semantic build. Repeated completion is a no-op.
-    pub fn complete(&self, outcome: SelectedHostedExitBuildOutcome) {
-        if let Some(tx) = self
+    /// Complete the semantic build.
+    ///
+    /// Returns `true` only when the waiting host callback accepted the
+    /// outcome. A closed receiver is observable so the scheduler can consume
+    /// or cancel the already-selected owner-exit transaction instead of
+    /// leaving its resident holder parked indefinitely.
+    pub fn complete(&self, outcome: SelectedHostedExitBuildOutcome) -> bool {
+        let mut state = self
             .0
             .lock()
-            .expect("selected hosted-exit acknowledgement mutex poisoned")
-            .take()
-        {
-            let _ = tx.send(outcome);
+            .expect("selected hosted-exit acknowledgement mutex poisoned");
+        let SelectedHostedExitAckState::Pending(_) = &*state else {
+            return false;
+        };
+        let SelectedHostedExitAckState::Pending(tx) =
+            std::mem::replace(&mut *state, SelectedHostedExitAckState::Abandoned)
+        else {
+            unreachable!("the selected hosted-exit acknowledgement was pending")
+        };
+        if tx.send(outcome).is_ok() {
+            *state = SelectedHostedExitAckState::Delivered;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether the host callback abandoned its one-shot result.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        let state = self
+            .0
+            .lock()
+            .expect("selected hosted-exit acknowledgement mutex poisoned");
+        match &*state {
+            SelectedHostedExitAckState::Pending(tx) => tx.is_closed(),
+            SelectedHostedExitAckState::Delivered => false,
+            SelectedHostedExitAckState::Abandoned => true,
         }
     }
 }
@@ -1095,6 +1217,7 @@ pub enum HostOp {
     /// protocol. DREAM mints the `HostOp` next to the host, where its own pid is
     /// known. The scheduler also uses `from` for sender-side tracing and
     /// sequential-trace token propagation on local sends.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     Send {
         /// The host's own pid, used as the dist `From` on the remote send arms.
         from: Pid,
@@ -1142,6 +1265,7 @@ pub enum HostOp {
     /// asynchronous owner query per pid before reducing the results. A hosted
     /// callback queues the request and handles the result as an ordinary
     /// mailbox message; no scheduler thread waits for another.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     LargestProcessMemory {
         /// The hosted process that receives the result.
         requester: Pid,
@@ -1185,7 +1309,11 @@ pub enum HostOp {
         pid: Pid,
         /// The exit reason: `None` for a `Normal` teardown, `Some(term)` for an
         /// abnormal exit carrying `term`.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         reason: Option<OffHeapTerm>,
+        /// Exact canonical selected reason, or `None` for normal teardown.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        reason: Option<OwnedTerm>,
     },
 
     /// Start an orderly exit initiated by the hosted service itself.
@@ -1364,6 +1492,7 @@ pub enum HostOp {
     /// Distinct from [`HostOp::TerminateLocal`]: this *sends* a signal (which a
     /// trap_exit process may catch); it does not unconditionally reclaim a
     /// slot.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     Exit {
         /// The process sending the exit signal.
         from: Pid,
@@ -1733,6 +1862,17 @@ pub enum ResidentHostOp {
         /// Move-only source whose lexical plan is prepared on the scheduler.
         source: SelectedHostSendSource,
     },
+    /// Deliver one bounded semantic exit reason from this exact resident.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    ExitSource {
+        /// Target process receiving the direct exit signal.
+        to: Pid,
+        /// Move-only reason source prepared by the scheduler.
+        source: SelectedHostSendSource,
+        /// Optional result acknowledgement.
+        ack: Option<ProcessEffectAck>,
+    },
     /// Reply from the resident to one caller.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     Reply {
@@ -1742,6 +1882,7 @@ pub enum ResidentHostOp {
         msg: OffHeapTerm,
     },
     /// Send one detached message from the resident.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     Send {
         /// Message destination.
         dest: SendDest,
@@ -1749,6 +1890,7 @@ pub enum ResidentHostOp {
         msg: OffHeapTerm,
     },
     /// Ask for the largest live process and route the result to the resident.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     LargestProcessMemory {
         /// Caller-provided response tag.
         tag: OffHeapTerm,
@@ -1756,7 +1898,11 @@ pub enum ResidentHostOp {
     /// Terminate this exact resident.
     TerminateSelf {
         /// Optional abnormal reason.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         reason: Option<OffHeapTerm>,
+        /// Exact canonical selected reason.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        reason: Option<OwnedTerm>,
     },
     /// Begin this resident's orderly hosted exit.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -1851,6 +1997,7 @@ pub enum ResidentHostOp {
         ack: ProcessEffectAck,
     },
     /// Send an exit signal from this resident.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     Exit {
         /// Target PID.
         to: Pid,
@@ -1947,13 +2094,19 @@ impl ResidentHostOp {
             Self::SendSource { .. } => {
                 panic!("a selected host send source must enter its RustHost send terminal")
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ExitSource { .. } => {
+                panic!("a selected host exit source must enter its resident signal terminal")
+            }
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::Reply { to, msg } => HostOp::Reply { from: pid, to, msg },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::Send { dest, msg } => HostOp::Send {
                 from: pid,
                 dest,
                 msg,
             },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::LargestProcessMemory { tag } => HostOp::LargestProcessMemory {
                 requester: pid,
                 tag,
@@ -2011,6 +2164,7 @@ impl ResidentHostOp {
                 signal,
                 ack,
             },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::Exit { to, reason, ack } => HostOp::Exit {
                 from: pid,
                 to,
@@ -2082,11 +2236,12 @@ impl ResidentHostOp {
             Self::ReplySource { source, .. } => retire_selected_node_reply_source(source),
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::SendSource { .. } => {}
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ExitSource { ack: Some(ack), .. } => reject(ack),
             Self::Monitor { ack: Some(ack), .. }
             | Self::Demonitor { ack: Some(ack), .. }
             | Self::Link { ack: Some(ack), .. }
             | Self::Unlink { ack: Some(ack), .. }
-            | Self::Exit { ack: Some(ack), .. }
             | Self::ArmNativeTimer { ack: Some(ack), .. }
             | Self::CancelNativeTimer { ack: Some(ack), .. } => reject(ack),
             Self::MonitorNodes { ack }
@@ -2095,9 +2250,7 @@ impl ResidentHostOp {
             Self::ArmSubstrateTimer { ack, .. } | Self::CancelSubstrateTimer { ack, .. } => {
                 ack.complete(SubstrateTimerOutcome::Rejected);
             }
-            Self::Send { .. }
-            | Self::LargestProcessMemory { .. }
-            | Self::TerminateSelf { .. }
+            Self::TerminateSelf { .. }
             | Self::SupervisedHostTaskStopped { .. }
             | Self::Monitor { ack: None, .. }
             | Self::CommitMonitor { .. }
@@ -2105,16 +2258,19 @@ impl ResidentHostOp {
             | Self::Link { ack: None, .. }
             | Self::CommitLink { .. }
             | Self::Unlink { ack: None, .. }
-            | Self::Exit { ack: None, .. }
             | Self::ApplyMfa { .. }
             | Self::ArmNativeTimer { ack: None, .. }
             | Self::CommitNativeTimer { .. }
             | Self::CancelNativeTimer { ack: None, .. } => {}
             #[cfg(not(feature = "term-heap-kernel-migration"))]
-            Self::Reply { .. } | Self::BeginHostedExit { .. } | Self::CompleteHostedExit { .. } => {
-            }
+            Self::Reply { .. }
+            | Self::Send { .. }
+            | Self::LargestProcessMemory { .. }
+            | Self::Exit { .. }
+            | Self::BeginHostedExit { .. }
+            | Self::CompleteHostedExit { .. } => {}
             #[cfg(feature = "term-heap-kernel-migration")]
-            Self::CompleteHostedExitOwned => {}
+            Self::CompleteHostedExitOwned | Self::ExitSource { ack: None, .. } => {}
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::BeginHostedExitSource { ack, .. } => {
                 if let Some(ack) = ack {
@@ -2265,6 +2421,41 @@ impl ResidentHostEffects {
             })
     }
 
+    /// Queue one selected direct-exit reason, returning its exact source on
+    /// stale generation or closed scheduler ingress.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn send_selected_exit_source(
+        &self,
+        to: Pid,
+        source: SelectedHostSendSource,
+        ack: Option<ProcessEffectAck>,
+    ) -> Result<(), SelectedHostSendSource> {
+        if self.directory.directory_generation(&self.pid) != Some(self.generation) {
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::ProcessGone));
+            }
+            return Err(source);
+        }
+        let wrapped = HostOp::Resident {
+            subject: self.pid.clone(),
+            generation: self.generation,
+            op: ResidentHostOp::ExitSource { to, source, ack },
+        };
+        self.sender.send_recover(wrapped).map_err(|rejected| {
+            let HostOp::Resident {
+                op: ResidentHostOp::ExitSource { source, ack, .. },
+                ..
+            } = rejected
+            else {
+                unreachable!("the selected resident exit lane returns its exact source")
+            };
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::VmStopped));
+            }
+            source
+        })
+    }
+
     /// Queue one selected hosted-exit source, returning it on rejection.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn send_selected_hosted_exit_source(
@@ -2291,9 +2482,11 @@ impl ResidentHostEffects {
             HostOp::Reply { from, to, msg } if &from == resident => {
                 ResidentHostOp::Reply { to, msg }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::Send { from, dest, msg } if &from == resident => {
                 ResidentHostOp::Send { dest, msg }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::LargestProcessMemory { requester, tag } if &requester == resident => {
                 ResidentHostOp::LargestProcessMemory { tag }
             }
@@ -2357,6 +2550,7 @@ impl ResidentHostEffects {
                 signal,
                 ack,
             } if &subscriber == resident => ResidentHostOp::TrapSignal { signal, ack },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::Exit {
                 from,
                 to,
@@ -2456,7 +2650,28 @@ pub enum SpawnReplyResponse {
 #[cfg(test)]
 mod tests {
     use super::{ProcessEffectAck, ProcessEffectOutcome, QuiescenceAck, QuiescenceWaitOutcome};
+    #[cfg(feature = "term-heap-kernel-migration")]
+    use super::{SelectedHostedExitAck, SelectedHostedExitBuildOutcome};
     use std::time::Duration;
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_hosted_exit_ack_distinguishes_delivery_from_abandonment() {
+        let (delivered, receiver) = SelectedHostedExitAck::channel();
+        assert!(!delivered.is_closed());
+        assert!(delivered.complete(SelectedHostedExitBuildOutcome::Rejected));
+        assert!(!delivered.is_closed());
+        assert!(matches!(
+            receiver.blocking_recv(),
+            Ok(SelectedHostedExitBuildOutcome::Rejected)
+        ));
+
+        let (abandoned, receiver) = SelectedHostedExitAck::channel();
+        drop(receiver);
+        assert!(abandoned.is_closed());
+        assert!(!abandoned.complete(SelectedHostedExitBuildOutcome::Rejected));
+        assert!(abandoned.is_closed());
+    }
 
     #[test]
     fn quiescence_wait_reports_a_dropped_scheduler_marker() {

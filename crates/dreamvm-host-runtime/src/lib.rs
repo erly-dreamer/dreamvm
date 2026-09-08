@@ -221,6 +221,30 @@ pub(crate) enum RuntimeHostEffects {
     Resident(dreamvm_node_substrate::ResidentHostEffects),
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retire_selected_host_send_source(source: dreamvm_node_substrate::SelectedHostSendSource) {
+    let Some(incident) = source.retire_with_incident() else {
+        return;
+    };
+    if let Err(replacement) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+    {
+        std::mem::forget(replacement);
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retire_selected_node_reply_source(source: dreamvm_messaging::SelectedNodeReplySource) {
+    let Some(incident) = source.retire_with_incident() else {
+        return;
+    };
+    if let Err(replacement) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+    {
+        std::mem::forget(replacement);
+    }
+}
+
 impl RuntimeHostEffects {
     pub(crate) fn trusted(sender: dreamvm_node_substrate::HostOpSender) -> Self {
         Self::Trusted(sender)
@@ -312,9 +336,11 @@ impl RuntimeHostEffects {
             HostOp::Reply { from, to, msg } if &from == resident => {
                 ResidentHostOp::Reply { to, msg }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::Send { from, dest, msg } if &from == resident => {
                 ResidentHostOp::Send { dest, msg }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::LargestProcessMemory { requester, tag } if &requester == resident => {
                 ResidentHostOp::LargestProcessMemory { tag }
             }
@@ -374,6 +400,7 @@ impl RuntimeHostEffects {
                 signal,
                 ack,
             } if &subscriber == resident => ResidentHostOp::TrapSignal { signal, ack },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::Exit {
                 from,
                 to,
@@ -449,6 +476,60 @@ impl RuntimeHostEffects {
                 effects.send_selected_host_source(dest, source)
             }
             Self::Resident(_) => Err(source),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn send_selected_reply_source(
+        &self,
+        subject: dreamvm_term::Pid,
+        target: dreamvm_messaging::runtime::ReplyTarget,
+        source: dreamvm_messaging::SelectedNodeReplySource,
+    ) -> Result<
+        (),
+        (
+            dreamvm_messaging::runtime::ReplyTarget,
+            dreamvm_messaging::SelectedNodeReplySource,
+        ),
+    > {
+        match self {
+            Self::Trusted(sender) => sender.send_selected_reply_source(subject, target, source),
+            Self::Resident(effects) if effects.pid() == &subject => effects
+                .send_recover(dreamvm_node_substrate::ResidentHostOp::ReplySource {
+                    target,
+                    source,
+                })
+                .map_err(|rejected| {
+                    let dreamvm_node_substrate::ResidentHostOp::ReplySource { target, source } =
+                        rejected
+                    else {
+                        unreachable!("the selected resident reply lane returns its exact source")
+                    };
+                    (target, source)
+                }),
+            Self::Resident(_) => Err((target, source)),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn send_selected_exit_source(
+        &self,
+        subject: dreamvm_term::Pid,
+        to: dreamvm_term::Pid,
+        source: dreamvm_node_substrate::SelectedHostSendSource,
+        ack: Option<dreamvm_node_substrate::ProcessEffectAck>,
+    ) -> Result<(), dreamvm_node_substrate::SelectedHostSendSource> {
+        match self {
+            Self::Trusted(sender) => sender.send_selected_exit_source(subject, to, source, ack),
+            Self::Resident(effects) if effects.pid() == &subject => {
+                effects.send_selected_exit_source(to, source, ack)
+            }
+            Self::Resident(_) => {
+                if let Some(ack) = ack {
+                    ack.complete(Err(dreamvm_node_substrate::ProcessEffectError::ProcessGone));
+                }
+                Err(source)
+            }
         }
     }
 }

@@ -1257,6 +1257,7 @@ impl TreeExitMode {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn final_reason(self) -> DreamTerm {
         match self {
             Self::Shutdown => exit_atom("shutdown"),
@@ -1272,12 +1273,20 @@ impl TreeExitMode {
 /// direct `exit(Pid, kill)` result after the bridge has recursively released
 /// the non-linked Rust subtree.
 fn stop_supervisor(host_op_tx: &RuntimeHostEffects, supervisor_pid: &DreamPid, mode: TreeExitMode) {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let reason = dreamvm_term::OffHeapTerm::detach(&mode.final_reason());
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let reason = OwnedTerm::portable_atom(match mode {
+        TreeExitMode::Shutdown => Atom::known("shutdown"),
+        TreeExitMode::Killed => Atom::known("killed"),
+    });
     let _ = host_op_tx.send(HostOp::TerminateLocal {
         pid: supervisor_pid.clone(),
-        reason: Some(dreamvm_term::OffHeapTerm::detach(&mode.final_reason())),
+        reason: Some(reason),
     });
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn exit_atom(name: &'static str) -> DreamTerm {
     DreamTerm::atom_indexed(dreamvm_term::AtomIndex::pack(Atom::known(name), 0, 0))
 }
@@ -1498,9 +1507,13 @@ async fn drive(
         let error = SupervisorStartError::Process {
             source: map_spawn_error(Box::new(error)),
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let cleanup = runtime_authority.fail_initialization_claim(
             dreamvm_process::ExitReason::Abnormal(exit_atom("shutdown")),
         );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let cleanup = runtime_authority
+            .fail_initialization_claim(OwnedTerm::portable_atom(Atom::known("shutdown")));
         if let Some(cleanup) = cleanup {
             cleanup.wait().await;
         }
@@ -1535,9 +1548,13 @@ async fn drive(
                 TreeExitMode::Shutdown,
             )
             .await;
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             let cleanup = runtime_authority.fail_initialization_claim(
                 dreamvm_process::ExitReason::Abnormal(exit_atom("shutdown")),
             );
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let cleanup = runtime_authority
+                .fail_initialization_claim(OwnedTerm::portable_atom(Atom::known("shutdown")));
             if let Some(cleanup) = cleanup {
                 cleanup.wait().await;
             }

@@ -141,7 +141,7 @@ impl<'a> ServiceContext<'a> {
     pub fn send(
         &mut self,
         destination: impl IntoDest,
-        message: impl Encode,
+        message: impl Encode + Send + 'static,
     ) -> Result<(), ProcessEffectError> {
         crate::process_tier::send_from_process_home(
             self.service_pid,
@@ -2268,22 +2268,23 @@ async fn apply_call_dispatch<T: TypedGenServer>(
             unreachable!("typed call fallback is resolved before applying its action")
         }
         TypedCallDispatch::DefaultBadCall { state, request } => {
-            let reason = match tx
+            let mut ready = match tx
                 .begin_hosted_exit_typed(pid.to_erly(), (Atom::known("bad_call"), request))
                 .await
             {
-                Ok(reason) => reason,
+                Ok(ready) => ready,
                 Err(_) => {
                     tx.terminate_local(&pid.to_erly());
                     drop(state);
                     return Served::Stopped;
                 }
             };
+            let reason = ready.take_reason();
             let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut context = ServiceContext::new(&reply_router);
                 state.terminate(reason, &mut context)
             }));
-            let _ = tx.complete_hosted_exit_owned(pid.to_erly());
+            let _ = ready.complete();
             if let Err(payload) = termination {
                 std::panic::resume_unwind(payload);
             }

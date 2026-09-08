@@ -449,12 +449,34 @@ impl ReplyTo {
     pub fn into_unscoped_node_reply_source<T: Encode + Send + 'static>(
         self,
         value: T,
-    ) -> Result<(ReplyTarget, SelectedNodeReplySource), SelectedReplyFailure<T>> {
+    ) -> Result<(ReplyTarget, SelectedNodeReplySource), SelectedNodeReplySourceFailure<T>> {
         if self.scope.is_some() {
-            return Err(SelectedReplyFailure::Scope {
+            return Err(SelectedNodeReplySourceFailure {
                 capability: self,
                 value,
                 error: ReplyScopeError::ForeignVm,
+            });
+        }
+        let target = if self.alias {
+            ReplyTarget::Alias(self.reply_ref.clone())
+        } else {
+            ReplyTarget::Pid(self.from_pid.clone())
+        };
+        Ok((target, SelectedNodeReplySource::new(self.reply_tag, value)))
+    }
+
+    /// Verify one VM scope and retain a thread-safe semantic reply source.
+    #[doc(hidden)]
+    pub fn into_scoped_node_reply_source<T: Encode + Send + 'static>(
+        self,
+        scope: &ReplyScope,
+        value: T,
+    ) -> Result<(ReplyTarget, SelectedNodeReplySource), SelectedNodeReplySourceFailure<T>> {
+        if let Some(error) = self.scope_error(scope) {
+            return Err(SelectedNodeReplySourceFailure {
+                capability: self,
+                value,
+                error,
             });
         }
         let target = if self.alias {
@@ -479,6 +501,21 @@ impl ReplyTo {
             Err(failure) => Err(SelectedReplyFailure::Encode { target, failure }),
         }
     }
+}
+
+/// Source-preserving scope refusal for a deferred Node reply.
+///
+/// No encoding or scheduler-local plan construction has run when this value is
+/// returned. The exact capability and typed payload remain available to retry
+/// or retire together.
+#[must_use = "a rejected reply capability and value must be retried or retired"]
+pub struct SelectedNodeReplySourceFailure<T> {
+    /// Exact unconsumed capability.
+    pub capability: ReplyTo,
+    /// Exact unconsumed reply value.
+    pub value: T,
+    /// Scope mismatch observed before HostOp admission.
+    pub error: ReplyScopeError,
 }
 
 /// A selected reply refusal retaining every move-only source.

@@ -1935,8 +1935,11 @@ impl ResidentRuntime {
     }
 
     fn terminate_after_body_owner_loss(&self) {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let reason =
             dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::atom(Atom::known("kill")));
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let reason = OwnedTerm::portable_atom(Atom::known("kill"));
         let _ = self
             .resident_effects
             .send(dreamvm_node_substrate::ResidentHostOp::TerminateSelf {

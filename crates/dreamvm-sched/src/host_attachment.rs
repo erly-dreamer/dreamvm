@@ -1332,6 +1332,18 @@ impl HostAttachmentStore {
         })
     }
 
+    /// Whether the callback abandoned its build result after owner-exit
+    /// selection began.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn selected_hosted_exit_callback_abandoned(&self, pid: &Pid) -> bool {
+        self.entries
+            .iter()
+            .find(|entry| entry.pid == *pid)
+            .and_then(|entry| entry.pending_hosted_exit.as_ref())
+            .and_then(|pending| pending.ack.as_ref())
+            .is_some_and(dreamvm_node_substrate::SelectedHostedExitAck::is_closed)
+    }
+
     /// Release the rootless FIFO cutoff after the complete owner-exit
     /// transaction is parked for the callback's later completion fence.
     #[cfg(feature = "term-heap-kernel-migration")]

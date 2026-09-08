@@ -71,7 +71,7 @@ fn cli_uses_only_scheduler_init_completion_operations() {
 }
 
 #[test]
-fn scheduler_owns_gate_linearization_and_resident_delivery() {
+fn scheduler_owns_gate_linearization_and_generation_bound_delivery() {
     let root = workspace_root();
     let scheduler = read(root.join("crates/dreamvm-sched/src/beam.rs"));
     assert!(!scheduler.contains("pub fn init_started_gate(&self)"));
@@ -89,6 +89,12 @@ fn scheduler_owns_gate_linearization_and_resident_delivery() {
     );
     for required in [
         "self.env.init_started_gate.mark_started()",
+        "#[cfg(feature = \"term-heap-kernel-migration\")]",
+        "let sender = self.host_op_sender()",
+        "SelectedHostSendSource::from_typed((",
+        "send_selected_host_source(",
+        "SendDest::LocalPid(pid)",
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]",
         "self.kernel.with_resident_ops(",
         "residents.resident_pid(&pid)",
         "residents.deliver_send(&pid, &target, &message(), true)",
@@ -105,8 +111,35 @@ fn scheduler_owns_gate_linearization_and_resident_delivery() {
     assert!(!complete.contains("process_table_mut()"));
 
     let mark = complete.find("mark_started()").unwrap();
+    let selected_start = complete
+        .find("#[cfg(feature = \"term-heap-kernel-migration\")]")
+        .unwrap();
+    let default_start = complete
+        .find("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
+        .unwrap();
+    let selected = &complete[selected_start..default_start];
+    for required in [
+        "erly_symbols::Atom::known(\"init\")",
+        "erly_symbols::Atom::known(\"started\")",
+        "pid.clone(),",
+        "SendDest::LocalPid(pid)",
+    ] {
+        assert!(
+            selected.contains(required),
+            "selected init completion lost exact send role: {required}"
+        );
+    }
+    for forbidden in ["Term::", "OffHeapTerm", "HostOp::Send", "with_resident_ops"] {
+        assert!(
+            !selected.contains(forbidden),
+            "selected init completion regained a raw send seam: {forbidden}"
+        );
+    }
+    let selected_source = selected.find("SelectedHostSendSource::from_typed").unwrap();
+    let selected_deliver = selected.find("send_selected_host_source").unwrap();
     let bind = complete.find("with_resident_ops").unwrap();
     let validate = complete.find("residents.resident_pid").unwrap();
     let deliver = complete.find("residents.deliver_send").unwrap();
+    assert!(mark < selected_start && selected_source < selected_deliver);
     assert!(mark < bind && bind < validate && validate < deliver);
 }

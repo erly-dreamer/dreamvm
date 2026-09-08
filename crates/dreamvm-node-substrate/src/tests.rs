@@ -141,6 +141,39 @@ fn supervised_panic_messages_keep_host_effect_fifo_order() {
     assert_eq!(received[1].as_str(), "second panic");
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_hosted_exit_ready_drop_publishes_one_completion_terminal() {
+    use crate::{HostEffectLane, SelectedHostedExitReady};
+
+    let identity_domain = VmIdentityDomain::new();
+    let pid = identity_domain
+        .mint_pid(37, 0)
+        .expect("the selected fixture mints one local pid");
+    let (tx, rx) = mpsc::channel();
+    let sender = HostOpSender::without_wake_in_domain(tx, identity_domain);
+    let mut ready = SelectedHostedExitReady {
+        reason: Some(dreamvm_term::OwnedTerm::portable_atom(Atom::known(
+            "shutdown",
+        ))),
+        lane: Some(HostEffectLane::Trusted(sender)),
+        pid: pid.clone(),
+    };
+
+    let reason = ready.take_reason();
+    assert_eq!(
+        reason.as_portable_atom().map(erly_symbols::Atom::as_str),
+        Some("shutdown")
+    );
+    drop(ready);
+
+    assert!(matches!(
+        rx.recv().expect("the guard publishes its completion"),
+        HostOp::CompleteHostedExitOwned { pid: completed } if completed == pid
+    ));
+    assert!(rx.try_recv().is_err(), "the completion is published once");
+}
+
 // ---------------------------------------------------------------------------
 // reply_gen_call -- the crux
 // ---------------------------------------------------------------------------

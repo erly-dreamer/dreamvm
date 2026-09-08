@@ -255,8 +255,8 @@ fn selected_typed_bad_call_builds_the_exact_reason_before_terminate() {
         .find("state.terminate(reason, &mut context)")
         .expect("typed terminate callback");
     let complete = bad_call
-        .find("tx.complete_hosted_exit_owned(pid.to_erly())")
-        .expect("owned completion fence");
+        .find("ready.complete()")
+        .expect("owned completion guard");
     let replay = bad_call
         .find("std::panic::resume_unwind(payload)")
         .expect("termination panic replay");
@@ -286,9 +286,16 @@ fn scheduler_acknowledges_only_a_parked_owner_exit_and_fences_completion() {
     let begin = item_body(&substrate, "pub async fn begin_hosted_exit_typed<T>(");
     assert!(begin.contains("SelectedHostedExitSource::from_typed(reason)"));
     assert!(begin.contains("SelectedHostedExitAck::channel()"));
-    assert!(begin.contains("send_hosted_exit_source(pid, source, Some(ack))"));
+    assert!(begin.contains("send_hosted_exit_source(pid.clone(), source, Some(ack))"));
     assert!(begin.contains("SelectedHostedExitBuildOutcome::Ready(reason)"));
+    assert!(begin.contains("SelectedHostedExitReady"));
     assert!(begin.contains("SelectedHostedExitBuildOutcome::Rejected"));
+
+    let terminal = item_body(&substrate, "impl Drop for SelectedHostedExitReady");
+    assert!(terminal.contains("self.publish_completion()"));
+    let publish = item_body(&substrate, "fn publish_completion(&mut self)");
+    assert!(publish.contains("HostOp::CompleteHostedExitOwned"));
+    assert!(publish.contains("self.lane.take()"));
 
     let pending = item_body(&attachments, "pub(crate) struct PendingSelectedHostedExit");
     assert!(pending.contains("state: Option<PendingSelectedHostedExitState>"));
@@ -305,6 +312,16 @@ fn scheduler_acknowledges_only_a_parked_owner_exit_and_fences_completion() {
     assert!(cutoff.contains("entry.pending_hosted_exit.is_some()"));
 
     let drive = item_body(&kernel, "pub(crate) fn drive_rust_host_selected_exit(");
+    let closed = drive
+        .find("SelectedHostedExitAck::is_closed")
+        .expect("abandoned pre-build acknowledgement check");
+    let state = drive
+        .find("let next = match state")
+        .expect("hosted-exit state drive");
+    assert!(
+        closed < state,
+        "abandonment is checked before lifecycle mutation"
+    );
     assert!(drive.contains("PendingSelectedHostedExitState::Source"));
     assert!(drive.contains("PendingSelectedHostedExitState::Build"));
     assert!(drive.contains("PendingSelectedHostedExitState::Owned"));
@@ -327,6 +344,20 @@ fn scheduler_acknowledges_only_a_parked_owner_exit_and_fences_completion() {
     );
     assert!(release.contains("matches!(state, PendingSelectedHostedExitState::Waiting)"));
     assert!(release.contains("drop(ack)"));
+
+    let due = item_body(&kernel, "pub(crate) fn drive_due_pending_owner_exit(");
+    let abandoned = due
+        .find("selected_hosted_exit_callback_abandoned(&due_pid)")
+        .expect("post-install callback abandonment observation");
+    let commit = due[abandoned..]
+        .find("claim.commit_deferred()")
+        .map(|offset| abandoned + offset)
+        .expect("the complete owner-exit preparation commits once");
+    let complete = due[commit..]
+        .find("select_hosted_exit_owned_completion(&due_pid)")
+        .map(|offset| commit + offset)
+        .expect("an abandoned callback advances the sole terminal");
+    assert!(abandoned < commit && commit < complete);
 
     let completion = item_body(&substrate, "pub fn complete_hosted_exit_owned(");
     assert!(completion.contains("HostOp::CompleteHostedExitOwned { pid }"));
