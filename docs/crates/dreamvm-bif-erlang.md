@@ -146,12 +146,11 @@ used while awaiting its reply.
 
 Selected process exit resolves its trace destination from the explicit
 `VmRegistries` owned by the scheduler. Route priority remains custom module,
-IP tracer port, then process tracer, and an exact self process tracer is
-suppressed. This first selected transport cut supports only process tracer
-mailboxes. Enabling a module or IP tracer under the selected feature returns
-`notsup` before trace state changes, and a pre-existing unsupported route is a
-loud terminal invariant instead of falling through to a lower-priority
-process tracer.
+then process tracer, and an exact self process tracer is suppressed. This
+first selected transport cut supports only process tracer mailboxes. Enabling
+a module or IP tracer under the selected feature returns `notsup` before trace
+state changes, and a pre-existing unsupported module route is a loud terminal
+invariant instead of falling through to a lower-priority process tracer.
 
 Selected native-host receive tracing also resolves the system sequential
 tracer from the scheduler's explicit `VmRegistries`. The provider consumes the

@@ -198,11 +198,6 @@ pub enum ResidentPortOpen {
     RamFile {
         binary_mode: bool,
     },
-    IpTracer {
-        port_no: u16,
-        queue_size: usize,
-        name: String,
-    },
 }
 
 /// Typed selected open failure before a process-local exception is built.
@@ -725,6 +720,24 @@ fn owned_port_open_list<'value>(
     }
 }
 
+fn is_valid_trace_ip_drv_command(command: &str) -> bool {
+    let mut fields = command.split_whitespace();
+    fields.next() == Some("trace_ip_drv")
+        && fields
+            .next()
+            .and_then(|value| value.parse::<u16>().ok())
+            .is_some()
+        && fields
+            .next()
+            .and_then(|value| value.parse::<usize>().ok())
+            .is_some()
+        && fields
+            .next()
+            .and_then(|value| value.parse::<u32>().ok())
+            .is_some()
+        && fields.next().is_none()
+}
+
 /// Decode detached `open_port/2` arguments after the lexical resident read.
 ///
 /// Every potentially growing string, option list, and argument cohort is built
@@ -878,6 +891,9 @@ pub fn decode_owned_port_open(
         (false, true) => Direction::WriteOnly,
         _ => Direction::ReadWrite,
     };
+    if kind == NameKind::Spawn && is_valid_trace_ip_drv_command(&command) {
+        return Err(ResidentPortCallError::Notsup);
+    }
     if kind == NameKind::Spawn && command == "ram_file_drv" {
         return Ok(ResidentPortOpen::RamFile {
             binary_mode: config.binary_mode,
@@ -891,6 +907,29 @@ pub fn decode_owned_port_open(
             config,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_trace_ip_drv_command;
+
+    #[test]
+    fn selected_ip_tracer_recognition_matches_the_default_driver_parser() {
+        for valid in ["trace_ip_drv 0 1 2", "trace_ip_drv 65535 0 4294967295"] {
+            assert!(is_valid_trace_ip_drv_command(valid), "{valid}");
+        }
+        for malformed in [
+            "trace_ip_drv",
+            "trace_ip_drv -1 1 2",
+            "trace_ip_drv 65536 1 2",
+            "trace_ip_drv 1 -1 2",
+            "trace_ip_drv 1 1 -1",
+            "trace_ip_drv 1 1 2 trailing",
+            "other 1 1 2",
+        ] {
+            assert!(!is_valid_trace_ip_drv_command(malformed), "{malformed}");
+        }
+    }
 }
 
 /// Consume and validate one detached local `send/3` option list.

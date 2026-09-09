@@ -130,6 +130,40 @@ fn selected_ports_terminal_is_consumed_once_by_the_running_scheduler() {
 }
 
 #[test]
+fn selected_port_notsup_exception_does_not_advance_and_cancels_tail_credit() {
+    let settlement = declaration_body(
+        SCHED_KERNEL_SOURCE,
+        "pub(crate) fn settle_running_direct_port_call",
+    );
+    let open = &settlement[settlement
+        .find("ResidentPortCallRecipe::OpenOwned")
+        .expect("selected open settlement")..];
+    let notsup = open
+        .find("ResidentPortCallError::Notsup")
+        .expect("selected open preserves notsup");
+    let prepare = open
+        .find("prepare_selected_port_open")
+        .expect("ordinary selected open reserves a table slot");
+    let arm = open
+        .find("arm_direct_port_call(request)")
+        .expect("the notsup exception arms the exact request");
+    let finish = open
+        .find("finish_direct_port_exception(armed, exception)")
+        .expect("the notsup exception consumes the armed request");
+    assert!(notsup < prepare && prepare < arm && arm < finish);
+    assert!(open[notsup..arm].contains("bif_error_with_synthetic_frame(17)"));
+
+    let terminal = declaration_body(INTERP_SOURCE, "pub fn finish_direct_port_exception");
+    let compact: String = terminal.chars().filter(|ch| !ch.is_whitespace()).collect();
+    assert!(compact.contains("ifrequest.tail{"));
+    assert!(compact.contains("assert!(self.direct_tail_return_pending);"));
+    assert!(compact.contains("self.direct_tail_return_pending=false;"));
+    assert!(compact.contains("self.install_resident_exception(exception);"));
+    assert!(!compact.contains("self.ip="));
+    assert!(!compact.contains("commit_direct_port_continuation"));
+}
+
+#[test]
 fn selected_port_trap_installs_only_an_already_armed_continuation() {
     let settlement = declaration_body(
         SCHED_KERNEL_SOURCE,
@@ -401,8 +435,8 @@ fn selected_owner_close_prepares_every_fallible_cohort_before_mutation() {
     let prepare = declaration_body(PORT_TABLE_SOURCE, "pub fn prepare_close_ports_for_owner(");
     assert_eq!(
         prepare.matches("try_reserve_exact").count(),
-        4,
-        "OS, RAM-file, tracer, and displaced-result cohorts reserve separately"
+        3,
+        "OS, RAM-file, and displaced-result cohorts reserve separately"
     );
     assert!(prepare.contains("reserve_selected_monitor_downs(down_count)?"));
     assert!(prepare.contains("Ok(PreparedPortOwnerClose"));
@@ -413,7 +447,6 @@ fn selected_owner_close_prepares_every_fallible_cohort_before_mutation() {
     for required in [
         "self.table.ports.remove(&key)",
         "self.table.ram_files.remove(&key)",
-        "self.table.ip_tracers.remove(&key)",
         "self.table.drain_monitors_to_downs",
         "port.close_on_admitting_runtime()",
         "self.closed.push(SelectedClosedPort",
@@ -423,6 +456,7 @@ fn selected_owner_close_prepares_every_fallible_cohort_before_mutation() {
             "prepared owner close lost capacity-complete commit step: {required}"
         );
     }
+    assert!(!commit.contains("self.table.ip_tracers"));
 }
 
 #[test]

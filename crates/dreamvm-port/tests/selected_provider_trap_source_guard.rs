@@ -1,5 +1,8 @@
 //! Source guards for the selected port registration and trap boundary.
 
+use std::fs;
+use std::path::{Path, PathBuf};
+
 const MANIFEST: &str = include_str!("../Cargo.toml");
 const IP_TRACER_SOURCE: &str = include_str!("../src/ip_tracer.rs");
 const LIB_SOURCE: &str = include_str!("../src/lib.rs");
@@ -9,6 +12,10 @@ const OPS_SOURCE: &str = include_str!("../src/ops.rs");
 const SELECTED_SOURCE: &str = include_str!("../src/selected.rs");
 const TABLE_SOURCE: &str = include_str!("../src/table.rs");
 const NATIVE_TRAP_SOURCE: &str = include_str!("../../dreamvm-resources/src/native_trap.rs");
+const TRACE_SOURCE: &str = include_str!("../../dreamvm-bif-erlang/src/trace.rs");
+const INTERP_SOURCE: &str = include_str!("../../dreamvm-interp/src/lib.rs");
+const PROCESS_KERNEL_SOURCE: &str = include_str!("../../dreamvm-sched/src/process_kernel.rs");
+const SCHED_DRAIN_SOURCE: &str = include_str!("../../dreamvm-sched/src/run_loop/drain.rs");
 
 fn declaration_body<'a>(source: &'a str, declaration: &str) -> &'a str {
     let start = source.find(declaration).expect("declaration exists");
@@ -27,6 +34,117 @@ fn declaration_body<'a>(source: &'a str, declaration: &str) -> &'a str {
         }
     }
     panic!("declaration closes")
+}
+
+fn production_rust_sources(root: &Path) -> Vec<(PathBuf, String)> {
+    fn visit(path: &Path, sources: &mut Vec<(PathBuf, String)>) {
+        for entry in fs::read_dir(path).expect("production source directory is readable") {
+            let path = entry.expect("production source entry is readable").path();
+            if path.is_dir() {
+                visit(&path, sources);
+            } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
+                sources.push((
+                    path.clone(),
+                    fs::read_to_string(&path).expect("production Rust source is readable"),
+                ));
+            }
+        }
+    }
+
+    let mut sources = Vec::new();
+    for entry in fs::read_dir(root).expect("workspace crate directory is readable") {
+        let source_root = entry
+            .expect("workspace crate entry is readable")
+            .path()
+            .join("src");
+        if source_root.is_dir() {
+            visit(&source_root, &mut sources);
+        }
+    }
+    sources
+}
+
+fn selected_production_projection(source: &str) -> String {
+    fn brace_delta(line: &str) -> (isize, bool) {
+        let mut depth = 0_isize;
+        let mut opened = false;
+        let mut quoted = false;
+        let mut escaped = false;
+        for byte in line.bytes() {
+            if quoted {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    quoted = false;
+                }
+                continue;
+            }
+            if byte == b'"' {
+                quoted = true;
+            } else if byte == b'/' {
+                // Comments in these formatted production sources are line
+                // comments. The second slash contributes no braces, so a
+                // later comment brace cannot affect the attached cfg range.
+                continue;
+            } else if byte == b'{' {
+                opened = true;
+                depth += 1;
+            } else if byte == b'}' {
+                depth -= 1;
+            }
+        }
+        (depth, opened)
+    }
+
+    let lines: Vec<_> = source.lines().collect();
+    let mut hidden = vec![false; lines.len()];
+
+    for (cfg_line, line) in lines.iter().enumerate() {
+        if !line.contains("#[cfg(")
+            || !line.contains("not(feature = \"term-heap-kernel-migration\")")
+        {
+            continue;
+        }
+        hidden[cfg_line] = true;
+        let Some(start) = (cfg_line + 1..lines.len()).find(|&index| {
+            let line = lines[index].trim();
+            !line.is_empty() && !line.starts_with("#[")
+        }) else {
+            continue;
+        };
+
+        let mut depth = 0_isize;
+        let mut opened = false;
+        for index in start..lines.len() {
+            hidden[index] = true;
+            let code = lines[index]
+                .split_once("//")
+                .map_or(lines[index], |part| part.0);
+            let (line_depth, line_opened) = brace_delta(code);
+            opened |= line_opened;
+            depth += line_depth;
+            if (opened && depth == 0)
+                || (!opened && (code.trim_end().ends_with(';') || code.trim_end().ends_with(',')))
+            {
+                break;
+            }
+        }
+    }
+
+    lines
+        .into_iter()
+        .enumerate()
+        .filter(|(index, line)| {
+            !hidden[*index]
+                && !line.trim_start().starts_with("//")
+                && !line.trim_start().starts_with("/*")
+                && !line.trim_start().starts_with('*')
+        })
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[test]
@@ -83,13 +201,9 @@ fn selected_composition_hides_every_legacy_term_facing_port_entrypoint() {
         "fn atom_term(",
         "fn badarg(",
         "fn system_limit(",
-        "struct IpTracerSpec",
-        "fn ip_tracer_spec(",
-        "fn parse_trace_ip_drv_cmd(",
         "fn is_ram_file_drv(",
         "fn fd_port_fds(",
         "fn opts_contains_binary(",
-        "fn open_ip_tracer_port(",
         "pub(crate) enum PortNameTag",
         "fn parse_port_name(",
         "fn parse_port_opts(",
@@ -126,30 +240,294 @@ fn selected_composition_hides_every_legacy_term_facing_port_entrypoint() {
 }
 
 #[test]
-fn selected_ip_tracer_consumes_only_preencoded_host_bytes() {
-    let route = declaration_body(TABLE_SOURCE, "pub fn route_encoded_trace_to_ip_tracer");
-    let feed = declaration_body(IP_TRACER_SOURCE, "pub fn feed_encoded");
+fn selected_ip_tracer_has_no_constructible_or_raw_delivery_source() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("workspace root exists");
+    let production = production_rust_sources(&workspace.join("crates"));
+    for dormant in [
+        "SelectedEncodedTraceAdmission",
+        "route_encoded_trace_to_ip_tracer",
+        "open_selected_ip_tracer",
+        "ResidentPortOpen::IpTracer",
+        "PreparedPortOpenSlot::Tracer",
+        "SelectedPortSlotKind::Tracer",
+    ] {
+        let sites: Vec<_> = production
+            .iter()
+            .filter(|(_, source)| source.contains(dormant))
+            .map(|(path, _)| {
+                path.strip_prefix(&workspace)
+                    .unwrap_or(path)
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            sites.is_empty(),
+            "production retains dormant IP-tracer source {dormant}: {sites:?}"
+        );
+    }
 
-    assert!(route.contains("payload: Vec<u8>"));
-    assert!(route.contains("tracer.feed_encoded(payload)"));
-    assert!(!route.contains("Term"));
-    assert!(!route.contains("OffHeapTerm"));
-    assert!(route.contains("Err((error, payload))"));
-    assert!(route.contains("SelectedEncodedTraceAdmission::Dropped(payload)"));
+    for test_or_default in [
+        (IP_TRACER_SOURCE, "pub fn new(sock: TcpStream"),
+        (IP_TRACER_SOURCE, "pub fn listen(listener: TcpListener"),
+    ] {
+        let start = test_or_default
+            .0
+            .find(test_or_default.1)
+            .unwrap_or_else(|| panic!("missing IP-tracer fixture surface {}", test_or_default.1));
+        let cfg = test_or_default.0[..start]
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .expect("IP-tracer fixture surface has an attribute")
+            .trim();
+        assert!(
+            cfg == "#[cfg(any(test, not(feature = \"term-heap-kernel-migration\")))]",
+            "selected production compiles {}",
+            test_or_default.1
+        );
+    }
+
+    for default_only in [
+        (OPS_SOURCE, "struct IpTracerSpec"),
+        (OPS_SOURCE, "fn ip_tracer_spec("),
+        (OPS_SOURCE, "fn parse_trace_ip_drv_cmd("),
+        (OPS_SOURCE, "fn open_ip_tracer_port("),
+        (IP_TRACER_SOURCE, "pub fn flush(&mut self)"),
+        (TABLE_SOURCE, "pub fn register_ip_tracer("),
+        (TABLE_SOURCE, "pub fn route_trace_to_ip_tracer("),
+        (TABLE_SOURCE, "pub fn flush_ip_tracers(&mut self)"),
+        (TABLE_SOURCE, "fn close_port_with_retained_reason("),
+        (TABLE_SOURCE, "fn close_ports_for_owner_retained_reason("),
+        (TRACE_SOURCE, "fn record_port_tracer("),
+        (TRACE_SOURCE, "pub fn port_tracer_for("),
+        (TRACE_SOURCE, "fn route_trace_event_with_prepared_nif("),
+        (TRACE_SOURCE, "pub fn drain_pending_ip_traces("),
+        (TRACE_SOURCE, "pub fn has_pending_ip_traces("),
+    ] {
+        let start = default_only
+            .0
+            .find(default_only.1)
+            .unwrap_or_else(|| panic!("missing default IP-tracer surface {}", default_only.1));
+        let cfg = default_only.0[..start]
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .expect("default IP-tracer surface has an attribute")
+            .trim();
+        assert!(
+            cfg == "#[cfg(not(feature = \"term-heap-kernel-migration\"))]",
+            "selected production compiles {}",
+            default_only.1
+        );
+    }
+
+    let pending = TRACE_SOURCE
+        .find("static PENDING_IP_TRACE")
+        .expect("default pending IP trace queue");
+    let thread_local = TRACE_SOURCE[..pending]
+        .rfind("thread_local!")
+        .expect("pending queue thread local");
     assert!(
-        feed.find("self.queue.try_reserve(1)") < feed.find("TraceIpMessage::try_binary(payload)")
+        TRACE_SOURCE[..thread_local]
+            .ends_with("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n")
     );
-    assert!(feed.contains("TraceIpMessage::try_binary(payload)"));
-    assert!(feed.contains("SelectedEncodedTraceAdmission::Dropped(payload)"));
-    assert!(!feed.contains("Term"));
-    assert!(!feed.contains("ExecutionWord"));
 
-    let legacy = TABLE_SOURCE
-        .find("pub fn route_trace_to_ip_tracer")
-        .expect("default IP-tracer route");
+    let raw_drain = SCHED_DRAIN_SOURCE
+        .find("if self.io.port_table.has_ip_tracers()")
+        .expect("default raw IP-tracer drain");
+    let drain_cfg = SCHED_DRAIN_SOURCE[..raw_drain]
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .expect("raw drain has an attribute")
+        .trim();
+    assert_eq!(
+        drain_cfg,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]"
+    );
+    let block = declaration_body(SCHED_DRAIN_SOURCE, "if self.io.port_table.has_ip_tracers()");
+    assert!(block.contains("drain_pending_ip_traces"));
+    assert!(block.contains("route_trace_to_ip_tracer"));
+    assert!(block.contains("flush_ip_tracers"));
+
+    let legacy_open = declaration_body(OPS_SOURCE, "pub fn open_port(");
+    let tracer_branch = legacy_open
+        .find("if let Some(spec) = ip_tracer_spec(&port_name)")
+        .expect("default open recognizes the linked-in tracer driver");
+    assert_eq!(
+        legacy_open[..tracer_branch]
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .expect("default tracer open branch has a cfg")
+            .trim(),
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]"
+    );
+
+    let legacy_control = declaration_body(OPS_SOURCE, "pub fn port_control(");
+    let tracer_control = legacy_control
+        .find("if operation == u32::from(b'p')")
+        .expect("default control recognizes its tracer port");
+    assert_eq!(
+        legacy_control[..tracer_control]
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .expect("default tracer control branch has a cfg")
+            .trim(),
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]"
+    );
+
+    let decode = declaration_body(SELECTED_SOURCE, "pub fn decode_owned_port_open");
+    let validate = decode
+        .find("config.direction =")
+        .expect("options are fully validated");
+    let reject = decode
+        .find("is_valid_trace_ip_drv_command(&command)")
+        .expect("selected decoder recognizes only the exact driver command");
+    let reserve = decode
+        .find("ResidentPortOpen::RamFile")
+        .expect("selected decoder reaches constructible drivers after rejection");
+    assert!(validate < reject && reject < reserve);
+    assert!(decode[reject..reserve].contains("ResidentPortCallError::Notsup"));
+    assert!(!decode.contains("ResidentPortOpen::IpTracer"));
+
+    let module = LIB_SOURCE
+        .find("pub mod ip_tracer;")
+        .expect("default tracer module");
     assert!(
-        TABLE_SOURCE[..legacy]
-            .ends_with("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    ")
+        LIB_SOURCE[..module].ends_with("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n")
+    );
+
+    let flags = declaration_body(INTERP_SOURCE, "fn decode_selected_process_trace_flags");
+    assert!(flags.contains("SelectedProcessTraceFlagsRejection::UnsupportedTracer"));
+    let trace = declaration_body(INTERP_SOURCE, "fn try_intercept_selected_trace");
+    let unsupported = trace
+        .find("SelectedProcessTraceFlagsRejection::UnsupportedTracer")
+        .expect("selected trace distinguishes unsupported tracer targets");
+    let mutation = trace
+        .find("update_process_trace")
+        .expect("selected trace mutation remains downstream");
+    assert!(unsupported < mutation);
+    assert!(trace[unsupported..mutation].contains("selected_trace_notsup"));
+
+    let settlement = &PROCESS_KERNEL_SOURCE[PROCESS_KERNEL_SOURCE
+        .find("ResidentPortCallRecipe::OpenOwned")
+        .expect("selected direct port open settlement")..];
+    let notsup = settlement
+        .find("ResidentPortCallError::Notsup")
+        .expect("selected direct open preserves notsup");
+    let prepare = settlement
+        .find("prepare_selected_port_open")
+        .expect("selected open reservation follows decoding");
+    let finish = settlement
+        .find("finish_direct_port_exception")
+        .expect("selected direct open installs its typed exception");
+    let host = settlement
+        .find("prepare_host(handle)")
+        .expect("host spawn preparation remains downstream");
+    assert!(notsup < prepare);
+    assert!(settlement[notsup..prepare].contains("bif_error_with_synthetic_frame(17)"));
+    assert!(prepare < finish && finish < host);
+
+    let tracer_module = LIB_SOURCE
+        .find("pub mod ip_tracer;")
+        .expect("default IP-tracer module declaration");
+    assert!(
+        LIB_SOURCE[..tracer_module]
+            .ends_with("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n")
+    );
+    let tracer_export = LIB_SOURCE
+        .find("pub use ip_tracer::{")
+        .expect("default IP-tracer export");
+    assert!(
+        LIB_SOURCE[..tracer_export]
+            .ends_with("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n")
+    );
+
+    let selected_only_forbidden = [
+        "IpTracerPort",
+        "ip_tracers",
+        "port_tracers",
+        "register_ip_tracer",
+        "route_trace_to_ip_tracer",
+        "flush_ip_tracers",
+        "has_ip_tracers",
+        "ip_tracer_local_port",
+        "is_ip_tracer",
+        "open_ip_tracer_port",
+        "ip_tracer_spec",
+        "PENDING_IP_TRACE",
+    ];
+    for (path, source) in &production {
+        if path.ends_with("dreamvm-port/src/ip_tracer.rs") {
+            continue;
+        }
+        let mut censused = source.clone();
+        if path.ends_with("dreamvm-bif-erlang/src/trace.rs") {
+            for declaration in [
+                "fn record_port_tracer(",
+                "pub fn port_tracer_for(",
+                "fn route_trace_event_with_prepared_nif(",
+                "pub fn drain_pending_ip_traces(",
+                "pub fn has_pending_ip_traces(",
+            ] {
+                let body = declaration_body(source, declaration);
+                censused = censused.replace(body, "");
+            }
+        } else if path.ends_with("dreamvm-port/src/ops.rs") {
+            for declaration in [
+                "fn ip_tracer_spec(",
+                "fn parse_trace_ip_drv_cmd(",
+                "fn open_ip_tracer_port(",
+            ] {
+                let body = declaration_body(source, declaration);
+                censused = censused.replace(body, "");
+            }
+        } else if path.ends_with("dreamvm-port/src/table.rs") {
+            for declaration in [
+                "pub fn register_ip_tracer(",
+                "pub fn route_trace_to_ip_tracer(",
+                "pub fn is_ip_tracer(",
+                "pub fn has_ip_tracers(",
+                "pub fn ip_tracer_local_port(",
+                "pub fn flush_ip_tracers(",
+                "fn close_port_with_retained_reason(",
+                "fn close_ports_for_owner_retained_reason(",
+            ] {
+                let body = declaration_body(source, declaration);
+                censused = censused.replace(body, "");
+            }
+        }
+        let selected = selected_production_projection(&censused);
+        for forbidden in selected_only_forbidden {
+            let sites: Vec<_> = selected
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| line.contains(forbidden))
+                .map(|(line, source)| (line + 1, source.trim()))
+                .collect();
+            assert!(
+                sites.is_empty(),
+                "selected production retains {forbidden} in {}: {sites:?}",
+                path.strip_prefix(&workspace).unwrap_or(path).display(),
+            );
+        }
+    }
+
+    let live_selected_classification =
+        declaration_body(INTERP_SOURCE, "fn decode_selected_process_trace_flags");
+    assert!(live_selected_classification.contains("value.as_port()"));
+    assert!(live_selected_classification.contains("module.as_atom()"));
+    assert_eq!(
+        live_selected_classification
+            .matches("SelectedProcessTraceFlagsRejection::UnsupportedTracer")
+            .count(),
+        2,
     );
 }
 
@@ -211,7 +589,8 @@ fn selected_command_policy_uses_one_busy_snapshot_before_mutation() {
 fn selected_control_returns_only_host_bytes_and_typed_error() {
     let control = declaration_body(OPS_SOURCE, "pub fn port_control_identity");
     assert!(control.contains("Result<Vec<u8>, crate::ResidentPortControlError>"));
-    assert!(control.contains("try_reserve_exact(3)"));
+    assert!(control.contains("Err(crate::ResidentPortControlError::Badarg)"));
+    assert!(!control.contains("try_reserve"));
     assert!(!control.contains("Exception"));
     assert!(!control.contains("Term"));
     assert!(!control.contains("OffHeapTerm"));
@@ -261,7 +640,7 @@ fn selected_lexical_call_and_settlement_are_word_free_and_complete() {
     assert!(call.contains("registered_name: Option<AtomIndex>"));
 
     let open = declaration_body(SELECTED_SOURCE, "pub enum ResidentPortOpen");
-    for target in ["Spawn", "FileDescriptor", "RamFile", "IpTracer"] {
+    for target in ["Spawn", "FileDescriptor", "RamFile"] {
         assert!(
             open.contains(target),
             "missing selected open target {target}"
@@ -482,12 +861,6 @@ fn selected_port_slot_reservation_precedes_host_or_table_mutation() {
         ram.find("reserve_selected_port_slot").unwrap() < ram.find("ram_files.insert").unwrap()
     );
 
-    let tracer = declaration_body(TABLE_SOURCE, "pub fn open_selected_ip_tracer");
-    assert!(
-        tracer.find("reserve_selected_port_slot").unwrap()
-            < tracer.find("TcpListener::bind").unwrap()
-    );
-
     let reserve = declaration_body(TABLE_SOURCE, "pub fn prepare_selected_port_open");
     assert!(reserve.contains("self.at_port_limit()"));
     assert!(reserve.contains("reserve_selected_port_slot(kind)"));
@@ -545,7 +918,8 @@ fn selected_close_keeps_table_authority_borrowed_and_reserves_before_removal() {
     let owner_close = declaration_body(TABLE_SOURCE, "pub fn prepare_close_ports_for_owner");
     assert!(owner_close.contains("try_reserve_exact(os_count)"));
     assert!(owner_close.contains("try_reserve_exact(ram_count)"));
-    assert!(owner_close.contains("try_reserve_exact(tracer_count)"));
+    assert!(!owner_close.contains("tracer_count"));
+    assert!(!owner_close.contains("ip_tracers"));
     assert!(owner_close.contains("reserve_selected_monitor_downs(down_count)?"));
     assert!(!owner_close.contains(".collect()"));
     assert!(!owner_close.contains(".remove("));
@@ -557,19 +931,6 @@ fn selected_close_keeps_table_authority_borrowed_and_reserves_before_removal() {
     assert!(owner_commit.contains("port.close_on_admitting_runtime()"));
     assert!(owner_commit.contains("catch_unwind"));
     assert!(owner_commit.contains("self.closed.push(SelectedClosedPort"));
-}
-
-#[test]
-fn selected_failed_ip_tracer_flush_retains_the_live_close_source() {
-    let flush = declaration_body(
-        TABLE_SOURCE,
-        "pub fn flush_ip_tracers(&mut self) -> Result<Vec<DreamPort>, PortIdentityError>",
-    );
-    let compact: String = flush.split_whitespace().collect();
-    assert!(compact.contains("try_reserve_exact(self.ip_tracers.len())"));
-    assert!(flush.contains("failed.push(port.clone())"));
-    assert!(!flush.contains("ip_tracers.remove"));
-    assert!(!flush.contains("drain_monitors_to_downs"));
 }
 
 #[test]

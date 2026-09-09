@@ -40,9 +40,12 @@ The selected lexical boundary represents each live operation with a
 purpose-specific `ResidentPortCall`: listing, open, command, control, close,
 connect, info, opaque data, bang/send, monitor, demonitor, unlink, and exit are
 distinct variants. The open call further distinguishes spawned children,
-inherited descriptors, RAM files, and IP tracers, returning only a port
-identity or scalar `badarg`/`system_limit` disposition. Decoding completes
-before port mutation. Host command
+inherited descriptors, and RAM files, returning only a port identity or scalar
+`badarg`/`system_limit` disposition. A fully valid reserved
+`trace_ip_drv P Q F` spawn command instead returns `notsup` after option
+validation and before port reservation or host spawn. Selected tracing accepts
+process tracers only; IP and module tracer enablement returns `notsup` before
+trace state changes. Host command
 options and bytes remain ordinary Rust values; set-data and exit reasons use
 `OwnedTerm`; terminals that return a caller argument retain only its ordinal.
 A send that can park is the exception: its exact message return is detached
@@ -76,8 +79,8 @@ A selected write reserves its possible busy-suspend monitor record before the
 driver can accept bytes, and unlink reserves the owner-link mark before the
 live link changes. Storage rejection therefore leaves both mutations wholly
 unpublished.
-A selected owner close likewise reserves the exact OS, RAM-file, and tracer
-identity cohorts, result cohort, and monitor-DOWN queue before removing its
+A selected owner close likewise reserves the exact OS and RAM-file identity
+cohorts, result cohort, and monitor-DOWN queue before removing its
 first live port. A storage refusal leaves the process and every port/index
 live; the scheduler retains the already-prepared process terminal and its exact
 pending-index authority until a later retry commits port retirement first. A
@@ -116,11 +119,11 @@ without putting ordinary table access behind a global mutex. The table retains
 port IDs, owners, and monitor references as `dreamvm_term` wrappers rather than
 canonical `erly_symbols` values.
 
-Selected port creation reserves the exact OS, RAM-file, or IP-tracer table slot
-before minting an identity. A borrowing open guard exposes that fresh identity
+Selected port creation reserves the exact OS or RAM-file table slot before
+minting an identity. A borrowing open guard exposes that fresh identity
 to the lexical destination transaction while the table still contains no port.
 Only after the destination and continuation are ready does the guard spawn a
-child, wrap descriptors, bind a listener, or construct a linked-in driver. The
+child, wrap descriptors, or construct a RAM-file linked-in driver. The
 host-complete guard then inserts into the reserved slot without allocation. A
 storage or destination rejection therefore leaves the live-port set unchanged
 and does not create an untracked host resource.
@@ -150,7 +153,8 @@ The same table also owns:
 - VM-local environment and I/O-accounting handles;
 - the configured `+Q` port limit;
 - output-queue busy state and pending `system_monitor` events; and
-- in-VM IP tracer and RAM-file driver instances.
+- in-VM RAM-file driver instances, plus IP-tracer instances in the default
+  composition.
 
 `port_command/2` never blocks a scheduler thread on an OS write. It returns a
 trapped future while the calling BEAM process is parked. Output queue
@@ -222,10 +226,6 @@ further growth. Explicit close, owner close, and natural EOF all use the same
 reserve-before-removal law. Closing also gates the command side, clears the
 busy state, and wakes suspended writers; a command that had not entered the
 output queue completes as an error rather than enqueueing after close.
-An IP-tracer flush failure likewise returns the still-live port identity rather
-than removing it in the flush loop. The scheduler prepares its stable owner
-route and borrowing close authority before any link, monitor, or opaque-data
-source is displaced.
 
 A dying port hands every `erlang:monitor(port, _)` watching it to a
 pending-delivery queue, tagged with the reason that death carries: `normal` for
@@ -329,16 +329,9 @@ Two OTP linked-in drivers have native DREAM implementations:
 - `trace_ip_drv` backs `dbg:trace_port(ip, ...)`. It accepts a trace client over
   TCP and writes OTP's five-byte IP-tracer frames. Its bounded queue coalesces
   drops, survives partial nonblocking writes, and does not stall the scheduler
-  when a client is slow. Each binary queue record owns one framed buffer: the
-  driver prepends the header in place to the ETF encoder's owned output rather
-  than retaining separate payload and wire copies. The selected runtime
-  encodes under the trace process's resident read authority and transfers only
-  the owned ETF byte buffer into the driver. The port table never receives a
-  legacy `Term`, execution word, raw word, or detached term owner for tracing;
-  frame or queue storage rejection is accounted as an ordinary trace drop and
-  returns the exact encoded buffer to the upper containment boundary. A
-  missing or foreign tracer route returns the same source without rebuilding
-  a resident term.
+  when a client is slow. The live driver currently belongs to the default term
+  composition. The selected composition rejects IP-tracer enablement and does
+  not compile a parallel encoded-trace transport or raw pending-term drain.
 
 Both drivers use ordinary port identities, ownership, introspection, control,
 close, and owner-exit cleanup even though they do not own OS child processes.

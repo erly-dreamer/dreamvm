@@ -205,6 +205,7 @@ pub fn open_port(
     // (`lib/runtime_tools/src/dbg.erl:1322-1342`). Recognise that driver form
     // and create a listener-backed `IpTracerPort` instead of forking a shell --
     // there is no `trace_ip_drv` executable, the driver is in-VM.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     if let Some(spec) = ip_tracer_spec(&port_name) {
         return open_ip_tracer_port(spec, owner_pid, table);
     }
@@ -281,7 +282,7 @@ pub fn open_port_selected(
 /// queue regardless of a connected client, so the flag value is accepted but
 /// not separately stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct IpTracerSpec {
     port_no: u16,
     queue_size: usize,
@@ -294,7 +295,7 @@ struct IpTracerSpec {
 /// path). A `{spawn, _}` whose command starts with `trace_ip_drv` but is
 /// otherwise malformed also returns `None`, so it falls through to the shell
 /// path and raises the usual `badarg` (there is no such executable).
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ip_tracer_spec(port_name: &Term) -> Option<IpTracerSpec> {
     let ReprView::Tuple(elems) = port_name.view() else {
         return None;
@@ -318,7 +319,7 @@ fn ip_tracer_spec(port_name: &Term) -> Option<IpTracerSpec> {
 /// or `quesiz < 0`. DREAM only needs the port and queue size; the flags field
 /// is parsed for shape-validation but ignored (dbg always passes
 /// `FLAG_FILL_ALWAYS`, which is DREAM's queue policy).
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_trace_ip_drv_cmd(cmd: &str) -> Option<IpTracerSpec> {
     let mut it = cmd.split_whitespace();
     if it.next()? != "trace_ip_drv" {
@@ -430,7 +431,7 @@ fn opts_contains_binary(opts: &Term) -> bool {
 /// port's `Term`.
 ///
 /// OTP: `trace_ip_drv` `start` binds and listens.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn open_ip_tracer_port(
     spec: IpTracerSpec,
     owner: DreamPid,
@@ -1116,6 +1117,7 @@ pub fn port_control(
     };
     let _data = flatten_iodata(data)?;
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     if operation == u32::from(b'p')
         && let Some(listen_port) = table.ip_tracer_local_port(&port).map_err(|_| badarg())?
     {
@@ -1140,24 +1142,11 @@ pub fn port_control(
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub fn port_control_identity(
-    port: &DreamPort,
-    operation: u32,
+    _port: &DreamPort,
+    _operation: u32,
     _data: Vec<u8>,
-    table: &PortTable,
+    _table: &PortTable,
 ) -> Result<Vec<u8>, crate::ResidentPortControlError> {
-    if operation == u32::from(b'p')
-        && let Some(listen_port) = table
-            .ip_tracer_local_port(port)
-            .map_err(|_| crate::ResidentPortControlError::Badarg)?
-    {
-        let [high, low] = listen_port.to_be_bytes();
-        let mut reply = Vec::new();
-        reply
-            .try_reserve_exact(3)
-            .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
-        reply.extend_from_slice(&[0, high, low]);
-        return Ok(reply);
-    }
     Err(crate::ResidentPortControlError::Badarg)
 }
 
@@ -2500,6 +2489,7 @@ mod tests {
     // IP-tracer (dbg:trace_port(ip, {PortNo, QueueSize})) recognition
     // ------------------------------------------------------------------
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn parse_trace_ip_drv_cmd_extracts_port_and_queue() {
         // The exact dbg command form: `io_lib:format("~s ~p ~p 2", ...)`.
@@ -2559,6 +2549,7 @@ mod tests {
         assert_eq!(table.len(), 0, "no slot must be consumed on the error path");
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn parse_trace_ip_drv_cmd_rejects_non_ip_driver() {
         assert!(parse_trace_ip_drv_cmd("trace_file_drv n /tmp/x").is_none());

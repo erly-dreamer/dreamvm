@@ -6616,12 +6616,6 @@ fn snapshot_selected_exit_trace(
                 "selected process exit reached an unsupported module tracer",
             )),
         ),
-        dreamvm_bif_erlang::trace::SelectedExitTraceSnapshot::UnsupportedIp => (
-            None,
-            Some(Box::new(
-                "selected process exit reached an unsupported IP tracer",
-            )),
-        ),
     }
 }
 
@@ -22343,7 +22337,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ResidentPortCallRecipe::OpenOwned {
                 name_argument,
                 options_argument,
+                module,
             } => {
+                use dreamvm_error::{
+                    RESIDENT_EXCEPTION_TERM_CAPACITY, ResidentExceptionInstallMetadata,
+                };
                 use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
 
                 let atom_table = self.context.state.arc_atom_table();
@@ -22358,7 +22356,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     pending_request.as_ref(),
                     options_argument,
                 )?;
-                let (prepared_open, built) = self
+                let name_pin = task
+                    .interp
+                    .prepare_direct_port_argument_pin(pending_request.as_ref(), name_argument)?;
+                let options_pin = task
+                    .interp
+                    .prepare_direct_port_argument_pin(pending_request.as_ref(), options_argument)?;
+                let terminal = self
                     .with_running_root_inventory(
                         task,
                         x_extent,
@@ -22367,23 +22371,129 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         |term_lease, inventory| {
                             let name = name.detach(heap_scope, term_lease)?;
                             let options = options.detach(heap_scope, term_lease)?;
-                            let target =
-                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let target = match std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| {
                                     dreamvm_port::decode_owned_port_open(name, options)
-                                })) {
-                                    Ok(Ok(target)) => target,
-                                    Ok(Err(
-                                        ResidentPortCallError::Badarg
-                                        | ResidentPortCallError::Notsup,
-                                    )) => return Err(ResidentStatelessBifFailure::Dispatch),
-                                    Ok(Err(ResidentPortCallError::SystemLimit)) => {
-                                        return Err(ResidentStatelessBifFailure::TerminalInstall);
+                                }),
+                            ) {
+                                Ok(Ok(target)) => target,
+                                Ok(Err(ResidentPortCallError::Badarg)) => {
+                                    return Err(ResidentStatelessBifFailure::Dispatch);
+                                }
+                                Ok(Err(ResidentPortCallError::Notsup)) => {
+                                    let mut selected = Vec::new();
+                                    selected
+                                        .try_reserve_exact(2)
+                                        .map_err(|_| {
+                                            ResidentStatelessBifFailure::TerminalInstall
+                                        })?;
+                                    selected.push(name_pin.pin(heap_scope)?);
+                                    selected.push(options_pin.pin(heap_scope)?);
+                                    let plan = PreparedTermBuildPlan::build(
+                                        selected.len(),
+                                        move |builder, roots| {
+                                            let mut args = builder.nil()?;
+                                            for ordinal in (0..2).rev() {
+                                                let argument = selected_existing_build_root(
+                                                    builder, roots, ordinal,
+                                                )?;
+                                                args = builder.cons(argument, args)?;
+                                            }
+                                            let reason = builder
+                                                .atom(erly_symbols::Atom::known("notsup"))?;
+                                            let module = builder.atom(module.clone())?;
+                                            let function = builder.atom(
+                                                erly_symbols::Atom::known("open_port"),
+                                            )?;
+                                            let key = builder
+                                                .atom(erly_symbols::Atom::known("module"))?;
+                                            let error_module = builder.atom(
+                                                erly_symbols::Atom::known("erl_erts_errors"),
+                                            )?;
+                                            let error_info =
+                                                builder.singleton_map(key, error_module)?;
+                                            let roles = builder.tuple(&[
+                                                reason,
+                                                module,
+                                                function,
+                                                args,
+                                                error_info,
+                                            ])?;
+                                            builder.select_result(roles)
+                                        },
+                                    )
+                                    .map_err(|_| {
+                                        ResidentStatelessBifFailure::TerminalInstall
+                                    })?;
+                                    let mut retained_zero_roots = None;
+                                    let prepared = heap_scope.prepare_term_build_with_pins(
+                                        term_lease,
+                                        plan,
+                                        selected,
+                                        |atom: erly_symbols::Atom| {
+                                            atom_table.intern(atom.as_str())
+                                        },
+                                        |admission| {
+                                            let inventory = inventory.admit(admission)?;
+                                            let (roots, zero_roots) =
+                                                inventory.into_process_region_install_parts();
+                                            retained_zero_roots = Some(zero_roots);
+                                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                                        },
+                                    );
+                                    let prepared = match prepared {
+                                        Ok(prepared) => prepared,
+                                        Err(PreparationFailure::Inventory(_)) => {
+                                            return Err(ResidentStatelessBifFailure::RootInventory);
+                                        }
+                                        Err(
+                                            PreparationFailure::TermDomain(_)
+                                            | PreparationFailure::Pins(_)
+                                            | PreparationFailure::Plan(_)
+                                            | PreparationFailure::RootScratchAllocationFailure,
+                                        ) => {
+                                            return Err(
+                                                ResidentStatelessBifFailure::TerminalInstall,
+                                            );
+                                        }
+                                    };
+                                    let retained_zero_roots = retained_zero_roots.expect(
+                                        "selected unsupported port open admits its complete inventory",
+                                    );
+                                    let commit = prepared.build().map_err(|_| {
+                                        ResidentStatelessBifFailure::TerminalInstall
+                                    })?;
+                                    let (built, _objects, _words, retirement_incident) =
+                                        commit.into_parts();
+                                    if retirement_incident {
+                                        return Err(
+                                            ResidentStatelessBifFailure::TerminalInstall,
+                                        );
                                     }
-                                    Err(payload) => {
-                                        crate::host_attachment::retire_panic_contained(payload);
-                                        return Err(ResidentStatelessBifFailure::TerminalInstall);
-                                    }
-                                };
+                                    drop(retained_zero_roots);
+                                    let owner_nil = heap_scope.nil();
+                                    let mut installed =
+                                        [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
+                                    let mut roles = [owner_nil; 5];
+                                    heap_scope
+                                        .unpack_built_tuple_into(built, &mut roles)
+                                        .map_err(|_| {
+                                            ResidentStatelessBifFailure::TerminalInstall
+                                        })?;
+                                    installed[..5].copy_from_slice(&roles);
+                                    let exception = ResidentExceptionInstallMetadata::
+                                        bif_error_with_synthetic_frame(17)
+                                        .finish_installed(installed, owner_nil);
+                                    return Ok(Err(exception));
+                                }
+                                Ok(Err(ResidentPortCallError::SystemLimit)) => {
+                                    return Err(ResidentStatelessBifFailure::TerminalInstall);
+                                }
+                                Err(payload) => {
+                                    crate::host_attachment::retire_panic_contained(payload);
+                                    return Err(ResidentStatelessBifFailure::TerminalInstall);
+                                }
+                            };
                             let prepared_open = port_table
                                 .prepare_selected_port_open(target, owner)
                                 .map_err(|error| match error {
@@ -22444,10 +22554,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 return Err(ResidentStatelessBifFailure::TerminalInstall);
                             }
                             drop(retained_zero_roots);
-                            Ok((prepared_open, built))
+                            Ok(Ok((prepared_open, built)))
                         },
                     )
                     .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+                let (prepared_open, built) = match terminal {
+                    Ok(open) => open,
+                    Err(exception) => {
+                        let request = pending_request.take();
+                        let armed = match task.interp.arm_direct_port_call(request) {
+                            Ok(armed) => armed,
+                            Err((failure, request)) => {
+                                if let Err(payload) = request.retire() {
+                                    crate::host_attachment::retire_panic_contained(payload);
+                                }
+                                return Err(failure);
+                            }
+                        };
+                        task.interp.finish_direct_port_exception(armed, exception);
+                        return Ok(RunningSelectedPortSettlement::Continue);
+                    }
+                };
                 let request = pending_request.take();
                 let armed = match task.interp.arm_direct_port_call(request) {
                     Ok(armed) => armed,

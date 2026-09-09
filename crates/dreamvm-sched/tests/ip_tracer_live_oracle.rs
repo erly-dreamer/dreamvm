@@ -28,6 +28,8 @@
 //! lazy accept), `erts/emulator/beam/erl_trace.c` (send_to_tracer_nif port
 //! dispatch).
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use std::io::Read;
 use std::net::TcpStream;
 use std::sync::Arc;

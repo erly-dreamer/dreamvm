@@ -2285,7 +2285,7 @@ mod tests {
     #[cfg(feature = "term-heap-kernel-migration")]
     fn resident_selected_bif_errors_preserve_named_reason_codes() {
         let nil = dreamvm_term::execution_word_proof().nil();
-        for reason_code in [0, 3, 4, 6, 7, 15] {
+        for reason_code in [0, 3, 4, 6, 7, 15, 17] {
             let metadata =
                 ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(reason_code);
             let resident = metadata.finish_installed([nil; RESIDENT_EXCEPTION_TERM_CAPACITY], nil);

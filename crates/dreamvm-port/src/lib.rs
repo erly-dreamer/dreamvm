@@ -5,14 +5,16 @@
 //! process or open file descriptor, that an Erlang process owns and
 //! communicates with by sending and receiving messages. This crate owns the
 //! scheduler-side state for that abstraction: the port table, child-process
-//! I/O, port option parsing, the port-message protocol, and the two built-in
-//! linked-in drivers (`ram_file_drv` and `trace_ip_drv`).
+//! I/O, port option parsing, the port-message protocol, and built-in linked-in
+//! drivers.
 //!
 //! Most application authors do not interact with this crate directly. The
 //! public API for opening ports is the `erlang:open_port/2` BIF, dispatched by
 //! the interpreter through its scheduler-aware port intercept. `dreamvm-port`
 //! is for runtime integrations that own the scheduler drive loop and the port
-//! table it polls.
+//! table it polls. The default composition also implements OTP's linked-in
+//! `trace_ip_drv`; the selected composition currently rejects that driver as
+//! unsupported before opening a port.
 //!
 //! # Example
 //!
@@ -40,9 +42,10 @@
 //! DREAM implements the port abstraction in safe Rust on top of Tokio. Child
 //! stdout is read by a background task that frames data (raw, length-prefixed,
 //! or line-buffered) and delivers it through a channel the scheduler drains.
-//! The two OTP linked-in drivers that have no OS process (`ram_file_drv` for
-//! in-memory files, `trace_ip_drv` for the `dbg` IP tracer) are implemented
-//! directly in this crate rather than loaded as shared libraries.
+//! The in-memory `ram_file_drv` linked-in driver is available in both runtime
+//! compositions. The default composition also implements `trace_ip_drv` for
+//! the `dbg` IP tracer directly in this crate rather than loading it as a
+//! shared library.
 //!
 //! # Main entry points
 //!
@@ -52,7 +55,7 @@
 //! - [`PortConfig`]: the parsed `open_port/2` option set.
 //! - [`RamFilePort`]: the in-VM `ram_file_drv` driver backing
 //!   `file:open(Bin, [ram, ...])`.
-//! - [`IpTracerPort`]: the in-VM `trace_ip_drv` driver backing
+//! - `IpTracerPort`: the default-composition in-VM `trace_ip_drv` driver backing
 //!   `dbg:trace_port(ip, ...)`.
 //! - [`ops`]: the BIF body implementations for `open_port/2`,
 //!   `port_command/2`, `port_close/1`, `port_info/1,2`, and the `Port !
@@ -88,6 +91,7 @@
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 mod dispatch;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub mod ip_tracer;
 pub mod ops;
 mod port;
@@ -99,9 +103,7 @@ mod table;
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
-#[cfg(feature = "term-heap-kernel-migration")]
-#[doc(hidden)]
-pub use ip_tracer::SelectedEncodedTraceAdmission;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use ip_tracer::{IpTracerPort, OP_BINARY, OP_DROP, frame_binary, frame_drop};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use ops::{BangOpResult, dispatch_bang_op, port_connected_message};

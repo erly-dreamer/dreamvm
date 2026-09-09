@@ -2,67 +2,53 @@
 
 #[test]
 fn unsupported_selected_tracer_enablement_precedes_state_mutation() {
-    let trace = include_str!("../../dreamvm-bif-erlang/src/trace.rs");
-    assert_eq!(
-        trace
-            .matches("reject_unsupported_selected_trace_target(&parsed, how_bool)?;")
-            .count(),
-        3,
-        "all selected trace enable surfaces reject unsupported transports"
-    );
-    let rejection = trace
-        .split_once("fn reject_unsupported_selected_trace_target(")
-        .expect("the selected transport rejection remains explicit")
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let decoder = interp
+        .split_once("fn decode_selected_process_trace_flags(")
+        .expect("selected trace flag decoder remains present")
         .1
-        .split_once("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
-        .expect("the selected rejection precedes its default peer")
+        .split_once("fn decode_selected_trace_pattern_subject(")
+        .expect("selected trace flag decoder remains purpose-bounded")
         .0;
-    assert!(rejection.contains("how &&"));
-    assert!(rejection.contains("parsed.port_tracer.is_some()"));
-    assert!(rejection.contains("parsed.module_tracer.is_some()"));
-    assert!(rejection.contains("Exception::notsup()"));
+    let decoder: String = decoder.chars().filter(|ch| !ch.is_whitespace()).collect();
+    assert!(decoder.contains("value.as_port().ok().flatten().is_some()"));
+    assert!(decoder.contains("module.as_atom()"));
+    assert_eq!(
+        decoder
+            .matches("SelectedProcessTraceFlagsRejection::UnsupportedTracer")
+            .count(),
+        2,
+        "port and module tracer shapes remain distinct unsupported capabilities"
+    );
 
-    for (start, end) in [
-        (
-            "pub fn bif_erts_internal_trace_3(",
-            "pub fn bif_erts_internal_trace_4(",
-        ),
-        (
-            "pub fn bif_erts_internal_trace_4(",
-            "pub fn bif_erts_internal_trace_pattern_3(",
-        ),
-        (
-            "pub fn bif_erlang_trace_3(",
-            "pub fn bif_erts_internal_trace_pattern_4_impl(",
-        ),
-    ] {
-        let body = trace
-            .split_once(start)
-            .unwrap_or_else(|| panic!("missing trace surface {start}"))
-            .1
-            .split_once(end)
-            .unwrap_or_else(|| panic!("missing boundary {end}"))
-            .0;
-        let parse = body
-            .find("parse_flag_list(&flag_list)?")
-            .expect("flags parse");
-        let reject = body
-            .find("reject_unsupported_selected_trace_target")
-            .expect("selected route rejection");
-        assert!(parse < reject);
-        for mutation in [
-            "record_port_tracer",
-            "record_module_tracer",
-            "apply_trace_update",
-        ] {
-            if let Some(mutation) = body.find(mutation) {
-                assert!(
-                    reject < mutation,
-                    "{start} mutates before selected rejection"
-                );
-            }
-        }
-    }
+    let trace = interp
+        .split_once("fn try_intercept_selected_trace(")
+        .expect("selected trace interceptor remains present")
+        .1
+        .split_once("fn try_intercept_selected_trace_pattern(")
+        .expect("selected trace interceptor remains purpose-bounded")
+        .0;
+    let trace: String = trace.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let reject = trace
+        .find("SelectedProcessTraceFlagsRejection::UnsupportedTracer")
+        .expect("unsupported selected tracer has an explicit terminal");
+    let mutation = trace
+        .find("update_process_trace")
+        .expect("supported selected trace requests can mutate state");
+    assert!(reject < mutation);
+    assert!(trace[reject..mutation].contains("returnErr(self.selected_trace_notsup())"));
+
+    let notsup = interp
+        .split_once("fn selected_trace_notsup(")
+        .expect("selected trace notsup materializer remains present")
+        .1
+        .split_once("fn finish_selected_trace_count(")
+        .expect("selected trace notsup materializer remains purpose-bounded")
+        .0;
+    let notsup: String = notsup.chars().filter(|ch| !ch.is_whitespace()).collect();
+    assert!(
+        notsup.contains("request_bif_atom_materialization(\"notsup\",17,\"erlang\",\"trace\",3)")
+    );
 }
 
 #[test]
@@ -72,16 +58,16 @@ fn route_snapshot_is_explicit_priority_ordered_and_never_falls_through() {
         .split_once("pub fn snapshot_selected_exit_trace(")
         .expect("the selected route classifier remains present")
         .1
-        .split_once("fn reject_unsupported_selected_trace_target(")
-        .expect("the classifier precedes enablement policy")
+        .split_once("pub enum SelectedTracePatternPublication")
+        .expect("the classifier remains purpose-bounded")
         .0;
     let module = classifier.find(".module_tracers").expect("module route");
-    let ip = classifier.find(".port_tracers").expect("IP route");
     let process = classifier.find("let Some(tracer)").expect("process route");
-    assert!(module < ip && ip < process);
+    assert!(module < process);
     assert!(classifier.contains("if tracer == *tracee"));
     assert!(classifier.contains("SelectedExitTraceSnapshot::UnsupportedModule"));
-    assert!(classifier.contains("SelectedExitTraceSnapshot::UnsupportedIp"));
+    assert!(!classifier.contains(".port_tracers"));
+    assert!(!classifier.contains("SelectedExitTraceSnapshot::UnsupportedIp"));
     assert!(!classifier.contains("current_or_fallback"));
 
     let kernel = include_str!("../src/process_kernel.rs");
@@ -93,7 +79,7 @@ fn route_snapshot_is_explicit_priority_ordered_and_never_falls_through() {
         .expect("the bridge remains purpose-bounded")
         .0;
     assert!(bridge.contains("selected process exit reached an unsupported module tracer"));
-    assert!(bridge.contains("selected process exit reached an unsupported IP tracer"));
+    assert!(!bridge.contains("selected process exit reached an unsupported IP tracer"));
     assert!(bridge.contains("selected exit trace lacks its explicit VM registry authority"));
 }
 

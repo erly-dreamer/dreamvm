@@ -652,6 +652,7 @@ pub struct VmRegistries {
     /// OTP analog: a process traced by `{tracer, Port}` carries a port-kind
     /// `ErtsTracer` (`erl_bif_trace.c` accepts `is_internal_port(tracer)` in
     /// the tracer-validation path).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub port_tracers: RwLock<HashMap<dreamvm_term::Pid, dreamvm_term::Port>>,
 
     /// Maps a traced process's `Pid` to the custom `erl_tracer` MODULE installed
@@ -890,6 +891,7 @@ impl VmRegistries {
             system_profile_active: AtomicBool::new(false),
             msacc_enabled: AtomicBool::new(false),
             msacc_counters: std::sync::Mutex::new(HashMap::new()),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             port_tracers: RwLock::new(HashMap::new()),
             module_tracers: RwLock::new(HashMap::new()),
             io_input_bytes: AtomicU64::new(0),

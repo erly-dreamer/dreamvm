@@ -577,15 +577,14 @@ pub enum SelectedExitTraceSnapshot {
     Process(dreamvm_process::SelectedExitTraceRequest),
     /// A custom `erl_tracer` module has route priority but no selected adapter.
     UnsupportedModule,
-    /// An IP tracer port has route priority but no selected adapter.
-    UnsupportedIp,
 }
 
 /// Resolve and snapshot one selected exit trace against an explicit VM.
 ///
-/// Module and IP routes retain OTP's priority over the PCB process tracer.
-/// They are returned loudly as unsupported rather than silently falling
-/// through to a lower-priority mailbox route.
+/// A module route retains OTP's priority over the PCB process tracer and is
+/// returned loudly as unsupported rather than silently falling through to a
+/// lower-priority mailbox route. Selected IP-tracer enablement is rejected
+/// before the VM can record a route.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub fn snapshot_selected_exit_trace(
@@ -604,14 +603,6 @@ pub fn snapshot_selected_exit_trace(
         .contains_key(tracee)
     {
         return SelectedExitTraceSnapshot::UnsupportedModule;
-    }
-    if vm
-        .port_tracers
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains_key(tracee)
-    {
-        return SelectedExitTraceSnapshot::UnsupportedIp;
     }
     let Some(tracer) = tracer else {
         return SelectedExitTraceSnapshot::None;
@@ -979,25 +970,6 @@ pub fn prepare_selected_exception_from_event(
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
-fn reject_unsupported_selected_trace_target(
-    parsed: &ParsedTraceFlags,
-    how: bool,
-) -> Result<(), Exception> {
-    if how && (parsed.port_tracer.is_some() || parsed.module_tracer.is_some()) {
-        return Err(Exception::notsup());
-    }
-    Ok(())
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn reject_unsupported_selected_trace_target(
-    _parsed: &ParsedTraceFlags,
-    _how: bool,
-) -> Result<(), Exception> {
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Port-tracer association (IP-tracer port path)
 // ---------------------------------------------------------------------------
@@ -1019,6 +991,7 @@ fn reject_unsupported_selected_trace_target(
 /// OTP: the per-tracee `ErtsTracer` carries the port directly; DREAM keeps the
 /// port out of the hot PCB field and in this side map (see
 /// `VmRegistries::port_tracers`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn record_port_tracer(spec: &Term, port: &dreamvm_term::Port, how: bool) {
     let ReprView::Pid(p) = spec.view() else {
         return;
@@ -1046,6 +1019,7 @@ fn record_port_tracer(spec: &Term, port: &dreamvm_term::Port, how: bool) {
 ///
 /// Panics if the current VM's `port_tracers` `RwLock` is poisoned, i.e. a
 /// prior holder of the lock panicked while holding it.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn port_tracer_for(tracee: &DreamPid) -> Option<dreamvm_term::Port> {
     let vm = trace_vm();
     let map = vm.port_tracers.read().unwrap();
@@ -1138,6 +1112,7 @@ pub fn remove_module_tracer(table: &mut dreamvm_process::ResidentOps<'_>, tracee
 // IP-tracer emit routing: the deliver-site fork (process tracer vs port tracer)
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 thread_local! {
     /// Trace terms destined for an IP-tracer *port*, queued by the emit sites
     /// during a dispatch slot and drained by the scheduler at the slot boundary
@@ -1323,7 +1298,7 @@ thread_local! {
     /// means applying loaded bytecode on a scheduled process -- which only the
     /// scheduler (L8) can spawn (the native-callback-into-BEAM transient applier,
     /// `docs/design/native/native-callback-into-beam.md`). This thread-local is the
-    /// seam, mirroring [`PENDING_IP_TRACE`]: the emit path pushes a decomposed
+    /// seam, mirroring the default IP-tracer queue: the emit path pushes a decomposed
     /// [`ModuleTraceIntent`] here, and the scheduler drains it post-slot and
     /// spawns the appliers. Same-slot drain keeps the VM terms valid (no
     /// off-heaping needed at the push site; the scheduler off-heaps the
@@ -1431,7 +1406,7 @@ fn ts_type_atom(table: &dreamvm_process::ResidentOps<'_>, tracee: &DreamPid) -> 
 }
 
 /// Drain the module-trace intents queued this slot (FIFO), for the scheduler's
-/// post-slot module-tracer applier spawn. Mirrors [`drain_pending_ip_traces`].
+/// post-slot module-tracer applier spawn. Mirrors the default IP-tracer drain.
 pub fn drain_pending_module_traces() -> Vec<ModuleTraceIntent> {
     PENDING_MODULE_TRACE.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
@@ -1447,11 +1422,13 @@ pub fn has_pending_module_traces() -> bool {
 /// to `dreamvm_port::PortTable::route_trace_to_ip_tracer`, after which the
 /// scheduler calls `flush_ip_tracers` to write the framed bytes to the sockets.
 /// Returns the queued pairs in emit order (FIFO), draining the thread-local.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn drain_pending_ip_traces() -> Vec<(u64, Term)> {
     PENDING_IP_TRACE.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
 
 /// `true` when this scheduler thread has IP-tracer terms queued.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn has_pending_ip_traces() -> bool {
     PENDING_IP_TRACE.with(|q| !q.borrow().is_empty())
 }
@@ -1730,7 +1707,6 @@ pub fn bif_erts_internal_trace_3(
     };
 
     let parsed = parse_flag_list(&flag_list)?;
-    reject_unsupported_selected_trace_target(&parsed, how_bool)?;
     local_pid_key(caller, table)?;
 
     if let Some(port) = &parsed.port_tracer {
@@ -1786,7 +1762,6 @@ pub fn bif_erts_internal_trace_4(
     };
 
     let parsed = parse_flag_list(&flag_list)?;
-    reject_unsupported_selected_trace_target(&parsed, how_bool)?;
     local_pid_key(caller, table)?;
 
     if let Some(port) = &parsed.port_tracer {
@@ -3410,7 +3385,6 @@ pub fn bif_erlang_trace_3(
         _ => return Err(Exception::badarg_no_interner()),
     };
     let parsed = parse_flag_list(&flag_list)?;
-    reject_unsupported_selected_trace_target(&parsed, how_bool)?;
     if let Some(port) = &parsed.port_tracer {
         record_port_tracer(&pid_port_spec, port, how_bool);
     }
@@ -7013,7 +6987,7 @@ mod tests {
     fn selected_exit_snapshot_preserves_route_priority_and_self_suppression() {
         use crate::vm_registries::ModuleTracer;
         use dreamvm_term::OffHeapTerm;
-        use erly_symbols::{Atom as SymAtom, Port as SymPort};
+        use erly_symbols::Atom as SymAtom;
 
         let guard = VmGuard::new();
         let tracee = guard.pid(10);
@@ -7022,16 +6996,6 @@ mod tests {
         assert!(matches!(
             snapshot_selected_exit_trace(guard.registries(), &tracee, flags, Some(tracer.clone())),
             SelectedExitTraceSnapshot::Process(_)
-        ));
-
-        let node = SymAtom::from_utf8(b"nonode@nohost").unwrap();
-        guard.registries().port_tracers.write().unwrap().insert(
-            tracee.clone(),
-            dreamvm_term::Port::external(SymPort::new(node, 7, 0)),
-        );
-        assert!(matches!(
-            snapshot_selected_exit_trace(guard.registries(), &tracee, flags, Some(tracer.clone())),
-            SelectedExitTraceSnapshot::UnsupportedIp
         ));
 
         guard.registries().module_tracers.write().unwrap().insert(
@@ -7047,7 +7011,6 @@ mod tests {
         ));
 
         guard.registries().module_tracers.write().unwrap().clear();
-        guard.registries().port_tracers.write().unwrap().clear();
         assert!(matches!(
             snapshot_selected_exit_trace(guard.registries(), &tracee, flags, Some(tracee.clone())),
             SelectedExitTraceSnapshot::None

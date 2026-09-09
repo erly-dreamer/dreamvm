@@ -12536,6 +12536,7 @@ impl Scheduler {
         // Gate the thread-local checks on `has_ip_tracers`: when no IP tracer
         // port exists, the pending queue can never be non-empty, so the
         // thread-local access is pure waste (~1% of ring's cycles).
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if self.io.port_table.has_ip_tracers() {
             if dreamvm_bif_erlang::trace::has_pending_ip_traces() {
                 let pending_ip_traces = dreamvm_bif_erlang::trace::drain_pending_ip_traces();

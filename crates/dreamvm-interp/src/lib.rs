@@ -1889,11 +1889,19 @@ impl ProcessBifCtx<'_> {
         {
             return false;
         }
-        if self
-            .port_table
-            .as_ref()
-            .is_some_and(|pt| pt.has_pending_messages() || !pt.is_empty() || pt.has_ip_tracers())
-        {
+        if self.port_table.as_ref().is_some_and(|pt| {
+            if pt.has_pending_messages() || !pt.is_empty() {
+                return true;
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                pt.has_ip_tracers()
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                false
+            }
+        }) {
             return false;
         }
         if self.halt_request.as_ref().is_some_and(|h| h.is_some()) {
@@ -7822,6 +7830,7 @@ pub enum ResidentPortCallRecipe {
     OpenOwned {
         name_argument: usize,
         options_argument: usize,
+        module: Atom,
     },
     /// `port_command/2,3`, retaining iodata and optional policy-list roles.
     CommandOwned {
@@ -7932,6 +7941,19 @@ pub struct PreparedResidentPortArgumentDetach {
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
+/// One request-qualified port-call argument prepared for pinning.
+///
+/// The inert word is private to this move-only carrier. The scheduler creates
+/// it before entering the complete running root inventory, then consumes it
+/// inside that inventory if an exception frame needs the original argument.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prepared port argument pin must be consumed or retired"]
+pub struct PreparedResidentPortArgumentPin {
+    word: ProcessWord,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentPortArgumentDetach {
     /// Detach the exact prepared argument while its source inventory is held.
@@ -7965,6 +7987,22 @@ impl PreparedResidentPortArgumentDetach {
         }
         scope
             .detach_owned_term(lease, word)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentPortArgumentPin {
+    /// Pin the exact prepared argument while its source inventory is held.
+    pub fn pin(
+        self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    ) -> Result<dreamvm_term::RegionSetPinnedTerm, ResidentStatelessBifFailure> {
+        scope
+            .with_term_ref(self.word, |value| {
+                dreamvm_gc::ProcessTermScope::pin_term_ref(&value)
+            })
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
     }
 }
@@ -19603,6 +19641,51 @@ struct SelectedProcessTraceFlags {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectedProcessTraceFlagsRejection {
+    Badarg,
+    UnsupportedTracer,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectedProcessTraceFlagDisposition {
+    Supported,
+    UnsupportedTracer,
+    Badarg,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Default)]
+struct SelectedProcessTraceFlagScan {
+    unsupported_tracer: bool,
+    badarg: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedProcessTraceFlagScan {
+    fn observe(&mut self, disposition: SelectedProcessTraceFlagDisposition) {
+        match disposition {
+            SelectedProcessTraceFlagDisposition::Supported => {}
+            SelectedProcessTraceFlagDisposition::UnsupportedTracer => {
+                self.unsupported_tracer = true;
+            }
+            SelectedProcessTraceFlagDisposition::Badarg => self.badarg = true,
+        }
+    }
+
+    fn finish(self, proper: bool) -> Option<SelectedProcessTraceFlagsRejection> {
+        if self.badarg || !proper {
+            Some(SelectedProcessTraceFlagsRejection::Badarg)
+        } else if self.unsupported_tracer {
+            Some(SelectedProcessTraceFlagsRejection::UnsupportedTracer)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedTracePatternSubject {
     key: dreamvm_trace::registry::MfaKey,
     module: Option<Atom>,
@@ -20080,65 +20163,158 @@ fn decode_selected_process_trace_flags(
     context: &dreamvm_process::ProcessTermContext<'_>,
     word: ExecutionWord,
     default_tracer: &Pid,
-) -> Result<SelectedProcessTraceFlags, ()> {
+) -> Result<SelectedProcessTraceFlags, SelectedProcessTraceFlagsRejection> {
     with_selected_resident_term(context, word, |flag_list| {
         let mut flags = 0_u32;
         let mut tracer = None;
-        let mut rejected = false;
+        let mut scan = SelectedProcessTraceFlagScan::default();
         let visit = flag_list
             .visit_list(64, |item| {
                 let RegionSetListItem::Element(item) = item else {
-                    rejected = true;
+                    scan.observe(SelectedProcessTraceFlagDisposition::Badarg);
                     return false;
                 };
-                if item.tuple_arity().ok().flatten() == Some(2) {
+                let arity = item.tuple_arity().ok().flatten();
+                if arity == Some(2) {
                     let tag_is_tracer = item
                         .with_tuple_element(0, |tag| tag.atom_name_is("tracer"))
                         .ok()
                         .flatten()
                         .and_then(Result::ok)
                         .unwrap_or(false);
-                    let pid = item
-                        .with_tuple_element(1, |value| selected_resident_pid(&value))
+                    if !tag_is_tracer {
+                        scan.observe(SelectedProcessTraceFlagDisposition::Badarg);
+                        return true;
+                    }
+                    let decoded = item
+                        .with_tuple_element(1, |value| {
+                            if let Ok(Some(pid)) = value.with_pid(Clone::clone) {
+                                Ok(Some(pid))
+                            } else if value.as_port().ok().flatten().is_some() {
+                                Err(SelectedProcessTraceFlagsRejection::UnsupportedTracer)
+                            } else {
+                                Err(SelectedProcessTraceFlagsRejection::Badarg)
+                            }
+                        })
+                        .ok()
+                        .flatten();
+                    match decoded {
+                        Some(Ok(Some(pid))) => tracer = Some(pid),
+                        Some(Err(error)) => {
+                            scan.observe(match error {
+                                SelectedProcessTraceFlagsRejection::Badarg => {
+                                    SelectedProcessTraceFlagDisposition::Badarg
+                                }
+                                SelectedProcessTraceFlagsRejection::UnsupportedTracer => {
+                                    SelectedProcessTraceFlagDisposition::UnsupportedTracer
+                                }
+                            });
+                        }
+                        _ => {
+                            scan.observe(SelectedProcessTraceFlagDisposition::Badarg);
+                        }
+                    }
+                    return true;
+                }
+                if arity == Some(3) {
+                    let module_tracer = item
+                        .with_tuple_element(0, |tag| tag.atom_name_is("tracer"))
                         .ok()
                         .flatten()
-                        .and_then(Result::ok);
-                    if !tag_is_tracer || pid.is_none() {
-                        rejected = true;
-                        return false;
-                    }
-                    tracer = pid;
+                        .and_then(Result::ok)
+                        .unwrap_or(false)
+                        && item
+                            .with_tuple_element(1, |module| module.as_atom())
+                            .ok()
+                            .flatten()
+                            .and_then(Result::ok)
+                            .flatten()
+                            .is_some();
+                    scan.observe(if module_tracer {
+                        SelectedProcessTraceFlagDisposition::UnsupportedTracer
+                    } else {
+                        SelectedProcessTraceFlagDisposition::Badarg
+                    });
                     return true;
                 }
                 let atom = item.as_atom().ok().flatten();
                 let Some(atom) = atom else {
-                    rejected = true;
-                    return false;
+                    scan.observe(SelectedProcessTraceFlagDisposition::Badarg);
+                    return true;
                 };
                 let Some(flag) = dreamvm_trace::flags::flag_from_atom(atom.as_str()) else {
-                    rejected = true;
-                    return false;
+                    scan.observe(SelectedProcessTraceFlagDisposition::Badarg);
+                    return true;
                 };
                 let supported = dreamvm_trace::flags::TRACE_CALLS
                     | dreamvm_trace::flags::TRACE_ARITY_ONLY
                     | dreamvm_trace::flags::TRACE_SEND
                     | dreamvm_trace::flags::TRACE_TS_TYPE_MASK;
                 if flag & !supported != 0 {
-                    rejected = true;
-                    return false;
+                    scan.observe(SelectedProcessTraceFlagDisposition::Badarg);
+                    return true;
                 }
                 flags |= flag;
+                scan.observe(SelectedProcessTraceFlagDisposition::Supported);
                 true
             })
             .map_err(|_| ())?;
-        if rejected || !matches!(visit, RegionSetListVisit::Proper { .. }) {
-            return Err(());
+        if let Some(rejection) = scan.finish(matches!(visit, RegionSetListVisit::Proper { .. })) {
+            return Ok(Err(rejection));
         }
-        Ok(SelectedProcessTraceFlags {
+        Ok(Ok(SelectedProcessTraceFlags {
             flags,
             tracer: tracer.unwrap_or_else(|| default_tracer.clone()),
-        })
+        }))
     })
+    .map_err(|_| SelectedProcessTraceFlagsRejection::Badarg)?
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_process_trace_flag_tests {
+    use super::{
+        SelectedProcessTraceFlagDisposition as Disposition, SelectedProcessTraceFlagScan,
+        SelectedProcessTraceFlagsRejection as Rejection,
+    };
+
+    fn classify(dispositions: &[Disposition], proper: bool) -> Option<Rejection> {
+        let mut scan = SelectedProcessTraceFlagScan::default();
+        for disposition in dispositions {
+            scan.observe(*disposition);
+        }
+        scan.finish(proper)
+    }
+
+    #[test]
+    fn malformed_trace_options_override_unsupported_targets_in_every_order() {
+        assert_eq!(
+            classify(&[Disposition::UnsupportedTracer, Disposition::Badarg], true),
+            Some(Rejection::Badarg)
+        );
+        assert_eq!(
+            classify(&[Disposition::Badarg, Disposition::UnsupportedTracer], true),
+            Some(Rejection::Badarg)
+        );
+    }
+
+    #[test]
+    fn improper_trace_tail_overrides_an_unsupported_target() {
+        assert_eq!(
+            classify(&[Disposition::UnsupportedTracer], false),
+            Some(Rejection::Badarg)
+        );
+    }
+
+    #[test]
+    fn wholly_valid_unsupported_target_remains_notsup() {
+        assert_eq!(
+            classify(
+                &[Disposition::Supported, Disposition::UnsupportedTracer],
+                true
+            ),
+            Some(Rejection::UnsupportedTracer)
+        );
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -36257,6 +36433,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         })
     }
 
+    /// Prepare one direct port argument for pinning inside the running root
+    /// inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_direct_port_argument_pin(
+        &self,
+        request: &ResidentPortSettlementRequest,
+        argument: usize,
+    ) -> Result<PreparedResidentPortArgumentPin, ResidentStatelessBifFailure> {
+        let word = self.direct_port_argument_word(request, argument)?;
+        Ok(PreparedResidentPortArgumentPin {
+            word,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_direct_port_word(
         &mut self,
@@ -36374,6 +36566,28 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
         }
         self.commit_direct_port_continuation(request);
+    }
+
+    /// Install a scheduler-built direct port BIF exception without advancing.
+    ///
+    /// The armed terminal owns the exact lexical request. A tail call's
+    /// reserved return continuation is cancelled because exception unwinding,
+    /// rather than the ordinary tail-return prologue, now owns control flow.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_direct_port_exception(
+        &mut self,
+        armed: ArmedResidentPortSettlementRequest,
+        exception: dreamvm_error::ResidentException,
+    ) {
+        let request = armed.request;
+        debug_assert!(self.validate_direct_port_call(&request).is_ok());
+        if request.tail {
+            assert!(self.direct_tail_return_pending);
+            assert!(!self.direct_tail_return_after_yielding);
+            self.direct_tail_return_pending = false;
+        }
+        self.install_resident_exception(exception);
     }
 
     /// Consume one selected port continuation after the scheduler has
@@ -37393,10 +37607,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         function: &'static str,
         arity: usize,
     ) -> Result<InterpError, ResidentExceptionMaterializationFailure> {
+        self.request_bif_atom_materialization("badarg", 3, module, function, arity)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn request_bif_atom_materialization(
+        &mut self,
+        reason: &'static str,
+        reason_code: u8,
+        module: &'static str,
+        function: &'static str,
+        arity: usize,
+    ) -> Result<InterpError, ResidentExceptionMaterializationFailure> {
         if arity > self.x_regs.len() {
             return Err(ResidentExceptionMaterializationFailure::StaleRequest);
         }
-        let plan = PreparedTermBuildPlan::build(arity, |builder, roots| {
+        let plan = PreparedTermBuildPlan::build(arity, move |builder, roots| {
             let mut args = builder.nil()?;
             for ordinal in (0..arity).rev() {
                 let value = builder.existing(
@@ -37406,7 +37632,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 )?;
                 args = builder.cons(value, args)?;
             }
-            let reason = builder.atom(Atom::known("badarg"))?;
+            let reason = builder.atom(Atom::known(reason))?;
             let module = builder.atom(
                 Atom::from_utf8(module.as_bytes())
                     .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
@@ -37425,7 +37651,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.request_resident_exception_materialization(
             ResidentExceptionRootSelection::x_prefix(arity),
             plan,
-            ResidentExceptionInstallMetadata::bif_badarg_with_synthetic_frame(),
+            ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(reason_code),
         )
     }
 
@@ -58753,6 +58979,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_trace_notsup(&mut self) -> InterpError {
+        self.process
+            .request_bif_atom_materialization("notsup", 17, "erlang", "trace", 3)
+            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn finish_selected_trace_count(
         &mut self,
         dispatch: SelectedTracePatternDispatch,
@@ -58817,7 +59050,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             &self.process.pid,
         ) {
             Ok(parsed) => parsed,
-            Err(()) => return Err(self.selected_trace_badarg()),
+            Err(SelectedProcessTraceFlagsRejection::Badarg) => {
+                return Err(self.selected_trace_badarg());
+            }
+            Err(SelectedProcessTraceFlagsRejection::UnsupportedTracer) => {
+                return Err(self.selected_trace_notsup());
+            }
         };
         let selected_events =
             parsed.flags & (dreamvm_trace::flags::TRACE_CALLS | dreamvm_trace::flags::TRACE_SEND);
@@ -60821,6 +61059,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("open_port", 2) => ResidentPortCallRecipe::OpenOwned {
                     name_argument: 0,
                     options_argument: 1,
+                    module: Atom::from_utf8(module_name.as_bytes())
+                        .map_err(|_| ResidentStatelessBifFailure::Dispatch)?,
                 },
                 ("port_command", 2 | 3) => ResidentPortCallRecipe::CommandOwned {
                     target: resolve_target(0)?,
