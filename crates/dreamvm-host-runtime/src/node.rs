@@ -3467,7 +3467,12 @@ impl Node {
                 }
             };
             let indexed_tx = completion_tx.clone();
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             let sender = CompletionSender::new_monitored(move |completion| {
+                let _ = indexed_tx.send((index, completion));
+            });
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let sender = CompletionSender::new_monitored_owned(move |completion| {
                 let _ = indexed_tx.send((index, completion));
             });
             match deadline.run(self.eval.request_call(alias, sender, send_dest, envelope)) {

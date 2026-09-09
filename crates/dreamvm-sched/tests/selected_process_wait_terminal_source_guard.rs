@@ -1,4 +1,4 @@
-//! Source guard for exact selected `ProcessHandle` lifecycle-wait terminals.
+//! Source guards for exact selected off-VM monitored completion terminals.
 
 const NODE_SOURCE: &str = include_str!("../../dreamvm-host-runtime/src/node.rs");
 
@@ -61,8 +61,84 @@ fn selected_wait_channels_carry_exact_owned_outcomes() {
         NODE_SOURCE
             .matches("CompletionSender::new_monitored_owned")
             .count(),
-        2
+        3
     );
+}
+
+#[test]
+fn selected_blocking_multi_call_indexes_exact_owned_completions() {
+    let multi_call = function_slice(
+        NODE_SOURCE,
+        "fn multi_call_blocking_inner<R: Request + Send + Sync + 'static>(",
+        "    /// Send `msg` to `to` without waiting for a reply, awaiting ingress",
+    )
+    .lines()
+    .map(str::trim_start)
+    .collect::<Vec<_>>()
+    .join("\n");
+
+    let default_sender = concat!(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n",
+        "let sender = CompletionSender::new_monitored(move |completion| {\n",
+        "let _ = indexed_tx.send((index, completion));\n",
+        "});",
+    );
+    let selected_sender = concat!(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n",
+        "let sender = CompletionSender::new_monitored_owned(move |completion| {\n",
+        "let _ = indexed_tx.send((index, completion));\n",
+        "});",
+    );
+    let selected_reply = concat!(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n",
+        "{\n",
+        "decode_selected_call_reply::<R::Reply>(term)\n",
+        "}",
+    );
+    let default_reply = concat!(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n",
+        "{\n",
+        "decode_call_reply::<R::Reply>(term.as_term())\n",
+        "}",
+    );
+    let selected_reason = concat!(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n",
+        "{\n",
+        "Err(CallError::ServerDown(reason))\n",
+        "}",
+    );
+    let default_reason = concat!(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n",
+        "{\n",
+        "Err(CallError::ServerDown(OwnedTerm::from_raw(reason.as_term())))\n",
+        "}",
+    );
+
+    assert!(multi_call.contains(default_sender));
+    assert!(multi_call.contains(selected_sender));
+    assert_eq!(
+        multi_call
+            .matches("CompletionSender::new_monitored_owned")
+            .count(),
+        1,
+    );
+    assert_eq!(
+        multi_call
+            .matches("indexed_tx.send((index, completion))")
+            .count(),
+        2,
+    );
+    assert!(multi_call.contains(selected_reply));
+    assert!(multi_call.contains(default_reply));
+    assert!(multi_call.contains(selected_reason));
+    assert!(multi_call.contains(default_reason));
+    assert!(!multi_call.contains("indexed_tx.send((index, completion.clone()))"));
+    assert!(!multi_call.contains("decode_selected_call_reply::<R::Reply>(term.clone())"));
+    assert!(!multi_call.contains("CallError::ServerDown(reason.clone())"));
+    assert_eq!(multi_call.matches("OffHeapTerm::detach").count(), 1);
+    assert_eq!(multi_call.matches("OwnedTerm::from_raw").count(), 1);
+    assert_eq!(multi_call.matches(".as_term()").count(), 2);
+    assert!(!multi_call.contains("into_raw"));
 }
 
 #[test]

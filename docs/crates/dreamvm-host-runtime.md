@@ -149,7 +149,10 @@ reduces resolution, destination, timeout, shutdown, invalid-reply, or decoding
 failures to an unexplained destination. One deadline covers the complete
 fan-out. The blocking form runs `global` and `via` lookup through its blocking
 BEAM runner under that same deadline, so both forms accept the same destination
-set and retain lookup failures as `CallError::Resolve`.
+set and retain lookup failures as `CallError::Resolve`. In the selected
+composition, its indexed one-shot routes move exact owned replies and exit
+reasons into the gather channel. Arrival order never changes input order, and
+neither terminal is cloned or reconstructed through the legacy term family.
 
 `NodeDest::global` and `NodeDest::via` encode arbitrary Rust names into
 `OwnedTerm` once. `NodeDest` keeps its representation private and exposes
