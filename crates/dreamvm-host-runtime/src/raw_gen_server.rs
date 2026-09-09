@@ -783,6 +783,7 @@ impl ReplyTo {
     /// shape `reply_term` accepts once the value itself converts; this path
     /// exists to surface a contract violation rather than to model an
     /// expected failure.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn reply(self, value: EtfTerm) -> Result<(), ReplyError> {
         let value = dreamvm_etf::etf_to_dream_in_domain(
             &value,
@@ -797,6 +798,38 @@ impl ReplyTo {
         match tx.reply_term(self.inner, value) {
             Ok(()) => Ok(()),
             Err(SubstrateError::ChannelClosed) => Err(ReplyError::VmStopped),
+            Err(error) => panic!("valid raw reply capability was rejected: {error}"),
+        }
+    }
+
+    /// Queue a reply through the VM that created this capability.
+    ///
+    /// This method is synchronous and nonblocking. The selected runtime keeps
+    /// the complete reply tag and ETF value as a semantic source until the
+    /// destination scheduler constructs the reply tuple.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReplyError::TermConversion`] when `value` cannot be admitted
+    /// by the selected semantic encoder, or [`ReplyError::VmStopped`] if the VM
+    /// no longer accepts process effects.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the substrate rejects the reply for an invariant failure
+    /// other than term conversion or a closed VM channel. Every `ReplyTo` this
+    /// crate hands out is unscoped and targets a pid or alias.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn reply(self, value: EtfTerm) -> Result<(), ReplyError> {
+        let mut tx =
+            self.host_op_tx
+                .into_substrate(self.pid_gen, self.atom_table, self.service_pid);
+        match tx.reply_etf(self.inner, value) {
+            Ok(()) => Ok(()),
+            Err(SubstrateError::ChannelClosed) => Err(ReplyError::VmStopped),
+            Err(SubstrateError::TermConversion(error)) => Err(ReplyError::TermConversion(
+                TermConversionError(TermConversionErrorKind::Substrate(error)),
+            )),
             Err(error) => panic!("valid raw reply capability was rejected: {error}"),
         }
     }
@@ -839,6 +872,8 @@ enum TermConversionErrorKind {
     Etf(dreamvm_etf::EtfError),
     #[cfg(feature = "term-heap-kernel-migration")]
     Selected(dreamvm_etf::SelectedEtfTermBuildRecipeFailure),
+    #[cfg(feature = "term-heap-kernel-migration")]
+    Substrate(String),
 }
 
 impl std::fmt::Display for TermConversionError {
@@ -847,6 +882,8 @@ impl std::fmt::Display for TermConversionError {
             TermConversionErrorKind::Etf(error) => error.fmt(f),
             #[cfg(feature = "term-heap-kernel-migration")]
             TermConversionErrorKind::Selected(error) => error.fmt(f),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            TermConversionErrorKind::Substrate(error) => error.fmt(f),
         }
     }
 }
@@ -857,6 +894,8 @@ impl std::error::Error for TermConversionError {
             TermConversionErrorKind::Etf(error) => Some(error),
             #[cfg(feature = "term-heap-kernel-migration")]
             TermConversionErrorKind::Selected(error) => Some(error),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            TermConversionErrorKind::Substrate(_) => None,
         }
     }
 }

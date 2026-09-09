@@ -157,6 +157,7 @@ fn selected_timeout_arms_one_owned_payload_and_retires_stale_fires() {
 #[test]
 fn selected_closes_raw_timeout_reply_and_hosted_exit_surfaces() {
     let host = source("crates/dreamvm-host-runtime/src/gen_server_host.rs");
+    let raw = source("crates/dreamvm-host-runtime/src/raw_gen_server.rs");
     let substrate = source("crates/dreamvm-node-substrate/src/lib.rs");
     let host_op = source("crates/dreamvm-node-substrate/src/host_op.rs");
     let kernel = source("crates/dreamvm-sched/src/process_kernel.rs");
@@ -199,7 +200,87 @@ fn selected_closes_raw_timeout_reply_and_hosted_exit_surfaces() {
         &substrate,
         "#[cfg(feature = \"term-heap-kernel-migration\")]\n    pub fn reply_etf(",
     );
+    for required in [
+        "reply_to.into_unscoped_etf_parts()",
+        "dreamvm_etf::owned_to_etf(reply_tag)",
+        "EtfTerm::Tuple(vec![reply_tag, reply])",
+        "ReplyTarget::Pid(pid)",
+        "SendDest::LocalPid(pid)",
+        "SendDest::RemotePid(pid)",
+        "ReplyTarget::Alias(alias_ref)",
+        "SendDest::LocalAliasRef { alias_ref }",
+        "SendDest::AliasRef { alias_ref }",
+    ] {
+        assert!(
+            selected_reply.contains(required),
+            "selected raw reply lost route or complete-tag step: {required}",
+        );
+    }
     assert!(selected_reply.contains("self.push_selected_send(dest, &message)"));
+
+    let selected_send = item_body(&substrate, "fn push_selected_send(");
+    let prepare = selected_send
+        .find("SelectedHostSendSource::from_etf(message, &self.identity_domain)")
+        .expect("selected raw reply prepares one semantic source");
+    let publish = selected_send[prepare..]
+        .find(".send_host_source(self.send_from(), dest, source)")
+        .map(|offset| prepare + offset)
+        .expect("selected raw reply publishes through the host source lane");
+    let refuse = selected_send[publish..]
+        .find(".map_err(|source|")
+        .map(|offset| publish + offset)
+        .expect("selected raw reply recovers a refused source");
+    let retire = selected_send[refuse..]
+        .find("drop(source)")
+        .map(|offset| refuse + offset)
+        .expect("selected raw reply retires the exact refused source");
+    assert!(prepare < publish && publish < refuse && refuse < retire);
+
+    assert!(raw.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    pub fn reply(self, value: EtfTerm)"
+    ));
+    let deferred_reply = item_body(
+        &raw,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    pub fn reply(self, value: EtfTerm)",
+    );
+    assert!(deferred_reply.contains("tx.reply_etf(self.inner, value)"));
+    assert!(deferred_reply.contains("Err(SubstrateError::ChannelClosed)"));
+    assert!(deferred_reply.contains("TermConversionErrorKind::Substrate(error)"));
+    for forbidden in [
+        "DreamTerm",
+        "OffHeapTerm",
+        "etf_to_dream",
+        "reply_term(",
+        ".clone()",
+    ] {
+        assert!(
+            !deferred_reply.contains(forbidden),
+            "selected deferred raw reply regained legacy authority: {forbidden}",
+        );
+    }
+
+    let selected_facade = item_body(&host, "fn serve_one_facade_owned<G: RawGenServer>(");
+    let system = selected_facade
+        .find("OpenGenServerDelivery::System {")
+        .expect("selected raw facade retains its system arm");
+    let system = &selected_facade[system..];
+    let project = system
+        .find("dreamvm_etf::owned_to_etf(request)")
+        .expect("selected raw system request consumes its exact owner");
+    let classify = system[project..]
+        .find("classify_system_message(request)")
+        .map(|offset| project + offset)
+        .expect("selected raw system request is classified directly");
+    let retire_source = system[classify..]
+        .find("drop(source)")
+        .map(|offset| classify + offset)
+        .expect("selected raw system arm retires the retained full source");
+    let dispatch = system[retire_source..]
+        .find("SubstrateEvent::SysCall {")
+        .map(|offset| retire_source + offset)
+        .expect("selected raw system arm dispatches one system call");
+    assert!(project < classify && classify < retire_source && retire_source < dispatch);
+    assert!(!system.contains("try_decode_system_message"));
 
     for apply in [
         item_body(&kernel, "fn apply_host_op(&mut self, op: HostOp)"),

@@ -2669,18 +2669,7 @@ fn serve_one_facade_owned<G: RawGenServer>(
         } => {
             let request = dreamvm_etf::owned_to_etf(request)
                 .expect("a classified selected system payload is valid ETF");
-            let Some(message) = try_decode_system_message(&request) else {
-                drop(from);
-                let source = dreamvm_etf::owned_to_etf(source)
-                    .expect("a classified selected system envelope is valid ETF");
-                return apply_selected_facade_event::<G>(
-                    tx,
-                    timer,
-                    pid,
-                    state,
-                    SubstrateEvent::Message(source),
-                );
-            };
+            let message = classify_system_message(request);
             drop(source);
             let (from_pid, reply_ref, reply_tag, alias) = from
                 .into_unscoped_wire_parts()

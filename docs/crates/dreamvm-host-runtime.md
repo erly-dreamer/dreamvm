@@ -519,6 +519,13 @@ The raw path converts at its declared ETF callback boundary; the typed path
 decodes and replies directly from DREAM terms, preserving alias tags and
 shared binary backing. Typed timeout fields and `HibernateAfter::After` accept
 `Duration`; typed stop, terminate, and resume-failure reasons use `OwnedTerm`.
+In the selected composition, the mailbox classifier has already validated a
+system envelope before the raw adapter classifies its exact request payload.
+A raw `ReplyTo` moved into deferred work preserves the complete reply tag,
+including the nested `gen_server:multi_call/4` tag, beside its ETF response.
+The substrate prepares their semantic reply source before publication, routes
+it through the service's ordered lane, and retires that source if the lane has
+closed. Conversion and closed-VM failures remain `ReplyError` values.
 Internal raw services can submit plain-data blocking work through the same
 bounded cancellable producer used by native BIF traps. A completion either
 returns through the service mailbox or consumes an already validated raw reply
