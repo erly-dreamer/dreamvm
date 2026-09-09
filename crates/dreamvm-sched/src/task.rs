@@ -2194,6 +2194,35 @@ impl<P: SchedulingPolicy> Task<P> {
         Some(lend(interp, workspace, module))
     }
 
+    /// Lend execution state together with the optional lexical workspace.
+    ///
+    /// The higher-ranked callback keeps every view borrowed from the process
+    /// heap and the task-owned workspace inside one lexical scope. Callers may
+    /// return only owned slot outcomes; a resident view cannot escape this
+    /// boundary. An absent workspace is significant: the first semantic
+    /// instruction must run far enough to request fallible workspace
+    /// preparation from the scheduler.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn with_optional_lexical_semantic_workspace<R, F>(&mut self, lend: F) -> R
+    where
+        F: for<'scope> FnOnce(
+            &'scope mut ProcessImpl<P>,
+            Option<&'scope mut PreparedLexicalSemanticWorkspace>,
+            &'scope Arc<ActivatedExecutionModule>,
+        ) -> R,
+    {
+        let Self {
+            interp,
+            module,
+            lexical_semantic_workspace,
+            ..
+        } = self;
+        let workspace = lexical_semantic_workspace
+            .as_deref_mut()
+            .map(|workspace| &mut workspace[0]);
+        lend(interp, workspace, module)
+    }
+
     /// Whether this task must resume its same-IP semantic Service barrier.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn has_active_lexical_semantic_workspace(&self) -> bool {

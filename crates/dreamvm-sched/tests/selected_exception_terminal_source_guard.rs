@@ -141,6 +141,56 @@ fn scheduler_sequences_events_before_handler_or_owner_exit() {
 }
 
 #[test]
+fn scheduler_exception_terminals_recover_slot_scratch_without_double_charging() {
+    let run_loop = read(workspace_root().join("crates/dreamvm-sched/src/run_loop/mod.rs"));
+    let unwind = run_loop
+        .split_once("Err(InterpError::ResidentExceptionUnwindRequested { request }) =>")
+        .map(|(_, suffix)| suffix)
+        .expect("selected exception-unwind scheduler arm")
+        .split_once("Err(InterpError::ResidentExceptionReady) =>")
+        .map(|(arm, _)| arm)
+        .expect("selected exception-unwind scheduler arm end");
+
+    let restore_wakeups = position(unwind, "*slot.wakeups_scratch = iteration_wakeups;");
+    let restore_signals = position(
+        unwind,
+        "*slot.signal_wakeups_scratch = iteration_signal_wakeups;",
+    );
+    let restore_modules = position(
+        unwind,
+        "*slot.deleted_modules_scratch = iteration_deleted_modules;",
+    );
+    let charge = position(unwind, "operand_materialization_elapsed += elapsed;");
+    let install = position(
+        unwind,
+        "active_kernel.install_running_resident_exception_unwind(",
+    );
+    assert!(restore_wakeups < restore_signals);
+    assert!(restore_signals < restore_modules);
+    assert!(restore_modules < charge);
+    assert!(charge < install);
+
+    for scratch in [
+        "std::mem::take(slot.wakeups_scratch)",
+        "std::mem::take(slot.signal_wakeups_scratch)",
+        "std::mem::take(slot.deleted_modules_scratch)",
+    ] {
+        assert_eq!(
+            unwind.matches(scratch).count(),
+            3,
+            "caught, marked-uncaught, and unhandled terminals recover {scratch}",
+        );
+    }
+    assert_eq!(
+        unwind
+            .matches(".map(|_| operand_materialization_elapsed)")
+            .count(),
+        3,
+    );
+    assert!(!unwind.contains("operand_materialization_elapsed + elapsed"));
+}
+
+#[test]
 fn selected_postclose_terminal_has_no_trace_mark_or_legacy_term_escape() {
     let root = workspace_root();
     let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
@@ -199,14 +249,16 @@ fn selected_exception_sources_join_exact_resident_or_activated_authority() {
     );
     let prepare_literal = position(install, ".prepare_activated_literal_batch(term_lease)");
     let literal_install = position(install, "prepare_same_vm_module_literal_term_build(");
-    let resident_map = position(
-        install,
-        ".resident_exception_term_build_root_map(root_selection)",
-    );
+    let resident_maps = install
+        .match_indices(".resident_exception_term_build_root_map(&root_selection)")
+        .map(|(position, _)| position)
+        .collect::<Vec<_>>();
+    assert_eq!(resident_maps.len(), 2);
     let resident_install = position(install, "heap_scope.prepare_term_build(");
+    assert!(resident_maps[0] < prepare_literal);
     assert!(prepare_literal < literal_install);
-    assert!(prepare_literal < resident_map);
-    assert!(resident_map < resident_install);
+    assert!(literal_install < resident_maps[1]);
+    assert!(resident_maps[1] < resident_install);
 }
 
 #[test]

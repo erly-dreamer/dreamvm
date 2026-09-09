@@ -5004,6 +5004,144 @@ impl Scheduler {
                     .scheduler_count
                     .load(std::sync::atomic::Ordering::Relaxed);
                 let process_services = active_kernel.services().clone();
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    task.with_optional_lexical_semantic_workspace(
+                        |interp, workspace, home_module| {
+                            // Every resident view is created below the Task's
+                            // higher-ranked loan. `ProcessBifCtx` is invariant
+                            // over this lifetime because it holds mutable
+                            // capabilities, so constructing it outside this
+                            // callback would let the lexical workspace borrow
+                            // escape its one scheduler slot.
+                            let mut resident_backend =
+                                active_kernel.resident_callback_backend();
+                            let term_context =
+                                dreamvm_process::ProcessTermContext::new(&mut heap_scope);
+                            let resident_ops = ResidentOps::bind_callbacks_with_current_heap(
+                                &mut resident_backend,
+                                CurrentResident::new(&erl_pid, &current_pid_key),
+                                &term_context,
+                            );
+                            let mut proc_ctx = ProcessBifCtx {
+                                resident_ops,
+                                term_context: Some(&term_context),
+                                lexical_semantics: None,
+                                services: (&process_services).into(),
+                                vm_registries: Some(slot.env.vm_registries.as_ref()),
+                                current_process: Some(CurrentProcessSlot {
+                                    pid: &erl_pid,
+                                    key: &current_pid_key,
+                                }),
+                                process_bif_table: &slot.env.bifs.process_bif_table,
+                                native_entry_lookup: Some(slot.env.as_ref()),
+                                atom_table: &slot.env.atom_table,
+                                prepared_code: Arc::clone(
+                                    &slot.env.vm_registries.prepared_code,
+                                ),
+                                code_load_epoch: Arc::clone(&slot.env.code_load_epoch),
+                                wakeups: std::mem::take(slot.wakeups_scratch),
+                                signal_wakeups: std::mem::take(slot.signal_wakeups_scratch),
+                                lists_ho_bif_table: Some(&slot.env.bifs.lists_ho_bif_table),
+                                maps_ho_bif_table: Some(&slot.env.bifs.maps_ho_bif_table),
+                                ets_bif_table: Some(&slot.env.bifs.ets_bif_table),
+                                ets_registry: Some(Arc::clone(&slot.env.ets_registry)),
+                                resident_ets_registry: Some(Arc::clone(
+                                    &slot.env.resident_ets_registry,
+                                )),
+                                ets_ho_bif_table: Some(&slot.env.bifs.ets_ho_bif_table),
+                                ssl_ho_bif_table: Some(&slot.env.bifs.ssl_ho_bif_table),
+                                module_table: Some(module_table),
+                                code_server: Some(Arc::clone(&slot.env.code_server)),
+                                code_path: Some(Arc::clone(&slot.env.code_path)),
+                                code_service: Some(Arc::clone(slot.code_service)),
+                                #[cfg(feature = "test-observability")]
+                                code_service_observation: Some(Arc::clone(
+                                    &slot.env.code_service_observation,
+                                )),
+                                #[cfg(not(feature = "test-observability"))]
+                                code_service_observation: None,
+                                deleted_modules: std::mem::take(slot.deleted_modules_scratch),
+                                init_args: Some(init_args_arc),
+                                init_started_gate: Arc::clone(&slot.env.init_started_gate),
+                                port_table: Some(&mut slot.io.port_table),
+                                halt_request: Some(&mut slot.io.pending_halt),
+                                halt_caller: false,
+                                persistent_term_table: Some(Arc::clone(
+                                    &slot.env.persistent_term_table,
+                                )),
+                                native_imports: Some(Arc::clone(&slot.env.native_imports)),
+                                running_slot: Some(running_slot),
+                                scheduler_info: Some(SchedulerInfo {
+                                    scheduler_count,
+                                    online_count: slot
+                                        .env
+                                        .vm_registries
+                                        .online_schedulers
+                                        .load(std::sync::atomic::Ordering::Relaxed)
+                                        .min(scheduler_count as usize)
+                                        as u32,
+                                    scheduler_id: slot.id.get(),
+                                    smp_support: true,
+                                    dist_buf_busy_limit: slot
+                                        .env
+                                        .dist_buf_busy_limit
+                                        .load(std::sync::atomic::Ordering::Relaxed),
+                                }),
+                            };
+                            let slot_start = slot_timing_on.then(std::time::Instant::now);
+                            let current_pid = erl_pid.clone();
+                            async_bif::set_slot_pid_only(
+                                slot.async_bif_vm_state,
+                                current_pid.clone(),
+                            );
+                            resource_registry::set_current_process(current_pid);
+                            interp.seed_activated_dispatch_module(Arc::clone(home_module));
+                            if interp.bif_table.is_none() {
+                                interp.bif_table =
+                                    Some(Arc::clone(&slot.env.bifs.bif_table));
+                            }
+                            let outcome = match workspace {
+                                Some(workspace) => proc_ctx.with_lexical_semantics(
+                                    workspace,
+                                    &mut lexical_semantic_read_used,
+                                    |proc_ctx| {
+                                        Dispatcher::new(
+                                            interp,
+                                            home_module.as_ref(),
+                                            &slot.env.bifs.bif_table,
+                                            Some(proc_ctx),
+                                        )
+                                        .run()
+                                    },
+                                ),
+                                None => Dispatcher::new(
+                                    interp,
+                                    home_module.as_ref(),
+                                    &slot.env.bifs.bif_table,
+                                    Some(&mut proc_ctx),
+                                )
+                                .run(),
+                            };
+                            resource_registry::clear_current_process();
+                            async_bif::clear_slot_pid_only(slot.async_bif_vm_state);
+                            let slot_elapsed = slot_start.map(|start| start.elapsed());
+                            let wakeups = proc_ctx.wakeups;
+                            let signal_wakeups = proc_ctx.signal_wakeups;
+                            let deleted_modules =
+                                std::mem::take(&mut proc_ctx.deleted_modules);
+                            (
+                                outcome,
+                                wakeups,
+                                signal_wakeups,
+                                deleted_modules,
+                                slot_elapsed,
+                            )
+                        },
+                    )
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
                 let mut resident_backend = active_kernel.resident_callback_backend();
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let term_context = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
@@ -5150,34 +5288,6 @@ impl Scheduler {
                 if task.interp.bif_table.is_none() {
                     task.interp.bif_table = Some(Arc::clone(&slot.env.bifs.bif_table));
                 }
-                #[cfg(feature = "term-heap-kernel-migration")]
-                let outcome = match task.with_existing_lexical_semantic_workspace(
-                    |interp, workspace, home_module| {
-                        proc_ctx.with_lexical_semantics(
-                            workspace,
-                            &mut lexical_semantic_read_used,
-                            |proc_ctx| {
-                                Dispatcher::new(
-                                    interp,
-                                    home_module.as_ref(),
-                                    &slot.env.bifs.bif_table,
-                                    Some(proc_ctx),
-                                )
-                                .run()
-                            },
-                        )
-                    },
-                ) {
-                    Some(outcome) => outcome,
-                    None => Dispatcher::new(
-                        &mut task.interp,
-                        task.module.as_ref(),
-                        &slot.env.bifs.bif_table,
-                        Some(&mut proc_ctx),
-                    )
-                    .run(),
-                };
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let outcome = Dispatcher::new(
                     &mut task.interp,
                     task.module.as_ref(),
@@ -5202,6 +5312,7 @@ impl Scheduler {
                     deleted_modules,
                     slot_elapsed,
                 )
+                }
                 };
                 #[cfg(feature = "term-heap-kernel-migration")]
                 if !matches!(
@@ -6716,12 +6827,11 @@ impl Scheduler {
                                         Err(InterpError::Yielded {
                                             resume_ip: task.interp.ip,
                                         }),
-                                        iteration_wakeups,
-                                        iteration_signal_wakeups,
-                                        iteration_deleted_modules,
-                                        iteration_elapsed.map(|elapsed| {
-                                            operand_materialization_elapsed + elapsed
-                                        }),
+                                        std::mem::take(slot.wakeups_scratch),
+                                        std::mem::take(slot.signal_wakeups_scratch),
+                                        std::mem::take(slot.deleted_modules_scratch),
+                                        iteration_elapsed
+                                            .map(|_| operand_materialization_elapsed),
                                     );
                                 }
                             },
@@ -6741,22 +6851,19 @@ impl Scheduler {
                                         Err(InterpError::Yielded {
                                             resume_ip: task.interp.ip,
                                         }),
-                                        iteration_wakeups,
-                                        iteration_signal_wakeups,
-                                        iteration_deleted_modules,
-                                        iteration_elapsed.map(|elapsed| {
-                                            operand_materialization_elapsed + elapsed
-                                        }),
+                                        std::mem::take(slot.wakeups_scratch),
+                                        std::mem::take(slot.signal_wakeups_scratch),
+                                        std::mem::take(slot.deleted_modules_scratch),
+                                        iteration_elapsed
+                                            .map(|_| operand_materialization_elapsed),
                                     );
                                 }
                                 break (
                                     Err(InterpError::ResidentExceptionUncaughtReady { terminal }),
-                                    iteration_wakeups,
-                                    iteration_signal_wakeups,
-                                    iteration_deleted_modules,
-                                    iteration_elapsed.map(|elapsed| {
-                                        operand_materialization_elapsed + elapsed
-                                    }),
+                                    std::mem::take(slot.wakeups_scratch),
+                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
                             }
                             Err(_) => {
