@@ -863,7 +863,7 @@ pub use typed_gen_server::{
     TypedReplyContext,
 };
 #[doc(hidden)]
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 pub use typed_gen_server::{seat_registered_typed_gen_server, spawn_registered_typed_gen_server};
 // Run an OTP-style supervisor tree over Rust services.
 pub use gen_supervisor_host::{

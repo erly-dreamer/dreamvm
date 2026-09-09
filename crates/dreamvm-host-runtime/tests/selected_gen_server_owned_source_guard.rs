@@ -553,6 +553,35 @@ fn legacy_gen_server_decoders_are_default_only() {
 }
 
 #[test]
+fn registered_typed_helpers_are_default_only_but_ordinary_spawn_stays_selected_live() {
+    let runtime = source("crates/dreamvm-host-runtime/src/lib.rs");
+    let typed = source("crates/dreamvm-host-runtime/src/typed_gen_server.rs");
+    let default_beam_cfg =
+        "#[cfg(all(feature = \"beam\", not(feature = \"term-heap-kernel-migration\")))]";
+
+    assert!(runtime.contains(&format!("{default_beam_cfg}\nmod native_spawn_host;")));
+    assert!(runtime.contains(&format!(
+        "{default_beam_cfg}\npub use native_spawn_host::{{"
+    )));
+    assert!(runtime.contains(&format!(
+        "#[doc(hidden)]\n{default_beam_cfg}\npub use typed_gen_server::{{seat_registered_typed_gen_server, spawn_registered_typed_gen_server}};"
+    )));
+
+    for helper in [
+        "pub fn spawn_registered_typed_gen_server<T, I, E, F>(",
+        "pub fn seat_registered_typed_gen_server<T, I, E, F>(",
+    ] {
+        assert!(typed.contains(&format!("#[doc(hidden)]\n{default_beam_cfg}\n{helper}")));
+    }
+
+    assert!(runtime.contains("#[doc(hidden)]\npub use typed_gen_server::spawn_typed_gen_server;"));
+    assert!(!runtime.contains(&format!(
+        "{default_beam_cfg}\npub use typed_gen_server::spawn_typed_gen_server;"
+    )));
+    assert!(typed.contains("pub fn spawn_typed_gen_server<T: TypedGenServer>("));
+}
+
+#[test]
 fn selected_typed_decode_finishes_before_the_host_future_can_yield() {
     let host = source("crates/dreamvm-host-runtime/src/gen_server_host.rs");
     let typed = source("crates/dreamvm-host-runtime/src/typed_gen_server.rs");
