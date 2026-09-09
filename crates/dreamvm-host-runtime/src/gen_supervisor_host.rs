@@ -33,11 +33,11 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::dream_to_etf;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_etf::owned_to_etf;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_node_substrate::HostOp;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_node_substrate::SelectedNativeExitSource;
-use dreamvm_node_substrate::{
-    DreamSubstrateTx, HostExitControl, HostMailbox, HostOp, SubstrateError,
-};
+use dreamvm_node_substrate::{DreamSubstrateTx, HostExitControl, HostMailbox, SubstrateError};
 use dreamvm_process::{PendingMessage, PendingMessageTracker, PidGenerator, SpawnOpts};
 use dreamvm_rust_process::RustProcess;
 use dreamvm_sched::{
@@ -46,7 +46,9 @@ use dreamvm_sched::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::OwnedTerm;
-use dreamvm_term::{Pid as DreamPid, Term as DreamTerm};
+use dreamvm_term::Pid as DreamPid;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::Term as DreamTerm;
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::GenServerError;
 use erly_node_substrate::{NodeSubstrate, SubstrateEvent, try_from_down_object};
@@ -1295,18 +1297,26 @@ impl TreeExitMode {
 /// `shutdown`. A controlled `kill` request exposes `killed`, matching the
 /// direct `exit(Pid, kill)` result after the bridge has recursively released
 /// the non-linked Rust subtree.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn stop_supervisor(host_op_tx: &RuntimeHostEffects, supervisor_pid: &DreamPid, mode: TreeExitMode) {
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     let reason = dreamvm_term::OffHeapTerm::detach(&mode.final_reason());
-    #[cfg(feature = "term-heap-kernel-migration")]
-    let reason = OwnedTerm::portable_atom(match mode {
-        TreeExitMode::Shutdown => Atom::known("shutdown"),
-        TreeExitMode::Killed => Atom::known("killed"),
-    });
     let _ = host_op_tx.send(HostOp::TerminateLocal {
         pid: supervisor_pid.clone(),
         reason: Some(reason),
     });
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn stop_supervisor(host_op_tx: &RuntimeHostEffects, supervisor_pid: &DreamPid, mode: TreeExitMode) {
+    let source = match mode {
+        TreeExitMode::Shutdown => SelectedNativeExitSource::stop(Atom::known("shutdown")),
+        TreeExitMode::Killed => SelectedNativeExitSource::kill(),
+    };
+    if let Err(source) = host_op_tx.send_selected_native_exit_source(supervisor_pid.clone(), source)
+    {
+        crate::retire_selected_native_exit_source(source);
+    }
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -1503,9 +1513,9 @@ async fn drive(
     children: Vec<SupervisedChildSpec>,
     startup_tx: tokio::sync::oneshot::Sender<Result<(), SupervisorStartError>>,
 ) {
-    // Keep the raw HostOp sender + a pid copy for the supervisor's own
+    // Keep the host-effect authority + a pid copy for the supervisor's own
     // stop-exit (the drive task can't hold &mut Scheduler); `tx` consumes the
-    // sender, so clone before building it.
+    // authority, so clone before building it.
     let stop_host_op_tx = host_op_tx.clone();
     let sup_pid_for_stop = supervisor_pid.clone();
 

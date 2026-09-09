@@ -433,6 +433,48 @@ fn selected_supervisor_consumes_owned_child_exit_signals() {
     assert!(drive.contains("terminate_surviving_children("));
     assert!(drive.contains("stop_supervisor("));
 
+    let selected_stop = rust_item(
+        &supervisor,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\nfn stop_supervisor(",
+    );
+    for required in [
+        "TreeExitMode::Shutdown => SelectedNativeExitSource::stop(Atom::known(\"shutdown\"))",
+        "TreeExitMode::Killed => SelectedNativeExitSource::kill()",
+    ] {
+        assert!(
+            selected_stop.contains(required),
+            "selected supervisor stop lost {required}"
+        );
+    }
+    assert!(
+        selected_stop.contains(concat!(
+            "if let Err(source) = host_op_tx.send_selected_native_exit_source(",
+            "supervisor_pid.clone(), source)\n",
+            "    {\n",
+            "        crate::retire_selected_native_exit_source(source);\n",
+            "    }"
+        )),
+        "selected supervisor stop must retire the exact source rejected by its typed ingress"
+    );
+    for forbidden in [
+        "HostOp::TerminateLocal",
+        "OwnedTerm",
+        "OffHeapTerm",
+        "detach(",
+    ] {
+        assert!(
+            !selected_stop.contains(forbidden),
+            "selected supervisor stop retained raw authority: {forbidden}"
+        );
+    }
+
+    let default_stop = rust_item(
+        &supervisor,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\nfn stop_supervisor(",
+    );
+    assert!(default_stop.contains("OffHeapTerm::detach(&mode.final_reason())"));
+    assert!(default_stop.contains("HostOp::TerminateLocal"));
+
     let drop = rust_item(&supervisor, "impl Drop for SupervisedSupervisor");
     assert!(drop.contains("Dropping both senders wakes the drive task"));
     let seat = rust_item(&supervisor, "pub(crate) fn seat_supervisor_initializing(");
