@@ -237,6 +237,13 @@ when the server exits, or `noconnection` when a remote peer disappears, in
 addition to timeout, VM shutdown, invalid reply-envelope, and reply-decoding
 failures.
 
+With `term-heap-kernel-migration`, generic `Node` and `ProcessHandle` send and
+cast payloads must implement `Encode + Send + 'static`. The payload moves into
+the VM once and stays semantic until the scheduler constructs the
+destination-local message or gen-cast envelope. The default composition
+continues to accept any `Encode` payload and constructs its detached term before
+ingress.
+
 All four owned-send methods use the same destination resolution and VM
 identity admission as generic sends. Portable values and existing external
 identities may cross VMs. An internal pid, port, or reference from a different

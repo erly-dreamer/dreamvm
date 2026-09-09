@@ -144,8 +144,23 @@ fn node_host_op_carries_only_a_send_semantic_reply_source() {
         &host_ops,
         "pub(crate) fn send_recover(&self, op: ResidentHostOp)",
     );
-    assert!(recover.contains("return Err(op)"));
-    assert!(recover.contains("self.sender.send_recover(wrapped)"));
+    assert_eq!(
+        recover
+            .matches("ResidentHostOpRejected(Some(Box::new(op)))")
+            .count(),
+        2,
+        "stale and closed ingress must each recover the exact resident operation"
+    );
+    assert!(recover.contains("let rejected = rejected.into_op()"));
+    let publication = recover
+        .find("self.sender.send_recover(wrapped).map_err(|rejected|")
+        .expect("resident recovery publishes the exact wrapper");
+    let recovery = recover[publication..]
+        .find("let HostOp::Resident { op, .. } = rejected")
+        .map(|offset| publication + offset)
+        .expect("closed ingress recovers the exact resident operation");
+    assert!(publication < recovery);
+    assert!(!recover.contains("drop(op)"));
 
     let reject = item_body(&host_ops, "pub fn reject_process_gone(self)");
     assert!(reject.contains("Self::ReplySource { source, .. }"));
@@ -273,15 +288,125 @@ fn selected_host_op_ingress_stops_at_the_retained_reply_head() {
 
     let runtime = item_body(
         &kernel,
-        "fn selected_host_op_reply_head_blocks_later_ingress_and_callback()",
+        "fn selected_host_reply_fatal_closes_before_callback_and_releases_cutoff()",
     );
-    assert!(runtime.contains("op: ResidentHostOp::ReplySource { target, source }"));
-    assert!(runtime.contains("op: ResidentHostOp::TerminateSelf { reason: None }"));
-    assert!(runtime.contains("assert!(kernel.selected_host_op_cutoff_active())"));
-    assert!(runtime.contains("assert_eq!(callbacks.load(Ordering::SeqCst), 0)"));
-    assert!(runtime.contains("kernel.host_op_rx.try_recv()"));
-    assert!(runtime.contains("kernel.exit_process(&pid, ExitReason::Kill)"));
-    assert!(runtime.contains("assert_eq!(retired_messages.load(Ordering::SeqCst), 1)"));
+    let accept = runtime
+        .find("kernel.accept_selected_rust_host_reply_source(")
+        .expect("runtime installs one retained reply head");
+    let blocked = runtime
+        .find("assert!(kernel.selected_host_op_cutoff_active())")
+        .expect("retained reply blocks later ingress");
+    let drive = runtime
+        .find("kernel.drive_rust_hosts_with(|_, _, _| {})")
+        .expect("runtime settles the retained reply before callbacks");
+    let released = runtime
+        .find("assert!(!kernel.selected_host_op_cutoff_active())")
+        .expect("terminal settlement releases the ingress cutoff");
+    let callback = runtime
+        .find("assert_eq!(callbacks.load(Ordering::SeqCst), 0)")
+        .expect("fatal reply never admits the retained callback");
+    let retirement = runtime
+        .find("assert_eq!(retired_messages.load(Ordering::SeqCst), 1)")
+        .expect("fatal reply retires the callback message exactly once");
+    assert!(accept < blocked && blocked < drive && drive < released);
+    assert!(released < callback && callback < retirement);
+    assert!(runtime.contains("assert_eq!(exits.load(Ordering::SeqCst), 1)"));
+    assert!(runtime.contains("assert_eq!(drops.load(Ordering::SeqCst), 1)"));
+    assert!(runtime.contains("assert!(kernel.resident_pid(&pid).is_none())"));
+}
+
+#[test]
+fn process_handle_forwards_one_selected_source_to_node_authority() {
+    let node = source("../dreamvm-host-runtime/src/node.rs");
+    let process_handle = item_body(&node, "impl ProcessHandle");
+
+    for default_signature in [
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    pub async fn send(&self, msg: impl Encode)",
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    pub fn send_blocking(&self, msg: impl Encode)",
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    pub async fn cast(&self, msg: impl Encode)",
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    pub fn cast_blocking(&self, msg: impl Encode)",
+    ] {
+        assert!(
+            process_handle.contains(default_signature),
+            "default ProcessHandle forwarding lost {default_signature}"
+        );
+    }
+    for selected_signature in [
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    pub async fn send<T>(&self, msg: T)",
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    pub fn send_blocking<T>(&self, msg: T)",
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    pub async fn cast<T>(&self, msg: T)",
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    pub fn cast_blocking<T>(&self, msg: T)",
+    ] {
+        assert!(
+            process_handle.contains(selected_signature),
+            "selected ProcessHandle forwarding lost {selected_signature}"
+        );
+    }
+
+    let selected = [
+        (
+            "pub async fn send<T>(&self, msg: T)",
+            "self.node.send(self, msg).await",
+        ),
+        (
+            "pub fn send_blocking<T>(&self, msg: T)",
+            "self.node.send_blocking(self, msg)",
+        ),
+        (
+            "pub async fn cast<T>(&self, msg: T)",
+            "self.node.cast(self, msg).await",
+        ),
+        (
+            "pub fn cast_blocking<T>(&self, msg: T)",
+            "self.node.cast_blocking(self, msg)",
+        ),
+    ];
+    for (signature, forwarding) in selected {
+        let method = item_body(process_handle, signature);
+        assert!(method.contains("T: Encode + Send + 'static"));
+        assert_eq!(method.matches(forwarding).count(), 1);
+        for forbidden in [
+            "msg.clone()",
+            "SelectedHostSendSource",
+            "SelectedGenCastEnvelope",
+            "SelectedEncodeRecipe",
+            "OffHeapTerm",
+            "DreamTerm",
+            "TermBuilder",
+            "encode_owned_to_term",
+            "from_raw",
+            "as_term",
+        ] {
+            assert!(
+                !method.contains(forbidden),
+                "selected ProcessHandle forwarding retained {forbidden}"
+            );
+        }
+    }
+
+    let node_selected = [
+        (
+            "pub async fn send<T>(&self, to: impl IntoNodeDest, msg: T)",
+            "SelectedHostSendSource::from_typed(msg)",
+        ),
+        (
+            "pub fn send_blocking<T>(&self, to: impl IntoNodeDest, msg: T)",
+            "SelectedHostSendSource::from_typed(msg)",
+        ),
+        (
+            "pub async fn cast<T>(&self, to: impl IntoNodeDest, msg: T)",
+            "SelectedHostSendSource::from_typed(SelectedGenCastEnvelope { request: msg })",
+        ),
+        (
+            "pub fn cast_blocking<T>(&self, to: impl IntoNodeDest, msg: T)",
+            "SelectedHostSendSource::from_typed(SelectedGenCastEnvelope { request: msg })",
+        ),
+    ];
+    for (signature, construction) in node_selected {
+        let method = item_body(&node, signature);
+        assert!(method.contains("T: Encode + Send + 'static"));
+        assert_eq!(method.matches(construction).count(), 1);
+    }
 }
 
 #[test]
@@ -338,7 +463,22 @@ fn resident_host_send_conserves_one_semantic_source_through_every_terminal() {
     assert!(sender.contains("ResidentHostOp::SendSource { source, .. }"));
 
     let substrate_impl = item_body(&substrate, "impl NodeSubstrate for DreamSubstrateTx");
-    assert!(substrate_impl.contains("return self.push_selected_send(dest, &message)"));
+    let substrate_send = item_body(
+        substrate_impl,
+        "fn send(&mut self, target: SendTarget, message: EtfTerm)",
+    );
+    let selected_start = substrate_send
+        .find("#[cfg(feature = \"term-heap-kernel-migration\")]\n        {")
+        .expect("NodeSubstrate send has one selected ownership arm");
+    let default_start = substrate_send[selected_start..]
+        .find("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
+        .map(|offset| selected_start + offset)
+        .expect("NodeSubstrate send preserves its default arm");
+    let selected_send = &substrate_send[selected_start..default_start];
+    assert!(selected_send.contains("self.push_selected_send(dest, &message)"));
+    assert!(!selected_send.contains("message.clone()"));
+    assert!(!selected_send.contains("to_dream"));
+    assert!(!selected_send.contains("OffHeapTerm"));
     let selected_push = item_body(&substrate, "fn push_selected_send(");
     assert!(selected_push.contains("SelectedHostSendSource::from_etf"));
     assert!(selected_push.contains(".send_host_source(self.send_from(), dest, source)"));

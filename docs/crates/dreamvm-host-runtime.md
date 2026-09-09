@@ -188,7 +188,12 @@ contract. In the selected term-kernel composition, the monitored completion
 route moves its exact `OwnedTerm` reason, or an unexpected ordinary completion,
 directly into the public wait result. It does not rebuild either terminal
 through a legacy term. Casts and sends share destination resolution and bounded
-ingress; only the cast's standard `'$gen_cast'` envelope differs.
+ingress; only the cast's standard `'$gen_cast'` envelope differs. Generic
+`Node` and `ProcessHandle` send and cast payloads in that selected composition
+must implement `Encode + Send + 'static`. A process handle moves the payload
+once to its node, which remains the only authority that constructs the semantic
+source or gen-cast envelope. The default composition continues to require only
+`Encode` and constructs its detached term before ingress.
 
 `Node` itself has the same value-like identity contract for its VM scope.
 Clones compare and hash equally; handles into independent VMs remain distinct,

@@ -1186,7 +1186,18 @@ impl ProcessHandle {
     ///
     /// Dropping this future before VM ingress accepts the send abandons it.
     /// After `Ok(())`, the message is queued and cannot be recalled.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn send(&self, msg: impl Encode) -> Result<(), SendError> {
+        self.node.send(self, msg).await
+    }
+
+    /// Selected counterpart that moves one thread-safe semantic value to this
+    /// process without constructing a term in the forwarding handle.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub async fn send<T>(&self, msg: T) -> Result<(), SendError>
+    where
+        T: Encode + Send + 'static,
+    {
         self.node.send(self, msg).await
     }
 
@@ -1222,7 +1233,19 @@ impl ProcessHandle {
     /// # Panics
     ///
     /// Follows [`Node::send_blocking`]'s runtime-context contract.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn send_blocking(&self, msg: impl Encode) -> Result<(), SendError> {
+        self.node.send_blocking(self, msg)
+    }
+
+    /// Selected blocking counterpart that moves one thread-safe semantic
+    /// value to this process without constructing a term in the forwarding
+    /// handle.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn send_blocking<T>(&self, msg: T) -> Result<(), SendError>
+    where
+        T: Encode + Send + 'static,
+    {
         self.node.send_blocking(self, msg)
     }
 
@@ -1259,7 +1282,18 @@ impl ProcessHandle {
     ///
     /// Dropping this future before VM ingress accepts the cast abandons it.
     /// After `Ok(())`, the cast is queued and cannot be recalled.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn cast(&self, msg: impl Encode) -> Result<(), SendError> {
+        self.node.cast(self, msg).await
+    }
+
+    /// Selected counterpart that moves one thread-safe semantic value to this
+    /// process and leaves gen-cast envelope construction to [`Node`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub async fn cast<T>(&self, msg: T) -> Result<(), SendError>
+    where
+        T: Encode + Send + 'static,
+    {
         self.node.cast(self, msg).await
     }
 
@@ -1272,7 +1306,19 @@ impl ProcessHandle {
     /// # Panics
     ///
     /// Follows [`Node::cast_blocking`]'s runtime-context contract.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn cast_blocking(&self, msg: impl Encode) -> Result<(), SendError> {
+        self.node.cast_blocking(self, msg)
+    }
+
+    /// Selected blocking counterpart that moves one thread-safe semantic
+    /// value to this process and leaves gen-cast envelope construction to
+    /// [`Node`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn cast_blocking<T>(&self, msg: T) -> Result<(), SendError>
+    where
+        T: Encode + Send + 'static,
+    {
         self.node.cast_blocking(self, msg)
     }
 
