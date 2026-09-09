@@ -901,6 +901,27 @@ fn retire_selected_send_values<T>(value: T) -> Option<crate::host_attachment::Ho
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))).err()
 }
 
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn retire_selected_device_apply_attempt(
+    owned: &mut Option<Vec<OwnedTerm>>,
+    plan: &mut Option<PreparedTermBuildPlan>,
+) -> bool {
+    let mut first = owned.take().and_then(retire_selected_send_values);
+    if let Some(later) = plan.take().and_then(retire_selected_send_values) {
+        if first.is_none() {
+            first = Some(later);
+        } else {
+            crate::host_attachment::retire_panic_contained(later);
+        }
+    }
+    if let Some(incident) = first {
+        crate::host_attachment::retire_panic_contained(incident);
+        true
+    } else {
+        false
+    }
+}
+
 /// Convert one already-retired Rust-host send failure into its owner exit.
 ///
 /// A caught destructor or encoder panic is chronologically earlier than the
@@ -6703,9 +6724,11 @@ pub(crate) enum ResidentMailboxPublicationFailure {
     NativeOwner(TasklessGcBlock),
     UnsupportedExecution(ResidentExecutionKind),
     OutputAllocation,
-    Reservation,
+    Reservation(dreamvm_process::InboxMessageInsertionReservationRejection),
     RootInventory,
+    RootScratchAllocation,
     ImportPreparation,
+    HeapInstallAllocation,
     HeapInstall,
     UnsupportedToken,
 }
@@ -6716,6 +6739,32 @@ pub(crate) enum ResidentMailboxPublicationFailure {
 pub(crate) struct ResidentMailboxPublicationOutcome {
     pub(crate) target: DreamPid,
     pub(crate) retirement_incident: bool,
+}
+
+/// Phase-aware result of one selected file-device apply-result publication.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) enum SelectedDeviceApplyPublication {
+    /// Destination admission or allocation refused before source consumption.
+    Retry,
+    /// The destination disappeared before any mailbox publication.
+    Absent {
+        /// Retirement of the temporary immutable roles reported an incident.
+        retirement_incident: bool,
+    },
+    /// A structural prepublication failure consumed the temporary attempt.
+    Fatal {
+        /// Exact failed publication phase.
+        failure: ResidentMailboxPublicationFailure,
+        /// Retirement of the temporary immutable roles reported an incident.
+        retirement_incident: bool,
+    },
+    /// The mailbox message became visible exactly once.
+    Published {
+        /// Committed destination and temporary-role retirement observation.
+        outcome: ResidentMailboxPublicationOutcome,
+        /// A resident membership failure observed after mailbox publication.
+        postcommit_failure: Option<ResidentSeatError>,
+    },
 }
 
 /// Result of one reservation-held off-VM channel-alias publication.
@@ -7481,6 +7530,106 @@ fn install_selected_owned_built_mailbox_message<'roots>(
     let commit = prepared
         .install()
         .map_err(|_| ResidentMailboxPublicationFailure::HeapInstall)?;
+    let (built, _objects, _words, retirement_incident) = commit.into_parts();
+    built.publish_into(&mut output[0]);
+    drop(retained_zero_roots);
+    Ok(retirement_incident)
+}
+
+/// Install one file-device apply-result attempt while its source stays
+/// recoverable until complete destination-root admission.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum SelectedDeviceApplyInstallFailure {
+    Retry {
+        failure: ResidentMailboxPublicationFailure,
+    },
+    Fatal {
+        failure: ResidentMailboxPublicationFailure,
+        retirement_incident: bool,
+    },
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn install_selected_device_apply_mailbox_message<'roots>(
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    term_lease: &SchedulerTermLease,
+    inventory: RunningRootInventory<'roots>,
+    atom_table: &AtomTable,
+    owned: &mut Option<Vec<OwnedTerm>>,
+    plan: &mut Option<PreparedTermBuildPlan>,
+    output: &mut [ExecutionWord],
+    #[cfg(test)] inject_root_scratch_failure: bool,
+) -> Result<bool, SelectedDeviceApplyInstallFailure> {
+    use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
+
+    #[cfg(test)]
+    if inject_root_scratch_failure {
+        return Err(SelectedDeviceApplyInstallFailure::Retry {
+            failure: ResidentMailboxPublicationFailure::RootScratchAllocation,
+        });
+    }
+    let mut retained_zero_roots = None;
+    let installer = heap_scope.prepare_guarded_owned_term_term_build(
+        term_lease,
+        owned,
+        plan,
+        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+        |admission| {
+            let inventory = inventory.admit(admission)?;
+            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+            retained_zero_roots = Some(zero_roots);
+            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+        },
+    );
+    let installer = match installer {
+        Ok(installer) => installer,
+        Err(PreparationFailure::Inventory(_)) => {
+            return Err(SelectedDeviceApplyInstallFailure::Fatal {
+                failure: ResidentMailboxPublicationFailure::RootInventory,
+                retirement_incident: false,
+            });
+        }
+        Err(PreparationFailure::Build(_)) => {
+            return Err(SelectedDeviceApplyInstallFailure::Fatal {
+                failure: ResidentMailboxPublicationFailure::ImportPreparation,
+                retirement_incident: false,
+            });
+        }
+        Err(PreparationFailure::RootScratchAllocationFailure) => {
+            return Err(SelectedDeviceApplyInstallFailure::Retry {
+                failure: ResidentMailboxPublicationFailure::RootScratchAllocation,
+            });
+        }
+        Err(PreparationFailure::TermDomain(_)) => {
+            return Err(SelectedDeviceApplyInstallFailure::Fatal {
+                failure: ResidentMailboxPublicationFailure::HeapInstall,
+                retirement_incident: false,
+            });
+        }
+    };
+    let retained_zero_roots =
+        retained_zero_roots.expect("a prepared device result admitted every destination root");
+    let commit = match installer.install_recoverable() {
+        Ok(commit) => commit,
+        Err(failure) => {
+            *owned = Some(failure.owned);
+            *plan = Some(failure.plan);
+            if !failure.failure.retirement_incident
+                && matches!(
+                    failure.failure.rejection,
+                    dreamvm_term::RegionSetFragmentInstallRejection::AllocationFailure
+                )
+            {
+                return Err(SelectedDeviceApplyInstallFailure::Retry {
+                    failure: ResidentMailboxPublicationFailure::HeapInstallAllocation,
+                });
+            }
+            return Err(SelectedDeviceApplyInstallFailure::Fatal {
+                failure: ResidentMailboxPublicationFailure::HeapInstall,
+                retirement_incident: failure.failure.retirement_incident,
+            });
+        }
+    };
     let (built, _objects, _words, retirement_incident) = commit.into_parts();
     built.publish_into(&mut output[0]);
     drop(retained_zero_roots);
@@ -31255,6 +31404,385 @@ impl ProcessKernel {
         )
     }
 
+    /// Publish one selected file-device apply result under destination roots.
+    ///
+    /// Temporary immutable roles and their semantic plan stay in recoverable
+    /// options until complete root admission. The mailbox reservation and a
+    /// one-pid wake batch are allocation-complete before installation. A
+    /// result can therefore retry only before publication; membership failure
+    /// after `publish_reserved_messages` is reported as postcommit and the
+    /// already-visible message is never replayed.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn publish_selected_device_apply_message(
+        &mut self,
+        target: &DreamPid,
+        plan: PreparedTermBuildPlan,
+        owned: Vec<OwnedTerm>,
+        #[cfg(test)] inject_root_scratch_failure: bool,
+        #[cfg(test)] inject_postcommit_failure: bool,
+    ) -> SelectedDeviceApplyPublication {
+        use dreamvm_process::{
+            InboxMessageInsertionReservationRejection as ReservationFailure,
+            ResidentInboxPublicationReservationRejection as EpochFailure,
+        };
+
+        enum Transaction {
+            Retry {
+                failure: ResidentMailboxPublicationFailure,
+            },
+            Fatal {
+                failure: ResidentMailboxPublicationFailure,
+                retirement_incident: bool,
+            },
+            Published {
+                outcome: ResidentMailboxPublicationOutcome,
+                wake: ResidentDeliveryWake,
+                disposition: PeerDisposition,
+            },
+        }
+
+        let mut owned = Some(owned);
+        let mut plan = Some(plan);
+        let mut prepared_wake = match dreamvm_resources::PreparedOwnedBatch::try_with_capacity(1) {
+            Ok(prepared) => prepared,
+            Err(_) => {
+                if retire_selected_device_apply_attempt(&mut owned, &mut plan) {
+                    return SelectedDeviceApplyPublication::Fatal {
+                        failure: ResidentMailboxPublicationFailure::OutputAllocation,
+                        retirement_incident: true,
+                    };
+                }
+                return SelectedDeviceApplyPublication::Retry;
+            }
+        };
+        prepared_wake.push_prepared(target.clone());
+
+        let atom_table = Arc::clone(&self.atom_table);
+        let (state, residents, absence) = match self.split_resident_gc_owner(target) {
+            Ok(parts) => parts,
+            Err(block) => {
+                let retirement_incident =
+                    retire_selected_device_apply_attempt(&mut owned, &mut plan);
+                return SelectedDeviceApplyPublication::Fatal {
+                    failure: ResidentMailboxPublicationFailure::NativeOwner(block),
+                    retirement_incident,
+                };
+            }
+        };
+        let mut lease = match residents.lease_pid(target) {
+            Ok(Some(lease)) => lease,
+            Ok(None) => {
+                let retirement_incident =
+                    retire_selected_device_apply_attempt(&mut owned, &mut plan);
+                return SelectedDeviceApplyPublication::Absent {
+                    retirement_incident,
+                };
+            }
+            Err(failure) => {
+                let retry = matches!(
+                    failure,
+                    ResidentSeatError::Allocation | ResidentSeatError::RecoveryPending
+                );
+                let retirement_incident =
+                    retire_selected_device_apply_attempt(&mut owned, &mut plan);
+                if retry && !retirement_incident {
+                    return SelectedDeviceApplyPublication::Retry;
+                }
+                return SelectedDeviceApplyPublication::Fatal {
+                    failure: ResidentMailboxPublicationFailure::Resident(failure),
+                    retirement_incident,
+                };
+            }
+        };
+        let kind = lease.execution_kind();
+        let term_lease = state.term_domain_lease();
+        let state_roots = state.gc_root_authorities();
+
+        let transaction = match kind {
+            ResidentExecutionKind::Beam => {
+                let native_owner = TaskNativeOwnerAuthority { absence };
+                lease
+                    .with_active_beam(|scope| {
+                        let (task, mut heap_scope, store, mut resident) = scope.into_parts();
+                        let mut output = Vec::new();
+                        if output.try_reserve_exact(1).is_err() {
+                            return Transaction::Retry {
+                                failure: ResidentMailboxPublicationFailure::OutputAllocation,
+                            };
+                        }
+                        output.push(heap_scope.non_value());
+                        let mut output = output.into_boxed_slice();
+                        let reservation =
+                            match resident.process_mut().inbox.reserve_message_insertion(
+                                dreamvm_process::InboxMessageTokenPurpose::Preserve,
+                                false,
+                                1,
+                            ) {
+                                Ok(reservation) => reservation,
+                                Err(failure) => {
+                                    let retry = matches!(
+                                        &failure,
+                                        ReservationFailure::Allocation(_)
+                                            | ReservationFailure::Reservation(EpochFailure::Busy)
+                                    );
+                                    let failure =
+                                        ResidentMailboxPublicationFailure::Reservation(failure);
+                                    return if retry {
+                                        Transaction::Retry { failure }
+                                    } else {
+                                        Transaction::Fatal {
+                                            failure,
+                                            retirement_incident: false,
+                                        }
+                                    };
+                                }
+                            };
+                        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                        let root_plan = RootCountPlan::running(
+                            resident.process(),
+                            &task.interp,
+                            x_extent,
+                            y_extent,
+                        );
+                        let authorities = BeamResidentRootAuthorities {
+                            state: state_roots,
+                            store,
+                        };
+                        let mut task_roots = task.split_gc_roots();
+                        let scope = RootScope::split_running(
+                            resident.process_mut(),
+                            &mut task_roots,
+                            native_owner,
+                            x_extent,
+                            y_extent,
+                            authorities,
+                        );
+                        let inventory = RunningRootInventory::new(scope, root_plan);
+                        let retirement_incident =
+                            match install_selected_device_apply_mailbox_message(
+                                &mut heap_scope,
+                                &term_lease,
+                                inventory,
+                                &atom_table,
+                                &mut owned,
+                                &mut plan,
+                                &mut output,
+                                #[cfg(test)]
+                                inject_root_scratch_failure,
+                            ) {
+                                Ok(retirement_incident) => retirement_incident,
+                                Err(SelectedDeviceApplyInstallFailure::Retry { failure }) => {
+                                    resident
+                                        .process_mut()
+                                        .inbox
+                                        .cancel_message_insertion(reservation)
+                                        .expect(
+                                            "an exclusive device target retains its reservation",
+                                        );
+                                    return Transaction::Retry { failure };
+                                }
+                                Err(SelectedDeviceApplyInstallFailure::Fatal {
+                                    failure,
+                                    retirement_incident,
+                                }) => {
+                                    resident
+                                        .process_mut()
+                                        .inbox
+                                        .cancel_message_insertion(reservation)
+                                        .expect(
+                                            "an exclusive device target retains its reservation",
+                                        );
+                                    return Transaction::Fatal {
+                                        failure,
+                                        retirement_incident,
+                                    };
+                                }
+                            };
+                        resident.process_mut().inbox.publish_reserved_messages(
+                            reservation,
+                            output,
+                            None,
+                        );
+                        let target = resident.process().pid.clone();
+                        let (wake, disposition) = ResidentCallbackContext::classify_delivery_wake(
+                            kind,
+                            resident.process_mut(),
+                            true,
+                        );
+                        Transaction::Published {
+                            outcome: ResidentMailboxPublicationOutcome {
+                                target,
+                                retirement_incident,
+                            },
+                            wake,
+                            disposition,
+                        }
+                    })
+                    .unwrap_or(Transaction::Fatal {
+                        failure: ResidentMailboxPublicationFailure::UnsupportedExecution(kind),
+                        retirement_incident: false,
+                    })
+            }
+            ResidentExecutionKind::Taskless => {
+                let native_owner = TasklessNativeOwnerAuthority { absence };
+                lease
+                    .with_taskless_gc_scope(|process, mut heap_scope, store| {
+                        let mut output = Vec::new();
+                        if output.try_reserve_exact(1).is_err() {
+                            return Transaction::Retry {
+                                failure: ResidentMailboxPublicationFailure::OutputAllocation,
+                            };
+                        }
+                        output.push(heap_scope.non_value());
+                        let mut output = output.into_boxed_slice();
+                        let reservation = match process.inbox.reserve_message_insertion(
+                            dreamvm_process::InboxMessageTokenPurpose::Preserve,
+                            false,
+                            1,
+                        ) {
+                            Ok(reservation) => reservation,
+                            Err(failure) => {
+                                let retry = matches!(
+                                    &failure,
+                                    ReservationFailure::Allocation(_)
+                                        | ReservationFailure::Reservation(EpochFailure::Busy)
+                                );
+                                let failure =
+                                    ResidentMailboxPublicationFailure::Reservation(failure);
+                                return if retry {
+                                    Transaction::Retry { failure }
+                                } else {
+                                    Transaction::Fatal {
+                                        failure,
+                                        retirement_incident: false,
+                                    }
+                                };
+                            }
+                        };
+                        let root_plan = RootCountPlan::taskless(process);
+                        let authorities = TasklessResidentRootAuthorities {
+                            state: state_roots,
+                            store,
+                        };
+                        let scope = RootScope::split_taskless(process, authorities, native_owner);
+                        let inventory = RunningRootInventory::new(scope, root_plan);
+                        let retirement_incident =
+                            match install_selected_device_apply_mailbox_message(
+                                &mut heap_scope,
+                                &term_lease,
+                                inventory,
+                                &atom_table,
+                                &mut owned,
+                                &mut plan,
+                                &mut output,
+                                #[cfg(test)]
+                                inject_root_scratch_failure,
+                            ) {
+                                Ok(retirement_incident) => retirement_incident,
+                                Err(SelectedDeviceApplyInstallFailure::Retry { failure }) => {
+                                    process.inbox.cancel_message_insertion(reservation).expect(
+                                        "an exclusive device target retains its reservation",
+                                    );
+                                    return Transaction::Retry { failure };
+                                }
+                                Err(SelectedDeviceApplyInstallFailure::Fatal {
+                                    failure,
+                                    retirement_incident,
+                                }) => {
+                                    process.inbox.cancel_message_insertion(reservation).expect(
+                                        "an exclusive device target retains its reservation",
+                                    );
+                                    return Transaction::Fatal {
+                                        failure,
+                                        retirement_incident,
+                                    };
+                                }
+                            };
+                        process
+                            .inbox
+                            .publish_reserved_messages(reservation, output, None);
+                        let target = process.pid.clone();
+                        let (wake, disposition) =
+                            ResidentCallbackContext::classify_delivery_wake(kind, process, true);
+                        Transaction::Published {
+                            outcome: ResidentMailboxPublicationOutcome {
+                                target,
+                                retirement_incident,
+                            },
+                            wake,
+                            disposition,
+                        }
+                    })
+                    .unwrap_or(Transaction::Fatal {
+                        failure: ResidentMailboxPublicationFailure::UnsupportedExecution(kind),
+                        retirement_incident: false,
+                    })
+            }
+            ResidentExecutionKind::Fiber
+            | ResidentExecutionKind::RustHost
+            | ResidentExecutionKind::PendingSpawn => Transaction::Fatal {
+                failure: ResidentMailboxPublicationFailure::UnsupportedExecution(kind),
+                retirement_incident: false,
+            },
+        };
+
+        match transaction {
+            Transaction::Retry { failure } => {
+                let retirement_incident =
+                    retire_selected_device_apply_attempt(&mut owned, &mut plan);
+                let restored = finish_selected_lease_disposition(lease, PeerDisposition::Restore);
+                if retirement_incident {
+                    return SelectedDeviceApplyPublication::Fatal {
+                        failure,
+                        retirement_incident: true,
+                    };
+                }
+                match restored {
+                    Ok(()) => SelectedDeviceApplyPublication::Retry,
+                    Err(failure) => SelectedDeviceApplyPublication::Fatal {
+                        failure: ResidentMailboxPublicationFailure::Resident(failure),
+                        retirement_incident: false,
+                    },
+                }
+            }
+            Transaction::Fatal {
+                failure,
+                retirement_incident,
+            } => {
+                let retirement_incident = retirement_incident
+                    | retire_selected_device_apply_attempt(&mut owned, &mut plan);
+                let failure =
+                    match finish_selected_lease_disposition(lease, PeerDisposition::Restore) {
+                        Ok(()) => failure,
+                        Err(failure) => ResidentMailboxPublicationFailure::Resident(failure),
+                    };
+                SelectedDeviceApplyPublication::Fatal {
+                    failure,
+                    retirement_incident,
+                }
+            }
+            Transaction::Published {
+                outcome,
+                wake,
+                disposition,
+            } => {
+                let postcommit_failure =
+                    finish_selected_lease_disposition(lease, disposition).err();
+                #[cfg(test)]
+                let postcommit_failure = postcommit_failure.or_else(|| {
+                    inject_postcommit_failure.then_some(ResidentSeatError::RecoveryPending)
+                });
+                if wake == ResidentDeliveryWake::Owner {
+                    residents.commit_prepared_wakeup(prepared_wake);
+                }
+                SelectedDeviceApplyPublication::Published {
+                    outcome,
+                    postcommit_failure,
+                }
+            }
+        }
+    }
+
     /// Apply one initiator-side distributed-spawn reply under its requester.
     ///
     /// The exact reply state remains installed while every destination,
@@ -31953,7 +32481,7 @@ impl ProcessKernel {
                             .process_mut()
                             .inbox
                             .reserve_message_insertion(token, priority, output.len())
-                            .map_err(|_| ResidentMailboxPublicationFailure::Reservation)?;
+                            .map_err(ResidentMailboxPublicationFailure::Reservation)?;
 
                         let target = resident.process().pid.clone();
                         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
@@ -32065,7 +32593,7 @@ impl ProcessKernel {
                         let reservation = process
                             .inbox
                             .reserve_message_insertion(token, priority, output.len())
-                            .map_err(|_| ResidentMailboxPublicationFailure::Reservation)?;
+                            .map_err(ResidentMailboxPublicationFailure::Reservation)?;
 
                         let target = process.pid.clone();
                         let plan = RootCountPlan::taskless(process);

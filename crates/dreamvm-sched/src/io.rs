@@ -612,10 +612,27 @@ pub struct SchedulerIo {
     /// matching route and delivers the captured outcome (the return value, or
     /// `{'EXIT', Reason}` on a raise -- OTP `catch`) to the route's sink: a
     /// device pid's mailbox (file device), or a native caller's one-shot channel
-    /// (native callback). Empty for every scheduler that serves neither, so the
-    /// per-exit lookup is a single `is_empty` short-circuit and behaviour is
-    /// byte-identical.
+    /// (native callback). Under the selected runtime a Device entry retains its
+    /// exact owned outcome until destination-owned publication succeeds or the
+    /// device is gone. Empty for every scheduler that serves neither, so the
+    /// per-exit lookup is a single `is_empty` short-circuit.
     pub apply_result_routes: HashMap<(u32, u32), ApplyResultRoute>,
+
+    /// Head of the selected file-device result retry FIFO.
+    ///
+    /// Links live in the corresponding [`ApplyResultRoute::Device`] entries,
+    /// so retry ordering needs no second allocating container.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) pending_selected_device_apply_head: Option<(u32, u32)>,
+
+    /// Tail of the selected file-device result retry FIFO.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) pending_selected_device_apply_tail: Option<(u32, u32)>,
+
+    /// One-shot publication refusal used by the selected Device tests.
+    #[cfg(all(feature = "term-heap-kernel-migration", test))]
+    pub(crate) selected_device_apply_publication_fault:
+        Option<SelectedDeviceApplyPublicationFault>,
 
     /// One-shot senders a native caller deposited while awaiting a
     /// `HostOp::ApplyMfaNative`, keyed on the request `token`.
@@ -676,6 +693,12 @@ pub enum ApplyResultRoute {
         device_pid: DreamPid,
         /// The `get_until` token correlating the result to the suspended request.
         token: u64,
+        /// Exact selected result retained until destination-owned publication.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        pending: Option<SelectedDeviceApplyOutcome>,
+        /// Next retained Device result in scheduler-local FIFO order.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        pending_next: Option<(u32, u32)>,
     },
     /// Native-callback-into-BEAM: ETF-encode the outcome and send it down the
     /// native caller's one-shot channel. The caller `await`s the receiver off
@@ -717,6 +740,70 @@ pub enum ApplyResultRoute {
         /// by (`{Ref, Outcome}`'s `Ref`, and the `eval_runners` key).
         alias: DreamRef,
     },
+}
+
+/// One selected file-device tokenizer result retained across publication retry.
+///
+/// The source remains an immutable owner outside every resident heap. Each
+/// attempt shares one role into the destination transaction, which either
+/// publishes before wake or leaves this exact source installed for retry.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct SelectedDeviceApplyOutcome {
+    result: Option<OwnedTerm>,
+    raised: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDeviceApplyOutcome {
+    pub(crate) fn returned(result: OwnedTerm) -> Self {
+        Self {
+            result: Some(result),
+            raised: false,
+        }
+    }
+
+    pub(crate) fn raised(caught_reason: OwnedTerm) -> Self {
+        Self {
+            result: Some(caught_reason),
+            raised: true,
+        }
+    }
+
+    pub(crate) fn result(&self) -> &OwnedTerm {
+        self.result
+            .as_ref()
+            .expect("a pending device result retains its exact source")
+    }
+
+    pub(crate) const fn is_raised(&self) -> bool {
+        self.raised
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for SelectedDeviceApplyOutcome {
+    fn drop(&mut self) {
+        let Some(result) = self.result.take() else {
+            return;
+        };
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(result)))
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
+/// One-shot selected Device publication failure injected after preparation.
+#[cfg(all(feature = "term-heap-kernel-migration", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SelectedDeviceApplyPublicationFault {
+    /// Refuse root scratch inside the destination-owned install transaction.
+    RootScratch,
+    /// Model a structural preparation or installation failure.
+    Structural,
+    /// Report an incident after mailbox publication but before wake commit.
+    Postcommit,
 }
 
 /// One scheduler-owned operation whose exact continuation waits for module
@@ -872,6 +959,12 @@ impl SchedulerIo {
             pending_node_termination: None,
             halt_drain: None,
             apply_result_routes: HashMap::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_selected_device_apply_head: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_selected_device_apply_tail: None,
+            #[cfg(all(feature = "term-heap-kernel-migration", test))]
+            selected_device_apply_publication_fault: None,
             native_apply_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             native_apply_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(feature = "term-heap-kernel-migration")]

@@ -87,6 +87,52 @@ enum SelectedNodeUpPlanPreparation {
     Fatal,
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedDeviceApplySettlement {
+    Settled,
+    Retry,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retire_selected_device_apply_value<T>(value: T) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))) {
+        Ok(()) => false,
+        Err(incident) => {
+            crate::host_attachment::retire_panic_contained(incident);
+            true
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedDeviceApplyMessage<'a> {
+    token: u64,
+    outcome: &'a crate::io::SelectedDeviceApplyOutcome,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_nif::Encode for SelectedDeviceApplyMessage<'_> {
+    fn selected_owned_role_count(&self) -> usize {
+        1
+    }
+
+    fn encode_selected<'build>(
+        &self,
+        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let tag = context.atom(Atom::known("$file_io_apply_result"))?;
+        let token = context.signed(self.token as i64)?;
+        let source = context.owned_role(self.outcome.result().clone())?;
+        let result = if self.outcome.is_raised() {
+            let exit = context.atom(Atom::known("EXIT"))?;
+            context.tuple(&[exit, source])?
+        } else {
+            source
+        };
+        context.tuple(&[tag, token, result])
+    }
+}
+
 /// Canonical `undef` stacktrace for one selected off-VM eval target.
 ///
 /// The argument owners stay in the eval request. Encoding borrows them into
@@ -3919,8 +3965,19 @@ impl Scheduler {
         #[cfg(feature = "term-heap-kernel-migration")]
         {
             let mut external_taken = 0usize;
-            loop {
+            'host_ops: loop {
                 let mut progressed = false;
+                // A ready Device FIFO is one ordered cutoff. Consume its finite
+                // installed prefix before any native or external HostOp can
+                // activate a different cutoff. A refusal retains the exact
+                // head, schedules its retry, and admits no later work.
+                loop {
+                    match self.drive_one_pending_selected_device_apply_result() {
+                        Some(SelectedDeviceApplySettlement::Retry) => break 'host_ops,
+                        Some(SelectedDeviceApplySettlement::Settled) => progressed = true,
+                        None => break,
+                    }
+                }
                 if self.io.pending_selected_native_apply_fun.is_some() {
                     self.drive_pending_selected_native_apply_fun();
                     break;
@@ -5888,7 +5945,14 @@ impl Scheduler {
             module,
             function,
             args,
-            crate::io::ApplyResultRoute::Device { device_pid, token },
+            crate::io::ApplyResultRoute::Device {
+                device_pid,
+                token,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                pending: None,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                pending_next: None,
+            },
         );
     }
 
@@ -6753,12 +6817,14 @@ impl Scheduler {
         }
     }
 
-    /// Consume one selected transient-applier result without projecting its
+    /// Route one selected transient-applier result without projecting its
     /// owner-backed value into a `Term` delivery surface.
     ///
-    /// The route is removed before its terminal runs. Additive callers therefore
-    /// observe one fail-closed completion, even when a stale duplicate process
-    /// exit is presented later.
+    /// Device results remain in the route table across every prepublication
+    /// refusal. Their borrowed attempt shares one immutable role into the
+    /// destination owner transaction, which publishes the mailbox placeholder
+    /// before committing the wake. Every other route retains its existing
+    /// one-shot terminal.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(super) fn route_transient_apply_result(&mut self, pid: &DreamPid, result: OwnedTerm) {
         if self.io.apply_result_routes.is_empty() {
@@ -6771,6 +6837,43 @@ impl Scheduler {
             return;
         };
         match route {
+            crate::io::ApplyResultRoute::Device {
+                device_pid,
+                token,
+                pending: Some(pending),
+                pending_next,
+            } => {
+                retire_selected_device_apply_value(result);
+                assert!(
+                    self.io
+                        .apply_result_routes
+                        .insert(
+                            key,
+                            crate::io::ApplyResultRoute::Device {
+                                device_pid,
+                                token,
+                                pending: Some(pending),
+                                pending_next,
+                            },
+                        )
+                        .is_none(),
+                    "one retained device result keeps its route key"
+                );
+            }
+            crate::io::ApplyResultRoute::Device {
+                device_pid,
+                token,
+                pending: None,
+                pending_next: None,
+            } => {
+                let route = crate::io::ApplyResultRoute::Device {
+                    device_pid,
+                    token,
+                    pending: Some(crate::io::SelectedDeviceApplyOutcome::returned(result)),
+                    pending_next: None,
+                };
+                self.settle_or_retain_selected_device_apply_route(key, route);
+            }
             crate::io::ApplyResultRoute::EvalAlias { alias } => {
                 self.complete_selected_eval_alias(
                     alias,
@@ -6790,6 +6893,263 @@ impl Scheduler {
         }
     }
 
+    /// Retry one retained device result before admitting later host work.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn drive_one_pending_selected_device_apply_result(
+        &mut self,
+    ) -> Option<SelectedDeviceApplySettlement> {
+        let key = self.io.pending_selected_device_apply_head?;
+        let route = self
+            .io
+            .apply_result_routes
+            .remove(&key)
+            .expect("one pending device route remains installed until its retry");
+        let next = match &route {
+            crate::io::ApplyResultRoute::Device {
+                pending: Some(_),
+                pending_next,
+                ..
+            } => *pending_next,
+            _ => unreachable!("the selected Device FIFO contains only ready Device routes"),
+        };
+        match self.try_publish_selected_device_apply_route(&route) {
+            SelectedDeviceApplySettlement::Settled => {
+                self.io.pending_selected_device_apply_head = next;
+                if next.is_none() {
+                    self.io.pending_selected_device_apply_tail = None;
+                }
+                drop(route);
+                Some(SelectedDeviceApplySettlement::Settled)
+            }
+            SelectedDeviceApplySettlement::Retry => {
+                assert!(self.io.apply_result_routes.insert(key, route).is_none());
+                self.schedule_timer_wake(crate::process_kernel::selected_owner_exit_retry_delay_ms(
+                    1,
+                ));
+                Some(SelectedDeviceApplySettlement::Retry)
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_or_retain_selected_device_apply_route(
+        &mut self,
+        key: (u32, u32),
+        route: crate::io::ApplyResultRoute,
+    ) {
+        if self.io.pending_selected_device_apply_head.is_some() {
+            self.enqueue_selected_device_apply_retry(key, route, false);
+            return;
+        }
+        match self.try_publish_selected_device_apply_route(&route) {
+            SelectedDeviceApplySettlement::Settled => drop(route),
+            SelectedDeviceApplySettlement::Retry => {
+                self.enqueue_selected_device_apply_retry(key, route, true);
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn enqueue_selected_device_apply_retry(
+        &mut self,
+        key: (u32, u32),
+        mut route: crate::io::ApplyResultRoute,
+        schedule_wake: bool,
+    ) {
+        let crate::io::ApplyResultRoute::Device {
+            pending: Some(_),
+            pending_next,
+            ..
+        } = &mut route
+        else {
+            unreachable!("only a ready Device route can enter its retry FIFO")
+        };
+        assert!(
+            pending_next.is_none(),
+            "a Device route links into its retry FIFO exactly once"
+        );
+        assert!(self.io.apply_result_routes.insert(key, route).is_none());
+        if let Some(tail) = self.io.pending_selected_device_apply_tail {
+            let tail_route = self
+                .io
+                .apply_result_routes
+                .get_mut(&tail)
+                .expect("the Device retry tail remains installed");
+            let crate::io::ApplyResultRoute::Device {
+                pending: Some(_),
+                pending_next,
+                ..
+            } = tail_route
+            else {
+                unreachable!("the Device retry tail names one ready Device route")
+            };
+            assert!(
+                pending_next.replace(key).is_none(),
+                "the Device retry tail has no successor before append"
+            );
+        } else {
+            assert!(
+                self.io.pending_selected_device_apply_head.replace(key).is_none(),
+                "an empty Device retry FIFO has no head"
+            );
+        }
+        self.io.pending_selected_device_apply_tail = Some(key);
+        if schedule_wake {
+            self.schedule_timer_wake(crate::process_kernel::selected_owner_exit_retry_delay_ms(
+                1,
+            ));
+        }
+    }
+
+    /// Attempt one destination-owned file-device result publication.
+    ///
+    /// `Retry` is returned only before mailbox publication. The route still
+    /// owns its original result while the failed attempt's shared roles retire,
+    /// so a later pass can repeat the exact transaction without rebuilding the
+    /// tokenizer result or waking the device early.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_publish_selected_device_apply_route(
+        &mut self,
+        route: &crate::io::ApplyResultRoute,
+    ) -> SelectedDeviceApplySettlement {
+        let crate::io::ApplyResultRoute::Device {
+            device_pid,
+            token,
+            pending: Some(outcome),
+            ..
+        } = route
+        else {
+            unreachable!("only a ready device apply route reaches publication")
+        };
+        let recipe = match dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(
+            &SelectedDeviceApplyMessage {
+                token: *token,
+                outcome,
+            },
+        ) {
+            Ok(recipe) => recipe,
+            Err(failure) => {
+                let (roles, rejection, incident) = failure.into_parts();
+                let retry = incident.is_none()
+                    && rejection.is_some_and(|rejection| {
+                        matches!(
+                            rejection,
+                            dreamvm_nif::SelectedEncodeRejection::Storage
+                                | dreamvm_nif::SelectedEncodeRejection::Plan(
+                                    RegionSetTermBuildRejection::Allocation
+                                )
+                            )
+                        });
+                let retirement_incident = retire_selected_device_apply_value(roles);
+                let encoder_incident = incident.is_some();
+                if let Some(incident) = incident {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                if retirement_incident || encoder_incident {
+                    return SelectedDeviceApplySettlement::Settled;
+                }
+                if retry {
+                    return SelectedDeviceApplySettlement::Retry;
+                }
+                tracing::error!(
+                    target: "dreamvm_sched::file_device",
+                    "selected device apply-result preparation failed structurally"
+                );
+                return SelectedDeviceApplySettlement::Settled;
+            }
+        };
+        let (owned, plan) = recipe.into_parts();
+        #[cfg(test)]
+        let publication_fault = self.io.selected_device_apply_publication_fault.take();
+        #[cfg(test)]
+        if matches!(
+            publication_fault,
+            Some(crate::io::SelectedDeviceApplyPublicationFault::Structural)
+        ) {
+            if retire_selected_device_apply_value((owned, plan)) {
+                return SelectedDeviceApplySettlement::Settled;
+            }
+            return match publication_fault.expect("one selected fault was matched") {
+                crate::io::SelectedDeviceApplyPublicationFault::Structural => {
+                    tracing::error!(
+                        target: "dreamvm_sched::file_device",
+                        "selected device apply-result publication failed structurally"
+                    );
+                    SelectedDeviceApplySettlement::Settled
+                }
+                crate::io::SelectedDeviceApplyPublicationFault::Postcommit => {
+                    unreachable!("a postcommit fault reaches the destination transaction")
+                }
+                crate::io::SelectedDeviceApplyPublicationFault::RootScratch => {
+                    unreachable!("a root-scratch fault reaches the destination transaction")
+                }
+            };
+        }
+        let publication = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.kernel.publish_selected_device_apply_message(
+                device_pid,
+                plan,
+                owned,
+                #[cfg(test)]
+                matches!(
+                    publication_fault,
+                    Some(crate::io::SelectedDeviceApplyPublicationFault::RootScratch)
+                ),
+                #[cfg(test)]
+                matches!(
+                    publication_fault,
+                    Some(crate::io::SelectedDeviceApplyPublicationFault::Postcommit)
+                ),
+            )
+        }));
+        match publication {
+            Err(incident) => {
+                crate::host_attachment::retire_panic_contained(incident);
+                SelectedDeviceApplySettlement::Settled
+            }
+            Ok(crate::process_kernel::SelectedDeviceApplyPublication::Retry) => {
+                SelectedDeviceApplySettlement::Retry
+            }
+            Ok(crate::process_kernel::SelectedDeviceApplyPublication::Absent {
+                retirement_incident,
+            }) => {
+                if retirement_incident {
+                    tracing::error!(
+                        target: "dreamvm_sched::file_device",
+                        "absent selected Device retired a temporary apply-result role with an incident"
+                    );
+                }
+                SelectedDeviceApplySettlement::Settled
+            }
+            Ok(crate::process_kernel::SelectedDeviceApplyPublication::Fatal {
+                failure,
+                retirement_incident,
+            }) => {
+                tracing::error!(
+                    target: "dreamvm_sched::file_device",
+                    ?failure,
+                    retirement_incident,
+                    "selected device apply-result publication failed structurally"
+                );
+                SelectedDeviceApplySettlement::Settled
+            }
+            Ok(crate::process_kernel::SelectedDeviceApplyPublication::Published {
+                outcome,
+                postcommit_failure,
+            }) => {
+                if outcome.retirement_incident || postcommit_failure.is_some() {
+                    tracing::error!(
+                        target: "dreamvm_sched::file_device",
+                        retirement_incident = outcome.retirement_incident,
+                        ?postcommit_failure,
+                        "selected device apply-result publication completed with a contained incident"
+                    );
+                }
+                SelectedDeviceApplySettlement::Settled
+            }
+        }
+    }
+
     /// Deliver a transient applier's outcome to its route sink.
     ///
     /// - [`ApplyResultRoute::Device`]: `{'$file_io_apply_result', token,
@@ -6802,7 +7162,9 @@ impl Scheduler {
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn deliver_apply_outcome(&mut self, route: crate::io::ApplyResultRoute, result: Term) {
         match route {
-            crate::io::ApplyResultRoute::Device { device_pid, token } => {
+            crate::io::ApplyResultRoute::Device {
+                device_pid, token, ..
+            } => {
                 self.deliver_apply_result(device_pid, token, result);
             }
             crate::io::ApplyResultRoute::Native { reply } => {
@@ -7373,8 +7735,8 @@ impl Scheduler {
         true
     }
 
-    /// Consume one selected transient-applier exception through the same
-    /// fail-closed route terminal as a normal return.
+    /// Route one selected transient-applier exception through the same
+    /// destination-owned device terminal as a normal return.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(super) fn route_transient_apply_exception(
         &mut self,
@@ -7394,6 +7756,44 @@ impl Scheduler {
             return false;
         };
         match route {
+            crate::io::ApplyResultRoute::Device {
+                device_pid,
+                token,
+                pending: Some(pending),
+                pending_next,
+            } => {
+                retire_selected_device_apply_value((class, reason, stacktrace, caught_reason));
+                assert!(
+                    self.io
+                        .apply_result_routes
+                        .insert(
+                            key,
+                            crate::io::ApplyResultRoute::Device {
+                                device_pid,
+                                token,
+                                pending: Some(pending),
+                                pending_next,
+                            },
+                        )
+                        .is_none(),
+                    "one retained device exception keeps its route key"
+                );
+            }
+            crate::io::ApplyResultRoute::Device {
+                device_pid,
+                token,
+                pending: None,
+                pending_next: None,
+            } => {
+                retire_selected_device_apply_value((class, reason, stacktrace));
+                let route = crate::io::ApplyResultRoute::Device {
+                    device_pid,
+                    token,
+                    pending: Some(crate::io::SelectedDeviceApplyOutcome::raised(caught_reason)),
+                    pending_next: None,
+                };
+                self.settle_or_retain_selected_device_apply_route(key, route);
+            }
             crate::io::ApplyResultRoute::EvalAlias { alias } => {
                 drop(caught_reason);
                 self.complete_selected_eval_alias(
@@ -16539,6 +16939,395 @@ mod selected_apply_route_fail_close_tests {
                 .insert(key, route)
                 .is_none()
         );
+    }
+
+    fn assert_device_apply_message(message: &Term, token: u64, result_atom: &str, raised: bool) {
+        let ReprView::Tuple(fields) = message.view() else {
+            panic!("device apply-result publication must be one tuple")
+        };
+        assert_eq!(fields.len(), 3);
+        assert!(matches!(
+            fields[0].view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "$file_io_apply_result"
+        ));
+        assert_eq!(fields[1], Term::int(token as i64));
+        let result = if raised {
+            let ReprView::Tuple(exit) = fields[2].view() else {
+                panic!("a raised tokenizer result must retain the catch tuple")
+            };
+            assert_eq!(exit.len(), 2);
+            assert!(matches!(
+                exit[0].view(),
+                ReprView::Atom(atom) if atom.atom().as_str() == "EXIT"
+            ));
+            &exit[1]
+        } else {
+            &fields[2]
+        };
+        assert!(matches!(
+            result.view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == result_atom
+        ));
+    }
+
+    #[test]
+    fn selected_device_route_publishes_exact_return_and_raise_once() {
+        for raised in [false, true] {
+            let mut scheduler = scheduler();
+            let device = scheduler.test_admit_resident(SpawnOpts::default());
+            let transient = scheduler.test_admit_resident(SpawnOpts::default());
+            let key = scheduler
+                .apply_result_route_key(&transient)
+                .expect("the transient belongs to the selected scheduler");
+            register_route(
+                &mut scheduler,
+                &transient,
+                crate::io::ApplyResultRoute::Device {
+                    device_pid: device.clone(),
+                    token: 73,
+                    pending: None,
+                    pending_next: None,
+                },
+            );
+
+            if raised {
+                assert!(scheduler.route_transient_apply_exception(
+                    &transient,
+                    ExceptionClass::Error,
+                    OwnedTerm::portable_atom(Atom::known("ordinary_reason")),
+                    OwnedTerm::portable_nil(),
+                    OwnedTerm::portable_atom(Atom::known("caught_reason")),
+                ));
+            } else {
+                scheduler.route_transient_apply_result(
+                    &transient,
+                    OwnedTerm::portable_atom(Atom::known("tokenizer_result")),
+                );
+            }
+
+            assert!(
+                !scheduler.io.apply_result_routes.contains_key(&key),
+                "a published device result consumes its retained route once"
+            );
+            let messages = scheduler
+                .test_with_resident(&device, |process| process.inbox.peek_all())
+                .expect("the file device remains resident");
+            assert_eq!(messages.len(), 1);
+            assert_device_apply_message(
+                &messages[0],
+                73,
+                if raised {
+                    "caught_reason"
+                } else {
+                    "tokenizer_result"
+                },
+                raised,
+            );
+
+            if raised {
+                assert!(!scheduler.route_transient_apply_exception(
+                    &transient,
+                    ExceptionClass::Error,
+                    OwnedTerm::portable_nil(),
+                    OwnedTerm::portable_nil(),
+                    OwnedTerm::portable_nil(),
+                ));
+            } else {
+                scheduler.route_transient_apply_result(&transient, OwnedTerm::portable_nil());
+            }
+            assert_eq!(
+                scheduler
+                    .test_with_resident(&device, |process| process.inbox.message_len())
+                    .expect("the file device remains resident"),
+                1,
+                "a duplicate completion cannot publish a second result"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn selected_device_lower_scratch_retry_drains_fifo_before_later_cutoff() {
+        let mut scheduler = scheduler();
+        let device = scheduler.test_admit_resident(SpawnOpts::default());
+        let first = scheduler.test_admit_resident(SpawnOpts::default());
+        let second = scheduler.test_admit_resident(SpawnOpts::default());
+        let first_key = scheduler
+            .apply_result_route_key(&first)
+            .expect("the first transient belongs to the selected scheduler");
+        let second_key = scheduler
+            .apply_result_route_key(&second)
+            .expect("the second transient belongs to the selected scheduler");
+        register_route(
+            &mut scheduler,
+            &first,
+            crate::io::ApplyResultRoute::Device {
+                device_pid: device.clone(),
+                token: 91,
+                pending: None,
+                pending_next: None,
+            },
+        );
+        register_route(
+            &mut scheduler,
+            &second,
+            crate::io::ApplyResultRoute::Device {
+                device_pid: device.clone(),
+                token: 92,
+                pending: None,
+                pending_next: None,
+            },
+        );
+
+        scheduler.io.selected_device_apply_publication_fault =
+            Some(crate::io::SelectedDeviceApplyPublicationFault::RootScratch);
+        scheduler.route_transient_apply_result(
+            &first,
+            OwnedTerm::portable_atom(Atom::known("first_retained")),
+        );
+        assert_eq!(
+            scheduler.io.pending_selected_device_apply_head,
+            Some(first_key)
+        );
+        assert_eq!(
+            scheduler.io.pending_selected_device_apply_tail,
+            Some(first_key)
+        );
+        let Some(crate::io::ApplyResultRoute::Device {
+            pending: Some(first_pending),
+            pending_next: None,
+            ..
+        }) = scheduler.io.apply_result_routes.get(&first_key)
+        else {
+            panic!("the refused first result remains the exact FIFO head")
+        };
+        assert_eq!(
+            first_pending.result().as_portable_atom().map(|atom| atom.as_str()),
+            Some("first_retained")
+        );
+
+        scheduler.route_transient_apply_result(
+            &second,
+            OwnedTerm::portable_atom(Atom::known("second_ready")),
+        );
+        assert_eq!(
+            scheduler.io.pending_selected_device_apply_head,
+            Some(first_key)
+        );
+        assert_eq!(
+            scheduler.io.pending_selected_device_apply_tail,
+            Some(second_key)
+        );
+        let Some(crate::io::ApplyResultRoute::Device {
+            pending_next: Some(link),
+            ..
+        }) = scheduler.io.apply_result_routes.get(&first_key)
+        else {
+            panic!("the first route links to the later completion")
+        };
+        assert_eq!(*link, second_key);
+        assert_eq!(
+            scheduler
+                .test_with_resident(&device, |process| process.inbox.message_len())
+                .expect("the file device remains resident"),
+            0,
+            "a later completion cannot overtake a refused FIFO head"
+        );
+        let native_cutoff = dreamvm_node_substrate::SelectedNativeApplyFunSource::from_etf(
+            &erly_etf::Term::Atom(Atom::known("not_a_fun")),
+            &[],
+            scheduler.vm_identity_domain(),
+        )
+        .expect("a scalar invalid fun remains a rootless cutoff fixture");
+        scheduler.io.pending_selected_native_apply_fun =
+            Some(crate::io::PendingSelectedNativeApplyFun {
+                state: crate::io::PendingSelectedNativeApplyFunState::Source(native_cutoff),
+                route: crate::io::ApplyResultRoute::Discard,
+            });
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            scheduler.io.sched_inbox_notify.notified(),
+        )
+        .await
+        .expect("the refused head schedules a bounded retry wake");
+
+        scheduler.io.selected_device_apply_publication_fault =
+            Some(crate::io::SelectedDeviceApplyPublicationFault::RootScratch);
+        scheduler.drain_host_ops();
+        assert_eq!(
+            scheduler.io.pending_selected_device_apply_head,
+            Some(first_key)
+        );
+        assert_eq!(
+            scheduler.io.pending_selected_device_apply_tail,
+            Some(second_key)
+        );
+        let Some(crate::io::ApplyResultRoute::Device {
+            pending: Some(first_pending),
+            pending_next: Some(link),
+            ..
+        }) = scheduler.io.apply_result_routes.get(&first_key)
+        else {
+            panic!("the lower retry restores the exact linked FIFO head")
+        };
+        assert_eq!(*link, second_key);
+        assert_eq!(
+            first_pending.result().as_portable_atom().map(|atom| atom.as_str()),
+            Some("first_retained")
+        );
+        assert_eq!(
+            scheduler
+                .test_with_resident(&device, |process| process.inbox.message_len())
+                .expect("the file device remains resident"),
+            0,
+            "the lower retry publishes neither the head nor its suffix"
+        );
+        assert!(matches!(
+            scheduler
+                .io
+                .pending_selected_native_apply_fun
+                .as_ref()
+                .map(|pending| &pending.state),
+            Some(crate::io::PendingSelectedNativeApplyFunState::Source(_))
+        ));
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            scheduler.io.sched_inbox_notify.notified(),
+        )
+        .await
+        .expect("the drain-level refusal schedules a fresh bounded retry wake");
+
+        scheduler.drain_host_ops();
+        assert_eq!(scheduler.io.pending_selected_device_apply_head, None);
+        assert_eq!(scheduler.io.pending_selected_device_apply_tail, None);
+        assert!(matches!(
+            scheduler
+                .io
+                .pending_selected_native_apply_fun
+                .as_ref()
+                .map(|pending| &pending.state),
+            Some(crate::io::PendingSelectedNativeApplyFunState::Build { .. })
+        ));
+        assert!(scheduler
+            .drive_one_pending_selected_device_apply_result()
+            .is_none());
+        assert!(!scheduler.io.apply_result_routes.contains_key(&first_key));
+        assert!(!scheduler.io.apply_result_routes.contains_key(&second_key));
+        let messages = scheduler
+            .test_with_resident(&device, |process| process.inbox.peek_all())
+            .expect("the file device remains resident");
+        assert_eq!(messages.len(), 2);
+        assert_device_apply_message(&messages[0], 91, "first_retained", false);
+        assert_device_apply_message(&messages[1], 92, "second_ready", false);
+    }
+
+    #[test]
+    fn selected_device_structural_failure_settles_without_retry() {
+        let mut scheduler = scheduler();
+        let device = scheduler.test_admit_resident(SpawnOpts::default());
+        let transient = scheduler.test_admit_resident(SpawnOpts::default());
+        let key = scheduler
+            .apply_result_route_key(&transient)
+            .expect("the transient belongs to the selected scheduler");
+        register_route(
+            &mut scheduler,
+            &transient,
+            crate::io::ApplyResultRoute::Device {
+                device_pid: device.clone(),
+                token: 93,
+                pending: None,
+                pending_next: None,
+            },
+        );
+        scheduler.io.selected_device_apply_publication_fault =
+            Some(crate::io::SelectedDeviceApplyPublicationFault::Structural);
+
+        scheduler.route_transient_apply_result(
+            &transient,
+            OwnedTerm::portable_atom(Atom::known("structural_result")),
+        );
+
+        assert!(!scheduler.io.apply_result_routes.contains_key(&key));
+        assert_eq!(scheduler.io.pending_selected_device_apply_head, None);
+        assert_eq!(scheduler.io.pending_selected_device_apply_tail, None);
+        assert_eq!(
+            scheduler
+                .test_with_resident(&device, |process| process.inbox.message_len())
+                .expect("the file device remains resident"),
+            0
+        );
+    }
+
+    #[test]
+    fn selected_device_absence_consumes_the_route_once() {
+        let mut scheduler = scheduler();
+        let transient = scheduler.test_admit_resident(SpawnOpts::default());
+        let absent = scheduler
+            .vm_identity_domain()
+            .mint_pid(999_999, 0)
+            .expect("the absent Device pid belongs to this VM");
+        let key = scheduler
+            .apply_result_route_key(&transient)
+            .expect("the transient belongs to the selected scheduler");
+        register_route(
+            &mut scheduler,
+            &transient,
+            crate::io::ApplyResultRoute::Device {
+                device_pid: absent,
+                token: 94,
+                pending: None,
+                pending_next: None,
+            },
+        );
+
+        scheduler.route_transient_apply_result(
+            &transient,
+            OwnedTerm::portable_atom(Atom::known("absent_result")),
+        );
+
+        assert!(!scheduler.io.apply_result_routes.contains_key(&key));
+        assert_eq!(scheduler.io.pending_selected_device_apply_head, None);
+        assert_eq!(scheduler.io.pending_selected_device_apply_tail, None);
+        scheduler.route_transient_apply_result(&transient, OwnedTerm::portable_nil());
+        assert!(scheduler.io.apply_result_routes.is_empty());
+    }
+
+    #[test]
+    fn selected_device_postcommit_incident_never_replays_publication() {
+        let mut scheduler = scheduler();
+        let device = scheduler.test_admit_resident(SpawnOpts::default());
+        let transient = scheduler.test_admit_resident(SpawnOpts::default());
+        let key = scheduler
+            .apply_result_route_key(&transient)
+            .expect("the transient belongs to the selected scheduler");
+        register_route(
+            &mut scheduler,
+            &transient,
+            crate::io::ApplyResultRoute::Device {
+                device_pid: device.clone(),
+                token: 95,
+                pending: None,
+                pending_next: None,
+            },
+        );
+        scheduler.io.selected_device_apply_publication_fault =
+            Some(crate::io::SelectedDeviceApplyPublicationFault::Postcommit);
+
+        scheduler.route_transient_apply_result(
+            &transient,
+            OwnedTerm::portable_atom(Atom::known("committed_result")),
+        );
+
+        assert!(!scheduler.io.apply_result_routes.contains_key(&key));
+        assert_eq!(scheduler.io.pending_selected_device_apply_head, None);
+        assert_eq!(scheduler.io.pending_selected_device_apply_tail, None);
+        assert!(scheduler
+            .drive_one_pending_selected_device_apply_result()
+            .is_none());
+        let messages = scheduler
+            .test_with_resident(&device, |process| process.inbox.peek_all())
+            .expect("the file device remains resident");
+        assert_eq!(messages.len(), 1);
+        assert_device_apply_message(&messages[0], 95, "committed_result", false);
     }
 
     #[test]
