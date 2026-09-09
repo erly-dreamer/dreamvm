@@ -44,6 +44,51 @@ fn item_body<'a>(source: &'a str, marker: &str) -> &'a str {
 }
 
 #[test]
+fn selected_resident_reply_recovers_the_exact_unpublished_source() {
+    let runtime = source("crates/dreamvm-host-runtime/src/lib.rs");
+    let reply = item_body(&runtime, "pub(crate) fn send_selected_reply_source(");
+
+    assert!(reply.contains(
+        "Self::Trusted(sender) => sender.send_selected_reply_source(subject, target, source)"
+    ));
+    assert!(reply.contains("Self::Resident(effects) if effects.pid() == &subject"));
+    assert_eq!(
+        reply
+            .matches(".send_recovering(dreamvm_node_substrate::ResidentHostOp::ReplySource {")
+            .count(),
+        1
+    );
+    assert!(!reply.contains(".send_recover("));
+    assert!(reply.contains("let rejected = rejected.into_op();"));
+    assert!(reply.contains(
+        "let dreamvm_node_substrate::ResidentHostOp::ReplySource { target, source } =\n                        rejected"
+    ));
+    assert!(reply.contains("(target, source)"));
+    assert!(reply.contains("Self::Resident(_) => Err((target, source))"));
+
+    for forbidden in [
+        ".clone()",
+        "OffHeapTerm",
+        "OwnedTerm",
+        "DreamTerm",
+        "TermBuilder",
+        "TermRef",
+        "Term::",
+        "from_raw",
+        "as_term()",
+        "encode_to_term",
+        "encode_owned_to_term",
+        "retire_selected_node_reply_source",
+        "drop(",
+    ] {
+        assert!(
+            !reply.contains(forbidden),
+            "selected resident reply glue retained {forbidden}"
+        );
+    }
+}
+
+#[test]
 fn selected_mailbox_classifier_retains_exact_sources_in_both_drive_loops() {
     let messaging = source("crates/dreamvm-messaging/src/selected_delivery.rs");
     let host = source("crates/dreamvm-host-runtime/src/gen_server_host.rs");

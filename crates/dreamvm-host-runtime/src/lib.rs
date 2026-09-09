@@ -626,7 +626,7 @@ impl RuntimeHostEffects {
         match self {
             Self::Trusted(sender) => sender.send_selected_reply_source(subject, target, source),
             Self::Resident(effects) if effects.pid() == &subject => effects
-                .send_recover(dreamvm_node_substrate::ResidentHostOp::ReplySource {
+                .send_recovering(dreamvm_node_substrate::ResidentHostOp::ReplySource {
                     target,
                     source,
                 })
