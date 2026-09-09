@@ -641,14 +641,14 @@ pub(crate) trait HostedDriver: Send + 'static {
     ) -> Served<Self::State>;
 
     #[cfg(feature = "term-heap-kernel-migration")]
-    async fn serve_one_owned(
+    fn serve_one_owned(
         tx: &mut DreamSubstrateTx,
         timer: &mut ReceiveTimeout,
         pid: &DreamPid,
         atom_table: &AtomTable,
         state: Self::State,
         delivery: dreamvm_messaging::OpenGenServerDelivery,
-    ) -> Served<Self::State>;
+    ) -> impl Future<Output = Served<Self::State>> + Send;
 
     fn stop_continue(
         tx: &mut DreamSubstrateTx,
@@ -976,15 +976,15 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
-    async fn serve_one_owned(
+    fn serve_one_owned(
         tx: &mut DreamSubstrateTx,
         timer: &mut ReceiveTimeout,
         pid: &DreamPid,
         atom_table: &AtomTable,
         state: Self::State,
         delivery: dreamvm_messaging::OpenGenServerDelivery,
-    ) -> Served<Self::State> {
-        serve_one_facade_owned::<G>(tx, timer, pid, atom_table, state, delivery)
+    ) -> impl Future<Output = Served<Self::State>> + Send {
+        async move { serve_one_facade_owned::<G>(tx, timer, pid, atom_table, state, delivery) }
     }
 
     fn stop_continue(

@@ -519,6 +519,14 @@ The raw path converts at its declared ETF callback boundary; the typed path
 decodes and replies directly from DREAM terms, preserving alias tags and
 shared binary backing. Typed timeout fields and `HibernateAfter::After` accept
 `Duration`; typed stop, terminate, and resume-failure reasons use `OwnedTerm`.
+After dequeue, selected typed decoding completes synchronously on the host task
+through fixed positive work slices. Pending and capacity outcomes retain the
+same decode session and exact source; cursor growth either resumes that session
+or returns its source to the foreign-message path. Document and typed-output
+storage refusal yields the host thread before retry. That yield is not Tokio
+cooperation. Decoder scratch therefore never crosses an asynchronous
+suspension and does not need to implement `Send`, while the completed decoded
+value retains the callback protocol's existing `Send` bound.
 In the selected composition, the mailbox classifier has already validated a
 system envelope before the raw adapter classifies its exact request payload.
 A raw `ReplyTo` moved into deferred work preserves the complete reply tag,

@@ -773,9 +773,33 @@ impl TypedReplyContext {
 #[derive(Debug)]
 pub enum NoMessage {}
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl Decode for NoMessage {
     fn decode(term: TermRef<'_>) -> Result<Self, ConvError> {
         Err(ConvError::wrong_type("no message", term))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Decode for NoMessage {
+    type State = core::convert::Infallible;
+
+    fn begin_decode(
+        document: &dreamvm_nif::SelectedTermDocument,
+        node: dreamvm_nif::SelectedNodeId,
+    ) -> Result<Self::State, ConvError> {
+        Err(ConvError::wrong_type(
+            "no message",
+            document.kind_name(node),
+        ))
+    }
+
+    fn resume_decode(
+        state: &mut Self::State,
+        _document: &dreamvm_nif::SelectedTermDocument,
+        _work_budget: usize,
+    ) -> dreamvm_nif::SelectedDecodeProgress<Self> {
+        match *state {}
     }
 }
 
@@ -920,7 +944,7 @@ where
         S: Send + 'static,
     {
         Box::pin(async move {
-            let (source, request) = match decode_selected_owned::<R>(request).await {
+            let (source, request) = match decode_selected_owned::<R>(request) {
                 Ok(decoded) => decoded,
                 Err(request) => {
                     return TypedCallDispatch::Unmatched {
@@ -973,7 +997,7 @@ where
         S: Send + 'static,
     {
         Box::pin(async move {
-            let (source, request) = match decode_selected_owned::<Head>(request).await {
+            let (source, request) = match decode_selected_owned::<Head>(request) {
                 Ok(decoded) => decoded,
                 Err(request) => {
                     return Tail::dispatch_owned(state, request, reply_context).await;
@@ -1403,15 +1427,15 @@ impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
-    async fn serve_one_owned(
+    fn serve_one_owned(
         tx: &mut DreamSubstrateTx,
         timer: &mut ReceiveTimeout,
         pid: &DreamPid,
         _atom_table: &AtomTable,
         state: Self::State,
         delivery: dreamvm_messaging::OpenGenServerDelivery,
-    ) -> Served<Self::State> {
-        serve_typed_owned::<T>(tx, timer, pid, state, delivery).await
+    ) -> impl Future<Output = Served<Self::State>> + Send {
+        async move { serve_typed_owned::<T>(tx, timer, pid, state, delivery).await }
     }
 
     fn stop_continue(
@@ -2058,7 +2082,7 @@ fn serve_typed<T: TypedGenServer>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-async fn decode_selected_owned<T: Decode>(source: OwnedTerm) -> Result<(OwnedTerm, T), OwnedTerm> {
+fn decode_selected_owned<T: Decode>(source: OwnedTerm) -> Result<(OwnedTerm, T), OwnedTerm> {
     let mut session = OwnedDecodeSession::<T>::new(source);
     loop {
         match session.resume(64) {
@@ -2066,7 +2090,6 @@ async fn decode_selected_owned<T: Decode>(source: OwnedTerm) -> Result<(OwnedTer
                 session: pending, ..
             } => {
                 session = pending;
-                tokio::task::yield_now().await;
             }
             OwnedDecodeProgress::NeedCapacity {
                 session: pending,
@@ -2082,7 +2105,7 @@ async fn decode_selected_owned<T: Decode>(source: OwnedTerm) -> Result<(OwnedTer
                 session: pending, ..
             } => {
                 session = pending;
-                tokio::task::yield_now().await;
+                std::thread::yield_now();
             }
             OwnedDecodeProgress::Ready { source, value, .. } => return Ok((source, value)),
             OwnedDecodeProgress::Failed { source, .. } => return Err(source),
@@ -2148,7 +2171,7 @@ async fn serve_typed_owned<T: TypedGenServer>(
             apply_call_dispatch(tx, timer, pid, reply_router, dispatch).await
         }
         OpenGenServerDelivery::Cast(message) => {
-            let action = match decode_selected_owned::<T::Cast>(message).await {
+            let action = match decode_selected_owned::<T::Cast>(message) {
                 Ok((source, message)) => {
                     let mut context = ServiceContext::new(&reply_router);
                     let action = service.handle_cast(message, &mut context);
@@ -2163,7 +2186,7 @@ async fn serve_typed_owned<T: TypedGenServer>(
             apply_action(tx, timer, pid, reply_router, service, action)
         }
         OpenGenServerDelivery::Info(message) => {
-            let action = match decode_selected_owned::<T::Info>(message).await {
+            let action = match decode_selected_owned::<T::Info>(message) {
                 Ok((source, message)) => {
                     let mut context = ServiceContext::new(&reply_router);
                     let action = service.handle_info(message, &mut context);
@@ -2466,6 +2489,80 @@ fn apply_action<T: TypedGenServer>(
             }
             Served::Stopped
         }
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_decode_tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use super::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct NonSendScratchDecoded(u8);
+
+    impl Decode for NonSendScratchDecoded {
+        type State = Rc<Cell<u8>>;
+
+        fn begin_decode(
+            _document: &dreamvm_nif::SelectedTermDocument,
+            _node: dreamvm_nif::SelectedNodeId,
+        ) -> Result<Self::State, ConvError> {
+            Ok(Rc::new(Cell::new(0)))
+        }
+
+        fn resume_decode(
+            state: &mut Self::State,
+            _document: &dreamvm_nif::SelectedTermDocument,
+            work_budget: usize,
+        ) -> dreamvm_nif::SelectedDecodeProgress<Self> {
+            assert!(work_budget > 0, "the host always supplies positive work");
+            match state.get() {
+                0 => {
+                    state.set(1);
+                    dreamvm_nif::SelectedDecodeProgress::Pending { work_charged: 1 }
+                }
+                1 => {
+                    state.set(2);
+                    dreamvm_nif::SelectedDecodeProgress::NeedCapacity {
+                        work_charged: 1,
+                        additional: 1,
+                    }
+                }
+                _ => dreamvm_nif::SelectedDecodeProgress::Ready {
+                    value: Self(state.get()),
+                    work_charged: 1,
+                },
+            }
+        }
+    }
+
+    #[test]
+    fn selected_decode_completes_non_send_scratch_in_multiple_slices() {
+        let source = OwnedTerm::portable_atom(Atom::known("typed_decode_source"));
+        let (source, decoded) = decode_selected_owned::<NonSendScratchDecoded>(source)
+            .expect("selected host decode completes");
+
+        assert_eq!(decoded, NonSendScratchDecoded(2));
+        assert_eq!(
+            source.as_portable_atom().map(Atom::as_str),
+            Some("typed_decode_source")
+        );
+    }
+
+    #[test]
+    fn selected_no_message_rejects_and_returns_the_exact_source() {
+        let source = OwnedTerm::portable_atom(Atom::known("foreign_message"));
+        let source = match decode_selected_owned::<NoMessage>(source) {
+            Ok((_source, value)) => match value {},
+            Err(source) => source,
+        };
+
+        assert_eq!(
+            source.as_portable_atom().map(Atom::as_str),
+            Some("foreign_message")
+        );
     }
 }
 

@@ -486,22 +486,18 @@ fn legacy_gen_server_decoders_are_default_only() {
         "impl<G: RawGenServer> HostedDriver for FacadeDriver<G>",
     );
     assert!(raw_driver.contains(&format!("{default_cfg}\n    fn serve_one(")));
-    assert!(raw_driver.contains(&format!("{selected_cfg}\n    async fn serve_one_owned(")));
+    assert!(raw_driver.contains(&format!("{selected_cfg}\n    fn serve_one_owned(")));
     assert!(item_body(raw_driver, "fn serve_one(").contains("serve_one_facade::<G>("));
-    assert!(
-        item_body(raw_driver, "async fn serve_one_owned(").contains("serve_one_facade_owned::<G>(")
-    );
+    assert!(item_body(raw_driver, "fn serve_one_owned(").contains("serve_one_facade_owned::<G>("));
 
     let typed_driver = item_body(
         &typed,
         "impl<T: TypedGenServer> HostedDriver for TypedDriver<T>",
     );
     assert!(typed_driver.contains(&format!("{default_cfg}\n    fn serve_one(")));
-    assert!(typed_driver.contains(&format!("{selected_cfg}\n    async fn serve_one_owned(")));
+    assert!(typed_driver.contains(&format!("{selected_cfg}\n    fn serve_one_owned(")));
     assert!(item_body(typed_driver, "fn serve_one(").contains("serve_typed::<T>("));
-    assert!(
-        item_body(typed_driver, "async fn serve_one_owned(").contains("serve_typed_owned::<T>(")
-    );
+    assert!(item_body(typed_driver, "fn serve_one_owned(").contains("serve_typed_owned::<T>("));
 
     let default_raw = item_body(&host, "fn serve_one_facade<G: RawGenServer>(");
     assert!(default_raw.contains("decode_facade_call(&dream_term)"));
@@ -535,6 +531,228 @@ fn legacy_gen_server_decoders_are_default_only() {
     assert!(typed.contains(&format!(
         "{selected_cfg}\nasync fn serve_typed_owned<T: TypedGenServer>("
     )));
+}
+
+#[test]
+fn selected_typed_decode_finishes_before_the_host_future_can_yield() {
+    let host = source("crates/dreamvm-host-runtime/src/gen_server_host.rs");
+    let typed = source("crates/dreamvm-host-runtime/src/typed_gen_server.rs");
+    let default_cfg = "#[cfg(not(feature = \"term-heap-kernel-migration\"))]";
+    let selected_cfg = "#[cfg(feature = \"term-heap-kernel-migration\")]";
+
+    assert!(typed.contains(&format!(
+        "{default_cfg}\nimpl Decode for NoMessage {{\n    fn decode(term: TermRef<'_>)"
+    )));
+    let selected_no_message = item_body(
+        &typed[typed
+            .find(&format!("{selected_cfg}\nimpl Decode for NoMessage"))
+            .expect("selected NoMessage decoder")..],
+        "impl Decode for NoMessage",
+    );
+    assert!(selected_no_message.contains("type State = core::convert::Infallible;"));
+    assert!(selected_no_message.contains("document.kind_name(node)"));
+    assert!(selected_no_message.contains("match *state {}"));
+    for forbidden in ["TermRef", "fn decode("] {
+        assert!(
+            !selected_no_message.contains(forbidden),
+            "selected NoMessage regained {forbidden}"
+        );
+    }
+
+    let decode = item_body(&typed, "fn decode_selected_owned<T: Decode>(");
+    for forbidden in ["async fn", ".await", "tokio::task::yield_now"] {
+        assert!(
+            !decode.contains(forbidden),
+            "selected typed decode retained an async scratch seam: {forbidden}"
+        );
+    }
+    let pending = decode
+        .find("OwnedDecodeProgress::Pending")
+        .expect("pending decode arm");
+    let cursor = decode
+        .find("OwnedDecodeCapacityRequest::CursorWork(required)")
+        .expect("cursor-capacity arm");
+    let retain_pending = decode[pending..cursor]
+        .find("session = pending;")
+        .map(|offset| pending + offset)
+        .expect("pending progress retains the exact session");
+    let reserve = decode[cursor..]
+        .find("pending.reserve_cursor_capacity(required)")
+        .map(|offset| cursor + offset)
+        .expect("exact cursor reserve");
+    let recover = decode[reserve..]
+        .find("return Err(failure.session.into_source())")
+        .map(|offset| reserve + offset)
+        .expect("cursor reserve recovers the exact source");
+    let retained_capacity = decode[recover..]
+        .find("OwnedDecodeProgress::NeedCapacity")
+        .map(|offset| recover + offset)
+        .expect("document or typed-output capacity arm");
+    let retain = decode[retained_capacity..]
+        .find("session = pending;")
+        .map(|offset| retained_capacity + offset)
+        .expect("capacity retry retains the exact session");
+    let yield_now = decode[retain..]
+        .find("std::thread::yield_now()")
+        .map(|offset| retain + offset)
+        .expect("host-capacity retry yields its OS thread");
+    let ready = decode[yield_now..]
+        .find("OwnedDecodeProgress::Ready { source, value, .. }")
+        .map(|offset| yield_now + offset)
+        .expect("ready decode returns the exact source");
+    let failed = decode[ready..]
+        .find("OwnedDecodeProgress::Failed { source, .. }")
+        .map(|offset| ready + offset)
+        .expect("failed decode returns the exact source");
+    assert!(pending < retain_pending && retain_pending < cursor);
+    assert!(cursor < reserve && reserve < recover);
+    assert!(recover < retained_capacity && retained_capacity < retain && retain < yield_now);
+    assert!(yield_now < ready && ready < failed);
+    let production = &typed[..typed
+        .find("#[cfg(all(test, feature = \"term-heap-kernel-migration\"))]")
+        .expect("selected typed decode unit evidence")];
+    assert_eq!(production.matches("decode_selected_owned::<").count(), 4);
+    assert!(!typed.contains("decode_selected_owned::<R>(request).await"));
+    assert!(!typed.contains("decode_selected_owned::<Head>(request).await"));
+    assert!(!typed.contains("decode_selected_owned::<T::Cast>(message).await"));
+    assert!(!typed.contains("decode_selected_owned::<T::Info>(message).await"));
+    assert!(!typed.contains("Decode>::State: Send"));
+
+    for marker in [
+        "impl<S, R> CallSet<S> for R",
+        "impl<S, Head, Tail> CallSet<S> for CallCons<Head, Tail>",
+    ] {
+        let implementation = item_body(&typed, marker);
+        let dispatch = item_body(implementation, "fn dispatch_owned(");
+        let decode = dispatch
+            .find("decode_selected_owned::<")
+            .expect("call-set decode");
+        let callback = dispatch[decode..]
+            .find("handle_call(&mut state, request")
+            .map(|offset| decode + offset)
+            .expect("typed callback");
+        let retire = dispatch[callback..]
+            .find("drop(source)")
+            .map(|offset| callback + offset)
+            .expect("matched source retirement");
+        let finish = dispatch[retire..]
+            .find("dispatch_call_reply")
+            .map(|offset| retire + offset)
+            .expect("callback action settlement");
+        assert!(decode < callback && callback < retire && retire < finish);
+    }
+    let single = item_body(&typed, "impl<S, R> CallSet<S> for R");
+    let single_dispatch = item_body(single, "fn dispatch_owned(");
+    let single_mismatch = item_body(single_dispatch, "Err(request) =>");
+    assert!(single_mismatch.contains(
+        "return TypedCallDispatch::Unmatched {\n                        state,\n                        reply: reply_context,\n                        request,\n                    };"
+    ));
+    let cons = item_body(
+        &typed,
+        "impl<S, Head, Tail> CallSet<S> for CallCons<Head, Tail>",
+    );
+    let cons_dispatch = item_body(cons, "fn dispatch_owned(");
+    let cons_mismatch = item_body(cons_dispatch, "Err(request) =>");
+    assert!(
+        cons_mismatch.contains("return Tail::dispatch_owned(state, request, reply_context).await;")
+    );
+    for mismatch in [single_mismatch, cons_mismatch] {
+        for forbidden in [
+            "request.clone()",
+            "drop(request)",
+            "OwnedTerm::",
+            "decode_selected_owned",
+        ] {
+            assert!(
+                !mismatch.contains(forbidden),
+                "selected mismatch branch rebuilt or discarded its exact request: {forbidden}"
+            );
+        }
+    }
+    let selected_serve = item_body(&typed, "async fn serve_typed_owned<T: TypedGenServer>(");
+    let cast = &selected_serve[selected_serve
+        .find("OpenGenServerDelivery::Cast(message)")
+        .expect("selected cast arm")
+        ..selected_serve
+            .find("OpenGenServerDelivery::Info(message)")
+            .expect("selected info arm")];
+    let info = &selected_serve[selected_serve
+        .find("OpenGenServerDelivery::Info(message)")
+        .expect("selected info arm")
+        ..selected_serve
+            .find("OpenGenServerDelivery::System")
+            .expect("selected system arm")];
+    for (channel, arm) in [("cast", cast), ("info", info)] {
+        let decode = arm
+            .find("decode_selected_owned::<")
+            .unwrap_or_else(|| panic!("selected {channel} decode"));
+        let callback = arm[decode..]
+            .find(&format!("handle_{channel}"))
+            .map(|offset| decode + offset)
+            .unwrap_or_else(|| panic!("selected {channel} callback"));
+        let retire = arm[callback..]
+            .find("drop(source)")
+            .map(|offset| callback + offset)
+            .unwrap_or_else(|| panic!("selected {channel} source retirement"));
+        assert!(decode < callback && callback < retire);
+    }
+
+    let hosted = item_body(&host, "pub(crate) trait HostedDriver");
+    assert!(hosted.contains("fn serve_one_owned(\n        tx: &mut DreamSubstrateTx,"));
+    assert!(hosted.contains(") -> impl Future<Output = Served<Self::State>> + Send;"));
+    for implementation in [
+        item_body(
+            &host,
+            "impl<G: RawGenServer> HostedDriver for FacadeDriver<G>",
+        ),
+        item_body(
+            &typed,
+            "impl<T: TypedGenServer> HostedDriver for TypedDriver<T>",
+        ),
+    ] {
+        let method = item_body(implementation, "fn serve_one_owned(");
+        assert!(method.contains("-> impl Future<Output = Served<Self::State>> + Send"));
+        assert!(method.contains("async move"));
+    }
+
+    for marker in [
+        "async fn drive<D: HostedDriver>(",
+        "async fn drive_hibernating<D: HostedHibernateDriver>(",
+    ] {
+        let drive = item_body(&host, marker);
+        let settle = drive
+            .find("dream_term.into_inner()")
+            .expect("pending-message accounting settles once");
+        let classify = drive[settle..]
+            .find("classify_owned_gen_server_message")
+            .map(|offset| settle + offset)
+            .expect("selected envelope classification");
+        let intercept = drive[classify..]
+            .find("timer.intercept_owned")
+            .map(|offset| classify + offset)
+            .expect("timeout interception");
+        let serve = drive[intercept..]
+            .find("D::serve_one_owned")
+            .map(|offset| intercept + offset)
+            .expect("typed callback settlement");
+        let await_serve = drive[serve..]
+            .find(".await")
+            .map(|offset| serve + offset)
+            .expect("hosted driver future is awaited");
+        let outcome = drive[await_serve..]
+            .find("Served::Continue")
+            .map(|offset| await_serve + offset)
+            .expect("hosted driver outcome is consumed after await");
+        assert!(settle < classify && classify < intercept && intercept < serve);
+        assert!(serve < await_serve && await_serve < outcome);
+    }
+    let hibernating = item_body(
+        &host,
+        "async fn drive_hibernating<D: HostedHibernateDriver>(",
+    );
+    assert!(hibernating.contains(
+        "Served::Hibernate(nxt) => {\n                            state = nxt;\n                            hibernate_now = true;"
+    ));
 }
 
 #[test]
