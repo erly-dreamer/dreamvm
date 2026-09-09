@@ -17,10 +17,7 @@ fn read(relative: &str) -> String {
         .unwrap_or_else(|error| panic!("read {relative}: {error}"))
 }
 
-fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'source str {
-    let start = source
-        .find(declaration)
-        .unwrap_or_else(|| panic!("missing declaration: {declaration}"));
+fn declaration_body_at(source: &str, start: usize) -> &str {
     let body_start = source[start..]
         .find('{')
         .map(|offset| start + offset)
@@ -38,7 +35,50 @@ fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'sourc
             _ => {}
         }
     }
-    panic!("declaration body closes: {declaration}")
+    panic!("declaration body closes at byte {start}")
+}
+
+fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'source str {
+    let start = source
+        .find(declaration)
+        .unwrap_or_else(|| panic!("missing declaration: {declaration}"));
+    declaration_body_at(source, start)
+}
+
+fn declaration_bodies<'source>(
+    source: &'source str,
+    declaration: &str,
+) -> Vec<(usize, &'source str)> {
+    source
+        .match_indices(declaration)
+        .map(|(start, _)| (start, declaration_body_at(source, start)))
+        .collect()
+}
+
+fn has_immediate_attribute(source: &str, item_start: usize, attribute: &str) -> bool {
+    let line_start = source[..item_start]
+        .rfind('\n')
+        .map_or(0, |newline| newline + 1);
+    assert!(
+        source[line_start..item_start].trim().is_empty(),
+        "guarded item begins after non-whitespace on its declaration line"
+    );
+
+    let mut attribute_start = line_start;
+    while attribute_start > 0 {
+        let previous_end = attribute_start - 1;
+        let previous_start = source[..previous_end]
+            .rfind('\n')
+            .map_or(0, |newline| newline + 1);
+        let previous = source[previous_start..previous_end].trim();
+        if !previous.starts_with("#[") {
+            break;
+        }
+        attribute_start = previous_start;
+    }
+    source[attribute_start..line_start]
+        .lines()
+        .any(|line| line.trim() == attribute)
 }
 
 #[test]
@@ -252,7 +292,6 @@ fn exception_trace_is_armed_before_every_selected_bytecode_entry() {
             "fn dispatch_synthetic_user_mfa(",
             "push_tail_trace_return_frame(return_trace)",
         ),
-        ("fn enter_pending_bytecode_apply_fun(", "return_trace,"),
         (
             "fn dispatch_call_fun_term(",
             "return_trace: return_trace_mark",
@@ -288,8 +327,7 @@ fn exception_trace_is_armed_before_every_selected_bytecode_entry() {
 }
 
 #[test]
-fn selected_higher_order_callbacks_delay_entry_without_a_second_term_owner() {
-    let interp = read("crates/dreamvm-interp/src/lib.rs");
+fn selected_pending_bytecode_coordinate_retains_no_term_owner() {
     let error = read("crates/dreamvm-error/src/lib.rs");
     let variant_start = error
         .find("BytecodeTracePending {")
@@ -305,49 +343,127 @@ fn selected_higher_order_callbacks_delay_entry_without_a_second_term_owner() {
             "the higher-order trace coordinate must not retain {forbidden}"
         );
     }
+}
 
-    let enter = declaration_body(&interp, "fn enter_pending_bytecode_apply_fun(");
-    let preflight_at = enter
-        .find("selected_call_trace_preflight")
-        .expect("bytecode callbacks settle their call event");
-    let state_at = enter
-        .find("pending.execution = ApplyFunExecution::Bytecode")
-        .expect("the callback becomes executable after settlement");
-    let frame_at = enter
-        .find("self.process.call_stack.push")
-        .expect("the callback sentinel is installed after settlement");
-    let ip_at = enter
-        .find("self.process.ip = entry_ip")
-        .expect("the callback body becomes current after settlement");
-    assert!(preflight_at < state_at && state_at < frame_at && frame_at < ip_at);
+#[test]
+fn selected_higher_order_callbacks_bypass_the_default_pending_stack() {
+    let interp = read("crates/dreamvm-interp/src/lib.rs");
+    let production = interp
+        .split_once("\n#[cfg(test)]\nmod tests {")
+        .expect("interpreter test boundary")
+        .0;
+    let default_only = "#[cfg(not(feature = \"term-heap-kernel-migration\"))]";
+    let selected_only = "#[cfg(feature = \"term-heap-kernel-migration\")]";
 
-    let native = declaration_body(&interp, "fn dispatch_pending_native_apply_fun(");
-    assert!(native.contains("dispatch_resolved_mfa_after_preflight"));
-    let in_flight = native
-        .find("pending.execution = ApplyFunExecution::NativeInFlight")
-        .expect("native callbacks retain one-shot body state");
-    let sentinel = native
-        .find("call_stack.push")
-        .expect("native callbacks install their sentinel at the route commit");
-    assert!(in_flight < sentinel);
+    for signature in [
+        "fn setup_closure_entry(",
+        "fn dispatch_pending_native_apply_fun(",
+        "fn resume_pending_callable_admission(",
+    ] {
+        for (offset, _) in production.match_indices(signature) {
+            assert!(
+                has_immediate_attribute(production, offset, default_only),
+                "the legacy apply-fun producer remains default-only: {signature}",
+            );
+        }
+    }
+
+    let constructor = "Err(InterpError::ApplyFunRequested {";
+    let mut accounted_constructors = 0usize;
+    for signature in [
+        "fn ho_tail_apply_fun_call(",
+        "fn handle_sentinel_with_pending_apply_fun(",
+        "fn try_intercept_apply2(",
+        "fn bif_apply_fun_call_step(",
+        "fn finish_ho_bif_step(",
+        "fn op_gc_bif1(",
+        "fn op_gc_bif2(",
+        "fn op_gc_bif3(",
+        "fn op_bif0(",
+        "fn op_bif1(",
+        "fn op_bif2(",
+        "fn op_bif3(",
+    ] {
+        let mut declaration_constructors = 0usize;
+        for (offset, body) in declaration_bodies(production, signature) {
+            let body_constructors = body.matches(constructor).count();
+            if body_constructors == 0 {
+                continue;
+            }
+            assert!(
+                has_immediate_attribute(production, offset, default_only),
+                "an apply-fun constructor escaped its default-only declaration: {signature}",
+            );
+            declaration_constructors += body_constructors;
+        }
+        assert!(
+            declaration_constructors > 0,
+            "the accounted producer declaration disappeared: {signature}"
+        );
+        accounted_constructors += declaration_constructors;
+    }
+    assert_eq!(
+        accounted_constructors,
+        production.matches(constructor).count(),
+        "every production ApplyFunRequested constructor must belong to an accounted default-only declaration"
+    );
+
+    for signature in [
+        "fn try_intercept_apply2(",
+        "fn op_gc_bif1(",
+        "fn op_gc_bif2(",
+        "fn op_gc_bif3(",
+        "fn op_bif0(",
+        "fn op_bif1(",
+        "fn op_bif2(",
+        "fn op_bif3(",
+    ] {
+        let (offset, selected) = declaration_bodies(production, signature)
+            .into_iter()
+            .find(|(offset, _)| has_immediate_attribute(production, *offset, selected_only))
+            .unwrap_or_else(|| panic!("missing selected opcode route: {signature}"));
+        assert!(has_immediate_attribute(production, offset, selected_only));
+        assert!(
+            !selected.contains(constructor),
+            "the selected opcode route must not produce the default apply-fun park: {signature}",
+        );
+    }
+
+    let funnel = declaration_body(production, "fn dispatch_resolved_mfa_after_preflight(");
+    for branch in [
+        "            if module_name == \"lists\"\n",
+        "            if module_name == \"maps\"\n",
+        "            if module_name == \"ssl\"\n",
+        "                let ets_ho_idx = if ets_idx.is_none() {",
+        "                if let Some(ho_idx) = ets_ho_idx {",
+    ] {
+        let offset = funnel
+            .find(branch)
+            .unwrap_or_else(|| panic!("missing guarded legacy HO branch: {branch}"));
+        assert!(
+            has_immediate_attribute(funnel, offset, default_only),
+            "selected MFA dispatch must bypass the legacy HO producer: {branch}",
+        );
+    }
 
     let run_loop = read("crates/dreamvm-sched/src/run_loop/mod.rs");
     let park_start = run_loop
         .find("Err(InterpError::ApplyFunRequested {\n                    execution,")
-        .expect("the scheduler retains the apply-fun park arm");
+        .expect("the default scheduler retains the apply-fun park arm");
+    assert!(has_immediate_attribute(&run_loop, park_start, default_only));
     let park_end = run_loop[park_start..]
         .find("Err(InterpError::HaltCalled)")
         .map(|offset| park_start + offset)
         .expect("the next scheduler error arm bounds apply-fun parking");
     let park = &run_loop[park_start..park_end];
-    let pending_at = park
-        .find("BytecodeTracePending")
-        .expect("the scheduler recognizes a trace-pending callback");
-    let ip_at = park
-        .find("task.interp.ip = *entry_ip")
-        .expect("ordinary bytecode callback entry remains explicit");
-    assert!(ip_at < pending_at);
-    assert!(park[pending_at..].contains("selected call publication must settle"));
+    assert!(park.contains("task.interp.pending_apply_fun.push(PendingApplyFun {"));
+    assert!(park.contains("take_callable_admission_future()"));
+    assert_eq!(run_loop.matches("task.interp.pending_apply_fun").count(), 1);
+
+    let import = run_loop
+        .find("use dreamvm_process::PendingApplyFun;")
+        .expect("the default scheduler imports its exact continuation owner");
+    assert!(has_immediate_attribute(&run_loop, import, default_only));
 }
 
 #[test]
@@ -409,7 +525,14 @@ fn vm_trace_authority_is_explicit_and_constructed_contexts_fail_closed() {
     let context = declaration_body(&interp, "pub struct ProcessBifCtx<'a>");
     assert!(context.contains("pub vm_registries: Option<&'a dreamvm_bif_erlang::VmRegistries>"));
     let constructed = declaration_body(&interp, "pub fn for_test(");
-    assert!(constructed.contains("vm_registries: None"));
+    assert!(
+        constructed
+            .contains("Self::for_test_with_current(table, process_bif_table, atom_table, None)")
+    );
+    assert!(!constructed.contains("vm_registries"));
+    let initialized = declaration_body(&interp, "fn for_test_with_current(");
+    assert!(initialized.contains("vm_registries: None"));
+    assert!(!initialized.contains("current_vm()"));
 
     let run_loop = read("crates/dreamvm-sched/src/run_loop/mod.rs");
     let production = declaration_body(&run_loop, "let mut proc_ctx = ProcessBifCtx {");

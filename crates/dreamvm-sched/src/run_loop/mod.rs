@@ -35,9 +35,11 @@ use dreamvm_nif::{CanonicalMapBuildBudget, Encode, SelectedEncodeContext, Select
 #[cfg(not(feature = "unsafe-arena"))]
 use dreamvm_process::Process;
 use dreamvm_process::{
-    CurrentResident, ExitReason, PendingApplyFun, ProcessServices, ProcessStatus, RegName,
-    ReservedProcess, ResidentOps, SpawnOpts,
+    CurrentResident, ExitReason, ProcessServices, ProcessStatus, RegName, ReservedProcess,
+    ResidentOps, SpawnOpts,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_process::PendingApplyFun;
 use dreamvm_resources::cross_sched::{
     MigrationOverrideReservationError, PreparedMigrationOverride,
 };
@@ -9195,6 +9197,7 @@ impl Scheduler {
                     };
                     RunResult::Waiting(erl_pid)
                 }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 Err(InterpError::ApplyFunRequested {
                     execution,
                     resume_ip,
