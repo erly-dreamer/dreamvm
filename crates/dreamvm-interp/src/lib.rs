@@ -17323,7 +17323,8 @@ fn dispatch_erl_prim_loader<P: SchedulingPolicy>(
         // erl_prim_loader:get_cwd() -> {ok, Cwd} | error
         //
         // OTP `erl_prim_loader.erl:343-350`: the `{efile, _}` loader (the only
-        // one DREAM seeds via `seed_prim_loader_config`) routes get_cwd straight
+        // one DREAM seeds via `dreamvm_sched::ensure_prim_loader_config`) routes
+        // get_cwd straight
         // to `prim_file:get_cwd()`, then `check_file_result` collapses any
         // `{error, Posix}` to the bare `error` atom. DREAM does not run the
         // `erl_prim_loader` gen_server, so the unintercepted call lands in

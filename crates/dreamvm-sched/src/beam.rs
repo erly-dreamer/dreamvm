@@ -46,7 +46,7 @@ pub use controllers::application::{
     load_app_keys_from_bytes, pack_app_descriptor_etf, pack_app_descriptor_term,
 };
 pub use controllers::boot_executor::{
-    BootExecError, BootExecutor, BootWaiter, DEFAULT_APPLY_SLOT_BUDGET,
+    BootExecError, BootExecutor, BootWaiter, DEFAULT_APPLY_SLOT_BUDGET, ensure_prim_loader_config,
 };
 pub use crashdump::CrashDumpHandle;
 pub use dist_outbox::DistOutbox;

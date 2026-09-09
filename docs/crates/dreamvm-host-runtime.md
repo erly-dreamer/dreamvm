@@ -443,6 +443,13 @@ invalid application atoms, missing imports, child-command setup, runtime
 services, and live executor failures. With `beam` enabled, typed source
 accessors recover the concrete error without exposing implementation crates.
 `as_application_boot_source` returns `BootExecError`; BEAM failures inside
+the loader-config bootstrap remain available through that source. A nonempty
+application boot calls the scheduler's shared `erl_prim_loader` config ensure
+immediately after deciding it has work, before kernel application metadata or
+instruction preparation can fail. A runtime service therefore observes the
+seed from its abort callback on those failures. Empty Minimal startup remains
+unseeded. `BootExecutor` repeats the same idempotent ensure before its driver,
+without publishing a duplicate value.
 `primLoad`, `kernelProcess`, `apply`, and node termination retain their detached
 `OwnedTerm` reason. The standard `Error::source` chain retains the same values.
 

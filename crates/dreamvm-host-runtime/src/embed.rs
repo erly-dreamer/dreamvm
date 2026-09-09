@@ -1068,7 +1068,10 @@ fn boot_applications(
     requested: Vec<String>,
 ) -> Result<(), BootError> {
     use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
-    use dreamvm_sched::{BootExecutor, kernel_app_keys_from_code_path, pack_app_descriptor_etf};
+    use dreamvm_sched::{
+        BootExecutor, ensure_prim_loader_config, kernel_app_keys_from_code_path,
+        pack_app_descriptor_etf,
+    };
     use erly_etf::Term as EtfTerm;
     use erly_symbols::Atom;
 
@@ -1089,7 +1092,8 @@ fn boot_applications(
         return Ok(());
     }
 
-    seed_prim_loader_config(scheduler);
+    ensure_prim_loader_config(scheduler)
+        .map_err(|source| BootError::from(BeamBootError::from_application_boot(source)))?;
     scheduler.remove_synthetic_otp_logger_ets();
     let atoms = scheduler.arc_atom_table();
     let kernel_keys = kernel_app_keys_from_code_path(&scheduler.code_path(), &atoms)
@@ -1126,24 +1130,6 @@ fn boot_applications(
             instructions,
         })
         .map_err(|source| BootError::from(BeamBootError::from_application_boot(source)))
-}
-
-fn seed_prim_loader_config(scheduler: &mut dreamvm_sched::Scheduler) {
-    use dreamvm_term::Term;
-
-    let intern = |name: &str| {
-        scheduler
-            .atom_table()
-            .intern(name)
-            .expect("atom cap exceeded while seeding embedded application boot")
-    };
-    scheduler.persistent_term_table().put(
-        Term::atom_indexed(intern("erl_prim_loader")),
-        Term::tuple(vec![
-            Term::atom_indexed(intern("efile")),
-            Term::atom_indexed(intern("undefined")),
-        ]),
-    );
 }
 
 impl Drop for Vm {

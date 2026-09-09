@@ -289,6 +289,39 @@ impl PersistentTermTable {
             .map(OffHeap::into_term)
     }
 
+    /// Atomically insert or replace `key -> value` only when the stored value
+    /// is not exactly equal to `value`.
+    ///
+    /// Returns `true` after publishing an insertion or replacement and
+    /// `false` when the key already held the exact value. The equality check
+    /// and possible publication share one shard write lock, so concurrent
+    /// callers cannot publish duplicate no-op replacements.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `key`'s shard [`RwLock`](std::sync::RwLock) is poisoned.
+    pub fn put_if_changed(&self, key: Term, value: Term) -> bool {
+        use std::collections::hash_map::Entry;
+
+        let shard_index = shard_index(&key);
+        let key = OffHeap::detach(&key);
+        let value = OffHeap::detach(&value);
+        let mut guard = self.shards[shard_index]
+            .write()
+            .expect("persistent-term shard poisoned");
+        match guard.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(value);
+                true
+            }
+            Entry::Occupied(mut entry) if entry.get() != &value => {
+                entry.insert(value);
+                true
+            }
+            Entry::Occupied(_) => false,
+        }
+    }
+
     /// Atomically insert `key -> value` only if `key` is absent, mirroring
     /// OTP's `persistent_term:put_new/2` (`put_common` called with `am_true`).
     ///
@@ -526,6 +559,39 @@ mod tests {
             table.get(&Term::int(7)).and_then(|term| term.as_int()),
             Some(10 | 20)
         ));
+    }
+
+    #[test]
+    fn put_if_changed_is_atomic_and_skips_exact_no_op_publication() {
+        let table = Arc::new(PersistentTermTable::new());
+        let start = Arc::new(Barrier::new(3));
+        let (sender, receiver) = mpsc::channel();
+        let mut writers = Vec::new();
+
+        for _ in 0..2 {
+            let table = Arc::clone(&table);
+            let start = Arc::clone(&start);
+            let sender = sender.clone();
+            writers.push(std::thread::spawn(move || {
+                start.wait();
+                sender
+                    .send(table.put_if_changed(Term::int(7), Term::int(10)))
+                    .expect("test receiver remains live");
+            }));
+        }
+
+        start.wait();
+        let first = receiver.recv().expect("first writer reports");
+        let second = receiver.recv().expect("second writer reports");
+        for writer in writers {
+            writer.join().expect("persistent-term writer panicked");
+        }
+        assert_ne!(first, second, "only one identical candidate may publish");
+        assert_eq!(table.get(&Term::int(7)), Some(Term::int(10)));
+
+        assert!(!table.put_if_changed(Term::int(7), Term::int(10)));
+        assert!(table.put_if_changed(Term::int(7), Term::int(11)));
+        assert_eq!(table.get(&Term::int(7)), Some(Term::int(11)));
     }
 
     #[test]

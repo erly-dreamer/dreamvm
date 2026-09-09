@@ -44,8 +44,9 @@
 //!
 //! # Main entry points
 //!
-//! - [`PersistentTermTable`] is the per-VM store: `put`, `put_new`, `get`,
-//!   `erase`, `info`, and `all_pairs`.
+//! - [`PersistentTermTable`] is the per-VM store: `put`, the Rust-only
+//!   idempotent `put_if_changed`, `put_new`, `get`, `erase`, `info`, and
+//!   snapshot operations.
 //! - [`dispatch::dispatch`] routes a `persistent_term:MFA` call through a VM's
 //!   table and returns the outcome plus operation-observed reductions.
 //! - [`dispatch::BIF_REGISTRY`] registers the seven BIFs for MFA discovery.
@@ -68,12 +69,15 @@
 //!
 //! # Runtime stance
 //!
-//! Runtime-bound. The table is `Sync` (`Arc<PersistentTermTable>`) and uses
-//! key-selected `RwLock` shards; it holds no scheduler or I/O of its own. Reads
-//! clone stored terms into the caller's arena; writes detach them into
-//! table-owned storage so a process garbage collection can never relocate or
-//! reclaim a stored value. Methods that take a lock panic on lock poisoning,
-//! matching the standard `RwLock` contract.
+//! Runtime-bound. The table is `Sync` (`Arc<PersistentTermTable>`) and holds no
+//! scheduler or I/O of its own. The default composition uses key-selected
+//! `RwLock` shards, copies reads into the caller's arena, and detaches writes
+//! into table-owned storage. The selected composition keeps one immutable
+//! Store version behind one `RwLock`; its exclusive transaction serializes key
+//! hashing, semantic comparison, replacement preparation, and publication of
+//! consuming `dreamvm_term::OwnedTerm` candidates. The final version swap
+//! performs no further semantic work. Methods that take a lock panic on lock
+//! poisoning, matching the standard `RwLock` contract.
 //!
 //! [`persistent_term`]: https://www.erlang.org/doc/man/persistent_term.html
 

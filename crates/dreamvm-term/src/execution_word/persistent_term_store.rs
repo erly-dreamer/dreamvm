@@ -572,6 +572,48 @@ impl ResidentPersistentTermStoreVersion {
         }
     }
 
+    /// Prepare a last-wins update only when the current value is not exactly
+    /// equal to the candidate value.
+    ///
+    /// An exact match returns a mutation without a replacement version. An
+    /// absent key or different value returns one unpublished replacement
+    /// version. Every failure returns the exact candidate owners.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResidentPersistentTermMutationFailure`] when comparison or
+    /// preparation cannot complete. The failure owns the unchanged candidate
+    /// key and value.
+    pub fn put_if_changed(
+        &self,
+        key: OwnedTerm,
+        value: OwnedTerm,
+    ) -> Result<ResidentPersistentTermMutation, ResidentPersistentTermMutationFailure> {
+        let key = owned_into_root(key);
+        let value = owned_into_root(value);
+        match self.store.persistent_term_value_equals(&key, &value) {
+            Ok(Some(true)) => {
+                drop((key, value));
+                Ok(ResidentPersistentTermMutation {
+                    version: None,
+                    outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
+                })
+            }
+            Ok(Some(false) | None) => match self.store.persistent_term_put(key, value) {
+                Ok((store, _changed)) => Ok(ResidentPersistentTermMutation {
+                    version: Some(Self { store }),
+                    outcome: ResidentPersistentTermPutNewOutcome::Inserted,
+                }),
+                Err(failure) => Err(mutation_failure(failure)),
+            },
+            Err(rejection) => Err(ResidentPersistentTermMutationFailure {
+                key: root_into_owned(key),
+                value: root_into_owned(value),
+                rejection: rejection.into(),
+            }),
+        }
+    }
+
     /// Prepare one atomic insert-if-absent update without publishing it.
     pub fn put_new(
         &self,
@@ -703,6 +745,7 @@ mod tests {
     use std::sync::{Arc, Weak};
 
     use super::*;
+    use crate::execution_word::persistent_map_store::{PersistentMapFault, arm_fault};
     use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
     use crate::{
         FragmentObjectShape, FragmentRootShape, FragmentVmDomain, FragmentVmOwner, ObjectKind,
@@ -813,6 +856,89 @@ mod tests {
         let erased = one.erase(OwnedTerm::portable_small(7).unwrap()).unwrap();
         assert!(erased.removed());
         assert!(erased.into_version().is_empty());
+    }
+
+    #[test]
+    fn put_if_changed_skips_equal_versions_and_replaces_different_values() {
+        let vm = VmIdentityDomain::new();
+        let inserted = ResidentPersistentTermStoreVersion::new(vm)
+            .put_if_changed(
+                OwnedTerm::portable_small(7).unwrap(),
+                OwnedTerm::portable_small(9).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            inserted.outcome(),
+            ResidentPersistentTermPutNewOutcome::Inserted
+        );
+        let one = inserted.into_version().unwrap();
+
+        let same = one
+            .put_if_changed(
+                OwnedTerm::portable_small(7).unwrap(),
+                OwnedTerm::portable_small(9).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            same.outcome(),
+            ResidentPersistentTermPutNewOutcome::AlreadyPresentSame
+        );
+        assert!(same.into_version().is_none());
+
+        let replaced = one
+            .put_if_changed(
+                OwnedTerm::portable_small(7).unwrap(),
+                OwnedTerm::portable_small(10).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            replaced.outcome(),
+            ResidentPersistentTermPutNewOutcome::Inserted
+        );
+        let two = replaced.into_version().unwrap();
+        let found = two
+            .lookup(OwnedTerm::portable_small(7).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.as_portable_small(), Some(10));
+    }
+
+    #[test]
+    fn put_if_changed_fault_recovers_exact_candidate_owners_without_publication() {
+        let vm = VmIdentityDomain::new();
+        let key = tuple_fixture(vm.clone(), 17);
+        let value = tuple_fixture(vm.clone(), 19);
+        let key_probe = key.backing.clone();
+        let value_probe = value.backing.clone();
+        let empty = ResidentPersistentTermStoreVersion::new(vm);
+
+        arm_fault(PersistentMapFault::BeforeKernelMutation);
+        let failure = match empty.put_if_changed(key.owned, value.owned) {
+            Ok(_) => panic!("the armed mutation fault must reject publication"),
+            Err(failure) => failure,
+        };
+        assert!(empty.is_empty());
+        let (key_owner, value_owner, rejection) = failure.into_parts();
+        assert!(matches!(
+            rejection,
+            ResidentPersistentTermRejection::Allocation {
+                stage: "persistent-term injected fault"
+            }
+        ));
+        assert!(key_probe.upgrade().is_some());
+        assert!(value_probe.upgrade().is_some());
+
+        drop((key_owner, value_owner));
+        drop((
+            key._manifest_owner,
+            key._manifest_domain,
+            key._fragment_owner,
+            value._manifest_owner,
+            value._manifest_domain,
+            value._fragment_owner,
+        ));
+        assert!(key_probe.upgrade().is_none());
+        assert!(value_probe.upgrade().is_none());
     }
 
     #[test]

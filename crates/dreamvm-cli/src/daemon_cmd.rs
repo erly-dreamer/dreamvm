@@ -4264,7 +4264,8 @@ async fn run_node(
     // OTP reference: `erts/preloaded/src/erl_prim_loader.erl`
     // (`start_efile/1` -> `set_loader_config({efile, undefined})`,
     // `get_loader_config/0` = `persistent_term:get(?MODULE)`).
-    seed_prim_loader_config(&mut scheduler);
+    dreamvm_sched::ensure_prim_loader_config(&scheduler)
+        .map_err(|source| DaemonError::load(source.to_string()))?;
 
     // Plumb the parsed command-line flags into the scheduler so the
     // `init:get_argument/1` intercept in dreamvm-interp can answer real
@@ -8668,7 +8669,8 @@ fn configure_vm_flags(
     // (2) The no-TTY `dreamvm_user_io` server (the `-noshell` standard_io /
     //     standard_error / user server) reads its default encoding from this
     //     persistent_term at start -- the same Rust->Erlang boot seam the loader
-    //     config uses (`seed_prim_loader_config`). `latin1`/`unicode` atoms.
+    //     config uses (`dreamvm_sched::ensure_prim_loader_config`).
+    //     `latin1`/`unicode` atoms.
     seed_stdio_default_encoding(scheduler, stdio_unicode);
     tracing::info!(
         unicode = stdio_unicode,
@@ -8727,7 +8729,8 @@ fn host_locale_codeset_is_utf8() -> bool {
 /// Seed `persistent_term:put({dreamvm_user_io, encoding}, latin1 | unicode)` so
 /// the no-TTY `dreamvm_user_io` server picks the boot-resolved locale
 /// default for its `?DEFAULT_OPTS` `{encoding, _}` entry at `start/0`. Mirrors
-/// [`seed_prim_loader_config`]'s Rust->Erlang boot seam; the io_server reads it
+/// [`dreamvm_sched::ensure_prim_loader_config`]'s Rust-to-Erlang boot seam; the
+/// io_server reads it
 /// with `persistent_term:get({dreamvm_user_io, encoding}, latin1)`, so an unset
 /// key (older boot path / unit harness) keeps the conservative `latin1` default.
 fn seed_stdio_default_encoding(scheduler: &mut Scheduler, unicode: bool) {
@@ -9003,7 +9006,7 @@ fn run_boot_script(
     // `run_node` (right after `configure_code_path`), before this boot path or
     // the lazy-load `run_start_apps` path runs -- so `code_server:init/3`'s
     // `erl_prim_loader:get_loader_config/0` answers `{efile, undefined}` here
-    // exactly as it would in C BEAM. See `seed_prim_loader_config` and its
+    // exactly as it would in C BEAM. See `ensure_prim_loader_config` and its
     // GAP-13 call-site rationale.
 
     // Derive the $ROOT for boot-script `{path, ["$ROOT/..."]}` expansion.
@@ -9108,29 +9111,6 @@ fn derive_boot_root_dir(boot_path: &std::path::Path) -> Option<std::path::PathBu
     }
 
     None
-}
-
-/// Seed `persistent_term:put(erl_prim_loader, {efile, undefined})` so the OTP
-/// `code_server`/`init` boot path finds the loader config the C emulator would
-/// have set before `init` ran. Called unconditionally from [`run_node`] (after
-/// `configure_code_path`) so every boot mode -- `.boot` script and lazy-load
-/// alike -- has the config seeded; see that call site for the GAP-13 rationale
-/// (relative `-pa` wedging `code_server` boot) and the OTP reference.
-fn seed_prim_loader_config(scheduler: &mut Scheduler) {
-    use dreamvm_term::Term;
-
-    let intern = |s: &str| {
-        scheduler
-            .atom_table()
-            .intern(s)
-            .expect("atom table cap exceeded interning erl_prim_loader config atom")
-    };
-    let key = Term::atom_indexed(intern("erl_prim_loader"));
-    let value = Term::tuple(vec![
-        Term::atom_indexed(intern("efile")),
-        Term::atom_indexed(intern("undefined")),
-    ]);
-    scheduler.persistent_term_table().put(key, value);
 }
 
 /// Phase 6.0: auto-start the apps in the resolved `start_apps` list via
@@ -14353,13 +14333,13 @@ mod tests {
     // not the lazy-load path. The seed must install `{efile, undefined}` so the
     // OTP `erl_prim_loader.beam` answers `get_loader_config/0` in every boot mode.
     #[test]
-    fn seed_prim_loader_config_installs_efile_undefined() {
+    fn ensure_prim_loader_config_installs_efile_undefined() {
         use dreamvm_atom_table::AtomTable;
         use dreamvm_bif_erlang::BifTable;
         use dreamvm_sched::Scheduler;
         use dreamvm_term::Term;
 
-        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
 
         // Pre-condition: the loader-config persistent_term is absent, exactly
         // the lazy-load state that made `get_loader_config/0` raise `badarg`.
@@ -14371,10 +14351,11 @@ mod tests {
         );
         assert!(
             scheduler.persistent_term_table().get(&key).is_none(),
-            "loader config should be unseeded before seed_prim_loader_config"
+            "loader config should be unseeded before ensure_prim_loader_config"
         );
 
-        seed_prim_loader_config(&mut scheduler);
+        dreamvm_sched::ensure_prim_loader_config(&scheduler)
+            .expect("the fixed loader config must be constructible");
 
         // Post-condition: persistent_term holds `{efile, undefined}`, the value
         // C BEAM's `start_efile/1` installs before `init`/`code_server` run.

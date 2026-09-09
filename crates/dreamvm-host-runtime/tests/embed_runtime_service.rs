@@ -607,6 +607,68 @@ fn application_boot_failure_aborts_a_service_created_before_applications() {
     );
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+struct PrimLoaderSeedAbortObserver {
+    observed: Arc<AtomicBool>,
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+impl SchedulerRuntimeService for PrimLoaderSeedAbortObserver {
+    fn drive(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {}
+
+    fn begin_shutdown(&mut self, _scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {}
+
+    fn finish_shutdown(
+        self: Box<Self>,
+        _scheduler: &mut Scheduler,
+        _runtime: &tokio::runtime::Handle,
+    ) {
+    }
+
+    fn abort(self: Box<Self>, scheduler: &mut Scheduler, _runtime: &tokio::runtime::Handle) {
+        use dreamvm_term::Term;
+
+        let atom = |name: &str| {
+            Term::atom_indexed(
+                scheduler
+                    .atom_table()
+                    .intern(name)
+                    .expect("fixed boot atom"),
+            )
+        };
+        let key = atom("erl_prim_loader");
+        let expected = Term::tuple(vec![atom("efile"), atom("undefined")]);
+        self.observed.store(
+            scheduler.persistent_term_table().get(&key) == Some(expected),
+            Ordering::SeqCst,
+        );
+    }
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn application_boot_error_exposes_the_loader_seed_to_service_abort() {
+    let _serial = serial_test();
+    let observed = Arc::new(AtomicBool::new(false));
+    let service_observed = Arc::clone(&observed);
+    let config = runtime_assembly::attach_runtime_service(VmConfig::new(), move |_, _| {
+        Ok::<_, Infallible>(PrimLoaderSeedAbortObserver {
+            observed: Arc::clone(&service_observed),
+        })
+    })
+    .start_application("missing_application");
+
+    let error = expect_boot_error(Vm::start_blocking(config));
+    assert!(matches!(
+        error,
+        BootError::Beam(ref source) if source.stage() == BeamBootStage::KernelApplication
+    ));
+    assert!(
+        observed.load(Ordering::SeqCst),
+        "the service abort owner must observe the eager loader seed"
+    );
+}
+
 #[derive(Debug)]
 struct FactoryFailure;
 

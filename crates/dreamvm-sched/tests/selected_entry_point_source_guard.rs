@@ -185,6 +185,9 @@ fn selected_portable_sources_are_complete_before_direct_admission() {
 
     let boot = include_str!("../src/controllers/boot_executor.rs");
     let start = section(boot, "fn start_boot_driver(", "Seed `erl_prim_loader`");
+    let seed = start
+        .find("ensure_prim_loader_config(scheduler)?")
+        .expect("selected boot ensures its persistent loader config first");
     let source = start
         .find("build_script_etf(scheduler, script)")
         .expect("selected boot builds portable source");
@@ -194,7 +197,7 @@ fn selected_portable_sources_are_complete_before_direct_admission() {
     let spawn = start
         .find("spawn_activated_boot_driver(driver_module, entry)")
         .expect("selected boot admits the prepared entry");
-    assert!(source < prepare && prepare < spawn);
+    assert!(seed < source && source < prepare && prepare < spawn);
 
     let on_load = include_str!("../src/code_service.rs");
     let coordinator = section(

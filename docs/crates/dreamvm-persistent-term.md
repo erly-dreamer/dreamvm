@@ -38,33 +38,47 @@ closed with `badarg` if a caller bypasses the live per-VM intercept. Converting
 that stateful intercept to selected term authority is interpreter work, not a
 reason to retain the legacy stateless `BifFn` ABI in this provider.
 
-The table uses sixteen `RwLock<HashMap<OffHeapTerm, OffHeapTerm>>` shards
-selected by exact term hash. Point reads and writes lock only one shard, so
-schedulers accessing different keys do not update one shared reader-count
-cache line. `put_new/2` keeps its compare and insert under that key's one write
-lock. VM-wide operations acquire every shard in fixed order, preserving
-coherent `get/0` and `info/0` snapshots and atomic test/reset erasure without
-lock-order cycles.
+The default table uses sixteen `RwLock<HashMap<OffHeapTerm, OffHeapTerm>>`
+shards selected by exact term hash. Point reads and writes lock only one shard,
+so schedulers accessing different keys do not update one shared reader-count
+cache line. The selected table holds one exclusive lock while it hashes and
+semantically compares the candidate, prepares any immutable replacement Store
+version, and publishes that version. Its final assignment performs no further
+semantic work. In both compositions `put_new/2` keeps its compare and insert
+inside the same exclusive transaction. VM-wide default operations acquire
+every shard in fixed order, preserving coherent `get/0` and `info/0` snapshots
+and atomic test/reset erasure without lock-order cycles.
 
-Reads clone the stored value before returning it. That is different from OTP's
-shared literal-area representation, but it keeps ownership simple and safe: a
-process cannot retain a pointer into storage that a later write reclaims.
+The Rust-only `put_if_changed` operation supports idempotent VM bootstrap
+seeds. It compares with exact BEAM equality and publishes only when the key is
+absent or its value differs. The selected form returns both candidate owners on
+failure and leaves the current immutable version untouched. Its one exclusive
+lock covers comparison, replacement preparation, and publication rather than
+only the final version swap.
 
-The `ok`, `true`, and `false` results from point writes and erases use
-process-wide cached immediate atoms. Repeated operations therefore do not
-re-enter the atom registry or update an `erly_symbols::Atom` reference count.
+In the default composition, reads clone the stored value before returning it.
+That is different from OTP's shared literal-area representation, but it keeps
+ownership simple and safe: a process cannot retain a pointer into storage that
+a later write reclaims. A selected lookup instead projects an independently
+owned `OwnedTerm` from a retained immutable Store version before releasing that
+version.
 
-`get/0` constructs each returned `{Key, Value}` pair directly in inline tuple
-storage. Its per-entry allocations are the tuple box and result-list cons, with
-no temporary element vector.
+The default BIF implementation uses process-wide cached immediate atoms for the
+`ok`, `true`, and `false` results from point writes and erases. Repeated default
+operations therefore do not re-enter the atom registry or update an
+`erly_symbols::Atom` reference count.
 
-`info/0` walks term structure with a bounded inline worklist. Immediate and
-shallow keys and values require no traversal allocation; deep or wide terms
-spill to heap storage while preserving iterative, stack-safe accounting.
-It clones detached roots into a small inline snapshot while holding all shard
-read locks, then releases the locks before walking those roots. Writers are
-blocked only for the shallow coherent snapshot, not for term-depth-dependent
-accounting.
+The default `get/0` implementation constructs each returned `{Key, Value}` pair
+directly in inline tuple storage. Its per-entry allocations are the tuple box
+and result-list cons, with no temporary element vector.
+
+The default `info/0` implementation walks term structure with a bounded inline
+worklist. Immediate and shallow keys and values require no traversal
+allocation; deep or wide terms spill to heap storage while preserving
+iterative, stack-safe accounting. It clones detached roots into a small inline
+snapshot while holding all shard read locks, then releases the locks before
+walking those roots. Writers are blocked only for the shallow coherent
+snapshot, not for term-depth-dependent accounting.
 
 `get/0` and `info/0` report one raw reduction for each entry they inspect. The
 interpreter applies the active scheduling multiplier. Point operations report
@@ -80,8 +94,12 @@ component that performs runtime accounting.
 
 - Missing `get/1` keys raise bare `badarg`, matching
   `erl_bif_persistent.c::get_1`.
-- `put_new/2` makes its compare-and-insert decision under one shard write lock.
-  Its equality check uses exact BEAM equality (`=:=`).
+- `put_new/2` keeps its compare-and-insert decision in one exclusive
+  transaction: a key-shard lock in the default composition and the
+  version-publication lock in the selected composition. Its equality check uses
+  exact BEAM equality (`=:=`).
+- Rust bootstrap `put_if_changed` keeps its compare-and-replace decision in the
+  corresponding exclusive transaction and skips an exactly equal replacement.
 - `get/0` returns a proper list; callers must not depend on table iteration
   order.
 - `info/0` reports an estimated memory size based on stored term shapes and

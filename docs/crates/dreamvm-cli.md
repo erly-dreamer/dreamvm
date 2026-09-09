@@ -262,11 +262,14 @@ order it:
 
 - resolves `dream.toml`, environment, command-line, `vm.args`, release layout,
   and runtime flags through `dreamvm-config`;
-- assembles code paths and installs the selected runtime and application
-  bundles;
-- configures logging and seeds `.app`, `sys.config`, and `-Application Key
-  Value` command-line environment values;
-- builds the scheduler and optional distributed node;
+- assembles the selected runtime and application bundles, builds the scheduler,
+  and configures its logging backend;
+- collects `.app`, `sys.config`, and `-Application Key Value` command-line
+  environment values, then assembles and installs the code path;
+- ensures the VM-local `erl_prim_loader` persistent config through the shared
+  scheduler authority at that post-code-path point, before init or boot
+  preparation;
+- builds the optional distributed node;
 - runs boot scripts and requested applications;
 - starts health probes and reports readiness when configured;
 - drives scheduler, distribution, signal, and reconnect work; and

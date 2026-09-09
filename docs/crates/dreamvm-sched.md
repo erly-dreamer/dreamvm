@@ -1290,7 +1290,13 @@ commits. The default build retains its cfg-isolated raw `Term` entry and
 `ProcessImpl::new` plus `set_args` path.
 
 The embedded boot driver follows that same direct-admission transaction. The
-scheduler snapshots its fixed `erlang:apply/2` initial-call observation and
+scheduler first ensures the VM-local `erl_prim_loader` persistent config through
+one cfg-specific construction authority. Its table update is atomic and
+idempotent, so an eager host or CLI seed followed by `BootExecutor` does not
+publish an identical replacement. Selected construction publishes no raw
+`Term`; a rejected table mutation returns and retires both exact candidate
+owners before reporting `BootExecError::PrimLoaderConfigUnavailable`.
+The scheduler snapshots its fixed `erlang:apply/2` initial-call observation and
 optional registered group leader immediately before admission, then installs
 both on the private process token. That group leader is `user` when it is
 registered and `init` otherwise, which is the state OTP boots into: `init`

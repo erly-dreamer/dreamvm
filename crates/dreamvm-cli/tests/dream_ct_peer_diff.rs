@@ -225,7 +225,7 @@ fn registered_probe_src(uname: &str, cookie: &str) -> String {
 /// - `erl_prim_loader`, `erts_code_purger` -- ERTS-preloaded processes. DREAM
 ///   loads and purges through its own code server and never starts them; the
 ///   loader config `erl_prim_loader` would own is seeded directly
-///   (`seed_prim_loader_config`).
+///   (`dreamvm_sched::ensure_prim_loader_config`).
 /// - `net_sup`, `auth`, `erl_epmd` -- `erl_distribution`'s subtree
 ///   (`lib/kernel/src/kernel.erl::start_distribution/0`). DREAM owns
 ///   distribution natively and withholds `-name`/`-sname` from OTP, so that

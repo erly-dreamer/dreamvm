@@ -428,9 +428,12 @@ impl<'a> BootExecutor<'a> {
     ///
     /// # Panics
     ///
-    /// Panics if interning `BOOT_DRIVER_MODULE` or `BOOT_DRIVER_FUNCTION`
-    /// fails; both are short fixed ASCII literals, so the only reachable
-    /// cause is this VM's atom table already sitting at its configured cap.
+    /// Panics in the default composition if interning the fixed
+    /// `erl_prim_loader` seed atoms, `BOOT_DRIVER_MODULE`, or
+    /// `BOOT_DRIVER_FUNCTION` fails. All are short fixed ASCII literals, so
+    /// the only reachable cause is this VM's atom table already sitting at its
+    /// configured cap. The selected composition reports seed-atom exhaustion
+    /// as [`BootExecError::PrimLoaderConfigUnavailable`].
     /// Also panics if the driver pid this call just spawned via
     /// `scheduler.spawn` does not resolve to a local pid under this VM's own
     /// identity domain -- a freshly spawned pid belonging to another VM
@@ -494,7 +497,7 @@ fn start_boot_driver(
     // OTP starts erl_prim_loader before init walks the boot script. DREAM does
     // not run that server, so seed its persistent config before any script can
     // reach code_server:init/3. Repeating this is harmless.
-    seed_prim_loader_config(scheduler)?;
+    ensure_prim_loader_config(scheduler)?;
     apply_path_directives(scheduler, script, root_dir, boot_vars);
 
     let starts_application_controller = script.instructions.iter().any(|instruction| {
@@ -551,13 +554,15 @@ fn start_boot_driver(
 /// script: `persistent_term:put(erl_prim_loader, {efile, undefined})`. Without
 /// it, `erl_prim_loader:get_loader_config/0` (`persistent_term:get(?MODULE)`)
 /// raises `badarg`, crashing the interactive `code_server:init/3`
-/// `create_namedb -> absname -> get_cwd` boot chain. Idempotent: re-seeding
-/// overwrites with the identical `{efile, undefined}` value.
+/// `create_namedb -> absname -> get_cwd` boot chain. Repeated calls compare
+/// under the persistent-term publication lock and do not publish an identical
+/// replacement.
 ///
 /// OTP reference: `erts/preloaded/src/erl_prim_loader.erl` `start_efile/1` ->
 /// `set_loader_config({efile, undefined})`.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
-fn seed_prim_loader_config(scheduler: &Scheduler) -> Result<(), BootExecError> {
+#[doc(hidden)]
+pub fn ensure_prim_loader_config(scheduler: &Scheduler) -> Result<(), BootExecError> {
     let intern = |s: &str| {
         Term::atom_indexed(
             scheduler
@@ -568,12 +573,13 @@ fn seed_prim_loader_config(scheduler: &Scheduler) -> Result<(), BootExecError> {
     };
     let key = intern("erl_prim_loader");
     let value = Term::tuple(vec![intern("efile"), intern("undefined")]);
-    scheduler.persistent_term_table().put(key, value);
+    scheduler.persistent_term_table().put_if_changed(key, value);
     Ok(())
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn seed_prim_loader_config(scheduler: &Scheduler) -> Result<(), BootExecError> {
+#[doc(hidden)]
+pub fn ensure_prim_loader_config(scheduler: &Scheduler) -> Result<(), BootExecError> {
     let intern = |name: &str| {
         scheduler.atom_table().intern(name).map_err(|_| {
             BootExecError::PrimLoaderConfigUnavailable {
@@ -595,13 +601,34 @@ fn seed_prim_loader_config(scheduler: &Scheduler) -> Result<(), BootExecError> {
     let (key, value) = seed.into_parts();
     scheduler
         .persistent_term_table()
-        .put(key, value)
+        .put_if_changed(key, value)
+        .map(|_changed| ())
         .map_err(|failure| {
-            let (_key, _value, rejection) = failure.into_parts();
+            let (key, value, rejection) = failure.into_parts();
+            let retirement_incident = retire_selected_prim_loader_seed_owner(key)
+                | retire_selected_prim_loader_seed_owner(value);
+            let retirement = retirement_incident
+                .then_some("; candidate retirement incident contained")
+                .unwrap_or_default();
             BootExecError::PrimLoaderConfigUnavailable {
-                reason: format!("selected persistent-term publication failed: {rejection:?}"),
+                reason: format!(
+                    "selected persistent-term publication failed: {rejection:?}{retirement}"
+                ),
             }
         })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retire_selected_prim_loader_seed_owner(owner: OwnedTerm) -> bool {
+    let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(owner)))
+    else {
+        return false;
+    };
+    if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+    {
+        std::mem::forget(incident);
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -1608,6 +1635,43 @@ mod tests {
                 args: vec![],
             })],
         }
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn prim_loader_seed_is_idempotent_and_repairs_a_different_value() {
+        let sched = Scheduler::new(AtomTable::default(), BifTable::new());
+        let intern = |name: &str| {
+            Term::atom_indexed(sched.atom_table().intern(name).expect("fixed boot atom"))
+        };
+        let key = intern("erl_prim_loader");
+        let expected = Term::tuple(vec![intern("efile"), intern("undefined")]);
+
+        assert!(sched.persistent_term_table().get(&key).is_none());
+        ensure_prim_loader_config(&sched).unwrap();
+        assert_eq!(
+            sched.persistent_term_table().get(&key),
+            Some(expected.clone())
+        );
+
+        assert!(
+            !sched
+                .persistent_term_table()
+                .put_if_changed(key.clone(), expected.clone())
+        );
+        ensure_prim_loader_config(&sched).unwrap();
+        assert_eq!(
+            sched.persistent_term_table().get(&key),
+            Some(expected.clone())
+        );
+
+        assert!(
+            sched
+                .persistent_term_table()
+                .put_if_changed(key.clone(), Term::int(17))
+        );
+        ensure_prim_loader_config(&sched).unwrap();
+        assert_eq!(sched.persistent_term_table().get(&key), Some(expected));
     }
 
     /// Register the embedded `user` I/O server before dispatching `-run` or

@@ -22,9 +22,9 @@ pub enum ResidentPutNewOutcome {
 
 /// Per-VM selected persistent-term owner.
 ///
-/// The lock protects only publication of one immutable Store version. Point
-/// preparation happens while the write lock holds the exact current version,
-/// then the allocation-complete replacement is swapped without further
+/// One exclusive lock serializes the current-version key hash and semantic
+/// comparison, immutable replacement preparation, and publication. The final
+/// assignment swaps an allocation-complete version and performs no further
 /// semantic work. Readers may clone a version in constant time and release the
 /// lock before snapshot traversal or process import.
 pub struct PersistentTermTable {
@@ -99,6 +99,49 @@ impl PersistentTermTable {
             .expect("persistent-term put always prepares one Store version");
         *current = replacement;
         Ok(())
+    }
+
+    /// Atomically publish `key -> value` only when the current value is not
+    /// exactly equal to the candidate value.
+    ///
+    /// Returns `true` after publishing an insertion or replacement and
+    /// `false` when the current immutable Store version already contains the
+    /// exact value. A failure returns both candidate owners and leaves the
+    /// current version unchanged. The exclusive lock covers comparison,
+    /// replacement preparation, and publication; no semantic work follows the
+    /// final version assignment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResidentPersistentTermMutationFailure`] when comparison or
+    /// preparation cannot complete. The failure owns the unchanged candidate
+    /// key and value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the selected Store publication lock is poisoned.
+    pub fn put_if_changed(
+        &self,
+        key: OwnedTerm,
+        value: OwnedTerm,
+    ) -> Result<bool, ResidentPersistentTermMutationFailure> {
+        let mut current = self.write();
+        let mutation = current.put_if_changed(key, value)?;
+        match mutation.outcome() {
+            ResidentPersistentTermPutNewOutcome::Inserted => {
+                *current = mutation
+                    .into_version()
+                    .expect("a changed persistent term prepares one Store version");
+                Ok(true)
+            }
+            ResidentPersistentTermPutNewOutcome::AlreadyPresentSame => {
+                debug_assert!(mutation.into_version().is_none());
+                Ok(false)
+            }
+            ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent => {
+                unreachable!("put_if_changed replaces every different value")
+            }
+        }
     }
 
     /// Atomically install an absent key or compare its existing value exactly.
@@ -208,5 +251,37 @@ mod tests {
             )
         ));
         assert_eq!(table.info().unwrap().0, 1);
+    }
+
+    #[test]
+    fn concurrent_put_if_changed_publishes_one_identical_candidate() {
+        let table = Arc::new(PersistentTermTable::new_in_domain(VmIdentityDomain::new()));
+        let start = Arc::new(Barrier::new(3));
+        let (sender, receiver) = mpsc::channel();
+        let mut writers = Vec::new();
+        for _ in 0..2 {
+            let table = Arc::clone(&table);
+            let start = Arc::clone(&start);
+            let sender = sender.clone();
+            writers.push(std::thread::spawn(move || {
+                start.wait();
+                sender
+                    .send(table.put_if_changed(small(7), small(10)))
+                    .unwrap();
+            }));
+        }
+        start.wait();
+        let first = receiver.recv().unwrap().unwrap();
+        let second = receiver.recv().unwrap().unwrap();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert_ne!(first, second, "only one identical candidate may publish");
+        assert!(!table.put_if_changed(small(7), small(10)).unwrap());
+        assert!(table.put_if_changed(small(7), small(11)).unwrap());
+        assert_eq!(
+            table.lookup(small(7)).unwrap().unwrap().as_portable_small(),
+            Some(11)
+        );
     }
 }
