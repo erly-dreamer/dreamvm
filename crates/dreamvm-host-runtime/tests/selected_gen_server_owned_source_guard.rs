@@ -385,6 +385,25 @@ fn selected_native_exit_and_shutdown_ingress_keep_one_move_only_source() {
     assert!(ingress.contains("SelectedNativeExitEnvelope(source)"));
     assert!(ingress.contains("envelope.into_source()"));
 
+    let accept = item_body(&kernel, "pub(crate) fn accept_selected_native_exit_source(");
+    let classify = accept
+        .find("source.is_system_limit()")
+        .expect("native ingress classifies the fixed system-limit source");
+    let disposition = accept[classify..]
+        .find("SelectedNativeExitDisposition::SystemLimit")
+        .map(|offset| classify + offset)
+        .expect("native ingress retains the system-limit disposition");
+    let convert = accept[disposition..]
+        .find("source.into_host_send_source()")
+        .map(|offset| disposition + offset)
+        .expect("native ingress converts only after preserving disposition");
+    assert!(classify < disposition && disposition < convert);
+
+    let settle = item_body(&kernel, "fn settle_selected_native_exit(");
+    assert!(settle.contains(
+        "SelectedNativeExitDisposition::SystemLimit => {\n                self.exit_process(&pid, ExitReason::SystemLimit)"
+    ));
+
     let resident_effects = item_body(&host_op, "impl ResidentHostEffects");
     assert!(
         resident_effects
@@ -758,6 +777,7 @@ fn selected_typed_decode_finishes_before_the_host_future_can_yield() {
 #[test]
 fn selected_typed_bad_call_builds_the_exact_reason_before_terminate() {
     let typed = source("crates/dreamvm-host-runtime/src/typed_gen_server.rs");
+    let runtime = source("crates/dreamvm-host-runtime/src/lib.rs");
 
     let foreign = item_body(
         &typed,
@@ -796,6 +816,100 @@ fn selected_typed_bad_call_builds_the_exact_reason_before_terminate() {
         .find("std::panic::resume_unwind(payload)")
         .expect("termination panic replay");
     assert!(begin < terminate && terminate < complete && complete < replay);
+
+    let failure = item_body(bad_call, "Err(_) =>");
+    let construct = failure
+        .find("SelectedNativeExitSource::system_limit()")
+        .expect("bad-call build failure selects a loud bounded terminal");
+    let recover = failure[construct..]
+        .find("if let Err(source)")
+        .map(|offset| construct + offset)
+        .expect("bad-call fallback recovers an unpublished source");
+    let publish = failure[recover..]
+        .find(".send_selected_native_exit_source(pid.clone(), source)")
+        .map(|offset| recover + offset)
+        .expect("bad-call fallback uses the exact resident terminal lane");
+    let retire = failure[publish..]
+        .find("crate::retire_selected_native_exit_source(source)")
+        .map(|offset| publish + offset)
+        .expect("a refused fallback source is retired with containment");
+    let state_drop = failure[retire..]
+        .find("drop(state)")
+        .map(|offset| retire + offset)
+        .expect("service state retires after the first terminal is submitted");
+    let stopped = failure[state_drop..]
+        .find("return Served::Stopped")
+        .map(|offset| state_drop + offset)
+        .expect("failed bad-call construction stops the host task");
+    assert!(construct < recover && recover < publish && publish < retire);
+    assert!(retire < state_drop && state_drop < stopped);
+    assert_eq!(
+        failure
+            .matches("SelectedNativeExitSource::system_limit()")
+            .count(),
+        1
+    );
+    assert_eq!(
+        failure
+            .matches("send_selected_native_exit_source(pid.clone(), source)")
+            .count(),
+        1
+    );
+    for forbidden in [
+        "tx.terminate_local",
+        "state.terminate",
+        "ready.complete",
+        "begin_hosted_exit_typed",
+        "SelectedHostedExitSource",
+        "DreamTerm",
+        "OffHeapTerm",
+        "encode_owned_to_term",
+        "request.clone()",
+        "source.clone()",
+    ] {
+        assert!(
+            !failure.contains(forbidden),
+            "selected bad-call failure retained {forbidden}"
+        );
+    }
+
+    let terminal_lane = item_body(&runtime, "pub(crate) fn send_selected_native_exit_source(");
+    assert!(terminal_lane.contains(
+        "Self::Trusted(sender) => sender.send_selected_native_exit_source(subject, source)"
+    ));
+    assert!(terminal_lane.contains("Self::Resident(effects) if effects.pid() == &subject"));
+    assert!(terminal_lane.contains("effects.send_selected_native_exit_source(source)"));
+    assert!(terminal_lane.contains("Self::Resident(_) => Err(source)"));
+    for forbidden in [
+        "source.clone()",
+        "drop(source)",
+        "retire_selected_native_exit_source",
+    ] {
+        assert!(
+            !terminal_lane.contains(forbidden),
+            "selected terminal lane consumed exact refusal authority: {forbidden}"
+        );
+    }
+
+    let contained_retirement = item_body(&runtime, "fn retire_selected_native_exit_source(");
+    assert!(contained_retirement.contains("source.retire_with_incident()"));
+    assert!(contained_retirement.contains("std::panic::catch_unwind"));
+    assert!(contained_retirement.contains("std::mem::forget(replacement)"));
+
+    let default_apply = item_body(
+        &typed,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\nfn apply_call_dispatch",
+    );
+    for forbidden in [
+        "SelectedNativeExitSource",
+        "send_selected_native_exit_source",
+        "retire_selected_native_exit_source",
+    ] {
+        assert!(
+            !default_apply.contains(forbidden),
+            "default bad-call path gained selected authority: {forbidden}"
+        );
+    }
 
     let selected_stop = &apply[apply
         .find("TypedCallDispatch::Stop")

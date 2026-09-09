@@ -42,7 +42,7 @@ use dreamvm_nif::{OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSe
 use dreamvm_node_substrate::HostOpSender;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostMonitorTarget, HostOp, SubstrateError};
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_node_substrate::{SelectedHostSendSource, SendDest};
+use dreamvm_node_substrate::{SelectedHostSendSource, SelectedNativeExitSource, SendDest};
 use dreamvm_process::PidGenerator;
 use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
@@ -503,7 +503,10 @@ pub enum TypedCallReply<R> {
     },
     /// Selected default policy for an unmatched call. The scheduler builds
     /// `{bad_call, Request}` under the resident's exact root inventory before
-    /// the termination callback and owner-exit transaction proceed.
+    /// the termination callback and owner-exit transaction proceed. If that
+    /// exact reason cannot be built or admitted, the runtime attempts to
+    /// submit a `system_limit` terminal and skips the callback because its
+    /// reason was never made available.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     DefaultBadCall {
@@ -1137,7 +1140,10 @@ pub trait TypedGenServer: Send + Sized + 'static {
     }
 
     /// Handle a selected call whose request did not match the declared call
-    /// set while retaining the exact canonical request owner.
+    /// set while retaining the exact canonical request owner. The default
+    /// installs `{bad_call, Request}` before invoking `terminate`; a bounded
+    /// construction failure instead attempts a `system_limit` terminal and
+    /// does not invoke `terminate` without the exact reason.
     #[cfg(feature = "term-heap-kernel-migration")]
     fn handle_foreign_call(
         &mut self,
@@ -2385,7 +2391,13 @@ async fn apply_call_dispatch<T: TypedGenServer>(
             {
                 Ok(ready) => ready,
                 Err(_) => {
-                    tx.terminate_local(&pid.to_erly());
+                    let source = SelectedNativeExitSource::system_limit();
+                    if let Err(source) = reply_router
+                        .host_op_tx
+                        .send_selected_native_exit_source(pid.clone(), source)
+                    {
+                        crate::retire_selected_native_exit_source(source);
+                    }
                     drop(state);
                     return Served::Stopped;
                 }

@@ -61,10 +61,13 @@ does not decode becomes `CallError::Decode`, `EvalError::Decode`, or
 A typed gen_server has an open BEAM mailbox. If a call does not match its
 declared protocol, the default policy stops with the exact owned reason
 `{bad_call, Request}` so a monitored caller receives a prompt server-down
-result. Unknown casts and info messages are dropped by default. Override
+result. DREAM installs that reason before invoking `terminate`. If construction
+or resident admission of the exact reason fails, DREAM instead attempts a
+`system_limit` process exit; `terminate` is not invoked with a substitute
+reason. Unknown casts and info messages are dropped by default. Override
 `handle_foreign_call`, `handle_foreign_cast`, or `handle_foreign_info` when an
-open protocol is intentional. See [Messaging](messaging.md) and
-[Terms and the Rust codec](terms-and-codec.md).
+open protocol is intentional. See [Messaging](messaging.md) and [Terms and the
+Rust codec](terms-and-codec.md).
 
 ## BEAM exceptions in Rust
 

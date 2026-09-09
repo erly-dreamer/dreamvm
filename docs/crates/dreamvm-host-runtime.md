@@ -556,9 +556,14 @@ fiber for an immediate result continuation; waiting for the idle backstop at
 that point adds a fixed delay to every effect.
 
 An unknown typed call stops with `{bad_call, Request}` by default, which gives
-a monitored caller a prompt terminal result. Unknown casts and info messages
-are dropped. Channel-specific foreign callbacks let an intentionally open
-service choose a different reply, stop, or continuation policy.
+a monitored caller a prompt terminal result. The selected runtime installs
+that exact reason before invoking `terminate`. If bounded construction or
+resident admission fails first, it attempts to submit `system_limit` through
+the same generation-bound terminal lane before retiring service state, and
+does not invoke `terminate` without the exact reason. A stale or closed lane
+returns the fallback source for contained retirement. Unknown casts and info
+messages are dropped. Channel-specific foreign callbacks let an intentionally
+open service choose a different reply, stop, or continuation policy.
 Typed stop-with-reply actions run `terminate` first and guarantee the reply in
 the same way as OTP's `after` clause. A panicking terminate callback therefore
 does not replace the declared reply with a call failure; the panic still
