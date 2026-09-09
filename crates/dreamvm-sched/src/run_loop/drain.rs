@@ -11938,6 +11938,45 @@ impl Scheduler {
             #[cfg(feature = "term-heap-kernel-migration")]
             if matches!(
                 &delivery.message,
+                socket_delivery::SocketMessage::Sctp { .. }
+            ) {
+                let should_wake = self
+                    .kernel
+                    .with_resident(&owner, dreamvm_process::Process::wake_eligible)
+                    .unwrap_or(false);
+                let builder =
+                    match socket_delivery::SelectedDeferredSocketSctpBuilder::try_from_delivery(
+                        &delivery,
+                    ) {
+                        Ok(builder) => builder,
+                        Err(()) => {
+                            socket_deliveries.restore_front(delivery);
+                            self.io.pending_selected_socket_deliveries = Some(socket_deliveries);
+                            break;
+                        }
+                    };
+                match self
+                    .kernel
+                    .install_selected_socket_sctp_delivery(&owner, builder)
+                {
+                    crate::process_kernel::SelectedSocketDataAdmission::Installed => {
+                        if should_wake && let Some(owner) = self.kernel.resident_pid(&owner) {
+                            self.kernel.queue_wakeup(owner);
+                        }
+                    }
+                    crate::process_kernel::SelectedSocketDataAdmission::Absent => {}
+                    crate::process_kernel::SelectedSocketDataAdmission::Retry => {
+                        socket_deliveries.restore_front(delivery);
+                        self.io.pending_selected_socket_deliveries = Some(socket_deliveries);
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if matches!(
+                &delivery.message,
                 socket_delivery::SocketMessage::PortData { .. }
             ) {
                 let should_wake = self
@@ -12188,29 +12227,34 @@ impl Scheduler {
                 }
                 continue;
             }
-            // #47: build the active-delivery term on the OWNER's young `Region`
-            // so a `{mode, list}` charlist (a `FramedList` frame or a `Datagram`
-            // list datagram, both consed inside `message_term`) is GC-reclaimable
-            // instead of off-slot immortal `Box`-RAII. The owner is not running
-            // (we hold its table), so the bump is race-free; cleared right after
-            // the build. `deliver_to_mailbox` -> `copy_message_home` then re-homes
-            // the message into the same region -- a bounded, reclaimable
-            // transient, exactly as the trap-resume path does.
-            #[cfg(feature = "unsafe-arena")]
-            #[allow(unsafe_code)]
-            let arena_guard = self.kernel.with_resident_mut(&owner, |process| {
-                // SAFETY: the parked owner remains owner-held through this
-                // message build and the guard drops before delivery can exit it.
-                unsafe { process.heap.install_arena() }
-            });
-            let msg = socket_delivery::message_term(&delivery, |name| self.intern_atom(name));
-            #[cfg(feature = "unsafe-arena")]
-            drop(arena_guard);
-            self.deliver_to_mailbox(&owner, msg);
-            if delivery.emit_passive {
-                let passive =
-                    socket_delivery::passive_term(&delivery, |name| self.intern_atom(name));
-                self.deliver_to_mailbox(&owner, passive);
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                // #47: build the active-delivery term on the OWNER's young
+                // `Region` so a `{mode, list}` charlist (a `FramedList` frame or
+                // a `Datagram` list datagram, both consed inside `message_term`)
+                // is GC-reclaimable instead of off-slot immortal `Box`-RAII.
+                // The owner is not running (we hold its table), so the bump is
+                // race-free; cleared right after the build.
+                // `deliver_to_mailbox` -> `copy_message_home` then re-homes the
+                // message into the same region, a bounded, reclaimable transient
+                // exactly as the trap-resume path does.
+                #[cfg(feature = "unsafe-arena")]
+                #[allow(unsafe_code)]
+                let arena_guard = self.kernel.with_resident_mut(&owner, |process| {
+                    // SAFETY: the parked owner remains owner-held through this
+                    // message build and the guard drops before delivery can exit
+                    // it.
+                    unsafe { process.heap.install_arena() }
+                });
+                let msg = socket_delivery::message_term(&delivery, |name| self.intern_atom(name));
+                #[cfg(feature = "unsafe-arena")]
+                drop(arena_guard);
+                self.deliver_to_mailbox(&owner, msg);
+                if delivery.emit_passive {
+                    let passive =
+                        socket_delivery::passive_term(&delivery, |name| self.intern_atom(name));
+                    self.deliver_to_mailbox(&owner, passive);
+                }
             }
         }
 
@@ -15448,6 +15492,7 @@ impl Scheduler {
     ///
     /// A no-op if `pid` is not in the table (already exited): OTP silently drops
     /// a message sent to a dead process.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(super) fn deliver_to_mailbox(&mut self, pid: &DreamPid, msg: Term) {
         if !self
             .kernel

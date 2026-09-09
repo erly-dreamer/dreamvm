@@ -41431,6 +41431,17 @@ impl ProcessKernel {
         self.install_selected_socket_deferred_builder(pid, Box::new(builder))
     }
 
+    /// Install one bounded typed SCTP delivery while retaining its scheduler
+    /// source until destination placeholder admission succeeds.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn install_selected_socket_sctp_delivery(
+        &mut self,
+        pid: &DreamPid,
+        builder: dreamvm_resources::socket_delivery::SelectedDeferredSocketSctpBuilder,
+    ) -> SelectedSocketDataAdmission {
+        self.install_selected_socket_deferred_builder(pid, Box::new(builder))
+    }
+
     /// Install one bounded framed binary delivery under the exact retained
     /// socket placeholder authority.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]

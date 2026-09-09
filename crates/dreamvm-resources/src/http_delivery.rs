@@ -12,11 +12,11 @@
 //! These types cross the active-mode reader-task boundary inside a
 //! [`crate::socket_delivery::SocketMessage::FramedHttp`]: the reader task
 //! (`dreamvm-bif-inet`) parses each line but ships the `HttpParsed` structure as
-//! raw data. [`crate::socket_delivery::message_term`] builds the
-//! `{http_request, ...}` tuple on the scheduler thread while the owner
-//! process's young `Region` is installed. Building its charlist fields in the
-//! reader task would allocate outside the process arena, where the Cheney
-//! collector could not reclaim them.
+//! raw data. The default socket term builder constructs the
+//! `{http_request, ...}` tuple on the scheduler thread while the owner process's
+//! young `Region` is installed. The selected deferred builder constructs it
+//! under the destination's complete root inventory. Building its charlist
+//! fields in the reader task would allocate outside either process owner.
 //!
 //! This crate is the lowest shared home of the producer (`dreamvm-bif-inet`)
 //! and the consumer (`dreamvm-sched`), so it is the natural home for the shared

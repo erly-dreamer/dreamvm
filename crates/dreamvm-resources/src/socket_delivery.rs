@@ -81,14 +81,18 @@ use loom::sync::{Arc, Mutex};
 use dreamvm_error::{
     DeferredMessageBuildDisposition, DeferredMessageBuilder, PreparedDeferredMessageBuild,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::OffHeapTerm;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
-    ExecutionWord, OwnedBinaryBytes, PreparedTermBuildPlan, RegionSetTermBuildRejection, ReprView,
-    ResourceRef,
+    BuiltTerm, ExecutionWord, OwnedBinaryBytes, PreparedTermBuildPlan, RegionSetTermBuildRejection,
+    ReprView, ResourceRef, TermBuilder,
 };
-use dreamvm_term::{OffHeapTerm, Pid, Term, VmIdentityDomain};
+use dreamvm_term::{Pid, Term, VmIdentityDomain};
 
-use crate::http_delivery::{HttpParsed, http_parsed_to_term};
+use crate::http_delivery::HttpParsed;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::http_delivery::http_parsed_to_term;
 
 /// Maximum list payload cells built by one selected socket-delivery slice.
 ///
@@ -143,9 +147,9 @@ pub enum SocketMessage {
         header: u32,
     },
     /// A de-framed `{mode, list}` payload carried as RAW BYTES, so its charlist
-    /// cons spine is built in [`message_term`] -- on the scheduler thread at
-    /// delivery, with the owner process's young `Region` installed -- rather than
-    /// pre-built off-slot on the reader task (which strands it in the immortal
+    /// cons spine is built by the destination delivery path with the owner
+    /// process's heap installed, rather than pre-built off-slot on the reader
+    /// task (which strands it in the immortal
     /// `Box`-RAII form the Cheney GC never reclaims: the active-mode analogue of
     /// the passive-receive leak). Binary-mode framings keep [`Self::Framed`]
     /// (their payload is an `Arc`-backed binary, freed on drop). Spends one
@@ -159,8 +163,8 @@ pub enum SocketMessage {
     /// charlist strings off-slot on the reader task would strand them in the
     /// immortal `Box`-RAII form the Cheney GC never reclaims. This is the HTTP
     /// analogue of the [`Self::FramedList`] list-mode leak. `http_bin` payloads
-    /// are binaries and were already leak-safe, and use [`message_term`]'s direct
-    /// path. The bounded charlist builder wraps as `{http, Socket, _}`
+    /// are binaries and were already leak-safe, and use the destination's direct
+    /// construction path. The bounded charlist builder wraps as `{http, Socket, _}`
     /// (`{https, ...}` for SSL), matching OTP's `http_request_inetdrv`.
     /// Spends one active-mode credit exactly like `Framed` / `Data`.
     FramedHttp {
@@ -214,10 +218,10 @@ pub enum SocketMessage {
     /// payload may be a notification *event record* delivered in place of data,
     /// which flips the leading atom to `sctp_error` for the error events.
     ///
-    /// Every field is plain Rust data, not a pre-built term: the record tuples
-    /// are constructed in [`message_term`] on the scheduler thread with the
-    /// owner's region installed, so their cells are GC-reclaimable rather than
-    /// stranded off-slot.
+    /// Every field is plain Rust data, not a pre-built term. The classic
+    /// scheduler constructs the record tuples during delivery. The selected
+    /// scheduler admits a bounded deferred builder and constructs them under
+    /// the destination process's complete root inventory.
     ///
     /// OTP: `lib/kernel/src/gen_sctp.erl` active-mode message format;
     /// `erts/emulator/drivers/common/inet_drv.c` `packet_binary_message`.
@@ -455,8 +459,8 @@ pub enum DatagramFrom {
 /// An IP control value attached to one received UDP datagram.
 ///
 /// The inet host keeps these values independent of BEAM atoms while I/O is
-/// off-slot. [`message_term`] gives them their public `{Name, Value}` shape
-/// when the owning process builds the delivery term.
+/// off-slot. The destination delivery path gives them their public
+/// `{Name, Value}` shape under the owning process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DatagramAncillary {
     /// IPv4 time to live (`{ttl, Value}`).
@@ -549,6 +553,7 @@ struct SocketRegistration {
     owner: Pid,
     /// The socket term handle (`Repr::Resource`) that user code matches on as
     /// the `Socket` element of each message tuple.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     socket_term: OffHeapTerm,
     #[cfg(feature = "term-heap-kernel-migration")]
     socket: ResourceRef,
@@ -646,6 +651,7 @@ pub struct PendingDelivery {
     /// Destination process.
     pub owner: Pid,
     /// The socket term (`Socket` element of the tuple).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub socket_term: Term,
     /// Typed socket identity for selected destination-owned construction.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -768,6 +774,7 @@ struct RegistryInner {
 
 struct PendingPassive {
     owner: Pid,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     socket_term: OffHeapTerm,
     #[cfg(feature = "term-heap-kernel-migration")]
     socket: ResourceRef,
@@ -862,6 +869,7 @@ impl SocketDeliveryRegistry {
             id,
             SocketRegistration {
                 owner,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 socket_term: OffHeapTerm::detach(&socket_term),
                 #[cfg(feature = "term-heap-kernel-migration")]
                 socket,
@@ -934,6 +942,7 @@ impl SocketDeliveryRegistry {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             reg.pending_passive.push_back(PendingPassive {
                 owner,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 socket_term: OffHeapTerm::detach(&socket_term),
                 #[cfg(feature = "term-heap-kernel-migration")]
                 socket,
@@ -1108,6 +1117,7 @@ impl SocketDeliveryRegistry {
             if chosen {
                 out.push(PendingDelivery {
                     owner: pending.owner,
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     socket_term: pending.socket_term.into_term(),
                     #[cfg(feature = "term-heap-kernel-migration")]
                     socket: pending.socket,
@@ -1152,6 +1162,7 @@ impl SocketDeliveryRegistry {
                         let emit_passive = s.active.consume_one();
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
                             socket_term: s.socket_term.as_term().clone(),
                             #[cfg(feature = "term-heap-kernel-migration")]
                             socket: s.socket.clone(),
@@ -1174,6 +1185,7 @@ impl SocketDeliveryRegistry {
                         let emit_passive = s.active.consume_one();
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
                             socket_term: s.socket_term.as_term().clone(),
                             #[cfg(feature = "term-heap-kernel-migration")]
                             socket: s.socket.clone(),
@@ -1191,6 +1203,7 @@ impl SocketDeliveryRegistry {
                         let emit_passive = s.active.consume_one();
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
                             socket_term: s.socket_term.as_term().clone(),
                             #[cfg(feature = "term-heap-kernel-migration")]
                             socket: s.socket.clone(),
@@ -1213,6 +1226,7 @@ impl SocketDeliveryRegistry {
                         let emit_passive = s.active.consume_one();
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
                             socket_term: s.socket_term.as_term().clone(),
                             #[cfg(feature = "term-heap-kernel-migration")]
                             socket: s.socket.clone(),
@@ -1229,6 +1243,7 @@ impl SocketDeliveryRegistry {
                     SocketMessage::ErrorThenClosed(reason) => {
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
                             socket_term: s.socket_term.as_term().clone(),
                             #[cfg(feature = "term-heap-kernel-migration")]
                             socket: s.socket.clone(),
@@ -1238,6 +1253,7 @@ impl SocketDeliveryRegistry {
                         });
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
                             socket_term: s.socket_term.as_term().clone(),
                             #[cfg(feature = "term-heap-kernel-migration")]
                             socket: s.socket.clone(),
@@ -1255,6 +1271,7 @@ impl SocketDeliveryRegistry {
                         // active messages.
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
                             socket_term: s.socket_term.as_term().clone(),
                             #[cfg(feature = "term-heap-kernel-migration")]
                             socket: s.socket.clone(),
@@ -1271,6 +1288,7 @@ impl SocketDeliveryRegistry {
                         // defensively if a producer ever sends it through `rx`.
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
                             socket_term: s.socket_term.as_term().clone(),
                             #[cfg(feature = "term-heap-kernel-migration")]
                             socket: s.socket.clone(),
@@ -2131,6 +2149,873 @@ impl DeferredMessageBuilder for SelectedDeferredSocketDatagramBuilder {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedOwnedSctpSndRcvInfo {
+    stream: u16,
+    ssn: u16,
+    flags: Vec<SctpMsgFlag>,
+    ppid: u32,
+    context: u32,
+    timetolive: u32,
+    tsn: u32,
+    cumtsn: u32,
+    assoc_id: i32,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedOwnedSctpPayload {
+    Data { data: Vec<u8>, list: bool },
+    Event(SelectedOwnedSctpEvent),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedOwnedSctpEvent {
+    AssocChange {
+        state: SctpAssocState,
+        error: u32,
+        outbound_streams: u32,
+        inbound_streams: u32,
+        assoc_id: i32,
+    },
+    PaddrChange {
+        addr: Option<std::net::SocketAddr>,
+        state: SctpAddrState,
+        error: i32,
+        assoc_id: i32,
+    },
+    SendFailed {
+        data_sent: bool,
+        error: u32,
+        info: SelectedOwnedSctpSndRcvInfo,
+        assoc_id: i32,
+        data: Vec<u8>,
+    },
+    RemoteError {
+        error: u16,
+        assoc_id: i32,
+        causes: Vec<u16>,
+    },
+    ShutdownEvent {
+        assoc_id: i32,
+    },
+    AdaptationEvent {
+        adaptation_ind: u32,
+        assoc_id: i32,
+    },
+    PdapiEvent {
+        assoc_id: i32,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedSocketSctpBuildPhase {
+    PayloadOrCauses,
+    EventInfoFlags,
+    CurrentAncillaryFlags,
+    AncillaryList,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+struct SelectedSctpSndRcvInfoFields {
+    stream: u16,
+    ssn: u16,
+    ppid: u32,
+    context: u32,
+    timetolive: u32,
+    tsn: u32,
+    cumtsn: u32,
+    assoc_id: i32,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl From<&SelectedOwnedSctpSndRcvInfo> for SelectedSctpSndRcvInfoFields {
+    fn from(info: &SelectedOwnedSctpSndRcvInfo) -> Self {
+        Self {
+            stream: info.stream,
+            ssn: info.ssn,
+            ppid: info.ppid,
+            context: info.context,
+            timetolive: info.timetolive,
+            tsn: info.tsn,
+            cumtsn: info.cumtsn,
+            assoc_id: info.assoc_id,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_socket_atom<'build>(
+    builder: &mut TermBuilder<'build>,
+    name: &str,
+) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    let atom = erly_symbols::Atom::from_utf8(name.as_bytes())
+        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+    builder.atom(atom)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_socket_ip<'build>(
+    builder: &mut TermBuilder<'build>,
+    ip: std::net::IpAddr,
+) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    match ip {
+        std::net::IpAddr::V4(address) => {
+            let octets = address.octets();
+            let a = builder.small(i64::from(octets[0]))?;
+            let b = builder.small(i64::from(octets[1]))?;
+            let c = builder.small(i64::from(octets[2]))?;
+            let d = builder.small(i64::from(octets[3]))?;
+            builder.tuple(&[a, b, c, d])
+        }
+        std::net::IpAddr::V6(address) => {
+            let segments = address.segments();
+            let a = builder.small(i64::from(segments[0]))?;
+            let b = builder.small(i64::from(segments[1]))?;
+            let c = builder.small(i64::from(segments[2]))?;
+            let d = builder.small(i64::from(segments[3]))?;
+            let e = builder.small(i64::from(segments[4]))?;
+            let f = builder.small(i64::from(segments[5]))?;
+            let g = builder.small(i64::from(segments[6]))?;
+            let h = builder.small(i64::from(segments[7]))?;
+            builder.tuple(&[a, b, c, d, e, f, g, h])
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_sndrcvinfo<'build>(
+    builder: &mut TermBuilder<'build>,
+    info: SelectedSctpSndRcvInfoFields,
+    flags: BuiltTerm<'build>,
+) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    let tag = selected_socket_atom(builder, "sctp_sndrcvinfo")?;
+    let stream = builder.small(i64::from(info.stream))?;
+    let ssn = builder.small(i64::from(info.ssn))?;
+    let ppid = builder.small(i64::from(info.ppid))?;
+    let context = builder.small(i64::from(info.context))?;
+    let timetolive = builder.small(i64::from(info.timetolive))?;
+    let tsn = builder.small(i64::from(info.tsn))?;
+    let cumtsn = builder.small(i64::from(info.cumtsn))?;
+    let assoc_id = builder.small(i64::from(info.assoc_id))?;
+    builder.tuple(&[
+        tag, stream, ssn, flags, ppid, context, timetolive, tsn, cumtsn, assoc_id,
+    ])
+}
+
+/// Selected bounded builder state for one active SCTP delivery.
+///
+/// Construction copies the complete typed source before destination admission.
+/// Later slices can therefore build each nested reverse list under the exact
+/// process root inventory without retaining the scheduler FIFO head.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedDeferredSocketSctpBuilder {
+    from: std::net::SocketAddr,
+    ancillary: Vec<SelectedOwnedSctpSndRcvInfo>,
+    payload: SelectedOwnedSctpPayload,
+    socket: ResourceRef,
+    emit_passive: bool,
+    phase: SelectedSocketSctpBuildPhase,
+    next_payload_or_cause: usize,
+    next_event_info_flag: usize,
+    next_ancillary: usize,
+    next_ancillary_flag: usize,
+    payload_or_causes: ExecutionWord,
+    event_info_flags: ExecutionWord,
+    current_ancillary_flags: ExecutionWord,
+    ancillary_list: ExecutionWord,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDeferredSocketSctpBuilder {
+    /// Copy one typed SCTP delivery while its exact scheduler FIFO head remains.
+    pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
+        let SocketMessage::Sctp {
+            from,
+            ancillary: source_ancillary,
+            payload: source_payload,
+        } = &delivery.message
+        else {
+            return Err(());
+        };
+        if delivery.kind != SocketKind::Sctp {
+            return Err(());
+        }
+
+        fn copy_info(source: &SctpSndRcvInfo) -> Result<SelectedOwnedSctpSndRcvInfo, ()> {
+            let mut flags = Vec::new();
+            flags
+                .try_reserve_exact(source.flags.len())
+                .map_err(|_| ())?;
+            flags.extend_from_slice(&source.flags);
+            Ok(SelectedOwnedSctpSndRcvInfo {
+                stream: source.stream,
+                ssn: source.ssn,
+                flags,
+                ppid: source.ppid,
+                context: source.context,
+                timetolive: source.timetolive,
+                tsn: source.tsn,
+                cumtsn: source.cumtsn,
+                assoc_id: source.assoc_id,
+            })
+        }
+
+        let mut ancillary = Vec::new();
+        ancillary
+            .try_reserve_exact(source_ancillary.len())
+            .map_err(|_| ())?;
+        for info in source_ancillary {
+            ancillary.push(copy_info(info)?);
+        }
+
+        let payload = match source_payload {
+            SctpPayload::Data { data: source, list } => {
+                let mut data = Vec::new();
+                data.try_reserve_exact(source.len()).map_err(|_| ())?;
+                data.extend_from_slice(source);
+                SelectedOwnedSctpPayload::Data { data, list: *list }
+            }
+            SctpPayload::Event(event) => {
+                let event = match event {
+                    SctpEvent::AssocChange {
+                        state,
+                        error,
+                        outbound_streams,
+                        inbound_streams,
+                        assoc_id,
+                    } => SelectedOwnedSctpEvent::AssocChange {
+                        state: *state,
+                        error: *error,
+                        outbound_streams: *outbound_streams,
+                        inbound_streams: *inbound_streams,
+                        assoc_id: *assoc_id,
+                    },
+                    SctpEvent::PaddrChange {
+                        addr,
+                        state,
+                        error,
+                        assoc_id,
+                    } => SelectedOwnedSctpEvent::PaddrChange {
+                        addr: *addr,
+                        state: *state,
+                        error: *error,
+                        assoc_id: *assoc_id,
+                    },
+                    SctpEvent::SendFailed {
+                        data_sent,
+                        error,
+                        info,
+                        assoc_id,
+                        data: source,
+                    } => {
+                        let info = copy_info(info)?;
+                        let mut data = Vec::new();
+                        data.try_reserve_exact(source.len()).map_err(|_| ())?;
+                        data.extend_from_slice(source);
+                        SelectedOwnedSctpEvent::SendFailed {
+                            data_sent: *data_sent,
+                            error: *error,
+                            info,
+                            assoc_id: *assoc_id,
+                            data,
+                        }
+                    }
+                    SctpEvent::RemoteError {
+                        error,
+                        assoc_id,
+                        causes: source,
+                    } => {
+                        let mut causes = Vec::new();
+                        causes.try_reserve_exact(source.len()).map_err(|_| ())?;
+                        causes.extend_from_slice(source);
+                        SelectedOwnedSctpEvent::RemoteError {
+                            error: *error,
+                            assoc_id: *assoc_id,
+                            causes,
+                        }
+                    }
+                    SctpEvent::ShutdownEvent { assoc_id } => {
+                        SelectedOwnedSctpEvent::ShutdownEvent {
+                            assoc_id: *assoc_id,
+                        }
+                    }
+                    SctpEvent::AdaptationEvent {
+                        adaptation_ind,
+                        assoc_id,
+                    } => SelectedOwnedSctpEvent::AdaptationEvent {
+                        adaptation_ind: *adaptation_ind,
+                        assoc_id: *assoc_id,
+                    },
+                    SctpEvent::PdapiEvent { assoc_id } => SelectedOwnedSctpEvent::PdapiEvent {
+                        assoc_id: *assoc_id,
+                    },
+                };
+                SelectedOwnedSctpPayload::Event(event)
+            }
+        };
+
+        let next_payload_or_cause = match &payload {
+            SelectedOwnedSctpPayload::Data { data, list: true } => data.len(),
+            SelectedOwnedSctpPayload::Event(SelectedOwnedSctpEvent::RemoteError {
+                causes, ..
+            }) => causes.len(),
+            _ => 0,
+        };
+        let next_event_info_flag = match &payload {
+            SelectedOwnedSctpPayload::Event(SelectedOwnedSctpEvent::SendFailed {
+                info, ..
+            }) => info.flags.len(),
+            _ => 0,
+        };
+        let next_ancillary = ancillary.len();
+        let next_ancillary_flag = ancillary.last().map_or(0, |info| info.flags.len());
+        let nil = dreamvm_term::execution_word_proof().nil();
+        let phase = if matches!(
+            payload,
+            SelectedOwnedSctpPayload::Event(SelectedOwnedSctpEvent::SendFailed { .. })
+        ) {
+            SelectedSocketSctpBuildPhase::EventInfoFlags
+        } else {
+            SelectedSocketSctpBuildPhase::PayloadOrCauses
+        };
+        Ok(Self {
+            from: *from,
+            ancillary,
+            payload,
+            socket: delivery.socket.clone(),
+            emit_passive: delivery.emit_passive,
+            phase,
+            next_payload_or_cause,
+            next_event_info_flag,
+            next_ancillary,
+            next_ancillary_flag,
+            payload_or_causes: nil,
+            event_info_flags: nil,
+            current_ancillary_flags: nil,
+            ancillary_list: nil,
+        })
+    }
+
+    fn local_roots() -> Result<Box<[usize]>, RegionSetTermBuildRejection> {
+        let mut roots = Vec::new();
+        roots
+            .try_reserve_exact(4)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        roots.extend(0..4);
+        Ok(roots.into_boxed_slice())
+    }
+
+    fn yielded(
+        plan: PreparedTermBuildPlan,
+        reductions: u32,
+    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        Ok(PreparedDeferredMessageBuild::new(
+            plan,
+            Self::local_roots()?,
+            reductions,
+            DeferredMessageBuildDisposition::Yielded,
+        ))
+    }
+
+    fn complete(
+        plan: PreparedTermBuildPlan,
+        reductions: u32,
+        message_count: usize,
+    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        Ok(PreparedDeferredMessageBuild::new(
+            plan,
+            Self::local_roots()?,
+            reductions,
+            DeferredMessageBuildDisposition::Complete { message_count },
+        ))
+    }
+
+    fn prepare_event_info_flags(
+        &self,
+    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        let SelectedOwnedSctpPayload::Event(SelectedOwnedSctpEvent::SendFailed { info, .. }) =
+            &self.payload
+        else {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        };
+        if self.next_event_info_flag > info.flags.len() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let count = self
+            .next_event_info_flag
+            .min(SOCKET_CHARLIST_CELLS_PER_SLICE);
+        let start = self.next_event_info_flag - count;
+        let mut flags = Vec::new();
+        flags
+            .try_reserve_exact(count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        flags.extend_from_slice(&info.flags[start..self.next_event_info_flag]);
+        let plan = PreparedTermBuildPlan::build(4, move |builder, roots| {
+            let mut list = builder.existing(
+                roots
+                    .get(1)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            for flag in flags.iter().rev().copied() {
+                let flag = selected_socket_atom(builder, flag.name())?;
+                list = builder.cons(flag, list)?;
+            }
+            builder.select_result(list)
+        })?;
+        Self::yielded(plan, count as u32)
+    }
+
+    fn prepare_payload_or_causes(
+        &self,
+    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        match &self.payload {
+            SelectedOwnedSctpPayload::Data { data, list: true } => {
+                if self.next_payload_or_cause > data.len() {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                let count = self
+                    .next_payload_or_cause
+                    .min(SOCKET_CHARLIST_CELLS_PER_SLICE);
+                let start = self.next_payload_or_cause - count;
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(count)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                bytes.extend_from_slice(&data[start..self.next_payload_or_cause]);
+                let plan = PreparedTermBuildPlan::build(4, move |builder, roots| {
+                    let mut list = builder.existing(
+                        roots
+                            .first()
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    for byte in bytes.iter().rev().copied() {
+                        let byte = builder.small(i64::from(byte))?;
+                        list = builder.cons(byte, list)?;
+                    }
+                    builder.select_result(list)
+                })?;
+                Self::yielded(plan, count as u32)
+            }
+            SelectedOwnedSctpPayload::Data { data, list: false } => {
+                let mut data_copy = Vec::new();
+                data_copy
+                    .try_reserve_exact(data.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                data_copy.extend_from_slice(data);
+                let plan = PreparedTermBuildPlan::build(4, move |builder, _roots| {
+                    let payload = builder.binary(OwnedBinaryBytes::from_vec(data_copy))?;
+                    builder.select_result(payload)
+                })?;
+                Self::yielded(plan, 0)
+            }
+            SelectedOwnedSctpPayload::Event(event) => self.prepare_event(event),
+        }
+    }
+
+    fn prepare_event(
+        &self,
+        event: &SelectedOwnedSctpEvent,
+    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        let (plan, reductions) = match event {
+            SelectedOwnedSctpEvent::AssocChange {
+                state,
+                error,
+                outbound_streams,
+                inbound_streams,
+                assoc_id,
+            } => {
+                let state = *state;
+                let error = *error;
+                let outbound_streams = *outbound_streams;
+                let inbound_streams = *inbound_streams;
+                let assoc_id = *assoc_id;
+                (
+                    PreparedTermBuildPlan::build(4, move |builder, _roots| {
+                        let tag = selected_socket_atom(builder, "sctp_assoc_change")?;
+                        let state = selected_socket_atom(builder, state.name())?;
+                        let error = builder.small(i64::from(error))?;
+                        let outbound_streams = builder.small(i64::from(outbound_streams))?;
+                        let inbound_streams = builder.small(i64::from(inbound_streams))?;
+                        let assoc_id = builder.small(i64::from(assoc_id))?;
+                        let event = builder.tuple(&[
+                            tag,
+                            state,
+                            error,
+                            outbound_streams,
+                            inbound_streams,
+                            assoc_id,
+                        ])?;
+                        builder.select_result(event)
+                    })?,
+                    0,
+                )
+            }
+            SelectedOwnedSctpEvent::PaddrChange {
+                addr,
+                state,
+                error,
+                assoc_id,
+            } => {
+                let addr = *addr;
+                let state = *state;
+                let error = *error;
+                let assoc_id = *assoc_id;
+                (
+                    PreparedTermBuildPlan::build(4, move |builder, _roots| {
+                        let tag = selected_socket_atom(builder, "sctp_paddr_change")?;
+                        let addr = if let Some(addr) = addr {
+                            let ip = selected_socket_ip(builder, addr.ip())?;
+                            let port = builder.small(i64::from(addr.port()))?;
+                            builder.tuple(&[ip, port])?
+                        } else {
+                            builder.nil()?
+                        };
+                        let state = selected_socket_atom(builder, state.name())?;
+                        let error = builder.small(i64::from(error))?;
+                        let assoc_id = builder.small(i64::from(assoc_id))?;
+                        let event = builder.tuple(&[tag, addr, state, error, assoc_id])?;
+                        builder.select_result(event)
+                    })?,
+                    0,
+                )
+            }
+            SelectedOwnedSctpEvent::SendFailed {
+                data_sent,
+                error,
+                info,
+                assoc_id,
+                data,
+            } => {
+                let data_sent = *data_sent;
+                let error = *error;
+                let info = SelectedSctpSndRcvInfoFields::from(info);
+                let assoc_id = *assoc_id;
+                let mut data_copy = Vec::new();
+                data_copy
+                    .try_reserve_exact(data.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                data_copy.extend_from_slice(data);
+                (
+                    PreparedTermBuildPlan::build(4, move |builder, roots| {
+                        let tag = selected_socket_atom(builder, "sctp_send_failed")?;
+                        let data_sent = selected_socket_atom(
+                            builder,
+                            if data_sent { "true" } else { "false" },
+                        )?;
+                        let error = builder.small(i64::from(error))?;
+                        let flags = builder.existing(
+                            roots
+                                .get(1)
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?;
+                        let info = selected_sctp_sndrcvinfo(builder, info, flags)?;
+                        let assoc_id = builder.small(i64::from(assoc_id))?;
+                        let data = builder.binary(OwnedBinaryBytes::from_vec(data_copy))?;
+                        let event =
+                            builder.tuple(&[tag, data_sent, error, info, assoc_id, data])?;
+                        builder.select_result(event)
+                    })?,
+                    0,
+                )
+            }
+            SelectedOwnedSctpEvent::RemoteError {
+                error,
+                assoc_id,
+                causes,
+            } => {
+                if self.next_payload_or_cause > causes.len() {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                let count = self
+                    .next_payload_or_cause
+                    .min(SOCKET_CHARLIST_CELLS_PER_SLICE);
+                let start = self.next_payload_or_cause - count;
+                let mut cause_slice = Vec::new();
+                cause_slice
+                    .try_reserve_exact(count)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                cause_slice.extend_from_slice(&causes[start..self.next_payload_or_cause]);
+                let error = *error;
+                let assoc_id = *assoc_id;
+                let complete = start == 0;
+                (
+                    PreparedTermBuildPlan::build(4, move |builder, roots| {
+                        let mut causes = builder.existing(
+                            roots
+                                .first()
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        )?;
+                        for cause in cause_slice.iter().rev().copied() {
+                            let cause = builder.small(i64::from(cause))?;
+                            causes = builder.cons(cause, causes)?;
+                        }
+                        if complete {
+                            let tag = selected_socket_atom(builder, "sctp_remote_error")?;
+                            let error = builder.small(i64::from(error))?;
+                            let assoc_id = builder.small(i64::from(assoc_id))?;
+                            causes = builder.tuple(&[tag, error, assoc_id, causes])?;
+                        }
+                        builder.select_result(causes)
+                    })?,
+                    count as u32,
+                )
+            }
+            SelectedOwnedSctpEvent::ShutdownEvent { assoc_id } => {
+                let assoc_id = *assoc_id;
+                (
+                    PreparedTermBuildPlan::build(4, move |builder, _roots| {
+                        let tag = selected_socket_atom(builder, "sctp_shutdown_event")?;
+                        let assoc_id = builder.small(i64::from(assoc_id))?;
+                        let event = builder.tuple(&[tag, assoc_id])?;
+                        builder.select_result(event)
+                    })?,
+                    0,
+                )
+            }
+            SelectedOwnedSctpEvent::AdaptationEvent {
+                adaptation_ind,
+                assoc_id,
+            } => {
+                let adaptation_ind = *adaptation_ind;
+                let assoc_id = *assoc_id;
+                (
+                    PreparedTermBuildPlan::build(4, move |builder, _roots| {
+                        let tag = selected_socket_atom(builder, "sctp_adaptation_event")?;
+                        let adaptation_ind = builder.small(i64::from(adaptation_ind))?;
+                        let assoc_id = builder.small(i64::from(assoc_id))?;
+                        let event = builder.tuple(&[tag, adaptation_ind, assoc_id])?;
+                        builder.select_result(event)
+                    })?,
+                    0,
+                )
+            }
+            SelectedOwnedSctpEvent::PdapiEvent { assoc_id } => {
+                let assoc_id = *assoc_id;
+                (
+                    PreparedTermBuildPlan::build(4, move |builder, _roots| {
+                        let tag = selected_socket_atom(builder, "sctp_pdapi_event")?;
+                        let state = selected_socket_atom(builder, "partial_delivery_aborted")?;
+                        let assoc_id = builder.small(i64::from(assoc_id))?;
+                        let event = builder.tuple(&[tag, state, assoc_id])?;
+                        builder.select_result(event)
+                    })?,
+                    0,
+                )
+            }
+        };
+        Self::yielded(plan, reductions)
+    }
+
+    fn prepare_current_ancillary_flags(
+        &self,
+    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        let index = self
+            .next_ancillary
+            .checked_sub(1)
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let info = self
+            .ancillary
+            .get(index)
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        if self.next_ancillary_flag > info.flags.len() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let count = self
+            .next_ancillary_flag
+            .min(SOCKET_CHARLIST_CELLS_PER_SLICE);
+        let start = self.next_ancillary_flag - count;
+        let complete = start == 0;
+        let fields = SelectedSctpSndRcvInfoFields::from(info);
+        let mut flags = Vec::new();
+        flags
+            .try_reserve_exact(count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        flags.extend_from_slice(&info.flags[start..self.next_ancillary_flag]);
+        let plan = PreparedTermBuildPlan::build(4, move |builder, roots| {
+            let mut value = builder.existing(
+                roots
+                    .get(2)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            for flag in flags.iter().rev().copied() {
+                let flag = selected_socket_atom(builder, flag.name())?;
+                value = builder.cons(flag, value)?;
+            }
+            if complete {
+                value = selected_sctp_sndrcvinfo(builder, fields, value)?;
+            }
+            builder.select_result(value)
+        })?;
+        Self::yielded(plan, count as u32)
+    }
+
+    fn prepare_ancillary_list(
+        &self,
+    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        if self.next_ancillary > self.ancillary.len() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        if self.next_ancillary > 1 {
+            let plan = PreparedTermBuildPlan::build(4, move |builder, roots| {
+                let info = builder.existing(
+                    roots
+                        .get(2)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let tail = builder.existing(
+                    roots
+                        .get(3)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let list = builder.cons(info, tail)?;
+                builder.select_result(list)
+            })?;
+            return Self::yielded(plan, 1);
+        }
+
+        let prepend_current = self.next_ancillary == 1;
+        let from = self.from;
+        let socket = self.socket.clone();
+        let emit_passive = self.emit_passive;
+        let error = matches!(
+            self.payload,
+            SelectedOwnedSctpPayload::Event(
+                SelectedOwnedSctpEvent::SendFailed { .. }
+                    | SelectedOwnedSctpEvent::RemoteError { .. }
+                    | SelectedOwnedSctpEvent::PdapiEvent { .. }
+            )
+        );
+        let plan = PreparedTermBuildPlan::build(4, move |builder, roots| {
+            let mut ancillary = builder.existing(
+                roots
+                    .get(3)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            if prepend_current {
+                let info = builder.existing(
+                    roots
+                        .get(2)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                ancillary = builder.cons(info, ancillary)?;
+            }
+            let payload = builder.existing(
+                roots
+                    .first()
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let tag = selected_socket_atom(builder, if error { "sctp_error" } else { "sctp" })?;
+            let socket = builder.resource(socket)?;
+            let address = selected_socket_ip(builder, from.ip())?;
+            let port = builder.small(i64::from(from.port()))?;
+            let body = builder.tuple(&[ancillary, payload])?;
+            let message = builder.tuple(&[tag, socket, address, port, body])?;
+            let messages = if emit_passive {
+                let passive_tag = selected_socket_atom(builder, "sctp_passive")?;
+                let passive = builder.tuple(&[passive_tag, socket])?;
+                builder.tuple(&[message, passive])?
+            } else {
+                builder.tuple(&[message])?
+            };
+            builder.select_result(messages)
+        })?;
+        Self::complete(
+            plan,
+            u32::from(prepend_current),
+            1 + usize::from(emit_passive),
+        )
+    }
+
+    fn prepare_slice(&self) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        match self.phase {
+            SelectedSocketSctpBuildPhase::PayloadOrCauses => self.prepare_payload_or_causes(),
+            SelectedSocketSctpBuildPhase::EventInfoFlags => self.prepare_event_info_flags(),
+            SelectedSocketSctpBuildPhase::CurrentAncillaryFlags => {
+                self.prepare_current_ancillary_flags()
+            }
+            SelectedSocketSctpBuildPhase::AncillaryList => self.prepare_ancillary_list(),
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl DeferredMessageBuilder for SelectedDeferredSocketSctpBuilder {
+    fn prepare_selected(
+        &self,
+    ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
+        self.prepare_slice()
+    }
+
+    fn selected_partial_root_mut(&mut self) -> Option<&mut ExecutionWord> {
+        Some(match self.phase {
+            SelectedSocketSctpBuildPhase::PayloadOrCauses => &mut self.payload_or_causes,
+            SelectedSocketSctpBuildPhase::EventInfoFlags => &mut self.event_info_flags,
+            SelectedSocketSctpBuildPhase::CurrentAncillaryFlags => {
+                &mut self.current_ancillary_flags
+            }
+            SelectedSocketSctpBuildPhase::AncillaryList => &mut self.ancillary_list,
+        })
+    }
+
+    fn commit_selected_yield(&mut self) {
+        match self.phase {
+            SelectedSocketSctpBuildPhase::EventInfoFlags => {
+                self.next_event_info_flag = self
+                    .next_event_info_flag
+                    .saturating_sub(SOCKET_CHARLIST_CELLS_PER_SLICE);
+                if self.next_event_info_flag == 0 {
+                    self.phase = SelectedSocketSctpBuildPhase::PayloadOrCauses;
+                }
+            }
+            SelectedSocketSctpBuildPhase::PayloadOrCauses => {
+                self.next_payload_or_cause = self
+                    .next_payload_or_cause
+                    .saturating_sub(SOCKET_CHARLIST_CELLS_PER_SLICE);
+                if self.next_payload_or_cause == 0 {
+                    self.phase = if self.next_ancillary == 0 {
+                        SelectedSocketSctpBuildPhase::AncillaryList
+                    } else {
+                        SelectedSocketSctpBuildPhase::CurrentAncillaryFlags
+                    };
+                }
+            }
+            SelectedSocketSctpBuildPhase::CurrentAncillaryFlags => {
+                self.next_ancillary_flag = self
+                    .next_ancillary_flag
+                    .saturating_sub(SOCKET_CHARLIST_CELLS_PER_SLICE);
+                if self.next_ancillary_flag == 0 {
+                    self.phase = SelectedSocketSctpBuildPhase::AncillaryList;
+                }
+            }
+            SelectedSocketSctpBuildPhase::AncillaryList => {
+                debug_assert!(self.next_ancillary > 1);
+                self.next_ancillary = self.next_ancillary.saturating_sub(1);
+                self.next_ancillary_flag = self.ancillary[self.next_ancillary - 1].flags.len();
+                self.current_ancillary_flags = dreamvm_term::execution_word_proof().nil();
+                self.phase = SelectedSocketSctpBuildPhase::CurrentAncillaryFlags;
+            }
+        }
+    }
+
+    fn execution_word_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut ExecutionWord> + '_> {
+        Box::new(
+            [
+                &mut self.payload_or_causes,
+                &mut self.event_info_flags,
+                &mut self.current_ancillary_flags,
+                &mut self.ancillary_list,
+            ]
+            .into_iter(),
+        )
+    }
+
+    fn term_root_count(&self) -> usize {
+        4
+    }
+}
+
 /// Selected bounded builder for one active framed BINARY-mode delivery.
 ///
 /// The first slice establishes the binary or nil tail, then builds at most one
@@ -2461,6 +3346,7 @@ impl DeferredMessageBuilder for SelectedDeferredSocketListBuilder {
 ///
 /// The `tcp`/`ssl`/`udp`/`*_closed`/`*_error` atoms are interned via the supplied
 /// closure so this module stays free of an atom-table dependency.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn message_term<F>(delivery: &PendingDelivery, mut atom: F) -> Term
 where
     F: FnMut(&str) -> Term,
@@ -2756,6 +3642,7 @@ where
 ///
 /// Each byte becomes a small-integer cons cell, matching OTP's `{mode, list}`
 /// delivery where the UDP driver builds a list of byte values.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn bytes_to_charlist(data: &[u8]) -> Term {
     data.iter().rev().fold(Term::nil(), |tail, &b| {
         Term::cons(Term::int(b as i64), tail)
@@ -2769,6 +3656,7 @@ fn bytes_to_charlist(data: &[u8]) -> Term {
 /// proper list, and any other header produces an improper byte-list prefix
 /// with the remaining binary as its tail. This is OTP's `inet_port_data` /
 /// `inet_port_binary_data` split in `inet_drv.c`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn port_data_payload(data: &[u8], list: bool, header: u32) -> Term {
     let header = header as usize;
     if list || header > data.len() {
@@ -2808,6 +3696,7 @@ fn sockaddr_ip_to_term(ip: std::net::IpAddr) -> Term {
 /// OTP: `packet_passive_message` (`inet_drv.c:4190`), emitted when an active:N
 /// socket reverts to passive. For UDP the message is `{udp_passive, Socket}`,
 /// matching `lib/kernel/src/gen_udp.erl` active-mode passive notification.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn passive_term<F>(delivery: &PendingDelivery, mut atom: F) -> Term
 where
     F: FnMut(&str) -> Term,
@@ -3439,6 +4328,7 @@ mod tests {
     /// byte-identical to the passive `recv` payload. OTP 29.0.5 differential:
     /// `{udp, S, {127,0,0,1}, P, <<"hi">>}` (binary) /
     /// `{udp, S, {127,0,0,1}, P, "hi"}` (list).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn udp_datagram_message_term_honours_mode() {
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -3565,6 +4455,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn classic_port_data_honours_list_binary_and_header_shapes() {
         let delivery = |list, header| {
@@ -3706,5 +4597,629 @@ mod tests {
             queued_before
         );
         assert_eq!(registry.drain_where(|_| true).len(), queued_before);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    mod selected_sctp_builder_tests {
+        use core::convert::Infallible;
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+        use dreamvm_error::{DeferredMessageBuildDisposition, PreparedDeferredMessageBuild};
+        use dreamvm_gc::{ProcessHeap, Rootset};
+        use dreamvm_term::{
+            ExecutionWord, RegionSetListItem, RegionSetListVisit, RegionSetTermRef,
+            SchedulerTermLease, TermBuildRootMap, TermDomainOwner, VmIdentityRuntimeOwner,
+            atom_registry,
+        };
+
+        use super::*;
+
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        enum TestTerm {
+            Atom(String),
+            Int(i64),
+            Nil,
+            Binary(Vec<u8>),
+            Resource,
+            Tuple(Vec<Self>),
+            List(Vec<Self>),
+        }
+
+        fn snapshot(term: RegionSetTermRef<'_>) -> TestTerm {
+            if term.is_nil() {
+                return TestTerm::Nil;
+            }
+            if let Some(value) = term.as_small() {
+                return TestTerm::Int(value);
+            }
+            if let Some(atom) = term.as_atom().expect("valid selected atom") {
+                return TestTerm::Atom(atom.as_str().to_owned());
+            }
+            if let Some(bytes) = term.as_binary_bytes().expect("valid selected binary") {
+                return TestTerm::Binary(bytes);
+            }
+            if term
+                .as_resource_ref()
+                .expect("valid selected resource")
+                .is_some()
+            {
+                return TestTerm::Resource;
+            }
+            if let Some(arity) = term.tuple_arity().expect("valid selected tuple") {
+                let mut fields = Vec::with_capacity(arity);
+                for index in 0..arity {
+                    fields.push(
+                        term.with_tuple_element(index, snapshot)
+                            .expect("valid tuple child")
+                            .expect("tuple has every indexed child"),
+                    );
+                }
+                return TestTerm::Tuple(fields);
+            }
+            if term
+                .with_cons(|_, _| ())
+                .expect("valid selected cons")
+                .is_some()
+            {
+                let mut elements = Vec::new();
+                let visit = term
+                    .visit_list(16_384, |item| {
+                        match item {
+                            RegionSetListItem::Element(element) => {
+                                elements.push(snapshot(element));
+                            }
+                            RegionSetListItem::ImproperTail(_) => {
+                                panic!("SCTP builders emit only proper lists");
+                            }
+                        }
+                        true
+                    })
+                    .expect("valid selected list");
+                assert!(matches!(visit, RegionSetListVisit::Proper { .. }));
+                return TestTerm::List(elements);
+            }
+            panic!("unexpected selected SCTP term family");
+        }
+
+        fn atom(name: &str) -> TestTerm {
+            TestTerm::Atom(name.to_owned())
+        }
+
+        const fn int(value: i64) -> TestTerm {
+            TestTerm::Int(value)
+        }
+
+        fn tuple(fields: impl IntoIterator<Item = TestTerm>) -> TestTerm {
+            TestTerm::Tuple(fields.into_iter().collect())
+        }
+
+        fn list(fields: impl IntoIterator<Item = TestTerm>) -> TestTerm {
+            let fields: Vec<_> = fields.into_iter().collect();
+            if fields.is_empty() {
+                TestTerm::Nil
+            } else {
+                TestTerm::List(fields)
+            }
+        }
+
+        fn ip(address: IpAddr) -> TestTerm {
+            match address {
+                IpAddr::V4(address) => {
+                    tuple(address.octets().into_iter().map(|byte| int(byte.into())))
+                }
+                IpAddr::V6(address) => tuple(
+                    address
+                        .segments()
+                        .into_iter()
+                        .map(|segment| int(segment.into())),
+                ),
+            }
+        }
+
+        fn expected_info(info: &SctpSndRcvInfo) -> TestTerm {
+            tuple([
+                atom("sctp_sndrcvinfo"),
+                int(info.stream.into()),
+                int(info.ssn.into()),
+                list(info.flags.iter().map(|flag| atom(flag.name()))),
+                int(info.ppid.into()),
+                int(info.context.into()),
+                int(info.timetolive.into()),
+                int(info.tsn.into()),
+                int(info.cumtsn.into()),
+                int(info.assoc_id.into()),
+            ])
+        }
+
+        fn expected_message(
+            from: SocketAddr,
+            error: bool,
+            ancillary: Vec<TestTerm>,
+            payload: TestTerm,
+        ) -> TestTerm {
+            tuple([
+                atom(if error { "sctp_error" } else { "sctp" }),
+                TestTerm::Resource,
+                ip(from.ip()),
+                int(from.port().into()),
+                tuple([list(ancillary), payload]),
+            ])
+        }
+
+        fn info(seed: u16, flags: Vec<SctpMsgFlag>) -> SctpSndRcvInfo {
+            SctpSndRcvInfo {
+                stream: seed,
+                ssn: seed + 1,
+                flags,
+                ppid: u32::from(seed) + 2,
+                context: u32::from(seed) + 3,
+                timetolive: u32::from(seed) + 4,
+                tsn: u32::from(seed) + 5,
+                cumtsn: u32::from(seed) + 6,
+                assoc_id: i32::from(seed) + 7,
+            }
+        }
+
+        fn delivery(
+            from: SocketAddr,
+            ancillary: Vec<SctpSndRcvInfo>,
+            payload: SctpPayload,
+            emit_passive: bool,
+        ) -> PendingDelivery {
+            PendingDelivery {
+                owner: standalone_pid(900),
+                socket: dummy_socket_ref(),
+                kind: SocketKind::Sctp,
+                message: SocketMessage::Sctp {
+                    from,
+                    ancillary,
+                    payload,
+                },
+                emit_passive,
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum TestDisposition {
+            Yielded,
+            Complete(usize),
+        }
+
+        struct BuiltStep {
+            word: ExecutionWord,
+            reductions: u32,
+            disposition: TestDisposition,
+        }
+
+        struct TestDomain {
+            _runtime: VmIdentityRuntimeOwner,
+            _owner: TermDomainOwner,
+            lease: SchedulerTermLease,
+            heap: ProcessHeap,
+        }
+
+        impl TestDomain {
+            fn new() -> Self {
+                let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+                let (owner, lease) = runtime.claim_term_domain_owner().expect("term domain");
+                let heap = ProcessHeap::new_in_term_domain(&lease).expect("selected process heap");
+                Self {
+                    _runtime: runtime,
+                    _owner: owner,
+                    lease,
+                    heap,
+                }
+            }
+
+            fn snapshot(&mut self, word: ExecutionWord) -> TestTerm {
+                self.heap.with_term_scope(|mut scope| {
+                    scope
+                        .with_term_ref(word, snapshot)
+                        .expect("owner-valid selected result")
+                })
+            }
+
+            fn build_step(
+                &mut self,
+                builder: &mut SelectedDeferredSocketSctpBuilder,
+                prepared: PreparedDeferredMessageBuild,
+            ) -> BuiltStep {
+                let (plan, local_roots, reductions, disposition) = prepared.into_parts();
+                assert_eq!(local_roots.as_ref(), [0, 1, 2, 3]);
+                assert_eq!(builder.term_root_count(), 4);
+                assert_eq!(builder.execution_word_roots_mut().count(), 4);
+                let root_map = TermBuildRootMap::from_complete_inventory_ordinals(4, local_roots)
+                    .expect("four exact SCTP roots");
+                let commit = self
+                    .heap
+                    .with_term_scope(|mut scope| {
+                        scope
+                            .prepare_term_build(
+                                &self.lease,
+                                plan,
+                                root_map,
+                                |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+                                |admission| {
+                                    let mut roots = Rootset::with_capacity(4);
+                                    for root in builder.execution_word_roots_mut() {
+                                        admission.admit(*root)?;
+                                        roots.push(root);
+                                    }
+                                    Ok::<_, dreamvm_term::RegionRootValidationRejection>(roots)
+                                },
+                            )
+                            .expect("SCTP plan prepares against its four roots")
+                            .build()
+                    })
+                    .expect("SCTP plan builds under the process owner");
+                let mut word = self.heap.with_term_scope(|scope| scope.nil());
+                commit.into_parts().0.publish_into(&mut word);
+                BuiltStep {
+                    word,
+                    reductions,
+                    disposition: match disposition {
+                        DeferredMessageBuildDisposition::Yielded => TestDisposition::Yielded,
+                        DeferredMessageBuildDisposition::Complete { message_count } => {
+                            TestDisposition::Complete(message_count)
+                        }
+                    },
+                }
+            }
+
+            fn commit_yield(&mut self, builder: &mut SelectedDeferredSocketSctpBuilder) -> u32 {
+                let prepared = builder.prepare_selected().expect("immutable SCTP prepare");
+                let step = self.build_step(builder, prepared);
+                assert_eq!(step.disposition, TestDisposition::Yielded);
+                *builder.selected_partial_root_mut().unwrap() = step.word;
+                builder.commit_selected_yield();
+                step.reductions
+            }
+
+            fn drive(
+                &mut self,
+                builder: &mut SelectedDeferredSocketSctpBuilder,
+            ) -> (Vec<TestTerm>, Vec<(u32, TestDisposition)>) {
+                let mut steps = Vec::new();
+                for _ in 0..16_384 {
+                    let prepared = builder.prepare_selected().expect("immutable SCTP prepare");
+                    let step = self.build_step(builder, prepared);
+                    steps.push((step.reductions, step.disposition));
+                    match step.disposition {
+                        TestDisposition::Yielded => {
+                            *builder.selected_partial_root_mut().unwrap() = step.word;
+                            builder.commit_selected_yield();
+                        }
+                        TestDisposition::Complete(message_count) => {
+                            let TestTerm::Tuple(messages) = self.snapshot(step.word) else {
+                                panic!("complete SCTP plan returns its exact message tuple");
+                            };
+                            assert_eq!(messages.len(), message_count);
+                            return (messages, steps);
+                        }
+                    }
+                }
+                panic!("SCTP builder exceeded its bounded phase schedule");
+            }
+        }
+
+        #[test]
+        fn selected_sctp_binary_and_long_list_data_preserve_outer_address_shapes() {
+            let ipv4 = SocketAddr::new(Ipv4Addr::new(127, 2, 3, 4).into(), 4242);
+            let binary = delivery(
+                ipv4,
+                Vec::new(),
+                SctpPayload::Data {
+                    data: b"binary-data".to_vec(),
+                    list: false,
+                },
+                false,
+            );
+            let mut builder = SelectedDeferredSocketSctpBuilder::try_from_delivery(&binary)
+                .expect("typed SCTP delivery");
+            let (messages, steps) = TestDomain::new().drive(&mut builder);
+            assert_eq!(
+                messages,
+                [expected_message(
+                    ipv4,
+                    false,
+                    Vec::new(),
+                    TestTerm::Binary(b"binary-data".to_vec()),
+                )]
+            );
+            assert_eq!(
+                steps,
+                [
+                    (0, TestDisposition::Yielded),
+                    (0, TestDisposition::Complete(1)),
+                ]
+            );
+
+            let ipv6 =
+                SocketAddr::new(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 3, 4, 5, 6).into(), 65000);
+            let bytes: Vec<u8> = (0..300).map(|index| index as u8).collect();
+            let listed = delivery(
+                ipv6,
+                Vec::new(),
+                SctpPayload::Data {
+                    data: bytes.clone(),
+                    list: true,
+                },
+                false,
+            );
+            let mut builder = SelectedDeferredSocketSctpBuilder::try_from_delivery(&listed)
+                .expect("typed SCTP delivery");
+            let (messages, steps) = TestDomain::new().drive(&mut builder);
+            assert_eq!(
+                messages,
+                [expected_message(
+                    ipv6,
+                    false,
+                    Vec::new(),
+                    list(bytes.into_iter().map(|byte| int(byte.into()))),
+                )]
+            );
+            assert_eq!(
+                steps,
+                [
+                    (256, TestDisposition::Yielded),
+                    (44, TestDisposition::Yielded),
+                    (0, TestDisposition::Complete(1)),
+                ]
+            );
+        }
+
+        #[test]
+        fn selected_sctp_ancillary_records_preserve_record_and_flag_order() {
+            let from = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9000);
+            let first = info(10, vec![SctpMsgFlag::Unordered, SctpMsgFlag::Abort]);
+            let second = info(30, vec![SctpMsgFlag::Eof, SctpMsgFlag::AddrOver]);
+            let pending = delivery(
+                from,
+                vec![first.clone(), second.clone()],
+                SctpPayload::Data {
+                    data: Vec::new(),
+                    list: false,
+                },
+                false,
+            );
+            let mut builder = SelectedDeferredSocketSctpBuilder::try_from_delivery(&pending)
+                .expect("typed SCTP delivery");
+            let (messages, _) = TestDomain::new().drive(&mut builder);
+            let expected_first = expected_info(&first);
+            let expected_second = expected_info(&second);
+            assert!(matches!(&expected_first, TestTerm::Tuple(fields) if fields.len() == 10));
+            assert!(matches!(&expected_second, TestTerm::Tuple(fields) if fields.len() == 10));
+            assert_eq!(
+                messages,
+                [expected_message(
+                    from,
+                    false,
+                    vec![expected_first, expected_second],
+                    TestTerm::Binary(Vec::new()),
+                )]
+            );
+        }
+
+        #[test]
+        fn selected_sctp_builds_every_event_and_only_error_events_use_error_tag() {
+            let from = SocketAddr::new(Ipv4Addr::new(10, 20, 30, 40).into(), 7777);
+            let changed =
+                SocketAddr::new(Ipv6Addr::new(0x2001, 0xdb8, 7, 6, 5, 4, 3, 2).into(), 8888);
+            let send_info = info(50, vec![SctpMsgFlag::AddrOver, SctpMsgFlag::Eof]);
+            let cases = vec![
+                (
+                    SctpEvent::AssocChange {
+                        state: SctpAssocState::Restart,
+                        error: 11,
+                        outbound_streams: 12,
+                        inbound_streams: 13,
+                        assoc_id: -14,
+                    },
+                    false,
+                    tuple([
+                        atom("sctp_assoc_change"),
+                        atom("restart"),
+                        int(11),
+                        int(12),
+                        int(13),
+                        int(-14),
+                    ]),
+                ),
+                (
+                    SctpEvent::PaddrChange {
+                        addr: Some(changed),
+                        state: SctpAddrState::Confirmed,
+                        error: -15,
+                        assoc_id: 16,
+                    },
+                    false,
+                    tuple([
+                        atom("sctp_paddr_change"),
+                        tuple([ip(changed.ip()), int(changed.port().into())]),
+                        atom("addr_confirmed"),
+                        int(-15),
+                        int(16),
+                    ]),
+                ),
+                (
+                    SctpEvent::PaddrChange {
+                        addr: None,
+                        state: SctpAddrState::Removed,
+                        error: 17,
+                        assoc_id: 18,
+                    },
+                    false,
+                    tuple([
+                        atom("sctp_paddr_change"),
+                        TestTerm::Nil,
+                        atom("addr_removed"),
+                        int(17),
+                        int(18),
+                    ]),
+                ),
+                (
+                    SctpEvent::SendFailed {
+                        data_sent: false,
+                        error: 19,
+                        info: send_info.clone(),
+                        assoc_id: -20,
+                        data: b"undelivered".to_vec(),
+                    },
+                    true,
+                    tuple([
+                        atom("sctp_send_failed"),
+                        atom("false"),
+                        int(19),
+                        expected_info(&send_info),
+                        int(-20),
+                        TestTerm::Binary(b"undelivered".to_vec()),
+                    ]),
+                ),
+                (
+                    SctpEvent::RemoteError {
+                        error: 21,
+                        assoc_id: 22,
+                        causes: vec![0, 23, 24],
+                    },
+                    true,
+                    tuple([
+                        atom("sctp_remote_error"),
+                        int(21),
+                        int(22),
+                        list([int(0), int(23), int(24)]),
+                    ]),
+                ),
+                (
+                    SctpEvent::ShutdownEvent { assoc_id: 25 },
+                    false,
+                    tuple([atom("sctp_shutdown_event"), int(25)]),
+                ),
+                (
+                    SctpEvent::AdaptationEvent {
+                        adaptation_ind: 26,
+                        assoc_id: -27,
+                    },
+                    false,
+                    tuple([atom("sctp_adaptation_event"), int(26), int(-27)]),
+                ),
+                (
+                    SctpEvent::PdapiEvent { assoc_id: 28 },
+                    true,
+                    tuple([
+                        atom("sctp_pdapi_event"),
+                        atom("partial_delivery_aborted"),
+                        int(28),
+                    ]),
+                ),
+            ];
+
+            for (event, error, expected) in cases {
+                let pending = delivery(from, Vec::new(), SctpPayload::Event(event), false);
+                let mut builder = SelectedDeferredSocketSctpBuilder::try_from_delivery(&pending)
+                    .expect("typed SCTP event");
+                let (messages, _) = TestDomain::new().drive(&mut builder);
+                assert_eq!(
+                    messages,
+                    [expected_message(from, error, Vec::new(), expected)]
+                );
+            }
+        }
+
+        #[test]
+        fn selected_sctp_prepare_is_repeatable_and_phase_roots_advance_exactly() {
+            let from = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 9999);
+            let bytes: Vec<u8> = (0..300).map(|index| index as u8).collect();
+            let pending = delivery(
+                from,
+                Vec::new(),
+                SctpPayload::Data {
+                    data: bytes,
+                    list: true,
+                },
+                false,
+            );
+            let mut builder = SelectedDeferredSocketSctpBuilder::try_from_delivery(&pending)
+                .expect("typed SCTP list");
+            assert_eq!(builder.term_root_count(), 4);
+            assert_eq!(builder.execution_word_roots_mut().count(), 4);
+            let first = builder.prepare_selected().expect("first immutable prepare");
+            let second = builder
+                .prepare_selected()
+                .expect("second immutable prepare");
+            let mut domain = TestDomain::new();
+            let first = domain.build_step(&mut builder, first);
+            let first_view = domain.snapshot(first.word);
+            let second = domain.build_step(&mut builder, second);
+            let second_view = domain.snapshot(second.word);
+            assert_eq!(first.reductions, 256);
+            assert_eq!(first.disposition, TestDisposition::Yielded);
+            assert_eq!(second.reductions, 256);
+            assert_eq!(second.disposition, TestDisposition::Yielded);
+            assert_eq!(first_view, second_view);
+            assert_eq!(builder.next_payload_or_cause, 300);
+            assert!(matches!(
+                builder.phase,
+                SelectedSocketSctpBuildPhase::PayloadOrCauses
+            ));
+
+            let event_info = info(70, vec![SctpMsgFlag::Unordered; 257]);
+            let ancillary_info = info(80, vec![SctpMsgFlag::Abort; 257]);
+            let pending = delivery(
+                from,
+                vec![ancillary_info],
+                SctpPayload::Event(SctpEvent::SendFailed {
+                    data_sent: true,
+                    error: 81,
+                    info: event_info,
+                    assoc_id: 82,
+                    data: b"x".to_vec(),
+                }),
+                true,
+            );
+            let mut builder = SelectedDeferredSocketSctpBuilder::try_from_delivery(&pending)
+                .expect("typed SCTP send failure");
+            let mut domain = TestDomain::new();
+            assert!(matches!(
+                builder.phase,
+                SelectedSocketSctpBuildPhase::EventInfoFlags
+            ));
+            assert_eq!(domain.commit_yield(&mut builder), 256);
+            assert!(matches!(
+                builder.phase,
+                SelectedSocketSctpBuildPhase::EventInfoFlags
+            ));
+            assert_eq!(domain.commit_yield(&mut builder), 1);
+            assert!(matches!(
+                builder.phase,
+                SelectedSocketSctpBuildPhase::PayloadOrCauses
+            ));
+            assert_eq!(domain.commit_yield(&mut builder), 0);
+            assert!(matches!(
+                builder.phase,
+                SelectedSocketSctpBuildPhase::CurrentAncillaryFlags
+            ));
+            assert_eq!(domain.commit_yield(&mut builder), 256);
+            assert!(matches!(
+                builder.phase,
+                SelectedSocketSctpBuildPhase::CurrentAncillaryFlags
+            ));
+            assert_eq!(domain.commit_yield(&mut builder), 1);
+            assert!(matches!(
+                builder.phase,
+                SelectedSocketSctpBuildPhase::AncillaryList
+            ));
+            let (messages, steps) = domain.drive(&mut builder);
+            assert_eq!(steps, [(1, TestDisposition::Complete(2))]);
+            assert_eq!(messages.len(), 2);
+            assert!(matches!(
+                &messages[0],
+                TestTerm::Tuple(fields)
+                    if matches!(&fields[0], TestTerm::Atom(tag) if tag == "sctp_error")
+            ));
+            assert_eq!(
+                messages[1],
+                tuple([atom("sctp_passive"), TestTerm::Resource])
+            );
+        }
     }
 }
