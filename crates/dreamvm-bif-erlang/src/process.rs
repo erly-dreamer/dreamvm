@@ -9452,6 +9452,7 @@ fn trap_on_sibling_suspend_ack(
 /// the home of any target pid, so the request uses
 /// [`ResidentOps::route_sibling_timer_access`] and its by-home control router
 /// rather than the by-target-pid routing path.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn trap_on_sibling_timer_ack(
     caller: &Pid,
     table: &mut dreamvm_process::ResidentOps<'_>,

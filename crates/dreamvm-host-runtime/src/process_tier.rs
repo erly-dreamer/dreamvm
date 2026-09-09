@@ -454,6 +454,7 @@ pub(crate) fn fresh_process_ref(
         .expect("fresh process monitor ref uses valid words")
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn timer_dest_to_term(
     identity_domain: &dreamvm_term::VmIdentityDomain,
     live_node: &NodeName,
@@ -468,6 +469,30 @@ pub(crate) fn timer_dest_to_term(
         }
         Dest::Name(name) => Ok(Term::atom(name)),
         Dest::NameOnNode(name, node) if &node == live_node => Ok(Term::atom(name)),
+        Dest::NameOnNode(..) => Err(ProcessEffectError::RemoteUnsupported),
+        Dest::Global(_) | Dest::Via(..) => Err(ProcessEffectError::UnroutableDestination),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn timer_dest_to_selected(
+    identity_domain: &dreamvm_term::VmIdentityDomain,
+    live_node: &NodeName,
+    dest: impl IntoDest,
+) -> Result<dreamvm_node_substrate::SelectedNativeTimerDestination, ProcessEffectError> {
+    use dreamvm_node_substrate::SelectedNativeTimerDestination;
+
+    match dest.into_dest() {
+        Dest::Pid(pid) => {
+            if pid.local_parts(identity_domain).is_none() {
+                return Err(ProcessEffectError::RemoteUnsupported);
+            }
+            Ok(SelectedNativeTimerDestination::Pid(pid))
+        }
+        Dest::Name(name) => Ok(SelectedNativeTimerDestination::Name(name)),
+        Dest::NameOnNode(name, node) if &node == live_node => {
+            Ok(SelectedNativeTimerDestination::Name(name))
+        }
         Dest::NameOnNode(..) => Err(ProcessEffectError::RemoteUnsupported),
         Dest::Global(_) | Dest::Via(..) => Err(ProcessEffectError::UnroutableDestination),
     }
@@ -493,13 +518,25 @@ pub(crate) fn duration_to_relative_ms(duration: Duration) -> u64 {
 /// the reference; every earlier drop queues cancellation instead.
 struct TimerArmCancellationGuard {
     host_op_tx: RuntimeHostEffects,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    subject: DreamPid,
     reference: Option<DreamRef>,
 }
 
 impl TimerArmCancellationGuard {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn new(host_op_tx: RuntimeHostEffects, reference: DreamRef) -> Self {
         Self {
             host_op_tx,
+            reference: Some(reference),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn new(host_op_tx: RuntimeHostEffects, subject: DreamPid, reference: DreamRef) -> Self {
+        Self {
+            host_op_tx,
+            subject,
             reference: Some(reference),
         }
     }
@@ -514,10 +551,18 @@ impl Drop for TimerArmCancellationGuard {
         let Some(reference) = self.reference.take() else {
             return;
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _ = self.host_op_tx.send(HostOp::CancelNativeTimer {
             ref_: reference,
             ack: None,
         });
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _ = self.host_op_tx.send_selected_native_timer_access(
+            self.subject.clone(),
+            reference,
+            true,
+            None,
+        );
     }
 }
 
@@ -1449,12 +1494,27 @@ impl AsyncCtx {
     ///
     /// Dropping this future before it returns does not arm the timer. The poll
     /// that returns the reference queues its commit before completing.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn start_timer(
         &mut self,
         dest: impl IntoDest,
         delay: Duration,
         msg: impl Encode,
     ) -> Result<DreamRef, ProcessEffectError> {
+        self.arm_timer(dest, delay, msg, true).await
+    }
+
+    /// Arm a selected one-shot timer from a scheduler-prepared message source.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub async fn start_timer<T>(
+        &mut self,
+        dest: impl IntoDest,
+        delay: Duration,
+        msg: T,
+    ) -> Result<DreamRef, ProcessEffectError>
+    where
+        T: Encode + Send + 'static,
+    {
         self.arm_timer(dest, delay, msg, true).await
     }
 
@@ -1475,6 +1535,7 @@ impl AsyncCtx {
     ///
     /// Dropping this future before it returns does not arm the timer. The poll
     /// that returns the reference queues its commit before completing.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn send_after(
         &mut self,
         dest: impl IntoDest,
@@ -1484,6 +1545,21 @@ impl AsyncCtx {
         self.arm_timer(dest, delay, msg, false).await
     }
 
+    /// Arm a selected one-shot timer which delivers the bare message.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub async fn send_after<T>(
+        &mut self,
+        dest: impl IntoDest,
+        delay: Duration,
+        msg: T,
+    ) -> Result<DreamRef, ProcessEffectError>
+    where
+        T: Encode + Send + 'static,
+    {
+        self.arm_timer(dest, delay, msg, false).await
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     async fn arm_timer(
         &mut self,
         dest: impl IntoDest,
@@ -1517,6 +1593,55 @@ impl AsyncCtx {
                     .send(HostOp::CommitNativeTimer {
                         ref_: reference.clone(),
                     })
+                    .map_err(|_| ProcessEffectError::VmStopped)?;
+                cancellation_guard.disarm();
+                Ok(reference)
+            }
+            other => unreachable!("arm timer returned {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    async fn arm_timer<T>(
+        &mut self,
+        dest: impl IntoDest,
+        delay: Duration,
+        msg: T,
+        wrapped: bool,
+    ) -> Result<DreamRef, ProcessEffectError>
+    where
+        T: Encode + Send + 'static,
+    {
+        let destination = timer_dest_to_selected(
+            self.host_op_tx.identity_domain(),
+            &self.host_op_tx.live_node(),
+            dest,
+        )?;
+        let reference = fresh_process_ref(self.host_op_tx.identity_domain());
+        let (ack, rx) = ProcessEffectAck::channel();
+        let source = SelectedHostSendSource::from_typed(msg);
+        if let Err(source) = self.host_op_tx.send_selected_native_timer_source(
+            self.pid.clone(),
+            reference.clone(),
+            destination,
+            duration_to_relative_ms(delay),
+            source,
+            wrapped,
+            true,
+            Some(ack),
+        ) {
+            crate::retire_selected_host_send_source(source);
+            return Err(ProcessEffectError::VmStopped);
+        }
+        let mut cancellation_guard = TimerArmCancellationGuard::new(
+            self.host_op_tx.clone(),
+            self.pid.clone(),
+            reference.clone(),
+        );
+        match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
+            ProcessEffectOutcome::Done => {
+                self.host_op_tx
+                    .send_selected_native_timer_commit(self.pid.clone(), reference.clone())
                     .map_err(|_| ProcessEffectError::VmStopped)?;
                 cancellation_guard.disarm();
                 Ok(reference)
@@ -1564,6 +1689,7 @@ impl AsyncCtx {
         self.access_timer(timer, false).await
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     async fn access_timer(
         &mut self,
         timer: &DreamRef,
@@ -1583,6 +1709,24 @@ impl AsyncCtx {
         };
         self.host_op_tx
             .send(op)
+            .map_err(|_| ProcessEffectError::VmStopped)?;
+        match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
+            ProcessEffectOutcome::TimerAccess(remaining) => {
+                Ok(remaining.map(Duration::from_millis))
+            }
+            other => unreachable!("timer access returned {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    async fn access_timer(
+        &mut self,
+        timer: &DreamRef,
+        cancel: bool,
+    ) -> Result<Option<Duration>, ProcessEffectError> {
+        let (ack, rx) = ProcessEffectAck::channel();
+        self.host_op_tx
+            .send_selected_native_timer_access(self.pid.clone(), timer.clone(), cancel, Some(ack))
             .map_err(|_| ProcessEffectError::VmStopped)?;
         match rx.await.map_err(|_| ProcessEffectError::VmStopped)?? {
             ProcessEffectOutcome::TimerAccess(remaining) => {
@@ -2243,12 +2387,27 @@ impl ThreadCtx {
     /// `global` or `via` destination. Returns
     /// [`ProcessEffectError::VmStopped`] if the VM stops before the timer can
     /// be armed or the arm acknowledged.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn start_timer(
         &mut self,
         dest: impl IntoDest,
         delay: Duration,
         msg: impl Encode,
     ) -> Result<DreamRef, ProcessEffectError> {
+        self.arm_timer(dest, delay, msg, true)
+    }
+
+    /// Arm a selected one-shot timer from a scheduler-prepared message source.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn start_timer<T>(
+        &mut self,
+        dest: impl IntoDest,
+        delay: Duration,
+        msg: T,
+    ) -> Result<DreamRef, ProcessEffectError>
+    where
+        T: Encode + Send + 'static,
+    {
         self.arm_timer(dest, delay, msg, true)
     }
 
@@ -2264,6 +2423,7 @@ impl ThreadCtx {
     /// [`ProcessEffectError::UnroutableDestination`] for `global` or `via`, and
     /// [`ProcessEffectError::VmStopped`] if the VM stops before the timer is
     /// armed and acknowledged.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn send_after(
         &mut self,
         dest: impl IntoDest,
@@ -2273,6 +2433,21 @@ impl ThreadCtx {
         self.arm_timer(dest, delay, msg, false)
     }
 
+    /// Arm a selected one-shot timer which delivers the bare message.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn send_after<T>(
+        &mut self,
+        dest: impl IntoDest,
+        delay: Duration,
+        msg: T,
+    ) -> Result<DreamRef, ProcessEffectError>
+    where
+        T: Encode + Send + 'static,
+    {
+        self.arm_timer(dest, delay, msg, false)
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn arm_timer(
         &mut self,
         dest: impl IntoDest,
@@ -2307,6 +2482,47 @@ impl ThreadCtx {
         }
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn arm_timer<T>(
+        &mut self,
+        dest: impl IntoDest,
+        delay: Duration,
+        msg: T,
+        wrapped: bool,
+    ) -> Result<DreamRef, ProcessEffectError>
+    where
+        T: Encode + Send + 'static,
+    {
+        let destination = timer_dest_to_selected(
+            self.host_op_tx.identity_domain(),
+            &self.host_op_tx.live_node(),
+            dest,
+        )?;
+        let reference = fresh_process_ref(self.host_op_tx.identity_domain());
+        let (ack, rx) = ProcessEffectAck::channel();
+        let source = SelectedHostSendSource::from_typed(msg);
+        if let Err(source) = self.host_op_tx.send_selected_native_timer_source(
+            self.pid.clone(),
+            reference.clone(),
+            destination,
+            duration_to_relative_ms(delay),
+            source,
+            wrapped,
+            false,
+            Some(ack),
+        ) {
+            crate::retire_selected_host_send_source(source);
+            return Err(ProcessEffectError::VmStopped);
+        }
+        match rx
+            .blocking_recv()
+            .map_err(|_| ProcessEffectError::VmStopped)??
+        {
+            ProcessEffectOutcome::Done => Ok(reference),
+            other => unreachable!("arm timer returned {other:?}"),
+        }
+    }
+
     /// Cancel a timer and return how long it had left.
     ///
     /// # Errors
@@ -2332,6 +2548,7 @@ impl ThreadCtx {
         self.access_timer(timer, false)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn access_timer(
         &mut self,
         timer: &DreamRef,
@@ -2351,6 +2568,27 @@ impl ThreadCtx {
         };
         self.host_op_tx
             .send(op)
+            .map_err(|_| ProcessEffectError::VmStopped)?;
+        match rx
+            .blocking_recv()
+            .map_err(|_| ProcessEffectError::VmStopped)??
+        {
+            ProcessEffectOutcome::TimerAccess(remaining) => {
+                Ok(remaining.map(Duration::from_millis))
+            }
+            other => unreachable!("timer access returned {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn access_timer(
+        &mut self,
+        timer: &DreamRef,
+        cancel: bool,
+    ) -> Result<Option<Duration>, ProcessEffectError> {
+        let (ack, rx) = ProcessEffectAck::channel();
+        self.host_op_tx
+            .send_selected_native_timer_access(self.pid.clone(), timer.clone(), cancel, Some(ack))
             .map_err(|_| ProcessEffectError::VmStopped)?;
         match rx
             .blocking_recv()

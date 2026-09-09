@@ -138,14 +138,20 @@ fn selected_dead_monitor_publishes_qualified_noproc_down() {
 #[test]
 fn selected_exit_policy_preserves_owned_reasons_and_retirement() {
     let exit_policy = include_str!("../src/run_loop/exit_policy.rs");
-    let close = rust_item(exit_policy, "pub(super) fn close_owned_ports_with_reason(");
+    let selected = exit_policy
+        .rfind("pub(super) fn close_owned_ports_with_reason(")
+        .map(|start| &exit_policy[start..])
+        .expect("selected owner-close terminal");
+    let close = rust_item(selected, "pub(super) fn close_owned_ports_with_reason(");
     for required in [
-        "close_ports_for_owner_owned_reason",
+        "prepare_close_ports_for_owner",
+        "commit_contained(reason)",
+        "committed.into_parts()",
         "closed.into_parts()",
         "unregister_port(&port)",
         "catch_unwind",
         "drop(port_data)",
-        "retire_panic_contained(incident)",
+        "resume_unwind(incident)",
     ] {
         assert!(
             close.contains(required),

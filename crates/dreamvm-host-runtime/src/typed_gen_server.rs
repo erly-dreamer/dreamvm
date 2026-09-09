@@ -299,6 +299,20 @@ impl<'a> ServiceContext<'a> {
         self.arm_timer(destination, delay, message, true)
     }
 
+    /// Queue a selected one-shot timer from a scheduler-prepared source.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn start_timer<T>(
+        &mut self,
+        destination: impl IntoDest,
+        delay: Duration,
+        message: T,
+    ) -> Result<DreamRef, ProcessEffectError>
+    where
+        T: Encode + Send + 'static,
+    {
+        self.arm_timer(destination, delay, message, true)
+    }
+
     /// Queue a one-shot timer that sends the bare typed message.
     ///
     /// # Errors
@@ -318,6 +332,20 @@ impl<'a> ServiceContext<'a> {
         self.arm_timer(destination, delay, message, false)
     }
 
+    /// Queue a selected one-shot timer which delivers the bare message.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn send_after<T>(
+        &mut self,
+        destination: impl IntoDest,
+        delay: Duration,
+        message: T,
+    ) -> Result<DreamRef, ProcessEffectError>
+    where
+        T: Encode + Send + 'static,
+    {
+        self.arm_timer(destination, delay, message, false)
+    }
+
     /// Queue cancellation of a timer.
     ///
     /// Cancellation is idempotent and enqueue-only. It does not wait for the
@@ -328,12 +356,18 @@ impl<'a> ServiceContext<'a> {
     /// Returns [`ProcessEffectError::VmStopped`] after the VM closes its
     /// effect lane.
     pub fn cancel_timer(&mut self, timer: &DreamRef) -> Result<(), ProcessEffectError> {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.host_op_tx
             .send(HostOp::CancelNativeTimer {
                 ref_: timer.clone(),
                 ack: None,
             })
-            .map_err(|_| ProcessEffectError::VmStopped)
+            .map_err(|_| ProcessEffectError::VmStopped)?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.host_op_tx
+            .send_selected_native_timer_access(self.service_pid.clone(), timer.clone(), true, None)
+            .map_err(|_| ProcessEffectError::VmStopped)?;
+        Ok(())
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -361,6 +395,42 @@ impl<'a> ServiceContext<'a> {
                 ack: None,
             })
             .map_err(|_| ProcessEffectError::VmStopped)?;
+        Ok(reference)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn arm_timer<T>(
+        &mut self,
+        destination: impl IntoDest,
+        delay: Duration,
+        message: T,
+        wrapped: bool,
+    ) -> Result<DreamRef, ProcessEffectError>
+    where
+        T: Encode + Send + 'static,
+    {
+        let destination = crate::process_tier::timer_dest_to_selected(
+            self.host_op_tx.identity_domain(),
+            &self.host_op_tx.live_node(),
+            destination,
+        )?;
+        let reference = crate::process_tier::fresh_process_ref(self.host_op_tx.identity_domain());
+        let source = SelectedHostSendSource::from_typed(message);
+        self.host_op_tx
+            .send_selected_native_timer_source(
+                self.service_pid.clone(),
+                reference.clone(),
+                destination,
+                crate::process_tier::duration_to_relative_ms(delay),
+                source,
+                wrapped,
+                false,
+                None,
+            )
+            .map_err(|source| {
+                crate::retire_selected_host_send_source(source);
+                ProcessEffectError::VmStopped
+            })?;
         Ok(reference)
     }
 }

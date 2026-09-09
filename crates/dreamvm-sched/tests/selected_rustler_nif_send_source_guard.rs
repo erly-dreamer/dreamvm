@@ -38,11 +38,14 @@ fn selected_rustler_send_never_materializes_a_raw_term_source() {
     assert!(!send.contains("CallTerm::Selected(document) => send.nif_send("));
 
     let beam = include_str!("../src/beam.rs");
-    let selected = rust_item(beam, "fn nif_send_selected(");
+    let selected = rust_item(beam, "fn nif_send_selected(\n        &mut self,");
     for required in [
         "Arc<dreamvm_bif_traits::NifCallTermDocument>",
         "SelectedEncodeSource::from_owned(msg)",
-        "SubstrateQuery::RustlerNifSend",
+        "prepare_resident_delivery_route(target)",
+        "build_off_vm_owned_plan_recoverable",
+        "prepare_user_message_recover",
+        "commit_prepared_resident_signal_delivery",
     ] {
         assert!(
             selected.contains(required),
@@ -55,6 +58,33 @@ fn selected_rustler_send_never_materializes_a_raw_term_source() {
             "selected NIF send rebuilt a raw term: {forbidden}"
         );
     }
+    let route = selected
+        .find("prepare_resident_delivery_route(target)")
+        .expect("callback send route admission");
+    let source = selected
+        .find("SelectedEncodeSource::from_owned(msg)")
+        .expect("callback selected source");
+    let seal = selected.find(".seal()").expect("callback source sealing");
+    let build = selected
+        .find("build_off_vm_owned_plan_recoverable")
+        .expect("callback resident build");
+    let prepare = selected
+        .find("prepare_user_message_recover(staged)")
+        .expect("callback resident message preparation");
+    let commit = selected
+        .find("commit_prepared_resident_signal_delivery(owner, delivery)")
+        .expect("callback resident message commit");
+    assert!(route < source && source < seal && seal < build);
+    assert!(build < prepare && prepare < commit);
+
+    let incident = rust_item(selected, "Err(incident) =>");
+    let contain = incident
+        .find("retire_panic_contained(incident)")
+        .expect("postcommit wake incident remains contained");
+    let accepted = incident
+        .find("\n                true\n")
+        .expect("postcommit wake incident remains an accepted delivery");
+    assert!(contain < accepted);
 }
 
 #[test]

@@ -3,13 +3,17 @@
 const INTERP_MANIFEST: &str = include_str!("../../dreamvm-interp/Cargo.toml");
 const INTERP_SOURCE: &str = include_str!("../../dreamvm-interp/src/lib.rs");
 const SCHED_KERNEL_SOURCE: &str = include_str!("../src/process_kernel.rs");
+const BEAM_SOURCE: &str = include_str!("../src/beam.rs");
 const RUN_LOOP_SOURCE: &str = include_str!("../src/run_loop/mod.rs");
 const RUN_LOOP_DRAIN_SOURCE: &str = include_str!("../src/run_loop/drain.rs");
+const RUN_LOOP_HELPERS_SOURCE: &str = include_str!("../src/run_loop/helpers.rs");
 const EXIT_POLICY_SOURCE: &str = include_str!("../src/run_loop/exit_policy.rs");
 const PROCESS_INBOX_SOURCE: &str = include_str!("../../dreamvm-process/src/inbox.rs");
 const PROCESS_SOURCE: &str = include_str!("../../dreamvm-process/src/process.rs");
 const PROCESS_OPS_SOURCE: &str = include_str!("../../dreamvm-process/src/resident_ops.rs");
 const PROCESS_TABLE_SOURCE: &str = include_str!("../../dreamvm-process/src/table.rs");
+const PORT_TABLE_SOURCE: &str = include_str!("../../dreamvm-port/src/table.rs");
+const CROSS_SCHED_SOURCE: &str = include_str!("../../dreamvm-resources/src/cross_sched.rs");
 
 fn declaration_body<'a>(source: &'a str, declaration: &str) -> &'a str {
     let start = source.find(declaration).expect("declaration exists");
@@ -46,6 +50,25 @@ fn selected_scheduler_hides_the_legacy_port_message_builder() {
     assert!(
         RUN_LOOP_DRAIN_SOURCE[..port_message]
             .ends_with("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    ")
+    );
+}
+
+#[test]
+fn selected_scheduler_hides_legacy_port_exit_and_down_term_builders() {
+    let port_exit = RUN_LOOP_DRAIN_SOURCE
+        .find("pub(crate) fn deliver_port_exit_signal")
+        .expect("default natural port-exit terminal");
+    assert!(
+        RUN_LOOP_DRAIN_SOURCE[..port_exit]
+            .ends_with("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    ")
+    );
+
+    let monitor_down = RUN_LOOP_HELPERS_SOURCE
+        .find("pub(super) fn build_port_monitor_down_msg")
+        .expect("default port-monitor DOWN builder");
+    assert!(
+        RUN_LOOP_HELPERS_SOURCE[..monitor_down]
+            .ends_with("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n")
     );
 }
 
@@ -134,6 +157,44 @@ fn selected_port_trap_installs_only_an_already_armed_continuation() {
         .expect("infallible port continuation finish");
     assert!(install < finish);
     assert!(!run[finish..].starts_with(".is_err()"));
+}
+
+#[test]
+fn selected_bang_close_commits_only_after_its_terminal_is_private() {
+    let settlement = declaration_body(
+        SCHED_KERNEL_SOURCE,
+        "pub(crate) fn settle_running_direct_port_call",
+    );
+    let start = settlement
+        .find("operation: dreamvm_port::ResidentPortBang::Close { connected }")
+        .expect("selected bang-close arm");
+    let end = settlement[start..]
+        .find("dreamvm_port::ResidentPortBang::Connect")
+        .map(|offset| start + offset)
+        .expect("selected bang-close arm end");
+    let close = &settlement[start..end];
+
+    assert!(close.contains("decode_running_selected_port_send"));
+    assert!(close.contains("prepare_port_bang_close(&port, &connected)"));
+    assert!(
+        close.find("finish_direct_port_return_word").unwrap()
+            < close.find("prepared.commit(handle, &normal)").unwrap()
+    );
+    for retirement in [
+        "closed.into_parts()",
+        "catch_unwind",
+        "drop(port_data)",
+        "drop(normal)",
+        "drop(source)",
+        "PostpublicationIncident",
+    ] {
+        assert!(
+            close.contains(retirement),
+            "selected bang close lost {retirement}"
+        );
+    }
+    assert!(!close.replace("OwnedTerm::", "").contains("Term::"));
+    assert!(!close.contains("OffHeapTerm"));
 }
 
 #[test]
@@ -241,6 +302,44 @@ fn selected_scheduler_commits_guarded_port_sources_only_after_publication() {
     assert!(downs.contains("take_selected_port_monitor_origin"));
     assert!(downs.contains("down.retire()"));
     assert!(downs.contains("retire_panic_contained"));
+    assert!(downs.contains("resident_is_alive_observed"));
+    assert!(downs.contains("CrossSchedSignal::PortMonitorDown"));
+    assert!(
+        downs.find("try_route_cross_sched(signal)").unwrap()
+            < downs.find(".commit_front()").unwrap()
+    );
+
+    let routed = declaration_body(
+        RUN_LOOP_DRAIN_SOURCE,
+        "fn apply_selected_cross_sched_delivery",
+    );
+    let routed_start = routed
+        .find("CrossSchedSignal::PortMonitorDown")
+        .expect("selected routed port DOWN consumer");
+    let routed_end = routed[routed_start..]
+        .find("CrossSchedSignal::Exit")
+        .map(|offset| routed_start + offset)
+        .expect("selected routed port DOWN arm end");
+    let routed = &routed[routed_start..routed_end];
+    assert!(routed.contains("reason,"));
+    assert!(!routed.contains("reason: reason.clone()"));
+    assert_eq!(
+        routed
+            .matches("restore_routed_port_monitor_down(down)")
+            .count(),
+        2
+    );
+    assert!(routed.contains("publish_selected_message_owned_build_plan"));
+    assert!(routed.contains("take_selected_port_monitor_origin"));
+    assert!(routed.contains("down.retire()"));
+
+    let carrier_drop = declaration_body(
+        CROSS_SCHED_SOURCE,
+        "impl Drop for CrossSchedPortMonitorDown",
+    );
+    assert!(carrier_drop.contains("self.reason.take()"));
+    assert!(carrier_drop.contains("catch_unwind"));
+    assert!(carrier_drop.contains("std::mem::forget(incident)"));
 
     let drain = declaration_body(
         RUN_LOOP_DRAIN_SOURCE,
@@ -281,18 +380,153 @@ fn selected_active_slot_retires_every_closed_port_owner() {
         "fn close_owned_ports_with_reason(",
     );
     for required in [
-        "close_ports_for_owner_owned_reason",
+        "prepare_close_ports_for_owner",
+        ".commit_contained(reason)",
+        "committed.into_parts()",
         "closed.into_parts()",
         "unregister_port(&port)",
         "catch_unwind",
         "drop(port_data)",
-        "retire_panic_contained(incident)",
+        "resume_unwind(incident)",
     ] {
         assert!(
             close.contains(required),
             "active-slot close lost selected retirement law: {required}"
         );
     }
+}
+
+#[test]
+fn selected_owner_close_prepares_every_fallible_cohort_before_mutation() {
+    let prepare = declaration_body(PORT_TABLE_SOURCE, "pub fn prepare_close_ports_for_owner(");
+    assert_eq!(
+        prepare.matches("try_reserve_exact").count(),
+        4,
+        "OS, RAM-file, tracer, and displaced-result cohorts reserve separately"
+    );
+    assert!(prepare.contains("reserve_selected_monitor_downs(down_count)?"));
+    assert!(prepare.contains("Ok(PreparedPortOwnerClose"));
+    assert!(!prepare.contains(".remove("));
+
+    let commit = declaration_body(PORT_TABLE_SOURCE, "impl PreparedPortOwnerClose<'_>");
+    let commit: String = commit.split_whitespace().collect();
+    for required in [
+        "self.table.ports.remove(&key)",
+        "self.table.ram_files.remove(&key)",
+        "self.table.ip_tracers.remove(&key)",
+        "self.table.drain_monitors_to_downs",
+        "port.close_on_admitting_runtime()",
+        "self.closed.push(SelectedClosedPort",
+    ] {
+        assert!(
+            commit.contains(required),
+            "prepared owner close lost capacity-complete commit step: {required}"
+        );
+    }
+}
+
+#[test]
+fn selected_process_close_reparks_before_physical_resident_removal() {
+    for declaration in [
+        "pub(super) fn finish_prepared_selected_process_immediately(",
+        "fn finish_contained_prepared_selected_process_immediately(",
+    ] {
+        let finish = declaration_body(EXIT_POLICY_SOURCE, declaration);
+        let port_prepare = finish
+            .find("self.close_owned_ports_with_reason")
+            .expect("selected process close prepares port retirement");
+        let physical_close = finish
+            .find("finish_prepared_selected_resident_terminal(prepared)")
+            .or_else(|| {
+                finish.find("finish_contained_prepared_selected_resident_terminal(prepared)")
+            })
+            .expect("selected process close retains one physical terminal");
+        assert!(port_prepare < physical_close);
+        for required in [
+            "Ok(Err(_))",
+            "park_prepared_selected_owner_exit_retry",
+            "self.schedule_timer_wake(delay)",
+            "return None",
+        ] {
+            assert!(
+                finish.contains(required),
+                "selected process close lost retry law: {required}"
+            );
+        }
+    }
+
+    let park = declaration_body(
+        SCHED_KERNEL_SOURCE,
+        "pub(crate) fn park_prepared_selected_owner_exit_retry(",
+    );
+    assert!(park.find("prepared.take_retry()").unwrap() < park.find("lease_pid(&pid)").unwrap());
+    assert!(
+        park.find("PendingSelectedResidentTerminal::PreparedContainment")
+            .unwrap()
+            < park.find("lease.commit_pending(retry)").unwrap()
+    );
+}
+
+#[test]
+fn selected_halt_uses_the_no_cohort_shutdown_close_before_removal() {
+    let shutdown = declaration_body(RUN_LOOP_SOURCE, "fn shutdown_close_owned_ports(");
+    for required in [
+        "shutdown_close_ports_for_owner",
+        "closed.into_parts()",
+        "unregister_port(&port)",
+        "retire_panic_contained(incident)",
+    ] {
+        assert!(
+            shutdown.contains(required),
+            "selected halt shutdown lost exact owner retirement: {required}"
+        );
+    }
+
+    let halt = declaration_body(RUN_LOOP_SOURCE, "Err(InterpError::HaltCalled) =>");
+    let ordinary = halt
+        .find("slot.close_owned_ports(&mut active_kernel, &erl_pid)")
+        .expect("selected halt first tries the ordinary prepared close");
+    let shutdown = halt
+        .find("slot.shutdown_close_owned_ports(&mut active_kernel, &erl_pid)")
+        .expect("selected halt contains recoverable close refusal");
+    let removal = halt[shutdown..]
+        .find("active_kernel.remove_halted()")
+        .map(|offset| shutdown + offset)
+        .expect("selected halt retains one physical removal");
+    assert!(ordinary < shutdown);
+    assert!(shutdown < removal);
+    assert!(halt.contains("match port_close"));
+    let down_retire = halt
+        .find("shutdown_retire_monitor_downs()")
+        .expect("selected halt retires every queued port DOWN");
+    assert!(shutdown < down_retire);
+    assert!(down_retire < removal);
+    assert!(halt.contains("slot.shutdown_retire_owned_ets_tables(&erl_pid)"));
+    assert!(
+        halt.find("slot.shutdown_retire_owned_ets_tables(&erl_pid)")
+            .unwrap()
+            < removal
+    );
+}
+
+#[test]
+fn selected_scheduler_drop_has_no_partial_worker_retirement_policy() {
+    let drop = declaration_body(BEAM_SOURCE, "impl Drop for Scheduler");
+    for forbidden in [
+        "claim_scheduler_retirement",
+        "shutdown_close_ports_for_owner",
+        "prepare_close_ports_for_owner",
+        "flush_port_monitor_downs",
+        "shutdown_owner_without_heir",
+        "handle_owner_exit",
+    ] {
+        assert!(
+            !drop.contains(forbidden),
+            "partial Drop policy returned: {forbidden}"
+        );
+    }
+    assert!(drop.contains("shutdown.halt_resident(&pid)"));
+    assert!(drop.contains("release_scheduler_owner()"));
 }
 
 #[test]

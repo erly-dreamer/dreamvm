@@ -77,6 +77,44 @@ pub enum ResidentEtsPublicHandle {
     Anonymous(ResidentEtsTid),
 }
 
+/// One exact selected owner-exit transfer prepared after table ownership moved.
+#[must_use = "an ETS owner transfer must be published or retired"]
+pub struct ResidentEtsOwnerTransfer {
+    recipient: Pid,
+    handle: ResidentEtsPublicHandle,
+    previous_owner: Pid,
+    data: OwnedTerm,
+}
+
+impl ResidentEtsOwnerTransfer {
+    /// Exact live heir which owns both the table and transfer publication.
+    #[must_use]
+    pub fn recipient(&self) -> &Pid {
+        &self.recipient
+    }
+
+    /// Recover the recipient and every semantic message field.
+    #[must_use]
+    pub fn into_parts(self) -> (Pid, ResidentEtsPublicHandle, Pid, OwnedTerm) {
+        (self.recipient, self.handle, self.previous_owner, self.data)
+    }
+}
+
+/// Complete selected ETS directory settlement for one process exit.
+#[must_use = "owner-exit transfers and removed tables must be settled"]
+pub struct ResidentEtsOwnerExitBatch {
+    transfers: Vec<ResidentEtsOwnerTransfer>,
+    retired: Vec<Arc<ResidentEtsTable>>,
+}
+
+impl ResidentEtsOwnerExitBatch {
+    /// Recover transfer publications and exact removed table owners.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<ResidentEtsOwnerTransfer>, Vec<Arc<ResidentEtsTable>>) {
+        (self.transfers, self.retired)
+    }
+}
+
 /// Immutable, generation-qualified view of every live selected table handle.
 #[must_use = "an ETS directory snapshot must be consumed or retired"]
 pub struct ResidentEtsDirectorySnapshot {
@@ -1277,6 +1315,206 @@ impl ResidentEtsRegistry {
         *generation = next_generation;
         Ok(table)
     }
+
+    /// Settle every selected table owned by one exiting process.
+    ///
+    /// Tables whose configured heir is still resident transfer before their
+    /// optional `ETS-TRANSFER` event is returned. Tables without a live heir
+    /// are removed atomically from every directory index. The result order is
+    /// ascending table identity, a deterministic refinement of OTP's
+    /// unspecified cross-table exit order.
+    ///
+    /// The liveness callback is evaluated while the directory write claim is
+    /// held. A concurrent heir exit that reaches this directory afterward
+    /// therefore observes and settles the transferred table itself.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a directory or table lock was poisoned, the directory
+    /// generation is exhausted, or an indexed table changes identity or owner
+    /// while the registry's exclusive directory claim is held. Each case is a
+    /// private registry invariant failure rather than a caller error.
+    pub fn handle_owner_exit(
+        &self,
+        owner: &Pid,
+        mut heir_is_live: impl FnMut(&Pid) -> bool,
+    ) -> ResidentEtsOwnerExitBatch {
+        if owner.local_parts(&self.vm).is_none() {
+            return ResidentEtsOwnerExitBatch {
+                transfers: Vec::new(),
+                retired: Vec::new(),
+            };
+        }
+
+        let mut tables = self.tables_mut();
+        let mut owned = tables
+            .values()
+            .filter(|table| table.owner() == *owner)
+            .cloned()
+            .collect::<Vec<_>>();
+        owned.sort_unstable_by_key(|table| table.id().0);
+        if owned.is_empty() {
+            return ResidentEtsOwnerExitBatch {
+                transfers: Vec::new(),
+                retired: Vec::new(),
+            };
+        }
+
+        let mut names = self
+            .names
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut references = self
+            .references
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut generation = self
+            .directory_generation
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next_generation = generation
+            .checked_add(1)
+            .expect("the selected ETS directory generation must not wrap");
+        let mut transfers = Vec::with_capacity(owned.len());
+        let mut retired = Vec::with_capacity(owned.len());
+
+        for table in owned {
+            let current = tables
+                .get(&table.id())
+                .expect("an owner-exit snapshot remains indexed under the directory claim");
+            assert!(
+                Arc::ptr_eq(current, &table),
+                "an owner-exit snapshot retains the exact indexed table"
+            );
+            let mut metadata = table
+                .metadata
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(
+                metadata.owner, *owner,
+                "an owner-exit snapshot retains its exact process owner"
+            );
+            let live_heir = metadata
+                .heir
+                .as_ref()
+                .filter(|(heir, _)| heir_is_live(heir))
+                .cloned();
+            if let Some((heir, data)) = live_heir {
+                metadata.owner = heir.clone();
+                drop(metadata);
+                if let Some(data) = data {
+                    transfers.push(ResidentEtsOwnerTransfer {
+                        recipient: heir,
+                        handle: table.public_handle(),
+                        previous_owner: owner.clone(),
+                        data,
+                    });
+                }
+                continue;
+            }
+            drop(metadata);
+
+            let removed = tables
+                .remove(&table.id())
+                .expect("the exact checked owner-exit table remains indexed");
+            assert!(
+                Arc::ptr_eq(&removed, &table),
+                "owner-exit removal returns its exact table"
+            );
+            assert_eq!(
+                references.remove(table.tid.identity()),
+                Some(table.id()),
+                "owner-exit removal clears the exact anonymous identity"
+            );
+            if table.options.named_table {
+                assert_eq!(
+                    names.remove(table.name()),
+                    Some(table.id()),
+                    "owner-exit removal clears the exact public name"
+                );
+            }
+            retired.push(removed);
+        }
+        *generation = next_generation;
+        ResidentEtsOwnerExitBatch { transfers, retired }
+    }
+
+    /// Retire every table owned by one process at the selected `HaltCalled`
+    /// terminal.
+    ///
+    /// OTP suppresses heir transfer once global halt has committed. This
+    /// operation removes each matching table from the table, name, and
+    /// reference directories without constructing an `ETS-TRANSFER` event.
+    /// Each exact table owner is handed to `retire` after its indexes are gone;
+    /// a retirement panic is retained while later tables continue closing.
+    ///
+    /// The selected run loop may use this only after `HaltCalled` has committed
+    /// the whole-VM halt. It is not an authority for scheduler teardown or
+    /// init/drain shutdown. Ordinary process exit must use
+    /// [`Self::handle_owner_exit`] so a live heir still receives ownership.
+    pub fn shutdown_owner_without_heir(
+        &self,
+        owner: &Pid,
+        mut retire: impl FnMut(Arc<ResidentEtsTable>),
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        if owner.local_parts(&self.vm).is_none() {
+            return None;
+        }
+
+        let mut first_incident = None;
+        loop {
+            let table = {
+                let mut tables = self.tables_mut();
+                let Some(id) = tables
+                    .iter()
+                    .find_map(|(id, table)| (table.owner() == *owner).then_some(*id))
+                else {
+                    break;
+                };
+                let mut names = self
+                    .names
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut references = self
+                    .references
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut generation = self
+                    .directory_generation
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let next_generation = generation
+                    .checked_add(1)
+                    .expect("the selected ETS directory generation must not wrap");
+                let table = tables
+                    .remove(&id)
+                    .expect("the shutdown owner scan retains one indexed table");
+                assert_eq!(
+                    references.remove(table.tid.identity()),
+                    Some(table.id()),
+                    "shutdown removal clears the exact anonymous identity"
+                );
+                if table.options.named_table {
+                    assert_eq!(
+                        names.remove(table.name()),
+                        Some(table.id()),
+                        "shutdown removal clears the exact public name"
+                    );
+                }
+                *generation = next_generation;
+                table
+            };
+            let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                retire(table);
+            }));
+            if let Err(incident) = retired
+                && first_incident.is_none()
+            {
+                first_incident = Some(incident);
+            }
+        }
+        first_incident
+    }
 }
 
 #[cfg(test)]
@@ -1311,6 +1549,235 @@ mod tests {
         registry
             .commit_delete(receipt)
             .map_err(|failure| failure.into_parts().1)
+    }
+
+    #[test]
+    fn owner_exit_transfers_in_table_order_and_removes_unheired_tables() {
+        let vm = VmIdentityDomain::new();
+        let owner = vm.mint_pid(1, 0).unwrap();
+        let heir = vm.mint_pid(2, 0).unwrap();
+        let registry = ResidentEtsRegistry::new(vm);
+        let first = create_table(
+            &registry,
+            atom("first_transfer"),
+            owner.clone(),
+            ResidentEtsCreateOptions {
+                heir: Some((
+                    heir.clone(),
+                    Some(OwnedTerm::portable_atom(atom("first_data"))),
+                )),
+                ..ResidentEtsCreateOptions::default()
+            },
+        )
+        .unwrap();
+        let silent = create_table(
+            &registry,
+            atom("silent_transfer"),
+            owner.clone(),
+            ResidentEtsCreateOptions {
+                heir: Some((heir.clone(), None)),
+                ..ResidentEtsCreateOptions::default()
+            },
+        )
+        .unwrap();
+        let named = create_table(
+            &registry,
+            atom("named_transfer"),
+            owner.clone(),
+            ResidentEtsCreateOptions {
+                named_table: true,
+                heir: Some((
+                    heir.clone(),
+                    Some(OwnedTerm::portable_atom(atom("named_data"))),
+                )),
+                ..ResidentEtsCreateOptions::default()
+            },
+        )
+        .unwrap();
+        let removed = create_table(
+            &registry,
+            atom("removed_on_exit"),
+            owner.clone(),
+            ResidentEtsCreateOptions::default(),
+        )
+        .unwrap();
+        let ResidentEtsPublicHandle::Anonymous(removed_tid) = removed.public_handle() else {
+            panic!("an anonymous table must expose its magic-reference handle")
+        };
+
+        let (transfers, retired) = registry
+            .handle_owner_exit(&owner, |candidate| candidate == &heir)
+            .into_parts();
+        assert_eq!(transfers.len(), 2);
+        assert_eq!(retired.len(), 1);
+        assert!(Arc::ptr_eq(&retired[0], &removed));
+        assert_eq!(first.owner(), heir);
+        assert_eq!(silent.owner(), heir);
+        assert_eq!(named.owner(), heir);
+        assert!(matches!(
+            registry.resolve_tid(removed_tid.identity(), Some(&removed_tid.payload())),
+            ResidentEtsTableLookup::Missing
+        ));
+
+        let mut transfers = transfers.into_iter();
+        let (recipient, handle, previous_owner, data) = transfers
+            .next()
+            .expect("the first explicit transfer remains ordered")
+            .into_parts();
+        assert_eq!(recipient, heir);
+        assert_eq!(previous_owner, owner);
+        assert!(
+            matches!(handle, ResidentEtsPublicHandle::Anonymous(tid) if tid.table() == first.id())
+        );
+        assert_eq!(data.as_portable_atom(), Some(&atom("first_data")));
+
+        let (recipient, handle, previous_owner, data) = transfers
+            .next()
+            .expect("the named explicit transfer remains ordered")
+            .into_parts();
+        assert_eq!(recipient, heir);
+        assert_eq!(previous_owner, owner);
+        assert!(matches!(
+            handle,
+            ResidentEtsPublicHandle::Named(name) if name == atom("named_transfer")
+        ));
+        assert_eq!(data.as_portable_atom(), Some(&atom("named_data")));
+        assert!(transfers.next().is_none());
+    }
+
+    #[test]
+    fn owner_exit_destroys_tables_whose_configured_heir_disappeared() {
+        let vm = VmIdentityDomain::new();
+        let owner = vm.mint_pid(1, 0).unwrap();
+        let heir = vm.mint_pid(2, 0).unwrap();
+        let registry = ResidentEtsRegistry::new(vm);
+        let table = create_table(
+            &registry,
+            atom("dead_heir"),
+            owner.clone(),
+            ResidentEtsCreateOptions {
+                named_table: true,
+                heir: Some((
+                    heir,
+                    Some(OwnedTerm::portable_atom(atom("unpublished_data"))),
+                )),
+                ..ResidentEtsCreateOptions::default()
+            },
+        )
+        .unwrap();
+
+        let (transfers, retired) = registry.handle_owner_exit(&owner, |_| false).into_parts();
+        assert!(transfers.is_empty());
+        assert_eq!(retired.len(), 1);
+        assert!(Arc::ptr_eq(&retired[0], &table));
+        assert!(matches!(
+            registry.resolve_name(table.name()),
+            ResidentEtsTableLookup::Missing
+        ));
+    }
+
+    #[test]
+    fn whole_vm_shutdown_retires_heired_tables_without_transfer() {
+        let vm = VmIdentityDomain::new();
+        let owner = vm.mint_pid(1, 0).unwrap();
+        let heir = vm.mint_pid(2, 0).unwrap();
+        let registry = ResidentEtsRegistry::new(vm);
+        let named = create_table(
+            &registry,
+            atom("halt_named"),
+            owner.clone(),
+            ResidentEtsCreateOptions {
+                named_table: true,
+                heir: Some((
+                    heir.clone(),
+                    Some(OwnedTerm::portable_atom(atom("halt_data"))),
+                )),
+                ..ResidentEtsCreateOptions::default()
+            },
+        )
+        .unwrap();
+        let anonymous = create_table(
+            &registry,
+            atom("halt_anonymous"),
+            owner.clone(),
+            ResidentEtsCreateOptions {
+                heir: Some((heir, None)),
+                ..ResidentEtsCreateOptions::default()
+            },
+        )
+        .unwrap();
+        let ResidentEtsPublicHandle::Anonymous(anonymous_tid) = anonymous.public_handle() else {
+            panic!("the shutdown fixture retains an anonymous ETS tid")
+        };
+
+        let mut retired = Vec::new();
+        let incident = registry.shutdown_owner_without_heir(&owner, |table| retired.push(table));
+
+        assert!(incident.is_none());
+        assert_eq!(retired.len(), 2);
+        assert!(retired.iter().all(|table| table.owner() == owner));
+        assert_eq!(registry.table_count(), 0);
+        assert!(matches!(
+            registry.resolve_name(named.name()),
+            ResidentEtsTableLookup::Missing
+        ));
+        assert!(matches!(
+            registry.resolve_tid(anonymous_tid.identity(), Some(&anonymous_tid.payload())),
+            ResidentEtsTableLookup::Missing
+        ));
+    }
+
+    #[test]
+    fn whole_vm_shutdown_releases_directory_locks_before_each_retirement() {
+        let vm = VmIdentityDomain::new();
+        let owner = vm.mint_pid(1, 0).unwrap();
+        let registry = ResidentEtsRegistry::new(vm);
+        let first = create_table(
+            &registry,
+            atom("halt_reentrant_first"),
+            owner.clone(),
+            ResidentEtsCreateOptions {
+                named_table: true,
+                ..ResidentEtsCreateOptions::default()
+            },
+        )
+        .unwrap();
+        let second = create_table(
+            &registry,
+            atom("halt_reentrant_second"),
+            owner.clone(),
+            ResidentEtsCreateOptions {
+                named_table: true,
+                ..ResidentEtsCreateOptions::default()
+            },
+        )
+        .unwrap();
+
+        let mut calls = 0usize;
+        let incident = registry.shutdown_owner_without_heir(&owner, |table| {
+            calls += 1;
+            assert!(registry.table_count() < 2);
+            assert!(matches!(
+                registry.resolve_name(table.name()),
+                ResidentEtsTableLookup::Missing
+            ));
+            if calls == 1 {
+                panic!("injected reentrant shutdown retirement");
+            }
+            drop(table);
+        });
+
+        assert!(incident.is_some());
+        assert_eq!(calls, 2);
+        assert_eq!(registry.table_count(), 0);
+        assert!(matches!(
+            registry.resolve_name(first.name()),
+            ResidentEtsTableLookup::Missing
+        ));
+        assert!(matches!(
+            registry.resolve_name(second.name()),
+            ResidentEtsTableLookup::Missing
+        ));
     }
 
     #[test]

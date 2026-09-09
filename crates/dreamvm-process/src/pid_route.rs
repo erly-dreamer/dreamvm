@@ -228,6 +228,9 @@ fn pid_target(signal: &CrossSchedSignal) -> Option<&Pid> {
         | CrossSchedSignal::ResumeProcess { target, .. }
         | CrossSchedSignal::ReleaseSuspend { target, .. }
         | CrossSchedSignal::SetTraceFlags { target, .. } => Some(target),
+        #[cfg(feature = "term-heap-kernel-migration")]
+        CrossSchedSignal::PortMonitorDown(down) => Some(down.target()),
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         CrossSchedSignal::AccessTimer { .. } => None,
     }
 }
@@ -290,6 +293,7 @@ mod tests {
         ));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn routed_signal_rejects_another_pid_and_scheduler_control() {
         let (directory, domain) = directory();

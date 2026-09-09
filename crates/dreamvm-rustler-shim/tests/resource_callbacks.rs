@@ -1,7 +1,8 @@
 //! Runtime contracts for Rustler resource registration and finalization.
 
 use std::cell::Cell;
-use std::sync::{Arc, Mutex};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, Weak};
 
 use dreamvm_resources::{
     NativeLoadTimeslice, NativeResourceDeclaration, NativeResourceTransaction,
@@ -29,22 +30,127 @@ impl rustler::Resource for AutomaticDestructor {
     }
 }
 
+struct SemanticDestructor(Arc<Mutex<Vec<&'static str>>>);
+
+#[rustler::resource_impl(register = false)]
+impl rustler::Resource for SemanticDestructor {
+    #[allow(unsafe_code)]
+    fn destructor(self, env: rustler::Env<'_>) {
+        assert!(rustler::thread::is_scheduler_thread());
+        let reference = env.make_ref();
+        let marker = rustler::Atom::from_str(env, "resource_finalized").unwrap();
+        let target = env
+            .whereis_pid(callback_atoms::resource_callback_receiver())
+            .expect("the callback test environment publishes its receiver");
+        assert!(target.is_alive(env));
+        let (decoded, consumed) = env
+            .binary_to_term(&[131, 104, 2, 97, 7, 109, 0, 0, 0, 3, b'e', b't', b'f'])
+            .expect("the callback accepts one complete safe ETF tuple");
+        assert_eq!(consumed, 13);
+        assert!(decoded.is_tuple());
+        let (number, binary): (u8, String) = decoded.decode().unwrap();
+        assert_eq!((number, binary.as_str()), (7, "etf"));
+        let (trusted, trusted_consumed) = unsafe {
+            env.binary_to_term_trusted(&[
+                131, 119, 16, b't', b'r', b'u', b's', b't', b'e', b'd', b'_', b'c', b'a', b'l',
+                b'l', b'b', b'a', b'c', b'k',
+            ])
+        }
+        .expect("the callback admits atoms during trusted ETF decode");
+        assert_eq!(trusted_consumed, 19);
+        assert!(trusted.is_atom());
+        let unsupported =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decoded.to_binary()));
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert!(
+            unsupported.is_err(),
+            "a selected callback must reject unsupported raw-term operations instead of mixing arenas"
+        );
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        assert!(unsupported.is_ok());
+        env.send(
+            &target,
+            (
+                marker,
+                7_u8,
+                "finalized",
+                target.clone(),
+                reference,
+                decoded,
+                (trusted, true),
+            ),
+        )
+        .unwrap();
+        self.0.lock().unwrap().push("semantic-callback");
+    }
+}
+
 impl Drop for AutomaticDestructor {
     fn drop(&mut self) {
         self.0.lock().unwrap().push("drop");
     }
 }
 
-struct AutomaticDown;
+struct AutomaticDown(Arc<Mutex<Vec<&'static str>>>);
 
-#[rustler::resource_impl(name = "automatic-down")]
-impl rustler::Resource for AutomaticDown {
+struct CallbackBinary(Vec<u8>);
+
+#[rustler::resource_impl(register = false)]
+impl rustler::Resource for CallbackBinary {}
+
+struct CallbackMonitor;
+
+#[rustler::resource_impl(register = false)]
+impl rustler::Resource for CallbackMonitor {
     fn down<'a>(
         &'a self,
         _env: rustler::Env<'a>,
         _pid: rustler::LocalPid,
         _monitor: rustler::Monitor,
     ) {
+    }
+}
+
+#[rustler::resource_impl(name = "automatic-down")]
+impl rustler::Resource for AutomaticDown {
+    fn down<'a>(
+        &'a self,
+        env: rustler::Env<'a>,
+        pid: rustler::LocalPid,
+        _monitor: rustler::Monitor,
+    ) {
+        assert!(rustler::thread::is_scheduler_thread());
+        assert!(
+            !pid.is_alive(env),
+            "the resource-down target already exited"
+        );
+        let reference = env.make_ref();
+        let marker = rustler::Atom::from_str(env, "resource_down").unwrap();
+        let receiver = env
+            .whereis_pid(callback_atoms::resource_callback_receiver())
+            .expect("the callback test environment publishes its receiver");
+        let resource_binary =
+            rustler::ResourceArc::new(CallbackBinary(b"callback-binary".to_vec()))
+                .make_binary(env, |value| &value.0[9..]);
+        let monitor_resource = rustler::ResourceArc::new(CallbackMonitor);
+        let callback_monitor = monitor_resource
+            .monitor(None, &receiver)
+            .expect("a no-caller callback may monitor a live local process");
+        assert!(monitor_resource.demonitor(None, &callback_monitor));
+        env.send(
+            &receiver,
+            (
+                marker,
+                pid,
+                reference,
+                "down",
+                receiver.clone(),
+                11_u8,
+                resource_binary,
+            ),
+        )
+        .unwrap();
+        self.0.lock().unwrap().push("down");
     }
 }
 
@@ -178,11 +284,18 @@ struct TestCallbackEnv {
     domain: dreamvm_bif_traits::LocalPidDomain,
     local_node: erly_symbols::Atom,
     sends: usize,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    selected_sends: Vec<Arc<dreamvm_bif_traits::NifCallTermDocument>>,
 }
 
 impl Default for TestCallbackEnv {
     fn default() -> Self {
-        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        Self::in_identity(dreamvm_term::VmIdentityDomain::new())
+    }
+}
+
+impl TestCallbackEnv {
+    fn in_identity(identity_domain: dreamvm_term::VmIdentityDomain) -> Self {
         let local_node = identity_domain.wire_identity().atom().clone();
         Self {
             atoms: dreamvm_atom_table::AtomTable::new(64),
@@ -190,7 +303,38 @@ impl Default for TestCallbackEnv {
             identity_domain,
             local_node,
             sends: 0,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_sends: Vec::new(),
         }
+    }
+}
+
+#[derive(Default)]
+struct TestResourceLiveness {
+    live: Mutex<HashSet<dreamvm_term::Pid>>,
+    domain: Mutex<Option<Weak<dreamvm_resources::NativeResourceDomain>>>,
+}
+
+impl TestResourceLiveness {
+    fn insert(&self, pid: dreamvm_term::Pid) {
+        self.live.lock().unwrap().insert(pid);
+    }
+
+    fn exit(&self, pid: &dreamvm_term::Pid) {
+        assert!(self.live.lock().unwrap().remove(pid));
+        if let Some(domain) = self.domain.lock().unwrap().as_ref().and_then(Weak::upgrade) {
+            domain.process_exited(pid);
+        }
+    }
+}
+
+impl dreamvm_resources::NativeResourceProcessLiveness for TestResourceLiveness {
+    fn is_process_alive(&self, pid: &dreamvm_term::Pid) -> bool {
+        self.live.lock().unwrap().contains(pid)
+    }
+
+    fn bind_native_resource_domain(&self, domain: Weak<dreamvm_resources::NativeResourceDomain>) {
+        *self.domain.lock().unwrap() = Some(domain);
     }
 }
 
@@ -203,10 +347,31 @@ impl dreamvm_bif_traits::NifReferenceMint for TestCallbackEnv {
 impl dreamvm_bif_traits::NifExternalTermDecoder for TestCallbackEnv {
     fn decode_nif_external_term(
         &mut self,
-        _data: &[u8],
-        _safe: bool,
+        data: &[u8],
+        safe: bool,
     ) -> Option<(dreamvm_term::Term, usize)> {
-        None
+        dreamvm_bif_erlang::decode_nif_external_term(
+            data,
+            safe,
+            &self.atoms,
+            None,
+            &self.identity_domain,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn decode_nif_external_term_selected(
+        &mut self,
+        data: &[u8],
+        safe: bool,
+    ) -> Option<(Arc<dreamvm_bif_traits::NifCallTermDocument>, usize)> {
+        dreamvm_bif_erlang::decode_nif_external_term_selected(
+            data,
+            safe,
+            &self.atoms,
+            None,
+            &self.identity_domain,
+        )
     }
 }
 
@@ -267,6 +432,20 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for TestCallbackEnv {
         self.sends += 1;
         true
     }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn nif_send_selected(
+        &mut self,
+        target: &dreamvm_term::Pid,
+        msg: Arc<dreamvm_bif_traits::NifCallTermDocument>,
+    ) -> bool {
+        if target.local_parts(&self.identity_domain).is_none() {
+            return false;
+        }
+        self.sends += 1;
+        self.selected_sends.push(msg);
+        true
+    }
 }
 
 #[test]
@@ -307,7 +486,178 @@ fn final_owner_queues_callback_then_runs_ordinary_drop_once() {
     assert_eq!(domain.drain_finalizers(&mut callback_env, 64), 1);
     assert_eq!(&*events.lock().unwrap(), &["callback", "drop"]);
     assert_eq!(callback_env.sends, 1);
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        let message = &callback_env.selected_sends[0];
+        assert_eq!(message.binary_bytes(), Some(b"finalized".as_slice()));
+    }
     assert!(!domain.has_pending_finalizers());
+}
+
+#[test]
+fn destructor_uses_one_selected_document_arena_for_the_callback_profile() {
+    let domain = Arc::new(dreamvm_resources::NativeResourceDomain::new());
+    let _scheduler = domain.attach_scheduler(true, Arc::new(tokio::sync::Notify::new()));
+    let mut transaction = NativeResourceTransaction::new("module", "owner");
+    transaction
+        .register(rustler::__private::resource_registration::<
+            SemanticDestructor,
+        >())
+        .unwrap();
+    let set = Arc::new(
+        transaction
+            .finish()
+            .bind_to_domain(Arc::clone(&domain), "module"),
+    );
+    set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
+        .unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let resource = dreamvm_resources::NativeResourceArc::new(
+        SemanticDestructor(Arc::clone(&events)),
+        set.lease_for::<SemanticDestructor>().unwrap(),
+        dreamvm_term::VmIdentityDomain::new()
+            .mint_ref([44, 0, 0])
+            .unwrap(),
+    )
+    .unwrap();
+    drop(resource);
+
+    let mut callback_env = TestCallbackEnv::default();
+    assert_eq!(domain.drain_finalizers(&mut callback_env, 64), 1);
+    assert_eq!(&*events.lock().unwrap(), &["semantic-callback"]);
+    assert_eq!(callback_env.sends, 1);
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        let message = &callback_env.selected_sends[0];
+        assert_eq!(message.tuple_arity(), Some(7));
+        assert_eq!(
+            message
+                .tuple_field(0)
+                .and_then(|field| field.atom().cloned()),
+            Some(erly_symbols::Atom::known("resource_finalized"))
+        );
+        assert_eq!(
+            message
+                .tuple_field(1)
+                .and_then(|field| field.integer_value()),
+            Some(7_u8.into())
+        );
+        assert_eq!(
+            message
+                .tuple_field(2)
+                .and_then(|field| field.binary_bytes().map(<[u8]>::to_vec)),
+            Some(b"finalized".to_vec())
+        );
+        assert_eq!(
+            message
+                .tuple_field(3)
+                .and_then(|field| field.pid().cloned()),
+            Some(callback_env.identity_domain.mint_pid(42, 0).unwrap())
+        );
+        assert!(
+            message
+                .tuple_field(4)
+                .and_then(|field| field.reference().cloned())
+                .is_some()
+        );
+        assert_eq!(message.tuple_field(5).unwrap().tuple_arity(), Some(2));
+        let trusted_and_boolean = message.tuple_field(6).unwrap();
+        assert_eq!(trusted_and_boolean.tuple_arity(), Some(2));
+        assert_eq!(
+            trusted_and_boolean
+                .tuple_field(0)
+                .and_then(|field| field.atom().cloned()),
+            Some(erly_symbols::Atom::known("trusted_callback"))
+        );
+        assert_eq!(
+            trusted_and_boolean
+                .tuple_field(1)
+                .and_then(|field| field.atom().cloned()),
+            Some(erly_symbols::Atom::known("true"))
+        );
+    }
+}
+
+#[test]
+fn resource_down_runs_in_the_same_selected_document_arena_without_a_caller() {
+    let identity_domain = dreamvm_term::VmIdentityDomain::new();
+    let pid_domain = dreamvm_bif_traits::LocalPidDomain::from_vm_domain(identity_domain.clone());
+    let domain = Arc::new(dreamvm_resources::NativeResourceDomain::new());
+    let _scheduler = domain.attach_scheduler(true, Arc::new(tokio::sync::Notify::new()));
+    let liveness = Arc::new(TestResourceLiveness::default());
+    domain.bind_process_liveness(pid_domain, Arc::clone(&liveness));
+
+    let mut transaction = NativeResourceTransaction::new("module", "owner");
+    transaction
+        .register(rustler::__private::resource_registration::<AutomaticDown>())
+        .unwrap();
+    transaction
+        .register(rustler::__private::resource_registration::<CallbackBinary>())
+        .unwrap();
+    transaction
+        .register(rustler::__private::resource_registration::<CallbackMonitor>())
+        .unwrap();
+    let set = Arc::new(
+        transaction
+            .finish()
+            .bind_to_domain(Arc::clone(&domain), "module"),
+    );
+    set.open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
+        .unwrap();
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let receiver = identity_domain.mint_pid(42, 0).unwrap();
+    let target = identity_domain.mint_pid(43, 0).unwrap();
+    liveness.insert(receiver);
+    liveness.insert(target.clone());
+    let resource = dreamvm_resources::NativeResourceArc::new(
+        AutomaticDown(Arc::clone(&events)),
+        set.lease_for::<AutomaticDown>().unwrap(),
+        identity_domain.mint_ref([43, 0, 0]).unwrap(),
+    )
+    .unwrap();
+    let _monitor = resource
+        .monitor_process(&target)
+        .expect("the selected resource owns one live target monitor");
+
+    liveness.exit(&target);
+    let mut callback_env = TestCallbackEnv::in_identity(identity_domain.clone());
+    assert_eq!(
+        domain.drain_finalizers(&mut callback_env, 64),
+        2,
+        "the down callback and its no-caller monitor resource retire in one batch"
+    );
+    assert_eq!(&*events.lock().unwrap(), &["down"]);
+    assert_eq!(callback_env.sends, 1);
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        let message = &callback_env.selected_sends[0];
+        assert_eq!(message.tuple_arity(), Some(7));
+        assert_eq!(
+            message
+                .tuple_field(0)
+                .and_then(|field| field.atom().cloned()),
+            Some(erly_symbols::Atom::known("resource_down"))
+        );
+        assert_eq!(
+            message
+                .tuple_field(1)
+                .and_then(|field| field.pid().cloned()),
+            Some(target)
+        );
+        assert!(
+            message
+                .tuple_field(2)
+                .and_then(|field| field.reference().cloned())
+                .is_some()
+        );
+        assert_eq!(
+            message
+                .tuple_field(6)
+                .and_then(|field| field.binary_bytes().map(<[u8]>::to_vec)),
+            Some(b"binary".to_vec())
+        );
+    }
 }
 
 #[test]

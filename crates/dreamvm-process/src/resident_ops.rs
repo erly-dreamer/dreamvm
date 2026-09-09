@@ -8489,6 +8489,7 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Route a timer access to its exact arming scheduler.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[allow(clippy::too_many_arguments)]
     pub fn route_sibling_timer_access(
         &self,

@@ -718,6 +718,15 @@ pub struct Port {
     /// spawn port without a reader.
     close_tx: Option<oneshot::Sender<oneshot::Sender<()>>>,
 
+    /// Runtime that admitted this port's reader and descriptor-close tasks.
+    ///
+    /// Final scheduler destruction may run outside an entered Tokio context.
+    /// Retaining the admitting handle lets that terminal still order reader
+    /// shutdown before command-descriptor closure instead of relying on table
+    /// entry drop.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    close_handle: tokio::runtime::Handle,
+
     /// Whether the port has been marked as closed (eof or explicit close).
     pub closed: bool,
 
@@ -1197,6 +1206,8 @@ impl Port {
                 messages: rx,
                 child: None, // child moved into reader task
                 close_tx: Some(close_tx),
+                #[cfg(feature = "term-heap-kernel-migration")]
+                close_handle: handle.clone(),
                 closed: false,
                 bytes_in,
                 bytes_out,
@@ -1220,6 +1231,8 @@ impl Port {
             messages: rx,
             child: Some(child),
             close_tx: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            close_handle: handle.clone(),
             closed: false,
             bytes_in,
             bytes_out,
@@ -1390,6 +1403,8 @@ impl Port {
             messages: rx,
             child: None,
             close_tx: Some(close_tx),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            close_handle: handle.clone(),
             closed: false,
             bytes_in,
             bytes_out,
@@ -1996,6 +2011,17 @@ impl Port {
                 let _ = child.wait().await;
             }
         });
+    }
+
+    /// Close through the runtime that admitted this port.
+    ///
+    /// The final scheduler owner may be dropped without a currently entered
+    /// runtime. The admitting handle remains the exact executor for the
+    /// reader and writer tasks that own this port's descriptors.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn close_on_admitting_runtime(&mut self) {
+        let handle = self.close_handle.clone();
+        self.close(&handle);
     }
 
     /// Transfer port ownership to a new process (`{connect, Pid}` command).

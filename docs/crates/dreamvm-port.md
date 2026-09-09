@@ -78,7 +78,19 @@ live link changes. Storage rejection therefore leaves both mutations wholly
 unpublished.
 A selected owner close likewise reserves the exact OS, RAM-file, and tracer
 identity cohorts, result cohort, and monitor-DOWN queue before removing its
-first live port.
+first live port. A storage refusal leaves the process and every port/index
+live; the scheduler retains the already-prepared process terminal and its exact
+pending-index authority until a later retry commits port retirement first. A
+committed VM halt uses a separate no-DOWN shutdown sweep because no BEAM
+process can observe another notification, but still retires each service and
+opaque-data owner before removing the halted resident.
+Each OS port retains the Tokio handle that admitted its reader and descriptor
+owner. Owner exit and scheduler destruction use that exact handle, so cleanup
+does not require an entered runtime on the scheduler-drop thread. The host
+runtime must keep every admitting runtime live until scheduler destruction has
+completed its explicit port sweep; host shutdown joins schedulers before
+calling `Runtime::shutdown_background`. Violating that assembly invariant can
+cancel close work and is not a supported independent port-table teardown.
 A new monitor target similarly retains a borrowing `PreparedPortMonitor` while
 the process origin half is prepared. The guard reserves both a new map entry
 and its first vector slot, or one exact existing-cohort slot, before either

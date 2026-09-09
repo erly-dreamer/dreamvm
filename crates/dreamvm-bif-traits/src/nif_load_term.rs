@@ -1,14 +1,17 @@
 //! Canonical source-free semantic terms for Rustler module-load callbacks.
 
+use dreamvm_term::{NativeResourceBinaryLease, Pid, Port, Ref};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
     OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermVisitCursor,
     OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
     OwnedTermVisitCursorRejection,
 };
-use dreamvm_term::{Pid, Port, Ref};
 use erly_symbols::Atom;
 use num_bigint::BigInt;
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -501,7 +504,10 @@ pub enum NifLoadTermNodeKind {
     },
     /// Cons cell with exactly two direct children.
     Cons,
-    /// Map with key and value children in canonical pair order.
+    /// Map with key and value children in source pair order.
+    ///
+    /// Semantic comparison, hashing, and destination materialization derive
+    /// canonical exact-key order before observing or publishing the map.
     Map {
         /// Exact key-value pair count.
         pair_count: usize,
@@ -578,13 +584,23 @@ pub struct NifLoadTermDocument {
 /// owner, or runtime capability. A scheduler may therefore retain an exact
 /// root across a deferred NIF effect and build it into the destination process
 /// only after the effect reaches the caller's owner.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone)]
 #[doc(hidden)]
 pub enum NifCallTermDocument {
     /// Arbitrary-precision integer.
     Integer(BigInt),
     /// Canonical atom identity.
     Atom(Atom),
+    /// Canonical finite float bits.
+    Float(u64),
+    /// Whole-byte immutable binary storage.
+    Binary(Arc<[u8]>),
+    /// Whole-byte binary retaining one exact native-resource allocation.
+    NativeResourceBinary(NativeResourceBinaryLease),
+    /// Canonical process identity.
+    Pid(Pid),
+    /// Canonical ordinary reference identity.
+    Reference(Ref),
     /// Tuple fields in source order.
     Tuple(Vec<Arc<Self>>),
     /// Empty list.
@@ -596,6 +612,769 @@ pub enum NifCallTermDocument {
         /// Exact node in `document`.
         node: NifLoadTermNodeId,
     },
+}
+
+impl NifCallTermDocument {
+    /// Semantic family name independent of the document representation.
+    #[must_use]
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Integer(_) => "integer",
+            Self::Atom(_) => "atom",
+            Self::Float(_) => "float",
+            Self::Binary(_) | Self::NativeResourceBinary(_) => "binary",
+            Self::Pid(_) => "pid",
+            Self::Reference(_) => "reference",
+            Self::Tuple(_) => "tuple",
+            Self::Nil => "nil",
+            Self::Bounded { document, node } => document.kind_name(*node),
+        }
+    }
+
+    /// Project an integer independent of the document representation.
+    #[must_use]
+    pub fn integer_value(&self) -> Option<BigInt> {
+        match self {
+            Self::Integer(value) => Some(value.clone()),
+            Self::Bounded { document, node } => match document.kind(*node)? {
+                NifLoadTermNodeKind::Small(value) => Some(BigInt::from(*value)),
+                NifLoadTermNodeKind::BigInt { sign, limbs } => {
+                    let mut value = BigInt::from(0_u8);
+                    for limb in document.limbs(*limbs)?.iter().rev() {
+                        value = (value << 64) + BigInt::from(*limb);
+                    }
+                    if matches!(sign, NifLoadBigIntSign::Negative) {
+                        value = -value;
+                    }
+                    Some(value)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Project a canonical atom independent of the document representation.
+    #[must_use]
+    pub fn atom(&self) -> Option<&Atom> {
+        match self {
+            Self::Atom(atom) => Some(atom),
+            Self::Bounded { document, node } => match document.kind(*node)? {
+                NifLoadTermNodeKind::Atom(atom) => Some(atom),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Project a whole-byte binary independent of backing ownership.
+    #[must_use]
+    pub fn binary_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Binary(bytes) => Some(bytes),
+            Self::NativeResourceBinary(lease) => Some(lease.as_slice()),
+            Self::Bounded { document, node } => match document.kind(*node)? {
+                NifLoadTermNodeKind::Binary { bytes, bit_len } if bit_len.is_multiple_of(8) => {
+                    document.bytes(*bytes)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Project a canonical local or remote pid.
+    #[must_use]
+    pub fn pid(&self) -> Option<&Pid> {
+        match self {
+            Self::Pid(pid) => Some(pid),
+            Self::Bounded { document, node } => match document.kind(*node)? {
+                NifLoadTermNodeKind::Pid(pid) => Some(pid),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Project a canonical ordinary reference.
+    #[must_use]
+    pub fn reference(&self) -> Option<&Ref> {
+        match self {
+            Self::Reference(reference) => Some(reference),
+            Self::Bounded { document, node } => match document.kind(*node)? {
+                NifLoadTermNodeKind::Reference(reference) => Some(reference),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Project tuple arity independent of the document representation.
+    #[must_use]
+    pub fn tuple_arity(&self) -> Option<usize> {
+        match self {
+            Self::Tuple(fields) => Some(fields.len()),
+            Self::Bounded { document, node } => match document.kind(*node)? {
+                NifLoadTermNodeKind::Tuple { arity } => Some(*arity),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Project one tuple field as another immutable call document.
+    #[must_use]
+    pub fn tuple_field(&self, index: usize) -> Option<Arc<Self>> {
+        match self {
+            Self::Tuple(fields) => fields.get(index).cloned(),
+            Self::Bounded { document, node } => Some(Arc::new(Self::Bounded {
+                document: Arc::clone(document),
+                node: document.child_at(*node, index)?,
+            })),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NifCallSemanticRef<'a> {
+    Call(&'a NifCallTermDocument),
+    Bounded(&'a NifLoadTermDocument, NifLoadTermNodeId),
+}
+
+enum NifCallSemanticKind<'a> {
+    Integer(Cow<'a, BigInt>),
+    Float(u64),
+    Atom(&'a Atom),
+    Reference(&'a Ref),
+    Fun(&'a NifLoadFunHeader),
+    Port(&'a Port),
+    Pid(&'a Pid),
+    Tuple(usize),
+    NativeRecord {
+        module: &'a Atom,
+        name: &'a Atom,
+        is_exported: bool,
+        field_names: &'a [Atom],
+    },
+    Map(usize),
+    Nil,
+    Cons,
+    Binary {
+        bytes: &'a [u8],
+        bit_len: u64,
+    },
+}
+
+impl NifCallSemanticKind<'_> {
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Integer(_) | Self::Float(_) => 0,
+            Self::Atom(_) => 1,
+            Self::Reference(_) => 2,
+            Self::Fun(_) => 3,
+            Self::Port(_) => 4,
+            Self::Pid(_) => 5,
+            Self::Tuple(_) => 6,
+            Self::NativeRecord { .. } => 7,
+            Self::Map(_) => 8,
+            Self::Nil => 9,
+            Self::Cons => 10,
+            Self::Binary { .. } => 11,
+        }
+    }
+}
+
+impl<'a> NifCallSemanticRef<'a> {
+    fn kind(self) -> NifCallSemanticKind<'a> {
+        match self {
+            Self::Call(document) => match document {
+                NifCallTermDocument::Integer(value) => {
+                    NifCallSemanticKind::Integer(Cow::Borrowed(value))
+                }
+                NifCallTermDocument::Atom(atom) => NifCallSemanticKind::Atom(atom),
+                NifCallTermDocument::Float(bits) => NifCallSemanticKind::Float(*bits),
+                NifCallTermDocument::Binary(bytes) => NifCallSemanticKind::Binary {
+                    bytes,
+                    bit_len: u64::try_from(bytes.len())
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(8),
+                },
+                NifCallTermDocument::NativeResourceBinary(lease) => NifCallSemanticKind::Binary {
+                    bytes: lease.as_slice(),
+                    bit_len: u64::try_from(lease.as_slice().len())
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(8),
+                },
+                NifCallTermDocument::Pid(pid) => NifCallSemanticKind::Pid(pid),
+                NifCallTermDocument::Reference(reference) => {
+                    NifCallSemanticKind::Reference(reference)
+                }
+                NifCallTermDocument::Tuple(fields) => NifCallSemanticKind::Tuple(fields.len()),
+                NifCallTermDocument::Nil => NifCallSemanticKind::Nil,
+                NifCallTermDocument::Bounded { document, node } => {
+                    Self::Bounded(document, *node).kind()
+                }
+            },
+            Self::Bounded(document, node) => match document
+                .kind(node)
+                .expect("a bounded callback node belongs to its validated document")
+            {
+                NifLoadTermNodeKind::Small(value) => {
+                    NifCallSemanticKind::Integer(Cow::Owned(BigInt::from(*value)))
+                }
+                NifLoadTermNodeKind::Atom(atom) => NifCallSemanticKind::Atom(atom),
+                NifLoadTermNodeKind::Nil => NifCallSemanticKind::Nil,
+                NifLoadTermNodeKind::Float(bits) => NifCallSemanticKind::Float(*bits),
+                NifLoadTermNodeKind::BigInt { sign, limbs } => {
+                    let mut value = BigInt::from(0_u8);
+                    for limb in document
+                        .limbs(*limbs)
+                        .expect("a validated bignum range belongs to its document")
+                        .iter()
+                        .rev()
+                    {
+                        value = (value << 64) + BigInt::from(*limb);
+                    }
+                    if matches!(sign, NifLoadBigIntSign::Negative) {
+                        value = -value;
+                    }
+                    NifCallSemanticKind::Integer(Cow::Owned(value))
+                }
+                NifLoadTermNodeKind::Reference(reference) => {
+                    NifCallSemanticKind::Reference(reference)
+                }
+                NifLoadTermNodeKind::Port(port) => NifCallSemanticKind::Port(port),
+                NifLoadTermNodeKind::Pid(pid) => NifCallSemanticKind::Pid(pid),
+                NifLoadTermNodeKind::Binary { bytes, bit_len } => NifCallSemanticKind::Binary {
+                    bytes: document
+                        .bytes(*bytes)
+                        .expect("a validated binary range belongs to its document"),
+                    bit_len: *bit_len,
+                },
+                NifLoadTermNodeKind::Tuple { arity } => NifCallSemanticKind::Tuple(*arity),
+                NifLoadTermNodeKind::Cons => NifCallSemanticKind::Cons,
+                NifLoadTermNodeKind::Map { pair_count } => NifCallSemanticKind::Map(*pair_count),
+                NifLoadTermNodeKind::Fun(header) => NifCallSemanticKind::Fun(header),
+                NifLoadTermNodeKind::NativeRecord {
+                    module,
+                    name,
+                    is_exported,
+                    field_names,
+                } => NifCallSemanticKind::NativeRecord {
+                    module,
+                    name,
+                    is_exported: *is_exported,
+                    field_names: document
+                        .native_field_names(*field_names)
+                        .expect("validated record field names belong to their document"),
+                },
+            },
+        }
+    }
+
+    fn child(self, index: usize) -> Option<Self> {
+        match self {
+            Self::Call(NifCallTermDocument::Tuple(fields)) => {
+                fields.get(index).map(|field| Self::Call(field))
+            }
+            Self::Call(NifCallTermDocument::Bounded { document, node }) => {
+                Some(Self::Bounded(document, document.child_at(*node, index)?))
+            }
+            Self::Bounded(document, node) => {
+                Some(Self::Bounded(document, document.child_at(node, index)?))
+            }
+            _ => None,
+        }
+    }
+}
+
+type NifCallSemanticPair<'a> = (NifCallSemanticRef<'a>, NifCallSemanticRef<'a>);
+
+fn canonical_map_pairs(
+    value: NifCallSemanticRef<'_>,
+    pair_count: usize,
+) -> Vec<NifCallSemanticPair<'_>> {
+    let mut pairs = Vec::with_capacity(pair_count);
+    for index in 0..pair_count {
+        pairs.push((
+            value
+                .child(index.saturating_mul(2))
+                .expect("a validated map has every key child"),
+            value
+                .child(index.saturating_mul(2).saturating_add(1))
+                .expect("a validated map has every value child"),
+        ));
+    }
+    pairs.sort_by(|left, right| compare_nif_call_semantics(left.0, right.0));
+    let mut read = 0usize;
+    let mut write = 0usize;
+    while read < pairs.len() {
+        let mut last = read;
+        while last + 1 < pairs.len()
+            && compare_nif_call_semantics(pairs[last].0, pairs[last + 1].0) == Ordering::Equal
+        {
+            last += 1;
+        }
+        pairs[write] = pairs[last];
+        write += 1;
+        read = last + 1;
+    }
+    pairs.truncate(write);
+    pairs
+}
+
+fn compare_float_bits(left: u64, right: u64) -> Ordering {
+    const SIGN_BIT: u64 = 1 << 63;
+    let sortable = |bits: u64| {
+        if bits & SIGN_BIT != 0 {
+            !bits
+        } else {
+            bits ^ SIGN_BIT
+        }
+    };
+    sortable(left).cmp(&sortable(right))
+}
+
+fn compare_binary_bits(
+    left: &[u8],
+    left_bit_len: u64,
+    right: &[u8],
+    right_bit_len: u64,
+) -> Ordering {
+    let common = left_bit_len.min(right_bit_len);
+    for bit in 0..common {
+        let byte = usize::try_from(bit / 8).expect("a slice bit index fits usize");
+        let shift = 7 - (bit % 8) as u8;
+        let ordering = ((left[byte] >> shift) & 1).cmp(&((right[byte] >> shift) & 1));
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    left_bit_len.cmp(&right_bit_len)
+}
+
+enum NifCallCompareTask<'a> {
+    Terms(NifCallSemanticRef<'a>, NifCallSemanticRef<'a>),
+    Children {
+        left: NifCallSemanticRef<'a>,
+        right: NifCallSemanticRef<'a>,
+        next: usize,
+        count: usize,
+    },
+    MapPairs {
+        left: Vec<NifCallSemanticPair<'a>>,
+        right: Vec<NifCallSemanticPair<'a>>,
+        next: usize,
+        values: bool,
+    },
+}
+
+fn compare_nif_call_semantics(
+    left: NifCallSemanticRef<'_>,
+    right: NifCallSemanticRef<'_>,
+) -> Ordering {
+    let mut pending = vec![NifCallCompareTask::Terms(left, right)];
+    while let Some(task) = pending.pop() {
+        match task {
+            NifCallCompareTask::Terms(left, right) => {
+                let left_kind = left.kind();
+                let right_kind = right.kind();
+                let rank = left_kind.rank().cmp(&right_kind.rank());
+                if rank != Ordering::Equal {
+                    return rank;
+                }
+                let ordering = match (left_kind, right_kind) {
+                    (NifCallSemanticKind::Integer(left), NifCallSemanticKind::Integer(right)) => {
+                        left.cmp(&right)
+                    }
+                    (NifCallSemanticKind::Integer(_), NifCallSemanticKind::Float(_)) => {
+                        Ordering::Less
+                    }
+                    (NifCallSemanticKind::Float(_), NifCallSemanticKind::Integer(_)) => {
+                        Ordering::Greater
+                    }
+                    (NifCallSemanticKind::Float(left), NifCallSemanticKind::Float(right)) => {
+                        compare_float_bits(left, right)
+                    }
+                    (NifCallSemanticKind::Atom(left), NifCallSemanticKind::Atom(right)) => {
+                        left.cmp(right)
+                    }
+                    (
+                        NifCallSemanticKind::Reference(left),
+                        NifCallSemanticKind::Reference(right),
+                    ) => left.cmp(right),
+                    (
+                        NifCallSemanticKind::Fun(left_header),
+                        NifCallSemanticKind::Fun(right_header),
+                    ) => {
+                        let ordering = match (left_header.kind, right_header.kind) {
+                            (NifLoadFunKind::Local, NifLoadFunKind::Local) => left_header
+                                .module
+                                .cmp(&right_header.module)
+                                .then_with(|| left_header.index.cmp(&right_header.index))
+                                .then_with(|| left_header.old_uniq.cmp(&right_header.old_uniq))
+                                .then_with(|| left_header.env_len.cmp(&right_header.env_len)),
+                            (NifLoadFunKind::External, NifLoadFunKind::External) => left_header
+                                .module
+                                .cmp(&right_header.module)
+                                .then_with(|| left_header.function.cmp(&right_header.function))
+                                .then_with(|| left_header.arity.cmp(&right_header.arity)),
+                            (NifLoadFunKind::Local, NifLoadFunKind::External) => Ordering::Less,
+                            (NifLoadFunKind::External, NifLoadFunKind::Local) => Ordering::Greater,
+                        };
+                        if ordering == Ordering::Equal && left_header.kind == NifLoadFunKind::Local
+                        {
+                            pending.push(NifCallCompareTask::Children {
+                                left,
+                                right,
+                                next: 0,
+                                count: left_header.env_len,
+                            });
+                        }
+                        ordering
+                    }
+                    (NifCallSemanticKind::Port(left), NifCallSemanticKind::Port(right)) => {
+                        left.cmp(right)
+                    }
+                    (NifCallSemanticKind::Pid(left), NifCallSemanticKind::Pid(right)) => {
+                        left.cmp(right)
+                    }
+                    (
+                        NifCallSemanticKind::Tuple(left_arity),
+                        NifCallSemanticKind::Tuple(right_arity),
+                    ) => {
+                        let ordering = left_arity.cmp(&right_arity);
+                        if ordering == Ordering::Equal {
+                            pending.push(NifCallCompareTask::Children {
+                                left,
+                                right,
+                                next: 0,
+                                count: left_arity,
+                            });
+                        }
+                        ordering
+                    }
+                    (
+                        NifCallSemanticKind::NativeRecord {
+                            module: left_module,
+                            name: left_name,
+                            is_exported: left_exported,
+                            field_names: left_fields,
+                        },
+                        NifCallSemanticKind::NativeRecord {
+                            module: right_module,
+                            name: right_name,
+                            is_exported: right_exported,
+                            field_names: right_fields,
+                        },
+                    ) => {
+                        let ordering = left_module
+                            .cmp(right_module)
+                            .then_with(|| left_name.cmp(right_name))
+                            .then_with(|| left_exported.cmp(&right_exported))
+                            .then_with(|| left_fields.len().cmp(&right_fields.len()))
+                            .then_with(|| left_fields.cmp(right_fields));
+                        if ordering == Ordering::Equal {
+                            pending.push(NifCallCompareTask::Children {
+                                left,
+                                right,
+                                next: 0,
+                                count: left_fields.len(),
+                            });
+                        }
+                        ordering
+                    }
+                    (
+                        NifCallSemanticKind::Map(left_count),
+                        NifCallSemanticKind::Map(right_count),
+                    ) => {
+                        let left_pairs = canonical_map_pairs(left, left_count);
+                        let right_pairs = canonical_map_pairs(right, right_count);
+                        let ordering = left_pairs.len().cmp(&right_pairs.len());
+                        if ordering == Ordering::Equal {
+                            pending.push(NifCallCompareTask::MapPairs {
+                                left: left_pairs,
+                                right: right_pairs,
+                                next: 0,
+                                values: false,
+                            });
+                        }
+                        ordering
+                    }
+                    (NifCallSemanticKind::Nil, NifCallSemanticKind::Nil) => Ordering::Equal,
+                    (NifCallSemanticKind::Cons, NifCallSemanticKind::Cons) => {
+                        pending.push(NifCallCompareTask::Children {
+                            left,
+                            right,
+                            next: 0,
+                            count: 2,
+                        });
+                        Ordering::Equal
+                    }
+                    (
+                        NifCallSemanticKind::Binary {
+                            bytes: left,
+                            bit_len: left_bit_len,
+                        },
+                        NifCallSemanticKind::Binary {
+                            bytes: right,
+                            bit_len: right_bit_len,
+                        },
+                    ) => compare_binary_bits(left, left_bit_len, right, right_bit_len),
+                    _ => unreachable!("equal semantic ranks cover the same callback families"),
+                };
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+            NifCallCompareTask::Children {
+                left,
+                right,
+                next,
+                count,
+            } => {
+                if next < count {
+                    pending.push(NifCallCompareTask::Children {
+                        left,
+                        right,
+                        next: next + 1,
+                        count,
+                    });
+                    pending.push(NifCallCompareTask::Terms(
+                        left.child(next)
+                            .expect("validated compound has every child"),
+                        right
+                            .child(next)
+                            .expect("validated compound has every child"),
+                    ));
+                }
+            }
+            NifCallCompareTask::MapPairs {
+                left,
+                right,
+                next,
+                values,
+            } => {
+                if next == left.len() {
+                    if !values {
+                        pending.push(NifCallCompareTask::MapPairs {
+                            left,
+                            right,
+                            next: 0,
+                            values: true,
+                        });
+                    }
+                } else {
+                    let left_term = if values { left[next].1 } else { left[next].0 };
+                    let right_term = if values { right[next].1 } else { right[next].0 };
+                    pending.push(NifCallCompareTask::MapPairs {
+                        left,
+                        right,
+                        next: next + 1,
+                        values,
+                    });
+                    pending.push(NifCallCompareTask::Terms(left_term, right_term));
+                }
+            }
+        }
+    }
+    Ordering::Equal
+}
+
+enum NifCallHashTask<'a> {
+    Term(NifCallSemanticRef<'a>),
+    Children {
+        source: NifCallSemanticRef<'a>,
+        next: usize,
+        count: usize,
+    },
+    MapPairs {
+        pairs: Vec<NifCallSemanticPair<'a>>,
+        next: usize,
+    },
+}
+
+fn hash_binary_bits<H: Hasher>(bytes: &[u8], bit_len: u64, state: &mut H) {
+    bit_len.hash(state);
+    let whole_bytes = usize::try_from(bit_len / 8).expect("binary byte count fits its slice");
+    bytes[..whole_bytes].hash(state);
+    let remaining = (bit_len % 8) as u8;
+    if remaining != 0 {
+        (bytes[whole_bytes] & (u8::MAX << (8 - remaining))).hash(state);
+    }
+}
+
+fn hash_nif_call_semantics<H: Hasher>(root: NifCallSemanticRef<'_>, state: &mut H) {
+    let mut pending = vec![NifCallHashTask::Term(root)];
+    while let Some(task) = pending.pop() {
+        match task {
+            NifCallHashTask::Term(source) => match source.kind() {
+                NifCallSemanticKind::Integer(value) => {
+                    0u8.hash(state);
+                    value.hash(state);
+                }
+                NifCallSemanticKind::Float(bits) => {
+                    1u8.hash(state);
+                    bits.hash(state);
+                }
+                NifCallSemanticKind::Atom(atom) => {
+                    2u8.hash(state);
+                    atom.hash(state);
+                }
+                NifCallSemanticKind::Reference(reference) => {
+                    3u8.hash(state);
+                    reference.hash(state);
+                }
+                NifCallSemanticKind::Fun(header) => {
+                    13u8.hash(state);
+                    match header.kind {
+                        NifLoadFunKind::Local => {
+                            0u8.hash(state);
+                            header.module.hash(state);
+                            header.index.hash(state);
+                            header.old_uniq.hash(state);
+                            header.env_len.hash(state);
+                            pending.push(NifCallHashTask::Children {
+                                source,
+                                next: 0,
+                                count: header.env_len,
+                            });
+                        }
+                        NifLoadFunKind::External => {
+                            1u8.hash(state);
+                            header.module.hash(state);
+                            header.function.hash(state);
+                            header.arity.hash(state);
+                        }
+                    }
+                }
+                NifCallSemanticKind::Port(port) => {
+                    4u8.hash(state);
+                    port.hash(state);
+                }
+                NifCallSemanticKind::Pid(pid) => {
+                    5u8.hash(state);
+                    pid.hash(state);
+                }
+                NifCallSemanticKind::Tuple(arity) => {
+                    6u8.hash(state);
+                    arity.hash(state);
+                    pending.push(NifCallHashTask::Children {
+                        source,
+                        next: 0,
+                        count: arity,
+                    });
+                }
+                NifCallSemanticKind::NativeRecord {
+                    module,
+                    name,
+                    is_exported,
+                    field_names,
+                } => {
+                    14u8.hash(state);
+                    module.hash(state);
+                    name.hash(state);
+                    is_exported.hash(state);
+                    field_names.hash(state);
+                    pending.push(NifCallHashTask::Children {
+                        source,
+                        next: 0,
+                        count: field_names.len(),
+                    });
+                }
+                NifCallSemanticKind::Map(pair_count) => {
+                    7u8.hash(state);
+                    let pairs = canonical_map_pairs(source, pair_count);
+                    pairs.len().hash(state);
+                    pending.push(NifCallHashTask::MapPairs { pairs, next: 0 });
+                }
+                NifCallSemanticKind::Nil => 8u8.hash(state),
+                NifCallSemanticKind::Cons => {
+                    9u8.hash(state);
+                    pending.push(NifCallHashTask::Children {
+                        source,
+                        next: 0,
+                        count: 2,
+                    });
+                }
+                NifCallSemanticKind::Binary { bytes, bit_len } => {
+                    10u8.hash(state);
+                    hash_binary_bits(bytes, bit_len, state);
+                }
+            },
+            NifCallHashTask::Children {
+                source,
+                next,
+                count,
+            } => {
+                if next < count {
+                    pending.push(NifCallHashTask::Children {
+                        source,
+                        next: next + 1,
+                        count,
+                    });
+                    pending.push(NifCallHashTask::Term(
+                        source
+                            .child(next)
+                            .expect("validated compound has every child"),
+                    ));
+                }
+            }
+            NifCallHashTask::MapPairs { pairs, next } => {
+                if next < pairs.len() {
+                    let (key, value) = pairs[next];
+                    pending.push(NifCallHashTask::MapPairs {
+                        pairs,
+                        next: next + 1,
+                    });
+                    pending.push(NifCallHashTask::Term(value));
+                    pending.push(NifCallHashTask::Term(key));
+                }
+            }
+        }
+    }
+}
+
+impl core::fmt::Debug for NifCallTermDocument {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("NifCallTermDocument")
+            .field("kind", &self.kind_name())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for NifCallTermDocument {
+    fn eq(&self, other: &Self) -> bool {
+        compare_nif_call_semantics(
+            NifCallSemanticRef::Call(self),
+            NifCallSemanticRef::Call(other),
+        ) == Ordering::Equal
+    }
+}
+
+impl Eq for NifCallTermDocument {}
+
+impl PartialOrd for NifCallTermDocument {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for NifCallTermDocument {
+    fn cmp(&self, other: &Self) -> Ordering {
+        compare_nif_call_semantics(
+            NifCallSemanticRef::Call(self),
+            NifCallSemanticRef::Call(other),
+        )
+    }
+}
+
+impl Hash for NifCallTermDocument {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_nif_call_semantics(NifCallSemanticRef::Call(self), state);
+    }
 }
 
 impl NifLoadTermDocument {
@@ -918,4 +1697,254 @@ pub struct NifLoadTermDocumentCapacityFailure {
     pub session: NifLoadTermDocumentSession,
     /// Exact cursor rejection.
     pub rejection: OwnedTermVisitCursorCapacityRejection,
+}
+
+#[cfg(test)]
+mod call_document_tests {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    use super::*;
+
+    fn semantic_hash(document: &NifCallTermDocument) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        document.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn bounded_root(
+        nodes: Vec<NifLoadTermNode>,
+        native_field_names: Vec<Atom>,
+    ) -> NifCallTermDocument {
+        let document = Arc::new(NifLoadTermDocument::from_bounded_visit(
+            NifLoadTermDocumentParts {
+                nodes,
+                root: NifLoadTermNodeId(0),
+                limbs: Vec::new(),
+                bytes: Vec::new(),
+                native_field_names,
+            },
+        ));
+        NifCallTermDocument::Bounded {
+            node: document.root(),
+            document,
+        }
+    }
+
+    fn bounded_map(entries: &[(&str, i64)]) -> NifCallTermDocument {
+        let last = entries.len().checked_mul(2).expect("small test map");
+        let mut nodes = Vec::with_capacity(last.saturating_add(1));
+        nodes.push(NifLoadTermNode {
+            kind: NifLoadTermNodeKind::Map {
+                pair_count: entries.len(),
+            },
+            parent: None,
+            first_child: (last != 0).then_some(NifLoadTermNodeId(1)),
+            last_child: (last != 0).then_some(NifLoadTermNodeId(last)),
+            next_sibling: None,
+        });
+        for (index, (key, value)) in entries.iter().enumerate() {
+            let key_index = 1 + index * 2;
+            let value_index = key_index + 1;
+            nodes.push(NifLoadTermNode {
+                kind: NifLoadTermNodeKind::Atom(Atom::known(key)),
+                parent: Some(NifLoadTermNodeId(0)),
+                first_child: None,
+                last_child: None,
+                next_sibling: Some(NifLoadTermNodeId(value_index)),
+            });
+            nodes.push(NifLoadTermNode {
+                kind: NifLoadTermNodeKind::Small(*value),
+                parent: Some(NifLoadTermNodeId(0)),
+                first_child: None,
+                last_child: None,
+                next_sibling: (value_index < last).then_some(NifLoadTermNodeId(value_index + 1)),
+            });
+        }
+        bounded_root(nodes, Vec::new())
+    }
+
+    fn bounded_native_record(value: i64) -> NifCallTermDocument {
+        bounded_root(
+            vec![
+                NifLoadTermNode {
+                    kind: NifLoadTermNodeKind::NativeRecord {
+                        module: Atom::known("callback_record_module"),
+                        name: Atom::known("callback_record"),
+                        is_exported: true,
+                        field_names: NifLoadTermRange::new(0, 1),
+                    },
+                    parent: None,
+                    first_child: Some(NifLoadTermNodeId(1)),
+                    last_child: Some(NifLoadTermNodeId(1)),
+                    next_sibling: None,
+                },
+                NifLoadTermNode {
+                    kind: NifLoadTermNodeKind::Small(value),
+                    parent: Some(NifLoadTermNodeId(0)),
+                    first_child: None,
+                    last_child: None,
+                    next_sibling: None,
+                },
+            ],
+            vec![Atom::known("field")],
+        )
+    }
+
+    #[test]
+    fn constructed_and_decoded_documents_share_semantic_equality_order_and_hash() {
+        let bounded = Arc::new(NifLoadTermDocument::from_bounded_visit(
+            NifLoadTermDocumentParts {
+                nodes: vec![
+                    NifLoadTermNode {
+                        kind: NifLoadTermNodeKind::Tuple { arity: 2 },
+                        parent: None,
+                        first_child: Some(NifLoadTermNodeId(1)),
+                        last_child: Some(NifLoadTermNodeId(2)),
+                        next_sibling: None,
+                    },
+                    NifLoadTermNode {
+                        kind: NifLoadTermNodeKind::Small(7),
+                        parent: Some(NifLoadTermNodeId(0)),
+                        first_child: None,
+                        last_child: None,
+                        next_sibling: Some(NifLoadTermNodeId(2)),
+                    },
+                    NifLoadTermNode {
+                        kind: NifLoadTermNodeKind::Binary {
+                            bytes: NifLoadTermRange::new(0, 3),
+                            bit_len: 24,
+                        },
+                        parent: Some(NifLoadTermNodeId(0)),
+                        first_child: None,
+                        last_child: None,
+                        next_sibling: None,
+                    },
+                ],
+                root: NifLoadTermNodeId(0),
+                limbs: Vec::new(),
+                bytes: b"etf".to_vec(),
+                native_field_names: Vec::new(),
+            },
+        ));
+        let decoded = NifCallTermDocument::Bounded {
+            node: bounded.root(),
+            document: bounded,
+        };
+        let constructed = NifCallTermDocument::Tuple(vec![
+            Arc::new(NifCallTermDocument::Integer(7_u8.into())),
+            Arc::new(NifCallTermDocument::Binary(Arc::from(b"etf".as_slice()))),
+        ]);
+
+        assert_eq!(constructed, decoded);
+        assert_eq!(constructed.cmp(&decoded), core::cmp::Ordering::Equal);
+        assert_eq!(semantic_hash(&constructed), semantic_hash(&decoded));
+        assert_eq!(decoded.tuple_arity(), Some(2));
+        assert_eq!(
+            decoded
+                .tuple_field(1)
+                .and_then(|field| field.binary_bytes().map(<[u8]>::to_vec)),
+            Some(b"etf".to_vec())
+        );
+    }
+
+    #[test]
+    fn exact_order_uses_beam_ranks_and_sortable_float_bits() {
+        let integer = NifCallTermDocument::Integer(9_999_u32.into());
+        let negative_float = NifCallTermDocument::Float((-2.0_f64).to_bits());
+        let lesser_negative_float = NifCallTermDocument::Float((-1.0_f64).to_bits());
+        let negative_zero = NifCallTermDocument::Float((-0.0_f64).to_bits());
+        let positive_zero = NifCallTermDocument::Float(0.0_f64.to_bits());
+        let atom = NifCallTermDocument::Atom(Atom::known("a"));
+        let tuple = NifCallTermDocument::Tuple(Vec::new());
+        let nil = NifCallTermDocument::Nil;
+        let binary = NifCallTermDocument::Binary(Arc::from([]));
+
+        assert!(
+            integer < negative_float,
+            "every exact integer precedes floats"
+        );
+        assert!(negative_float < lesser_negative_float);
+        assert!(negative_zero < positive_zero);
+        assert!(lesser_negative_float < atom);
+        assert!(atom < tuple);
+        assert!(tuple < nil);
+        assert!(nil < binary);
+    }
+
+    #[test]
+    fn map_equality_order_and_hash_ignore_wire_pair_order_and_collapse_last_value() {
+        let first = bounded_map(&[("z", 1), ("a", 2)]);
+        let reordered = bounded_map(&[("a", 2), ("z", 1)]);
+        let duplicates = bounded_map(&[("z", 9), ("a", 2), ("z", 1)]);
+
+        assert_eq!(first, reordered);
+        assert_eq!(first.cmp(&reordered), Ordering::Equal);
+        assert_eq!(semantic_hash(&first), semantic_hash(&reordered));
+        assert_eq!(first, duplicates);
+        assert_eq!(semantic_hash(&first), semantic_hash(&duplicates));
+    }
+
+    #[test]
+    fn local_fun_semantics_ignore_representation_only_header_fields() {
+        let header = NifLoadFunHeader {
+            kind: NifLoadFunKind::Local,
+            module: Atom::known("callback_fun"),
+            function: Atom::known("first_name"),
+            arity: 2,
+            fun_label: 7,
+            index: 11,
+            old_index: 13,
+            old_uniq: 17,
+            new_uniq: Some([19; 16]),
+            creator: None,
+            env_len: 0,
+        };
+        let mut alternate = header.clone();
+        alternate.function = Atom::known("representation_only_name");
+        alternate.arity = 99;
+        alternate.fun_label = 23;
+        alternate.old_index = 29;
+        alternate.new_uniq = Some([31; 16]);
+
+        let first = bounded_root(
+            vec![NifLoadTermNode {
+                kind: NifLoadTermNodeKind::Fun(header),
+                parent: None,
+                first_child: None,
+                last_child: None,
+                next_sibling: None,
+            }],
+            Vec::new(),
+        );
+        let second = bounded_root(
+            vec![NifLoadTermNode {
+                kind: NifLoadTermNodeKind::Fun(alternate),
+                parent: None,
+                first_child: None,
+                last_child: None,
+                next_sibling: None,
+            }],
+            Vec::new(),
+        );
+
+        assert_eq!(first, second);
+        assert_eq!(first.cmp(&second), Ordering::Equal);
+        assert_eq!(semantic_hash(&first), semantic_hash(&second));
+    }
+
+    #[test]
+    fn native_record_semantics_include_metadata_and_ordered_field_values() {
+        let first = bounded_native_record(7);
+        let same = bounded_native_record(7);
+        let later = bounded_native_record(8);
+        let tuple = NifCallTermDocument::Tuple(Vec::new());
+        let map = bounded_map(&[]);
+
+        assert_eq!(first, same);
+        assert_eq!(semantic_hash(&first), semantic_hash(&same));
+        assert!(first < later);
+        assert!(tuple < first);
+        assert!(first < map);
+    }
 }

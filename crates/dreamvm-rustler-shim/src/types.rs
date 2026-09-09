@@ -1,4 +1,14 @@
 //! Rustler-compatible value types and call-scoped term helpers.
+//!
+//! The default backend supports the complete helper surface in this module.
+//! With `term-heap-kernel-migration`, resource destructor/down callbacks use
+//! immutable semantic documents. [`Term::into_binary`] and dynamic term
+//! predicates support that backend, as do the typed tuple codecs defined by
+//! [`crate::Encoder`] and [`crate::Decoder`]. The list helpers,
+//! [`ListIterator`], map helpers, [`MapIterator`], `atom::is_truthy`, Elixir
+//! struct helpers, and the `tuple` module still require a legacy raw term.
+//! Calling one of those helpers with a selected callback term panics before a
+//! mixed legacy/selected term can be created or inspected.
 
 use std::collections::{HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
@@ -114,6 +124,8 @@ pub struct Truthy(pub(crate) bool);
 ///
 /// Construct it by decoding a term or calling [`Term::into_list_iterator`].
 /// Like Rustler 0.37, reaching an improper tail panics at the NIF boundary.
+/// This raw-term iterator is unavailable in selected resource callbacks and
+/// panics when iteration attempts to inspect a selected document.
 pub struct ListIterator<'a> {
     term: Term<'a>,
 }
@@ -173,6 +185,8 @@ fn raw_map_pairs(term: Term<'_>) -> Option<Vec<(RawTerm, RawTerm)>> {
 /// DREAM snapshots the map's pairs when this iterator is constructed, so
 /// construction takes O(map size) time and storage. The iterator and the
 /// terms it yields remain tied to the normal NIF call and cannot cross threads.
+/// This raw-term iterator is unavailable in selected resource callbacks;
+/// construction panics before inspecting a selected document.
 pub struct MapIterator<'a> {
     map: Term<'a>,
     pairs: VecDeque<(RawTerm, RawTerm)>,
@@ -180,6 +194,10 @@ pub struct MapIterator<'a> {
 
 impl<'a> MapIterator<'a> {
     /// Construct an iterator for `map`, or return `None` for another term.
+    ///
+    /// # Panics
+    ///
+    /// Panics before inspecting a selected resource-callback document.
     pub fn new(map: Term<'a>) -> Option<MapIterator<'a>> {
         let pairs = raw_map_pairs(map)?;
         Some(Self {
@@ -267,13 +285,18 @@ impl<'a> Term<'a> {
     ///
     /// Returns `Error::BadArg` when this term is not a binary (see
     /// [`Binary::from_term`]); a proper iolist that is not itself a binary
-    /// is also rejected, unlike [`Self::decode_as_binary`].
+    /// is also rejected, unlike the legacy-only iodata-flattening helper.
     #[inline]
     pub fn into_binary(self) -> NifResult<Binary<'a>> {
         Binary::from_term(self)
     }
 
     /// Construct the empty list in `env`.
+    ///
+    /// # Panics
+    ///
+    /// Panics in a selected resource callback because this constructor requires
+    /// the legacy raw-term backend.
     #[inline]
     pub fn list_new_empty(env: Env<'a>) -> Term<'a> {
         Term::from_raw(env, RawTerm::nil())
@@ -286,6 +309,10 @@ impl<'a> Term<'a> {
     /// Returns `Error::BadArg` when this term is not a proper list
     /// (`ListIterator::new` returns `None` for anything but nil or a cons
     /// cell chain).
+    ///
+    /// # Panics
+    ///
+    /// Panics when iteration attempts to inspect a selected callback document.
     #[inline]
     pub fn into_list_iterator(self) -> NifResult<ListIterator<'a>> {
         ListIterator::new(self).ok_or(Error::BadArg)
@@ -299,6 +326,10 @@ impl<'a> Term<'a> {
     /// Returns `Error::BadArg` when the spine reaches anything other than
     /// nil (an improper tail or a non-list term), or when the length would
     /// overflow `usize`.
+    ///
+    /// # Panics
+    ///
+    /// Panics before inspecting a selected callback document.
     #[inline]
     pub fn list_length(self) -> NifResult<usize> {
         let mut cursor = self.raw();
@@ -321,6 +352,10 @@ impl<'a> Term<'a> {
     ///
     /// Returns `Error::BadArg` when this term is not a cons cell (nil or
     /// any non-list term).
+    ///
+    /// # Panics
+    ///
+    /// Panics before inspecting a selected callback document.
     #[inline]
     pub fn list_get_cell(self) -> NifResult<(Term<'a>, Term<'a>)> {
         match self.raw().view() {
@@ -341,6 +376,10 @@ impl<'a> Term<'a> {
     ///
     /// Returns `Error::BadArg` when the spine reaches anything other than
     /// nil (an improper tail or a non-list term).
+    ///
+    /// # Panics
+    ///
+    /// Panics before inspecting a selected callback document.
     #[inline]
     pub fn list_reverse(self) -> NifResult<Term<'a>> {
         let mut reversed = RawTerm::nil();
@@ -358,6 +397,11 @@ impl<'a> Term<'a> {
     }
 
     /// Prepend one encoded head, permitting either a proper or improper tail.
+    ///
+    /// # Panics
+    ///
+    /// Panics in a selected resource callback because this constructor requires
+    /// legacy raw terms for both values.
     #[inline]
     pub fn list_prepend(self, head: impl Encoder) -> Term<'a> {
         let env = self.get_env();
@@ -366,6 +410,11 @@ impl<'a> Term<'a> {
     }
 
     /// Construct an empty map in `env`.
+    ///
+    /// # Panics
+    ///
+    /// Panics in a selected resource callback because this constructor requires
+    /// the legacy raw-term backend.
     #[inline]
     pub fn map_new(env: Env<'a>) -> Term<'a> {
         Term::from_raw(env, RawTerm::map_from_pairs(Vec::new()))
@@ -379,6 +428,11 @@ impl<'a> Term<'a> {
     /// lengths, or when `keys` contains a duplicate under exact term
     /// equality (matching `enif_make_map_from_arrays`, which rejects
     /// duplicate keys rather than silently keeping the last one).
+    ///
+    /// # Panics
+    ///
+    /// Panics in a selected resource callback before converting encoded values
+    /// to legacy raw terms.
     #[inline]
     pub fn map_from_arrays(
         env: Env<'a>,
@@ -406,6 +460,11 @@ impl<'a> Term<'a> {
     /// Returns `Error::BadArg` when `keys` and `values` have different
     /// lengths, or when `keys` contains a duplicate under exact term
     /// equality.
+    ///
+    /// # Panics
+    ///
+    /// Panics in a selected resource callback before inspecting the term
+    /// arrays as legacy raw terms.
     #[inline]
     pub fn map_from_term_arrays(
         env: Env<'a>,
@@ -430,6 +489,11 @@ impl<'a> Term<'a> {
     ///
     /// Returns `Error::BadArg` when `pairs` contains a duplicate key under
     /// exact term equality.
+    ///
+    /// # Panics
+    ///
+    /// Panics in a selected resource callback before converting encoded pairs
+    /// to legacy raw terms.
     #[inline]
     pub fn map_from_pairs(
         env: Env<'a>,
@@ -453,6 +517,10 @@ impl<'a> Term<'a> {
     ///
     /// Returns `Error::BadArg` when this term is not a map, or when the
     /// encoded `key` is not present under exact term equality.
+    ///
+    /// # Panics
+    ///
+    /// Panics before inspecting a selected callback document as a legacy map.
     #[inline]
     pub fn map_get(self, key: impl Encoder) -> NifResult<Term<'a>> {
         let env = self.get_env();
@@ -468,6 +536,10 @@ impl<'a> Term<'a> {
     /// # Errors
     ///
     /// Returns `Error::BadArg` when this term is not a map.
+    ///
+    /// # Panics
+    ///
+    /// Panics before inspecting a selected callback document as a legacy map.
     #[inline]
     pub fn map_size(self) -> NifResult<usize> {
         match self.raw().view() {
@@ -482,6 +554,11 @@ impl<'a> Term<'a> {
     /// # Errors
     ///
     /// Returns `Error::BadArg` when this term is not a map.
+    ///
+    /// # Panics
+    ///
+    /// Panics before inspecting a selected callback document or encoded value
+    /// as a legacy raw term.
     #[inline]
     pub fn map_put(self, key: impl Encoder, value: impl Encoder) -> NifResult<Term<'a>> {
         let env = self.get_env();
@@ -498,6 +575,11 @@ impl<'a> Term<'a> {
     /// # Errors
     ///
     /// Returns `Error::BadArg` when this term is not a map.
+    ///
+    /// # Panics
+    ///
+    /// Panics before inspecting a selected callback document or encoded key as
+    /// a legacy raw term.
     #[inline]
     pub fn map_remove(self, key: impl Encoder) -> NifResult<Term<'a>> {
         let env = self.get_env();
@@ -513,6 +595,11 @@ impl<'a> Term<'a> {
     ///
     /// Returns `Error::BadArg` when this term is not a map, or when the
     /// encoded `key` is not already present under exact term equality.
+    ///
+    /// # Panics
+    ///
+    /// Panics before inspecting a selected callback document or encoded value
+    /// as a legacy raw term.
     #[inline]
     pub fn map_update(self, key: impl Encoder, new_value: impl Encoder) -> NifResult<Term<'a>> {
         let env = self.get_env();
@@ -565,6 +652,11 @@ pub mod atom {
     }
 
     /// Apply BEAM truthiness: only `false` and `nil` are falsey.
+    ///
+    /// # Panics
+    ///
+    /// Panics before inspecting a selected resource-callback document because
+    /// this compatibility helper still requires a legacy raw term.
     #[inline]
     pub fn is_truthy(term: Term<'_>) -> bool {
         !matches!(
@@ -588,6 +680,11 @@ pub mod elixir_struct {
     ///
     /// Returns `Error::BadArg` when `map` is not a map, has no `__struct__`
     /// key, or that key's value is not an atom.
+    ///
+    /// # Panics
+    ///
+    /// Panics before inspecting a selected resource-callback document because
+    /// the map helpers remain legacy-only.
     #[inline]
     pub fn get_ex_struct_name(map: Term<'_>) -> NifResult<Atom> {
         map.map_get(super::atom::__struct__())
@@ -603,6 +700,11 @@ pub mod elixir_struct {
     ///
     /// Returns `Error::BadArg` when `struct_module` is not valid Latin-1,
     /// or is too long for the atom table (see [`Atom::from_str`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics in a selected resource callback because map construction remains
+    /// legacy-only.
     #[inline]
     pub fn make_ex_struct<'a>(env: Env<'a>, struct_module: &str) -> NifResult<Term<'a>> {
         let module = Atom::from_str(env, struct_module)?;
@@ -627,6 +729,11 @@ pub mod map {
     use crate::{Env, Term};
 
     /// Construct an empty map in `env`.
+    ///
+    /// # Panics
+    ///
+    /// Panics in a selected resource callback because map construction remains
+    /// legacy-only.
     #[inline]
     pub fn map_new(env: Env<'_>) -> Term<'_> {
         Term::map_new(env)
@@ -642,6 +749,11 @@ pub mod tuple {
     /// # Errors
     ///
     /// Returns `Error::BadArg` when `term` is not a tuple.
+    ///
+    /// # Panics
+    ///
+    /// Panics before inspecting a selected resource-callback document. Typed
+    /// tuple decoding through [`crate::Decoder`] remains supported.
     pub fn get_tuple(term: Term<'_>) -> Result<Vec<Term<'_>>, Error> {
         let values = term.raw().as_tuple().ok_or(Error::BadArg)?;
         let env = term.get_env();
@@ -652,6 +764,11 @@ pub mod tuple {
     }
 
     /// Construct a tuple from call-scoped terms.
+    ///
+    /// # Panics
+    ///
+    /// Panics in a selected resource callback. Encode a Rust tuple through
+    /// [`crate::Encoder`] for the supported selected path.
     pub fn make_tuple<'a>(env: Env<'a>, terms: &[Term<'_>]) -> Term<'a> {
         Term::from_raw(
             env,

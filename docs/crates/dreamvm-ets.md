@@ -346,14 +346,23 @@ and table deletion removes its reverse-index entries.
 
 ## Lifecycle and access
 
-Every table has one owner. When the owner exits, the scheduler calls
-`EtsOwnerExitHook`:
+Every table has one owner. When the owner exits, the default scheduler calls
+`EtsOwnerExitHook`; the selected scheduler settles the same rule directly in
+the VM-qualified resident directory:
 
 - a table with a live configured heir transfers to the heir and emits the
   `ETS-TRANSFER` message when configured with `{heir, Pid, Data}`;
 - the `{heir, Pid}` shorthand transfers ownership silently, matching OTP's
   internal no-value sentinel rather than inventing default transfer data; or
 - the table is removed.
+
+Selected settlement removes an unheired table from its name, reference, and
+table indexes under one directory generation. A live-heir transfer changes
+the table owner before the scheduler queues the message. Named handles remain
+canonical atoms, anonymous handles are rebuilt as their payload-bearing magic
+references, and transfer data crosses as an immutable owned role. Destination
+capacity retry therefore retains the exact semantic source without exposing a
+process word or a raw detached term.
 
 `give_away` performs the same ownership transfer explicitly. Access checks use
 the calling process and the current access mode. Public Rust entry points retain

@@ -30,7 +30,7 @@ use dreamvm_term::Term;
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, Ref};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
-    DetachedTerm, OwnedTerm, PreparedTermBuildPlan, RegionSetTermBuildRejection, ResourceRef,
+    DetachedTerm, OwnedTerm, Port, PreparedTermBuildPlan, RegionSetTermBuildRejection, ResourceRef,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use erly_symbols::Atom;
@@ -724,6 +724,123 @@ pub enum CrossSchedMonitorObject {
     },
 }
 
+/// BEAM-visible object retained by a selected cross-scheduler port DOWN.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CrossSchedPortMonitorObject {
+    /// A monitor established directly against one port handle.
+    Handle(Port),
+    /// A monitor established through one registered local port name.
+    Name(AtomIndex),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl CrossSchedPortMonitorObject {
+    fn assert_owned_root_contract(&self) {
+        match self {
+            Self::Handle(port) => {
+                let _: &Port = port;
+            }
+            Self::Name(name) => {
+                let _: &AtomIndex = name;
+            }
+        }
+    }
+}
+
+/// Move-only selected port-monitor DOWN source.
+///
+/// The reason owner remains in this carrier until the destination scheduler
+/// either restores the exact signal for retry or consumes it into the resident
+/// delivery transaction. If a closed scheduler inbox abandons the carrier,
+/// its destructor contains retirement of the reason owner.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct CrossSchedPortMonitorDown {
+    target: Option<Pid>,
+    mref: Option<Ref>,
+    object: Option<CrossSchedPortMonitorObject>,
+    reason: Option<OwnedTerm>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl CrossSchedPortMonitorDown {
+    /// Create one exact cross-scheduler port-monitor DOWN source.
+    pub fn new(
+        target: Pid,
+        mref: Ref,
+        object: CrossSchedPortMonitorObject,
+        reason: OwnedTerm,
+    ) -> Self {
+        Self {
+            target: Some(target),
+            mref: Some(mref),
+            object: Some(object),
+            reason: Some(reason),
+        }
+    }
+
+    /// Destination process used by the scheduler router.
+    #[must_use]
+    pub fn target(&self) -> &Pid {
+        self.target
+            .as_ref()
+            .expect("a live port-monitor DOWN carrier retains its target")
+    }
+
+    /// Consume the carrier into its exact resident-delivery roles.
+    #[must_use]
+    pub fn into_parts(mut self) -> (Pid, Ref, CrossSchedPortMonitorObject, OwnedTerm) {
+        (
+            self.target
+                .take()
+                .expect("a live port-monitor DOWN carrier retains its target"),
+            self.mref
+                .take()
+                .expect("a live port-monitor DOWN carrier retains its reference"),
+            self.object
+                .take()
+                .expect("a live port-monitor DOWN carrier retains its object"),
+            self.reason
+                .take()
+                .expect("a live port-monitor DOWN carrier retains its reason"),
+        )
+    }
+
+    fn assert_owned_root_contract(&self) {
+        let _: &Pid = self.target();
+        let _: &Ref = self
+            .mref
+            .as_ref()
+            .expect("a live port-monitor DOWN carrier retains its reference");
+        self.object
+            .as_ref()
+            .expect("a live port-monitor DOWN carrier retains its object")
+            .assert_owned_root_contract();
+        let _: &OwnedTerm = self
+            .reason
+            .as_ref()
+            .expect("a live port-monitor DOWN carrier retains its reason");
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for CrossSchedPortMonitorDown {
+    fn drop(&mut self) {
+        let Some(reason) = self.reason.take() else {
+            return;
+        };
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason)))
+        {
+            // A hostile retirement panic payload may itself panic on drop.
+            // Forget it so abandoning this cross-thread carrier cannot unwind.
+            std::mem::forget(incident);
+        }
+    }
+}
+
 impl CrossSchedMonitorObject {
     fn assert_detached_root_contract(&self) {
         match self {
@@ -859,6 +976,13 @@ pub enum CrossSchedSignal {
         #[cfg(feature = "term-heap-kernel-migration")]
         reason: OwnedTerm,
     },
+    /// A port-monitor DOWN routed to its observer's owning scheduler.
+    ///
+    /// The destination builds `{'DOWN', Ref, port, Object, Reason}` only under
+    /// its resident inventory, then removes the matching outgoing monitor
+    /// origin. The immutable reason remains in this FIFO carrier on refusal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    PortMonitorDown(CrossSchedPortMonitorDown),
     /// An exit signal (`erlang:exit/2`, link propagation across schedulers).
     /// `target` is the recipient; `from` is the signalling process; `reason` is
     /// the exit reason term.
@@ -1095,6 +1219,7 @@ pub enum CrossSchedSignal {
         suspender: Pid,
     },
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     /// A cross-scheduler `erlang:cancel_timer/1,2` / `read_timer/1,2` routed to
     /// the scheduler that armed the timer.
     ///
@@ -1251,6 +1376,10 @@ impl CrossSchedSignal {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &OwnedTerm = reason;
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::PortMonitorDown(down) => {
+                down.assert_owned_root_contract();
+            }
             Self::Exit {
                 target,
                 from,
@@ -1348,6 +1477,7 @@ impl CrossSchedSignal {
                 let _: &Pid = target;
                 let _: &Pid = suspender;
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::AccessTimer {
                 arming_home,
                 timer_ref,
@@ -1371,6 +1501,12 @@ impl CrossSchedSignal {
         let _: fn(&OwnedMessageEnvelope) = OwnedMessageEnvelope::assert_owned_root_contract;
         let _: fn(&CrossSchedMonitorObject) =
             CrossSchedMonitorObject::assert_detached_root_contract;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: fn(&CrossSchedPortMonitorObject) =
+            CrossSchedPortMonitorObject::assert_owned_root_contract;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: fn(&CrossSchedPortMonitorDown) =
+            CrossSchedPortMonitorDown::assert_owned_root_contract;
         let _: fn(&CrossSchedSystemTask) = CrossSchedSystemTask::assert_detached_root_contract;
         let _: fn(&IntrospectItems) = IntrospectItems::assert_detached_root_contract;
     }
@@ -1963,6 +2099,9 @@ impl CrossSchedSignal {
             | CrossSchedSignal::ResumeProcess { target, .. }
             | CrossSchedSignal::ReleaseSuspend { target, .. }
             | CrossSchedSignal::SetTraceFlags { target, .. } => target,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            CrossSchedSignal::PortMonitorDown(down) => down.target(),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             // `AccessTimer` routes by `arming_home` through the by-home control
             // router, not by a target pid; `requester` is the reply destination.
             // This arm exists only so the router can name a pid uniformly. It is
@@ -3778,6 +3917,86 @@ impl<T> Drop for Receiver<T> {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn closing_receiver_contains_abandoned_port_down_reason_retirement() {
+        struct PanicsOnDrop {
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl dreamvm_term::ErasedResource for PanicsOnDrop {
+            fn is_closed(&self) -> bool {
+                false
+            }
+
+            fn force_close(&self) {}
+
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        impl Drop for PanicsOnDrop {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+                panic!("hostile abandoned port-DOWN reason retirement");
+            }
+        }
+
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let target = domain.mint_pid(7, 0).expect("fixture observer identity");
+        let mref = domain
+            .mint_ref([8, 0, 0])
+            .expect("fixture monitor identity");
+        let port = domain.mint_port(9).expect("fixture port identity");
+        let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain);
+        let (_term_owner, lease) = runtime
+            .claim_term_domain_owner()
+            .expect("fixture runtime claims one term domain");
+        let drops = Arc::new(AtomicUsize::new(0));
+        let resource = ResourceRef::from_erased(
+            Arc::new(PanicsOnDrop {
+                drops: Arc::clone(&drops),
+            }),
+            "cross_sched::PanicsOnDrop",
+        );
+        let plan = PreparedTermBuildPlan::build(0, move |builder, _roots| {
+            let resource = builder.resource(resource)?;
+            builder.select_result(resource)
+        })
+        .expect("fixture resource plan");
+        let (reason, retirement_incident) = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            &lease,
+            plan,
+            |_atom| -> Result<AtomIndex, core::convert::Infallible> {
+                unreachable!("the resource-only plan has no atoms")
+            },
+        ) {
+            Ok(built) => built,
+            Err(_) => panic!("fixture resource owner build"),
+        };
+        assert!(!retirement_incident);
+        let carrier = CrossSchedPortMonitorDown::new(
+            target.clone(),
+            mref.clone(),
+            CrossSchedPortMonitorObject::Handle(port.clone()),
+            reason,
+        );
+        assert_eq!(carrier.target(), &target);
+        let (moved_target, moved_mref, moved_object, moved_reason) = carrier.into_parts();
+        assert_eq!(moved_target, target);
+        assert_eq!(moved_mref, mref);
+        assert_eq!(moved_object, CrossSchedPortMonitorObject::Handle(port));
+
+        let (sender, receiver) = Channel::<CrossSchedSignal>::new();
+        sender.send(CrossSchedSignal::PortMonitorDown(
+            CrossSchedPortMonitorDown::new(moved_target, moved_mref, moved_object, moved_reason),
+        ));
+        drop(sender);
+        assert!(std::panic::catch_unwind(|| drop(receiver)).is_ok());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
 
     #[cfg(feature = "term-heap-kernel-migration")]
     fn poll_liveness(wait: &mut ProcessLivenessWait) -> std::task::Poll<bool> {

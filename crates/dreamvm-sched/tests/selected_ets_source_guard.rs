@@ -1,4 +1,4 @@
-//! Structural laws for selected ETS lookup and membership settlement.
+//! Structural laws for selected ETS point, lifecycle, and owner-exit settlement.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -166,6 +166,60 @@ fn new_and_delete_table_use_prepublication_resident_transactions() {
         result < publication,
         "delete result allocation must precede commit"
     );
+}
+
+#[test]
+fn owner_exit_moves_selected_tables_before_semantic_transfer_publication() {
+    let lower = source("crates/dreamvm-ets/src/selected_registry.rs");
+    let settle = rust_item(&lower, "pub fn handle_owner_exit(");
+    for law in [
+        "owned.sort_unstable_by_key(|table| table.id().0)",
+        ".filter(|(heir, _)| heir_is_live(heir))",
+        "metadata.owner = heir.clone()",
+        "handle: table.public_handle()",
+        "references.remove(table.tid.identity())",
+        "names.remove(table.name())",
+        "*generation = next_generation",
+    ] {
+        assert!(settle.contains(law), "missing owner-exit law: {law}");
+    }
+
+    let helpers = source("crates/dreamvm-sched/src/run_loop/helpers.rs");
+    let encode = rust_item(&helpers, "impl Encode for SelectedEtsOwnerTransferEvent");
+    for law in [
+        "fn selected_owned_role_count(&self) -> usize",
+        "context.magic_reference(tid.identity().clone(), tid.payload())",
+        "context.owned_role(self.data.clone())",
+        "context.tuple(&[tag, handle, previous_owner, data])",
+    ] {
+        assert!(encode.contains(law), "missing transfer encoding law: {law}");
+    }
+    let queue = rust_item(&helpers, "pub(crate) fn queue_selected_ets_owner_transfer(");
+    assert!(queue.contains("SelectedHostSendSource::from_typed"));
+    assert!(queue.contains("SendDest::LocalPid(recipient)"));
+    assert!(queue.contains("source.retire_with_incident()"));
+
+    let exit_policy = source("crates/dreamvm-sched/src/run_loop/exit_policy.rs");
+    let cleanup = rust_item(&exit_policy, "pub(super) fn cleanup_owned_ets_tables(");
+    let transfer = cleanup
+        .find("resident_ets_registry")
+        .expect("selected cleanup reaches the resident ETS directory");
+    let publish = cleanup
+        .find("queue_selected_ets_owner_transfer")
+        .expect("selected cleanup publishes the semantic transfer source");
+    assert!(
+        transfer < publish,
+        "table transfer must precede mailbox publication"
+    );
+    assert!(cleanup.contains("self.kernel.resident_is_alive_observed(heir)"));
+    assert!(cleanup.contains("host_op_sender_for_resident(transfer.recipient())"));
+    assert!(!cleanup.contains("self.kernel.contains_resident(heir)"));
+
+    let run_loop = source("crates/dreamvm-sched/src/run_loop/mod.rs");
+    let legacy_cleanup = run_loop
+        .find("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    fn cleanup_owned_ets_tables(")
+        .expect("the raw active-slot ETS cleanup remains default-only");
+    assert!(legacy_cleanup > 0);
 }
 
 #[test]

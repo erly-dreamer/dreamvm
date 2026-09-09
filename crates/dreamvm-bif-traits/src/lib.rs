@@ -402,6 +402,17 @@ pub trait NifExternalTermDecoder {
     /// checks; implementations return `None` for malformed or unsupported
     /// input.
     fn decode_nif_external_term(&mut self, data: &[u8], safe: bool) -> Option<(Term, usize)>;
+
+    /// Decode one version-prefixed ETF term into the immutable selected call
+    /// document without materializing a legacy DREAM term.
+    fn decode_nif_external_term_selected(
+        &mut self,
+        data: &[u8],
+        safe: bool,
+    ) -> Option<(std::sync::Arc<NifCallTermDocument>, usize)> {
+        let _ = (data, safe);
+        None
+    }
 }
 
 /// Narrow VM-owned reference allocator used only by Rustler callback
@@ -503,6 +514,18 @@ pub trait NifResourceCallbackEnv: NifReferenceMint + NifExternalTermDecoder {
     /// A successful send uses an undefined sender and sequence token and does
     /// not emit a sender trace event.
     fn nif_send(&mut self, target: &Pid, msg: Term) -> bool;
+
+    /// Deliver one immutable selected callback document with no sender or
+    /// sequence token.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn nif_send_selected(
+        &mut self,
+        target: &Pid,
+        msg: std::sync::Arc<NifCallTermDocument>,
+    ) -> bool {
+        let _ = (target, msg);
+        false
+    }
 }
 
 /// Hooks process-aware and higher-order native code invokes on per-process

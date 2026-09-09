@@ -17,6 +17,8 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(test)]
 use dreamvm_node_substrate::HostOpSender;
 use dreamvm_node_substrate::{HostMonitorTarget, HostOp, SendDest, SubstrateError};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_node_substrate::{SelectedHostSendSource, SelectedNativeTimerDestination};
 use dreamvm_process::PidGenerator;
 use dreamvm_term::{
     OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term as DreamTerm, next_ref_counter,
@@ -386,10 +388,16 @@ impl<'a> Context<'a> {
         {
             return Err(EffectError::ForeignTimer(timer.clone()));
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.queue(HostOp::CancelNativeTimer {
             ref_: timer.clone(),
             ack: None,
-        })
+        })?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.host_op_tx
+            .send_selected_native_timer_access(self.service_pid.clone(), timer.clone(), true, None)
+            .map_err(|_| EffectError::VmStopped)?;
+        Ok(())
     }
 
     /// Queue a node-wide scan for the live process using the most memory.
@@ -484,6 +492,7 @@ impl<'a> Context<'a> {
         })
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn arm_timer(
         &mut self,
         destination: EtfTerm,
@@ -514,6 +523,41 @@ impl<'a> Context<'a> {
             deferred: false,
             ack: None,
         })?;
+        Ok(reference)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn arm_timer(
+        &mut self,
+        destination: EtfTerm,
+        after_ms: u64,
+        message: EtfTerm,
+        wrapped: bool,
+    ) -> Result<DreamRef, EffectError> {
+        let destination = timer_destination(&destination, self.host_op_tx.identity_domain())
+            .ok_or_else(|| EffectError::InvalidTimerDestination(destination.clone()))?;
+        let source = SelectedHostSendSource::from_etf(&message, self.host_op_tx.identity_domain())
+            .map_err(|error| EffectError::TermConversion(error.into()))?;
+        let reference = self
+            .host_op_tx
+            .identity_domain()
+            .mint_ref(ref_counter_words(next_ref_counter()))
+            .expect("fresh callback timer ref uses valid words");
+        self.host_op_tx
+            .send_selected_native_timer_source(
+                self.service_pid.clone(),
+                reference.clone(),
+                destination,
+                after_ms,
+                source,
+                wrapped,
+                false,
+                None,
+            )
+            .map_err(|source| {
+                crate::retire_selected_host_send_source(source);
+                EffectError::VmStopped
+            })?;
         Ok(reference)
     }
 
@@ -580,6 +624,7 @@ fn send_destination(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn timer_destination(
     destination: &EtfTerm,
     identity_domain: &dreamvm_term::VmIdentityDomain,
@@ -592,6 +637,22 @@ fn timer_destination(
                 .then(|| DreamTerm::pid(pid))
         }
         EtfTerm::Atom(name) => Some(DreamTerm::atom(name.clone())),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn timer_destination(
+    destination: &EtfTerm,
+    identity_domain: &dreamvm_term::VmIdentityDomain,
+) -> Option<SelectedNativeTimerDestination> {
+    match destination {
+        EtfTerm::Pid(pid) => identity_domain
+            .classify_pid(pid.clone(), None)
+            .ok()
+            .filter(|pid| pid.local_parts(identity_domain).is_some())
+            .map(SelectedNativeTimerDestination::Pid),
+        EtfTerm::Atom(name) => Some(SelectedNativeTimerDestination::Name(name.clone())),
         _ => None,
     }
 }

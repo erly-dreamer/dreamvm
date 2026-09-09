@@ -14,6 +14,30 @@ use dreamvm_term::Term as RawTerm;
 
 use crate::{Decoder, Encoder, Env, Error, LocalPid, Monitor, NifResult, Resource, Term};
 
+thread_local! {
+    static RESOURCE_CALLBACK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn with_resource_callback_context<R>(body: impl FnOnce() -> R) -> R {
+    struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            RESOURCE_CALLBACK_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
+
+    RESOURCE_CALLBACK_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+    let guard = Guard;
+    let result = body();
+    drop(guard);
+    result
+}
+
+fn in_resource_callback_context() -> bool {
+    RESOURCE_CALLBACK_DEPTH.with(|depth| depth.get() != 0)
+}
+
 /// A shared Rust resource that can also be owned by BEAM terms.
 ///
 /// `ResourceArc<T>` behaves like an immutable [`std::sync::Arc`]: cloning the handle does
@@ -22,12 +46,17 @@ use crate::{Decoder, Encoder, Env, Error, LocalPid, Monitor, NifResult, Resource
 ///
 /// Construction is available while a normal or admitted dirty NIF call from
 /// the resource's registered module generation is running. A resource
-/// destructor may also construct a resource while its retained exact generation
-/// remains searchable and the VM is running. ERTS defines no supported resource
-/// allocation behavior in its load/upgrade contexts; DREAM vetoes an attempted
-/// allocation in its Rustler load callback. Encoding may occur from any later
-/// loaded-resource call in the same DREAM VM. Decoding is stricter: the current
-/// module generation must own the exact registered resource type.
+/// destructor or process-down callback may also construct a resource while its
+/// retained exact generation remains searchable and the VM is running. ERTS
+/// defines no supported resource allocation behavior in its load/upgrade
+/// contexts; DREAM vetoes an attempted allocation in its Rustler load callback.
+/// On the default legacy backend,
+/// encoding may occur from any later loaded-resource call in the same DREAM VM.
+/// Decoding is stricter: the current module generation must own the exact
+/// registered resource type. Selected resource callbacks do not encode or
+/// decode the opaque resource-reference term. They may still construct a
+/// registered resource and expose its bytes through
+/// [`make_binary`](Self::make_binary).
 ///
 /// After the final Rust or BEAM owner releases the allocation, DREAM queues a
 /// custom destructor or non-trivial ordinary Rust `Drop` as scheduler
@@ -36,13 +65,13 @@ use crate::{Decoder, Encoder, Env, Error, LocalPid, Monitor, NifResult, Resource
 ///
 /// # Panics
 ///
-/// [`new`](Self::new) panics outside a scoped loaded-resource NIF call or
-/// destructor (including during DREAM's Rustler module-load callback), or when
-/// `T` was not registered by that exact module generation. Destructor-time
-/// construction also panics after that callback's generation is unlinked. It
-/// panics when the VM is stopping or its finalizer admission/storage bound is
-/// exhausted. Encoding panics outside such a scoped call or when the
-/// destination belongs to another DREAM VM.
+/// [`new`](Self::new) panics outside a scoped loaded-resource NIF call,
+/// destructor, or process-down callback (including during DREAM's Rustler
+/// module-load callback), or when `T` was not registered by that exact module
+/// generation. Callback-time construction also panics after that callback's
+/// generation is unlinked. It panics when the VM is stopping or its finalizer
+/// admission/storage bound is exhausted. Encoding panics outside such a scoped
+/// call or when the destination belongs to another DREAM VM.
 pub struct ResourceArc<T>
 where
     T: Resource,
@@ -76,7 +105,9 @@ where
     /// minting the magic reference fails; or when the underlying allocation
     /// fails because the VM is stopping or its finalizer admission bound
     /// (1,048,576 permits) is exhausted. See the type-level `# Panics`
-    /// section above for the full scoping contract.
+    /// section above for the full scoping contract. Encoding or decoding a
+    /// `ResourceArc` in a selected resource callback panics before a legacy raw
+    /// term can enter that callback's semantic document arena.
     pub fn new(data: T) -> Self {
         if crate::init_resource_allocation::mark_attempt() {
             panic!("rustler::ResourceArc::new is not allowed during a NIF load callback");
@@ -111,9 +142,15 @@ where
     /// The returned binary keeps this exact resource allocation alive even
     /// after every Rust handle and resource-reference term is dropped. Checked
     /// sub-binaries through 64 bytes are copied by the VM and therefore stop
-    /// owning the resource; larger views keep the same owner. A later
-    /// `ResourceArc<T>` or `&T` decoder accepts a retained resource binary just
-    /// as it accepts the opaque resource reference.
+    /// owning the resource; larger views keep the same owner. On the legacy
+    /// backend, a later `ResourceArc<T>` or `&T` decoder accepts a retained
+    /// resource binary just as it accepts the opaque resource reference.
+    ///
+    /// Under `term-heap-kernel-migration`, a resource callback records the
+    /// selector's exact native-resource binary lease in its immutable semantic
+    /// document. It neither copies the bytes nor constructs a raw term. Sending
+    /// that binary builds the resource-backed binary under the destination
+    /// process owner, while the lease retains the allocation and generation.
     ///
     /// # Examples
     ///
@@ -163,15 +200,33 @@ where
             );
         }
 
-        let raw = self
-            .allocation
-            .compat_binary_from_selector(selector)
-            .unwrap_or_else(|_| {
-                std::panic::resume_unwind(Box::new(
-                    "rustler::ResourceArc::make_binary selector panicked",
-                ))
-            });
-        let term = Term::from_raw(env, raw);
+        let term = match env.term_backend {
+            crate::CallTermBackend::Legacy => {
+                let raw = self
+                    .allocation
+                    .compat_binary_from_selector(selector)
+                    .unwrap_or_else(|_| {
+                        std::panic::resume_unwind(Box::new(
+                            "rustler::ResourceArc::make_binary selector panicked",
+                        ))
+                    });
+                Term::from_raw(env, raw)
+            }
+            crate::CallTermBackend::Selected => {
+                let lease = self
+                    .allocation
+                    .compat_binary_lease_from_selector(selector)
+                    .unwrap_or_else(|_| {
+                        std::panic::resume_unwind(Box::new(
+                            "rustler::ResourceArc::make_binary selector panicked",
+                        ))
+                    });
+                Term::from_selected(
+                    env,
+                    std::sync::Arc::new(crate::SelectedCallTerm::NativeResourceBinary(lease)),
+                )
+            }
+        };
         crate::Binary::from_term(term)
             .expect("a resource-owned byte selector must produce a complete binary")
     }
@@ -203,27 +258,35 @@ where
 
     /// Monitor one live local process on behalf of this resource.
     ///
-    /// Scheduler-thread calls require `Some(env)` and off-scheduler calls
-    /// require `None`, matching Rustler. A dead target, foreign-VM pid, missing
-    /// `Resource::down` callback, stopping VM, or exhausted monitor admission
-    /// returns `None`.
+    /// Process NIF calls pass `Some(env)`. A destructor/down callback may call
+    /// [`Env::monitor`] with its no-caller environment or call this method
+    /// directly with `None`; the explicit resource-callback context makes that
+    /// `None` valid even though callbacks install the scheduler-thread marker.
+    /// Off-scheduler host code also passes `None`. A dead target, foreign-VM
+    /// pid, missing `Resource::down` callback, stopping VM, or exhausted monitor
+    /// admission returns `None`.
     ///
     /// # Panics
     ///
-    /// Panics if `caller_env` is `None` while called from a scheduler
-    /// thread, or `Some(_)` while called off a scheduler thread. Callers
-    /// must pass `Some(env)` from a NIF (scheduler thread) and `None` from
-    /// a resource callback or other off-scheduler context, matching
-    /// upstream Rustler's `ResourceArc::monitor` contract.
+    /// Panics when `caller_env` is `None` in a scheduler context that is not an
+    /// admitted resource callback, or when it is `Some(_)` off a scheduler
+    /// thread. A callback `Env` carries no process caller, so it grants no
+    /// caller-domain filter; resource, VM, and target identity checks still
+    /// apply.
     pub fn monitor(&self, caller_env: Option<Env<'_>>, pid: &LocalPid) -> Option<Monitor> {
         if !T::IMPLEMENTS_DOWN {
             return None;
         }
         if dreamvm_bif_traits::scheduler_thread::is_scheduler_thread() {
-            let env = caller_env
-                .expect("rustler::ResourceArc::monitor requires Some(env) on a scheduler thread");
-            if !env.pid().belongs_to(&pid.1) {
-                return None;
+            if let Some(env) = caller_env {
+                if env.has_process_caller() && !env.pid().belongs_to(&pid.1) {
+                    return None;
+                }
+            } else {
+                assert!(
+                    in_resource_callback_context(),
+                    "rustler::ResourceArc::monitor requires Some(env) in a process NIF call",
+                );
             }
         } else {
             assert!(
@@ -240,22 +303,33 @@ where
     ///
     /// Returns `true` only once. Tokens from another resource or VM, tokens
     /// already claimed by process exit, and repeated demonitor calls return
-    /// `false`.
+    /// `false`. Process NIF calls pass `Some(env)`. A destructor/down callback
+    /// may use [`Env::demonitor`] or call this method directly with `None`, and
+    /// off-scheduler host code also passes `None`.
     ///
     /// # Panics
     ///
-    /// Panics if `caller_env` is `None` while called from a scheduler
-    /// thread, or `Some(_)` while called off a scheduler thread. Same
-    /// contract as [`Self::monitor`].
+    /// Panics when `caller_env` is `None` in a scheduler context that is not an
+    /// admitted resource callback, or when it is `Some(_)` off a scheduler
+    /// thread. Same caller-domain contract as [`Self::monitor`].
     pub fn demonitor(&self, caller_env: Option<Env<'_>>, monitor: &Monitor) -> bool {
         if !T::IMPLEMENTS_DOWN {
             return false;
         }
         let caller_domain = if dreamvm_bif_traits::scheduler_thread::is_scheduler_thread() {
-            let env = caller_env
-                .expect("rustler::ResourceArc::demonitor requires Some(env) on a scheduler thread");
-            let caller = env.pid();
-            Some(caller.1)
+            if let Some(env) = caller_env {
+                if env.has_process_caller() {
+                    Some(env.pid().1)
+                } else {
+                    None
+                }
+            } else {
+                assert!(
+                    in_resource_callback_context(),
+                    "rustler::ResourceArc::demonitor requires Some(env) in a process NIF call",
+                );
+                None
+            }
         } else {
             assert!(
                 caller_env.is_none(),

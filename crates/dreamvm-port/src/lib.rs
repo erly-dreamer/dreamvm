@@ -142,9 +142,10 @@ pub use table::{
     GuardedBusyPortSuspends, GuardedPortDeliveries, GuardedPortMonitorDowns, PortInfoSnapshot,
     PreparedPortCommand, PreparedPortConnect, PreparedPortDataSet, PreparedPortDemonitor,
     PreparedPortMonitor, PreparedPortMonitorNoproc, PreparedPortOpenCommit,
-    PreparedPortOpenIdentity, PreparedPortRamCommand, PreparedPortUnlink, SelectedClosedPort,
-    SelectedPortCommandPreparation, SelectedPortDataPreparation, SelectedPortDataSet,
-    SelectedPortDataSnapshot, SelectedPortDataUpdate, SelectedPortDelivery, SelectedPortRemoval,
+    PreparedPortOpenIdentity, PreparedPortOwnerClose, PreparedPortRamCommand, PreparedPortUnlink,
+    SelectedClosedPort, SelectedPortCommandPreparation, SelectedPortDataPreparation,
+    SelectedPortDataSet, SelectedPortDataSnapshot, SelectedPortDataUpdate, SelectedPortDelivery,
+    SelectedPortOwnerCloseCommit, SelectedPortRemoval,
 };
 pub use table::{
     PortDownObject, PortIdentityError, PortMonitor, PortMonitorDown, PortSnapshot, PortTable,

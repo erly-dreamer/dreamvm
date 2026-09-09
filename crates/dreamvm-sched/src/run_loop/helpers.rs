@@ -4,8 +4,12 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::ActivatedExecutionModule;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_nif::{Encode, SelectedEncodeContext};
 use dreamvm_process::{DistMonitorTarget, ExitReason, MonitorNodesOpts, MonitorObject};
 use dreamvm_resources::{DistMonitorObject, DistMonitorRecipient};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 
 // ---------------------------------------------------------------------------
@@ -161,6 +165,7 @@ pub(super) fn term_to_exit_reason_sched(reason: Term) -> ExitReason {
 
 /// Return the `undefined` atom term via the atom table.
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(super) fn atom_undefined_from_table(atom_table: &AtomTable) -> Term {
     Term::atom_indexed(atom_table.intern("undefined").expect("atom table cap"))
 }
@@ -170,6 +175,7 @@ pub(super) fn atom_undefined_from_table(atom_table: &AtomTable) -> Term {
 ///
 /// OTP: `in_fp` / `out_fp` in `monitor_long_schedule_proc_session`
 /// (`erl_trace.c:1499-1507`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(super) fn mfa_term_at_ip(
     module: &ActivatedExecutionModule,
     ip: usize,
@@ -198,18 +204,21 @@ pub(super) fn mfa_term_at_ip(
 }
 
 /// Build a `{timeout, T}` 2-tuple.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(super) fn timeout_pair(ms: u64, atom_table: &AtomTable) -> Term {
     let tmo_atom = atom_table.intern("timeout").expect("atom table cap");
     Term::tuple(vec![Term::atom_indexed(tmo_atom), Term::int(ms as i64)])
 }
 
 /// Build a `{Key, Value}` 2-tuple with an atom key from the atom table.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(super) fn kv_pair(key: &str, value: Term, atom_table: &AtomTable) -> Term {
     let key_atom = atom_table.intern(key).expect("atom table cap");
     Term::tuple(vec![Term::atom_indexed(key_atom), value])
 }
 
 /// Build a proplist term from a slice of `(key, value)` pairs.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(super) fn make_proplist(pairs: &[(&str, Term)], atom_table: &AtomTable) -> Term {
     let mut list = Term::nil();
     for (key, val) in pairs.iter().rev() {
@@ -227,6 +236,7 @@ pub(super) fn make_proplist(pairs: &[(&str, Term)], atom_table: &AtomTable) -> T
 /// OTP: `monitor_large_heap_session` + `monitor_long_gc_session` in
 /// `erts/emulator/beam/erl_trace.c:1676-1673`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(super) fn emit_gc_monitor_messages(
     residents: &mut dreamvm_process::ResidentOps<'_>,
     subject_pid: &DreamPid,
@@ -327,6 +337,7 @@ pub(super) fn emit_gc_monitor_messages(
 /// Build `{monitor, Pid, long_schedule, [{timeout, T}, {in, InMfa}, {out, OutMfa}]}`.
 ///
 /// OTP: `monitor_long_schedule_proc_session` in `erl_trace.c:1509-1521`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(super) fn build_long_schedule_msg(
     pid_term: &Term,
     elapsed_ms: u64,
@@ -361,6 +372,266 @@ pub(super) fn build_long_schedule_msg(
     ])
 }
 
+/// Canonical function identity retained by one selected long-schedule event.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(super) struct SelectedSystemMonitorMfa {
+    module: erly_symbols::Atom,
+    function: erly_symbols::Atom,
+    arity: u32,
+}
+
+/// Rootless semantic source for one selected system-monitor notification.
+///
+/// The scheduler queues this value through the monitor process's exact
+/// generation. It therefore crosses neither a resident word nor a lexical
+/// build plan, and the ordinary selected host-send drain retains it across
+/// destination capacity retries.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(super) enum SelectedSystemMonitorEvent {
+    LargeHeap {
+        process: DreamPid,
+        young_words: usize,
+        old_words: usize,
+    },
+    LongGc {
+        process: DreamPid,
+        young_words: usize,
+        old_words: usize,
+        elapsed_ms: u64,
+    },
+    LongSchedule {
+        process: DreamPid,
+        elapsed_ms: u64,
+        in_mfa: Option<SelectedSystemMonitorMfa>,
+    },
+    LongMessageQueue {
+        process: DreamPid,
+        high: bool,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedSystemMonitorEvent {
+    fn encode_property<'build>(
+        context: &mut SelectedEncodeContext<'build, '_>,
+        key: &'static str,
+        value: BuiltTerm<'build>,
+        tail: BuiltTerm<'build>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let key = context.atom(erly_symbols::Atom::known(key))?;
+        let pair = context.tuple(&[key, value])?;
+        context.cons(pair, tail)
+    }
+
+    fn encode_heap_properties<'build>(
+        context: &mut SelectedEncodeContext<'build, '_>,
+        young_words: usize,
+        old_words: usize,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let props = context.nil()?;
+        let value = context.unsigned(young_words as u64)?;
+        let props = Self::encode_property(context, "heap_size", value, props)?;
+        let value = context.unsigned(old_words as u64)?;
+        let props = Self::encode_property(context, "old_heap_size", value, props)?;
+        let value = context.signed(0)?;
+        let props = Self::encode_property(context, "stack_size", value, props)?;
+        let value = context.signed(0)?;
+        let props = Self::encode_property(context, "mbuf_size", value, props)?;
+        let value = context.unsigned(young_words as u64)?;
+        let props = Self::encode_property(context, "heap_block_size", value, props)?;
+        let value = context.unsigned(old_words as u64)?;
+        Self::encode_property(context, "old_heap_block_size", value, props)
+    }
+
+    fn encode_mfa<'build>(
+        context: &mut SelectedEncodeContext<'build, '_>,
+        mfa: &Option<SelectedSystemMonitorMfa>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let Some(mfa) = mfa else {
+            return context.atom(erly_symbols::Atom::known("undefined"));
+        };
+        let module = context.atom(mfa.module.clone())?;
+        let function = context.atom(mfa.function.clone())?;
+        let arity = context.unsigned(u64::from(mfa.arity))?;
+        context.tuple(&[module, function, arity])
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Encode for SelectedSystemMonitorEvent {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let monitor = context.atom(erly_symbols::Atom::known("monitor"))?;
+        let (process, kind, properties) = match self {
+            Self::LargeHeap {
+                process,
+                young_words,
+                old_words,
+            } => {
+                let properties = Self::encode_heap_properties(context, *young_words, *old_words)?;
+                (process, "large_heap", properties)
+            }
+            Self::LongGc {
+                process,
+                young_words,
+                old_words,
+                elapsed_ms,
+            } => {
+                let properties = Self::encode_heap_properties(context, *young_words, *old_words)?;
+                let timeout = context.unsigned(*elapsed_ms)?;
+                let properties = Self::encode_property(context, "timeout", timeout, properties)?;
+                (process, "long_gc", properties)
+            }
+            Self::LongSchedule {
+                process,
+                elapsed_ms,
+                in_mfa,
+            } => {
+                let properties = context.nil()?;
+                let out = context.atom(erly_symbols::Atom::known("undefined"))?;
+                let properties = Self::encode_property(context, "out", out, properties)?;
+                let input = Self::encode_mfa(context, in_mfa)?;
+                let properties = Self::encode_property(context, "in", input, properties)?;
+                let timeout = context.unsigned(*elapsed_ms)?;
+                let properties = Self::encode_property(context, "timeout", timeout, properties)?;
+                (process, "long_schedule", properties)
+            }
+            Self::LongMessageQueue { process, high } => {
+                let value = context.atom(erly_symbols::Atom::known(if *high {
+                    "true"
+                } else {
+                    "false"
+                }))?;
+                (process, "long_message_queue", value)
+            }
+        };
+        let process = context.pid(process.clone())?;
+        let kind = context.atom(erly_symbols::Atom::known(kind))?;
+        context.tuple(&[monitor, process, kind, properties])
+    }
+}
+
+/// Snapshot the canonical function identity at one selected instruction.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(super) fn selected_system_monitor_mfa_at_ip(
+    module: &ActivatedExecutionModule,
+    ip: usize,
+) -> Option<SelectedSystemMonitorMfa> {
+    let ir = module.module();
+    let function = ir.function_at_ip(ip)?;
+    Some(SelectedSystemMonitorMfa {
+        module: module.atom(ir.name)?.atom().clone(),
+        function: module.atom(function.name)?.atom().clone(),
+        arity: function.arity,
+    })
+}
+
+/// Queue one selected monitor event against the monitor's exact generation.
+///
+/// Host ingress retains the semantic source through preparation and resident
+/// capacity retries. A disappeared monitor or sealed ingress returns the
+/// unchanged source here for one contained retirement.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(super) fn queue_selected_system_monitor_event(
+    sender: &dreamvm_node_substrate::HostOpSender,
+    monitor: &DreamPid,
+    event: SelectedSystemMonitorEvent,
+) -> bool {
+    let source = dreamvm_node_substrate::SelectedHostSendSource::from_typed(event);
+    match sender.send_selected_host_source(
+        monitor.clone(),
+        dreamvm_node_substrate::SendDest::LocalPid(monitor.clone()),
+        source,
+    ) {
+        Ok(()) => true,
+        Err(source) => {
+            if source.retire_with_incident().is_some() {
+                tracing::error!(
+                    target: "dreamvm_sched::system_monitor",
+                    "system-monitor source retirement contained a panic"
+                );
+            }
+            false
+        }
+    }
+}
+
+/// Semantic `{'ETS-TRANSFER', Table, From, Data}` publication for one selected
+/// owner exit.
+///
+/// The table handle keeps its canonical atom or payload-bearing magic
+/// reference identity. The transfer data is the exact immutable owner retained
+/// by the ETS registry; it becomes the sole imported graph role and remains
+/// recoverable through destination-capacity retries in the ordinary selected
+/// host-send drain.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(super) struct SelectedEtsOwnerTransferEvent {
+    handle: dreamvm_ets::ResidentEtsPublicHandle,
+    previous_owner: DreamPid,
+    data: dreamvm_term::OwnedTerm,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Encode for SelectedEtsOwnerTransferEvent {
+    fn selected_owned_role_count(&self) -> usize {
+        1
+    }
+
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let tag = context.atom(erly_symbols::Atom::known("ETS-TRANSFER"))?;
+        let handle = match &self.handle {
+            dreamvm_ets::ResidentEtsPublicHandle::Named(name) => context.atom(name.clone())?,
+            dreamvm_ets::ResidentEtsPublicHandle::Anonymous(tid) => {
+                context.magic_reference(tid.identity().clone(), tid.payload())?
+            }
+        };
+        let previous_owner = context.pid(self.previous_owner.clone())?;
+        let data = context.owned_role(self.data.clone())?;
+        context.tuple(&[tag, handle, previous_owner, data])
+    }
+}
+
+/// Queue one already-committed selected ETS ownership transfer.
+///
+/// The recipient is both the exact resident-generation subject and mailbox
+/// destination. A stale recipient or sealed ingress returns the unchanged
+/// semantic source for one contained retirement; destination capacity refusal
+/// instead retains it inside the ordinary host-send retry owner.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn queue_selected_ets_owner_transfer(
+    sender: &dreamvm_node_substrate::HostOpSender,
+    transfer: dreamvm_ets::ResidentEtsOwnerTransfer,
+) -> bool {
+    let (recipient, handle, previous_owner, data) = transfer.into_parts();
+    let source =
+        dreamvm_node_substrate::SelectedHostSendSource::from_typed(SelectedEtsOwnerTransferEvent {
+            handle,
+            previous_owner,
+            data,
+        });
+    match sender.send_selected_host_source(
+        recipient.clone(),
+        dreamvm_node_substrate::SendDest::LocalPid(recipient),
+        source,
+    ) {
+        Ok(()) => true,
+        Err(source) => {
+            if source.retire_with_incident().is_some() {
+                tracing::error!(
+                    target: "dreamvm_sched::ets",
+                    "ETS owner-transfer source retirement contained a panic"
+                );
+            }
+            false
+        }
+    }
+}
+
 /// Edge-triggered `long_message_queue` watermark check for a single process.
 ///
 /// Reads `proc`'s mailbox length and its armed HIGH/LOW edge flags and, when a
@@ -385,6 +656,7 @@ pub(super) fn build_long_schedule_msg(
 /// the message is `monitor_generic(p, am_long_message_queue, am_true|am_false)`
 /// -> `TUPLE4(am_monitor, p->common.id, am_long_message_queue, spec)`
 /// (`erl_trace.c:1747-1761`, `:1889`, `:1914`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(super) fn check_long_msgq(
     proc: &mut dreamvm_process::Process,
     pid: &DreamPid,
@@ -392,30 +664,8 @@ pub(super) fn check_long_msgq(
     off: usize,
     atom_table: &AtomTable,
 ) -> Option<(DreamPid, Term)> {
-    if on == 0 {
-        // long_message_queue disabled: clear any armed state and bail.
-        proc.flags.msgq_mon_high = false;
-        proc.flags.msgq_mon_low = false;
-        return None;
-    }
-
-    // Arm HIGH on first observation after the option went live.
-    if !proc.flags.msgq_mon_high && !proc.flags.msgq_mon_low {
-        proc.flags.msgq_mon_high = true;
-    }
-
-    let mq_len = proc.inbox.message_len();
-    let bool_atom_name = if proc.flags.msgq_mon_high && mq_len >= on {
-        proc.flags.msgq_mon_high = false;
-        proc.flags.msgq_mon_low = true;
-        "true"
-    } else if proc.flags.msgq_mon_low && mq_len <= off {
-        proc.flags.msgq_mon_low = false;
-        proc.flags.msgq_mon_high = true;
-        "false"
-    } else {
-        return None;
-    };
+    let high = check_long_msgq_edge(proc, on, off)?;
+    let bool_atom_name = if high { "true" } else { "false" };
 
     let pid_term = Term::pid(proc.pid.clone());
     let lmq_atom = atom_table
@@ -430,6 +680,42 @@ pub(super) fn check_long_msgq(
         Term::atom_indexed(bool_atom),
     ]);
     Some((pid.clone(), msg))
+}
+
+/// Advance one process's long-message-queue edge state.
+///
+/// `Some(true)` is the high-watermark transition and `Some(false)` is the
+/// low-watermark transition. The caller retains the exact configured monitor
+/// destination separately, so this scalar observation has no process root.
+pub(super) fn check_long_msgq_edge(
+    proc: &mut dreamvm_process::Process,
+    on: usize,
+    off: usize,
+) -> Option<bool> {
+    if on == 0 {
+        // long_message_queue disabled: clear any armed state and bail.
+        proc.flags.msgq_mon_high = false;
+        proc.flags.msgq_mon_low = false;
+        return None;
+    }
+
+    // Arm HIGH on first observation after the option went live.
+    if !proc.flags.msgq_mon_high && !proc.flags.msgq_mon_low {
+        proc.flags.msgq_mon_high = true;
+    }
+
+    let mq_len = proc.inbox.message_len();
+    if proc.flags.msgq_mon_high && mq_len >= on {
+        proc.flags.msgq_mon_high = false;
+        proc.flags.msgq_mon_low = true;
+        Some(true)
+    } else if proc.flags.msgq_mon_low && mq_len <= off {
+        proc.flags.msgq_mon_low = false;
+        proc.flags.msgq_mon_high = true;
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// Build `{monitor, SusPid, busy_port|busy_dist_port, Port}` for the busy-port
@@ -492,6 +778,7 @@ pub fn build_busy_port_monitor_msg(
 /// `exit(boom)`, `killed` for `exit(Pid, kill)`). A child's nonzero exit status
 /// is NOT the monitor reason: it rides a separate `{Port, {exit_status, N}}`
 /// message to the owner (verified against OTP 29.0.5).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(super) fn build_port_monitor_down_msg(
     down: dreamvm_port::PortMonitorDown,
     local_node: &erly_symbols::Atom,
@@ -1206,4 +1493,82 @@ pub(super) fn forward_node_event_to_net_kernel(
     };
 
     kernel.deliver_external(&host_pid, sentinel);
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_ets_owner_transfer_tests {
+    use super::*;
+
+    fn transfer(
+        registry: &dreamvm_ets::ResidentEtsRegistry,
+        owner: &DreamPid,
+        heir: &DreamPid,
+        name: &'static str,
+        data: &'static str,
+    ) -> dreamvm_ets::ResidentEtsOwnerTransfer {
+        let request = dreamvm_ets::ResidentEtsCreateRequest::new(
+            erly_symbols::Atom::known(name),
+            owner.clone(),
+            dreamvm_ets::ResidentEtsCreateOptions {
+                heir: Some((
+                    heir.clone(),
+                    Some(dreamvm_term::OwnedTerm::portable_atom(
+                        erly_symbols::Atom::known(data),
+                    )),
+                )),
+                ..dreamvm_ets::ResidentEtsCreateOptions::default()
+            },
+        );
+        let prepared = registry
+            .prepare_create(request)
+            .unwrap_or_else(|_| panic!("the transfer fixture must prepare"));
+        registry
+            .commit_create(prepared)
+            .unwrap_or_else(|_| panic!("the transfer fixture must publish"));
+        let (mut transfers, retired) = registry
+            .handle_owner_exit(owner, |candidate| candidate == heir)
+            .into_parts();
+        assert!(retired.is_empty());
+        assert_eq!(transfers.len(), 1);
+        transfers.remove(0)
+    }
+
+    #[test]
+    fn anonymous_transfer_encodes_magic_identity_and_exact_data_role() {
+        let vm = dreamvm_term::VmIdentityDomain::new();
+        let owner = vm.mint_pid(1, 0).unwrap();
+        let heir = vm.mint_pid(2, 0).unwrap();
+        let registry = dreamvm_ets::ResidentEtsRegistry::new(vm);
+        let transfer = transfer(&registry, &owner, &heir, "owned_table", "heir_data");
+        let (_recipient, handle, previous_owner, data) = transfer.into_parts();
+        assert!(matches!(
+            handle,
+            dreamvm_ets::ResidentEtsPublicHandle::Anonymous(_)
+        ));
+        let recipe =
+            dreamvm_nif::SelectedEncodeRecipe::try_from_owned(SelectedEtsOwnerTransferEvent {
+                handle,
+                previous_owner,
+                data,
+            })
+            .unwrap_or_else(|_| panic!("the exact transfer source must encode"));
+        let (roles, _plan) = recipe.into_parts();
+        assert_eq!(roles.len(), 1);
+        assert_eq!(
+            roles[0].as_portable_atom(),
+            Some(&erly_symbols::Atom::known("heir_data"))
+        );
+    }
+
+    #[test]
+    fn disappeared_recipient_retires_the_exact_transfer_source() {
+        let vm = dreamvm_term::VmIdentityDomain::new();
+        let owner = vm.mint_pid(1, 0).unwrap();
+        let heir = vm.mint_pid(2, 0).unwrap();
+        let registry = dreamvm_ets::ResidentEtsRegistry::new(vm.clone());
+        let transfer = transfer(&registry, &owner, &heir, "closed_lane", "retired_data");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let sender = dreamvm_node_substrate::HostOpSender::without_wake_in_domain(tx, vm);
+        assert!(!queue_selected_ets_owner_transfer(&sender, transfer));
+    }
 }

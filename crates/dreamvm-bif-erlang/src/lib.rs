@@ -280,6 +280,9 @@ pub use phash2::{phash2, phash2_range};
 /// `erlang:binary_to_term/1,2`.
 #[doc(hidden)]
 pub use term_to_binary::decode_nif_external_term;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use term_to_binary::decode_nif_external_term_selected;
 pub use term_to_binary::{EncodeError, EncodeOptions, term_to_external};
 
 // Boot-time installer for the standard_io / standard_error default encoding

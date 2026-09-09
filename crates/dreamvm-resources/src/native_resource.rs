@@ -466,6 +466,25 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
     where
         F: for<'a> FnOnce(&'a T) -> &'a [u8],
     {
+        let lease = self.compat_binary_lease_from_selector(selector)?;
+        Ok(dreamvm_term::Term::native_resource_binary(lease))
+    }
+
+    /// Select bytes while retaining this exact native-resource allocation.
+    ///
+    /// This is the selected construction counterpart to
+    /// [`Self::compat_binary_from_selector`]. It returns the moveable owner
+    /// lease rather than materializing a legacy term, so a destination
+    /// scheduler can install the resource-backed binary in its resident term
+    /// owner without copying the selected bytes.
+    #[doc(hidden)]
+    pub fn compat_binary_lease_from_selector<F>(
+        &self,
+        selector: F,
+    ) -> Result<dreamvm_term::NativeResourceBinaryLease, NativeResourceBinaryError>
+    where
+        F: for<'a> FnOnce(&'a T) -> &'a [u8],
+    {
         let allocation = self.allocation.clone();
         let lease = catch_unwind(AssertUnwindSafe(|| {
             dreamvm_term::NativeResourceBinaryLease::from_selector(allocation, move |manifest| {
@@ -485,8 +504,7 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
             std::mem::forget(payload);
             NativeResourceBinaryError::SelectorPanicked
         })?;
-
-        Ok(dreamvm_term::Term::native_resource_binary(lease))
+        Ok(lease)
     }
 
     /// Monitor one live local process from this resource allocation.
@@ -930,6 +948,47 @@ mod tests {
         drop(owner);
         assert_eq!(drops.load(Ordering::Relaxed), 0);
         drop(binary);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert!(weak_generation.upgrade().is_none());
+    }
+
+    #[test]
+    fn selected_binary_lease_retains_the_exact_allocation_without_a_term() {
+        struct Value {
+            bytes: Vec<u8>,
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl Drop for Value {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let generation = committed_set::<Value>();
+        let weak_generation = Arc::downgrade(&generation);
+        let resource = NativeResourceArc::new(
+            Value {
+                bytes: b"callback-binary".to_vec(),
+                drops: Arc::clone(&drops),
+            },
+            generation.lease_for::<Value>().unwrap(),
+            reference(24),
+        )
+        .unwrap();
+        let lease = resource
+            .compat_binary_lease_from_selector(|value| &value.bytes[9..])
+            .unwrap();
+
+        assert_eq!(lease.as_slice(), b"binary");
+        assert_eq!(lease.retained_byte_size(), 6);
+        drop(generation);
+        drop(resource);
+        assert!(weak_generation.upgrade().is_some());
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+        drop(lease);
         assert_eq!(drops.load(Ordering::Relaxed), 1);
         assert!(weak_generation.upgrade().is_none());
     }

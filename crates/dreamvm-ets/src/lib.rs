@@ -187,8 +187,9 @@ pub use selected_registry::{
     ResidentEtsCreatePreparationFailure, ResidentEtsCreateRequest, ResidentEtsDeleteFailure,
     ResidentEtsDeleteReceipt, ResidentEtsDirectorySnapshot, ResidentEtsDirectorySnapshotFailure,
     ResidentEtsInfoItem, ResidentEtsInfoSnapshot, ResidentEtsInfoStatistics, ResidentEtsInfoValue,
-    ResidentEtsPreparedCreate, ResidentEtsPublicHandle, ResidentEtsRegistry, ResidentEtsTable,
-    ResidentEtsTableLookup, ResidentEtsTid, ResidentEtsTidClass,
+    ResidentEtsOwnerExitBatch, ResidentEtsOwnerTransfer, ResidentEtsPreparedCreate,
+    ResidentEtsPublicHandle, ResidentEtsRegistry, ResidentEtsTable, ResidentEtsTableLookup,
+    ResidentEtsTid, ResidentEtsTidClass,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use selected_store::{

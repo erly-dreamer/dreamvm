@@ -171,11 +171,12 @@ pub use cross_sched::{
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use cross_sched::{
-    InetAsyncResult, OwnedMessageBuildRecipe, OwnedMessageEnvelope, OwnedMessagePayload,
-    OwnedSeqTraceToken, ProcessLivenessAck, ProcessLivenessReplyFence, ProcessLivenessWait,
-    ResidentIntrospectReplyAck, ResidentIntrospectReplyFence, ResidentIntrospectReplyWait,
-    ResidentIntrospectResult, SelectedEtfExitEnvelope, SelectedEtfExitReason,
-    SelectedEtfSeqTraceToken, SocketRegistryAction, SocketSelectEvent,
+    CrossSchedPortMonitorDown, CrossSchedPortMonitorObject, InetAsyncResult,
+    OwnedMessageBuildRecipe, OwnedMessageEnvelope, OwnedMessagePayload, OwnedSeqTraceToken,
+    ProcessLivenessAck, ProcessLivenessReplyFence, ProcessLivenessWait, ResidentIntrospectReplyAck,
+    ResidentIntrospectReplyFence, ResidentIntrospectReplyWait, ResidentIntrospectResult,
+    SelectedEtfExitEnvelope, SelectedEtfExitReason, SelectedEtfSeqTraceToken, SocketRegistryAction,
+    SocketSelectEvent,
 };
 #[doc(hidden)]
 pub use cross_sched::{OwnedBatchDrain, OwnedBatchQueue, PreparedOwnedBatch, PreparedSendCommit};

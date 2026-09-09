@@ -8,6 +8,8 @@ description = "Erlang ports, external processes, and native port drivers for DRE
 
 [features]
 default = []
+# Test-only reserve refusal at the selected owner-close boundary.
+fault-inject = []
 # Temporary direct-cutover composition for immutable port-monitor reasons.
 # The scheduler selects this for the complete process-owned term stack.
 term-heap-kernel-migration = [

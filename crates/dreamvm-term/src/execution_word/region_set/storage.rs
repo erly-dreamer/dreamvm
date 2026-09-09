@@ -55,7 +55,6 @@ use erly_term_hash::{
 use num_bigint::{BigInt as NumBigInt, Sign as NumBigIntSign};
 use num_traits::ToPrimitive;
 
-#[cfg(test)]
 use crate::NativeResourceBinaryLease;
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::binary_storage::{ActiveWritableSeedCapacity, copy_bits};
@@ -12415,6 +12414,45 @@ impl<'build> TermBuilder<'build> {
             return Err(RegionSetTermBuildRejection::Capacity);
         }
         self.stage_binary(ObjectKind::Binary, bit_len, bytes)
+    }
+
+    /// Stage one whole-byte binary backed by an exact native-resource lease.
+    ///
+    /// The lease remains the resident binary owner. No byte copy or legacy
+    /// term is introduced while the selected build is prepared.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when the binary exceeds the system bit
+    /// limit, owner admission fails, or exact plan storage cannot grow.
+    #[doc(hidden)]
+    pub fn native_resource_binary(
+        &mut self,
+        lease: NativeResourceBinaryLease,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let bit_len = u64::try_from(lease.as_slice().len())
+            .ok()
+            .and_then(|len| len.checked_mul(8))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if bit_len > BINARY_SYSTEM_LIMIT_BITS {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        }
+        let descriptor = ResidentBinaryLeaseDescriptor::try_from_storage(
+            BinaryLeaseGeneration::Young,
+            BinaryStorage::native_resource(lease),
+        )
+        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let node = self.nodes.len();
+        self.nodes.push(TermBuildNode::Binary {
+            kind: ObjectKind::Binary,
+            bit_start: 0,
+            bit_len,
+            payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
+        });
+        self.push_value(TermBuildValue::Node(node))
     }
 
     /// Stage the empty active-writable accumulator for `bs_init_writable`.

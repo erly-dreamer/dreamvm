@@ -149,15 +149,23 @@ const NATIVE_RESOURCE_FINALIZER_BATCH: usize = 64;
 /// binding comes from [`ProcessKernel::with_resident_ops`] rather than from a
 /// run slice.
 struct SchedulerResourceCallbackEnv<'a, 'scope> {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     residents: &'a mut ResidentOps<'scope>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    kernel: &'a mut ProcessKernel,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    _scope: std::marker::PhantomData<&'scope mut ()>,
 }
 
 impl dreamvm_bif_traits::NifReferenceMint for SchedulerResourceCallbackEnv<'_, '_> {
     fn make_ref(&mut self) -> dreamvm_term::Ref {
         let counter = dreamvm_term::next_ref_counter();
         let words = dreamvm_term::ref_counter_words(counter);
-        self.residents
-            .identity_domain()
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let identity_domain = self.residents.identity_domain();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let identity_domain = self.kernel.state().identity_domain();
+        identity_domain
             .mint_ref(words)
             .expect("fresh resource callback ref has valid words")
     }
@@ -165,32 +173,77 @@ impl dreamvm_bif_traits::NifReferenceMint for SchedulerResourceCallbackEnv<'_, '
 
 impl dreamvm_bif_traits::NifExternalTermDecoder for SchedulerResourceCallbackEnv<'_, '_> {
     fn decode_nif_external_term(&mut self, data: &[u8], safe: bool) -> Option<(Term, usize)> {
-        dreamvm_bif_erlang::decode_nif_external_term(
-            data,
-            safe,
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let (atom_table, export_lookup, identity_domain) = (
             self.residents.atom_table(),
             self.residents.export_lookup().map(Arc::as_ref),
             self.residents.identity_domain(),
+        );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let (atom_table, export_lookup, identity_domain) = (
+            self.kernel.state().atom_table(),
+            self.kernel.state().export_lookup().map(Arc::as_ref),
+            self.kernel.state().identity_domain(),
+        );
+        dreamvm_bif_erlang::decode_nif_external_term(
+            data,
+            safe,
+            atom_table,
+            export_lookup,
+            identity_domain,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn decode_nif_external_term_selected(
+        &mut self,
+        data: &[u8],
+        safe: bool,
+    ) -> Option<(
+        std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>,
+        usize,
+    )> {
+        dreamvm_bif_erlang::decode_nif_external_term_selected(
+            data,
+            safe,
+            self.kernel.state().atom_table(),
+            self.kernel.state().export_lookup().map(Arc::as_ref),
+            self.kernel.state().identity_domain(),
         )
     }
 }
 
 impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv<'_, '_> {
     fn local_node(&self) -> erly_symbols::Atom {
-        self.residents.local_node()
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let identity_domain = self.residents.identity_domain();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let identity_domain = self.kernel.state().identity_domain();
+        identity_domain.wire_identity().atom().clone()
     }
 
     fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
-        self.residents.local_pid_domain()
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let identity_domain = self.residents.identity_domain();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let identity_domain = self.kernel.state().identity_domain();
+        dreamvm_bif_traits::LocalPidDomain::from_vm_domain(identity_domain.clone())
     }
 
     fn resource_identity_domain(&mut self) -> dreamvm_term::VmIdentityDomain {
-        self.residents.identity_domain().clone()
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let identity_domain = self.residents.identity_domain();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let identity_domain = self.kernel.state().identity_domain();
+        identity_domain.clone()
     }
 
     fn intern_atom(&mut self, name: &str) -> Result<Term, dreamvm_error::Exception> {
-        self.residents
-            .atom_table()
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let atom_table = self.residents.atom_table();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let atom_table = self.kernel.state().atom_table();
+        atom_table
             .intern(name)
             .map(Term::atom_indexed)
             .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
@@ -200,46 +253,141 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv
         &mut self,
         bytes: &[u8],
     ) -> Result<erly_symbols::Atom, dreamvm_error::Exception> {
-        self.residents
-            .atom_table()
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let atom_table = self.residents.atom_table();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let atom_table = self.kernel.state().atom_table();
+        atom_table
             .intern_latin1(bytes)
             .map(|atom| atom.atom().clone())
             .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
     }
 
     fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
-        self.residents
-            .atom_table()
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let atom_table = self.residents.atom_table();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let atom_table = self.kernel.state().atom_table();
+        atom_table
             .existing_latin1(bytes)
             .map(|atom| atom.atom().clone())
     }
 
     fn canonical_local_pid(&mut self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
-        pid.local_parts(self.residents.identity_domain())?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let identity_domain = self.residents.identity_domain();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let identity_domain = self.kernel.state().identity_domain();
+        pid.local_parts(identity_domain)?;
         Some(pid.clone())
     }
 
     fn is_process_alive(&mut self, pid: &dreamvm_term::Pid) -> bool {
-        if pid.local_parts(self.residents.identity_domain()).is_none() {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let identity_domain = self.residents.identity_domain();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let identity_domain = self.kernel.state().identity_domain();
+        if pid.local_parts(identity_domain).is_none() {
             return false;
         }
-        self.residents.is_alive_observed(pid)
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let alive = self.residents.is_alive_observed(pid);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let alive = self.kernel.resident_is_alive_observed(pid);
+        alive
     }
 
     fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
-        let name = self.residents.atom_table().existing(name.as_str())?;
-        match self.residents.whereis_name(&name) {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let atom_table = self.residents.atom_table();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let atom_table = self.kernel.state().atom_table();
+        let name = atom_table.existing(name.as_str())?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let registered = self.residents.whereis_name(&name);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let registered = self.kernel.state().whereis_name(&name);
+        match registered {
             Some(RegName::Pid(pid)) => Some(pid),
             Some(RegName::Port(_)) | None => None,
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn nif_send(&mut self, target: &dreamvm_term::Pid, msg: Term) -> bool {
         let Some(prepared) = self.residents.prepare_nif_callback_send(target) else {
             return false;
         };
         self.residents.commit_nif_send(prepared, &msg);
         true
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn nif_send(&mut self, _target: &dreamvm_term::Pid, _msg: Term) -> bool {
+        false
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn nif_send_selected(
+        &mut self,
+        target: &dreamvm_term::Pid,
+        msg: std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>,
+    ) -> bool {
+        use dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure;
+
+        let route = match self.kernel.state().prepare_resident_delivery_route(target) {
+            Ok(Some(route)) => route,
+            Ok(None) | Err(()) => return false,
+        };
+        let recipe = match dreamvm_nif::SelectedEncodeSource::from_owned(msg).seal() {
+            Ok(recipe) => recipe,
+            Err(_) => return false,
+        };
+        let (owned, plan) = recipe.into_parts();
+        let atom_table = self.kernel.state().arc_atom_table();
+        let built = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+            self.kernel.state().term_domain_lease(),
+            owned,
+            plan,
+            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+        );
+        let message = match built {
+            Ok((message, retirement_incident)) => {
+                if retirement_incident {
+                    tracing::error!(
+                        target: "dreamvm_sched::resource_callback",
+                        "selected callback message build contained a retirement panic"
+                    );
+                }
+                message
+            }
+            Err(
+                OffVmRecoverableOwnedTermBuildFailure::Retry { .. }
+                | OffVmRecoverableOwnedTermBuildFailure::Fatal { .. },
+            ) => return false,
+        };
+        let mut roles = Vec::new();
+        if roles.try_reserve_exact(1).is_err() {
+            return false;
+        }
+        let staged = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message)
+            .into_local_message_with_storage(false, roles);
+        let delivery = match route.prepare_user_message_recover(staged) {
+            Ok(delivery) => delivery,
+            Err((_route, _staged)) => return false,
+        };
+        match self.kernel.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+        }) {
+            Ok(published) => published,
+            Err(incident) => {
+                // Message publication and its routed wake commit precede the
+                // only fallible callback. The message is accepted even when
+                // waking the destination scheduler reports an incident.
+                crate::host_attachment::retire_panic_contained(incident);
+                true
+            }
+        }
     }
 }
 
@@ -2656,10 +2804,21 @@ impl Scheduler {
 
     fn drain_native_resource_finalizers(&mut self) -> usize {
         let domain = Arc::clone(&self.native_resource_domain);
-        self.kernel.with_resident_ops(|residents| {
-            let mut callback_env = SchedulerResourceCallbackEnv { residents };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            self.kernel.with_resident_ops(|residents| {
+                let mut callback_env = SchedulerResourceCallbackEnv { residents };
+                domain.drain_finalizers(&mut callback_env, NATIVE_RESOURCE_FINALIZER_BATCH)
+            })
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let mut callback_env = SchedulerResourceCallbackEnv {
+                kernel: &mut self.kernel,
+                _scope: std::marker::PhantomData,
+            };
             domain.drain_finalizers(&mut callback_env, NATIVE_RESOURCE_FINALIZER_BATCH)
-        })
+        }
     }
 
     /// Register one ERTS preloaded module's loaded-state and export metadata.
@@ -3375,25 +3534,26 @@ impl Scheduler {
                         },
                     );
                     #[cfg(feature = "term-heap-kernel-migration")]
-                    let (status, mailbox_len, messages, initial_call) = summary.as_ref().map_or_else(
-                        || ("<gone>".to_string(), 0, Vec::<String>::new(), None),
-                        |snapshot| {
-                            (
-                                wedge_status_name(snapshot.status).to_owned(),
-                                snapshot.message_queue_len,
-                                Vec::new(),
-                                snapshot.initial_call.as_ref().map(
-                                    |(module, function, arity)| {
-                                        (
-                                            module.as_str().to_owned(),
-                                            function.as_str().to_owned(),
-                                            *arity,
-                                        )
-                                    },
-                                ),
-                            )
-                        },
-                    );
+                    let (status, mailbox_len, messages, initial_call) =
+                        summary.as_ref().map_or_else(
+                            || ("<gone>".to_string(), 0, Vec::<String>::new(), None),
+                            |snapshot| {
+                                (
+                                    wedge_status_name(snapshot.status).to_owned(),
+                                    snapshot.message_queue_len,
+                                    Vec::new(),
+                                    snapshot.initial_call.as_ref().map(
+                                        |(module, function, arity)| {
+                                            (
+                                                module.as_str().to_owned(),
+                                                function.as_str().to_owned(),
+                                                *arity,
+                                            )
+                                        },
+                                    ),
+                                )
+                            },
+                        );
                     ProcessSnapshotRow {
                         listed_pid,
                         resident_pid,
@@ -3471,9 +3631,7 @@ impl Scheduler {
                     // `dreamvm_native:<type>/0`, which says WHICH host.
                     let label = initial_call.as_ref().map_or_else(
                         || "<no-task>".to_string(),
-                        |(module, function, arity)| {
-                            format!("{module}:{function}/{arity}")
-                        },
+                        |(module, function, arity)| format!("{module}:{function}/{arity}"),
                     );
                     match owner {
                         ExecutionOwner::NativeHost => (label, 0, "native"),
@@ -4523,9 +4681,7 @@ impl Scheduler {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub fn host_op_bounded_sender(
-        &self,
-    ) -> dreamvm_node_substrate::SelectedBoundedHostOpSender {
+    pub fn host_op_bounded_sender(&self) -> dreamvm_node_substrate::SelectedBoundedHostOpSender {
         self.kernel.host_op_bounded_sender()
     }
 
@@ -6141,6 +6297,61 @@ mod tests {
         drop(value);
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_callback_local_fun_document(
+        identity_domain: &dreamvm_term::VmIdentityDomain,
+    ) -> Arc<dreamvm_bif_traits::NifCallTermDocument> {
+        use dreamvm_bif_traits::{
+            NifLoadFunHeader, NifLoadFunKind, NifLoadTermDocument, NifLoadTermDocumentParts,
+            NifLoadTermNode, NifLoadTermNodeId, NifLoadTermNodeKind,
+        };
+
+        let document = Arc::new(NifLoadTermDocument::from_bounded_visit(
+            NifLoadTermDocumentParts {
+                nodes: vec![
+                    NifLoadTermNode {
+                        kind: NifLoadTermNodeKind::Fun(NifLoadFunHeader {
+                            kind: NifLoadFunKind::Local,
+                            module: erly_symbols::Atom::known("callback_fun"),
+                            function: erly_symbols::Atom::known("callback_fun"),
+                            arity: 1,
+                            fun_label: u32::MAX,
+                            index: 11,
+                            old_index: 13,
+                            old_uniq: 17,
+                            new_uniq: Some([7; 16]),
+                            creator: Some(
+                                identity_domain
+                                    .mint_pid(0, 0)
+                                    .expect("the callback VM has an init pid"),
+                            ),
+                            env_len: 1,
+                        }),
+                        parent: None,
+                        first_child: Some(NifLoadTermNodeId(1)),
+                        last_child: Some(NifLoadTermNodeId(1)),
+                        next_sibling: None,
+                    },
+                    NifLoadTermNode {
+                        kind: NifLoadTermNodeKind::Small(7),
+                        parent: Some(NifLoadTermNodeId(0)),
+                        first_child: None,
+                        last_child: None,
+                        next_sibling: None,
+                    },
+                ],
+                root: NifLoadTermNodeId(0),
+                limbs: Vec::new(),
+                bytes: Vec::new(),
+                native_field_names: Vec::new(),
+            },
+        ));
+        Arc::new(dreamvm_bif_traits::NifCallTermDocument::Bounded {
+            node: document.root(),
+            document,
+        })
+    }
+
     struct SchedulerDownProbe {
         callbacks: Arc<AtomicUsize>,
         targets: Arc<Mutex<Vec<DreamPid>>>,
@@ -6369,6 +6580,78 @@ mod tests {
         assert_eq!(callbacks.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert!(!domain.has_pending_finalizers());
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_callback_send_refusal_retires_the_exact_source_clone() {
+        let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
+        let missing = scheduler
+            .vm_identity_domain()
+            .mint_pid(91_337, 0)
+            .expect("valid local pid outside the resident directory");
+        let source = Arc::new(dreamvm_bif_traits::NifCallTermDocument::Tuple(vec![
+            Arc::new(dreamvm_bif_traits::NifCallTermDocument::Atom(
+                erly_symbols::Atom::known("callback_refusal"),
+            )),
+        ]));
+        let weak = Arc::downgrade(&source);
+        let baseline = Arc::strong_count(&source);
+
+        let delivered = {
+            let mut callback = SchedulerResourceCallbackEnv {
+                kernel: &mut scheduler.kernel,
+                _scope: std::marker::PhantomData,
+            };
+            dreamvm_bif_traits::NifResourceCallbackEnv::nif_send_selected(
+                &mut callback,
+                &missing,
+                Arc::clone(&source),
+            )
+        };
+
+        assert!(!delivered);
+        assert_eq!(Arc::strong_count(&source), baseline);
+        assert!(weak.upgrade().is_some());
+        drop(source);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_callback_send_publishes_a_local_fun_before_containing_a_routed_wake_panic() {
+        let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
+        let mut schedulers = set.into_schedulers();
+        let mut sender = schedulers.remove(0);
+        let mut receiver = schedulers.remove(0);
+        let target = spawn_waiting_pid(&mut receiver);
+        sender
+            .kernel
+            .state_mut()
+            .set_cross_sched_waker(Box::new(|_| panic!("injected routed wake panic")));
+        let message = selected_callback_local_fun_document(sender.vm_identity_domain());
+
+        let accepted = {
+            let mut callback = SchedulerResourceCallbackEnv {
+                kernel: &mut sender.kernel,
+                _scope: std::marker::PhantomData,
+            };
+            dreamvm_bif_traits::NifResourceCallbackEnv::nif_send_selected(
+                &mut callback,
+                &target,
+                message,
+            )
+        };
+
+        assert!(accepted, "mailbox publication precedes the wake incident");
+        receiver.test_with_resident_ops(|residents| residents.ingest(&target));
+        assert_eq!(
+            receiver
+                .test_with_resident(&target, |process| process.inbox.message_len())
+                .expect("callback target remains resident"),
+            1,
+            "the accepted callback value remains published"
+        );
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]

@@ -57,12 +57,18 @@ use crate::root_inventory::RootCountPlan;
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::task::PendingResidentMaterialization;
 use crate::{DirectSpawnError, EntryPoint, RunResult, Scheduler, Task};
+use helpers::max_heap_size_do_kill;
+#[cfg(feature = "term-heap-kernel-migration")]
 use helpers::{
-    atom_undefined_from_table, build_busy_port_monitor_msg, build_long_schedule_msg,
-    check_long_msgq, emit_gc_monitor_messages, max_heap_size_do_kill, mfa_term_at_ip,
+    SelectedSystemMonitorEvent, check_long_msgq_edge, queue_selected_system_monitor_event,
+    selected_system_monitor_mfa_at_ip,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
-use helpers::{maybe_emit_exit_trace, sched_trace_hook};
+use helpers::{
+    atom_undefined_from_table, build_busy_port_monitor_msg, build_long_schedule_msg,
+    check_long_msgq, emit_gc_monitor_messages, maybe_emit_exit_trace, mfa_term_at_ip,
+    sched_trace_hook,
+};
 use module_load::{AutoloadFailure, AutoloadRequest};
 
 /// Slot budget for an armed `init:stop` halt drain (see
@@ -1256,9 +1262,9 @@ impl BeamSlotDriver<'_> {
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
         pid: &DreamPid,
-    ) {
+    ) -> Result<(), dreamvm_port::PortIdentityError> {
         let normal = OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
-        self.close_owned_ports_with_reason(active, pid, &normal);
+        self.close_owned_ports_with_reason(active, pid, &normal)
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -1267,32 +1273,98 @@ impl BeamSlotDriver<'_> {
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
         pid: &DreamPid,
         reason: &OwnedTerm,
+    ) -> Result<(), dreamvm_port::PortIdentityError> {
+        let term_pid = pid.clone();
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|_| dreamvm_port::PortIdentityError::Storage)?;
+        let committed = self
+            .io
+            .port_table
+            .prepare_close_ports_for_owner(&term_pid)?
+            .commit_contained(reason);
+        let (closed_ports, mut incident) = committed.into_parts();
+        self.env.migration_override.remove(&term_pid);
+        self.env.inet_monitor_registry.remove_watcher(&term_pid);
+        for closed in closed_ports {
+            let (port, _owner, port_data) = closed.into_parts();
+            let unregistered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = active.services().unregister_port(&port);
+            }));
+            if let Err(next) = unregistered {
+                if incident.is_none() {
+                    incident = Some(next);
+                } else {
+                    crate::host_attachment::retire_panic_contained(next);
+                }
+            }
+            let retired =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data)));
+            if let Err(next) = retired {
+                if incident.is_none() {
+                    incident = Some(next);
+                } else {
+                    crate::host_attachment::retire_panic_contained(next);
+                }
+            }
+        }
+        dreamvm_bif_inet::close_owned_sockets_for_owner_with_owned_reason(
+            &self.env.tcp_registry,
+            &self.env.inet_monitor_registry,
+            &term_pid,
+            &handle,
+            reason,
+        );
+        dreamvm_bif_ssl::close_owned_sockets_for_owner(&self.env.tls_registry, &term_pid, &handle);
+        dreamvm_bif_inet::close_owned_udp_for_owner_with_owned_reason(
+            &self.env.udp_registry,
+            &self.env.inet_monitor_registry,
+            &term_pid,
+            &handle,
+            reason,
+        );
+        self.env.prim_socket_registry.close_owned_by(&term_pid);
+        if let Some(incident) = incident {
+            std::panic::resume_unwind(incident);
+        }
+        Ok(())
+    }
+
+    /// Retire selected owner resources without recoverable collection-capacity
+    /// refusal after VM halt.
+    ///
+    /// No BEAM process will run after `HaltCalled`, so monitor DOWN publication
+    /// is suppressed. The port table instead removes one exact owner at a time
+    /// and hands each displaced owner to the normal service/data retirement
+    /// tail before the halted resident is physically removed.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn shutdown_close_owned_ports(
+        &mut self,
+        active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
+        pid: &DreamPid,
     ) {
         let term_pid = pid.clone();
+        let incident = self
+            .io
+            .port_table
+            .shutdown_close_ports_for_owner(&term_pid, |closed| {
+                let (port, _owner, port_data) = closed.into_parts();
+                let _ = active.services().unregister_port(&port);
+                drop(port_data);
+            })
+            .expect("the active halt owner remains in the local identity domain");
+        if let Some(incident) = incident {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
         self.env.migration_override.remove(&term_pid);
         self.env.inet_monitor_registry.remove_watcher(&term_pid);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if let Ok(closed_ports) = self
-                .io
-                .port_table
-                .close_ports_for_owner_owned_reason(&term_pid, &handle, reason)
-            {
-                for closed in closed_ports {
-                    let (port, _owner, port_data) = closed.into_parts();
-                    let _ = active.services().unregister_port(&port);
-                    if let Err(incident) =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data)))
-                    {
-                        crate::host_attachment::retire_panic_contained(incident);
-                    }
-                }
-            }
+            let normal = OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
             dreamvm_bif_inet::close_owned_sockets_for_owner_with_owned_reason(
                 &self.env.tcp_registry,
                 &self.env.inet_monitor_registry,
                 &term_pid,
                 &handle,
-                reason,
+                &normal,
             );
             dreamvm_bif_ssl::close_owned_sockets_for_owner(
                 &self.env.tls_registry,
@@ -1304,12 +1376,25 @@ impl BeamSlotDriver<'_> {
                 &self.env.inet_monitor_registry,
                 &term_pid,
                 &handle,
-                reason,
+                &normal,
             );
         }
         self.env.prim_socket_registry.close_owned_by(&term_pid);
     }
 
+    /// Retire selected ETS tables without heir publication after global halt.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn shutdown_retire_owned_ets_tables(&self, pid: &DreamPid) {
+        let incident = self
+            .env
+            .resident_ets_registry
+            .shutdown_owner_without_heir(pid, drop);
+        if let Some(incident) = incident {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn cleanup_owned_ets_tables(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
@@ -3317,6 +3402,8 @@ impl Scheduler {
                 }
                 continue;
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let selected_system_monitor_sender = self.host_op_sender();
             let (kernel, mut slot) = self.split_beam_slot_driver();
             #[cfg(feature = "term-heap-kernel-migration")]
             let selected_system_task_retry = std::cell::RefCell::new(None);
@@ -6717,6 +6804,7 @@ impl Scheduler {
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             let post_sched_trace_module =
                 (post_slot_trace_flags & SCHED_TRACE_FLAGS != 0).then(|| Arc::clone(&task.module));
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             let post_long_schedule_mfa = long_schedule_timing_on.then(|| {
                 task.interp
                     .current_dispatch_activated_module()
@@ -6724,6 +6812,12 @@ impl Scheduler {
                         mfa_term_at_ip(module, post_slot_ip, &slot.env.atom_table)
                     })
                     .unwrap_or_else(|| atom_undefined_from_table(&slot.env.atom_table))
+            });
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let mut post_long_schedule_mfa = long_schedule_timing_on.then(|| {
+                task.interp
+                    .current_dispatch_activated_module()
+                    .and_then(|module| selected_system_monitor_mfa_at_ip(module, post_slot_ip))
             });
             // Module loads publish their exact activated owner through the
             // composite registry immediately. The interpreter removes a
@@ -6944,18 +7038,22 @@ impl Scheduler {
                     if snap.long_schedule_ms == 0 && !slot_elapsed.is_zero()
                         || snap.long_schedule_ms > 0 && slot_elapsed > threshold
                     {
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         let in_mfa_term = post_long_schedule_mfa
                             .as_ref()
                             .cloned()
                             .unwrap_or_else(|| atom_undefined_from_table(&slot.env.atom_table));
                         let elapsed_ms = slot_elapsed.as_millis() as u64;
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         let pid_term = Term::pid(erl_pid.clone());
                         // OTP emits {in, InMfa} for the entry mfa and {out,
                         // undefined} until the long_schedule end-fire (which
                         // DREAM doesn't track separately yet). v7 F4: previously
                         // we passed in_mfa twice, so tools diffing in vs out to
                         // detect stuck functions saw duplicate data.
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         let out_mfa_term = atom_undefined_from_table(&slot.env.atom_table);
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         let msg = build_long_schedule_msg(
                             &pid_term,
                             elapsed_ms,
@@ -6967,8 +7065,26 @@ impl Scheduler {
                         mon_pid_clone
                             .local_parts(active_kernel.identity_domain())
                             .expect("system monitor target must belong to this VM");
-                        active_kernel.with_resident_ops(|residents| residents.send(&mon_pid_clone, msg));
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        active_kernel
+                            .with_resident_ops(|residents| residents.send(&mon_pid_clone, msg));
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        {
+                            let event = SelectedSystemMonitorEvent::LongSchedule {
+                                process: erl_pid.clone(),
+                                elapsed_ms,
+                                in_mfa: post_long_schedule_mfa
+                                    .take()
+                                    .expect("an armed long-schedule hook retains its MFA snapshot"),
+                            };
+                            let _ = queue_selected_system_monitor_event(
+                                &selected_system_monitor_sender,
+                                &mon_pid_clone,
+                                event,
+                            );
+                        }
                         // Wake the monitor process if it was parked on receive.
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         if active_kernel
                             .with_process(&mon_pid_clone, |p| p.wake_eligible())
                             .unwrap_or(false)
@@ -7004,12 +7120,9 @@ impl Scheduler {
                 let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot_on(
                     &slot.env.vm_registries,
                 );
-                // The atom-table handle is taken before the visit because the
-                // watermark check needs it inside the resident borrow, and a
-                // scoped visit holds the owner for its duration. It costs a
-                // refcount bump only when `long_message_queue` is actually
-                // armed, which the enclosing flag check already established.
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let atom_table = Arc::clone(&slot.env.atom_table);
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 if let Some(mon_pid) = snap.pid.as_ref()
                     && let Some(Some((_, msg))) =
                         active_kernel.with_process_mut(&erl_pid, |proc| {
@@ -7033,6 +7146,26 @@ impl Scheduler {
                             proc.status = ProcessStatus::Runnable;
                         });
                     }
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                if let Some(mon_pid) = snap.pid.as_ref()
+                    && let Some(Some(high)) = active_kernel.with_process_mut(&erl_pid, |process| {
+                        check_long_msgq_edge(process, snap.long_msgq_on, snap.long_msgq_off)
+                    })
+                {
+                    let monitor = mon_pid.clone();
+                    monitor
+                        .local_parts(active_kernel.identity_domain())
+                        .expect("system monitor target must belong to this VM");
+                    let event = SelectedSystemMonitorEvent::LongMessageQueue {
+                        process: erl_pid.clone(),
+                        high,
+                    };
+                    let _ = queue_selected_system_monitor_event(
+                        &selected_system_monitor_sender,
+                        &monitor,
+                        event,
+                    );
                 }
             }
 
@@ -8225,17 +8358,39 @@ impl Scheduler {
                             .local_parts(active_kernel.identity_domain())
                             .expect("system monitor target must belong to this VM");
                         #[cfg(feature = "term-heap-kernel-migration")]
-                        active_kernel.with_resident_ops(&mut heap_scope, |residents| {
-                            emit_gc_monitor_messages(
-                                residents,
-                                &erl_pid,
-                                &slot.env.atom_table,
-                                &snap,
-                                gc_heap_young,
-                                gc_heap_old,
-                                gc_elapsed,
-                            );
-                        });
+                        {
+                            if snap.large_heap > 0
+                                && gc_heap_young.saturating_add(gc_heap_old) >= snap.large_heap
+                            {
+                                let event = SelectedSystemMonitorEvent::LargeHeap {
+                                    process: erl_pid.clone(),
+                                    young_words: gc_heap_young,
+                                    old_words: gc_heap_old,
+                                };
+                                let _ = queue_selected_system_monitor_event(
+                                    &selected_system_monitor_sender,
+                                    &mon_pid_clone,
+                                    event,
+                                );
+                            }
+                            let long_gc_fires = snap.long_gc_ms == 0 && !gc_elapsed.is_zero()
+                                || snap.long_gc_ms > 0
+                                    && gc_elapsed
+                                        > std::time::Duration::from_millis(snap.long_gc_ms);
+                            if long_gc_fires {
+                                let event = SelectedSystemMonitorEvent::LongGc {
+                                    process: erl_pid.clone(),
+                                    young_words: gc_heap_young,
+                                    old_words: gc_heap_old,
+                                    elapsed_ms: gc_elapsed.as_millis() as u64,
+                                };
+                                let _ = queue_selected_system_monitor_event(
+                                    &selected_system_monitor_sender,
+                                    &mon_pid_clone,
+                                    event,
+                                );
+                            }
+                        }
                         #[cfg(not(feature = "term-heap-kernel-migration"))]
                         active_kernel.with_resident_ops(|residents| {
                             emit_gc_monitor_messages(
@@ -8248,7 +8403,9 @@ impl Scheduler {
                                 gc_elapsed,
                             );
                         });
-                        // Wake the monitor process if it is parked on receive.
+                        // Default delivery needs an explicit wake. Selected
+                        // host ingress couples the wake to resident publication.
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         if active_kernel
                             .with_process(&mon_pid_clone, |p| p.wake_eligible())
                             .unwrap_or(false)
@@ -9129,10 +9286,42 @@ impl Scheduler {
                     // sockets, ETS tables) because those are external and must be
                     // released, but resident removal is done via
                     // `remove_process_halted` which skips signal propagation.
-                    slot.close_owned_ports(&mut active_kernel, &erl_pid);
-                    slot.cleanup_owned_ets_tables(&mut active_kernel, &erl_pid);
-                    slot.cleanup_owned_resources(&erl_pid);
-                    active_kernel.remove_halted().expect("active BEAM halt prevalidation must match its exact lease");
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    {
+                        slot.close_owned_ports(&mut active_kernel, &erl_pid);
+                        slot.cleanup_owned_ets_tables(&mut active_kernel, &erl_pid);
+                        slot.cleanup_owned_resources(&erl_pid);
+                        active_kernel.remove_halted().expect(
+                            "active BEAM halt prevalidation must match its exact lease",
+                        );
+                    }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        let port_close = std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(|| {
+                                slot.close_owned_ports(&mut active_kernel, &erl_pid)
+                            }),
+                        );
+                        match port_close {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => {
+                                slot.shutdown_close_owned_ports(&mut active_kernel, &erl_pid);
+                            }
+                            Err(incident) => {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                        }
+                        if let Some(incident) =
+                            slot.io.port_table.shutdown_retire_monitor_downs()
+                        {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        slot.shutdown_retire_owned_ets_tables(&erl_pid);
+                        slot.cleanup_owned_resources(&erl_pid);
+                        active_kernel.remove_halted().expect(
+                            "active BEAM halt prevalidation must match its exact lease",
+                        );
+                    }
                     // The VM stops here rather than draining. OTP's `erts_halt`
                     // flags the run queues ERTS_RUNQ_FLG_HALTING and schedules
                     // only ports from this point, so no other process gets

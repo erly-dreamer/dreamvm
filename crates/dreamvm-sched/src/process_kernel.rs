@@ -33,7 +33,7 @@ use dreamvm_node_substrate::{
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_node_substrate::{
     OffVmCallSource, ProcessEffectAck, SelectedHostSendSource, SelectedNativeExitSource,
-    SelectedOffVmCallSealFailure,
+    SelectedNativeTimerDestination, SelectedOffVmCallSealFailure,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::MsgToken;
@@ -185,6 +185,15 @@ enum PendingSelectedHostPublicationPurpose {
         generation: DirectoryGeneration,
         disposition: SelectedNativeExitDisposition,
         startup: Option<PendingSelectedNativeStartup>,
+    },
+    NativeTimer {
+        generation: DirectoryGeneration,
+        timer_ref: DreamRef,
+        destination: dreamvm_timer::SelectedTimerDestination,
+        deadline: u64,
+        kind: dreamvm_timer::DeliveryKind,
+        deferred: bool,
+        ack: Option<ProcessEffectAck>,
     },
 }
 
@@ -7609,7 +7618,7 @@ pub(crate) enum PendingSelectedResidentTerminal {
         attempt: u8,
         retry_not_before_ms: u64,
     },
-    /// A prepared close retained only so an unwind can finish containment.
+    /// A prepared close retained across external cleanup retry or containment.
     PreparedContainment {
         prepared: PreparedSelectedResidentTerminal,
         retry_not_before_ms: u64,
@@ -8125,6 +8134,7 @@ fn assemble_selected_owner_exit_post_close(
     selected: &mut Option<SelectedResidentTerminal>,
     post_close: &mut Option<SelectedOwnerExitPostClose>,
     post_prepared: &mut Option<PreparedSelectedResidentTerminal>,
+    retry_attempt: u8,
 ) {
     assert!(
         post_prepared.is_none(),
@@ -8157,6 +8167,8 @@ fn assemble_selected_owner_exit_post_close(
         owner_exit,
         was_application_controller,
         containment: false,
+        retry: None,
+        retry_attempt,
     });
     drop(reason);
     drop(retry);
@@ -8207,12 +8219,12 @@ impl PendingSelectedOwnerExitClaim<'_> {
         let ClaimedSelectedOwnerExitWork::PreparedContainment { prepared, .. } = work else {
             unreachable!("only prepared work commits a prepared close")
         };
-        let prepared = prepared.expect("prepared work retains its close transaction");
-        drop(
-            self.retry
-                .take()
-                .expect("prepared work retains its reserved retry index"),
-        );
+        let mut prepared = prepared.expect("prepared work retains its close transaction");
+        let retry = self
+            .retry
+            .take()
+            .expect("prepared work retains its reserved retry index");
+        prepared.retain_retry(retry, prepared.retry_attempt());
         self.lease
             .take()
             .expect("prepared work retains its withdrawn resident")
@@ -8300,7 +8312,7 @@ impl PendingSelectedOwnerExitClaim<'_> {
             .take()
             .expect("an armed override retry retains its withdrawn resident");
         let ClaimedSelectedOwnerExitWork::DeferredOverride {
-            prepared,
+            mut prepared,
             payload,
             attempt,
             retry_not_before_ms: _,
@@ -8312,7 +8324,7 @@ impl PendingSelectedOwnerExitClaim<'_> {
             payload,
             DeferredOwnerExitOverride::Owned { reason: None }
         ));
-        drop(retry);
+        prepared.retain_retry(retry, attempt);
         lease.finish_parked();
         (prepared, attempt)
     }
@@ -8336,10 +8348,15 @@ impl PendingSelectedOwnerExitClaim<'_> {
             .lease
             .take()
             .expect("an armed override containment retains its resident");
-        let ClaimedSelectedOwnerExitWork::DeferredOverride { prepared, .. } = work else {
+        let ClaimedSelectedOwnerExitWork::DeferredOverride {
+            mut prepared,
+            attempt,
+            ..
+        } = work
+        else {
             unreachable!("only a deferred override reaches this containment")
         };
-        drop(retry);
+        prepared.retain_retry(retry, attempt);
         lease.finish_parked();
         prepared
     }
@@ -8379,6 +8396,8 @@ impl Drop for PendingSelectedOwnerExitClaim<'_> {
                 owner_exit,
                 was_application_controller,
                 containment: true,
+                retry: None,
+                retry_attempt: 0,
             };
             prepared.mark_contained_after_claim();
             lease.body_mut().pending_owner_exit =
@@ -8859,9 +8878,13 @@ fn advance_claimed_selected_owner_exit(
             .work
             .as_mut()
             .expect("a close-claimed retry retains its selected source");
-        let selected = match work {
-            ClaimedSelectedOwnerExitWork::Prepare { selected, .. }
-            | ClaimedSelectedOwnerExitWork::LivePanic { selected, .. } => selected,
+        let (selected, retry_attempt) = match work {
+            ClaimedSelectedOwnerExitWork::Prepare {
+                selected, attempt, ..
+            }
+            | ClaimedSelectedOwnerExitWork::LivePanic {
+                selected, attempt, ..
+            } => (selected, *attempt),
             ClaimedSelectedOwnerExitWork::DeferredOverride { .. }
             | ClaimedSelectedOwnerExitWork::PreparedContainment { .. } => {
                 unreachable!("only a selected source reaches close assembly")
@@ -8871,6 +8894,7 @@ fn advance_claimed_selected_owner_exit(
             selected,
             &mut claim.post_close,
             &mut claim.post_prepared,
+            retry_attempt,
         );
     }
     let prior = claim
@@ -9164,6 +9188,8 @@ pub(crate) struct PreparedSelectedResidentTerminal {
     owner_exit: dreamvm_process::PreparedSelectedOwnerExit,
     was_application_controller: bool,
     containment: bool,
+    retry: Option<PreparedPendingResident>,
+    retry_attempt: u8,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -9207,6 +9233,24 @@ impl PreparedSelectedResidentTerminal {
 
     pub(crate) fn requires_containment(&self) -> bool {
         self.containment
+    }
+
+    fn retain_retry(&mut self, retry: PreparedPendingResident, attempt: u8) {
+        assert!(
+            self.retry.replace(retry).is_none(),
+            "one prepared owner exit retains one retry authority"
+        );
+        self.retry_attempt = attempt;
+    }
+
+    fn take_retry(&mut self) -> PreparedPendingResident {
+        self.retry
+            .take()
+            .expect("a prepared owner exit retains its exact retry authority")
+    }
+
+    pub(crate) fn retry_attempt(&self) -> u8 {
+        self.retry_attempt
     }
 
     /// Retain the first incident observed before the kernel close tail.
@@ -21456,7 +21500,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::ResidentPortSettlementRequest,
-        operation: &dreamvm_port::ResidentPortBang,
+        detach_command_data: bool,
         message_argument: usize,
         options_argument: Option<usize>,
         return_role: dreamvm_port::ResidentPortReturnRole,
@@ -21478,7 +21522,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .prepare_direct_port_argument_detach(request, argument)
             })
             .transpose()?;
-        let data_source = matches!(operation, dreamvm_port::ResidentPortBang::Command { .. })
+        let data_source = detach_command_data
             .then(|| {
                 task.interp
                     .prepare_direct_port_argument_detach(request, message_argument)
@@ -22600,7 +22644,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     task,
                     heap_scope,
                     pending_request.as_ref(),
-                    &operation,
+                    true,
                     message_argument,
                     options_argument,
                     return_role,
@@ -22729,7 +22773,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ResidentPortCallRecipe::SendMessage {
                 target,
                 sender: _,
-                operation: operation @ dreamvm_port::ResidentPortBang::Close { ref connected },
+                operation: dreamvm_port::ResidentPortBang::Close { connected },
                 message_argument,
                 options_argument,
                 return_role,
@@ -22761,7 +22805,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     task,
                     heap_scope,
                     pending_request.as_ref(),
-                    &operation,
+                    false,
                     message_argument,
                     options_argument,
                     return_role,
@@ -22788,7 +22832,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return Err(ResidentStatelessBifFailure::Dispatch);
                     }
                 };
-                if &owner != connected {
+                if owner != connected {
                     let request = pending_request.take();
                     return self.settle_running_selected_port_badsig_effect(
                         task,
@@ -22802,7 +22846,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let mut containment =
                     self.prepare_running_process_bif_postpublication_containment()?;
                 let prepared = port_table
-                    .prepare_port_bang_close(&port, connected)
+                    .prepare_port_bang_close(&port, &connected)
                     .map_err(|error| match error {
                         dreamvm_port::PortIdentityError::Storage => {
                             ResidentStatelessBifFailure::TerminalInstall
@@ -22856,9 +22900,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 target,
                 sender: _,
                 operation:
-                    operation @ dreamvm_port::ResidentPortBang::Connect {
-                        ref connected,
-                        ref new_owner,
+                    dreamvm_port::ResidentPortBang::Connect {
+                        connected,
+                        new_owner,
                     },
                 message_argument,
                 options_argument,
@@ -22891,7 +22935,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     task,
                     heap_scope,
                     pending_request.as_ref(),
-                    &operation,
+                    false,
                     message_argument,
                     options_argument,
                     return_role,
@@ -22918,7 +22962,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return Err(ResidentStatelessBifFailure::Dispatch);
                     }
                 };
-                if &owner != connected {
+                if owner != connected {
                     let request = pending_request.take();
                     return self.settle_running_selected_port_badsig_effect(
                         task,
@@ -22932,7 +22976,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let mut containment =
                     self.prepare_running_process_bif_postpublication_containment()?;
                 let prepared = port_table
-                    .prepare_port_bang_connect(&port, connected, new_owner.clone())
+                    .prepare_port_bang_connect(&port, &connected, new_owner)
                     .map_err(|error| match error {
                         dreamvm_port::PortIdentityError::Storage => {
                             ResidentStatelessBifFailure::TerminalInstall
@@ -22973,7 +23017,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ResidentPortCallRecipe::SendMessage {
                 target,
                 sender: _,
-                operation: operation @ dreamvm_port::ResidentPortBang::BadSignal,
+                operation: dreamvm_port::ResidentPortBang::BadSignal,
                 message_argument,
                 options_argument,
                 return_role,
@@ -23005,7 +23049,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     task,
                     heap_scope,
                     pending_request.as_ref(),
-                    &operation,
+                    false,
                     message_argument,
                     options_argument,
                     return_role,
@@ -23601,10 +23645,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return Ok(RunningSelectedPortSettlement::Continue);
             }
             ResidentPortCallRecipe::Demonitor { reference, options } => {
-                let origin = self
-                    .process()
-                    .selected_port_monitor_origin(&reference)
-                    .cloned();
+                let origin = self.process().selected_port_monitor_origin(&reference);
                 let prepared = port_table
                     .prepare_port_demonitor(
                         origin.as_ref().map(|origin| &origin.port),
@@ -23654,10 +23695,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .process_mut()
                     .take_selected_port_monitor_origin(&reference);
                 if options.flush {
-                    let _delivered = self
-                        .context
-                        .residents
-                        .remove_exact_current_delivered_monitor_down(&reference);
+                    let _delivered = self.with_resident_ops(heap_scope, |residents| {
+                        residents.remove_exact_current_delivered_monitor_down(&reference)
+                    });
                 }
                 if let Some(pending_down) = pending_down {
                     retain_first_panic(
@@ -27240,6 +27280,69 @@ impl Drop for PendingSelectedTimerDelivery {
     }
 }
 
+/// One fully built native-host timer held off-wheel until its FIFO-ordered
+/// commit operation arrives.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct PreparedSelectedNativeTimer {
+    owner: DreamPid,
+    generation: DirectoryGeneration,
+    timer_ref: DreamRef,
+    deadline: u64,
+    destination: dreamvm_timer::SelectedTimerDestination,
+    payload: Option<OwnedTerm>,
+    kind: dreamvm_timer::DeliveryKind,
+}
+
+/// Scalar ownership index for a selected native timer already published to
+/// the scheduler wheel.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct SelectedNativeTimerOwner {
+    owner: DreamPid,
+    generation: DirectoryGeneration,
+    timer_ref: DreamRef,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl PreparedSelectedNativeTimer {
+    fn into_parts(
+        mut self,
+    ) -> (
+        DreamPid,
+        DirectoryGeneration,
+        DreamRef,
+        u64,
+        dreamvm_timer::SelectedTimerDestination,
+        OwnedTerm,
+        dreamvm_timer::DeliveryKind,
+    ) {
+        let payload = self
+            .payload
+            .take()
+            .expect("a prepared native timer owns one exact payload");
+        (
+            self.owner.clone(),
+            self.generation,
+            self.timer_ref.clone(),
+            self.deadline,
+            self.destination.clone(),
+            payload,
+            self.kind,
+        )
+    }
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl Drop for PreparedSelectedNativeTimer {
+    fn drop(&mut self) {
+        if let Some(payload) = self.payload.take()
+            && let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
 /// Sole owner of process lifecycle, resident execution, and host ingress for
 /// one scheduler.
 pub struct ProcessKernel {
@@ -27266,6 +27369,10 @@ pub struct ProcessKernel {
     pending_selected_off_vm_call: Option<PendingSelectedOffVmCall>,
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pending_selected_off_vm_send: Option<PendingSelectedOffVmSend>,
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    prepared_selected_native_timers: Vec<PreparedSelectedNativeTimer>,
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    selected_native_timer_owners: Vec<SelectedNativeTimerOwner>,
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pending_selected_off_vm_eval: Option<PendingSelectedOffVmEval>,
     query_tx: std::sync::mpsc::Sender<SubstrateQuery>,
@@ -27558,6 +27665,12 @@ impl ProcessKernel {
                 }
                 PendingSelectedHostPublicationPurpose::Send { .. }
                 | PendingSelectedHostPublicationPurpose::Exit { ack: None, .. } => None,
+                PendingSelectedHostPublicationPurpose::NativeTimer { ack, .. } => {
+                    if let Some(ack) = ack {
+                        ack.complete(Err(ProcessEffectError::VmStopped));
+                    }
+                    None
+                }
             };
             let exact_reason = match state {
                 PendingSelectedOffVmSendState::Owned(reason) => Some(reason),
@@ -27594,6 +27707,17 @@ impl ProcessKernel {
                         drop(reason);
                     }))
             {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+
+        #[cfg(feature = "beam")]
+        self.prepared_selected_native_timers.clear();
+        #[cfg(feature = "beam")]
+        for timer in std::mem::take(&mut self.selected_native_timer_owners) {
+            if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = self.state.access_native_timer(&timer.timer_ref, true);
+            })) {
                 crate::host_attachment::retire_panic_contained(incident);
             }
         }
@@ -27757,6 +27881,10 @@ impl ProcessKernel {
                 pending_selected_off_vm_call: _,
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
                 pending_selected_off_vm_send: _,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                prepared_selected_native_timers: _,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                selected_native_timer_owners: _,
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
                 pending_selected_off_vm_eval: _,
             query_tx: _,
@@ -28314,6 +28442,10 @@ impl ProcessKernel {
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
                 pending_selected_off_vm_send: _pending_selected_off_vm_send,
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                prepared_selected_native_timers: _prepared_selected_native_timers,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                selected_native_timer_owners: _selected_native_timer_owners,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
                 pending_selected_off_vm_eval: _pending_selected_off_vm_eval,
             query_tx: _query_tx,
             query_rx: _query_rx,
@@ -28395,6 +28527,10 @@ impl ProcessKernel {
             pending_selected_timer_delivery: _,
             pending_selected_off_vm_call: _,
             pending_selected_off_vm_send: _,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                prepared_selected_native_timers: _,
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+                selected_native_timer_owners: _,
             pending_selected_off_vm_eval: _,
             query_tx: _,
             query_rx: _,
@@ -32741,6 +32877,10 @@ impl ProcessKernel {
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
             pending_selected_off_vm_send: None,
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            prepared_selected_native_timers: Vec::new(),
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            selected_native_timer_owners: Vec::new(),
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
             pending_selected_off_vm_eval: None,
             query_tx,
             query_rx,
@@ -33410,6 +33550,9 @@ impl ProcessKernel {
             fibers,
             ..
         } = self;
+        let retry = residents
+            .prepare_pending_pid(pid, PendingResidentKind::OwnerExit)
+            .map_err(ResidentTerminalPrepareError::Resident)?;
         let Some(mut claim) = claim_deferred_selected_owner_exit(residents, pid)? else {
             return Ok(ResidentTerminalStart::Missing);
         };
@@ -33429,7 +33572,9 @@ impl ProcessKernel {
                 .prepared
                 .reproject_selected_holder(lease, host_attachments, fibers)?;
         }
-        let (lease, prepared) = claim.into_parts();
+        let (lease, mut prepared) = claim.into_parts();
+        let attempt = prepared.retry_attempt();
+        prepared.retain_retry(retry, attempt);
         lease.finish_parked();
         Ok(ResidentTerminalStart::Prepared(prepared))
     }
@@ -33854,6 +33999,10 @@ impl ProcessKernel {
     /// Drive a selected terminal through preparation or its retained retry.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn finish_selected_resident_terminal(&mut self, selected: SelectedResidentTerminal) {
+        if selected.halted {
+            self.finish_selected_halt_terminal(selected);
+            return;
+        }
         match self.prepare_selected_resident_terminal(selected) {
             Ok(Some(prepared)) => self.finish_prepared_selected_resident_terminal(prepared),
             Ok(None) => {}
@@ -33880,6 +34029,100 @@ impl ProcessKernel {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// Physically close one selected resident after VM-terminal cleanup.
+    ///
+    /// A committed VM halt suppresses the ordinary owner-exit relationship
+    /// fanout, so it must not enter the retry-bearing ordinary preparation
+    /// path. Startup and execution-holder ownership were already selected by
+    /// [`Self::select_resident_halt`]; this consumes that exact authority
+    /// through the common halted walk and contains owner-hook incidents until
+    /// the resident seat is dead.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn finish_selected_halt_terminal(&mut self, selected: SelectedResidentTerminal) {
+        let SelectedResidentTerminal {
+            mut prepared,
+            reason,
+            halted,
+            retry,
+        } = selected;
+        assert!(halted, "the VM-terminal close retains its halt marker");
+        assert!(
+            retry.is_none(),
+            "a VM-terminal close never owns a retry slot"
+        );
+        drop(reason);
+        let pid = prepared.pid.clone();
+        #[cfg(feature = "beam")]
+        self.retire_selected_native_timers_for(&pid, prepared.directory);
+        let absorb_holder_drop_panic = prepared.absorb_holder_drop_panic;
+        let mut first = prepared.holder_drop_panic.take();
+        let pg_services = self
+            .vm_registries
+            .as_ref()
+            .map(|registries| Arc::clone(&registries.services));
+        let Self {
+            state,
+            residents,
+            host_attachments,
+            fibers,
+            resource_owner_registry,
+            ..
+        } = self;
+        residents
+            .claim_current_thread()
+            .expect("a selected halt terminal remains on its Store home");
+        let mut lease = residents
+            .lease_pid(&pid)
+            .expect("a selected halt terminal retains Store identity")
+            .expect("a selected halt terminal remains resident until close");
+        assert_eq!(
+            lease.address().directory_generation(),
+            prepared.directory,
+            "a selected halt terminal retains its directory generation"
+        );
+        retain_first_panic(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                resource_owner_registry.fire_owner_down(&pid);
+            })),
+            &mut first,
+        );
+        if let Some(pg_services) = pg_services {
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    pg_services.cleanup_pg_process(&pid);
+                })),
+                &mut first,
+            );
+        }
+        let retirement = lease.with_exact_resident(|resident, _term_scope| {
+            let mut context = ResidentCallbackContext {
+                state,
+                residents: ResidentAccess::Current(resident),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            };
+            dreamvm_process::remove_process_halted(&mut context, &pid)
+        });
+        let retirement = retirement
+            .expect("the selected halt resident remains live until the common halted walk");
+        retain_first_panic(
+            finish_prepared_resident_terminal(
+                lease,
+                prepared,
+                host_attachments,
+                fibers,
+                retirement,
+            ),
+            &mut first,
+        );
+        if let Some(payload) = first {
+            if absorb_holder_drop_panic {
+                crate::host_attachment::retire_panic_contained(payload);
+            } else {
+                std::panic::resume_unwind(payload);
             }
         }
     }
@@ -34092,6 +34335,55 @@ impl ProcessKernel {
             attempt,
             retry_not_before_ms,
         )
+    }
+
+    /// Repark one fully prepared owner exit after scheduler-owned resource
+    /// preparation refused capacity.
+    ///
+    /// The terminal carries the exact pending-index insertion withdrawn by its
+    /// original claim. Installing this purpose and restoring the index are
+    /// therefore allocation-free, and the resident remains physically live
+    /// until the scheduler can prepare every external retirement.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn park_prepared_selected_owner_exit_retry(
+        &mut self,
+        mut prepared: PreparedSelectedResidentTerminal,
+        attempt: u8,
+        retry_not_before_ms: u64,
+    ) -> DreamPid {
+        let pid = prepared.pid().clone();
+        let directory = prepared.prepared.directory;
+        let retry = prepared.take_retry();
+        prepared.retry_attempt = attempt;
+        self.residents
+            .claim_current_thread()
+            .expect("a prepared owner-exit retry parks on its Store home");
+        let mut lease = self
+            .residents
+            .lease_pid(&pid)
+            .expect("a prepared owner-exit retry retains Store identity")
+            .expect("a prepared owner-exit retry retains its resident until commit");
+        assert_eq!(
+            lease.address().directory_generation(),
+            directory,
+            "a prepared owner-exit retry retains its directory generation"
+        );
+        assert!(
+            lease.body().pending_owner_exit.is_none(),
+            "one resident parks at most one prepared owner-exit retry"
+        );
+        assert!(
+            !lease.body().process.has_pending_owner_exit_reason(),
+            "a prepared owner-exit retry retains no process-rooted reason"
+        );
+        lease.body_mut().pending_owner_exit =
+            Some(PendingSelectedResidentTerminal::PreparedContainment {
+                prepared,
+                retry_not_before_ms,
+            });
+        lease.commit_pending(retry);
+        lease.finish_parked();
+        pid
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -34623,9 +34915,12 @@ impl ProcessKernel {
             claim.work.as_ref(),
             Some(ClaimedSelectedOwnerExitWork::PreparedContainment { .. })
         ) {
-            return Some(PendingSelectedOwnerExitDrive::Contained(
-                claim.commit_prepared(),
-            ));
+            let prepared = claim.commit_prepared();
+            return Some(if prepared.requires_containment() {
+                PendingSelectedOwnerExitDrive::Contained(prepared)
+            } else {
+                PendingSelectedOwnerExitDrive::Prepared(prepared)
+            });
         }
 
         let is_live_panic = matches!(
@@ -34870,8 +35165,13 @@ impl ProcessKernel {
             owner_exit,
             was_application_controller: _,
             containment: _,
+            retry,
+            retry_attempt: _,
         } = selected;
+        drop(retry);
         let pid = prepared.pid.clone();
+        #[cfg(feature = "beam")]
+        self.retire_selected_native_timers_for(&pid, prepared.directory);
         let absorb_holder_drop_panic = prepared.absorb_holder_drop_panic;
         let mut first = prepared.holder_drop_panic.take();
         let pg_services = self
@@ -34948,8 +35248,13 @@ impl ProcessKernel {
             owner_exit,
             was_application_controller: _,
             containment: _,
+            retry,
+            retry_attempt: _,
         } = selected;
+        drop(retry);
         let pid = prepared.pid.clone();
+        #[cfg(feature = "beam")]
+        self.retire_selected_native_timers_for(&pid, prepared.directory);
         let absorb_holder_drop_panic = prepared.absorb_holder_drop_panic;
         let mut first = prepared.holder_drop_panic.take();
         let pg_services = self
@@ -35230,6 +35535,26 @@ impl ProcessKernel {
         #[cfg(feature = "term-heap-kernel-migration")]
         let sender = sender.with_selected_ingress_gate(self.selected_ingress_gate.clone());
         sender
+    }
+
+    /// Select the trusted ingress owned by one exact live resident.
+    ///
+    /// Scheduler-local teardown uses this after ETS ownership has committed.
+    /// A sibling heir must receive the semantic transfer through its own open
+    /// ingress rather than through the retiring scheduler's receiver.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn host_op_sender_for_resident(
+        &self,
+        resident: &DreamPid,
+    ) -> Option<dreamvm_node_substrate::HostOpSender> {
+        let home = self.state.coordination_owner_home(resident)?;
+        let Some(router) = &self.host_op_router else {
+            return Some(self.host_op_sender());
+        };
+        if home == router.home {
+            return Some(self.host_op_sender());
+        }
+        router.senders.get(home).cloned()
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -35953,6 +36278,80 @@ impl ProcessKernel {
         });
     }
 
+    /// Retain one generation-bound native timer source at the HostOp FIFO
+    /// cutoff. The deadline and local destination are frozen before semantic
+    /// preparation so retries cannot observe a later clock or name shape.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn accept_selected_native_timer_source(
+        &mut self,
+        owner: DreamPid,
+        generation: DirectoryGeneration,
+        timer_ref: DreamRef,
+        destination: SelectedNativeTimerDestination,
+        after_ms: u64,
+        source: SelectedHostSendSource,
+        wrapped: bool,
+        deferred: bool,
+        ack: Option<ProcessEffectAck>,
+    ) {
+        let destination = match destination {
+            SelectedNativeTimerDestination::Pid(pid)
+                if pid.local_parts(self.state().identity_domain()).is_some() =>
+            {
+                dreamvm_timer::SelectedTimerDestination::Pid(pid)
+            }
+            SelectedNativeTimerDestination::Name(name) => {
+                dreamvm_timer::SelectedTimerDestination::Name(name)
+            }
+            SelectedNativeTimerDestination::Pid(_) => {
+                if let Some(ack) = ack {
+                    ack.complete(Err(ProcessEffectError::UnroutableDestination));
+                }
+                if let Some(incident) = source.retire_with_incident() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return;
+            }
+        };
+        if self
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&owner)
+            != Some(generation)
+            || !self.contains_resident(&owner)
+            || timer_ref
+                .local_parts(self.state().identity_domain())
+                .is_none()
+            || self.selected_host_op_cutoff_active()
+        {
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::ProcessGone));
+            }
+            if let Some(incident) = source.retire_with_incident() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return;
+        }
+        self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
+            from: owner,
+            purpose: PendingSelectedHostPublicationPurpose::NativeTimer {
+                generation,
+                timer_ref,
+                destination,
+                deadline: dreamvm_timer::now_ms().saturating_add(after_ms),
+                kind: if wrapped {
+                    dreamvm_timer::DeliveryKind::Wrapped
+                } else {
+                    dreamvm_timer::DeliveryKind::Bare
+                },
+                deferred,
+                ack,
+            },
+            state: PendingSelectedOffVmSendState::Semantic(source),
+        });
+    }
+
     /// Retain one generation-bound direct exit at the HostOp FIFO cutoff.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn accept_selected_host_exit_source(
@@ -36139,6 +36538,25 @@ impl ProcessKernel {
                         startup,
                         message,
                     ),
+                    PendingSelectedHostPublicationPurpose::NativeTimer {
+                        generation,
+                        timer_ref,
+                        destination,
+                        deadline,
+                        kind,
+                        deferred,
+                        ack,
+                    } => self.settle_selected_native_timer(
+                        pending.from,
+                        generation,
+                        timer_ref,
+                        destination,
+                        deadline,
+                        kind,
+                        deferred,
+                        ack,
+                        message,
+                    ),
                 };
             }
         };
@@ -36177,6 +36595,306 @@ impl ProcessKernel {
             }
             PendingSelectedHostPublicationPurpose::Send { .. }
             | PendingSelectedHostPublicationPurpose::Exit { ack: None, .. } => {}
+            PendingSelectedHostPublicationPurpose::NativeTimer { ack, .. } => {
+                if let Some(ack) = ack {
+                    ack.complete(Err(failure));
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[allow(clippy::too_many_arguments)]
+    fn settle_selected_native_timer(
+        &mut self,
+        owner: DreamPid,
+        generation: DirectoryGeneration,
+        timer_ref: DreamRef,
+        destination: dreamvm_timer::SelectedTimerDestination,
+        deadline: u64,
+        kind: dreamvm_timer::DeliveryKind,
+        deferred: bool,
+        ack: Option<ProcessEffectAck>,
+        payload: OwnedTerm,
+    ) -> bool {
+        if self
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&owner)
+            != Some(generation)
+            || !self.contains_resident(&owner)
+        {
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::ProcessGone));
+            }
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return true;
+        }
+        if deferred {
+            if self.prepared_selected_native_timers.try_reserve(1).is_err() {
+                self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
+                    from: owner,
+                    purpose: PendingSelectedHostPublicationPurpose::NativeTimer {
+                        generation,
+                        timer_ref,
+                        destination,
+                        deadline,
+                        kind,
+                        deferred,
+                        ack,
+                    },
+                    state: PendingSelectedOffVmSendState::Owned(payload),
+                });
+                return true;
+            }
+            self.prepared_selected_native_timers
+                .push(PreparedSelectedNativeTimer {
+                    owner,
+                    generation,
+                    timer_ref,
+                    deadline,
+                    destination,
+                    payload: Some(payload),
+                    kind,
+                });
+            if let Some(ack) = ack {
+                ack.complete(Ok(ProcessEffectOutcome::Done));
+            }
+            return true;
+        }
+
+        if self.selected_native_timer_owners.try_reserve(1).is_err()
+            || self.state.reserve_selected_timer_insertion().is_err()
+        {
+            self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
+                from: owner,
+                purpose: PendingSelectedHostPublicationPurpose::NativeTimer {
+                    generation,
+                    timer_ref,
+                    destination,
+                    deadline,
+                    kind,
+                    deferred,
+                    ack,
+                },
+                state: PendingSelectedOffVmSendState::Owned(payload),
+            });
+            return true;
+        }
+        match self.state.commit_selected_timer(
+            timer_ref.clone(),
+            deadline,
+            destination,
+            payload,
+            kind,
+        ) {
+            Ok(()) => {
+                self.selected_native_timer_owners
+                    .push(SelectedNativeTimerOwner {
+                        owner,
+                        generation,
+                        timer_ref: timer_ref.clone(),
+                    });
+                if let Some(ack) = ack {
+                    ack.complete(Ok(ProcessEffectOutcome::Done));
+                }
+            }
+            Err((_timer_ref, _destination, payload)) => {
+                if let Some(ack) = ack {
+                    ack.complete(Err(ProcessEffectError::EncodingUnavailable));
+                }
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
+        }
+        true
+    }
+
+    /// Move one prepared timer back to the FIFO cutoff for allocation-free
+    /// wheel publication.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn commit_selected_native_timer(
+        &mut self,
+        owner: DreamPid,
+        generation: DirectoryGeneration,
+        timer_ref: DreamRef,
+    ) {
+        if self
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&owner)
+            != Some(generation)
+            || !self.contains_resident(&owner)
+        {
+            return;
+        }
+        let Some(index) = self
+            .prepared_selected_native_timers
+            .iter()
+            .position(|timer| {
+                timer.owner == owner
+                    && timer.generation == generation
+                    && timer.timer_ref == timer_ref
+            })
+        else {
+            return;
+        };
+        let prepared = self.prepared_selected_native_timers.remove(index);
+        let (owner, generation, timer_ref, deadline, destination, payload, kind) =
+            prepared.into_parts();
+        debug_assert!(self.pending_selected_off_vm_send.is_none());
+        self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
+            from: owner,
+            purpose: PendingSelectedHostPublicationPurpose::NativeTimer {
+                generation,
+                timer_ref,
+                destination,
+                deadline,
+                kind,
+                deferred: false,
+                ack: None,
+            },
+            state: PendingSelectedOffVmSendState::Owned(payload),
+        });
+    }
+
+    /// Read or cancel one generation-bound native timer, including a payload
+    /// which is prepared but not yet published to the wheel.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn access_selected_native_timer(
+        &mut self,
+        owner: DreamPid,
+        generation: DirectoryGeneration,
+        timer_ref: DreamRef,
+        cancel: bool,
+        ack: Option<ProcessEffectAck>,
+    ) {
+        if self
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&owner)
+            != Some(generation)
+            || !self.contains_resident(&owner)
+        {
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::ProcessGone));
+            }
+            return;
+        }
+        let prepared_index = self
+            .prepared_selected_native_timers
+            .iter()
+            .position(|timer| {
+                timer.owner == owner
+                    && timer.generation == generation
+                    && timer.timer_ref == timer_ref
+            });
+        let remaining = prepared_index.map_or_else(
+            || self.state.access_native_timer(&timer_ref, cancel),
+            |index| {
+                let remaining = self.prepared_selected_native_timers[index]
+                    .deadline
+                    .saturating_sub(dreamvm_timer::now_ms());
+                if cancel {
+                    drop(self.prepared_selected_native_timers.remove(index));
+                }
+                Some(remaining)
+            },
+        );
+        if cancel && remaining.is_some() {
+            self.selected_native_timer_owners
+                .retain(|timer| timer.timer_ref != timer_ref);
+        }
+        if let Some(ack) = ack {
+            ack.complete(Ok(ProcessEffectOutcome::TimerAccess(remaining)));
+        }
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn forget_selected_native_timer_owner(&mut self, timer_ref: &DreamRef) {
+        self.selected_native_timer_owners
+            .retain(|timer| timer.timer_ref != *timer_ref);
+    }
+
+    /// Retire every native timer state owned by one disappearing process
+    /// generation. Published wheel payloads are cancelled under destructor
+    /// containment; prepared and in-flight owners never escape their wrappers.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn retire_selected_native_timers_for(
+        &mut self,
+        owner: &DreamPid,
+        generation: DirectoryGeneration,
+    ) {
+        if self
+            .pending_selected_off_vm_send
+            .as_ref()
+            .is_some_and(|pending| {
+                pending.from == *owner
+                    && matches!(
+                        &pending.purpose,
+                        PendingSelectedHostPublicationPurpose::NativeTimer {
+                            generation: pending_generation,
+                            ..
+                        } if *pending_generation == generation
+                    )
+            })
+        {
+            let pending = self
+                .pending_selected_off_vm_send
+                .take()
+                .expect("a matched native timer retains its FIFO owner");
+            if let PendingSelectedHostPublicationPurpose::NativeTimer { ack: Some(ack), .. } =
+                pending.purpose
+            {
+                ack.complete(Err(ProcessEffectError::ProcessGone));
+            }
+            match pending.state {
+                PendingSelectedOffVmSendState::Semantic(source) => {
+                    if let Some(incident) = source.retire_with_incident() {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
+                PendingSelectedOffVmSendState::Build { owned, plan, .. } => {
+                    if let Err(incident) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            drop((owned, plan));
+                        }))
+                    {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
+                PendingSelectedOffVmSendState::Owned(payload) => {
+                    if let Err(incident) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+                    {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
+            }
+        }
+        self.prepared_selected_native_timers
+            .retain(|timer| timer.owner != *owner || timer.generation != generation);
+        let mut index = 0;
+        while index < self.selected_native_timer_owners.len() {
+            if self.selected_native_timer_owners[index].owner != *owner
+                || self.selected_native_timer_owners[index].generation != generation
+            {
+                index += 1;
+                continue;
+            }
+            let timer = self.selected_native_timer_owners.swap_remove(index);
+            if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = self.state.access_native_timer(&timer.timer_ref, true);
+            })) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
         }
     }
 
@@ -43561,60 +44279,66 @@ impl ProcessKernel {
                     payload,
                     timer_ref,
                     kind,
-                } => match kind {
-                    dreamvm_timer::DeliveryKind::ReceiveTimeout
-                    | dreamvm_timer::DeliveryKind::AwaitTimeout
-                    | dreamvm_timer::DeliveryKind::FiberWake => {
-                        if let Some(payload) = payload {
-                            retire_contained(payload);
-                        }
-                        let dreamvm_timer::SelectedTimerDestination::Pid(target) = destination
-                        else {
-                            return 1;
-                        };
-                        match kind {
-                            dreamvm_timer::DeliveryKind::ReceiveTimeout => {
-                                self.with_resident_ops(|residents| {
-                                    residents.fire_receive_timeout(&target, &timer_ref)
-                                });
+                } => {
+                    self.forget_selected_native_timer_owner(&timer_ref);
+                    match kind {
+                        dreamvm_timer::DeliveryKind::ReceiveTimeout
+                        | dreamvm_timer::DeliveryKind::AwaitTimeout
+                        | dreamvm_timer::DeliveryKind::FiberWake => {
+                            if let Some(payload) = payload {
+                                retire_contained(payload);
                             }
-                            dreamvm_timer::DeliveryKind::FiberWake => {
-                                self.with_resident_ops(|residents| {
-                                    residents.fire_fiber_wake(&target, &timer_ref)
-                                });
+                            let dreamvm_timer::SelectedTimerDestination::Pid(target) = destination
+                            else {
+                                return 1;
+                            };
+                            match kind {
+                                dreamvm_timer::DeliveryKind::ReceiveTimeout => {
+                                    self.with_resident_ops(|residents| {
+                                        residents.fire_receive_timeout(&target, &timer_ref)
+                                    });
+                                }
+                                dreamvm_timer::DeliveryKind::FiberWake => {
+                                    self.with_resident_ops(|residents| {
+                                        residents.fire_fiber_wake(&target, &timer_ref)
+                                    });
+                                }
+                                // Selected mailbox waits use the resident receive
+                                // service and never arm this retired legacy kind.
+                                dreamvm_timer::DeliveryKind::AwaitTimeout => {}
+                                dreamvm_timer::DeliveryKind::Wrapped
+                                | dreamvm_timer::DeliveryKind::Bare => unreachable!(),
                             }
-                            // Selected mailbox waits use the resident receive
-                            // service and never arm this retired legacy kind.
-                            dreamvm_timer::DeliveryKind::AwaitTimeout => {}
-                            dreamvm_timer::DeliveryKind::Wrapped
-                            | dreamvm_timer::DeliveryKind::Bare => unreachable!(),
+                            return 1;
                         }
-                        return 1;
+                        dreamvm_timer::DeliveryKind::Wrapped
+                        | dreamvm_timer::DeliveryKind::Bare => {
+                            let Some(payload) = payload else {
+                                return 1;
+                            };
+                            let target = match destination {
+                                dreamvm_timer::SelectedTimerDestination::Pid(target) => {
+                                    Some(target)
+                                }
+                                dreamvm_timer::SelectedTimerDestination::Name(name) => self
+                                    .services
+                                    .whereis_name(&AtomIndex::pack(name, 0, 0))
+                                    .and_then(|registered| match registered {
+                                        RegName::Pid(target) => Some(target),
+                                        RegName::Port(_) => None,
+                                    }),
+                            };
+                            let Some(target) = target else {
+                                retire_contained(payload);
+                                return 1;
+                            };
+                            pending.restore(PendingSelectedTimerDeliveryState::Resolved {
+                                target,
+                                payload,
+                            });
+                        }
                     }
-                    dreamvm_timer::DeliveryKind::Wrapped | dreamvm_timer::DeliveryKind::Bare => {
-                        let Some(payload) = payload else {
-                            return 1;
-                        };
-                        let target = match destination {
-                            dreamvm_timer::SelectedTimerDestination::Pid(target) => Some(target),
-                            dreamvm_timer::SelectedTimerDestination::Name(name) => self
-                                .services
-                                .whereis_name(&AtomIndex::pack(name, 0, 0))
-                                .and_then(|registered| match registered {
-                                    RegName::Pid(target) => Some(target),
-                                    RegName::Port(_) => None,
-                                }),
-                        };
-                        let Some(target) = target else {
-                            retire_contained(payload);
-                            return 1;
-                        };
-                        pending.restore(PendingSelectedTimerDeliveryState::Resolved {
-                            target,
-                            payload,
-                        });
-                    }
-                },
+                }
                 PendingSelectedTimerDeliveryState::Resolved { target, payload } => {
                     let route = match self.state.prepare_resident_delivery_route(&target) {
                         Ok(Some(route)) => route,
@@ -53422,6 +54146,143 @@ mod tests {
                 .expect("the absent summary query replies")
                 .is_none(),
             "a retired exact pid has no summary"
+        );
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn drive_selected_native_timer_source(kernel: &mut ProcessKernel) {
+        for _ in 0..4 {
+            if kernel.pending_selected_off_vm_send.is_none() {
+                return;
+            }
+            assert!(kernel.drive_selected_off_vm_send());
+        }
+        assert!(
+            kernel.pending_selected_off_vm_send.is_none(),
+            "the scalar fixture reaches its timer terminal within three bounded transitions"
+        );
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn selected_native_timer_deferred_commit_and_cancel_are_one_shot() {
+        let mut kernel = claimed_kernel();
+        let owner = kernel.spawn_resident(SpawnOpts::default());
+        let generation = kernel
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&owner)
+            .expect("the timer owner has one live generation");
+        let timer_ref = kernel.state().reserve_selected_timer_ref();
+        let (ack, reply) = ProcessEffectAck::channel();
+
+        kernel.accept_selected_native_timer_source(
+            owner.clone(),
+            generation,
+            timer_ref.clone(),
+            SelectedNativeTimerDestination::Pid(owner.clone()),
+            60_000,
+            SelectedHostSendSource::from_typed(41_i64),
+            false,
+            true,
+            Some(ack),
+        );
+        drive_selected_native_timer_source(&mut kernel);
+        assert!(matches!(
+            reply
+                .blocking_recv()
+                .expect("timer preparation acknowledgement"),
+            Ok(ProcessEffectOutcome::Done)
+        ));
+        assert_eq!(kernel.prepared_selected_native_timers.len(), 1);
+        assert!(
+            kernel
+                .state
+                .access_native_timer(&timer_ref, false)
+                .is_none()
+        );
+
+        kernel.commit_selected_native_timer(owner.clone(), generation, timer_ref.clone());
+        assert!(kernel.prepared_selected_native_timers.is_empty());
+        kernel.commit_selected_native_timer(owner.clone(), generation, timer_ref.clone());
+        drive_selected_native_timer_source(&mut kernel);
+        assert_eq!(kernel.selected_native_timer_owners.len(), 1);
+        assert!(
+            kernel
+                .state
+                .access_native_timer(&timer_ref, false)
+                .is_some()
+        );
+
+        kernel.access_selected_native_timer(owner, generation, timer_ref.clone(), true, None);
+        assert!(kernel.selected_native_timer_owners.is_empty());
+        assert!(
+            kernel
+                .state
+                .access_native_timer(&timer_ref, false)
+                .is_none()
+        );
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn selected_native_timer_owner_exit_retires_prepared_and_published_payloads() {
+        let mut kernel = claimed_kernel();
+        let owner = kernel.spawn_resident(SpawnOpts::default());
+        let generation = kernel
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&owner)
+            .expect("the timer owner has one live generation");
+        let published_ref = kernel.state().reserve_selected_timer_ref();
+        let prepared_ref = kernel.state().reserve_selected_timer_ref();
+
+        kernel.accept_selected_native_timer_source(
+            owner.clone(),
+            generation,
+            published_ref.clone(),
+            SelectedNativeTimerDestination::Pid(owner.clone()),
+            60_000,
+            SelectedHostSendSource::from_typed(42_i64),
+            false,
+            true,
+            None,
+        );
+        drive_selected_native_timer_source(&mut kernel);
+        kernel.commit_selected_native_timer(owner.clone(), generation, published_ref.clone());
+        drive_selected_native_timer_source(&mut kernel);
+
+        kernel.accept_selected_native_timer_source(
+            owner.clone(),
+            generation,
+            prepared_ref.clone(),
+            SelectedNativeTimerDestination::Pid(owner.clone()),
+            60_000,
+            SelectedHostSendSource::from_typed(43_i64),
+            false,
+            true,
+            None,
+        );
+        drive_selected_native_timer_source(&mut kernel);
+        assert_eq!(kernel.selected_native_timer_owners.len(), 1);
+        assert_eq!(kernel.prepared_selected_native_timers.len(), 1);
+
+        kernel.exit_process(&owner, ExitReason::Kill);
+
+        assert!(!kernel.contains_resident(&owner));
+        assert!(kernel.selected_native_timer_owners.is_empty());
+        assert!(kernel.prepared_selected_native_timers.is_empty());
+        assert!(
+            kernel
+                .state
+                .access_native_timer(&published_ref, false)
+                .is_none()
+        );
+        assert!(
+            kernel
+                .state
+                .access_native_timer(&prepared_ref, false)
+                .is_none()
         );
     }
 }

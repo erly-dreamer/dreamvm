@@ -2410,6 +2410,7 @@ dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-etf",
+ "dreamvm-gc",
  "dreamvm-term",
  "erly-symbols",
  "inventory",

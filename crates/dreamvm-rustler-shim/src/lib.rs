@@ -84,7 +84,16 @@
 //! setup. It can use caller/local-pid inspection, atoms, references, portable
 //! ETF, registered-process lookup, and local-pid send. Destructors use a
 //! different process-independent environment. Resource process-down callbacks
-//! use the same bounded callback profile and operational monitor tokens.
+//! use the same bounded callback profile and operational monitor tokens. With
+//! `term-heap-kernel-migration`, that profile roots immutable semantic
+//! documents for atoms, booleans, integers, finite floats, unit and tuples,
+//! UTF-8 strings and whole binaries, local pids, references, decoded ETF
+//! subtrees, and resource-backed binaries. Dynamic predicates and typed
+//! projection over those values are supported. Legacy-only list, map, tuple
+//! helper, resource-term, serialization, Rustler term-hash, and sub-binary
+//! operations panic
+//! before they can create or inspect a mixed-backend term. The default backend
+//! retains its existing legacy term behavior.
 //! Linking these functions is not activation authority. Before a local call,
 //! ordinary MFA dispatch, or synchronous external-fun re-entry can decode
 //! arguments or enter a shimmed body, the declaring native crate's BEAM module
@@ -214,8 +223,9 @@ pub mod thread {
     /// Check whether this call is running in an ERTS-style scheduler context.
     ///
     /// DREAM reports `true` only while dispatching a Rustler-compatible normal
-    /// NIF, dirty CPU/I/O worker body, or module-load callback. Unmanaged host
-    /// threads and direct off-slot shim calls report `false`.
+    /// NIF, dirty CPU/I/O worker body, module-load callback, or resource
+    /// destructor/down callback. Unmanaged host threads and direct off-slot
+    /// shim calls report `false`.
     #[inline]
     pub fn is_scheduler_thread() -> bool {
         dreamvm_bif_traits::scheduler_thread::is_scheduler_thread()
@@ -269,10 +279,22 @@ pub use types::{ErlOption, ListIterator, MapIterator};
 /// generated `#[nif]` wrapper moves the selected owned root out only after the
 /// branded call scope has ended. [`get_env`](Self::get_env) and the same-call
 /// form of [`in_env`](Self::in_env) are supported. Inspection and the safe
-/// list, tuple, map, binary, and iodata helpers live on this type. Dirty calls
-/// construct the arena on their worker after detached argv handoff; the handle
-/// itself never crosses threads. General VM-effectful constructors and copies
-/// between independently owned Rustler environments remain unsupported.
+/// list, tuple, map, binary, and iodata helpers live on this type where their
+/// environment backend supports them. A selected resource callback supports
+/// atom, boolean, integer, finite-float, unit and tuple, UTF-8 string and
+/// whole-binary, local-pid, and reference codecs, plus a subtree returned by
+/// [`Env::binary_to_term`] and a resource-backed binary returned by
+/// [`ResourceArc::make_binary`]. Dynamic term predicates, direct whole-binary
+/// inspection, semantic equality, ordering, and Rust [`Hash`] work for these
+/// selected documents. List and map codecs and helpers, the raw tuple-helper
+/// module, resource-term codecs, [`to_binary`](Self::to_binary),
+/// [`hash_internal`](Self::hash_internal),
+/// [`hash_phash2`](Self::hash_phash2), and checked sub-binaries remain
+/// legacy-only. They panic before creating or inspecting a mixed-backend term.
+/// Dirty calls construct the arena on their worker after detached argv
+/// handoff; the handle itself never crosses threads. General VM-effectful
+/// constructors and copies between independently owned Rustler environments
+/// remain unsupported.
 ///
 /// Equality is exact BEAM-term equality. Ordering adds an exact tie-breaker
 /// where stock Rustler's coercing `enif_compare` treats values such as `1` and
@@ -280,8 +302,11 @@ pub use types::{ErlOption, ListIterator, MapIterator};
 /// DREAM representation diagnostic rather than ERTS's printed-term format,
 /// and the internal hash is stable only inside one runtime: neither runtime
 /// promises identical internal hash values or distribution across
-/// implementations. [`hash_phash2`](Self::hash_phash2) is the portable BEAM
-/// hash when a cross-runtime value is required.
+/// implementations. On the legacy backend,
+/// [`hash_phash2`](Self::hash_phash2) is the portable BEAM hash when a
+/// cross-runtime value is required. Selected callback documents implement
+/// semantic Rust equality, ordering, and [`Hash`], but do not expose either
+/// Rustler term-hash method.
 pub struct Term<'call> {
     root: RootHandle<'call, CallTerm>,
     env: Env<'call>,
@@ -414,7 +439,14 @@ impl<'call> Term<'call> {
     /// The borrow remains valid for this normal NIF call because the call arena
     /// roots the term and therefore retains its erased resource owner. A term
     /// from another VM, module generation, or registered Rust type returns
-    /// `None`.
+    /// `None`. Resource-term decoding is a legacy-backend operation; selected
+    /// resource callbacks may use [`ResourceArc::make_binary`] but cannot
+    /// decode the resource reference itself through this method.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a selected callback term, before attempting a raw-term
+    /// projection.
     #[inline]
     pub fn try_get_resource<T: Resource>(&self) -> Option<&'call T> {
         resource::borrow_resource(*self)
@@ -435,10 +467,10 @@ impl<'call> Term<'call> {
                 dreamvm_term::ReprView::Atom(atom) => Ok(atom.atom().as_str().to_owned()),
                 _ => Err(Error::BadArg),
             },
-            CallTerm::Selected(selected) => match selected.as_ref() {
-                SelectedCallTerm::Atom(atom) => Ok(atom.as_str().to_owned()),
-                _ => Err(Error::BadArg),
-            },
+            CallTerm::Selected(selected) => selected
+                .atom()
+                .map(|atom| atom.as_str().to_owned())
+                .ok_or(Error::BadArg),
         }
     }
 
@@ -453,6 +485,10 @@ impl<'call> Term<'call> {
     /// the upstream wrapper does when `enif_term_to_binary` fails.
     ///
     /// # Panics
+    ///
+    /// Panics for a selected resource-callback document. That callback profile
+    /// may resend a document returned by [`Env::binary_to_term`], but does not
+    /// serialize it through the legacy raw-term encoder.
     ///
     /// Panics when `dreamvm_etf::term_to_binary` returns `Err`: this term
     /// (or a value nested inside it) has no ETF representation, or carries
@@ -474,6 +510,11 @@ impl<'call> Term<'call> {
     /// DREAM VM. Like ERTS's internal hash, the numeric result is deliberately
     /// not a cross-runtime, cross-version, or persistence format. Use
     /// [`hash_phash2`](Self::hash_phash2) when portable BEAM semantics matter.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a selected resource-callback document. Rust's [`Hash`]
+    /// implementation remains available for semantic hashing within Rust.
     #[inline]
     pub fn hash_internal(&self, salt: u32) -> u32 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -487,6 +528,11 @@ impl<'call> Term<'call> {
     /// DREAM and C BEAM produce the same value for the same supported BEAM
     /// term. This method intentionally reuses DREAM's differential-tested BIF
     /// implementation instead of maintaining a second hash algorithm.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a selected resource-callback document. Resend the document
+    /// when the portable BEAM value is needed by a BEAM process.
     #[inline]
     pub fn hash_phash2(&self) -> u32 {
         dreamvm_bif_erlang::phash2(self.raw())
@@ -505,6 +551,11 @@ impl<'call> Term<'call> {
 
     #[inline]
     fn from_raw(env: Env<'call>, raw: RawTerm) -> Self {
+        assert_eq!(
+            env.term_backend,
+            CallTermBackend::Legacy,
+            "selected Rustler calls must not root owning RawTerm values",
+        );
         let scope = env
             .scope
             .expect("rustler::Term construction requires a NIF call or initialization arena");
@@ -553,10 +604,15 @@ impl<'call> Term<'call> {
 /// Fresh reference creation, caller identity, local-pid codecs/liveness,
 /// registered-process lookup, and same-VM [`LocalPid`] delivery through
 /// [`Env::send`] are supported in ordinary process calls, admitted dirty
-/// calls, and module-load callbacks. A resource destructor/down callback receives a
-/// no-caller environment that supports references, ETF decoding, local-pid
-/// liveness and lookup, and same-VM delivery, but not [`Env::pid`] or timeslice
-/// accounting.
+/// calls, and module-load callbacks. A resource destructor/down callback
+/// receives a no-caller environment that supports reference minting, ETF
+/// decoding, atom, boolean, integer, finite-float, unit and tuple, UTF-8 string
+/// and whole-binary, local-pid, and reference codecs, local-pid liveness and
+/// lookup, resource-backed binary selection, and same-VM delivery. It does not
+/// support [`Env::pid`], timeslice accounting, or raw-term-only helpers. Under
+/// `term-heap-kernel-migration`, supported values remain immutable semantic
+/// documents until the scheduler constructs and publishes them for the target
+/// process. The default backend retains its existing legacy term behavior.
 /// General send targets, arbitrary term construction, and the remaining
 /// Rustler `Env` verbs are not supported.
 #[derive(Clone, Copy)]
@@ -570,6 +626,7 @@ pub struct Env<'call> {
     resource_binary_domain: Option<&'call std::sync::Arc<dreamvm_resources::NativeResourceDomain>>,
     scope: Option<CallScope<'call, CallTerm>>,
     term_backend: CallTermBackend,
+    process_caller: bool,
     // Match Rustler's invariant call lifetime. In particular, safe code cannot
     // widen a short call capability into an environment that appears to live
     // longer.
@@ -645,6 +702,30 @@ impl<'call> Env<'call> {
     }
 
     #[inline]
+    fn intern_atom_identity(self, atom: &erly_symbols::Atom) -> Result<erly_symbols::Atom, ()> {
+        let mut latin1 = [0_u8; 255];
+
+        let mut len = 0usize;
+        let mut is_latin1 = true;
+        for ch in atom.as_str().chars() {
+            if len == latin1.len() || u32::from(ch) > u32::from(u8::MAX) {
+                is_latin1 = false;
+                break;
+            }
+            latin1[len] = ch as u8;
+            len += 1;
+        }
+        if is_latin1 {
+            return self.intern_atom_latin1(&latin1[..len]);
+        }
+
+        match self.intern_atom(atom.as_str())?.view() {
+            dreamvm_term::ReprView::Atom(admitted) => Ok(admitted.atom().clone()),
+            _ => Err(()),
+        }
+    }
+
+    #[inline]
     fn existing_atom_latin1(self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
         if let Some(vm) = self.vm {
             vm.existing_atom_latin1(bytes)
@@ -666,6 +747,11 @@ impl<'call> Env<'call> {
                 )
                 .make_ref()
         }
+    }
+
+    #[inline]
+    fn has_process_caller(self) -> bool {
+        self.process_caller
     }
 
     #[inline]
@@ -714,14 +800,16 @@ impl<'call> Env<'call> {
     /// The live VM supplies the canonical local node identity and the counter
     /// shared by all of its reference sources. Ordinary calls and module-load
     /// callbacks and resource destructor/down callbacks carry this narrow
-    /// capability; no
-    /// caller pid is required. An admitted dirty call mints through its exact
-    /// VM. A direct generated shim has no selected VM and fails loudly.
+    /// capability; no caller pid is required. An admitted dirty call mints
+    /// through its exact VM. A direct generated shim has no selected VM and
+    /// fails loudly.
     ///
     /// # Panics
     ///
-    /// Panics when the selected callback surface has not certified reference
-    /// construction for the current call.
+    /// Panics when this environment carries no reference-minting authority,
+    /// such as a direct authority-free generated-shim call. An admitted
+    /// selected resource callback is certified and does not require a caller
+    /// process.
     #[inline]
     pub fn make_ref(self) -> Reference<'call> {
         let reference = self.mint_reference();
@@ -729,9 +817,10 @@ impl<'call> Env<'call> {
             CallTermBackend::Legacy => {
                 Reference(Term::from_raw(self, RawTerm::reference(reference)))
             }
-            CallTermBackend::Selected => {
-                panic!("selected Rustler reference terms are not in the certified init surface")
-            }
+            CallTermBackend::Selected => Reference(Term::from_selected(
+                self,
+                Arc::new(SelectedCallTerm::Reference(reference)),
+            )),
         }
     }
 
@@ -745,11 +834,22 @@ impl<'call> Env<'call> {
     /// applies no default nesting-depth ceiling; its scanner, constructor, and
     /// cleanup are iterative. This operation is available in ordinary NIF
     /// calls, module-load callbacks, resource destructor/down callbacks, and
-    /// admitted dirty calls.
+    /// admitted dirty calls. Under `term-heap-kernel-migration`, a resource
+    /// callback receives an immutable selected document rather than a legacy
+    /// raw term. Its supported projections can inspect that document, and
+    /// [`Env::send`] can publish the complete decoded subtree as the same BEAM value.
     #[inline]
     pub fn binary_to_term(self, data: &[u8]) -> Option<(Term<'call>, usize)> {
-        let (term, consumed) = self.timeslice.decode_external_term(data, true)?;
-        Some((Term::from_raw(self, term), consumed))
+        match self.term_backend {
+            CallTermBackend::Legacy => {
+                let (term, consumed) = self.timeslice.decode_external_term(data, true)?;
+                Some((Term::from_raw(self, term), consumed))
+            }
+            CallTermBackend::Selected => {
+                let (term, consumed) = self.timeslice.decode_external_term_selected(data, true)?;
+                Some((Term::from_selected(self, term), consumed))
+            }
+        }
     }
 
     /// Decode the first external-format term in `data`, admitting every atom
@@ -760,7 +860,8 @@ impl<'call> Env<'call> {
     /// 32 MiB size bound and default-unbounded iterative depth contract as
     /// [`Env::binary_to_term`] applies. This operation is available in ordinary
     /// NIF calls, module-load callbacks, resource destructor/down callbacks,
-    /// and admitted dirty calls.
+    /// and admitted dirty calls. Selected resource callbacks receive the same
+    /// immutable semantic-document representation described by the safe form.
     ///
     /// # Safety
     ///
@@ -770,8 +871,16 @@ impl<'call> Env<'call> {
     #[allow(unsafe_code)]
     #[inline]
     pub unsafe fn binary_to_term_trusted(self, data: &[u8]) -> Option<(Term<'call>, usize)> {
-        let (term, consumed) = self.timeslice.decode_external_term(data, false)?;
-        Some((Term::from_raw(self, term), consumed))
+        match self.term_backend {
+            CallTermBackend::Legacy => {
+                let (term, consumed) = self.timeslice.decode_external_term(data, false)?;
+                Some((Term::from_raw(self, term), consumed))
+            }
+            CallTermBackend::Selected => {
+                let (term, consumed) = self.timeslice.decode_external_term_selected(data, false)?;
+                Some((Term::from_selected(self, term), consumed))
+            }
+        }
     }
 
     /// Resolve a local pid or a registered process name.
@@ -817,22 +926,30 @@ impl<'call> Env<'call> {
     /// returned when the retained pid belongs to another DREAM VM, when the
     /// destination has exited before delivery admission, or when a process-call
     /// sender is exiting. A resource callback sends without a current sender.
+    /// Under `term-heap-kernel-migration`, its immutable selected document is
+    /// sealed and built only after the destination scheduler admits it. The
+    /// resulting message has the undefined message token and no sender identity
+    /// or sender-side send trace. The default backend retains its existing
+    /// legacy term path.
     /// This is Rustler/ERTS `enif_send` behavior, not BEAM `!`'s
     /// success-on-dead-pid contract.
     ///
     /// # Errors
     ///
     /// Returns `Err(SendError)` when `pid` names a process in another DREAM
-    /// VM, or when the underlying `nif_send` admission fails (the
-    /// destination has already exited, or the current process-call sender
-    /// is itself exiting).
+    /// VM, or when the underlying `nif_send` admission fails. Admission may
+    /// fail because the destination or current process-call sender is exiting;
+    /// selected callback delivery may also fail while sealing, constructing,
+    /// admitting, or publishing the semantic document.
     ///
     /// # Panics
     ///
     /// Panics when `self` was not constructed with a send capability. Only
     /// the normal, dirty, module-load, and resource-callback environments
     /// listed above carry one; an off-slot query environment does not, and
-    /// calling `send` on one is a caller error.
+    /// calling `send` on one is a caller error. A selected resource callback
+    /// also panics when `message` uses a legacy-only encoder. This happens
+    /// before any mixed-backend term can be published.
     #[inline]
     pub fn send(self, pid: &LocalPid, message: impl Encoder) -> Result<(), crate::env::SendError> {
         // D2-process queries do not grant D2-process effects. Gate before
@@ -890,6 +1007,11 @@ impl<'call> Env<'call> {
     }
 
     /// Monitor a live local process on behalf of `resource`.
+    ///
+    /// In an ordinary process NIF, the current caller's VM domain must match
+    /// `pid`. A resource destructor/down callback has no caller, so its callback
+    /// environment supplies only the resource and VM authority needed for the
+    /// monitor. See [`ResourceArc::monitor`] for direct callback usage.
     #[inline]
     pub fn monitor<T: Resource>(
         &self,
@@ -900,6 +1022,10 @@ impl<'call> Env<'call> {
     }
 
     /// Remove one exact process monitor from `resource`.
+    ///
+    /// A resource destructor/down callback has no caller-domain filter. The
+    /// exact resource, VM, and monitor identities still have to match. See
+    /// [`ResourceArc::demonitor`] for direct callback usage.
     #[inline]
     pub fn demonitor<T: Resource>(&self, resource: &ResourceArc<T>, monitor: &Monitor) -> bool {
         resource.demonitor(Some(*self), monitor)
@@ -932,6 +1058,16 @@ trait TimesliceCapability {
     fn decode_external_term(&self, _data: &[u8], _safe: bool) -> Option<(RawTerm, usize)> {
         panic!(
             "DREAM supports Rustler Env::binary_to_term only in ordinary and initialization calls"
+        )
+    }
+
+    fn decode_external_term_selected(
+        &self,
+        _data: &[u8],
+        _safe: bool,
+    ) -> Option<(Arc<SelectedCallTerm>, usize)> {
+        panic!(
+            "DREAM supports selected Rustler Env::binary_to_term only in admitted callback environments"
         )
     }
 }
@@ -980,6 +1116,18 @@ impl TimesliceCapability for ProcessTimeslice<'_> {
     #[inline]
     fn decode_external_term(&self, data: &[u8], safe: bool) -> Option<(RawTerm, usize)> {
         self.ops.borrow_mut().decode_nif_external_term(data, safe)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[inline]
+    fn decode_external_term_selected(
+        &self,
+        data: &[u8],
+        safe: bool,
+    ) -> Option<(Arc<SelectedCallTerm>, usize)> {
+        self.ops
+            .borrow_mut()
+            .decode_nif_external_term_selected(data, safe)
     }
 }
 
@@ -1177,6 +1325,17 @@ impl TimesliceCapability for ResourceCallbackCapabilities<'_> {
             .borrow_mut()
             .decode_nif_external_term(data, safe)
     }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn decode_external_term_selected(
+        &self,
+        data: &[u8],
+        safe: bool,
+    ) -> Option<(Arc<SelectedCallTerm>, usize)> {
+        self.capability
+            .borrow_mut()
+            .decode_nif_external_term_selected(data, safe)
+    }
 }
 
 impl ReferenceCapability for ResourceCallbackCapabilities<'_> {
@@ -1233,6 +1392,11 @@ impl SendCapability for ResourceCallbackCapabilities<'_> {
     fn nif_send(&self, target: &dreamvm_term::Pid, msg: RawTerm) -> bool {
         self.capability.borrow_mut().nif_send(target, msg)
     }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn nif_send_selected(&self, target: &dreamvm_term::Pid, msg: Arc<SelectedCallTerm>) -> bool {
+        self.capability.borrow_mut().nif_send_selected(target, msg)
+    }
 }
 
 impl TimesliceCapability for InitTimeslice<'_> {
@@ -1246,6 +1410,18 @@ impl TimesliceCapability for InitTimeslice<'_> {
         self.process
             .borrow_mut()
             .decode_nif_external_term(data, safe)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[inline]
+    fn decode_external_term_selected(
+        &self,
+        data: &[u8],
+        safe: bool,
+    ) -> Option<(Arc<SelectedCallTerm>, usize)> {
+        self.process
+            .borrow_mut()
+            .decode_nif_external_term_selected(data, safe)
     }
 }
 
@@ -1346,6 +1522,7 @@ fn with_term_call_capabilities(
                 resource_binary_domain: None,
                 scope: Some(scope),
                 term_backend: CallTermBackend::Legacy,
+                process_caller: capabilities.1.is_some(),
                 call_id: PhantomData,
             };
             let returned = body(env);
@@ -1409,6 +1586,7 @@ fn with_nif_call_vm_capabilities(
                     resource_binary_domain: None,
                     scope: Some(scope),
                     term_backend: CallTermBackend::Legacy,
+                    process_caller: capabilities.2.is_some(),
                     call_id: PhantomData,
                 };
                 let returned = body(env);
@@ -1582,9 +1760,15 @@ pub struct ResourceInitError;
 
 /// A Rust type that may be registered as a Rustler resource.
 ///
-/// DREAM supports normal-call allocation and term codecs through
-/// [`ResourceArc`]. Custom destructors, process-down callbacks, and ordinary
-/// Rust [`Drop`] run as scheduler auxiliary work owned by the allocation's VM.
+/// DREAM supports normal-call allocation and legacy-backend term codecs through
+/// [`ResourceArc`]. Selected resource callbacks can construct a resource and
+/// expose its bytes through [`ResourceArc::make_binary`], but they cannot
+/// encode or decode the opaque resource reference itself. Custom destructors,
+/// process-down callbacks, and ordinary Rust [`Drop`] run as scheduler
+/// auxiliary work owned by the allocation's VM. The callback receives a fresh
+/// no-caller [`Env`]: reference minting, ETF decode, local-pid lookup/liveness,
+/// supported semantic codecs, same-VM send, and resource-backed binaries are
+/// available, while caller identity and timeslice accounting are not.
 pub trait Resource: Sized + Send + Sync + 'static {
     /// Whether this implementation supplies [`destructor`](Self::destructor).
     const IMPLEMENTS_DESTRUCTOR: bool = false;
@@ -1616,9 +1800,10 @@ macro_rules! resource {
 /// An environment-scoped BEAM reference term (Rustler's `Reference<'a>`).
 ///
 /// This is the Rustler 0.37.4 wrapper shape: a copyable [`Term`] handle tied
-/// to one normal call, dirty worker call, or initialization callback. Use
-/// [`Env::make_ref`] in a normal call or load callback, or decode an existing
-/// reference argument in any call. It cannot escape the environment's arena.
+/// to one normal call, dirty worker call, initialization callback, or resource
+/// destructor/down callback. Use [`Env::make_ref`] in any of those admitted
+/// environments, or decode an existing reference argument in any call. It
+/// cannot escape the environment's arena.
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub struct Reference<'a>(Term<'a>);
 
@@ -1730,7 +1915,15 @@ impl<'a> NewBinary<'a> {
 impl<'a> From<NewBinary<'a>> for Term<'a> {
     #[inline]
     fn from(new_binary: NewBinary<'a>) -> Self {
-        Term::from_raw(new_binary.env, RawTerm::binary(new_binary.bytes))
+        match new_binary.env.term_backend {
+            CallTermBackend::Legacy => {
+                Term::from_raw(new_binary.env, RawTerm::binary(new_binary.bytes))
+            }
+            CallTermBackend::Selected => Term::from_selected(
+                new_binary.env,
+                Arc::new(SelectedCallTerm::Binary(Arc::from(new_binary.bytes))),
+            ),
+        }
     }
 }
 
@@ -1777,12 +1970,17 @@ impl<'a> Binary<'a> {
     ///
     /// # Panics
     ///
-    /// Never panics. `term` is rooted immediately above from
-    /// `RawTerm::binary(..)`, so [`Self::from_term`] always finds a binary
-    /// shape.
+    /// Never panics. The bytes are rooted immediately in the active call
+    /// backend, so [`Self::from_term`] always finds a whole-binary shape.
     #[inline]
     pub fn from_owned(owned: OwnedBinary, env: Env<'a>) -> Self {
-        let term = Term::from_raw(env, RawTerm::binary(owned.into_vec()));
+        let term = match env.term_backend {
+            CallTermBackend::Legacy => Term::from_raw(env, RawTerm::binary(owned.into_vec())),
+            CallTermBackend::Selected => Term::from_selected(
+                env,
+                Arc::new(SelectedCallTerm::Binary(Arc::from(owned.into_vec()))),
+            ),
+        };
         Self::from_term(term).expect("a freshly rooted binary is a binary")
     }
 
@@ -1799,7 +1997,11 @@ impl<'a> Binary<'a> {
     /// Returns `Error::BadArg` when `term` is not a binary.
     #[inline]
     pub fn from_term(term: Term<'a>) -> Result<Self, Error> {
-        let bytes = term.raw().as_binary().ok_or(Error::BadArg)?;
+        let bytes = if let Some(selected) = term.selected() {
+            selected.binary_bytes().ok_or(Error::BadArg)?
+        } else {
+            term.raw().as_binary().ok_or(Error::BadArg)?
+        };
         Ok(Binary { bytes, term })
     }
 
@@ -1864,6 +2066,13 @@ impl<'a> Binary<'a> {
     ///
     /// Returns `Error::BadArg` when `offset + length` exceeds this binary's
     /// byte length.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a binary in a selected resource callback. Checked sub-binary
+    /// construction still depends on the legacy raw-term representation; the
+    /// selected callback profile supports inspecting and sending the complete
+    /// binary instead.
     #[inline]
     pub fn make_subbinary(&self, offset: usize, length: usize) -> NifResult<Binary<'a>> {
         let term = self
@@ -2184,6 +2393,9 @@ impl fmt::Debug for Atom {
 impl PartialEq<Term<'_>> for Atom {
     #[inline]
     fn eq(&self, other: &Term<'_>) -> bool {
+        if let Some(selected) = other.selected() {
+            return selected.atom() == Some(&self.0);
+        }
         matches!(
             other.raw().view(),
             dreamvm_term::ReprView::Atom(atom) if atom.atom() == &self.0
@@ -2597,10 +2809,17 @@ pub mod __private {
                             send: Some(&callback_capabilities),
                             resource_binary_domain: None,
                             scope: Some(scope),
-                            term_backend: super::CallTermBackend::Legacy,
+                            term_backend: if cfg!(feature = "term-heap-kernel-migration") {
+                                super::CallTermBackend::Selected
+                            } else {
+                                super::CallTermBackend::Legacy
+                            },
+                            process_caller: false,
                             call_id: std::marker::PhantomData,
                         };
-                        value.down(env, pid, monitor);
+                        super::resource::with_resource_callback_context(|| {
+                            value.down(env, pid, monitor);
+                        });
                     },
                 )
                 .body
@@ -2642,10 +2861,15 @@ pub mod __private {
                             send: Some(&callback_capabilities),
                             resource_binary_domain: None,
                             scope: Some(scope),
-                            term_backend: super::CallTermBackend::Legacy,
+                            term_backend: if cfg!(feature = "term-heap-kernel-migration") {
+                                super::CallTermBackend::Selected
+                            } else {
+                                super::CallTermBackend::Legacy
+                            },
+                            process_caller: false,
                             call_id: std::marker::PhantomData,
                         };
-                        body(env);
+                        super::resource::with_resource_callback_context(|| body(env));
                     },
                 )
                 .body
@@ -2707,6 +2931,7 @@ pub mod __private {
                                         resource_binary_domain: Some(resource_domain),
                                         scope: Some(scope),
                                         term_backend: super::CallTermBackend::Legacy,
+                                        process_caller: true,
                                         call_id: std::marker::PhantomData,
                                     };
                                     let load_info = super::Term::from_raw(env, load_info);
@@ -2770,6 +2995,7 @@ pub mod __private {
                                         resource_binary_domain: Some(resource_domain),
                                         scope: Some(scope),
                                         term_backend: super::CallTermBackend::Selected,
+                                        process_caller: true,
                                         call_id: std::marker::PhantomData,
                                     };
                                     let node = load_info.root();
@@ -3035,6 +3261,7 @@ mod tests {
                             resource_binary_domain: None,
                             scope: Some(scope),
                             term_backend: CallTermBackend::Legacy,
+                            process_caller: false,
                             call_id: PhantomData,
                         };
                         let _ = term.in_env(inner_env);
@@ -3061,6 +3288,7 @@ mod tests {
                             resource_binary_domain: None,
                             scope: Some(scope),
                             term_backend: CallTermBackend::Legacy,
+                            process_caller: false,
                             call_id: PhantomData,
                         };
                         let _ = reference.in_env(inner_env);
@@ -3472,6 +3700,7 @@ mod tests {
                     resource_binary_domain: None,
                     scope: Some(scope),
                     term_backend: CallTermBackend::Selected,
+                    process_caller: true,
                     call_id: PhantomData,
                 };
                 let returned = body(env);
@@ -3516,6 +3745,55 @@ mod tests {
         );
         assert!(process.contains("error"));
         assert!(process.contains("ready"));
+    }
+
+    #[test]
+    fn selected_atom_encoding_preserves_canonical_unicode_identity() {
+        let process = AdmissionProcess::new(2);
+        let latin1 = Atom::from_name("\u{ff}").expect("valid Latin-1 atom");
+        let unicode = Atom::from_name("\u{3bb}").expect("valid Unicode atom");
+        let expected_latin1 = latin1.clone();
+        let expected_unicode = unicode.clone();
+
+        let returned = with_selected_term_call(&process, |env| {
+            let latin1_term = latin1.encode(env);
+            let unicode_term = unicode.encode(env);
+            assert_eq!(expected_latin1, latin1_term);
+            assert_eq!(expected_unicode, unicode_term);
+            (latin1_term, unicode_term).encode(env)
+        });
+
+        assert_eq!(returned.tuple_arity(), Some(2));
+        assert_eq!(
+            returned
+                .tuple_field(0)
+                .and_then(|term| term.atom().cloned()),
+            Some(expected_latin1.0.clone())
+        );
+        assert_eq!(
+            returned
+                .tuple_field(1)
+                .and_then(|term| term.atom().cloned()),
+            Some(expected_unicode.0.clone())
+        );
+        assert!(process.contains("\u{ff}"));
+        assert!(process.contains("\u{3bb}"));
+    }
+
+    #[cfg(feature = "big_integer")]
+    #[test]
+    fn selected_bigint_codec_round_trips_without_a_legacy_term() {
+        let process = AdmissionProcess::new(0);
+        let value: BigInt = BigInt::from(12_345_678_901_234_567_890_u128) << 64;
+        let expected = value.clone();
+
+        let returned = with_selected_term_call(&process, |env| {
+            let term = value.encode(env);
+            assert_eq!(term.decode::<BigInt>().expect("selected BigInt"), expected);
+            term
+        });
+
+        assert_eq!(returned.integer_value(), Some(expected));
     }
 
     #[test]

@@ -542,16 +542,21 @@ fn selected_close_keeps_table_authority_borrowed_and_reserves_before_removal() {
     assert!(!selected_exit.contains("reason: Term"));
     assert!(!selected_exit.contains("OffHeapTerm"));
 
-    let owner_close = declaration_body(TABLE_SOURCE, "fn close_ports_for_owner_selected");
+    let owner_close = declaration_body(TABLE_SOURCE, "pub fn prepare_close_ports_for_owner");
     assert!(owner_close.contains("try_reserve_exact(os_count)"));
     assert!(owner_close.contains("try_reserve_exact(ram_count)"));
     assert!(owner_close.contains("try_reserve_exact(tracer_count)"));
     assert!(owner_close.contains("reserve_selected_monitor_downs(down_count)?"));
     assert!(!owner_close.contains(".collect()"));
-    assert!(
-        owner_close.find("try_reserve_exact(os_count)").unwrap()
-            < owner_close.find("self.port_data.remove").unwrap()
-    );
+    assert!(!owner_close.contains(".remove("));
+
+    let owner_commit = declaration_body(TABLE_SOURCE, "impl PreparedPortOwnerClose<'_>");
+    let owner_commit: String = owner_commit.split_whitespace().collect();
+    assert!(owner_commit.contains("self.table.port_data.remove(&key)"));
+    assert!(owner_commit.contains("self.table.drain_monitors_to_downs"));
+    assert!(owner_commit.contains("port.close_on_admitting_runtime()"));
+    assert!(owner_commit.contains("catch_unwind"));
+    assert!(owner_commit.contains("self.closed.push(SelectedClosedPort"));
 }
 
 #[test]

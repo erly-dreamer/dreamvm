@@ -103,6 +103,38 @@ fn selected_system_task_effect_detaches_only_after_return_validation() {
 }
 
 #[test]
+fn selected_system_tasks_bypass_the_legacy_cross_scheduler_control_arm() {
+    let drain = source("crates/dreamvm-sched/src/run_loop/drain.rs");
+    let apply = declaration_body(&drain, "fn apply_selected_cross_sched_delivery(");
+    assert!(apply.contains("control => Ok(Some(control))"));
+
+    let local = declaration_body(&drain, "fn apply_local_cross_sched_signal(");
+    assert!(local.contains(
+        "| CrossSchedSignal::SystemTask { .. } => {\n                unreachable!(\"selected deliveries settle before the control switch\")"
+    ));
+    assert!(local.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n            CrossSchedSignal::SystemTask {"
+    ));
+
+    let resident_ops = source("crates/dreamvm-process/src/resident_ops.rs");
+    assert!(resident_ops.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    pub fn queue_system_task("
+    ));
+
+    let process_bif = source("crates/dreamvm-process/src/process_bif.rs");
+    let selection = declaration_body(&process_bif, "pub fn select_system_task(");
+    assert!(selection.contains("SelectedProcessBifEffect::SystemTask"));
+
+    let kernel = source("crates/dreamvm-sched/src/process_kernel.rs");
+    let preparation = declaration_body(&kernel, "fn prepare_running_selected_process_bif_effect(");
+    assert!(preparation.contains("SelectedProcessBifEffect::SystemTask"));
+    assert!(preparation.contains("prepare_resident_delivery_route(&task_target)"));
+    assert!(
+        preparation.contains("prepare_system_task(roles, requester, kind, failure_reply.take())")
+    );
+}
+
+#[test]
 fn direct_process_bif_detach_remains_inside_the_complete_running_scope() {
     let inventory = source("crates/dreamvm-sched/src/root_inventory.rs");
     for (declaration, terminal) in [

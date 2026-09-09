@@ -1150,6 +1150,143 @@ impl HostOpSender {
         })
     }
 
+    /// Queue one move-only native-timer payload for scheduler-local
+    /// preparation under the subject's exact current generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source when the subject has no current generation or
+    /// scheduler ingress is closed. Any acknowledgement receives the matching
+    /// process-gone or VM-stopped outcome.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_selected_native_timer_source(
+        &self,
+        subject: Pid,
+        ref_: Ref,
+        destination: SelectedNativeTimerDestination,
+        after_ms: u64,
+        source: SelectedHostSendSource,
+        wrapped: bool,
+        deferred: bool,
+        ack: Option<ProcessEffectAck>,
+    ) -> Result<(), SelectedHostSendSource> {
+        let Some(directory) = self.pid_directory_handle() else {
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::ProcessGone));
+            }
+            return Err(source);
+        };
+        let Some(generation) = directory.directory_generation(&subject) else {
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::ProcessGone));
+            }
+            return Err(source);
+        };
+        let wrapped_op = HostOp::Resident {
+            subject,
+            generation,
+            op: ResidentHostOp::ArmNativeTimerSource {
+                ref_,
+                destination,
+                after_ms,
+                source,
+                wrapped,
+                deferred,
+                ack,
+            },
+        };
+        self.send_recover(wrapped_op).map_err(|rejected| {
+            let rejected = rejected.into_op();
+            let HostOp::Resident {
+                op: ResidentHostOp::ArmNativeTimerSource { source, ack, .. },
+                ..
+            } = rejected
+            else {
+                unreachable!("the selected native timer lane returns its exact source")
+            };
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::VmStopped));
+            }
+            source
+        })
+    }
+
+    /// Queue one deferred timer commit for the subject's exact generation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn send_selected_native_timer_commit(
+        &self,
+        subject: Pid,
+        ref_: Ref,
+    ) -> Result<(), HostOpSendError> {
+        let directory = self.pid_directory_handle().ok_or(HostOpSendError)?;
+        let generation = directory
+            .directory_generation(&subject)
+            .ok_or(HostOpSendError)?;
+        self.send_recover(HostOp::Resident {
+            subject,
+            generation,
+            op: ResidentHostOp::CommitNativeTimer { ref_ },
+        })
+        .map_err(|rejected| {
+            drop(rejected.into_op());
+            HostOpSendError
+        })
+    }
+
+    /// Queue one generation-bound native timer read or cancellation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn send_selected_native_timer_access(
+        &self,
+        subject: Pid,
+        ref_: Ref,
+        cancel: bool,
+        ack: Option<ProcessEffectAck>,
+    ) -> Result<(), HostOpSendError> {
+        let Some(directory) = self.pid_directory_handle() else {
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::ProcessGone));
+            }
+            return Err(HostOpSendError);
+        };
+        let Some(generation) = directory.directory_generation(&subject) else {
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::ProcessGone));
+            }
+            return Err(HostOpSendError);
+        };
+        let op = if cancel {
+            ResidentHostOp::CancelNativeTimer { ref_, ack }
+        } else {
+            ResidentHostOp::ReadNativeTimer {
+                ref_,
+                ack: ack.expect("a selected timer read owns one acknowledgement"),
+            }
+        };
+        self.send_recover(HostOp::Resident {
+            subject,
+            generation,
+            op,
+        })
+        .map_err(|rejected| {
+            let HostOp::Resident { op, .. } = rejected.into_op() else {
+                unreachable!("the selected timer access lane returns its resident wrapper")
+            };
+            match op {
+                ResidentHostOp::CancelNativeTimer { ack, .. } => {
+                    if let Some(ack) = ack {
+                        ack.complete(Err(ProcessEffectError::VmStopped));
+                    }
+                }
+                ResidentHostOp::ReadNativeTimer { ack, .. } => {
+                    ack.complete(Err(ProcessEffectError::VmStopped));
+                }
+                _ => unreachable!("the selected timer access lane returns its exact operation"),
+            }
+            HostOpSendError
+        })
+    }
+
     /// Queue one rootless native-process terminal for the subject's exact
     /// current resident generation, returning the source unchanged when the
     /// generation is stale or scheduler ingress is closed.
@@ -1869,6 +2006,21 @@ pub enum SendDest {
     },
 }
 
+/// Rootless local destination for one selected native-host timer.
+///
+/// Timer destinations deliberately exclude remote and alias routes. The
+/// scheduler resolves registered names only when the timer fires, matching the
+/// native process API's existing local timer contract.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectedNativeTimerDestination {
+    /// Exact local process identity.
+    Pid(Pid),
+    /// Registered local process name.
+    Name(Atom),
+}
+
 /// A typed effect a native host queues for the scheduler's process-runtime
 /// drain.
 ///
@@ -2346,6 +2498,7 @@ pub enum HostOp {
     /// selects `{timeout, Ref, Msg}` or the bare message. The synchronous erly
     /// substrate contract uses [`Self::ArmSubstrateTimer`] because its
     /// scheduler must mint the ref.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     ArmNativeTimer {
         /// The host-minted timer ref the wheel is keyed by (the ref the host
         /// already returned to its caller, so [`Self::CancelNativeTimer`] by the
@@ -2370,6 +2523,7 @@ pub enum HostOp {
     /// The async arm future queues this immediately before returning the timer
     /// ref. Its cancel-on-drop guard queues [`Self::CancelNativeTimer`] at every
     /// earlier cancellation point, so an abandoned arm never reaches the wheel.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     CommitNativeTimer {
         /// Reference identifying the scheduler-owned prepared timer.
         ref_: Ref,
@@ -2406,6 +2560,7 @@ pub enum HostOp {
     /// Rust process homes attach an acknowledgement and receive the scheduler's
     /// remaining-time result. The synchronous erly substrate contract uses
     /// [`Self::CancelSubstrateTimer`].
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     CancelNativeTimer {
         /// The timer ref to cancel (the one [`Self::ArmNativeTimer`] armed).
         ref_: Ref,
@@ -2424,6 +2579,7 @@ pub enum HostOp {
     },
 
     /// Read the time remaining on a native timer without cancelling it.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     ReadNativeTimer {
         /// The timer ref to inspect.
         ref_: Ref,
@@ -2577,6 +2733,25 @@ pub enum ResidentHostOp {
         /// Optional result acknowledgement.
         ack: Option<ProcessEffectAck>,
     },
+    /// Arm one native timer from a move-only semantic message source.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    ArmNativeTimerSource {
+        /// Host-minted timer reference.
+        ref_: Ref,
+        /// Rootless local delivery destination.
+        destination: SelectedNativeTimerDestination,
+        /// Relative delay in milliseconds.
+        after_ms: u64,
+        /// Move-only message source prepared by the owning scheduler.
+        source: SelectedHostSendSource,
+        /// Whether the fired payload is wrapped as `{timeout, Ref, Msg}`.
+        wrapped: bool,
+        /// Whether publication waits for a matching commit operation.
+        deferred: bool,
+        /// Optional native-process acknowledgement.
+        ack: Option<ProcessEffectAck>,
+    },
     /// Reply from the resident to one caller.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     Reply {
@@ -2726,6 +2901,7 @@ pub enum ResidentHostOp {
         args: Vec<OffHeapTerm>,
     },
     /// Arm a native timer owned by this resident.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     ArmNativeTimer {
         /// Timer reference.
         ref_: Ref,
@@ -2805,6 +2981,14 @@ impl ResidentHostOp {
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::ExitSource { .. } => {
                 panic!("a selected host exit source must enter its resident signal terminal")
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ArmNativeTimerSource { source, ack, .. } => {
+                if let Some(ack) = ack {
+                    ack.complete(Err(ProcessEffectError::EncodingUnavailable));
+                }
+                retire_selected_host_send_source(source);
+                panic!("a selected native timer source must enter its resident timer terminal")
             }
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::Reply { to, msg } => HostOp::Reply { from: pid, to, msg },
@@ -2897,6 +3081,7 @@ impl ResidentHostOp {
                 function,
                 args,
             },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::ArmNativeTimer {
                 ref_,
                 dest,
@@ -2914,7 +3099,12 @@ impl ResidentHostOp {
                 deferred,
                 ack,
             },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::CommitNativeTimer { ref_ } => HostOp::CommitNativeTimer { ref_ },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::CommitNativeTimer { .. } => {
+                panic!("a selected native timer commit must enter its resident timer terminal")
+            }
             Self::ArmSubstrateTimer {
                 dest,
                 after_ms,
@@ -2929,13 +3119,27 @@ impl ResidentHostOp {
                 wrapped,
                 ack,
             },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::CancelNativeTimer { ref_, ack } => HostOp::CancelNativeTimer { ref_, ack },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::CancelNativeTimer { ack, .. } => {
+                if let Some(ack) = ack {
+                    ack.complete(Err(ProcessEffectError::EncodingUnavailable));
+                }
+                panic!("a selected native timer cancel must enter its resident timer terminal")
+            }
             Self::CancelSubstrateTimer { ref_, ack } => HostOp::CancelSubstrateTimer {
                 owner: pid,
                 ref_,
                 ack,
             },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::ReadNativeTimer { ref_, ack } => HostOp::ReadNativeTimer { ref_, ack },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ReadNativeTimer { ack, .. } => {
+                ack.complete(Err(ProcessEffectError::EncodingUnavailable));
+                panic!("a selected native timer read must enter its resident timer terminal")
+            }
         }
     }
 
@@ -2963,12 +3167,26 @@ impl ResidentHostOp {
             Self::ExitSource {
                 source, ack: None, ..
             } => retire_selected_host_send_source(source),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ArmNativeTimerSource {
+                source,
+                ack: Some(ack),
+                ..
+            } => {
+                reject(ack);
+                retire_selected_host_send_source(source);
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ArmNativeTimerSource {
+                source, ack: None, ..
+            } => retire_selected_host_send_source(source),
             Self::Monitor { ack: Some(ack), .. }
             | Self::Demonitor { ack: Some(ack), .. }
             | Self::Link { ack: Some(ack), .. }
             | Self::Unlink { ack: Some(ack), .. }
-            | Self::ArmNativeTimer { ack: Some(ack), .. }
             | Self::CancelNativeTimer { ack: Some(ack), .. } => reject(ack),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            Self::ArmNativeTimer { ack: Some(ack), .. } => reject(ack),
             Self::MonitorNodes { ack }
             | Self::TrapSignal { ack, .. }
             | Self::ReadNativeTimer { ack, .. } => reject(ack),
@@ -2989,9 +3207,10 @@ impl ResidentHostOp {
             | Self::CommitLink { .. }
             | Self::Unlink { ack: None, .. }
             | Self::ApplyMfa { .. }
-            | Self::ArmNativeTimer { ack: None, .. }
             | Self::CommitNativeTimer { .. }
             | Self::CancelNativeTimer { ack: None, .. } => {}
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            Self::ArmNativeTimer { ack: None, .. } => {}
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::Reply { .. }
             | Self::Send { .. }
@@ -3215,6 +3434,127 @@ impl ResidentHostEffects {
             })
     }
 
+    /// Queue one selected native-timer payload under this resident's exact
+    /// generation, returning its source on stale or closed ingress.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source on rejection. Any acknowledgement receives
+    /// the matching process-gone or VM-stopped outcome.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_selected_native_timer_source(
+        &self,
+        ref_: Ref,
+        destination: SelectedNativeTimerDestination,
+        after_ms: u64,
+        source: SelectedHostSendSource,
+        wrapped: bool,
+        deferred: bool,
+        ack: Option<ProcessEffectAck>,
+    ) -> Result<(), SelectedHostSendSource> {
+        if self.directory.directory_generation(&self.pid) != Some(self.generation) {
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::ProcessGone));
+            }
+            return Err(source);
+        }
+        let wrapped_op = HostOp::Resident {
+            subject: self.pid.clone(),
+            generation: self.generation,
+            op: ResidentHostOp::ArmNativeTimerSource {
+                ref_,
+                destination,
+                after_ms,
+                source,
+                wrapped,
+                deferred,
+                ack,
+            },
+        };
+        self.sender.send_recover(wrapped_op).map_err(|rejected| {
+            let rejected = rejected.into_op();
+            let HostOp::Resident {
+                op: ResidentHostOp::ArmNativeTimerSource { source, ack, .. },
+                ..
+            } = rejected
+            else {
+                unreachable!("the selected resident timer lane returns its exact source")
+            };
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::VmStopped));
+            }
+            source
+        })
+    }
+
+    /// Queue one commit for a timer prepared by this exact resident.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn send_selected_native_timer_commit(&self, ref_: Ref) -> Result<(), HostOpSendError> {
+        if self.directory.directory_generation(&self.pid) != Some(self.generation) {
+            return Err(HostOpSendError);
+        }
+        self.sender
+            .send_recover(HostOp::Resident {
+                subject: self.pid.clone(),
+                generation: self.generation,
+                op: ResidentHostOp::CommitNativeTimer { ref_ },
+            })
+            .map_err(|rejected| {
+                drop(rejected.into_op());
+                HostOpSendError
+            })
+    }
+
+    /// Queue one read or cancellation for a timer owned by this resident.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn send_selected_native_timer_access(
+        &self,
+        ref_: Ref,
+        cancel: bool,
+        ack: Option<ProcessEffectAck>,
+    ) -> Result<(), HostOpSendError> {
+        if self.directory.directory_generation(&self.pid) != Some(self.generation) {
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::ProcessGone));
+            }
+            return Err(HostOpSendError);
+        }
+        let op = if cancel {
+            ResidentHostOp::CancelNativeTimer { ref_, ack }
+        } else {
+            ResidentHostOp::ReadNativeTimer {
+                ref_,
+                ack: ack.expect("a selected timer read owns one acknowledgement"),
+            }
+        };
+        self.sender
+            .send_recover(HostOp::Resident {
+                subject: self.pid.clone(),
+                generation: self.generation,
+                op,
+            })
+            .map_err(|rejected| {
+                let HostOp::Resident { op, .. } = rejected.into_op() else {
+                    unreachable!("the selected timer access lane returns its resident wrapper")
+                };
+                match op {
+                    ResidentHostOp::CancelNativeTimer { ack, .. } => {
+                        if let Some(ack) = ack {
+                            ack.complete(Err(ProcessEffectError::VmStopped));
+                        }
+                    }
+                    ResidentHostOp::ReadNativeTimer { ack, .. } => {
+                        ack.complete(Err(ProcessEffectError::VmStopped));
+                    }
+                    _ => {
+                        unreachable!("the selected timer access lane returns its exact operation")
+                    }
+                }
+                HostOpSendError
+            })
+    }
+
     /// Queue one rootless terminal source for this exact resident, returning
     /// it unchanged on stale generation or closed scheduler ingress.
     ///
@@ -3401,6 +3741,7 @@ impl ResidentHostEffects {
                 function,
                 args,
             },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::ArmNativeTimer {
                 ref_,
                 dest,
@@ -3418,6 +3759,7 @@ impl ResidentHostEffects {
                 deferred,
                 ack,
             },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::CommitNativeTimer { ref_ } => ResidentHostOp::CommitNativeTimer { ref_ },
             HostOp::ArmSubstrateTimer {
                 owner,
@@ -3436,9 +3778,11 @@ impl ResidentHostEffects {
             HostOp::CancelSubstrateTimer { owner, ref_, ack } if &owner == resident => {
                 ResidentHostOp::CancelSubstrateTimer { ref_, ack }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::CancelNativeTimer { ref_, ack } => {
                 ResidentHostOp::CancelNativeTimer { ref_, ack }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::ReadNativeTimer { ref_, ack } => ResidentHostOp::ReadNativeTimer { ref_, ack },
             _ => return Err(HostOpSendError),
         };

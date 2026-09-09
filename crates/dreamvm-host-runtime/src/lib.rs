@@ -432,6 +432,7 @@ impl RuntimeHostEffects {
                 function,
                 args,
             },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::ArmNativeTimer {
                 ref_,
                 dest,
@@ -449,6 +450,7 @@ impl RuntimeHostEffects {
                 deferred,
                 ack,
             },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::CommitNativeTimer { ref_ } => ResidentHostOp::CommitNativeTimer { ref_ },
             HostOp::ArmSubstrateTimer {
                 owner,
@@ -464,12 +466,14 @@ impl RuntimeHostEffects {
                 wrapped,
                 ack,
             },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::CancelNativeTimer { ref_, ack } => {
                 ResidentHostOp::CancelNativeTimer { ref_, ack }
             }
             HostOp::CancelSubstrateTimer { owner, ref_, ack } if &owner == resident => {
                 ResidentHostOp::CancelSubstrateTimer { ref_, ack }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::ReadNativeTimer { ref_, ack } => ResidentHostOp::ReadNativeTimer { ref_, ack },
             _ => return Err(dreamvm_node_substrate::HostOpSendError),
         };
@@ -499,6 +503,88 @@ impl RuntimeHostEffects {
                 effects.send_selected_host_source(dest, source)
             }
             Self::Resident(_) => Err(source),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_selected_native_timer_source(
+        &self,
+        subject: dreamvm_term::Pid,
+        ref_: dreamvm_term::Ref,
+        destination: dreamvm_node_substrate::SelectedNativeTimerDestination,
+        after_ms: u64,
+        source: dreamvm_node_substrate::SelectedHostSendSource,
+        wrapped: bool,
+        deferred: bool,
+        ack: Option<dreamvm_node_substrate::ProcessEffectAck>,
+    ) -> Result<(), dreamvm_node_substrate::SelectedHostSendSource> {
+        match self {
+            Self::Trusted(sender) => sender.send_selected_native_timer_source(
+                subject,
+                ref_,
+                destination,
+                after_ms,
+                source,
+                wrapped,
+                deferred,
+                ack,
+            ),
+            Self::Resident(effects) if effects.pid() == &subject => effects
+                .send_selected_native_timer_source(
+                    ref_,
+                    destination,
+                    after_ms,
+                    source,
+                    wrapped,
+                    deferred,
+                    ack,
+                ),
+            Self::Resident(_) => {
+                if let Some(ack) = ack {
+                    ack.complete(Err(dreamvm_node_substrate::ProcessEffectError::ProcessGone));
+                }
+                Err(source)
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn send_selected_native_timer_commit(
+        &self,
+        subject: dreamvm_term::Pid,
+        ref_: dreamvm_term::Ref,
+    ) -> Result<(), dreamvm_node_substrate::HostOpSendError> {
+        match self {
+            Self::Trusted(sender) => sender.send_selected_native_timer_commit(subject, ref_),
+            Self::Resident(effects) if effects.pid() == &subject => {
+                effects.send_selected_native_timer_commit(ref_)
+            }
+            Self::Resident(_) => Err(dreamvm_node_substrate::HostOpSendError),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn send_selected_native_timer_access(
+        &self,
+        subject: dreamvm_term::Pid,
+        ref_: dreamvm_term::Ref,
+        cancel: bool,
+        ack: Option<dreamvm_node_substrate::ProcessEffectAck>,
+    ) -> Result<(), dreamvm_node_substrate::HostOpSendError> {
+        match self {
+            Self::Trusted(sender) => {
+                sender.send_selected_native_timer_access(subject, ref_, cancel, ack)
+            }
+            Self::Resident(effects) if effects.pid() == &subject => {
+                effects.send_selected_native_timer_access(ref_, cancel, ack)
+            }
+            Self::Resident(_) => {
+                if let Some(ack) = ack {
+                    ack.complete(Err(dreamvm_node_substrate::ProcessEffectError::ProcessGone));
+                }
+                Err(dreamvm_node_substrate::HostOpSendError)
+            }
         }
     }
 

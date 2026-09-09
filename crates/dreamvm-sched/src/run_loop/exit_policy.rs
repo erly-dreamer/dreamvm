@@ -22,6 +22,7 @@ type SchedulerExitValue = OwnedTerm;
 impl Scheduler {
     /// Release owned resources while preserving the process's exit reason for
     /// classic-inet socket monitors.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(super) fn close_owned_ports_with_reason(
         &mut self,
         pid: &DreamPid,
@@ -42,35 +43,14 @@ impl Scheduler {
         // the VM delivery inbox.
         self.env.inet_monitor_registry.remove_watcher(&term_pid);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
             let closed_ports = self
                 .io
                 .port_table
                 .close_ports_for_owner(&term_pid, &handle, reason);
-            #[cfg(feature = "term-heap-kernel-migration")]
-            let closed_ports = self
-                .io
-                .port_table
-                .close_ports_for_owner_owned_reason(&term_pid, &handle, reason);
             if let Ok(closed_ports) = closed_ports {
                 for closed in closed_ports {
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    {
-                        let (port, _) = closed;
-                        let _ = self.kernel.services.unregister_port(&port);
-                    }
-                    #[cfg(feature = "term-heap-kernel-migration")]
-                    {
-                        let (port, _owner, port_data) = closed.into_parts();
-                        let _ = self.kernel.services.unregister_port(&port);
-                        if let Err(incident) =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                drop(port_data)
-                            }))
-                        {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
-                    }
+                    let (port, _) = closed;
+                    let _ = self.kernel.services.unregister_port(&port);
                 }
             }
             // The port DOWNs this queues for processes watching the dying
@@ -119,6 +99,82 @@ impl Scheduler {
         }
         // A raw prim_socket can be opened without a tokio runtime.
         self.env.prim_socket_registry.close_owned_by(&term_pid);
+    }
+
+    /// Reserve and commit selected port retirement before any other external
+    /// owner cleanup becomes visible.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`dreamvm_port::PortIdentityError::Storage`] while the runtime
+    /// handle or complete port-close cohorts are unavailable. The caller must
+    /// retain and retry the prepared resident terminal in that case.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(super) fn close_owned_ports_with_reason(
+        &mut self,
+        pid: &DreamPid,
+        reason: &SchedulerExitValue,
+    ) -> Result<(), dreamvm_port::PortIdentityError> {
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|_| dreamvm_port::PortIdentityError::Storage)?;
+        let committed = self
+            .io
+            .port_table
+            .prepare_close_ports_for_owner(pid)?
+            .commit_contained(reason);
+        let (closed_ports, mut incident) = committed.into_parts();
+
+        // No scheduler-owned cleanup becomes visible before the fallible
+        // port-table preparation above. Once its borrowing guard commits, all
+        // remaining cleanup cannot report another recoverable port-table
+        // capacity failure and is independently panic-contained where needed.
+        self.env.migration_override.remove(pid);
+        self.env.inet_monitor_registry.remove_watcher(pid);
+        for closed in closed_ports {
+            let (port, _owner, port_data) = closed.into_parts();
+            let unregistered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = self.kernel.services.unregister_port(&port);
+            }));
+            if let Err(next) = unregistered {
+                if incident.is_none() {
+                    incident = Some(next);
+                } else {
+                    crate::host_attachment::retire_panic_contained(next);
+                }
+            }
+            let retired =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port_data)));
+            if let Err(next) = retired {
+                if incident.is_none() {
+                    incident = Some(next);
+                } else {
+                    crate::host_attachment::retire_panic_contained(next);
+                }
+            }
+        }
+        // The port DOWNs queued above are delivered at the next run-loop
+        // entry. The exiting process's relationship signals stay ahead of
+        // those notifications, matching OTP arrival order.
+        dreamvm_bif_inet::close_owned_sockets_for_owner_with_owned_reason(
+            &self.env.tcp_registry,
+            &self.env.inet_monitor_registry,
+            pid,
+            &handle,
+            reason,
+        );
+        dreamvm_bif_ssl::close_owned_sockets_for_owner(&self.env.tls_registry, pid, &handle);
+        dreamvm_bif_inet::close_owned_udp_for_owner_with_owned_reason(
+            &self.env.udp_registry,
+            &self.env.inet_monitor_registry,
+            pid,
+            &handle,
+            reason,
+        );
+        self.env.prim_socket_registry.close_owned_by(pid);
+        if let Some(incident) = incident {
+            std::panic::resume_unwind(incident);
+        }
+        Ok(())
     }
 
     /// Deliver every `port` monitor DOWN queued by a port that has terminated.
@@ -222,25 +278,51 @@ impl Scheduler {
                 break;
             };
             let observer = front.observer.clone();
-            let (plan, owned) =
-                match dreamvm_port::prepare_selected_port_monitor_down_plan(front, &local_node) {
-                    Ok(prepared) => prepared,
+            let mref = front.mref.clone();
+            let publication = if self.kernel.contains_resident(&observer) {
+                let (plan, owned) =
+                    match dreamvm_port::prepare_selected_port_monitor_down_plan(front, &local_node)
+                    {
+                        Ok(prepared) => prepared,
+                        Err(_) => break,
+                    };
+                match self
+                    .kernel
+                    .publish_selected_message_owned_build_plan(&observer, plan, owned, true)
+                {
+                    Ok(publication) => publication,
                     Err(_) => break,
+                }
+            } else if self.kernel.resident_is_alive_observed(&observer) {
+                let object = match &front.object {
+                    dreamvm_port::PortDownObject::Handle(port) => {
+                        dreamvm_resources::CrossSchedPortMonitorObject::Handle(port.clone())
+                    }
+                    dreamvm_port::PortDownObject::Name(name) => {
+                        dreamvm_resources::CrossSchedPortMonitorObject::Name(name.clone())
+                    }
                 };
-            let publication = match self
-                .kernel
-                .publish_selected_message_owned_build_plan(&observer, plan, owned, true)
-            {
-                Ok(publication) => publication,
-                Err(_) => break,
+                let signal = CrossSchedSignal::PortMonitorDown(
+                    dreamvm_resources::CrossSchedPortMonitorDown::new(
+                        observer.clone(),
+                        mref.clone(),
+                        object,
+                        front.reason.clone(),
+                    ),
+                );
+                if !self.kernel.try_route_cross_sched(signal) {
+                    break;
+                }
+                None
+            } else {
+                None
             };
             let down = downs
                 .commit_front()
                 .expect("one prepared selected port DOWN remains at the front");
             if publication.is_some() {
-                let reference = down.mref.clone();
                 let _ = self.kernel.with_resident_mut(&observer, |process| {
-                    process.take_selected_port_monitor_origin(&reference)
+                    process.take_selected_port_monitor_origin(&mref)
                 });
             }
             if publication
@@ -272,27 +354,55 @@ impl Scheduler {
     /// then raises `:badarg` and the cascade repeats.
     pub(super) fn cleanup_owned_ets_tables(&mut self, pid: &DreamPid) {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let Some(owner) = self.kernel.resident_pid(pid) else {
-            return;
-        };
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let owner = pid.clone();
-        let hook = dreamvm_ets::EtsOwnerExitHook::new(owner);
-        // handle_owner_exit mutates the directory: write lock.
-        let transfers = self
-            .env
-            .ets_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .handle_owner_exit(&hook.owner);
-        for (heir_pid, msg) in transfers {
-            if heir_pid
-                .local_parts(self.kernel.state().identity_domain())
-                .is_none()
-            {
-                continue;
+        {
+            let Some(owner) = self.kernel.resident_pid(pid) else {
+                return;
+            };
+            let hook = dreamvm_ets::EtsOwnerExitHook::new(owner);
+            // handle_owner_exit mutates the directory: write lock.
+            let transfers = self
+                .env
+                .ets_registry
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .handle_owner_exit(&hook.owner);
+            for (heir_pid, msg) in transfers {
+                if heir_pid
+                    .local_parts(self.kernel.state().identity_domain())
+                    .is_none()
+                {
+                    continue;
+                }
+                self.deliver_to_mailbox(&heir_pid, msg);
             }
-            self.deliver_to_mailbox(&heir_pid, msg);
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let settled = self
+                .env
+                .resident_ets_registry
+                .handle_owner_exit(pid, |heir| self.kernel.resident_is_alive_observed(heir));
+            let (transfers, retired) = settled.into_parts();
+            for transfer in transfers {
+                let sender = self
+                    .kernel
+                    .host_op_sender_for_resident(transfer.recipient());
+                if let Some(sender) = sender {
+                    super::helpers::queue_selected_ets_owner_transfer(&sender, transfer);
+                } else {
+                    let sender = self.host_op_sender();
+                    super::helpers::queue_selected_ets_owner_transfer(&sender, transfer);
+                }
+            }
+            for table in retired {
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop(table);
+                    }))
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
         }
     }
 
@@ -663,6 +773,24 @@ impl Scheduler {
                 .reason()
                 .as_portable_atom()
                 .is_some_and(|atom| matches!(atom.as_str(), "normal" | "shutdown"));
+        let port_cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.close_owned_ports_with_reason(&pid, prepared.reason())
+        }));
+        match port_cleanup {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                let next_attempt = prepared.retry_attempt().saturating_add(1);
+                let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
+                self.kernel.park_prepared_selected_owner_exit_retry(
+                    prepared,
+                    next_attempt,
+                    dreamvm_timer::now_ms().saturating_add(delay),
+                );
+                self.schedule_timer_wake(delay);
+                return None;
+            }
+            Err(incident) => prepared.retain_preclose_panic(Err(incident)),
+        }
         let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.kernel
                 .commit_prepared_selected_exit_trace(&mut prepared)
@@ -682,7 +810,6 @@ impl Scheduler {
                     .port_table
                     .remove_port_monitor(&target.port, reference);
             }
-            self.close_owned_ports_with_reason(&pid, prepared.reason());
             self.cleanup_owned_ets_tables(&pid);
             self.cleanup_owned_resources(&pid);
         }));
@@ -750,6 +877,24 @@ impl Scheduler {
                 .reason()
                 .as_portable_atom()
                 .is_some_and(|atom| matches!(atom.as_str(), "normal" | "shutdown"));
+        let port_cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.close_owned_ports_with_reason(&pid, prepared.reason())
+        }));
+        match port_cleanup {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                let next_attempt = prepared.retry_attempt().saturating_add(1);
+                let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
+                self.kernel.park_prepared_selected_owner_exit_retry(
+                    prepared,
+                    next_attempt,
+                    dreamvm_timer::now_ms().saturating_add(delay),
+                );
+                self.schedule_timer_wake(delay);
+                return None;
+            }
+            Err(incident) => prepared.retain_preclose_panic(Err(incident)),
+        }
         let trace = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.kernel
                 .commit_prepared_selected_exit_trace(&mut prepared)
@@ -769,7 +914,6 @@ impl Scheduler {
                     .port_table
                     .remove_port_monitor(&target.port, reference);
             }
-            self.close_owned_ports_with_reason(&pid, prepared.reason());
             self.cleanup_owned_ets_tables(&pid);
             self.cleanup_owned_resources(&pid);
         }));
@@ -1131,5 +1275,138 @@ mod selected_node_teardown_tests {
             .expect("the selected teardown target remains resident");
         assert_eq!(status, ProcessStatus::Runnable);
         assert_eq!(signals, 1);
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration", feature = "fault-inject"))]
+mod selected_port_owner_close_retry_tests {
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_bif_erlang::BifTable;
+    use dreamvm_port::{PortConfig, SelectedPortDataSet};
+    use dreamvm_process::{ExitReason, SpawnOpts};
+    use dreamvm_term::OwnedTerm;
+
+    use crate::{Scheduler, process_kernel::PendingSelectedOwnerExitDrive};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn refusal_keeps_process_and_port_live_until_exact_retry_commits() {
+        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let owner = scheduler.test_admit_resident(SpawnOpts::default());
+        let port = scheduler
+            .io
+            .port_table
+            .register_ram_file(true, owner.clone())
+            .expect("register selected owner port");
+        scheduler
+            .io
+            .port_table
+            .fail_next_monitor_down_reservation_for_test();
+
+        scheduler.terminate_process_immediately(&owner, ExitReason::Normal);
+
+        assert!(scheduler.test_contains_resident(&owner));
+        assert_eq!(scheduler.io.port_table.is_port_open(&port), Ok(true));
+        assert_eq!(scheduler.kernel.pending_owner_exit_retry_len(), 1);
+
+        let due = scheduler
+            .kernel
+            .pending_owner_exit_retry_deadline()
+            .expect("the refused owner close retains one exact retry");
+        let prepared = match scheduler.kernel.drive_due_pending_owner_exit(due) {
+            Some(PendingSelectedOwnerExitDrive::Prepared(prepared)) => prepared,
+            Some(PendingSelectedOwnerExitDrive::Contained(_)) => {
+                panic!("ordinary port-capacity refusal preserves ordinary exit policy")
+            }
+            Some(PendingSelectedOwnerExitDrive::Deferred)
+            | Some(PendingSelectedOwnerExitDrive::Reparked { .. })
+            | None => panic!("released port capacity makes the exact terminal ready"),
+        };
+        assert!(
+            scheduler
+                .finish_prepared_selected_process_immediately(prepared)
+                .is_none()
+        );
+
+        assert!(!scheduler.test_contains_resident(&owner));
+        assert_eq!(scheduler.io.port_table.is_port_open(&port), Ok(false));
+        assert!(scheduler.io.port_table.is_empty());
+        assert_eq!(scheduler.kernel.pending_owner_exit_retry_len(), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn scheduler_drop_contains_a_parked_prepared_port_close_retry() {
+        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let owner = scheduler.test_admit_resident(SpawnOpts::default());
+        let marker = std::env::temp_dir().join(format!(
+            "dreamvm-scheduler-drop-port-close-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let config = PortConfig {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "read _ || :; printf closed > \"$DREAM_PORT_CLOSE_MARKER\"".to_string(),
+            ],
+            env: vec![(
+                "DREAM_PORT_CLOSE_MARKER".to_string(),
+                Some(marker.to_string_lossy().into_owned()),
+            )],
+            binary_mode: true,
+            ..PortConfig::default()
+        };
+        let handle = tokio::runtime::Handle::current();
+        let port = scheduler
+            .io
+            .port_table
+            .open_port(&config, owner.clone(), &handle)
+            .expect("register selected owner OS port");
+        let data = OwnedTerm::portable_atom(erly_symbols::Atom::known("drop_port_data"));
+        match scheduler
+            .io
+            .port_table
+            .set_port_data_owned(&port, data)
+            .expect("install selected drop port data")
+        {
+            SelectedPortDataSet::Stored(update) => {
+                update.retire().expect("empty displaced port data retires")
+            }
+            SelectedPortDataSet::Missing(_) => panic!("selected drop port remains live"),
+        }
+        let name = scheduler
+            .atom_table()
+            .intern("drop_port_service")
+            .expect("intern selected port service name");
+        scheduler
+            .kernel
+            .with_resident_ops(|residents| residents.register_port(name.clone(), port.clone()))
+            .expect("register selected port service");
+        let services = scheduler.kernel.services.clone();
+        scheduler
+            .io
+            .port_table
+            .fail_next_monitor_down_reservation_for_test();
+
+        scheduler.terminate_process_immediately(&owner, ExitReason::Normal);
+
+        assert!(scheduler.test_contains_resident(&owner));
+        assert_eq!(scheduler.io.port_table.is_port_open(&port), Ok(true));
+        assert_eq!(scheduler.kernel.pending_owner_exit_retry_len(), 1);
+        drop(scheduler);
+
+        assert!(services.name_of_port(&port).is_none());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !marker.is_file() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "scheduler drop left the OS child waiting for command EOF"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&marker).expect("read scheduler-drop close marker"),
+            "closed"
+        );
+        let _ = std::fs::remove_file(marker);
     }
 }

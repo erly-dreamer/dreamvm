@@ -32,6 +32,22 @@ pub enum TermType {
 /// resource representations map to [`TermType::Ref`].
 #[inline]
 pub fn get_type(term: Term<'_>) -> TermType {
+    if let Some(selected) = term.selected() {
+        return match selected.kind_name() {
+            "atom" => TermType::Atom,
+            "binary" => TermType::Binary,
+            "fun" => TermType::Fun,
+            "nil" | "cons" => TermType::List,
+            "map" => TermType::Map,
+            "integer" => TermType::Integer,
+            "float" => TermType::Float,
+            "pid" => TermType::Pid,
+            "port" => TermType::Port,
+            "reference" => TermType::Ref,
+            "tuple" => TermType::Tuple,
+            _ => TermType::Unknown,
+        };
+    }
     match term.raw().view() {
         ReprView::Atom(_) => TermType::Atom,
         ReprView::Binary(_) | ReprView::BitBinary(_) => TermType::Binary,
@@ -56,66 +72,72 @@ impl Term<'_> {
 
     #[inline]
     pub fn is_atom(self) -> bool {
-        self.raw().is_atom()
+        self.get_type() == TermType::Atom
     }
 
     #[inline]
     pub fn is_binary(self) -> bool {
-        self.raw().is_binary()
+        self.selected().map_or_else(
+            || self.raw().is_binary(),
+            |term| term.binary_bytes().is_some(),
+        )
     }
 
     #[inline]
     pub fn is_empty_list(self) -> bool {
-        matches!(self.raw().view(), ReprView::Nil)
+        self.selected().map_or_else(
+            || matches!(self.raw().view(), ReprView::Nil),
+            |term| term.kind_name() == "nil",
+        )
     }
 
     #[inline]
     pub fn is_fun(self) -> bool {
-        self.raw().is_fun()
+        self.get_type() == TermType::Fun
     }
 
     #[inline]
     pub fn is_list(self) -> bool {
-        self.raw().is_list()
+        self.get_type() == TermType::List
     }
 
     #[inline]
     pub fn is_map(self) -> bool {
-        self.raw().is_map()
+        self.get_type() == TermType::Map
     }
 
     #[inline]
     pub fn is_number(self) -> bool {
-        self.raw().is_number()
+        matches!(self.get_type(), TermType::Integer | TermType::Float)
     }
 
     #[inline]
     pub fn is_pid(self) -> bool {
-        self.raw().is_pid()
+        self.get_type() == TermType::Pid
     }
 
     #[inline]
     pub fn is_port(self) -> bool {
-        self.raw().is_port()
+        self.get_type() == TermType::Port
     }
 
     #[inline]
     pub fn is_ref(self) -> bool {
-        self.raw().is_reference()
+        self.get_type() == TermType::Ref
     }
 
     #[inline]
     pub fn is_tuple(self) -> bool {
-        self.raw().is_tuple()
+        self.get_type() == TermType::Tuple
     }
 
     #[inline]
     pub fn is_float(self) -> bool {
-        self.raw().is_float()
+        self.get_type() == TermType::Float
     }
 
     #[inline]
     pub fn is_integer(self) -> bool {
-        self.raw().is_integer()
+        self.get_type() == TermType::Integer
     }
 }

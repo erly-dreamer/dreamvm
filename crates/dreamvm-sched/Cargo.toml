@@ -44,6 +44,7 @@ beam = [
 # Enabled by focused scheduler fault tests.
 fault-inject = [
     "beam",
+    "dreamvm-port/fault-inject",
     "dreamvm-resources/fault-inject",
     "dreamvm-process/fault-inject",
 ]

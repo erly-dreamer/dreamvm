@@ -56,6 +56,25 @@ use super::helpers::{
 use super::helpers::{build_busy_port_monitor_msg, collect_list_terms};
 use crate::{NoprocReply, Scheduler, Task};
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn restore_routed_port_monitor_down(
+    down: dreamvm_port::PortMonitorDown,
+) -> CrossSchedSignal {
+    CrossSchedSignal::PortMonitorDown(dreamvm_resources::CrossSchedPortMonitorDown::new(
+        down.observer,
+        down.mref,
+        match down.object {
+            dreamvm_port::PortDownObject::Handle(port) => {
+                dreamvm_resources::CrossSchedPortMonitorObject::Handle(port)
+            }
+            dreamvm_port::PortDownObject::Name(name) => {
+                dreamvm_resources::CrossSchedPortMonitorObject::Name(name)
+            }
+        },
+        down.reason,
+    ))
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PendingSpawnActivationFailpoint {
@@ -2923,6 +2942,55 @@ impl Scheduler {
                     })
                 }
             }
+            CrossSchedSignal::PortMonitorDown(down) => {
+                let (target, mref, object, reason) = down.into_parts();
+                let down = dreamvm_port::PortMonitorDown {
+                    observer: target,
+                    mref,
+                    object: match object {
+                        dreamvm_resources::CrossSchedPortMonitorObject::Handle(port) => {
+                            dreamvm_port::PortDownObject::Handle(port)
+                        }
+                        dreamvm_resources::CrossSchedPortMonitorObject::Name(name) => {
+                            dreamvm_port::PortDownObject::Name(name)
+                        }
+                    },
+                    reason,
+                };
+                let prepared = dreamvm_port::prepare_selected_port_monitor_down_plan(
+                    &down,
+                    &self.kernel.state().local_node(),
+                );
+                let (plan, owned) = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(_) => return Err(restore_routed_port_monitor_down(down)),
+                };
+                let publication = match self
+                    .kernel
+                    .publish_selected_message_owned_build_plan(&down.observer, plan, owned, true)
+                {
+                    Ok(publication) => publication,
+                    Err(_) => return Err(restore_routed_port_monitor_down(down)),
+                };
+                if publication.is_some() {
+                    let _ = self.kernel.with_resident_mut(&down.observer, |process| {
+                        process.take_selected_port_monitor_origin(&down.mref)
+                    });
+                }
+                if publication
+                    .as_ref()
+                    .is_some_and(|outcome| outcome.retirement_incident)
+                {
+                    tracing::error!(
+                        target: "dreamvm_sched::port_delivery",
+                        "routed port-monitor DOWN contained a destination retirement panic"
+                    );
+                }
+                if let Err(incident) = down.retire() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                Ok(None)
+            }
             CrossSchedSignal::Exit {
                 target,
                 from,
@@ -2989,7 +3057,15 @@ impl Scheduler {
     /// `AccessTimer` is routed by the arming scheduler's home to consult its
     /// wheel, so its requester pid must not redirect it.
     pub(super) fn is_forwardable_cross_sched(signal: &CrossSchedSignal) -> bool {
-        !matches!(signal, CrossSchedSignal::AccessTimer { .. })
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            !matches!(signal, CrossSchedSignal::AccessTimer { .. })
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let _ = signal;
+            true
+        }
     }
 
     /// Validate an in-VM pid before using it as a scheduler-local resident
@@ -3355,11 +3431,14 @@ impl Scheduler {
             | CrossSchedSignal::Monitor { .. }
             | CrossSchedSignal::Demonitor { .. }
             | CrossSchedSignal::MonitorDown { .. }
+            | CrossSchedSignal::PortMonitorDown(..)
             | CrossSchedSignal::Exit { .. }
-            | CrossSchedSignal::GroupLeader { .. } => {
+            | CrossSchedSignal::GroupLeader { .. }
+            | CrossSchedSignal::SystemTask { .. } => {
                 unreachable!("selected deliveries settle before the control switch")
             }
 
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             CrossSchedSignal::SystemTask {
                 target,
                 requester,
@@ -3765,6 +3844,7 @@ impl Scheduler {
             // routes access to the scheduler that armed the timer, resolved
             // from the ref's word-one thread-id field. Consult that scheduler's
             // wheel using the same operation as the local BIF path.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             CrossSchedSignal::AccessTimer {
                 arming_home: _,
                 timer_ref,
@@ -3819,17 +3899,7 @@ impl Scheduler {
                     // Sync: reply through the shared introspect-reply leg so the
                     // trapped caller resumes. `!info -> ok`, else the remaining ms /
                     // `false` (OTP `access_sched_local_btm` with `return_res`).
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     let result = if info { remaining_term } else { atom(b"ok") };
-                    #[cfg(feature = "term-heap-kernel-migration")]
-                    let result = if !info {
-                        dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("ok"))
-                    } else if let Some(ms) = remaining {
-                        dreamvm_term::OwnedTerm::portable_small(ms as i64)
-                            .expect("an admitted timer duration fits the portable small domain")
-                    } else {
-                        dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("false"))
-                    };
                     self.route_introspect_reply_back(&requester, &req_ref, result);
                 }
             }
@@ -4773,6 +4843,48 @@ impl Scheduler {
                         );
                         return;
                     }
+                    dreamvm_node_substrate::ResidentHostOp::ArmNativeTimerSource {
+                        ref_,
+                        destination,
+                        after_ms,
+                        source,
+                        wrapped,
+                        deferred,
+                        ack,
+                    } => {
+                        self.kernel.accept_selected_native_timer_source(
+                            subject,
+                            generation,
+                            ref_,
+                            destination,
+                            after_ms,
+                            source,
+                            wrapped,
+                            deferred,
+                            ack,
+                        );
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::CommitNativeTimer { ref_ } => {
+                        self.kernel
+                            .commit_selected_native_timer(subject, generation, ref_);
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::CancelNativeTimer { ref_, ack } => {
+                        self.kernel
+                            .access_selected_native_timer(subject, generation, ref_, true, ack);
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::ReadNativeTimer { ref_, ack } => {
+                        self.kernel.access_selected_native_timer(
+                            subject,
+                            generation,
+                            ref_,
+                            false,
+                            Some(ack),
+                        );
+                        return;
+                    }
                     dreamvm_node_substrate::ResidentHostOp::BeginHostedExitSource {
                         source,
                         ack,
@@ -5160,6 +5272,7 @@ impl Scheduler {
             // Arm a native timer in this scheduler's wheel under the ref minted
             // by the caller. Process-home calls receive the result through
             // `ack`; the older substrate bridge is push-only and omits it.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::ArmNativeTimer {
                 ref_,
                 dest,
@@ -5193,6 +5306,7 @@ impl Scheduler {
                 }
             }
 
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::CommitNativeTimer { ref_ } => {
                 self.kernel.state_mut().commit_prepared_native_timer(&ref_);
             }
@@ -5237,6 +5351,7 @@ impl Scheduler {
             // Cancel a timer under its caller-minted ref. The push-only
             // substrate bridge omits `ack`; process homes return the remaining
             // duration to their caller.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::CancelNativeTimer { ref_, ack } => {
                 let remaining = self.kernel.state_mut().access_native_timer(&ref_, true);
                 if let Some(ack) = ack {
@@ -5255,6 +5370,7 @@ impl Scheduler {
                 ));
             }
 
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::ReadNativeTimer { ref_, ack } => {
                 let remaining = self.kernel.state_mut().access_native_timer(&ref_, false);
                 ack.complete(Ok(ProcessEffectOutcome::TimerAccess(remaining)));
@@ -15185,6 +15301,7 @@ impl Scheduler {
     ///   reason. (Natural EOF only ever produces `normal`; the abnormal arm is
     ///   here to cover the general port-exit contract, e.g. a future
     ///   `driver_failure_atom` path.)
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn deliver_port_exit_signal(
         &mut self,
         port: &dreamvm_term::Port,
@@ -16119,6 +16236,67 @@ mod selected_apply_route_fail_close_tests {
                 .insert(key, route)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn routed_port_down_retry_moves_the_exact_owner_then_publishes_once() {
+        let mut scheduler = scheduler();
+        let observer = scheduler.test_admit_resident(SpawnOpts::default());
+        let mref = scheduler
+            .vm_identity_domain()
+            .mint_ref([91, 0, 0])
+            .expect("fixture monitor identity");
+        let port = scheduler
+            .vm_identity_domain()
+            .mint_port(92)
+            .expect("fixture port identity");
+        let reason_atom = Atom::known("routed_port_reason");
+        let signal = restore_routed_port_monitor_down(dreamvm_port::PortMonitorDown {
+            observer: observer.clone(),
+            mref: mref.clone(),
+            object: dreamvm_port::PortDownObject::Handle(port.clone()),
+            reason: OwnedTerm::portable_atom(reason_atom.clone()),
+        });
+
+        let CrossSchedSignal::PortMonitorDown(carrier) = signal else {
+            panic!("retry restoration must preserve the typed port-DOWN carrier")
+        };
+        let (target, restored_ref, object, reason) = carrier.into_parts();
+        assert_eq!(target, observer);
+        assert_eq!(restored_ref, mref);
+        assert_eq!(
+            object,
+            dreamvm_resources::CrossSchedPortMonitorObject::Handle(port.clone())
+        );
+        assert_eq!(reason.as_portable_atom(), Some(&reason_atom));
+
+        let signal = CrossSchedSignal::PortMonitorDown(
+            dreamvm_resources::CrossSchedPortMonitorDown::new(
+                target,
+                restored_ref,
+                object,
+                reason,
+            ),
+        );
+        assert!(
+            scheduler
+                .apply_selected_cross_sched_delivery(signal)
+                .expect("the live destination accepts the restored source")
+                .is_none()
+        );
+        let messages = scheduler
+            .test_with_resident(&observer, |process| process.inbox.peek_all())
+            .expect("the observer remains resident");
+        assert_eq!(messages.len(), 1);
+        let ReprView::Tuple(fields) = messages[0].view() else {
+            panic!("port DOWN publication must produce one tuple")
+        };
+        assert_eq!(fields.len(), 5);
+        assert!(matches!(fields[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "DOWN"));
+        assert_eq!(fields[1], Term::reference(mref));
+        assert!(matches!(fields[2].view(), ReprView::Atom(atom) if atom.atom().as_str() == "port"));
+        assert_eq!(fields[3], Term::port(port));
+        assert!(matches!(fields[4].view(), ReprView::Atom(atom) if atom.atom() == &reason_atom));
     }
 
     #[test]
