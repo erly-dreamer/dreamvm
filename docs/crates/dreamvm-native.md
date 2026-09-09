@@ -371,11 +371,11 @@ instead of translating them into a second set of startup variants.
   VM's lifecycle and atom quota. `AtomInternError` distinguishes a stopped VM
   from atom-policy rejection and retains `AtomTableError` as the rejection's
   typed source.
-- `OwnedTerm` is the only retained-term owner. `send_owned` consumes it through
-  the ordinary destination and ingress path without another encode/detach
-  traversal. `Node::make_ref` mints the one VM-sensitive retained value through
-  the exact node handle; the facade exposes no ambient environment or saved
-  handle generation.
+- `OwnedTerm` is the only arbitrary retained-term owner. `send_owned` consumes
+  it through the ordinary destination and ingress path without another
+  encode/detach traversal. `Node::make_ref` instead returns the canonical
+  provenance-bearing `Ref` identity through the exact node handle. The facade
+  exposes no ambient environment or saved handle generation.
 - `Vm::start` can create several independent VMs in one process. With the
   default `beam` feature, `SchedulerTopology` selects the total and initially
   online BEAM reduction workers for each local VM. Native process homes retain

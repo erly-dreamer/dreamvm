@@ -15,7 +15,7 @@ selection and supervision setup, see [Where Rust code runs](process-homes.md).
 | `Vm::start` | Running `Vm` | `BootError`, including distinct cancelled and panicked async host tasks |
 | `Vm::stop` | Inspectable drained, timed-out, stopped, or scheduler-panicked `ShutdownOutcome` | `ShutdownError` if the async host task is cancelled or panics |
 | `Node::intern_atom` | VM-scoped dynamic `Atom` | `AtomInternError`, distinguishing a stopped VM from a typed atom-policy rejection |
-| `Node::make_ref` | Detached reference owned by that VM | `ReferenceMintError::VmStopped` after ingress or identity teardown |
+| `Node::make_ref` | Provenance-bearing `Ref` owned by that VM | `ReferenceMintError::VmStopped` after ingress or identity teardown |
 | `Node::send_owned` or `ProcessHandle::send_owned` | Consumed `OwnedTerm` queued for delivery | `SendError`; the consumed value is dropped on failure |
 | `TermRef::decode` | Rust value | `ConvError` |
 | Native BIF | BEAM term | BEAM exception |
@@ -298,8 +298,8 @@ This is per-value RAII: dropping an `OwnedTerm` or clearing a
 `Vec<OwnedTerm>` releases exactly those values and their resource or binary
 owners. There is no shared retained environment whose clear operation
 invalidates unrelated saved handles. A fresh VM-sensitive correlation
-reference comes from `Node::make_ref`; ordinary portable values remain
-constructible without a VM.
+reference comes from `Node::make_ref` as an `Encode`-capable `Ref`; ordinary
+portable values remain constructible without a VM.
 
 A service with reconstructible caches or buffers can implement
 `TypedHibernate` and start through `ServiceSpec::hibernating_typed`. Use

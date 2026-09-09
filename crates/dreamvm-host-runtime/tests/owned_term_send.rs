@@ -20,7 +20,6 @@ use dreamvm_messaging::Delivery;
 use dreamvm_nif::{Bytes, OwnedTerm};
 use dreamvm_resources::Resource;
 use dreamvm_sched::Scheduler;
-#[cfg(feature = "beam")]
 use dreamvm_term::Ref as DreamRef;
 use dreamvm_term::{MagicPayload, Term, TermTransferError};
 use erly_symbols::Atom;
@@ -167,27 +166,36 @@ fn public_retained_handles_are_send_and_sync() {
     assert_send_sync::<Node>();
     assert_send_sync::<ProcessHandle>();
     assert_send_sync::<OwnedTerm>();
+    assert_send_sync::<DreamRef>();
 }
 
-#[test]
-fn make_ref_is_unique_vm_owned_decodable_and_terminal_aware() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn make_ref_is_unique_vm_owned_encodable_and_terminal_aware() {
     let vm = runtime();
     let node = vm.node().clone();
+    let (process, rx) = receiver(&node, 2);
 
     let first = node.make_ref().expect("mint first reference");
     let second = node.make_ref().expect("mint second reference");
     assert_ne!(first, second);
-    assert!(
+    assert!(first.is_internal());
+    assert!(second.is_internal());
+
+    node.send(&process, first.clone())
+        .await
+        .expect("send fresh reference asynchronously");
+    process
+        .send_blocking(second.clone())
+        .expect("send fresh reference from a blocking caller");
+
+    let messages = recv_messages(rx, 2);
+    assert_eq!(
+        messages[0].decode::<DreamRef>().expect("first reference"),
         first
-            .borrow()
-            .raw()
-            .as_reference()
-            .expect("reference term")
-            .is_internal()
     );
     assert_eq!(
-        first.decode::<OwnedTerm>().expect("decode retained ref"),
-        first
+        messages[1].decode::<DreamRef>().expect("second reference"),
+        second
     );
 
     drop(vm);
@@ -247,13 +255,7 @@ fn same_vm_send_retains_native_binary_allocation_and_magic_payload() {
     let binary_message = retained_binary(vec![0xBC; 4_096], Arc::clone(&binary_drops));
 
     let magic_drops = Arc::new(AtomicUsize::new(0));
-    let ordinary_ref = node.make_ref().expect("mint magic identity");
-    let reference = ordinary_ref
-        .borrow()
-        .raw()
-        .as_reference()
-        .expect("reference term")
-        .clone();
+    let reference = node.make_ref().expect("mint magic identity");
     let magic_owner = Arc::new(MagicProbe {
         value: 73,
         drops: Arc::clone(&magic_drops),
@@ -343,13 +345,11 @@ async fn cross_vm_send_admits_portable_values_and_rejects_local_authority() {
 
     let local_reference = node_a.make_ref().expect("source reference");
     assert!(matches!(
-        node_b
-            .send_owned(&receiver_b, local_reference.clone())
-            .await,
+        node_b.send(&receiver_b, local_reference.clone()).await,
         Err(SendError::Transfer(TermTransferError::NonPortableSource))
     ));
     assert!(matches!(
-        node_b.send_owned(&receiver_b, local_reference).await,
+        node_b.send(&receiver_b, local_reference).await,
         Err(SendError::Transfer(TermTransferError::NonPortableSource))
     ));
 
@@ -376,14 +376,9 @@ async fn distributed_source_identity_externalizes_once_and_external_stays_extern
     let (receiver_b, rx) = receiver(&node_b, 2);
 
     let internal = node_a.make_ref().expect("source reference");
-    let expected = internal
-        .borrow()
-        .raw()
-        .as_reference()
-        .expect("reference")
-        .to_erly();
+    let expected = internal.to_erly();
     node_b
-        .send_owned(&receiver_b, internal)
+        .send(&receiver_b, internal)
         .await
         .expect("distributed source externalizes");
 
@@ -392,7 +387,7 @@ async fn distributed_source_identity_externalizes_once_and_external_stays_extern
     );
     let expected_external = external.to_erly();
     node_b
-        .send_owned(&receiver_b, OwnedTerm::from_raw(&Term::reference(external)))
+        .send(&receiver_b, external)
         .await
         .expect("external identity remains portable");
 

@@ -1787,26 +1787,35 @@ impl Node {
 
     /// Mint a fresh BEAM reference owned by this VM.
     ///
-    /// The result is already detached, so it can be retained across tasks or
-    /// threads and later sent as an [`OwnedTerm`]. This method uses the same
-    /// process-wide reference counter as monitors, timers, and
-    /// `erlang:make_ref/0`.
+    /// The returned [`DreamRef`] retains this VM's identity provenance and can
+    /// be cloned across tasks or threads. It implements [`Encode`], so pass it
+    /// directly to typed send APIs or include it in a typed call request. This
+    /// method uses the same process-wide reference counter as monitors, timers,
+    /// and `erlang:make_ref/0`.
     ///
     /// # Errors
     ///
     /// Returns [`ReferenceMintError::VmStopped`] after the VM stops accepting
     /// external work or its identity domain reaches terminal teardown. A call
     /// racing shutdown may still succeed while both remain active.
-    pub fn make_ref(&self) -> Result<OwnedTerm, ReferenceMintError> {
+    ///
+    /// # Panics
+    ///
+    /// Panics if the process-wide reference counter is exhausted, or if the
+    /// identity domain rejects the canonical ordinary-reference words generated
+    /// from that counter. Either condition is an internal identity invariant
+    /// failure.
+    pub fn make_ref(&self) -> Result<DreamRef, ReferenceMintError> {
         if self.eval.vm_ingress_is_closed() {
             return Err(ReferenceMintError::VmStopped);
         }
-        let reference = self
-            .eval
-            .vm_identity_domain()
-            .mint_ref(ref_counter_words(next_ref_counter()))
-            .map_err(|_| ReferenceMintError::VmStopped)?;
-        Ok(OwnedTerm::from_raw(&Term::reference(reference)))
+        let counter = next_ref_counter();
+        let words = ref_counter_words(counter);
+        match self.eval.vm_identity_domain().mint_ref(words) {
+            Ok(reference) => Ok(reference),
+            Err(dreamvm_term::VmIdentityError::Terminal) => Err(ReferenceMintError::VmStopped),
+            Err(error) => panic!("canonical fresh reference rejected: {error}"),
+        }
     }
 
     /// Read node-wide process memory totals.

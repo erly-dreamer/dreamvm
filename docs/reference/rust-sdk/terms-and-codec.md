@@ -331,16 +331,17 @@ reference-counted backing on a same-VM send.
 
 Some values need a VM to construct them. Fixed atoms and portable terms do not;
 dynamic atoms use `Node::intern_atom`, and a fresh reference uses
-`Node::make_ref`. The returned reference is an `OwnedTerm` tied to that VM's
-identity space and can be used as a correlation tag:
+`Node::make_ref`. The returned `dreamvm_native::process::Ref` retains that VM's
+identity provenance, is cloneable across tasks, and implements `Encode`, so it
+can be used directly as a correlation tag:
 
 ```rust,ignore
 let tag = node.make_ref()?;
-worker.send_owned(tag).await?;
+worker.send(tag).await?;
 ```
 
 The `Node` supplies the VM ownership explicitly. DREAM does not expose an
-ambient term environment or a second retained-term owner.
+ambient term environment or require an intermediate `OwnedTerm`.
 
 ## Accept iodata
 

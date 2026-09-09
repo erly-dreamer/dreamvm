@@ -236,7 +236,9 @@ observes an open ingress, matching the other `Node` operations.
 `Node::make_ref` is the corresponding VM-sensitive retained constructor. It
 draws from the same process-wide reference counter as monitors, timers, and
 BEAM `make_ref/0`, mints through this node's exact identity domain, and returns
-an `OwnedTerm`. It rejects a closed ingress or terminal identity domain with
+a provenance-bearing `dreamvm_term::Ref`. The reference is cloneable across
+tasks and implements the typed codec without first becoming an `OwnedTerm`.
+It rejects a closed ingress or terminal identity domain with
 `ReferenceMintError::VmStopped`. No public environment, saved-term generation,
 or parallel VM-ownership token is introduced.
 

@@ -517,7 +517,9 @@ pub mod process {
     //! [`ProcessHandle::send_owned`] or [`Node::send_owned`] without encoding
     //! and detaching it again. Their blocking siblings provide the same
     //! ownership handoff to ordinary threads. [`Node::make_ref`] constructs a
-    //! fresh VM-owned reference as an `OwnedTerm` for correlation tags.
+    //! fresh provenance-bearing [`Ref`] for correlation tags; pass that
+    //! semantic value directly to a typed send or include it in a typed call
+    //! request.
     //!
     //! Lifecycle waits use BEAM monitor semantics. Async code chooses
     //! [`ProcessHandle::wait`] or [`ProcessHandle::wait_timeout`]; an ordinary
