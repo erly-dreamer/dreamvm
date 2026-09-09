@@ -407,6 +407,14 @@ queued, not to busy-poll for future messages. The [process
 recipes](../../guides/cookbook.md#drain-messages-that-are-already-queued) show the complete
 shutdown pattern.
 
+With `term-heap-kernel-migration`, an async or thread home receives the exact
+owned mailbox value. After a receive removes that value from its bridge
+channel, DREAM completes typed delivery classification synchronously in
+bounded work slices before returning to the body. A cancelled async receive or
+a receive deadline leaves a message untouched only while it is still waiting
+in the channel. `try_recv` keeps the same `Empty` and `Closed` results, and all
+three forms preserve mailbox FIFO order and pending-message accounting.
+
 ## Links and monitors
 
 Native process homes have ordinary BEAM pids. BEAM code can link to, monitor,

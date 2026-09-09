@@ -676,6 +676,16 @@ the local value with fresh generation-local accounting.
 Async and thread contexts provide `try_recv` for nonblocking drains and report
 empty and closed mailboxes separately. Fibers provide `try_recv` with no closed
 state because their mailbox is owned directly by the VM process.
+In the selected term-kernel composition, the VM mailbox hands one exact
+`OwnedTerm` to the async or thread bridge. The first receive that dequeues it
+also settles the process's pending-message count, then completes semantic
+classification synchronously in bounded positive work slices. The classifier
+retains its one source and workspace through cursor-capacity or storage
+refusal; it does not detach, reconstruct, or reclassify the message. Timeout
+and cancellation therefore apply only while a receive is waiting on the
+bridge channel. After dequeue, the same call returns the completed delivery or
+terminates that process with a contained `rust_panic` reason when an internal
+ownership invariant fails.
 
 Every home also exposes a VM-scoped resource-owner capability through
 `resource_owner()`. Pass it to `Resource::new_owned` or `track_owner` when a

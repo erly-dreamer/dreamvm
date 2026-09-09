@@ -31,11 +31,15 @@ use dreamvm_fiber::{
 
 use crate::RuntimeHostEffects;
 use crate::node::{ProcessHandle, SpawnError, VmScopeId};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_messaging::SelectedDeliveryProgress;
 use dreamvm_messaging::runtime::{ReplyTarget, into_scoped_reply_parts};
 use dreamvm_messaging::{
     Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo, Sig,
     classify_scoped,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_nif::OwnedDecodeCapacityRequest;
 use dreamvm_nif::{Decode, Encode, OwnedTerm, encode_owned_to_term};
 #[cfg(test)]
 use dreamvm_node_substrate::HostOpSender;
@@ -52,6 +56,8 @@ use dreamvm_rust_process::RustProcess;
 use dreamvm_sched::{
     ChildAdmission, ChildConfig, ChildPlan, ChildSeat, ChildSpawnError, ProcessLinkWitness,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTermRoleSelectionRejection;
 use dreamvm_term::{
     OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term, next_ref_counter, ref_counter_words,
 };
@@ -401,6 +407,100 @@ impl AckLatch {
 // The task-is-pid bridge
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type TaskBridgePayload = OffHeapTerm;
+#[cfg(feature = "term-heap-kernel-migration")]
+type TaskBridgePayload = OwnedTerm;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+const TASK_BRIDGE_DELIVERY_WORK_BUDGET: usize = 64;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn drop_selected_task_bridge_value_contained<T>(value: T) {
+    let Some(incident) = std::panic::catch_unwind(AssertUnwindSafe(|| drop(value))).err() else {
+        return;
+    };
+    if let Err(replacement) = std::panic::catch_unwind(AssertUnwindSafe(|| drop(incident))) {
+        std::mem::forget(replacement);
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retire_selected_task_bridge_payload(source: OwnedTerm) {
+    drop_selected_task_bridge_value_contained(source);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn drive_selected_task_bridge_delivery<T: Decode>(
+    source: OwnedTerm,
+    kernel_mask: KernelMask,
+    reply_scope: &dreamvm_messaging::ReplyScope,
+) -> Delivery<T> {
+    let mut progress = classify_scoped::<T>(source, kernel_mask, reply_scope)
+        .resume(TASK_BRIDGE_DELIVERY_WORK_BUDGET);
+    loop {
+        progress = match progress {
+            SelectedDeliveryProgress::Pending { session, .. } => {
+                session.resume(TASK_BRIDGE_DELIVERY_WORK_BUDGET)
+            }
+            SelectedDeliveryProgress::NeedCapacity {
+                session,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => {
+                std::thread::yield_now();
+                session
+                    .reserve_cursor_capacity(required)
+                    .resume(TASK_BRIDGE_DELIVERY_WORK_BUDGET)
+            }
+            SelectedDeliveryProgress::NeedCapacity { session, .. } => {
+                std::thread::yield_now();
+                session.resume(TASK_BRIDGE_DELIVERY_WORK_BUDGET)
+            }
+            SelectedDeliveryProgress::RoleSelectionFailed {
+                failure,
+                draft,
+                scope,
+                work_charged,
+            } if failure.rejection == OwnedTermRoleSelectionRejection::Storage => {
+                std::thread::yield_now();
+                SelectedDeliveryProgress::RoleSelectionFailed {
+                    failure,
+                    draft,
+                    scope,
+                    work_charged,
+                }
+                .retry_role_selection()
+            }
+            SelectedDeliveryProgress::RoleSelectionFailed {
+                failure,
+                draft,
+                scope,
+                ..
+            } => {
+                let rejection = failure.rejection;
+                retire_selected_task_bridge_payload(failure.source);
+                drop_selected_task_bridge_value_contained((failure.paths, draft, scope));
+                panic!("selected task-bridge role selection invariant failed: {rejection:?}");
+            }
+            SelectedDeliveryProgress::Ready {
+                delivery,
+                retired_source,
+                ..
+            } => {
+                if let Some(source) = retired_source {
+                    retire_selected_task_bridge_payload(source);
+                }
+                return delivery;
+            }
+            SelectedDeliveryProgress::Failed { source, .. } => {
+                retire_selected_task_bridge_payload(source);
+                panic!("selected task-bridge delivery projection invariant failed");
+            }
+        };
+    }
+}
+
 /// The `RustProcess` whose pid represents the tier process. It holds one channel sender
 /// to the tier's task/thread and forwards each inbound mailbox term verbatim.
 /// On exit `Drop` closes the channel, ending the body's receive loop.
@@ -410,8 +510,8 @@ impl AckLatch {
 /// satisfy the `RustProcess: Sync` bound (the send is a low-frequency mailbox
 /// forward, not a hot path).
 enum TaskBridgeHome {
-    Async(UnboundedSender<PendingMessage<OffHeapTerm>>),
-    Thread(Mutex<StdSender<PendingMessage<OffHeapTerm>>>),
+    Async(UnboundedSender<PendingMessage<TaskBridgePayload>>),
+    Thread(Mutex<StdSender<PendingMessage<TaskBridgePayload>>>),
 }
 
 struct TaskBridge {
@@ -424,6 +524,7 @@ impl RustProcess for TaskBridge {
         Some(self.pending.clone())
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn handle_message(&mut self, msg: Term) -> Vec<Term> {
         let msg = OffHeapTerm::detach(&msg);
         // A send failure means the task/thread already ended; drop the message
@@ -441,6 +542,23 @@ impl RustProcess for TaskBridge {
                     .send(self.pending.track(msg));
             }
         }
+        Vec::new()
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
+        let pending = self.pending.track(msg);
+        let (rejected, poisoned) = match &mut self.home {
+            TaskBridgeHome::Async(tx) => (tx.send(pending).err().map(|error| error.0), false),
+            TaskBridgeHome::Thread(tx) => match tx.get_mut() {
+                Ok(tx) => (tx.send(pending).err().map(|error| error.0), false),
+                Err(_) => (Some(pending), true),
+            },
+        };
+        if let Some(rejected) = rejected {
+            retire_selected_task_bridge_payload(rejected.into_inner());
+        }
+        assert!(!poisoned, "thread bridge poisoned");
         Vec::new()
     }
 }
@@ -619,7 +737,7 @@ mod async_effect_cancellation_tests {
 
     struct TestContext {
         ctx: AsyncCtx,
-        inbound: UnboundedSender<PendingMessage<OffHeapTerm>>,
+        inbound: UnboundedSender<PendingMessage<TaskBridgePayload>>,
         host_ops: StdReceiver<HostOp>,
         _registry: Arc<ResourceOwnerRegistry>,
     }
@@ -1085,6 +1203,7 @@ mod async_effect_cancellation_tests {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn dropped_node_snapshot_future_keeps_events_typed() {
         let TestContext {
@@ -1136,7 +1255,7 @@ mod async_effect_cancellation_tests {
         assert_eq!(ctx.kernel_mask, KernelMask::EMPTY);
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     #[test]
     fn dropped_signal_subscription_future_keeps_events_typed() {
         let TestContext {
@@ -1363,7 +1482,7 @@ fn reply_from_process_home(
 /// Receiving awaits a Tokio channel rather than suspending through a VM `Env`.
 pub struct AsyncCtx {
     pid: DreamPid,
-    inbound: UnboundedReceiver<PendingMessage<OffHeapTerm>>,
+    inbound: UnboundedReceiver<PendingMessage<TaskBridgePayload>>,
     ack: AckLatch,
     host_op_tx: RuntimeHostEffects,
     kernel_mask: KernelMask,
@@ -2142,12 +2261,24 @@ impl AsyncCtx {
     /// unchanged; a later receive can still consume the next message.
     pub async fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack.fire(InitAck::Ready);
-        let raw = self.inbound.recv().await?.into_inner();
-        Some(classify_scoped::<T>(
-            OwnedTerm::from_off_heap(raw),
-            self.kernel_mask,
-            self.host_op_tx.reply_scope(),
-        ))
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let raw = self.inbound.recv().await?.into_inner();
+            Some(classify_scoped::<T>(
+                OwnedTerm::from_off_heap(raw),
+                self.kernel_mask,
+                self.host_op_tx.reply_scope(),
+            ))
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let source = self.inbound.recv().await?.into_inner();
+            Some(drive_selected_task_bridge_delivery::<T>(
+                source,
+                self.kernel_mask,
+                self.host_op_tx.reply_scope(),
+            ))
+        }
     }
 
     /// Wait for at most `timeout` for the next message.
@@ -2170,14 +2301,30 @@ impl AsyncCtx {
         timeout: Duration,
     ) -> Result<Delivery<T>, RecvTimeout> {
         self.ack.fire(InitAck::Ready);
-        match tokio::time::timeout(timeout, self.inbound.recv()).await {
-            Ok(Some(raw)) => Ok(classify_scoped::<T>(
-                OwnedTerm::from_off_heap(raw.into_inner()),
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            match tokio::time::timeout(timeout, self.inbound.recv()).await {
+                Ok(Some(raw)) => Ok(classify_scoped::<T>(
+                    OwnedTerm::from_off_heap(raw.into_inner()),
+                    self.kernel_mask,
+                    self.host_op_tx.reply_scope(),
+                )),
+                Ok(None) => Err(RecvTimeout::Closed),
+                Err(_) => Err(RecvTimeout::Timeout),
+            }
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let source = match tokio::time::timeout(timeout, self.inbound.recv()).await {
+                Ok(Some(source)) => source.into_inner(),
+                Ok(None) => return Err(RecvTimeout::Closed),
+                Err(_) => return Err(RecvTimeout::Timeout),
+            };
+            Ok(drive_selected_task_bridge_delivery::<T>(
+                source,
                 self.kernel_mask,
                 self.host_op_tx.reply_scope(),
-            )),
-            Ok(None) => Err(RecvTimeout::Closed),
-            Err(_) => Err(RecvTimeout::Timeout),
+            ))
         }
     }
 
@@ -2194,14 +2341,36 @@ impl AsyncCtx {
     /// Returns [`TryRecvError::Closed`] if the mailbox channel has closed.
     pub fn try_recv<T: Decode>(&mut self) -> Result<Delivery<T>, TryRecvError> {
         self.ack.fire(InitAck::Ready);
-        match self.inbound.try_recv() {
-            Ok(raw) => Ok(classify_scoped::<T>(
-                OwnedTerm::from_off_heap(raw.into_inner()),
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            match self.inbound.try_recv() {
+                Ok(raw) => Ok(classify_scoped::<T>(
+                    OwnedTerm::from_off_heap(raw.into_inner()),
+                    self.kernel_mask,
+                    self.host_op_tx.reply_scope(),
+                )),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => Err(TryRecvError::Empty),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    Err(TryRecvError::Closed)
+                }
+            }
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let source = match self.inbound.try_recv() {
+                Ok(source) => source.into_inner(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    return Err(TryRecvError::Empty);
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    return Err(TryRecvError::Closed);
+                }
+            };
+            Ok(drive_selected_task_bridge_delivery::<T>(
+                source,
                 self.kernel_mask,
                 self.host_op_tx.reply_scope(),
-            )),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => Err(TryRecvError::Empty),
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => Err(TryRecvError::Closed),
+            ))
         }
     }
 }
@@ -2262,7 +2431,7 @@ impl std::error::Error for TryRecvError {}
 /// through a VM `Env`.
 pub struct ThreadCtx {
     pid: DreamPid,
-    inbound: StdReceiver<PendingMessage<OffHeapTerm>>,
+    inbound: StdReceiver<PendingMessage<TaskBridgePayload>>,
     ack: AckLatch,
     host_op_tx: RuntimeHostEffects,
     kernel_mask: KernelMask,
@@ -2942,12 +3111,24 @@ impl ThreadCtx {
     /// promptly.
     pub fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack.fire(InitAck::Ready);
-        let raw = self.inbound.recv().ok()?.into_inner();
-        Some(classify_scoped::<T>(
-            OwnedTerm::from_off_heap(raw),
-            self.kernel_mask,
-            self.host_op_tx.reply_scope(),
-        ))
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            let raw = self.inbound.recv().ok()?.into_inner();
+            Some(classify_scoped::<T>(
+                OwnedTerm::from_off_heap(raw),
+                self.kernel_mask,
+                self.host_op_tx.reply_scope(),
+            ))
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let source = self.inbound.recv().ok()?.into_inner();
+            Some(drive_selected_task_bridge_delivery::<T>(
+                source,
+                self.kernel_mask,
+                self.host_op_tx.reply_scope(),
+            ))
+        }
     }
 
     /// Take the next queued message without waiting for a new one.
@@ -2963,14 +3144,32 @@ impl ThreadCtx {
     /// Returns [`TryRecvError::Closed`] if the mailbox channel has closed.
     pub fn try_recv<T: Decode>(&mut self) -> Result<Delivery<T>, TryRecvError> {
         self.ack.fire(InitAck::Ready);
-        match self.inbound.try_recv() {
-            Ok(raw) => Ok(classify_scoped::<T>(
-                OwnedTerm::from_off_heap(raw.into_inner()),
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            match self.inbound.try_recv() {
+                Ok(raw) => Ok(classify_scoped::<T>(
+                    OwnedTerm::from_off_heap(raw.into_inner()),
+                    self.kernel_mask,
+                    self.host_op_tx.reply_scope(),
+                )),
+                Err(std::sync::mpsc::TryRecvError::Empty) => Err(TryRecvError::Empty),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(TryRecvError::Closed),
+            }
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let source = match self.inbound.try_recv() {
+                Ok(source) => source.into_inner(),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Err(TryRecvError::Empty),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(TryRecvError::Closed);
+                }
+            };
+            Ok(drive_selected_task_bridge_delivery::<T>(
+                source,
                 self.kernel_mask,
                 self.host_op_tx.reply_scope(),
-            )),
-            Err(std::sync::mpsc::TryRecvError::Empty) => Err(TryRecvError::Empty),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(TryRecvError::Closed),
+            ))
         }
     }
 
@@ -2987,14 +3186,30 @@ impl ThreadCtx {
         timeout: Duration,
     ) -> Result<Delivery<T>, RecvTimeout> {
         self.ack.fire(InitAck::Ready);
-        match self.inbound.recv_timeout(timeout) {
-            Ok(raw) => Ok(classify_scoped::<T>(
-                OwnedTerm::from_off_heap(raw.into_inner()),
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            match self.inbound.recv_timeout(timeout) {
+                Ok(raw) => Ok(classify_scoped::<T>(
+                    OwnedTerm::from_off_heap(raw.into_inner()),
+                    self.kernel_mask,
+                    self.host_op_tx.reply_scope(),
+                )),
+                Err(RecvTimeoutError::Timeout) => Err(RecvTimeout::Timeout),
+                Err(RecvTimeoutError::Disconnected) => Err(RecvTimeout::Closed),
+            }
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let source = match self.inbound.recv_timeout(timeout) {
+                Ok(source) => source.into_inner(),
+                Err(RecvTimeoutError::Timeout) => return Err(RecvTimeout::Timeout),
+                Err(RecvTimeoutError::Disconnected) => return Err(RecvTimeout::Closed),
+            };
+            Ok(drive_selected_task_bridge_delivery::<T>(
+                source,
                 self.kernel_mask,
                 self.host_op_tx.reply_scope(),
-            )),
-            Err(RecvTimeoutError::Timeout) => Err(RecvTimeout::Timeout),
-            Err(RecvTimeoutError::Disconnected) => Err(RecvTimeout::Closed),
+            ))
         }
     }
 }
@@ -3551,7 +3766,7 @@ pub(crate) fn async_spawn_factory(
         opts,
         Box::new(move |admission, runtime_receiver| {
             let pending = PendingMessageTracker::new();
-            let (inbound_tx, inbound_rx) = unbounded_channel::<PendingMessage<OffHeapTerm>>();
+            let (inbound_tx, inbound_rx) = unbounded_channel::<PendingMessage<TaskBridgePayload>>();
             let seat = seat_tier_bridge(
                 admission,
                 TaskBridge {
@@ -3686,7 +3901,7 @@ pub(crate) fn thread_spawn_factory(
         Box::new(move |admission, runtime_receiver| {
             let pending = PendingMessageTracker::new();
             let (inbound_tx, inbound_rx) =
-                std::sync::mpsc::channel::<PendingMessage<OffHeapTerm>>();
+                std::sync::mpsc::channel::<PendingMessage<TaskBridgePayload>>();
             let seat = seat_tier_bridge(
                 admission,
                 TaskBridge {
