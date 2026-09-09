@@ -82,6 +82,8 @@ use module_load::{AutoloadFailure, AutoloadRequest};
 const HALT_DRAIN_SLOT_BUDGET: u32 = 100_000;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 const SCHED_TRACE_FLAGS: u32 = TRACE_SCHED | TRACE_SCHED_EXIT;
+#[cfg(feature = "term-heap-kernel-migration")]
+const SELECTED_NATIVE_APPLY_RETRY_DELAY_MS: u64 = 1;
 
 /// One slot's observation that process cleanup may release a shared `+P`
 /// seat. The shared epoch makes the drop path idempotent across nested guards
@@ -9659,6 +9661,26 @@ impl Scheduler {
         }
     }
 
+    /// Whether selected native callback continuation work still owns the host
+    /// FIFO cutoff.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_native_continuation_pending(&self) -> bool {
+        self.io.pending_selected_native_apply_result_head.is_some()
+            || self.io.pending_selected_native_apply_fun.is_some()
+    }
+
+    /// Arm the bounded retry wake for selected native callback work.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn arm_selected_native_continuation_retry(&self) {
+        self.schedule_timer_wake(SELECTED_NATIVE_APPLY_RETRY_DELAY_MS);
+    }
+
+    /// Yield an empty process queue to the selected native retry deadline.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn park_for_selected_native_continuation(&mut self) {
+        self.park_for_io(SELECTED_NATIVE_APPLY_RETRY_DELAY_MS);
+    }
+
     /// Park this scheduler until its next timer is due.
     ///
     /// Returns `true` if it parked (a timer is pending and the caller should
@@ -10004,6 +10026,11 @@ impl Scheduler {
         loop {
             match self.run_one_slot(true) {
                 RunResult::Drained => {
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    if self.selected_native_continuation_pending() {
+                        self.park_for_selected_native_continuation();
+                        continue;
+                    }
                     // Run queue empty: park on the next timer if one is pending,
                     // otherwise the system is genuinely idle.
                     if node_termination.is_none() && self.park_until_next_timer() {
@@ -10113,6 +10140,11 @@ impl Scheduler {
         loop {
             match self.run_one_slot(true) {
                 RunResult::Drained => {
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    if self.selected_native_continuation_pending() {
+                        self.park_for_selected_native_continuation();
+                        continue;
+                    }
                     // Run queue empty. If a timer is still pending (e.g. the
                     // entry process is parked in `receive ... after T`), park on
                     // the nearest deadline and loop -- the next `run_one` expires

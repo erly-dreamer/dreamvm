@@ -1962,7 +1962,7 @@ impl PartialEq for ProcessEffectAck {
 
 impl Eq for ProcessEffectAck {}
 
-/// The target of a [`HostOp::Send`].
+/// The resolved target of a host-side send.
 ///
 /// This is the resolved counterpart of
 /// `erly_node_substrate::SendTarget`. The scheduler converts it back to the
@@ -2436,9 +2436,9 @@ pub enum HostOp {
     /// semantics) down the channel. The native caller awaits the receiver away
     /// from the scheduler thread, so no scheduler thread blocks.
     ///
-    /// The one-shot sender is not carried in the wire enum: `HostOp` is
-    /// `Clone + Eq` and a one-shot sender is neither, so `token` is the
-    /// indirection to the deposited sender.
+    /// The move-only one-shot sender is not carried in `HostOp`; `token` is the
+    /// common indirection to the deposited sender. The default runtime also
+    /// keeps its `HostOp` carrier `Clone + Eq`.
     ApplyMfaNative {
         /// Correlates to the `oneshot::Sender` the caller deposited in the
         /// scheduler's native-apply registry.
@@ -2469,9 +2469,10 @@ pub enum HostOp {
     /// closure body (`fun_label`, args then captured env in the registers)
     /// rather than an exported `M:F`. On the applier's exit the ETF-encoded
     /// outcome (the return value, or `{'EXIT', Reason}` on a raise, following
-    /// OTP `catch`) is sent down the channel; `{'EXIT', undef}` when the closure
-    /// cannot be resolved to loaded code (defining module absent, or a
-    /// stale/alien fun).
+    /// OTP `catch`) is sent down the channel. The default runtime reports
+    /// `{'EXIT', undef}` when the closure cannot be resolved to loaded code.
+    /// The selected runtime closes the receiver until its separate unresolved
+    /// fun lifecycle cut lands.
     ///
     /// As with [`HostOp::ApplyMfaNative`], the one-shot sender is handed off
     /// out-of-band under `token` (a sender is neither `Clone` nor `Eq`).

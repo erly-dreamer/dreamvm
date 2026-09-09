@@ -2317,6 +2317,7 @@ dependencies = [
  "dreamvm-bif-erlang",
  "dreamvm-bif-traits",
  "dreamvm-etf",
+ "dreamvm-gc",
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-mailbox",

@@ -11,6 +11,7 @@ default = []
 term-heap-kernel-migration = [
     "dreamvm-bif-traits/term-heap-kernel-migration",
     "dreamvm-etf/term-heap-kernel-migration",
+    "dreamvm-gc/term-heap-kernel-migration",
     "dreamvm-messaging/term-heap-kernel-migration",
     "dreamvm-nif/term-heap-kernel-migration",
     "dreamvm-process/term-heap-kernel-migration",
@@ -61,6 +62,9 @@ dreamvm-ir         = { path = "../dreamvm-ir" }
 # bytecode.
 dreamvm-loader     = { path = "../dreamvm-loader" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+# Selected callback projection tests build one real resident MagicRef source
+# before exercising its deferred recovery publication off the scheduler.
+dreamvm-gc = { path = "../dreamvm-gc" }
 
 [lints]
 workspace = true

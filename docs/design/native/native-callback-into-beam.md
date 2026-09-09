@@ -20,39 +20,68 @@ while it waits.
 | `Fun(Args)` | `request_fun` | `apply_fun` |
 
 Arguments and results use `erly_etf::Term`. ETF is heap-independent and can
-cross the scheduler boundary safely. The async methods are conveniences over
-the request methods and their Tokio one-shot receivers.
+cross the scheduler boundary safely. The request methods return
+`NativeCallbackReceiver`, a feature-independent wrapper that preserves await,
+nonblocking `try_recv`, blocking receive, and explicit close operations. Under
+the selected runtime it projects the scheduler's bounded segmented result into
+the ETF tree only on the native caller's thread.
 
-The outcome follows Erlang `catch`:
+Loaded and resolvable outcomes follow Erlang `catch` in both runtimes:
 
 - a normal return produces the returned term;
-- an exception produces `{'EXIT', Reason}`;
+- an exception produces `{'EXIT', Reason}`.
+
+The default runtime also gives unresolved targets their OTP shape:
+
 - an unresolved MFA produces the usual `undef` reason and stacktrace;
 - an unresolved or invalid closure produces an `undef` exit.
 
+Selected loaded and resolvable targets provide the same return and exception
+shapes. Selected unresolved MFA and fun parity remains part of the later input
+and target-lifecycle cut; those paths currently close the receiver rather than
+fabricating a raw-term `undef` result.
+
 `NativeCallbackError` separates argument conversion failure, a stopped
-scheduler, and cancellation after dispatch. A result that ETF cannot encode
-also closes the result channel and is reported as cancellation. Native
-resources therefore cannot cross this particular result boundary.
+scheduler, cancellation after dispatch, and selected off-scheduler projection
+or bounded encoding failure. A direct resource value cannot cross this result
+boundary because ETF does not represent it. A MagicRef-backed resource crosses
+as its ETF reference identity, with its weak recovery association published
+during selected result consumption.
 
 ## Dispatch and result routing
 
 The handle and scheduler share a pending map keyed by a scheduler-wide token.
-The map is needed because `HostOp` is `Clone + Eq`, while a Tokio one-shot
-sender is neither.
+The map keeps the move-only Tokio one-shot sender out of `HostOp`; the default
+runtime additionally keeps its `HostOp` carrier `Clone + Eq`.
 
 The request path is:
 
-- Convert the ETF arguments into DREAM terms.
+- For MFA requests, convert ETF arguments into the inherited `OffHeapTerm`
+  input before queueing. This selected input seam is separate from the bounded
+  result terminal.
+- For selected fun requests, prepare rootless semantic recipes before queueing;
+  the scheduler builds the owned fun and arguments after admission. The default
+  runtime converts those ETF values directly into DREAM terms.
 - Insert the result sender into `NativeApplyPending` before queueing the host
   operation.
 - Queue `HostOp::ApplyMfaNative` or `HostOp::ApplyFunNative` with the token.
-- At the scheduler boundary, remove the sender from the pending map. A missing
-  sender means the request was cancelled before it was drained.
+- At the scheduler boundary, remove the sender from the pending map. Dropping a
+  receiver leaves a closed sender in the map until this drain observes and
+  retires it; a missing sender instead means another terminal already consumed
+  the token.
 - Resolve the target and spawn a transient BEAM process.
 - Store an `ApplyResultRoute::Native` entry keyed by that process pid.
-- When the process exits, convert its return or catch-shaped exception to ETF
-  and send it to the waiting native task.
+- When the process exits, retain its return or caught reason in a bounded ETF
+  encoder FIFO and send the completed result to the waiting native task.
+- In the selected runtime, the receiver validates and projects the segmented
+  body and complete catch shape off-scheduler, publishes deferred weak MagicRef
+  recovery associations, retires the exact source, and only then returns the
+  ETF value. Explicit contiguous body and catch-tuple reserves are fallible.
+  The trusted ETF decoder's internal collections use ordinary Rust allocation;
+  an allocation panic there is contained and reported as a projection incident.
+  Persistent encoder work-capacity rejection terminalizes the FIFO head with a
+  typed result error and advances the suffix; it does not spin or masquerade as
+  callback cancellation.
 
 The transient process may yield, receive messages, spawn processes, or run for
 many scheduler slots. Its pid, rather than the current slot, owns the result
@@ -73,13 +102,20 @@ by the captured environment.
 
 If the defining module is absent, non-embedded boot modes try normal module
 autoload before resolution. Embedded mode preserves its explicit-loading
-contract. A stale, foreign, or non-fun target returns an `undef` exit rather
-than leaving the native caller parked.
+contract. In the default runtime, a stale, foreign, or non-fun target returns
+an `undef` exit rather than leaving the native caller parked. Selected closes
+the receiver until its later target-lifecycle cut supplies the same shape.
 
 ## Threading and ownership
 
 An async caller waits on its own Tokio task. Sending the completed one-shot is
 non-blocking, so the scheduler thread never waits for native work.
+
+Cancellation before selected result consumption publishes no deferred
+MagicRef recovery association. Publication is intentionally sequential: if a
+later association fails, an earlier weak association may remain published, as
+with selected distribution. The exact source is still retired under
+containment, and no unique owner is leaked.
 
 TLS certificate verification is the deliberate exception at the native call
 site, not at the scheduler. Rustls exposes synchronous verifier traits, so a
@@ -145,7 +181,10 @@ The focused tests use real `.beam` fixtures compiled by the pinned OTP toolchain
 and real scheduler execution:
 
 - `native_callback_into_beam` covers MFA and closure values, exceptions,
-  unresolved targets, and captured environments.
+  captured environments, and default unresolved-target parity. The selected
+  result terminal and unresolved close branch currently have recursive source
+  evidence and feature-aligned compilation only. Executable selected proof
+  awaits the separate input and EntryPoint cut.
 - `custom_epmd_module_dispatch` covers `register_node/3` and `port_please/2`.
 - `erl_tracer_module` covers the tracer callback sequence.
 - `sni_fun_dynamic` proves certificate selection through a real TLS handshake.

@@ -163,13 +163,17 @@ pub use host_op::{
     SelectedOffVmCallRecipeSealFailure, SelectedOffVmCallSealFailure,
 };
 pub use native_callback::{
-    NativeApplyPending, NativeCallbackError, NativeCallbackHandle,
+    NativeApplyPending, NativeCallbackError, NativeCallbackHandle, NativeCallbackReceiveError,
+    NativeCallbackReceiver, NativeCallbackSender, NativeCallbackTryRecvError,
     clear_current_native_callback_handle, current_native_callback_handle,
     set_current_native_callback_handle,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub use native_callback::{SelectedNativeApplyFunSource, SelectedNativeApplyFunTarget};
+pub use native_callback::{
+    NativeCallbackProjectionError, SelectedNativeApplyFunSource, SelectedNativeApplyFunTarget,
+    SelectedNativeApplyOutcome, SelectedNativeApplyReply,
+};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use query::LargestProcessMemoryAggregation;
 pub use query::{
@@ -253,7 +257,7 @@ pub enum SelectedSubstrateReplyFailure<T> {
 /// becomes dead. Registering one of these routes lets the host consume an exit
 /// request, including untrappable `kill`, and publish its final process exit
 /// only after that cleanup has completed. Ordinary BEAM and native processes
-/// continue through [`HostOp::Exit`].
+/// continue through the scheduler's ordinary exit signal path.
 pub trait HostExitControl: Send + Sync {
     /// Deliver an exit request. Returns `false` when the control owner has
     /// already stopped, in which case the substrate falls back to the ordinary

@@ -11,11 +11,15 @@
 //! `erlc`, evaluated on a REAL `Scheduler` through the REAL `HostOp` drain +
 //! transient-applier machinery. Nothing about the primitive is stubbed.
 //!
-//! Differential vs OTP: the outcome mirrors `catch module:function(args)` --
+//! Differential vs OTP: loaded, resolvable outcomes mirror
+//! `catch module:function(args)`:
 //!   - `native_cb_probe:add(7, 35)`  == `42`               (value verbatim)
 //!   - `native_cb_probe:tag(9)`      == `{ok, 9}`          (compound term)
 //!   - `catch native_cb_probe:boom()` == `{'EXIT', byebye}` (a raise, OTP catch)
-//!   - an unresolvable target        == `{'EXIT', {undef, [{M, F, Args, []}]}}`
+//!
+//! The default runtime also returns the OTP `undef` shape for an unresolved
+//! target. Selected unresolved-target parity remains a later lifecycle cut and
+//! currently closes the result receiver.
 //!
 //! Skips when the pinned `erlc` is absent (the differential fixtures cannot be
 //! generated), matching the repo's other erlc-gated tests.
@@ -93,14 +97,18 @@ fn atom(name: &str) -> Atom {
 }
 
 /// Pump the scheduler until the native-callback one-shot `rx` yields a value.
-fn pump_until(sched: &mut Scheduler, mut rx: tokio::sync::oneshot::Receiver<EtfTerm>) -> EtfTerm {
+fn pump_until(sched: &mut Scheduler, mut rx: dreamvm_sched::NativeCallbackReceiver) -> EtfTerm {
     for _ in 0..10_000 {
         let _ = sched.run_one();
         match rx.try_recv() {
             Ok(result) => return result,
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => continue,
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+            Err(dreamvm_sched::NativeCallbackTryRecvError::Empty) => continue,
+            Err(dreamvm_sched::NativeCallbackTryRecvError::Closed) => {
                 panic!("native callback result channel closed with no value")
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Err(dreamvm_sched::NativeCallbackTryRecvError::Projection(error)) => {
+                panic!("native callback result projection failed: {error}")
             }
         }
     }
@@ -205,6 +213,7 @@ fn native_callback_delivers_exit_shape_on_a_raise() {
 }
 
 #[test]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn native_callback_unresolvable_target_yields_exit_undef() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skip: pinned erlc not installed");
@@ -238,6 +247,36 @@ fn native_callback_unresolvable_target_yields_exit_undef() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_unresolvable_target_closes_until_lifecycle_parity_lands() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skip: pinned erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("selected-undef");
+    let mut sched = scheduler_with_probe(&dir, &erlc);
+    let mut receiver = sched
+        .native_callback_handle()
+        .request(atom("native_cb_probe"), atom("missing_export"), Vec::new())
+        .expect("the selected unresolved request enters the scheduler");
+    for _ in 0..10_000 {
+        let _ = sched.run_one();
+        match receiver.try_recv() {
+            Err(dreamvm_sched::NativeCallbackTryRecvError::Empty) => continue,
+            Err(dreamvm_sched::NativeCallbackTryRecvError::Closed) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(dreamvm_sched::NativeCallbackTryRecvError::Projection(error)) => {
+                panic!("an unresolved target must not project a result: {error}")
+            }
+            Ok(result) => panic!("selected unresolved parity is not implemented: {result:?}"),
+        }
+    }
+    panic!("selected unresolved target did not close within the slot budget");
 }
 
 // ---------------------------------------------------------------------------

@@ -59,7 +59,10 @@ pub use io::SchedulerIo;
 // The native callback handle is implemented in `dreamvm-node-substrate` so
 // lower-layer consumers can use it without depending on the scheduler crate.
 // Re-export it here as part of the scheduler's public surface.
-pub use dreamvm_node_substrate::{NativeCallbackError, NativeCallbackHandle};
+pub use dreamvm_node_substrate::{
+    NativeCallbackError, NativeCallbackHandle, NativeCallbackReceiveError, NativeCallbackReceiver,
+    NativeCallbackTryRecvError,
+};
 pub use routing::{Channel, CrossSchedSignal, Receiver, Sender, StagedToken};
 pub use scheduler_set::{SchedulerSet, home_index};
 pub use task::Task;
@@ -1334,6 +1337,49 @@ impl Drop for Scheduler {
                     shutdown.retire_selected_ingress();
                 }));
                 retain_first_panic(retired, &mut first_panic);
+                let pending_senders = std::mem::take(
+                    &mut *self
+                        .io
+                        .native_apply_pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                for sender in pending_senders.into_values() {
+                    let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop(sender);
+                    }));
+                    retain_first_panic(retired, &mut first_panic);
+                }
+                if let Some(pending) = self.io.pending_selected_native_apply_fun.take() {
+                    let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop(pending);
+                    }));
+                    retain_first_panic(retired, &mut first_panic);
+                }
+                self.io.pending_selected_native_apply_result_head = None;
+                self.io.pending_selected_native_apply_result_tail = None;
+                for route in std::mem::take(&mut self.io.apply_result_routes).into_values() {
+                    let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop(route);
+                    }));
+                    retain_first_panic(retired, &mut first_panic);
+                }
+                let module_load_intents = std::mem::take(&mut self.io.module_load_intents);
+                self.io.spawn_module_load_intents.clear();
+                for (intent_id, intent) in module_load_intents {
+                    let discarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.env
+                            .autoload
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .discard_intent(intent_id);
+                    }));
+                    retain_first_panic(discarded, &mut first_panic);
+                    let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop(intent);
+                    }));
+                    retain_first_panic(retired, &mut first_panic);
+                }
             }
             let recovery = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 shutdown
@@ -2875,7 +2921,16 @@ impl Scheduler {
     ///
     /// The public view of the Store's run-lane membership.
     pub fn has_runnable_work(&self) -> bool {
-        self.kernel.has_runnable_resident() || self.has_runnable_on_load_terminal_effect()
+        let runnable =
+            self.kernel.has_runnable_resident() || self.has_runnable_on_load_terminal_effect();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            runnable
+                || self.io.pending_selected_native_apply_result_head.is_some()
+                || self.io.pending_selected_native_apply_fun.is_some()
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        runnable
     }
 
     /// Whether this scheduler is currently online per `schedulers_online`.
@@ -7181,6 +7236,87 @@ mod tests {
                 .is_closed(),
             "retained shutdown work fails closed instead of losing its route"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn scheduler_drop_discards_only_its_shared_autoload_intents() {
+        let mut first = make_scheduler_with_atom_table(AtomTable::default());
+        let mut second = first.new_sibling(SchedulerId(2));
+        let environment = first.arc_environment();
+        let module = AtomIndex::pack(
+            erly_symbols::Atom::from_utf8(b"native_apply_shutdown_autoload")
+                .expect("test module atom"),
+            0,
+            0,
+        );
+        let first_intent = crate::autoload::ModuleLoadIntentId::new(first.id, 41);
+        let second_intent = crate::autoload::ModuleLoadIntentId::new(second.id, 42);
+        let first_wake = first.runtime_helper_pid.clone();
+        let second_wake = second.runtime_helper_pid.clone();
+        let flight = {
+            let mut coordinator = environment
+                .autoload
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let crate::autoload::BeginFlight::Leader(flight) =
+                coordinator.begin_intent(&module, first_intent, &first_wake)
+            else {
+                panic!("the first scheduler owns the test flight")
+            };
+            assert!(matches!(
+                coordinator.begin_intent(&module, second_intent, &second_wake),
+                crate::autoload::BeginFlight::Waiting
+            ));
+            flight
+        };
+
+        for (scheduler, intent, pid) in [
+            (&mut first, first_intent, first_wake),
+            (&mut second, second_intent, second_wake.clone()),
+        ] {
+            let key = pid
+                .local_parts(scheduler.vm_identity_domain())
+                .expect("the helper belongs to the shared VM");
+            assert!(
+                scheduler
+                    .io
+                    .module_load_intents
+                    .insert(
+                        intent,
+                        crate::io::PendingModuleLoadOperation::SpawnIntent {
+                            pid,
+                            module: module.clone(),
+                            completion: None,
+                        },
+                    )
+                    .is_none()
+            );
+            assert!(
+                scheduler
+                    .io
+                    .spawn_module_load_intents
+                    .insert(key, intent)
+                    .is_none()
+            );
+        }
+
+        drop(first);
+
+        let mut coordinator = environment
+            .autoload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let wakes =
+            coordinator.complete(&module, flight, crate::autoload::AutoloadCompletion::Loaded);
+        assert_eq!(wakes.intent_owners, vec![second_wake]);
+        assert!(coordinator.take_intent_completion(first_intent).is_none());
+        assert!(matches!(
+            coordinator.take_intent_completion(second_intent),
+            Some(crate::autoload::AutoloadCompletion::Loaded)
+        ));
+        drop(coordinator);
+        drop(second);
     }
 
     #[test]

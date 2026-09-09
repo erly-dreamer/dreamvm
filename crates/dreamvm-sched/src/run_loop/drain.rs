@@ -9,6 +9,8 @@ use dreamvm_error::{
     ResumeContext, ResumeContextTerminal, ResumeDestination, ResumeDisposition, ResumeFailure,
     ResumeRecipe, TrapCompletion,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_etf::{SelectedOwnedEtfEncodeProgress, SelectedOwnedEtfEncodeSession};
 use dreamvm_fiber::{Desire, Resume, TimerDeadline};
 use dreamvm_interp::{
     InterpError, LatencyPolicy, ProcessImpl, SchedulingPolicy, process_code_lookup_reductions,
@@ -92,6 +94,15 @@ enum SelectedDeviceApplySettlement {
     Settled,
     Retry,
 }
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedNativeApplySettlement {
+    Settled,
+    Pending,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+const SELECTED_NATIVE_APPLY_ETF_WORK_BUDGET: usize = 64;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 fn retire_selected_device_apply_value<T>(value: T) -> bool {
@@ -3978,8 +3989,19 @@ impl Scheduler {
                         None => break,
                     }
                 }
+                if self.io.pending_selected_native_apply_result_head.is_some() {
+                    let _ = self.drive_one_pending_selected_native_apply_result();
+                    if self.io.pending_selected_native_apply_result_head.is_some() {
+                        self.arm_selected_native_continuation_retry();
+                        break;
+                    }
+                    progressed = true;
+                }
                 if self.io.pending_selected_native_apply_fun.is_some() {
                     self.drive_pending_selected_native_apply_fun();
+                    if self.io.pending_selected_native_apply_fun.is_some() {
+                        self.arm_selected_native_continuation_retry();
+                    }
                     break;
                 }
                 if self.kernel.selected_off_vm_eval_pending() {
@@ -4002,6 +4024,7 @@ impl Scheduler {
                     progressed = true;
                 }
                 if self.io.pending_selected_native_apply_fun.is_some() {
+                    self.arm_selected_native_continuation_retry();
                     break;
                 }
                 if self.kernel.selected_host_op_cutoff_active() {
@@ -4015,6 +4038,7 @@ impl Scheduler {
                     progressed = true;
                 }
                 if self.io.pending_selected_native_apply_fun.is_some() {
+                    self.arm_selected_native_continuation_retry();
                     break;
                 }
                 if self.kernel.selected_host_op_cutoff_active() || !progressed {
@@ -5988,7 +6012,12 @@ impl Scheduler {
             module,
             function,
             args,
-            crate::io::ApplyResultRoute::Native { reply },
+            crate::io::ApplyResultRoute::Native {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                reply,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                pending: crate::io::SelectedNativeApplyResult::awaiting(reply),
+            },
         );
     }
 
@@ -6142,7 +6171,9 @@ impl Scheduler {
         self.io.pending_selected_native_apply_fun =
             Some(crate::io::PendingSelectedNativeApplyFun {
                 state: crate::io::PendingSelectedNativeApplyFunState::Source(source),
-                route: crate::io::ApplyResultRoute::Native { reply },
+                route: crate::io::ApplyResultRoute::Native {
+                    pending: crate::io::SelectedNativeApplyResult::awaiting(reply),
+                },
             });
     }
 
@@ -6874,6 +6905,23 @@ impl Scheduler {
                 };
                 self.settle_or_retain_selected_device_apply_route(key, route);
             }
+            crate::io::ApplyResultRoute::Native { mut pending } if pending.is_awaiting() => {
+                pending.state = Some(crate::io::SelectedNativeApplyResultState::Encoding {
+                    kind: crate::io::SelectedNativeApplyResultKind::Return,
+                    session: SelectedOwnedEtfEncodeSession::new(result),
+                });
+                self.enqueue_selected_native_apply_result(key, pending, true);
+            }
+            crate::io::ApplyResultRoute::Native { pending } => {
+                retire_selected_device_apply_value(result);
+                assert!(
+                    self.io
+                        .apply_result_routes
+                        .insert(key, crate::io::ApplyResultRoute::Native { pending })
+                        .is_none(),
+                    "a duplicate native return restores its linked encoding route"
+                );
+            }
             crate::io::ApplyResultRoute::EvalAlias { alias } => {
                 self.complete_selected_eval_alias(
                     alias,
@@ -6923,9 +6971,9 @@ impl Scheduler {
             }
             SelectedDeviceApplySettlement::Retry => {
                 assert!(self.io.apply_result_routes.insert(key, route).is_none());
-                self.schedule_timer_wake(crate::process_kernel::selected_owner_exit_retry_delay_ms(
-                    1,
-                ));
+                self.schedule_timer_wake(
+                    crate::process_kernel::selected_owner_exit_retry_delay_ms(1),
+                );
                 Some(SelectedDeviceApplySettlement::Retry)
             }
         }
@@ -6989,15 +7037,246 @@ impl Scheduler {
             );
         } else {
             assert!(
-                self.io.pending_selected_device_apply_head.replace(key).is_none(),
+                self.io
+                    .pending_selected_device_apply_head
+                    .replace(key)
+                    .is_none(),
                 "an empty Device retry FIFO has no head"
             );
         }
         self.io.pending_selected_device_apply_tail = Some(key);
         if schedule_wake {
-            self.schedule_timer_wake(crate::process_kernel::selected_owner_exit_retry_delay_ms(
-                1,
-            ));
+            self.schedule_timer_wake(crate::process_kernel::selected_owner_exit_retry_delay_ms(1));
+        }
+    }
+
+    /// Append one ready native result to the scheduler-local continuation FIFO.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn enqueue_selected_native_apply_result(
+        &mut self,
+        key: (u32, u32),
+        pending: crate::io::SelectedNativeApplyResult,
+        schedule_wake: bool,
+    ) {
+        assert!(
+            pending.pending_next.is_none(),
+            "a native result continuation links into its FIFO exactly once"
+        );
+        if let Some(tail) = self.io.pending_selected_native_apply_result_tail {
+            let tail_route = self
+                .io
+                .apply_result_routes
+                .get_mut(&tail)
+                .expect("the native result FIFO tail remains installed");
+            let crate::io::ApplyResultRoute::Native { pending } = tail_route else {
+                unreachable!("the native result FIFO contains only Native routes")
+            };
+            assert!(
+                pending.pending_next.replace(key).is_none(),
+                "the native result FIFO tail has no successor before append"
+            );
+        } else {
+            assert!(
+                self.io
+                    .pending_selected_native_apply_result_head
+                    .replace(key)
+                    .is_none(),
+                "an empty native result FIFO has no head"
+            );
+        }
+        self.io.pending_selected_native_apply_result_tail = Some(key);
+        assert!(
+            self.io
+                .apply_result_routes
+                .insert(key, crate::io::ApplyResultRoute::Native { pending })
+                .is_none(),
+            "one transient applier has one result route"
+        );
+        if schedule_wake {
+            self.arm_selected_native_continuation_retry();
+        }
+    }
+
+    /// Advance one bounded selected native-result stage at the FIFO head.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn drive_one_pending_selected_native_apply_result(
+        &mut self,
+    ) -> Option<SelectedNativeApplySettlement> {
+        use crate::io::SelectedNativeApplyResultState;
+
+        let key = self.io.pending_selected_native_apply_result_head?;
+        let route = self
+            .io
+            .apply_result_routes
+            .remove(&key)
+            .expect("one native result route remains installed until terminal");
+        let crate::io::ApplyResultRoute::Native { mut pending } = route else {
+            unreachable!("the native result FIFO contains only Native routes")
+        };
+        let next = pending.pending_next;
+        let receiver_closed = pending
+            .reply
+            .as_ref()
+            .is_none_or(dreamvm_node_substrate::NativeCallbackSender::is_closed);
+        let settlement = if receiver_closed {
+            SelectedNativeApplySettlement::Settled
+        } else {
+            let state = pending
+                .state
+                .take()
+                .expect("one native result continuation owns one state");
+            match state {
+                SelectedNativeApplyResultState::Awaiting => {
+                    unreachable!("an awaiting native result is not in the result FIFO")
+                }
+                SelectedNativeApplyResultState::Encoding { kind, session } => {
+                    #[cfg(test)]
+                    let force_capacity_failure =
+                        core::mem::take(&mut self.io.selected_native_apply_capacity_fault);
+                    #[cfg(not(test))]
+                    let force_capacity_failure = false;
+                    if force_capacity_failure {
+                        let mut session = session;
+                        let error = session
+                            .reserve_work_capacity(usize::MAX)
+                            .expect_err("an impossible exact reserve must reject");
+                        Self::settle_selected_native_apply_encoding_failure(
+                            &mut pending,
+                            session.into_source(),
+                            dreamvm_node_substrate::NativeCallbackProjectionError::EncodingCapacity(
+                                error,
+                            ),
+                        );
+                        SelectedNativeApplySettlement::Settled
+                    } else {
+                        match session.resume(SELECTED_NATIVE_APPLY_ETF_WORK_BUDGET) {
+                            SelectedOwnedEtfEncodeProgress::Pending {
+                                session,
+                                work_charged,
+                            } => {
+                                debug_assert!(
+                                    work_charged <= SELECTED_NATIVE_APPLY_ETF_WORK_BUDGET
+                                );
+                                pending.state = Some(SelectedNativeApplyResultState::Encoding {
+                                    kind,
+                                    session,
+                                });
+                                SelectedNativeApplySettlement::Pending
+                            }
+                            SelectedOwnedEtfEncodeProgress::NeedCapacity {
+                                mut session,
+                                work_charged,
+                                required,
+                            } => {
+                                debug_assert!(
+                                    work_charged <= SELECTED_NATIVE_APPLY_ETF_WORK_BUDGET
+                                );
+                                match session.reserve_work_capacity(required) {
+                                    Ok(()) => {
+                                        pending.state =
+                                            Some(SelectedNativeApplyResultState::Encoding {
+                                                kind,
+                                                session,
+                                            });
+                                        SelectedNativeApplySettlement::Pending
+                                    }
+                                    Err(error) => {
+                                        Self::settle_selected_native_apply_encoding_failure(
+                                        &mut pending,
+                                        session.into_source(),
+                                        dreamvm_node_substrate::NativeCallbackProjectionError::EncodingCapacity(error),
+                                    );
+                                        SelectedNativeApplySettlement::Settled
+                                    }
+                                }
+                            }
+                            SelectedOwnedEtfEncodeProgress::Ready {
+                                encoded,
+                                work_charged,
+                            } => {
+                                debug_assert!(
+                                    work_charged <= SELECTED_NATIVE_APPLY_ETF_WORK_BUDGET
+                                );
+                                let reply = pending
+                                    .reply
+                                    .take()
+                                    .expect("one native result owns its reply until publication");
+                                let result = dreamvm_node_substrate::SelectedNativeApplyReply::new(
+                                    kind.public(),
+                                    encoded,
+                                );
+                                if let Err(result) = reply.send_selected(result) {
+                                    drop(result);
+                                }
+                                SelectedNativeApplySettlement::Settled
+                            }
+                            SelectedOwnedEtfEncodeProgress::Failed {
+                                source,
+                                error,
+                                work_charged,
+                            } => {
+                                debug_assert!(
+                                    work_charged <= SELECTED_NATIVE_APPLY_ETF_WORK_BUDGET
+                                );
+                                Self::settle_selected_native_apply_encoding_failure(
+                                    &mut pending,
+                                    source,
+                                    dreamvm_node_substrate::NativeCallbackProjectionError::Encoding(
+                                        error,
+                                    ),
+                                );
+                                SelectedNativeApplySettlement::Settled
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        match settlement {
+            SelectedNativeApplySettlement::Settled => {
+                self.io.pending_selected_native_apply_result_head = next;
+                if next.is_none() {
+                    self.io.pending_selected_native_apply_result_tail = None;
+                }
+                drop(pending);
+            }
+            SelectedNativeApplySettlement::Pending => {
+                assert!(
+                    self.io
+                        .apply_result_routes
+                        .insert(key, crate::io::ApplyResultRoute::Native { pending })
+                        .is_none(),
+                    "one pending native result retains one route key"
+                );
+                self.arm_selected_native_continuation_retry();
+            }
+        }
+        Some(settlement)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_selected_native_apply_encoding_failure(
+        pending: &mut crate::io::SelectedNativeApplyResult,
+        source: OwnedTerm,
+        error: dreamvm_node_substrate::NativeCallbackProjectionError,
+    ) {
+        tracing::error!(
+            target: "dreamvm_sched::native_callback",
+            %error,
+            "selected native callback result cannot be encoded"
+        );
+        if retire_selected_device_apply_value(source) {
+            tracing::error!(
+                target: "dreamvm_sched::native_callback",
+                "selected native callback source retirement panicked after the earlier encoding failure"
+            );
+        }
+        let reply = pending
+            .reply
+            .take()
+            .expect("one native encoding failure owns its reply until terminal");
+        if let Err(rejected) = reply.send_selected_failure(error) {
+            drop(rejected);
         }
     }
 
@@ -7038,8 +7317,8 @@ impl Scheduler {
                                 | dreamvm_nif::SelectedEncodeRejection::Plan(
                                     RegionSetTermBuildRejection::Allocation
                                 )
-                            )
-                        });
+                        )
+                    });
                 let retirement_incident = retire_selected_device_apply_value(roles);
                 let encoder_incident = incident.is_some();
                 if let Some(incident) = incident {
@@ -7209,10 +7488,14 @@ impl Scheduler {
                 // route retires its applier and retained payload without trying
                 // the selected runtime's forbidden Term mailbox surface.
             }
-            crate::io::ApplyResultRoute::Native { reply } => {
-                // Dropping the one-shot sender makes NativeCallbackHandle map
-                // the closed receiver to NativeCallbackError::Cancelled.
-                drop(reply);
+            crate::io::ApplyResultRoute::Native { pending } => {
+                // Unresolved target parity remains a later input/lifecycle cut.
+                // Consuming the awaiting holder closes the receiver today.
+                assert!(
+                    pending.is_awaiting(),
+                    "generic native route failure is restricted to an unlinked awaiting owner"
+                );
+                drop(pending);
             }
             crate::io::ApplyResultRoute::FiberResolver(payload) => {
                 self.fail_selected_fiber_resolver(*payload);
@@ -7793,6 +8076,24 @@ impl Scheduler {
                     pending_next: None,
                 };
                 self.settle_or_retain_selected_device_apply_route(key, route);
+            }
+            crate::io::ApplyResultRoute::Native { mut pending } if pending.is_awaiting() => {
+                retire_selected_device_apply_value((class, reason, stacktrace));
+                pending.state = Some(crate::io::SelectedNativeApplyResultState::Encoding {
+                    kind: crate::io::SelectedNativeApplyResultKind::CaughtExit,
+                    session: SelectedOwnedEtfEncodeSession::new(caught_reason),
+                });
+                self.enqueue_selected_native_apply_result(key, pending, true);
+            }
+            crate::io::ApplyResultRoute::Native { pending } => {
+                retire_selected_device_apply_value((class, reason, stacktrace, caught_reason));
+                assert!(
+                    self.io
+                        .apply_result_routes
+                        .insert(key, crate::io::ApplyResultRoute::Native { pending })
+                        .is_none(),
+                    "a duplicate native exception restores its linked encoding route"
+                );
             }
             crate::io::ApplyResultRoute::EvalAlias { alias } => {
                 drop(caught_reason);
@@ -16941,6 +17242,28 @@ mod selected_apply_route_fail_close_tests {
         );
     }
 
+    fn native_reply(
+        scheduler: &mut Scheduler,
+    ) -> (
+        dreamvm_node_substrate::NativeCallbackSender,
+        dreamvm_node_substrate::NativeCallbackReceiver,
+    ) {
+        let receiver = scheduler
+            .native_callback_handle()
+            .request(Atom::known("unused"), Atom::known("unused"), Vec::new())
+            .expect("the fixture deposits one native reply");
+        let sender = scheduler
+            .io
+            .native_apply_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .next()
+            .expect("one fixture reply remains pending")
+            .1;
+        (sender, receiver)
+    }
+
     fn assert_device_apply_message(message: &Term, token: u64, result_atom: &str, raised: bool) {
         let ReprView::Tuple(fields) = message.view() else {
             panic!("device apply-result publication must be one tuple")
@@ -17101,7 +17424,10 @@ mod selected_apply_route_fail_close_tests {
             panic!("the refused first result remains the exact FIFO head")
         };
         assert_eq!(
-            first_pending.result().as_portable_atom().map(|atom| atom.as_str()),
+            first_pending
+                .result()
+                .as_portable_atom()
+                .map(|atom| atom.as_str()),
             Some("first_retained")
         );
 
@@ -17171,7 +17497,10 @@ mod selected_apply_route_fail_close_tests {
         };
         assert_eq!(*link, second_key);
         assert_eq!(
-            first_pending.result().as_portable_atom().map(|atom| atom.as_str()),
+            first_pending
+                .result()
+                .as_portable_atom()
+                .map(|atom| atom.as_str()),
             Some("first_retained")
         );
         assert_eq!(
@@ -17207,9 +17536,11 @@ mod selected_apply_route_fail_close_tests {
                 .map(|pending| &pending.state),
             Some(crate::io::PendingSelectedNativeApplyFunState::Build { .. })
         ));
-        assert!(scheduler
-            .drive_one_pending_selected_device_apply_result()
-            .is_none());
+        assert!(
+            scheduler
+                .drive_one_pending_selected_device_apply_result()
+                .is_none()
+        );
         assert!(!scheduler.io.apply_result_routes.contains_key(&first_key));
         assert!(!scheduler.io.apply_result_routes.contains_key(&second_key));
         let messages = scheduler
@@ -17320,9 +17651,11 @@ mod selected_apply_route_fail_close_tests {
         assert!(!scheduler.io.apply_result_routes.contains_key(&key));
         assert_eq!(scheduler.io.pending_selected_device_apply_head, None);
         assert_eq!(scheduler.io.pending_selected_device_apply_tail, None);
-        assert!(scheduler
-            .drive_one_pending_selected_device_apply_result()
-            .is_none());
+        assert!(
+            scheduler
+                .drive_one_pending_selected_device_apply_result()
+                .is_none()
+        );
         let messages = scheduler
             .test_with_resident(&device, |process| process.inbox.peek_all())
             .expect("the file device remains resident");
@@ -17387,15 +17720,27 @@ mod selected_apply_route_fail_close_tests {
     }
 
     #[test]
-    fn native_route_closes_once_for_selected_return_and_exception() {
+    fn native_route_encodes_selected_return_and_caught_exception_once() {
         for exceptional in [false, true] {
             let mut scheduler = scheduler();
             let transient = scheduler.test_admit_resident(SpawnOpts::default());
-            let (reply, mut receiver) = tokio::sync::oneshot::channel();
+            let mut receiver = scheduler
+                .native_callback_handle()
+                .request(Atom::known("unused"), Atom::known("unused"), Vec::new())
+                .expect("the fixture deposits one native reply");
+            let reply = scheduler
+                .io
+                .native_apply_pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&0)
+                .expect("the fixture owns the first native reply token");
             register_route(
                 &mut scheduler,
                 &transient,
-                crate::io::ApplyResultRoute::Native { reply },
+                crate::io::ApplyResultRoute::Native {
+                    pending: crate::io::SelectedNativeApplyResult::awaiting(reply),
+                },
             );
 
             if exceptional {
@@ -17410,10 +17755,28 @@ mod selected_apply_route_fail_close_tests {
                 scheduler.route_transient_apply_result(&transient, OwnedTerm::portable_nil());
             }
 
-            assert!(matches!(
-                receiver.try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-            ));
+            for _ in 0..8 {
+                if scheduler
+                    .drive_one_pending_selected_native_apply_result()
+                    .is_none()
+                {
+                    break;
+                }
+            }
+            let result = receiver
+                .try_recv()
+                .expect("the selected result publishes once");
+            if exceptional {
+                assert_eq!(
+                    result,
+                    erly_etf::Term::Tuple(vec![
+                        erly_etf::Term::Atom(Atom::known("EXIT")),
+                        erly_etf::Term::Nil,
+                    ])
+                );
+            } else {
+                assert_eq!(result, erly_etf::Term::Nil);
+            }
             assert!(!scheduler.route_transient_apply_exception(
                 &transient,
                 ExceptionClass::Error,
@@ -17422,6 +17785,195 @@ mod selected_apply_route_fail_close_tests {
                 OwnedTerm::portable_nil(),
             ));
         }
+    }
+
+    #[test]
+    fn duplicate_and_awaiting_failure_preserve_the_native_fifo_suffix() {
+        let mut scheduler = scheduler();
+        let first = scheduler.test_admit_resident(SpawnOpts::default());
+        let second = scheduler.test_admit_resident(SpawnOpts::default());
+        let failed = scheduler.test_admit_resident(SpawnOpts::default());
+        let first_key = scheduler
+            .apply_result_route_key(&first)
+            .expect("the first transient belongs to this scheduler");
+        let second_key = scheduler
+            .apply_result_route_key(&second)
+            .expect("the second transient belongs to this scheduler");
+        let failed_key = scheduler
+            .apply_result_route_key(&failed)
+            .expect("the failed transient belongs to this scheduler");
+        let (first_reply, mut first_receiver) = native_reply(&mut scheduler);
+        let (second_reply, mut second_receiver) = native_reply(&mut scheduler);
+        let (failed_reply, mut failed_receiver) = native_reply(&mut scheduler);
+        register_route(
+            &mut scheduler,
+            &first,
+            crate::io::ApplyResultRoute::Native {
+                pending: crate::io::SelectedNativeApplyResult::awaiting(first_reply),
+            },
+        );
+        register_route(
+            &mut scheduler,
+            &second,
+            crate::io::ApplyResultRoute::Native {
+                pending: crate::io::SelectedNativeApplyResult::awaiting(second_reply),
+            },
+        );
+        register_route(
+            &mut scheduler,
+            &failed,
+            crate::io::ApplyResultRoute::Native {
+                pending: crate::io::SelectedNativeApplyResult::awaiting(failed_reply),
+            },
+        );
+
+        scheduler.route_transient_apply_result(
+            &first,
+            OwnedTerm::portable_atom(Atom::known("first_result")),
+        );
+        scheduler.route_transient_apply_result(
+            &second,
+            OwnedTerm::portable_atom(Atom::known("second_result")),
+        );
+        scheduler.route_transient_apply_result(
+            &first,
+            OwnedTerm::portable_atom(Atom::known("duplicate_return")),
+        );
+        assert!(scheduler.route_transient_apply_exception(
+            &second,
+            ExceptionClass::Error,
+            OwnedTerm::portable_nil(),
+            OwnedTerm::portable_nil(),
+            OwnedTerm::portable_atom(Atom::known("duplicate_exception")),
+        ));
+        let failed_route = scheduler
+            .io
+            .apply_result_routes
+            .remove(&failed_key)
+            .expect("the unlinked awaiting failure route remains installed");
+        scheduler.fail_selected_apply_result_route(failed_route);
+
+        assert_eq!(
+            scheduler.io.pending_selected_native_apply_result_head,
+            Some(first_key)
+        );
+        assert_eq!(
+            scheduler.io.pending_selected_native_apply_result_tail,
+            Some(second_key)
+        );
+        let Some(crate::io::ApplyResultRoute::Native { pending }) =
+            scheduler.io.apply_result_routes.get(&first_key)
+        else {
+            panic!("the first encoding route remains installed")
+        };
+        assert_eq!(pending.pending_next, Some(second_key));
+        assert!(scheduler.io.apply_result_routes.contains_key(&second_key));
+        assert!(matches!(
+            failed_receiver.try_recv(),
+            Err(dreamvm_node_substrate::NativeCallbackTryRecvError::Closed)
+        ));
+
+        for _ in 0..16 {
+            if scheduler
+                .drive_one_pending_selected_native_apply_result()
+                .is_none()
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            first_receiver
+                .try_recv()
+                .expect("the first result publishes"),
+            erly_etf::Term::Atom(Atom::known("first_result"))
+        );
+        assert_eq!(
+            second_receiver
+                .try_recv()
+                .expect("the FIFO suffix publishes"),
+            erly_etf::Term::Atom(Atom::known("second_result"))
+        );
+        assert_eq!(scheduler.io.pending_selected_native_apply_result_head, None);
+        assert_eq!(scheduler.io.pending_selected_native_apply_result_tail, None);
+    }
+
+    #[test]
+    fn selected_native_capacity_failure_settles_head_and_drains_fifo_suffix() {
+        let mut scheduler = scheduler();
+        let first = scheduler.test_admit_resident(SpawnOpts::default());
+        let second = scheduler.test_admit_resident(SpawnOpts::default());
+        let first_key = scheduler
+            .apply_result_route_key(&first)
+            .expect("the first transient belongs to this scheduler");
+        let second_key = scheduler
+            .apply_result_route_key(&second)
+            .expect("the second transient belongs to this scheduler");
+        let (first_reply, mut first_receiver) = native_reply(&mut scheduler);
+        let (second_reply, mut second_receiver) = native_reply(&mut scheduler);
+        register_route(
+            &mut scheduler,
+            &first,
+            crate::io::ApplyResultRoute::Native {
+                pending: crate::io::SelectedNativeApplyResult::awaiting(first_reply),
+            },
+        );
+        register_route(
+            &mut scheduler,
+            &second,
+            crate::io::ApplyResultRoute::Native {
+                pending: crate::io::SelectedNativeApplyResult::awaiting(second_reply),
+            },
+        );
+        scheduler.route_transient_apply_result(
+            &first,
+            OwnedTerm::portable_atom(Atom::known("capacity_head")),
+        );
+        scheduler.route_transient_apply_result(
+            &second,
+            OwnedTerm::portable_atom(Atom::known("live_suffix")),
+        );
+
+        scheduler.io.selected_native_apply_capacity_fault = true;
+        assert!(matches!(
+            scheduler.drive_one_pending_selected_native_apply_result(),
+            Some(SelectedNativeApplySettlement::Settled)
+        ));
+        assert!(matches!(
+            first_receiver.try_recv(),
+            Err(
+                dreamvm_node_substrate::NativeCallbackTryRecvError::Projection(
+                    dreamvm_node_substrate::NativeCallbackProjectionError::EncodingCapacity(
+                        dreamvm_term::OwnedTermVisitCursorCapacityRejection::Storage
+                    )
+                )
+            )
+        ));
+        assert_eq!(
+            scheduler.io.pending_selected_native_apply_result_head,
+            Some(second_key)
+        );
+        assert_eq!(
+            scheduler.io.pending_selected_native_apply_result_tail,
+            Some(second_key)
+        );
+        assert!(!scheduler.io.apply_result_routes.contains_key(&first_key));
+
+        for _ in 0..4 {
+            if scheduler
+                .drive_one_pending_selected_native_apply_result()
+                .is_none()
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            second_receiver
+                .try_recv()
+                .expect("the suffix remains live after terminal head capacity failure"),
+            erly_etf::Term::Atom(Atom::known("live_suffix"))
+        );
+        assert_eq!(scheduler.io.pending_selected_native_apply_result_head, None);
+        assert_eq!(scheduler.io.pending_selected_native_apply_result_tail, None);
     }
 
     #[test]

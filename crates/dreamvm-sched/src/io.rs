@@ -629,10 +629,21 @@ pub struct SchedulerIo {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) pending_selected_device_apply_tail: Option<(u32, u32)>,
 
+    /// Head of the selected native-callback result continuation FIFO.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) pending_selected_native_apply_result_head: Option<(u32, u32)>,
+
+    /// Tail of the selected native-callback result continuation FIFO.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) pending_selected_native_apply_result_tail: Option<(u32, u32)>,
+
+    /// One-shot impossible host reserve used by selected Native-result tests.
+    #[cfg(all(feature = "term-heap-kernel-migration", test))]
+    pub(crate) selected_native_apply_capacity_fault: bool,
+
     /// One-shot publication refusal used by the selected Device tests.
     #[cfg(all(feature = "term-heap-kernel-migration", test))]
-    pub(crate) selected_device_apply_publication_fault:
-        Option<SelectedDeviceApplyPublicationFault>,
+    pub(crate) selected_device_apply_publication_fault: Option<SelectedDeviceApplyPublicationFault>,
 
     /// One-shot senders a native caller deposited while awaiting a
     /// `HostOp::ApplyMfaNative`, keyed on the request `token`.
@@ -705,7 +716,11 @@ pub enum ApplyResultRoute {
     /// the scheduler thread.
     Native {
         /// The one-shot sender the native caller awaits.
-        reply: tokio::sync::oneshot::Sender<erly_etf::Term>,
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        reply: dreamvm_node_substrate::NativeCallbackSender,
+        /// Bounded selected result state and exact reply ownership.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        pending: SelectedNativeApplyResult,
     },
     /// Fiber `global` / `via` destination resolution. The transient applier
     /// runs the registry's `whereis_name/1`; this payload retains the original
@@ -740,6 +755,69 @@ pub enum ApplyResultRoute {
         /// by (`{Ref, Outcome}`'s `Ref`, and the `eval_runners` key).
         alias: DreamRef,
     },
+}
+
+/// Catch shape retained while one selected native result is encoded.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SelectedNativeApplyResultKind {
+    Return,
+    CaughtExit,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedNativeApplyResultKind {
+    pub(crate) fn public(self) -> dreamvm_node_substrate::SelectedNativeApplyOutcome {
+        match self {
+            Self::Return => dreamvm_node_substrate::SelectedNativeApplyOutcome::Return,
+            Self::CaughtExit => dreamvm_node_substrate::SelectedNativeApplyOutcome::CaughtExit,
+        }
+    }
+}
+
+/// One exact bounded stage in a selected native callback result.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum SelectedNativeApplyResultState {
+    Awaiting,
+    Encoding {
+        kind: SelectedNativeApplyResultKind,
+        session: dreamvm_etf::SelectedOwnedEtfEncodeSession,
+    },
+}
+
+/// Contained owner for one selected native callback result continuation.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct SelectedNativeApplyResult {
+    pub(crate) reply: Option<dreamvm_node_substrate::NativeCallbackSender>,
+    pub(crate) state: Option<SelectedNativeApplyResultState>,
+    pub(crate) pending_next: Option<(u32, u32)>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedNativeApplyResult {
+    pub(crate) fn awaiting(reply: dreamvm_node_substrate::NativeCallbackSender) -> Self {
+        Self {
+            reply: Some(reply),
+            state: Some(SelectedNativeApplyResultState::Awaiting),
+            pending_next: None,
+        }
+    }
+
+    pub(crate) fn is_awaiting(&self) -> bool {
+        matches!(self.state, Some(SelectedNativeApplyResultState::Awaiting))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for SelectedNativeApplyResult {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take()
+            && let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(state)))
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
 }
 
 /// One selected file-device tokenizer result retained across publication retry.
@@ -963,6 +1041,12 @@ impl SchedulerIo {
             pending_selected_device_apply_head: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_selected_device_apply_tail: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_selected_native_apply_result_head: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_selected_native_apply_result_tail: None,
+            #[cfg(all(feature = "term-heap-kernel-migration", test))]
+            selected_native_apply_capacity_fault: false,
             #[cfg(all(feature = "term-heap-kernel-migration", test))]
             selected_device_apply_publication_fault: None,
             native_apply_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),

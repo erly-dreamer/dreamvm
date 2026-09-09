@@ -161,9 +161,13 @@ fn run_scenario(sched: &mut Scheduler) -> Vec<EtfTerm> {
         let _ = sched.run_one();
         match rx.try_recv() {
             Ok(result) => return into_list(&result),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => continue,
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+            Err(dreamvm_sched::NativeCallbackTryRecvError::Empty) => continue,
+            Err(dreamvm_sched::NativeCallbackTryRecvError::Closed) => {
                 panic!("scenario result channel closed with no value")
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Err(dreamvm_sched::NativeCallbackTryRecvError::Projection(error)) => {
+                panic!("scenario result projection failed: {error}")
             }
         }
     }

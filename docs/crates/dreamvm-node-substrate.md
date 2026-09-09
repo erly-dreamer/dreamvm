@@ -242,8 +242,10 @@ source or owned result exactly once.
 
 `NativeCallbackHandle` deposits a one-shot sender in a shared token registry,
 then queues an MFA or fun apply. The scheduler runs the callback as a real BEAM
-process and returns its ETF-encoded `catch` result. Callers await that result on
-their own task. A slot-scoped thread-local makes the correct VM's handle
+process and returns its ETF-encoded `catch` result. Request methods return the
+feature-independent `NativeCallbackReceiver`, which supports await,
+nonblocking, and blocking consumption while keeping selected result projection
+off the scheduler. A slot-scoped thread-local makes the correct VM's handle
 available to native BIF code and is cleared at the end of the slot.
 
 `EvalHandle` clones retain the VM's shared `VmIdentityDomain`. An embedded
