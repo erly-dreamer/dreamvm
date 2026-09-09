@@ -319,7 +319,8 @@ resume failures retain the raw `EtfTerm` vocabulary.
 
 Initialization failures from fallible `ServiceSpec::typed` and
 `ServiceSpec::typed_async` factories use `SpawnError::InitFailed { reason }`,
-retaining the `OwnedTerm` returned by the service constructor. Use
+retaining the exact initialization reason as an `OwnedTerm` after successful
+bounded construction. Use
 `typed_async` when construction needs to await I/O or other Tokio work. DREAM
 reserves the process identity and mailbox before polling the future, so other
 scheduler work keeps moving and messages sent to a registered service wait in
@@ -328,6 +329,15 @@ deadline, while `typed_async_with_init_timeout` and
 `hibernating_typed_async_with_init_timeout` set a finite one. Dropping the
 start future, stopping its supervisor, or shutting down the VM drops the
 initialization future and removes the provisional process.
+
+Initialization errors implement `Encode`. In the selected term-owner
+composition they must also be `Send + 'static`, because DREAM transfers the
+encoder unchanged and constructs its exact `OwnedTerm` only after the child is
+resident. If typed or raw reason construction or resident publication fails,
+DREAM completes that selected publication failure with the portable
+`system_limit` terminal. A panic in `trap_exit` is materialized before the
+child is named or published; its own bounded construction uses the same
+`system_limit` fallback.
 
 ## Links, monitors, and supervisors
 

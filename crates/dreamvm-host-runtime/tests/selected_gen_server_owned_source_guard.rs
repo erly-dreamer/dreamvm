@@ -474,6 +474,233 @@ fn selected_native_exit_and_shutdown_ingress_keep_one_move_only_source() {
 }
 
 #[test]
+fn selected_initialization_reasons_cross_only_owned_authority_boundaries() {
+    let host_op = source("crates/dreamvm-node-substrate/src/host_op.rs");
+    let child = source("crates/dreamvm-sched/src/spawn_child.rs");
+    let host = source("crates/dreamvm-host-runtime/src/gen_server_host.rs");
+    let service = source("crates/dreamvm-host-runtime/src/service_spec.rs");
+    let typed = source("crates/dreamvm-host-runtime/src/typed_gen_server.rs");
+    let node = source("crates/dreamvm-host-runtime/src/node.rs");
+
+    let native_source = item_body(&host_op, "impl SelectedNativeExitSource");
+    let from_etf = item_body(native_source, "pub fn from_etf(");
+    assert!(from_etf.contains("SelectedHostSendSource::from_etf(reason, identity_domain)"));
+    assert!(from_etf.contains("SelectedNativeExitSourceKind::Semantic(source)"));
+
+    let carrier = item_body(&host, "pub(crate) enum SelectedHostedInitReason");
+    assert!(carrier.contains("Etf(EtfTerm)"));
+    assert!(carrier.contains("Native(SelectedNativeExitSource)"));
+    for forbidden in ["OwnedTerm", "OffHeapTerm", "Clone"] {
+        assert!(
+            !carrier.contains(forbidden),
+            "selected init carrier retained {forbidden}"
+        );
+    }
+    let carrier_impl = item_body(&host, "impl SelectedHostedInitReason");
+    let carrier_retire = item_body(carrier_impl, "fn retire(self)");
+    assert!(carrier_retire.contains("Self::Etf(reason) => drop(reason)"));
+    assert!(
+        carrier_retire
+            .contains("Self::Native(source) => crate::retire_selected_native_exit_source(source)")
+    );
+    assert!(!carrier_retire.contains("source.retire_with_incident()"));
+    let carrier_reason = item_body(
+        &host[host
+            .find("impl InitFailureReason for SelectedHostedInitReason")
+            .expect("selected carrier implementation")..],
+        "impl InitFailureReason for SelectedHostedInitReason",
+    );
+    assert!(carrier_reason.contains("Self::Etf(reason)"));
+    assert!(carrier_reason.contains("Self::Native(source) => source"));
+    assert!(
+        carrier_reason.contains("SelectedNativeExitSource::from_etf(&reason, identity_domain)")
+    );
+    assert!(carrier_reason.contains("SelectedNativeExitSource::system_limit()"));
+
+    let sealed = item_body(
+        &service[service
+            .find("#[cfg(feature = \"term-heap-kernel-migration\")]\n    impl<T, E> Sealed")
+            .expect("selected sealed service conversion")..],
+        "impl<T, E> Sealed<T> for Result<T, E>",
+    );
+    assert!(sealed.contains("E: dreamvm_nif::Encode + Send + 'static"));
+    let selected_conversion = item_body(
+        &service[service
+            .find("#[cfg(feature = \"term-heap-kernel-migration\")]\nimpl<T, E> IntoServiceInit")
+            .expect("selected service conversion")..],
+        "impl<T, E> IntoServiceInit<T> for Result<T, E>",
+    );
+    assert!(selected_conversion.contains("SelectedNativeExitSource::from_typed"));
+    for forbidden in ["OwnedTerm", "encode_owned", "from_raw", "OffHeapTerm"] {
+        assert!(
+            !selected_conversion.contains(forbidden),
+            "selected public init conversion regained {forbidden}"
+        );
+    }
+    let wrap = item_body(
+        &service[service
+            .rfind("#[cfg(feature = \"term-heap-kernel-migration\")]\nfn hosted_owned_init_reason(")
+            .expect("selected hosted init wrapper")..],
+        "fn hosted_owned_init_reason(",
+    );
+    assert!(wrap.contains("SelectedHostedInitReason::Native(reason)"));
+
+    let default_sealed = item_body(
+        &service[service
+            .find("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    impl<T, E> Sealed")
+            .expect("default sealed service conversion")..],
+        "impl<T, E> Sealed<T> for Result<T, E>",
+    );
+    assert!(default_sealed.contains("E: dreamvm_nif::Encode"));
+    assert!(!default_sealed.contains("Send + 'static"));
+    let default_conversion = item_body(
+        &service[service
+            .find(
+                "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\nimpl<T, E> IntoServiceInit",
+            )
+            .expect("default service conversion")..],
+        "impl<T, E> IntoServiceInit<T> for Result<T, E>",
+    );
+    assert!(default_conversion.contains("self.map_err(OwnedTerm::encode_owned)"));
+    assert!(!default_conversion.contains("SelectedNativeExitSource"));
+
+    let materialize = item_body(
+        &child,
+        "pub fn materialize_selected_child_admission_reason(",
+    );
+    for required in [
+        "SelectedHostSendSource::from_etf(reason, &identity_domain)",
+        "source.prepare()",
+        "reserved.with_initial_term_scope",
+        "prepare_guarded_owned_term_term_build",
+        "Rootset::with_capacity(0)",
+        "installer.build_owned()",
+    ] {
+        assert!(
+            materialize.contains(required),
+            "child materializer lost {required}"
+        );
+    }
+    for forbidden in ["HostOp", "send(", "seat_rust_process", "registered("] {
+        assert!(
+            !materialize.contains(forbidden),
+            "pre-seat materializer opened {forbidden} authority"
+        );
+    }
+
+    let prepare = item_body(&host, "fn prepare_child_gen_server<G, R>(");
+    let catch = prepare
+        .find("catch_unwind")
+        .expect("trap-exit panic boundary");
+    let build = prepare[catch..]
+        .find("materialize_selected_child_admission_reason")
+        .map(|offset| catch + offset)
+        .expect("pre-seat reason materialization");
+    let fallback = prepare[build..]
+        .find("OwnedTerm::portable_atom(Atom::known(\"system_limit\"))")
+        .map(|offset| build + offset)
+        .expect("pre-seat system-limit fallback");
+    let bridge = prepare[fallback..]
+        .find("SupervisedGenServer::new()")
+        .map(|offset| fallback + offset)
+        .expect("mailbox bridge allocation");
+    let seat = prepare[bridge..]
+        .find(".seat_rust_process(supervised, config)")
+        .map(|offset| bridge + offset)
+        .expect("child seating");
+    assert!(catch < build && build < fallback && fallback < bridge && bridge < seat);
+
+    for driver in [
+        item_body(
+            &host,
+            "pub(crate) fn seat_gen_server_with_init_reason_driver",
+        ),
+        item_body(
+            &host,
+            "pub(crate) fn seat_hibernating_gen_server_with_init_reason_driver",
+        ),
+    ] {
+        let active = driver
+            .find("wait_active().await")
+            .expect("resident activation");
+        let convert = driver[active..]
+            .find("claim_selected_init_reason(&runtime_authority, reason)")
+            .map(|offset| active + offset)
+            .expect("post-activation reason conversion");
+        let ack = driver[convert..]
+            .find("ack_tx.send(InitAck::Failed { cleanup })")
+            .map(|offset| convert + offset)
+            .expect("cleanup-only initialization acknowledgement");
+        assert!(active < convert && convert < ack);
+    }
+    let claim = item_body(&host, "fn claim_selected_init(");
+    assert!(claim.contains("runtime.fail_initialization_claim(source)"));
+    assert!(claim.contains("crate::retire_selected_native_exit_source(source)"));
+    let async_failure = item_body(
+        &host[host
+            .find("#[cfg(feature = \"term-heap-kernel-migration\")]\nfn fail_async_init(")
+            .expect("selected async init settlement")..],
+        "fn fail_async_init(",
+    );
+    assert!(async_failure.contains("reason.into_selected_source(effects.identity_domain())"));
+    assert!(async_failure.contains("claim_selected_init(runtime, source)"));
+    assert!(async_failure.contains("ack_tx.send(InitAck::Failed { cleanup })"));
+    let wait_reason = item_body(&child, "pub async fn wait_reason(self)");
+    assert!(wait_reason.contains("self.ticket.wait_completed().await"));
+    assert!(wait_reason.contains(".selected_result"));
+    assert!(wait_reason.contains(".take()"));
+    assert!(
+        wait_reason
+            .contains("a selected startup failure publishes its exact reason before completion")
+    );
+    let await_async = item_body(&host, "async fn await_async_owned_init<S, Fut>(");
+    let result = await_async
+        .find("let result = tokio::select!")
+        .expect("async initialization produces one owned result");
+    let cancelled = await_async[result..]
+        .find("if init_cancelled(&cancel_rx)")
+        .map(|offset| result + offset)
+        .expect("post-result cancellation check");
+    let recover = await_async[cancelled..]
+        .find("if let Ok(Err(reason)) = result")
+        .map(|offset| cancelled + offset)
+        .expect("cancelled failure recovers its exact carrier");
+    let retire = await_async[recover..]
+        .find("reason.retire()")
+        .map(|offset| recover + offset)
+        .expect("cancelled failure retires under containment");
+    let return_none = await_async[retire..]
+        .find("return None")
+        .map(|offset| retire + offset)
+        .expect("cancellation settles after source retirement");
+    assert!(result < cancelled && cancelled < recover && recover < retire && retire < return_none);
+    assert!(
+        host_op.contains("fn selected_native_exit_retirement_contains_a_typed_destructor_panic()")
+    );
+
+    let default_cfg = "#[cfg(not(feature = \"term-heap-kernel-migration\"))]";
+    assert!(host.contains(&format!(
+        "{default_cfg}\nimpl InitFailureReason for OffHeapTerm"
+    )));
+    assert!(host.contains(
+        "#[cfg(all(feature = \"beam\", not(feature = \"term-heap-kernel-migration\")))]\npub(crate) fn spawn_gen_server_with_owned_init_driver"
+    ));
+    assert!(typed.contains(
+        "#[cfg(all(feature = \"beam\", not(feature = \"term-heap-kernel-migration\")))]\npub fn spawn_registered_typed_gen_server"
+    ));
+
+    let map_spawn = item_body(&node, "pub(crate) fn map_spawn_error(");
+    let raw = map_spawn
+        .find("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    return match error.downcast::<GenServerError")
+        .expect("raw GenServerError mapping is default-only");
+    let selected = map_spawn[raw..]
+        .find("#[cfg(feature = \"term-heap-kernel-migration\")]\n    SpawnError::Other { source: error }")
+        .map(|offset| raw + offset)
+        .expect("selected mapping retains only typed prior arms");
+    assert!(raw < selected);
+}
+
+#[test]
 fn legacy_gen_server_decoders_are_default_only() {
     let host = source("crates/dreamvm-host-runtime/src/gen_server_host.rs");
     let typed = source("crates/dreamvm-host-runtime/src/typed_gen_server.rs");

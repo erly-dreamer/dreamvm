@@ -1552,7 +1552,9 @@ pub(crate) fn seat_typed_gen_server_with_init<T, F>(
     init: F,
 ) -> Result<
     (ChildSeat, crate::gen_supervisor_host::StartedChild),
-    crate::gen_server_host::ChildGenServerBootError<crate::gen_server_host::HostedOwnedInitReason>,
+    crate::gen_server_host::ChildGenServerBootError<
+        <crate::gen_server_host::HostedOwnedInitReason as crate::gen_server_host::InitFailureReason>::ChildBootReason,
+    >,
 >
 where
     T: TypedGenServer,
@@ -1588,7 +1590,9 @@ pub(crate) fn seat_typed_gen_server_with_async_init<T, F, Fut>(
     init: F,
 ) -> Result<
     (ChildSeat, crate::gen_supervisor_host::StartedChild),
-    crate::gen_server_host::ChildGenServerBootError<crate::gen_server_host::HostedOwnedInitReason>,
+    crate::gen_server_host::ChildGenServerBootError<
+        <crate::gen_server_host::HostedOwnedInitReason as crate::gen_server_host::InitFailureReason>::ChildBootReason,
+    >,
 >
 where
     T: TypedGenServer,
@@ -1628,7 +1632,9 @@ pub(crate) fn seat_hibernating_typed_gen_server_with_init<T, F>(
     init: F,
 ) -> Result<
     (ChildSeat, crate::gen_supervisor_host::StartedChild),
-    crate::gen_server_host::ChildGenServerBootError<crate::gen_server_host::HostedOwnedInitReason>,
+    crate::gen_server_host::ChildGenServerBootError<
+        <crate::gen_server_host::HostedOwnedInitReason as crate::gen_server_host::InitFailureReason>::ChildBootReason,
+    >,
 >
 where
     T: TypedHibernate,
@@ -1666,7 +1672,9 @@ pub(crate) fn seat_hibernating_typed_gen_server_with_async_init<T, F, Fut>(
     init: F,
 ) -> Result<
     (ChildSeat, crate::gen_supervisor_host::StartedChild),
-    crate::gen_server_host::ChildGenServerBootError<crate::gen_server_host::HostedOwnedInitReason>,
+    crate::gen_server_host::ChildGenServerBootError<
+        <crate::gen_server_host::HostedOwnedInitReason as crate::gen_server_host::InitFailureReason>::ChildBootReason,
+    >,
 >
 where
     T: TypedHibernate,

@@ -95,6 +95,7 @@ use dreamvm_term::{
     AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term, TermTransferError,
     next_ref_counter, ref_counter_words,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use erly_genserver_core::GenServerError;
 use erly_supervisor_host_core::{ChildStatus, ChildType, Modules};
 #[cfg(test)]
@@ -4971,7 +4972,8 @@ pub(crate) fn map_spawn_error(error: ChildSpawnError) -> SpawnError {
         }
         Err(error) => error,
     };
-    match error.downcast::<GenServerError<dreamvm_node_substrate::SubstrateError>>() {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    return match error.downcast::<GenServerError<dreamvm_node_substrate::SubstrateError>>() {
         Ok(error) => match *error {
             GenServerError::InitFailed { reason } => {
                 let reason = dreamvm_etf::etf_to_dream_unindexed(&reason)
@@ -4988,7 +4990,9 @@ pub(crate) fn map_spawn_error(error: ChildSpawnError) -> SpawnError {
             },
         },
         Err(source) => SpawnError::Other { source },
-    }
+    };
+    #[cfg(feature = "term-heap-kernel-migration")]
+    SpawnError::Other { source: error }
 }
 
 fn map_ready_error(error: dreamvm_sched::ChildReadyError) -> SpawnError {

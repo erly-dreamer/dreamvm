@@ -4,7 +4,11 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dreamvm_nif::{Encode, OwnedTerm};
+use dreamvm_nif::Encode;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_nif::OwnedTerm;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_node_substrate::SelectedNativeExitSource;
 use dreamvm_process::{PendingWorkLimits, SpawnOpts};
 use dreamvm_sched::ChildSpawnError;
 use erly_etf::Term as EtfTerm;
@@ -22,10 +26,19 @@ mod sealed {
     pub trait Sealed<T> {}
 
     impl<T> Sealed<T> for T where T: crate::TypedGenServer {}
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     impl<T, E> Sealed<T> for Result<T, E>
     where
         T: crate::TypedGenServer,
         E: dreamvm_nif::Encode,
+    {
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    impl<T, E> Sealed<T> for Result<T, E>
+    where
+        T: crate::TypedGenServer,
+        E: dreamvm_nif::Encode + Send + 'static,
     {
     }
 }
@@ -33,24 +46,40 @@ mod sealed {
 /// Convert a typed-service factory result into initialized service state.
 ///
 /// This trait is implemented for `T` and `Result<T, E>` where `E: Encode`.
-/// It is sealed; it appears publicly only so [`ServiceSpec::typed`] can accept
-/// infallible and fallible factories without separate constructors.
+/// The selected term-owner composition additionally requires `E: Send +
+/// 'static` because it moves the encoder to the activated resident before
+/// constructing the reason. It is sealed; it appears publicly only so
+/// [`ServiceSpec::typed`] can accept infallible and fallible factories without
+/// separate constructors.
 #[doc(hidden)]
 pub trait IntoServiceInit<T>: sealed::Sealed<T> {
     /// Produce the service or its exact encoded initialization reason.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn into_service_init(self) -> Result<T, OwnedTerm>;
+
+    /// Produce the service or a move-only reason for resident construction.
+    #[doc(hidden)]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn into_service_init(self) -> Result<T, SelectedNativeExitSource>;
 }
 
 impl<T> IntoServiceInit<T> for T
 where
     T: TypedGenServer,
 {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn into_service_init(self) -> Result<T, OwnedTerm> {
+        Ok(self)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn into_service_init(self) -> Result<T, SelectedNativeExitSource> {
         Ok(self)
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl<T, E> IntoServiceInit<T> for Result<T, E>
 where
     T: TypedGenServer,
@@ -58,6 +87,17 @@ where
 {
     fn into_service_init(self) -> Result<T, OwnedTerm> {
         self.map_err(OwnedTerm::encode_owned)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<T, E> IntoServiceInit<T> for Result<T, E>
+where
+    T: TypedGenServer,
+    E: Encode + Send + 'static,
+{
+    fn into_service_init(self) -> Result<T, SelectedNativeExitSource> {
+        self.map_err(SelectedNativeExitSource::from_typed)
     }
 }
 
@@ -84,8 +124,10 @@ pub struct ServiceSpec {
 impl ServiceSpec {
     /// Build a typed service from an infallible or fallible factory.
     ///
-    /// A fallible factory may return `Result<T, E>` for any `E: Encode`. Its
-    /// encoded error is returned as [`SpawnError::InitFailed`] without a wrapper.
+    /// A fallible factory may return `Result<T, E>` for any supported `E:
+    /// Encode`. Its encoded error is returned as [`SpawnError::InitFailed`]
+    /// without a wrapper. The selected term-owner composition also requires
+    /// `E: Send + 'static` so the activated resident constructs that reason.
     pub fn typed<T, F, O>(factory: F) -> Self
     where
         T: TypedGenServer,
@@ -119,8 +161,9 @@ impl ServiceSpec {
     /// The factory future runs on this VM's Tokio runtime after the pid, name,
     /// and mailbox bridge exist. It runs fresh for the initial service and each
     /// supervised replacement. A fallible future may return `Result<T, E>` for
-    /// any `E: Encode`; the exact encoded error becomes
-    /// [`SpawnError::InitFailed`]. Initialization waits without a deadline;
+    /// any supported `E: Encode`; the exact encoded error becomes
+    /// [`SpawnError::InitFailed`]. The selected term-owner composition also
+    /// requires `E: Send + 'static`. Initialization waits without a deadline;
     /// use [`Self::typed_async_with_init_timeout`] to set one.
     pub fn typed_async<T, F, Fut, O>(factory: F) -> Self
     where
@@ -367,8 +410,10 @@ fn hosted_owned_init_reason(reason: OwnedTerm) -> dreamvm_term::OffHeapTerm {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn hosted_owned_init_reason(reason: OwnedTerm) -> OwnedTerm {
-    reason
+fn hosted_owned_init_reason(
+    reason: SelectedNativeExitSource,
+) -> crate::gen_server_host::SelectedHostedInitReason {
+    crate::gen_server_host::SelectedHostedInitReason::Native(reason)
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -387,7 +432,7 @@ pub(crate) fn map_typed_child_boot_error(
 
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn map_typed_child_boot_error(
-    error: crate::gen_server_host::ChildGenServerBootError<OwnedTerm>,
+    error: crate::gen_server_host::ChildGenServerBootError<dreamvm_nif::OwnedTerm>,
 ) -> ChildSpawnError {
     match error {
         crate::gen_server_host::ChildGenServerBootError::Init(reason) => {
@@ -397,6 +442,7 @@ pub(crate) fn map_typed_child_boot_error(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn map_raw_child_boot_error(
     error: crate::gen_server_host::ChildGenServerBootError<EtfTerm>,
 ) -> ChildSpawnError {
@@ -405,6 +451,18 @@ fn map_raw_child_boot_error(
             Box::new(erly_genserver_core::GenServerError::<
                 dreamvm_node_substrate::SubstrateError,
             >::InitFailed { reason })
+        }
+        crate::gen_server_host::ChildGenServerBootError::Admission(source) => source,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn map_raw_child_boot_error(
+    error: crate::gen_server_host::ChildGenServerBootError<dreamvm_nif::OwnedTerm>,
+) -> ChildSpawnError {
+    match error {
+        crate::gen_server_host::ChildGenServerBootError::Init(reason) => {
+            Box::new(SpawnError::InitFailed { reason })
         }
         crate::gen_server_host::ChildGenServerBootError::Admission(source) => source,
     }

@@ -27,8 +27,10 @@ use dreamvm_sched::{
     ChildAdmission, ChildConfig, ChildSeat, ChildSpawnError, ResidentRuntime,
     ResidentRuntimeReceiver, RootRustHostAdmissionError, RootRustHostConfig, Scheduler,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::OffHeapTerm;
 use dreamvm_term::Term as DreamTerm;
-use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Ref as DreamRef};
+use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{
     ApplyResult, ContinueApply, GenServer, GenServerError, Timeout, apply_outcome,
@@ -266,30 +268,67 @@ mod bridge_accounting_tests {
 /// answers from its own state and never gates on an authoritative arbitrary-pid
 /// liveness read, so it is push-only (`wiring.query_tx` unused).
 pub(crate) trait InitFailureReason: Sized {
+    type ChildBootReason;
+
     fn from_etf(reason: EtfTerm) -> Self;
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn into_owned(self) -> dreamvm_nif::OwnedTerm;
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn into_selected_source(
+        self,
+        identity_domain: &dreamvm_term::VmIdentityDomain,
+    ) -> SelectedNativeExitSource;
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub(crate) trait ChildInitFailureReason: InitFailureReason<ChildBootReason = Self> {}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+impl<R> ChildInitFailureReason for R where R: InitFailureReason<ChildBootReason = R> {}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) trait ChildInitFailureReason:
+    InitFailureReason<ChildBootReason = dreamvm_nif::OwnedTerm>
+{
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<R> ChildInitFailureReason for R where
+    R: InitFailureReason<ChildBootReason = dreamvm_nif::OwnedTerm>
+{
 }
 
 impl InitFailureReason for EtfTerm {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    type ChildBootReason = Self;
+    #[cfg(feature = "term-heap-kernel-migration")]
+    type ChildBootReason = dreamvm_nif::OwnedTerm;
+
     fn from_etf(reason: EtfTerm) -> Self {
         reason
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn into_owned(self) -> dreamvm_nif::OwnedTerm {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let reason = dreamvm_etf::etf_to_dream_unindexed(&self)
-                .expect("gen_server startup reasons are representable DREAM terms");
-            dreamvm_nif::OwnedTerm::from_raw(&reason)
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            dreamvm_nif::OwnedTerm::encode_owned(self)
-        }
+        let reason = dreamvm_etf::etf_to_dream_unindexed(&self)
+            .expect("gen_server startup reasons are representable DREAM terms");
+        dreamvm_nif::OwnedTerm::from_raw(&reason)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn into_selected_source(
+        self,
+        identity_domain: &dreamvm_term::VmIdentityDomain,
+    ) -> SelectedNativeExitSource {
+        SelectedNativeExitSource::from_etf(&self, identity_domain)
+            .unwrap_or_else(|_| SelectedNativeExitSource::system_limit())
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl InitFailureReason for OffHeapTerm {
+    type ChildBootReason = Self;
+
     fn from_etf(reason: EtfTerm) -> Self {
         let reason = dreamvm_etf::etf_to_dream_unindexed(&reason)
             .expect("gen_server startup reasons are representable DREAM terms");
@@ -302,20 +341,45 @@ impl InitFailureReason for OffHeapTerm {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl InitFailureReason for dreamvm_nif::OwnedTerm {
+pub(crate) enum SelectedHostedInitReason {
+    Etf(EtfTerm),
+    Native(SelectedNativeExitSource),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedHostedInitReason {
+    fn retire(self) {
+        match self {
+            Self::Etf(reason) => drop(reason),
+            Self::Native(source) => crate::retire_selected_native_exit_source(source),
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl InitFailureReason for SelectedHostedInitReason {
+    type ChildBootReason = dreamvm_nif::OwnedTerm;
+
     fn from_etf(reason: EtfTerm) -> Self {
-        dreamvm_nif::OwnedTerm::encode_owned(reason)
+        Self::Etf(reason)
     }
 
-    fn into_owned(self) -> dreamvm_nif::OwnedTerm {
-        self
+    fn into_selected_source(
+        self,
+        identity_domain: &dreamvm_term::VmIdentityDomain,
+    ) -> SelectedNativeExitSource {
+        match self {
+            Self::Etf(reason) => SelectedNativeExitSource::from_etf(&reason, identity_domain)
+                .unwrap_or_else(|_| SelectedNativeExitSource::system_limit()),
+            Self::Native(source) => source,
+        }
     }
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) type HostedOwnedInitReason = OffHeapTerm;
 #[cfg(feature = "term-heap-kernel-migration")]
-pub(crate) type HostedOwnedInitReason = dreamvm_nif::OwnedTerm;
+pub(crate) type HostedOwnedInitReason = SelectedHostedInitReason;
 
 pub(crate) enum GenServerBootError<R> {
     Init(R),
@@ -336,7 +400,7 @@ fn standard_boot_error(error: GenServerBootError<EtfTerm>) -> GenServerError<Sub
     }
 }
 
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 fn owned_boot_error(error: GenServerBootError<OffHeapTerm>) -> OffHeapTerm {
     match error {
         GenServerBootError::Init(reason) => reason,
@@ -475,14 +539,28 @@ fn prepare_child_gen_server<G, R>(
     admission: &mut ChildAdmission<'_>,
     registration: Option<Atom>,
     runtime_receiver: ResidentRuntimeReceiver,
-) -> Result<PreparedChildGenServer, ChildGenServerBootError<R>>
+) -> Result<PreparedChildGenServer, ChildGenServerBootError<R::ChildBootReason>>
 where
     G: GenServer,
-    R: InitFailureReason,
+    R: ChildInitFailureReason,
 {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let trap_exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(G::trap_exit)).map_err(
         |payload| ChildGenServerBootError::Init(R::from_etf(startup_panic_reason(payload))),
     )?;
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let trap_exit = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(G::trap_exit)) {
+        Ok(trap_exit) => trap_exit,
+        Err(payload) => {
+            let reason = startup_panic_reason(payload);
+            let reason = admission
+                .materialize_selected_child_admission_reason(&reason)
+                .unwrap_or_else(|_| {
+                    dreamvm_nif::OwnedTerm::portable_atom(Atom::known("system_limit"))
+                });
+            return Err(ChildGenServerBootError::Init(reason));
+        }
+    };
     let (supervised, inbound) = SupervisedGenServer::new();
     let mut config = ChildConfig::new("gen_server").trap_exit(trap_exit);
     if let Some(name) = registration {
@@ -1113,7 +1191,10 @@ pub(crate) fn seat_raw_gen_server<G: RawGenServer>(
     registration: Option<Atom>,
     init_args: EtfTerm,
     runtime: &Handle,
-) -> Result<(ChildSeat, StartedChild), ChildGenServerBootError<EtfTerm>> {
+) -> Result<
+    (ChildSeat, StartedChild),
+    ChildGenServerBootError<<EtfTerm as InitFailureReason>::ChildBootReason>,
+> {
     let init_runtime = runtime.clone();
     seat_gen_server_with_init_reason_driver::<FacadeAdapter<G>, FacadeDriver<G>, _, EtfTerm>(
         admission,
@@ -1188,12 +1269,15 @@ pub(crate) fn seat_gen_server_with_init_reason_driver<G, D, F, R>(
     registration: Option<Atom>,
     runtime: &Handle,
     init: F,
-) -> Result<(ChildSeat, StartedChild), ChildGenServerBootError<R>>
+) -> Result<
+    (ChildSeat, StartedChild),
+    ChildGenServerBootError<<R as InitFailureReason>::ChildBootReason>,
+>
 where
     G: GenServer<State = D::State>,
     D: HostedDriver,
     F: FnOnce(&ResidentRuntime) -> Result<D::State, R> + Send + 'static,
-    R: InitFailureReason + Send + 'static,
+    R: ChildInitFailureReason + Send + 'static,
 {
     let prepared = prepare_child_gen_server::<G, R>(admission, registration, runtime_receiver)?;
     let PreparedChildGenServer {
@@ -1220,16 +1304,14 @@ where
         let (mut state, init_timeout, init_continue) = match startup {
             Ok(startup) => startup,
             Err(reason) => {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let reason = reason.into_owned();
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let cleanup = runtime_authority.fail_initialization_claim(
                     dreamvm_process::ExitReason::from_exit_term(reason.clone().into_raw()),
                 );
                 #[cfg(feature = "term-heap-kernel-migration")]
-                let cleanup = claim_selected_init(
-                    &runtime_authority,
-                    SelectedNativeExitSource::from_typed(reason),
-                );
+                let cleanup = claim_selected_init_reason(&runtime_authority, reason);
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _ = ack_tx.send(InitAck::Failed { reason, cleanup });
                 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1258,7 +1340,10 @@ pub(crate) fn seat_gen_server_with_async_owned_init_driver<G, D, F, Fut>(
     runtime: &Handle,
     init_timeout: Option<Duration>,
     init: F,
-) -> Result<(ChildSeat, StartedChild), ChildGenServerBootError<HostedOwnedInitReason>>
+) -> Result<
+    (ChildSeat, StartedChild),
+    ChildGenServerBootError<<HostedOwnedInitReason as InitFailureReason>::ChildBootReason>,
+>
 where
     G: GenServer<State = D::State>,
     D: HostedDriver,
@@ -1332,6 +1417,10 @@ where
         result = initialization => result,
     };
     if init_cancelled(&cancel_rx) {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Ok(Err(reason)) = result {
+            reason.retire();
+        }
         return None;
     }
     Some(match result {
@@ -1357,6 +1446,18 @@ fn claim_selected_init(
             None
         }
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn claim_selected_init_reason<R: InitFailureReason>(
+    runtime: &dreamvm_sched::ResidentRuntime,
+    reason: R,
+) -> Option<dreamvm_sched::StartupCloseClaim> {
+    let effects = runtime.resident_effects();
+    claim_selected_init(
+        runtime,
+        reason.into_selected_source(effects.identity_domain()),
+    )
 }
 
 fn init_cancelled(cancel_rx: &tokio::sync::watch::Receiver<()>) -> bool {
@@ -1391,7 +1492,10 @@ fn fail_async_init(
     ack_tx: tokio::sync::oneshot::Sender<InitAck>,
 ) {
     let source = match failure {
-        AsyncOwnedInitFailure::Reason(reason) => SelectedNativeExitSource::from_typed(reason),
+        AsyncOwnedInitFailure::Reason(reason) => {
+            let effects = runtime.resident_effects();
+            reason.into_selected_source(effects.identity_domain())
+        }
         AsyncOwnedInitFailure::Panic(message) => SelectedNativeExitSource::rust_panic(&message),
     };
     let cleanup = claim_selected_init(runtime, source);
@@ -1419,7 +1523,7 @@ where
     .map_err(standard_boot_error)
 }
 
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 pub(crate) fn spawn_gen_server_with_owned_init_driver<G, D, F>(
     sched: &mut Scheduler,
     registration: Option<Atom>,
@@ -1500,7 +1604,10 @@ pub(crate) fn seat_raw_hibernating_gen_server<G: raw::Hibernate>(
     init_args: EtfTerm,
     runtime: &Handle,
     hibernate_after: HibernateAfter,
-) -> Result<(ChildSeat, StartedChild), ChildGenServerBootError<EtfTerm>> {
+) -> Result<
+    (ChildSeat, StartedChild),
+    ChildGenServerBootError<<EtfTerm as InitFailureReason>::ChildBootReason>,
+> {
     let init_runtime = runtime.clone();
     seat_hibernating_gen_server_with_init_reason_driver::<
         FacadeAdapter<G>,
@@ -1565,12 +1672,15 @@ pub(crate) fn seat_hibernating_gen_server_with_init_reason_driver<G, D, F, R>(
     runtime: &Handle,
     hibernate_after: HibernateAfter,
     init: F,
-) -> Result<(ChildSeat, StartedChild), ChildGenServerBootError<R>>
+) -> Result<
+    (ChildSeat, StartedChild),
+    ChildGenServerBootError<<R as InitFailureReason>::ChildBootReason>,
+>
 where
     G: Hibernate<State = D::State>,
     D: HostedHibernateDriver,
     F: FnOnce(&ResidentRuntime) -> Result<D::State, R> + Send + 'static,
-    R: InitFailureReason + Send + 'static,
+    R: ChildInitFailureReason + Send + 'static,
 {
     let prepared = prepare_child_gen_server::<G, R>(admission, registration, runtime_receiver)?;
     let PreparedChildGenServer {
@@ -1597,16 +1707,14 @@ where
         let (mut state, init_timeout, init_continue) = match startup {
             Ok(startup) => startup,
             Err(reason) => {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let reason = reason.into_owned();
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let cleanup = runtime_authority.fail_initialization_claim(
                     dreamvm_process::ExitReason::from_exit_term(reason.clone().into_raw()),
                 );
                 #[cfg(feature = "term-heap-kernel-migration")]
-                let cleanup = claim_selected_init(
-                    &runtime_authority,
-                    SelectedNativeExitSource::from_typed(reason),
-                );
+                let cleanup = claim_selected_init_reason(&runtime_authority, reason);
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _ = ack_tx.send(InitAck::Failed { reason, cleanup });
                 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1644,7 +1752,10 @@ pub(crate) fn seat_hibernating_gen_server_with_async_owned_init_driver<G, D, F, 
     hibernate_after: HibernateAfter,
     init_timeout: Option<Duration>,
     init: F,
-) -> Result<(ChildSeat, StartedChild), ChildGenServerBootError<HostedOwnedInitReason>>
+) -> Result<
+    (ChildSeat, StartedChild),
+    ChildGenServerBootError<<HostedOwnedInitReason as InitFailureReason>::ChildBootReason>,
+>
 where
     G: Hibernate<State = D::State>,
     D: HostedHibernateDriver,

@@ -1678,6 +1678,112 @@ impl<'a> ChildAdmission<'a> {
         Self::kernel_mut_of(self.scheduler)
     }
 
+    /// Materialize one bounded ETF startup reason under this still-private
+    /// child's empty process inventory.
+    ///
+    /// The returned immutable owner is detached before the child is seated or
+    /// named. Any preparation, allocation, build, or publication rejection
+    /// leaves admission private and returns `Err` so the caller can report a
+    /// portable `system_limit` reason without opening another delivery lane.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn materialize_selected_child_admission_reason(
+        &mut self,
+        reason: &erly_etf::Term,
+    ) -> Result<OwnedTerm, ()> {
+        use dreamvm_gc::ProcessRecoverableOwnedTermBuildFailure;
+        use dreamvm_node_substrate::SelectedHostSendPreparation;
+
+        if self.seated.is_some() {
+            return Err(());
+        }
+        let identity_domain = Self::kernel_mut_of(self.scheduler)
+            .state()
+            .identity_domain()
+            .clone();
+        let mut source =
+            dreamvm_node_substrate::SelectedHostSendSource::from_etf(reason, &identity_domain)
+                .map_err(|_| ())?;
+        let (owned, plan) = match source.prepare() {
+            SelectedHostSendPreparation::Ready {
+                owned,
+                plan,
+                retirement_incident,
+            } => {
+                if retirement_incident {
+                    if let Some(incident) = source.retire_with_incident() {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return Err(());
+                }
+                (owned, plan)
+            }
+            SelectedHostSendPreparation::Retry => {
+                if let Some(incident) = source.retire_with_incident() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return Err(());
+            }
+            SelectedHostSendPreparation::Fatal { incident } => {
+                if let Some(incident) = incident {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                if let Some(incident) = source.retire_with_incident() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return Err(());
+            }
+        };
+        if let Some(incident) = source.retire_with_incident() {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+
+        let ChildAdmission {
+            scheduler,
+            reserved,
+            ..
+        } = self;
+        let kernel = Self::kernel_mut_of(scheduler);
+        let atom_table = kernel.state().arc_atom_table();
+        let term_lease = kernel.state().term_domain_lease();
+        let reserved = reserved.as_mut().ok_or(())?;
+        let mut owned = Some(owned);
+        let mut plan = Some(plan);
+        reserved.with_initial_term_scope(|mut scope| {
+            let installer = scope
+                .prepare_guarded_owned_term_term_build(
+                    term_lease,
+                    &mut owned,
+                    &mut plan,
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                    |_admission| {
+                        Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0))
+                    },
+                )
+                .map_err(|_| ())?;
+            match installer.build_owned() {
+                Ok((reason, _objects, _words, retirement_incident)) => {
+                    if retirement_incident {
+                        return Err(());
+                    }
+                    Ok(reason)
+                }
+                Err(ProcessRecoverableOwnedTermBuildFailure::Install {
+                    owned: retry_owned,
+                    plan: retry_plan,
+                    failure: _,
+                }) => {
+                    drop((retry_owned, retry_plan));
+                    Err(())
+                }
+                Err(
+                    ProcessRecoverableOwnedTermBuildFailure::Detach { .. }
+                    | ProcessRecoverableOwnedTermBuildFailure::Publication { .. },
+                ) => Err(()),
+            }
+        })
+    }
+
     fn publish_pending(
         &mut self,
         tracker: Option<dreamvm_process::PendingMessageTracker>,

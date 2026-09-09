@@ -607,9 +607,21 @@ hibernation; `.registered(name)` and `.pending_work_limits(limits)` carry the
 remaining process policy. The same value starts directly through
 `Node::spawn_service` or under `Child::service(id, spec)`, so a supervisor child
 id stays independent of process registration. A typed factory may return the
-service directly or `Result<T, E>` where `E: Encode`. The factory runs inside
-the caught initialization step after name registration; a collision does not
-invoke it, and an encoded error reaches `SpawnError::InitFailed` unchanged.
+service directly or `Result<T, E>` where `E: Encode`. The selected term-owner
+composition also requires `E: Send + 'static`: it moves that semantic encoder
+unchanged to the activated resident, constructs the reason under the exact VM
+domain, and then selects the generation-bound startup-close terminal. A raw
+ETF reason returned by the initialization callback follows the same
+resident-only boundary through a bounded recipe. The separate pre-seat
+`trap_exit` panic path materializes its fallback before any seat or name.
+Admission refusal retires the exact source, while cancellation after a failed
+async factory retires it under destructor-panic containment. The factory runs
+inside the caught initialization step after name registration; a collision
+does not invoke it. Successful bounded construction preserves the typed or raw
+reason exactly in `SpawnError::InitFailed`. If either selected construction or
+resident publication fails, `complete_selected_host_publication_failure`
+instead attempts the portable `system_limit` terminal through the same
+generation-bound authority.
 `ServiceSpec::typed_async` and `hibernating_typed_async` reserve the pid, name,
 and pending-accounted mailbox first, then run their future on the VM-owned
 Tokio runtime. They wait without a deadline by default; the matching

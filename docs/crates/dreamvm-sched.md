@@ -766,6 +766,11 @@ runtime capability. Seating installs the exact execution owner as
 behind a closed drive gate and returns only an inert seat token. Atom or name
 admission failure, later builder failure, runtime installation loss, and
 cancellation all remove the exact name and return the same process slot.
+Before seating, selected child admission can materialize only its bounded
+startup-failure ETF reason under the reserved process's empty root inventory.
+It detaches the result before any mailbox bridge, registered name, execution
+seat, or process publication exists. Failure uses the portable `system_limit`
+owner and does not open a host-operation queue.
 
 After a successful builder return, one sealed runtime slot owns the sole close
 baton. Runtime wiring installs while the generation remains `PendingSpawn`.

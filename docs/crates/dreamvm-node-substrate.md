@@ -142,6 +142,11 @@ same ordered host-effect lane as a `RustPanicMessage`. This sealed bounded DTO
 is rootless and allocation-free to clone; it cannot carry `Term`,
 `OffHeapTerm`, or `OwnedTerm`. The destination scheduler snapshots its bytes
 fallibly and constructs `{rust_panic, Message}` under the exact resident owner.
+Post-activation raw service initialization reasons use the same bounded ETF
+recipe through `SelectedNativeExitSource::from_etf`. Typed initialization
+errors stay as move-only semantic encoders. Neither form constructs a term
+until the child has activated and its exact resident terminal accepts the
+source.
 The default composition retains its detached compatibility reason until that
 runtime authority is removed.
 

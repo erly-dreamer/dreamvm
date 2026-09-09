@@ -416,6 +416,18 @@ enum SelectedNativeExitSourceKind {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedNativeExitSource {
+    /// Compile one structurally validated ETF reason into a bounded semantic
+    /// source for later generation-bound scheduler admission.
+    #[doc(hidden)]
+    pub fn from_etf(
+        reason: &erly_etf::Term,
+        identity_domain: &VmIdentityDomain,
+    ) -> Result<Self, dreamvm_etf::SelectedEtfTermBuildRecipeFailure> {
+        SelectedHostSendSource::from_etf(reason, identity_domain).map(|source| Self {
+            kind: SelectedNativeExitSourceKind::Semantic(source),
+        })
+    }
+
     /// Retain an arbitrary typed terminal reason for scheduler-local encoding.
     pub fn from_typed<T: dreamvm_messaging::runtime::Encode + Send + 'static>(reason: T) -> Self {
         Self {
@@ -3920,6 +3932,66 @@ mod tests {
     };
     use super::{ProcessEffectAck, ProcessEffectOutcome, QuiescenceAck, QuiescenceWaitOutcome};
     use std::time::Duration;
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    struct PanicOnDrop;
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    impl dreamvm_nif::Encode for PanicOnDrop {
+        fn encode_selected<'build>(
+            &self,
+            context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+        ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
+        {
+            context.atom(erly_symbols::Atom::known("init_failed"))
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("init reason destructor panic")
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_native_exit_compiles_a_bounded_local_identity_reason() {
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let resident = identity_domain
+            .mint_pid(17, 0)
+            .expect("the test domain mints one local resident");
+        let reason = erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("shutdown")),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Pid(resident.to_erly()),
+                erly_etf::Term::Binary(b"maintenance".to_vec()),
+            ]),
+        ]);
+        let mut source = super::SelectedNativeExitSource::from_etf(&reason, &identity_domain)
+            .expect("the bounded startup reason is structurally valid")
+            .into_host_send_source();
+
+        assert!(matches!(
+            source.prepare(),
+            super::SelectedHostSendPreparation::Ready {
+                owned,
+                retirement_incident: false,
+                ..
+            } if owned.is_empty()
+        ));
+        assert!(source.retire_with_incident().is_none());
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_native_exit_retirement_contains_a_typed_destructor_panic() {
+        let source = super::SelectedNativeExitSource::from_typed(PanicOnDrop);
+        let incident = source
+            .retire_with_incident()
+            .expect("typed retirement reports the contained destructor panic");
+        drop(incident);
+    }
 
     #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
