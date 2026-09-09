@@ -11,6 +11,50 @@ fn production(source: &'static str, marker: &str) -> &'static str {
         .map_or(source, |(source, _)| source)
 }
 
+fn item_body<'a>(source: &'a str, marker: &str) -> &'a str {
+    let start = source
+        .find(marker)
+        .unwrap_or_else(|| panic!("missing source marker {marker:?}"));
+    let open = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .unwrap_or_else(|| panic!("source marker {marker:?} has no body"));
+    let mut depth = 0usize;
+    for (offset, byte) in source.as_bytes()[open..].iter().copied().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[start..=open + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("source marker {marker:?} has an unterminated body")
+}
+
+fn assert_destination_precedes_timer_authority(source: &str, marker: &str) {
+    let body = item_body(source, marker);
+    let destination = body
+        .find("timer_dest_to_selected(")
+        .unwrap_or_else(|| panic!("{marker:?} converts its destination"));
+    for later in [
+        "fresh_process_ref(",
+        "SelectedHostSendSource::from_typed(",
+        "send_selected_native_timer_source(",
+    ] {
+        let later = body
+            .find(later)
+            .unwrap_or_else(|| panic!("{marker:?} retains {later}"));
+        assert!(
+            destination < later,
+            "{marker:?} must reject its destination before {later}"
+        );
+    }
+}
+
 #[test]
 fn selected_timer_ingress_uses_one_move_only_source_and_scalar_destination() {
     let host_op = production(
@@ -62,6 +106,56 @@ fn selected_timer_producers_never_reconstruct_a_raw_term() {
 }
 
 #[test]
+fn selected_timer_rejects_aliases_before_creating_any_authority() {
+    let tier = include_str!("../../dreamvm-host-runtime/src/process_tier.rs");
+    let typed = include_str!("../../dreamvm-host-runtime/src/typed_gen_server.rs");
+    let destination = item_body(tier, "pub(crate) fn timer_dest_to_selected(");
+
+    assert!(
+        destination.contains("Dest::Alias(_) => Err(ProcessEffectError::UnroutableDestination)")
+    );
+    assert!(!destination.contains("_ =>"));
+    for forbidden in [
+        "SelectedNativeTimerDestination::Alias",
+        "fresh_process_ref(",
+        "ProcessEffectAck::channel()",
+        "SelectedHostSendSource",
+        "send_selected_native_timer_source(",
+    ] {
+        assert!(
+            !destination.contains(forbidden),
+            "selected timer destination rejection retained {forbidden}"
+        );
+    }
+
+    let async_context = item_body(tier, "impl AsyncCtx");
+    assert_destination_precedes_timer_authority(async_context, "async fn arm_timer<T>(");
+    let thread_context = item_body(tier, "impl ThreadCtx");
+    assert_destination_precedes_timer_authority(thread_context, "fn arm_timer<T>(");
+    for (context, marker) in [
+        (async_context, "async fn arm_timer<T>("),
+        (thread_context, "fn arm_timer<T>("),
+    ] {
+        let timer = item_body(context, marker);
+        let destination = timer
+            .find("timer_dest_to_selected(")
+            .expect("selected process-home timer converts its destination");
+        let acknowledgement = timer
+            .find("ProcessEffectAck::channel()")
+            .expect("selected process-home timer creates an acknowledgement");
+        assert!(destination < acknowledgement);
+    }
+    let service_context = item_body(typed, "impl<'a> ServiceContext<'a>");
+    assert_destination_precedes_timer_authority(service_context, "fn arm_timer<T>(");
+
+    let host_op = include_str!("../../dreamvm-node-substrate/src/host_op.rs");
+    let destination_type = item_body(host_op, "pub enum SelectedNativeTimerDestination");
+    assert!(destination_type.contains("Pid(Pid)"));
+    assert!(destination_type.contains("Name(Atom)"));
+    assert!(!destination_type.contains("Alias"));
+}
+
+#[test]
 fn selected_timer_fifo_reserves_before_publication_and_commits_once() {
     let kernel = production(
         include_str!("../src/process_kernel.rs"),
@@ -102,7 +196,7 @@ fn selected_timer_fifo_reserves_before_publication_and_commits_once() {
 }
 
 #[test]
-fn selected_timer_cleanup_covers_every_owner_state_and_both_terminals() {
+fn selected_timer_cleanup_covers_every_owner_state_and_every_terminal() {
     let kernel = production(
         include_str!("../src/process_kernel.rs"),
         "\n#[cfg(test)]\nmod tests {",
@@ -124,12 +218,31 @@ fn selected_timer_cleanup_covers_every_owner_state_and_both_terminals() {
     ] {
         assert!(retire.contains(required), "retirement retains {required}");
     }
+    let retire_call = "self.retire_selected_native_timers_for(&pid, prepared.directory);";
+    for (marker, terminal) in [
+        (
+            "fn finish_selected_halt_terminal(",
+            "VM-halt resident terminal",
+        ),
+        (
+            "pub(crate) fn finish_contained_prepared_selected_resident_terminal(",
+            "contained resident terminal",
+        ),
+        (
+            "pub(crate) fn finish_prepared_selected_resident_terminal(",
+            "ordinary resident terminal",
+        ),
+    ] {
+        assert_eq!(
+            item_body(kernel, marker).matches(retire_call).count(),
+            1,
+            "{terminal} retires its native timer owners exactly once"
+        );
+    }
     assert_eq!(
-        kernel
-            .matches("self.retire_selected_native_timers_for(&pid, prepared.directory);")
-            .count(),
-        2,
-        "ordinary and contained resident terminals retire native timer owners"
+        kernel.matches(retire_call).count(),
+        3,
+        "only the three physical resident terminals retire native timer owners"
     );
     assert!(kernel.contains("self.forget_selected_native_timer_owner(&timer_ref);"));
     assert!(kernel.contains("for timer in std::mem::take(&mut self.selected_native_timer_owners)"));

@@ -612,6 +612,7 @@ pub(crate) fn timer_dest_to_selected(
             Ok(SelectedNativeTimerDestination::Name(name))
         }
         Dest::NameOnNode(..) => Err(ProcessEffectError::RemoteUnsupported),
+        Dest::Alias(_) => Err(ProcessEffectError::UnroutableDestination),
         Dest::Global(_) | Dest::Via(..) => Err(ProcessEffectError::UnroutableDestination),
     }
 }
@@ -1327,6 +1328,14 @@ where
             SendDest::LocalPid(pid)
         }
         Dest::Pid(pid) => SendDest::RemotePid(pid),
+        Dest::Alias(alias_ref)
+            if alias_ref
+                .local_parts(host_op_tx.identity_domain())
+                .is_some() =>
+        {
+            SendDest::LocalAliasRef { alias_ref }
+        }
+        Dest::Alias(alias_ref) => SendDest::AliasRef { alias_ref },
         Dest::Name(name) => SendDest::LocalName(name),
         Dest::NameOnNode(name, node) if node == host_op_tx.live_node() => SendDest::LocalName(name),
         Dest::NameOnNode(name, node) => SendDest::RemoteName { node, name },

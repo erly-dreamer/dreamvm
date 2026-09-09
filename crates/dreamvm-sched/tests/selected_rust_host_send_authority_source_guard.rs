@@ -38,6 +38,68 @@ fn item_body<'a>(source: &'a str, marker: &str) -> &'a str {
 }
 
 #[test]
+fn selected_process_home_send_classifies_aliases_before_source_construction() {
+    let tier = source("../dreamvm-host-runtime/src/process_tier.rs");
+    let selected = item_body(&tier, "pub(crate) fn send_from_process_home<T>(");
+    let selected_path = selected
+        .split_once("    #[cfg(not(feature = \"term-heap-kernel-migration\"))]")
+        .expect("selected send keeps its cfg-default fallback isolated")
+        .0;
+
+    let local = selected_path
+        .find("Dest::Alias(alias_ref)\n            if alias_ref")
+        .expect("selected process-home send has a local-alias arm");
+    let identity = selected_path[local..]
+        .find(".local_parts(host_op_tx.identity_domain())")
+        .map(|offset| local + offset)
+        .expect("local alias classification uses the host identity domain");
+    let local_dest = selected_path[identity..]
+        .find("SendDest::LocalAliasRef { alias_ref }")
+        .map(|offset| identity + offset)
+        .expect("a local alias retains alias-registry routing");
+    let remote_dest = selected_path[local_dest..]
+        .find("Dest::Alias(alias_ref) => SendDest::AliasRef { alias_ref }")
+        .map(|offset| local_dest + offset)
+        .expect("a peer alias retains distribution routing");
+    let source = selected_path
+        .find("let source = SelectedHostSendSource::from_typed(msg);")
+        .expect("one semantic send source is constructed");
+    let publish = selected_path[source..]
+        .find(".send_selected_host_source(from.clone(), dest, source)")
+        .map(|offset| source + offset)
+        .expect("the classified alias and exact source enter resident ingress");
+    let recover = selected_path[publish..]
+        .find("crate::retire_selected_host_send_source(source);")
+        .map(|offset| publish + offset)
+        .expect("a rejected ingress source is retired with containment");
+
+    assert!(local < identity && identity < local_dest);
+    assert!(local_dest < remote_dest && remote_dest < source);
+    assert!(source < publish && publish < recover);
+    assert_eq!(
+        selected_path
+            .matches("SelectedHostSendSource::from_typed(msg)")
+            .count(),
+        1
+    );
+    assert!(selected_path.contains("Dest::Global(_) | Dest::Via(..)"));
+    for forbidden in [
+        "alias_ref.clone()",
+        "SelectedEncodeRecipe",
+        "OffHeapTerm",
+        "TermBuilder",
+        "from_raw",
+        "into_raw",
+        "encode_owned_to_term",
+    ] {
+        assert!(
+            !selected_path.contains(forbidden),
+            "selected process-home alias send retained {forbidden}"
+        );
+    }
+}
+
+#[test]
 fn rust_host_scope_is_exact_keyed_and_receive_trace_gated() {
     let attachments = source("src/host_attachment.rs");
     let resident_store = source("src/resident_store.rs");
