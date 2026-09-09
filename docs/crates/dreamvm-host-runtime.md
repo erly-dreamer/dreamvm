@@ -204,6 +204,13 @@ once to its node, which remains the only authority that constructs the semantic
 source or gen-cast envelope. The default composition continues to require only
 `Encode` and constructs its detached term before ingress.
 
+Encoding a `ProcessHandle` or `SupervisorHandle` passes its
+provenance-preserving `dreamvm_term::Pid` to the term provider. BEAM code sees
+the canonical pid value, while the selected provider retains the provenance
+inside that pid for identity admission. The separate `Node` and VM routing
+scope, generation and link witness, and supervisor control channel remain
+host-side authorities and never enter the encoded message.
+
 `Node` itself has the same value-like identity contract for its VM scope.
 Clones compare and hash equally; handles into independent VMs remain distinct,
 including when both VMs use the same BEAM node name. `Node::name` returns the

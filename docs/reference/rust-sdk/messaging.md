@@ -339,9 +339,14 @@ become external identities; a malformed pid that claims this VM's current
 local identity returns `IdentityClassificationError`. Use `process.pid()` for
 native lifecycle operations. Use `process.erly_pid()` only when a protocol or
 diagnostic explicitly needs the canonical value; `ProcessHandle` implements
-`Encode` directly. An imported handle is an address only. It cannot be used as
-the parent of `ProcessSpec::link_to_parent` because it has no proof of the live
-generation.
+`Encode` directly. Encoding a `ProcessHandle`, or a `SupervisorHandle` through
+its process handle, passes its provenance-preserving `dreamvm_term::Pid` to the
+term provider. BEAM code sees the canonical pid value, while the selected
+provider retains the provenance inside that pid for identity admission. The
+separate `Node` and VM routing scope, generation and link witness, and
+supervisor control channel are not encoded. An imported handle is an address
+only. It cannot be used as the parent of `ProcessSpec::link_to_parent` because
+it has no proof of the live generation.
 
 `Node::send`, `Node::cast`, and `Node::call` resolve `global` and `via`
 destinations by calling the registry's `whereis_name/1`. Their blocking forms

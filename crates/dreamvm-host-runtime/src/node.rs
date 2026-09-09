@@ -56,20 +56,22 @@ use dreamvm_messaging::runtime::into_scoped_node_reply_source;
 use dreamvm_messaging::runtime::into_scoped_reply_parts;
 use dreamvm_messaging::{ReplyScopeError, ReplyTo, Request};
 #[cfg(feature = "beam")]
+use dreamvm_nif::ExceptionClass;
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
+use dreamvm_nif::encode_to_term;
+#[cfg(feature = "beam")]
 use dreamvm_nif::imports::{
     AsyncImportHost, BeamImportRegistration, BlockingImportHost, ImportError, raised_import_error,
 };
-use dreamvm_nif::{
-    BeamException, ConvError, Decode, Encode, OwnedTerm, TermBuilder, TermRef, encode_owned_to_term,
-};
-#[cfg(feature = "beam")]
-use dreamvm_nif::{ExceptionClass, encode_to_term};
+use dreamvm_nif::{BeamException, ConvError, Decode, Encode, OwnedTerm};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_nif::{
     OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeRejection, OwnedDecodeSession,
     SelectedDecodeProgress, SelectedEncodeContext, SelectedEncodeSource, SelectedNodeId,
     SelectedNodeKind, SelectedTermDocument,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_nif::{TermBuilder, TermRef, encode_owned_to_term};
 use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, QueryHandle, SendDest};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_node_substrate::{
@@ -837,9 +839,20 @@ impl std::fmt::Debug for SupervisorHandle {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl Encode for SupervisorHandle {
     fn encode(&self, builder: &mut TermBuilder) {
         self.process.encode(builder);
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Encode for SupervisorHandle {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        self.process.encode_selected(context)
     }
 }
 
@@ -1371,9 +1384,20 @@ impl std::hash::Hash for ProcessHandle {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl Encode for ProcessHandle {
     fn encode(&self, builder: &mut TermBuilder) {
         self.identity.encode(builder);
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Encode for ProcessHandle {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        self.identity.encode_selected(context)
     }
 }
 
