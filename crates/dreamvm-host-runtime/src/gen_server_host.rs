@@ -2477,6 +2477,7 @@ pub(crate) fn serve_one_raw<G: GenServer>(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn serve_one_facade<G: RawGenServer>(
     tx: &mut DreamSubstrateTx,
     timer: &mut ReceiveTimeout,
@@ -2894,6 +2895,7 @@ fn apply_selected_facade_call_reply<G: RawGenServer>(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn decode_facade_call(
     term: &DreamTerm,
 ) -> Result<Option<(ErlPid, EtfTerm, dreamvm_messaging::ReplyTo)>, dreamvm_etf::EtfError> {

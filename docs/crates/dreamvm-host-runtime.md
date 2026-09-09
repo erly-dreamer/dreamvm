@@ -126,6 +126,12 @@ Callers that already hold the canonical `erly_symbols::Mfa` use the matching
 `*_mfa` methods. Those methods reuse the target atoms and reject an argument
 count that does not match its arity before dispatch.
 
+Hosted gen_servers follow the same feature split at their mailbox boundary.
+The default composition decodes raw DREAM-term call envelopes inside each
+adapter. The selected composition instead consumes `OpenGenServerDelivery`
+directly in its raw and typed drivers, so its callback dispatch never compiles
+or consults the legacy envelope decoders.
+
 `Node::send_owned` and `ProcessHandle::send_owned`, plus their blocking twins,
 consume an existing `OwnedTerm` directly into this ingress. Both paths resolve
 the same destinations and call the substrate's one iterative destination

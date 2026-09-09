@@ -329,6 +329,89 @@ fn selected_native_exit_and_shutdown_ingress_keep_one_move_only_source() {
 }
 
 #[test]
+fn legacy_gen_server_decoders_are_default_only() {
+    let host = source("crates/dreamvm-host-runtime/src/gen_server_host.rs");
+    let typed = source("crates/dreamvm-host-runtime/src/typed_gen_server.rs");
+    let default_cfg = "#[cfg(not(feature = \"term-heap-kernel-migration\"))]";
+    let selected_cfg = "#[cfg(feature = \"term-heap-kernel-migration\")]";
+
+    for declaration in [
+        "fn serve_one_facade<G: RawGenServer>(",
+        "fn decode_facade_call(",
+    ] {
+        assert!(
+            host.contains(&format!("{default_cfg}\n{declaration}")),
+            "legacy raw decoder item lost its default-only boundary: {declaration}",
+        );
+    }
+    for declaration in [
+        "enum TypedInbound {",
+        "fn classify_typed(term: DreamTerm) -> TypedInbound {",
+        "fn serve_typed<T: TypedGenServer>(",
+    ] {
+        assert!(
+            typed.contains(&format!("{default_cfg}\n{declaration}")),
+            "legacy typed decoder item lost its default-only boundary: {declaration}",
+        );
+    }
+
+    let raw_driver = item_body(
+        &host,
+        "impl<G: RawGenServer> HostedDriver for FacadeDriver<G>",
+    );
+    assert!(raw_driver.contains(&format!("{default_cfg}\n    fn serve_one(")));
+    assert!(raw_driver.contains(&format!("{selected_cfg}\n    async fn serve_one_owned(")));
+    assert!(item_body(raw_driver, "fn serve_one(").contains("serve_one_facade::<G>("));
+    assert!(
+        item_body(raw_driver, "async fn serve_one_owned(").contains("serve_one_facade_owned::<G>(")
+    );
+
+    let typed_driver = item_body(
+        &typed,
+        "impl<T: TypedGenServer> HostedDriver for TypedDriver<T>",
+    );
+    assert!(typed_driver.contains(&format!("{default_cfg}\n    fn serve_one(")));
+    assert!(typed_driver.contains(&format!("{selected_cfg}\n    async fn serve_one_owned(")));
+    assert!(item_body(typed_driver, "fn serve_one(").contains("serve_typed::<T>("));
+    assert!(
+        item_body(typed_driver, "async fn serve_one_owned(").contains("serve_typed_owned::<T>(")
+    );
+
+    let default_raw = item_body(&host, "fn serve_one_facade<G: RawGenServer>(");
+    assert!(default_raw.contains("decode_facade_call(&dream_term)"));
+    assert_eq!(host.matches("decode_facade_call(").count(), 2);
+
+    let selected_raw = item_body(&host, "fn serve_one_facade_owned<G: RawGenServer>(");
+    let selected_typed = item_body(&typed, "async fn serve_typed_owned<T: TypedGenServer>(");
+    for selected in [selected_raw, selected_typed] {
+        for delivery in ["Call {", "Cast(", "Info(", "System {", "Timeout {"] {
+            assert!(
+                selected.contains(delivery),
+                "selected driver lost the {delivery} delivery arm",
+            );
+        }
+        for forbidden in [
+            "decode_facade_call",
+            "classify_typed",
+            "TypedInbound",
+            "TermRef",
+            "reply_to_from_wire",
+        ] {
+            assert!(
+                !selected.contains(forbidden),
+                "selected driver regained legacy decoder authority: {forbidden}",
+            );
+        }
+    }
+    assert!(host.contains(&format!(
+        "{selected_cfg}\nfn serve_one_facade_owned<G: RawGenServer>("
+    )));
+    assert!(typed.contains(&format!(
+        "{selected_cfg}\nasync fn serve_typed_owned<T: TypedGenServer>("
+    )));
+}
+
+#[test]
 fn selected_typed_bad_call_builds_the_exact_reason_before_terminate() {
     let typed = source("crates/dreamvm-host-runtime/src/typed_gen_server.rs");
 

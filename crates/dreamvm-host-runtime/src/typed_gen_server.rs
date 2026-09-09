@@ -1956,6 +1956,7 @@ fn dispatch_call_reply<R: Encode + Send + 'static, S>(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum TypedInbound {
     Call {
         request: DreamTerm,
@@ -1965,6 +1966,7 @@ enum TypedInbound {
     Info(DreamTerm),
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn classify_typed(term: DreamTerm) -> TypedInbound {
     let dreamvm_term::ReprView::Tuple(elements) = term.view() else {
         return TypedInbound::Info(term);
@@ -1989,6 +1991,7 @@ fn classify_typed(term: DreamTerm) -> TypedInbound {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn serve_typed<T: TypedGenServer>(
     tx: &mut DreamSubstrateTx,
     timer: &mut ReceiveTimeout,
