@@ -25,11 +25,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_etf::{EtfError, etf_to_dream_in_domain};
+use dreamvm_etf::EtfError;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_etf::etf_to_dream_in_domain;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_etf::{
     SelectedEtfTermBuildLimits, SelectedEtfTermBuildRecipe, SelectedEtfTermBuildRecipeFailure,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::OffHeapTerm;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -527,6 +530,110 @@ impl std::fmt::Display for NativeCallbackError {
 
 impl std::error::Error for NativeCallbackError {}
 
+/// Rootless source for one selected module-function application.
+///
+/// The target is canonical scalar identity and `arguments` retains one bounded
+/// semantic recipe per argument in invocation order. No ETF tree, execution
+/// word, or heap owner crosses scheduler ingress.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a selected MFA source must enter the scheduler or be retired"]
+pub struct SelectedApplyMfaSource {
+    module: Option<Atom>,
+    function: Option<Atom>,
+    arguments: Option<Vec<SelectedEtfTermBuildRecipe>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for SelectedApplyMfaSource {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("SelectedApplyMfaSource")
+            .field("module", &self.module.as_ref())
+            .field("function", &self.function.as_ref())
+            .field("value_count", &self.arguments.as_ref().map_or(0, Vec::len))
+            .finish()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedApplyMfaSource {
+    const LIMITS: SelectedEtfTermBuildLimits =
+        SelectedEtfTermBuildLimits::new(65_536, 32 * 1024 * 1024);
+
+    /// Compile one MFA argument cohort into scheduler-neutral recipes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first recipe construction failure when an argument exceeds
+    /// selected encoding limits or has invalid VM identity. The complete
+    /// source is published only after every argument succeeds.
+    pub fn from_etf(
+        module: Atom,
+        function: Atom,
+        args: &[EtfTerm],
+        identity_domain: &dreamvm_term::VmIdentityDomain,
+    ) -> Result<Self, SelectedEtfTermBuildRecipeFailure> {
+        let mut arguments = Vec::new();
+        arguments
+            .try_reserve_exact(args.len())
+            .map_err(|_| SelectedEtfTermBuildRecipeFailure::Capacity)?;
+        for argument in args {
+            arguments.push(SelectedEtfTermBuildRecipe::from_structurally_validated(
+                argument,
+                identity_domain,
+                Self::LIMITS,
+            )?);
+        }
+        Ok(Self {
+            module: Some(module),
+            function: Some(function),
+            arguments: Some(arguments),
+        })
+    }
+
+    /// Number of destination-neutral arguments retained by this source.
+    #[must_use]
+    pub fn value_count(&self) -> usize {
+        self.arguments
+            .as_ref()
+            .expect("an available selected MFA source retains its arguments")
+            .len()
+    }
+
+    /// Consume this source into its target and ordered argument recipes.
+    #[must_use]
+    pub fn into_parts(mut self) -> (Atom, Atom, Vec<SelectedEtfTermBuildRecipe>) {
+        (
+            self.module
+                .take()
+                .expect("a selected MFA source yields its module once"),
+            self.function
+                .take()
+                .expect("a selected MFA source yields its function once"),
+            self.arguments
+                .take()
+                .expect("a selected MFA source yields its arguments once"),
+        )
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for SelectedApplyMfaSource {
+    fn drop(&mut self) {
+        let parts = (
+            self.module.take(),
+            self.function.take(),
+            self.arguments.take(),
+        );
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(parts)))
+        {
+            retire_panic_payload_contained(incident);
+        }
+    }
+}
+
 /// Rootless callable identity for one selected native fun application.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -689,6 +796,7 @@ impl SelectedNativeApplyFunSource {
 pub struct NativeCallbackHandle {
     host_op_tx: HostOpSender,
     pending: NativeApplyPending,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     atom_table: Arc<AtomTable>,
     next_token: Arc<AtomicU64>,
 }
@@ -708,9 +816,12 @@ impl NativeCallbackHandle {
         atom_table: Arc<AtomTable>,
         next_token: Arc<AtomicU64>,
     ) -> Self {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _ = atom_table;
         Self {
             host_op_tx,
             pending,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             atom_table,
             next_token,
         }
@@ -723,6 +834,7 @@ impl NativeCallbackHandle {
     /// scheduler-heap [`Term`](dreamvm_term::Term) is consumed by
     /// [`OffHeapTerm::detach`] immediately and never outlives the closure, so
     /// only the off-heap vector is built.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn detach_args(&self, args: &[EtfTerm]) -> Result<Vec<OffHeapTerm>, NativeCallbackError> {
         args.iter()
             .map(|a| {
@@ -737,16 +849,17 @@ impl NativeCallbackHandle {
     /// outcome will be sent down. Non-blocking; does no VM work itself.
     ///
     /// `args` are ETF terms (the `Send`-safe currency the native sites and the
-    /// wire already speak); they are converted to VM terms here, next to the
-    /// caller, as the native file host does for `request_apply` arguments. The
-    /// selected MFA input still uses the inherited `OffHeapTerm` preparation;
-    /// its input cut remains separate from the bounded result terminal.
+    /// wire already speak). The default runtime converts them to VM terms next
+    /// to the caller. The selected runtime compiles the complete rootless
+    /// semantic source before publishing either a result sender or HostOp.
     ///
     /// # Errors
     ///
-    /// Returns [`NativeCallbackError::ArgConversion`] when an argument cannot
-    /// become a DREAM term, or [`NativeCallbackError::SchedulerGone`] when the
-    /// VM is no longer accepting callback work.
+    /// Returns [`NativeCallbackError::ArgConversion`] when a default-runtime
+    /// argument cannot become a DREAM term,
+    /// `NativeCallbackError::SelectedPreparation` when selected semantic
+    /// preparation fails, or [`NativeCallbackError::SchedulerGone`] when the VM
+    /// is no longer accepting callback work.
     ///
     /// # Panics
     ///
@@ -759,7 +872,16 @@ impl NativeCallbackHandle {
         function: Atom,
         args: Vec<EtfTerm>,
     ) -> Result<NativeCallbackReceiver, NativeCallbackError> {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let dream_args = self.detach_args(&args)?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let source = SelectedApplyMfaSource::from_etf(
+            module,
+            function,
+            &args,
+            self.host_op_tx.identity_domain(),
+        )
+        .map_err(NativeCallbackError::SelectedPreparation)?;
 
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -771,21 +893,24 @@ impl NativeCallbackHandle {
             .expect("native-apply registry poisoned")
             .insert(token, NativeCallbackSender { inner: reply_tx });
 
-        self.host_op_tx
-            .send(HostOp::ApplyMfaNative {
-                token,
-                module,
-                function,
-                args: dream_args,
-            })
-            .map_err(|_| {
-                // Scheduler gone: reclaim the deposited sender so it does not leak.
-                self.pending
-                    .lock()
-                    .expect("native-apply registry poisoned")
-                    .remove(&token);
-                NativeCallbackError::SchedulerGone
-            })?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let operation = HostOp::ApplyMfaNative {
+            token,
+            module,
+            function,
+            args: dream_args,
+        };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let operation = HostOp::ApplyMfaNative { token, source };
+
+        self.host_op_tx.send(operation).map_err(|_| {
+            // Scheduler gone: reclaim the deposited sender so it does not leak.
+            self.pending
+                .lock()
+                .expect("native-apply registry poisoned")
+                .remove(&token);
+            NativeCallbackError::SchedulerGone
+        })?;
 
         Ok(NativeCallbackReceiver { inner: reply_rx })
     }
@@ -1439,6 +1564,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn mfa_request_classifies_nested_exact_current_and_stale_identities() {
         let (handle, rx, domain) = handle_with_receiver();
         let exact = erly_symbols::Pid::new(Atom::known("nonode@nohost"), 7, 0, 0);
@@ -1469,6 +1595,76 @@ mod tests {
         };
         assert!(exact.local_parts(&domain).is_some());
         assert!(!stale.is_internal());
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_mfa_source_retains_target_and_argument_order() {
+        let (handle, rx, _domain) = handle_with_receiver();
+
+        let _reply = handle
+            .request(
+                Atom::known("erlang"),
+                Atom::known("element"),
+                vec![
+                    EtfTerm::Atom(Atom::known("first")),
+                    EtfTerm::Tuple(vec![EtfTerm::Atom(Atom::known("second"))]),
+                ],
+            )
+            .expect("selected callback request queues");
+        let HostOp::ApplyMfaNative { source, .. } =
+            rx.try_recv().expect("selected MFA request queued")
+        else {
+            panic!("expected selected MFA callback request");
+        };
+        assert_eq!(source.value_count(), 2);
+        let (module, function, arguments) = source.into_parts();
+        assert_eq!(module, Atom::known("erlang"));
+        assert_eq!(function, Atom::known("element"));
+        let atoms = arguments
+            .iter()
+            .map(|recipe| {
+                let mut atoms = Vec::new();
+                recipe
+                    .try_for_each_atom(|atom| {
+                        atoms.push(atom.as_str().to_owned());
+                        Ok::<_, core::convert::Infallible>(())
+                    })
+                    .unwrap();
+                atoms
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(atoms, [["first"], ["second"]]);
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_mfa_preparation_failure_publishes_nothing() {
+        let (handle, rx, _domain) = handle_with_receiver();
+        let oversized = EtfTerm::Tuple(vec![EtfTerm::Nil; 65_536]);
+
+        assert!(matches!(
+            handle.request(
+                Atom::known("erlang"),
+                Atom::known("identity"),
+                vec![oversized],
+            ),
+            Err(NativeCallbackError::SelectedPreparation(
+                SelectedEtfTermBuildRecipeFailure::Capacity
+            ))
+        ));
+        assert_eq!(handle.next_token.load(Ordering::Relaxed), 0);
+        assert!(
+            handle
+                .pending
+                .lock()
+                .expect("native-apply registry remains healthy")
+                .is_empty()
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
     }
 
     #[test]

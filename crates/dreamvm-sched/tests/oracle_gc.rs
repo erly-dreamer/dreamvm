@@ -87,16 +87,17 @@ fn gc_stress_oracle_matches_dream() {
 
         let call_result: CallResult = harness.call("gc_stress", "run", &args);
 
-        assert_matches_oracle(
-            &call_result,
-            &OracleEntry {
-                name: entry.name.clone(),
-                args: entry.args.clone(),
-                expected_value: entry.expected_value.clone(),
-                expected_exception: entry.expected_exception.clone(),
-                expected_reason: None,
-            },
-        );
+        let entry = OracleEntry {
+            name: entry.name.clone(),
+            args: entry.args.clone(),
+            expected_value: entry.expected_value.clone(),
+            expected_exception: entry.expected_exception.clone(),
+            expected_reason: None,
+        };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        assert_matches_oracle(&call_result, &entry);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert_matches_oracle(call_result, &entry);
     }
 }
 

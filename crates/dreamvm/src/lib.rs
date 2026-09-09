@@ -511,8 +511,8 @@ pub enum VmError {
         arity: u32,
     },
 
-    /// Scheduler-level error from `run_scheduled` (for example, the entry
-    /// process exited abnormally or the pool drained before it returned).
+    /// Entry preparation or scheduler-level error (for example, selected
+    /// argument projection failed or the pool drained before entry returned).
     #[error("scheduler error: {0}")]
     SchedulerError(String),
 
@@ -977,6 +977,8 @@ impl Vm {
     /// - [`VmError::UnknownFunction`]: module exists but exports no function
     ///   matching `(function, args.len())`.
     /// - [`VmError::CallError`]: uncaught exception or interpreter fault.
+    /// - [`VmError::SchedulerError`]: in the selected build, an argument could
+    ///   not be projected into portable ETF before process admission.
     ///
     pub fn call(&self, module: &str, function: &str, args: &[Term]) -> Result<VmRunValue, VmError> {
         // Enter the VM runtime handle so async BIFs (gen_tcp/ssl) can resolve
@@ -999,8 +1001,9 @@ impl Vm {
     /// - [`VmError::UnknownModule`]: no module with the given name loaded.
     /// - [`VmError::UnknownFunction`]: module exists but no matching export.
     /// - [`VmError::CallError`]: uncaught exception in the entry process.
-    /// - [`VmError::SchedulerError`]: pool drained without the entry process
-    ///   returning (indicates a DREAM scheduler bug; fail-fast is correct here).
+    /// - [`VmError::SchedulerError`]: selected argument projection failed
+    ///   before admission, or the pool drained without the entry process
+    ///   returning.
     pub fn run_scheduled(
         &self,
         module: &str,
@@ -1057,12 +1060,23 @@ impl Vm {
             .get(&module_idx)
             .map(Arc::clone)
             .expect("the published scheduler-seed snapshot retains every source module");
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let entry = dreamvm_sched::EntryPoint {
+            function: function_idx,
+            args: args.to_vec(),
+        };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let entry = {
+            let portable_args = args
+                .iter()
+                .map(dreamvm_etf::dream_to_etf)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| VmError::SchedulerError(error.to_string()))?;
+            scheduler.prepare_selected_direct_entry(function_idx, &portable_args)?
+        };
         let entry_pid = scheduler.try_spawn_activated_module(
             activated,
-            dreamvm_sched::EntryPoint {
-                function: function_idx,
-                args: args.to_vec(),
-            },
+            entry,
             dreamvm_sched::SpawnOpts::default(),
         )?;
 
@@ -1072,7 +1086,10 @@ impl Vm {
                 function: function.to_string(),
                 arity,
             },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             dreamvm_interp::InterpError::Exception(_) => VmError::CallError(e),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            dreamvm_interp::InterpError::OwnedUncaughtException(_) => VmError::CallError(e),
             other => VmError::SchedulerError(other.to_string()),
         })
     }

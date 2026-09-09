@@ -420,6 +420,7 @@ impl RuntimeHostEffects {
                 reason,
                 ack,
             } if &from == resident => ResidentHostOp::Exit { to, reason, ack },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::ApplyMfa {
                 device_pid,
                 token,
@@ -432,6 +433,12 @@ impl RuntimeHostEffects {
                 function,
                 args,
             },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            HostOp::ApplyMfa {
+                device_pid,
+                token,
+                source,
+            } if &device_pid == resident => ResidentHostOp::ApplyMfa { token, source },
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::ArmNativeTimer {
                 ref_,

@@ -114,6 +114,17 @@ and `VmError::DirectSpawn`.
 private scheduler owns the sole activation and publication authority for that
 invocation, so no second facade registry can coexist with its exact owners.
 
+In the selected term-kernel build, the facade converts each public legacy
+`Term` argument to portable ETF before direct admission. The scheduler compiles
+that portable source into heap-independent `OwnedTerm` values, then imports the
+complete argument batch through the unpublished child's fresh heap scope. The
+selected `EntryPoint` therefore carries no resident word, and validation,
+process reservation, argument installation, task construction, and publication
+remain one ordered direct-entry transaction. The default facade keeps its
+existing `Term` entry path unchanged. If a selected facade argument cannot be
+projected into portable ETF, `Vm::call` and `Vm::run_scheduled` return
+`VmError::SchedulerError` before reserving or publishing the entry process.
+
 ## BIF composition
 
 `build_bif_table` begins with inventory registrations, then explicitly extends

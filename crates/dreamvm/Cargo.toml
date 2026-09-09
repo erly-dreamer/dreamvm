@@ -80,6 +80,7 @@ dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon" }
 dreamvm-bif-password = { path = "../dreamvm-bif-password" }
 dreamvm-bif-ssl = { path = "../dreamvm-bif-ssl" }
 dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-etf = { path = "../dreamvm-etf" }
 inventory = { workspace = true }
 dreamvm-ets = { path = "../dreamvm-ets" }
 dreamvm-interp = { path = "../dreamvm-interp" }
@@ -91,6 +92,7 @@ dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-sched = { path = "../dreamvm-sched" }
 dreamvm-term = { path = "../dreamvm-term" }
+erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -122,11 +124,6 @@ dreamvm-process = { path = "../dreamvm-process" }
 # default features, so this facade can keep that transitive test graph on the
 # selected term boundary without adding a production dependency.
 dreamvm-node = { path = "../dreamvm-node", default-features = false }
-# ADR 0015 C4 differential (crates/dreamvm/tests/file_diff_oracle.rs): decode the
-# OTP `term_to_binary/1` oracle bytes into a DREAM `Term` for a structural,
-# encoding-agnostic compare against DREAM's own `file:*` result.
-dreamvm-etf = { path = "../dreamvm-etf" }
-erly-etf = { workspace = true }
 # R3 install_release probe (crates/dreamvm/tests/r3_install_release_probe.rs):
 # observe the committed RELEASES registry transition via erly-release's reader
 # (parse_releases / ReleaseEntry / ReleaseStatus), per ADR-0008's R3 chunk.

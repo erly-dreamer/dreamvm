@@ -127,13 +127,16 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_etf::etf_to_dream_in_domain;
 use dreamvm_process::{FreshPidReservation, PidDirectory, PidGenerator};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::transfer_off_heap_term_to_vm;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{OffHeapTerm, Term as DreamTerm};
 use dreamvm_term::{
-    OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term as DreamTerm, VmIdentityDomain,
-    VmIdentityError, next_ref_counter, ref_counter_words,
+    Pid as DreamPid, Ref as DreamRef, VmIdentityDomain, VmIdentityError, next_ref_counter,
+    ref_counter_words,
 };
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{
@@ -171,8 +174,8 @@ pub use native_callback::{
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use native_callback::{
-    NativeCallbackProjectionError, SelectedNativeApplyFunSource, SelectedNativeApplyFunTarget,
-    SelectedNativeApplyOutcome, SelectedNativeApplyReply,
+    NativeCallbackProjectionError, SelectedApplyMfaSource, SelectedNativeApplyFunSource,
+    SelectedNativeApplyFunTarget, SelectedNativeApplyOutcome, SelectedNativeApplyReply,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use query::LargestProcessMemoryAggregation;
@@ -284,6 +287,7 @@ pub struct DreamSubstrateTx {
     /// The VM identity retained by every local pid and reference this seam mints.
     identity_domain: VmIdentityDomain,
     /// The shared node atom table, for etf -> DREAM term conversion.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     atom_table: Arc<AtomTable>,
     /// Snapshot of the host's own registered names, for `whereis`.
     own_names: Mutex<HashMap<Atom, DreamPid>>,
@@ -539,12 +543,15 @@ impl DreamSubstrateTx {
     pub fn new(tx: HostOpSender, pid_gen: Arc<PidGenerator>, atom_table: Arc<AtomTable>) -> Self {
         let identity_domain = tx.identity_domain().clone();
         let pid_directory = tx.pid_directory_handle();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _ = atom_table;
         Self {
             tx: HostEffectLane::Trusted(tx),
             pid_gen,
             pid_directory,
             resident_spawn_restricted: false,
             identity_domain,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             atom_table,
             own_names: Mutex::new(HashMap::new()),
             self_pid: Mutex::new(None),
@@ -614,12 +621,15 @@ impl DreamSubstrateTx {
     ) -> Self {
         let identity_domain = tx.identity_domain().clone();
         let pid_directory = tx.pid_directory_handle();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _ = atom_table;
         Self {
             tx: HostEffectLane::Trusted(tx),
             pid_gen,
             pid_directory,
             resident_spawn_restricted: false,
             identity_domain,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             atom_table,
             own_names: Mutex::new(HashMap::new()),
             self_pid: Mutex::new(None),
@@ -661,12 +671,15 @@ impl DreamSubstrateTx {
     ) -> Self {
         let identity_domain = effects.identity_domain().clone();
         let self_pid = effects.pid().clone();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _ = atom_table;
         Self {
             tx: HostEffectLane::Resident(effects),
             pid_gen,
             pid_directory: None,
             resident_spawn_restricted: true,
             identity_domain,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             atom_table,
             own_names: Mutex::new(HashMap::new()),
             self_pid: Mutex::new(Some(self_pid)),
@@ -1107,6 +1120,7 @@ impl DreamSubstrateTx {
     /// reference values. Re-entering through the VM domain here restores local
     /// authority only for the exact current node incarnation; stale and foreign
     /// identities remain external.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn to_dream(&self, term: &EtfTerm) -> Result<DreamTerm, SubstrateError> {
         etf_to_dream_in_domain(term, &self.atom_table, &self.identity_domain, None)
             .map_err(|e| SubstrateError::TermConversion(e.to_string()))
@@ -1602,20 +1616,34 @@ impl NodeSubstrate for DreamSubstrateTx {
         function: Atom,
         args: Vec<EtfTerm>,
     ) -> Result<(), Self::Error> {
-        // Convert the etf args to DREAM terms here (next to the host, off the
-        // scheduler thread), as `send` converts its payload; the
-        // drain then spawns the transient applier with no further conversion.
-        let args = args
-            .iter()
-            .map(|arg| self.to_dream(arg).map(|term| OffHeapTerm::detach(&term)))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.push(HostOp::ApplyMfa {
-            device_pid: self.import_source_erased_pid(device),
-            token,
-            module,
-            function,
-            args,
-        })
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            // Convert the etf args to DREAM terms here (next to the host, off the
+            // scheduler thread), as `send` converts its payload; the
+            // drain then spawns the transient applier with no further conversion.
+            let args = args
+                .iter()
+                .map(|arg| self.to_dream(arg).map(|term| OffHeapTerm::detach(&term)))
+                .collect::<Result<Vec<_>, _>>()?;
+            self.push(HostOp::ApplyMfa {
+                device_pid: self.import_source_erased_pid(device),
+                token,
+                module,
+                function,
+                args,
+            })
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let source =
+                SelectedApplyMfaSource::from_etf(module, function, &args, &self.identity_domain)
+                    .map_err(|error| SubstrateError::TermConversion(error.to_string()))?;
+            self.push(HostOp::ApplyMfa {
+                device_pid: self.import_source_erased_pid(device),
+                token,
+                source,
+            })
+        }
     }
 
     fn start_timer(

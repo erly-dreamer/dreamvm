@@ -151,6 +151,14 @@ enum SelectedFiberEvalAdmission {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedFiberEvalJoinedAdmission<P> {
+    Ready(DreamPid),
+    Retry(crate::task::PreparedResidentFiberEval, P),
+    Unavailable(crate::task::PreparedResidentFiberEval, P),
+    Fatal(P),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedFiberResolverAdmission {
     Ready {
         runner: DreamPid,
@@ -279,6 +287,52 @@ impl ReservedBeamProcess<'_> {
                 InitialMembership::Queued,
             )
             .map_err(|_| DirectSpawnError::SystemLimit)?;
+        let resident = seat.install();
+        if let Some(placement) = placement {
+            placement.publish();
+        }
+        assert!(
+            publication.try_publish(),
+            "a private BEAM PID publishes once"
+        );
+        let _ = resident.commit();
+        Ok(pid)
+    }
+
+    /// Publish after one caller-owned, allocation-complete previsibility join.
+    ///
+    /// Every fallible process and resident-seat preparation completes before
+    /// `join` receives the private PID. The join therefore forms part of the
+    /// no-error publication tail: it must consume only authority whose
+    /// capacity was reserved by the caller and cannot expose the process.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn publish_after_join<P>(
+        self,
+        kernel: &mut crate::ProcessKernel,
+        payload: P,
+        join: impl FnOnce(&DreamPid, P),
+    ) -> Result<DreamPid, (DirectSpawnError, P)> {
+        let Self {
+            process,
+            placement,
+            task,
+        } = self;
+        let pid = process.pid().clone();
+        let (candidate, mut publication) = match process.into_runtime_admission() {
+            Ok(prepared) => prepared,
+            Err(_) => return Err((DirectSpawnError::SystemLimit, payload)),
+        };
+        let seat = match kernel.residents.prepare_runtime_seat(
+            candidate,
+            &publication,
+            ResidentExecution::Active(ActiveExecution::Beam(Box::new(task))),
+            InitialMembership::Queued,
+        ) {
+            Ok(seat) => seat,
+            Err(_) => return Err((DirectSpawnError::SystemLimit, payload)),
+        };
+
+        join(&pid, payload);
         let resident = seat.install();
         if let Some(placement) = placement {
             placement.publish();
@@ -2042,6 +2096,54 @@ impl Scheduler {
             .publish_selected_message_owned_build_plan(&target, plan, owned, true);
     }
 
+    /// Compile portable ETF arguments into canonical owners for one direct
+    /// selected entry. No process word or heap scope crosses this boundary.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_direct_entry(
+        &self,
+        function: AtomIndex,
+        args: &[erly_etf::Term],
+    ) -> Result<EntryPoint, DirectSpawnError> {
+        use dreamvm_etf::{SelectedEtfTermBuildLimits, SelectedEtfTermBuildRecipe};
+
+        const LIMITS: SelectedEtfTermBuildLimits =
+            SelectedEtfTermBuildLimits::new(65_536, 32 * 1024 * 1024);
+
+        let mut arguments = Vec::new();
+        arguments
+            .try_reserve_exact(args.len())
+            .map_err(|_| DirectSpawnError::SystemLimit)?;
+        let atom_table = self.kernel.state().arc_atom_table();
+        for argument in args {
+            let recipe = SelectedEtfTermBuildRecipe::from_structurally_validated(
+                argument,
+                self.kernel.state().identity_domain(),
+                LIMITS,
+            )
+            .map_err(|_| DirectSpawnError::SystemLimit)?;
+            let plan = recipe
+                .prepare_plan()
+                .map_err(|_| DirectSpawnError::SystemLimit)?;
+            let (argument, retirement_incident) =
+                dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                    self.kernel.state().term_domain_lease(),
+                    Vec::new(),
+                    plan,
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                )
+                .map_err(|_| DirectSpawnError::SystemLimit)?;
+            if retirement_incident {
+                return Err(DirectSpawnError::SystemLimit);
+            }
+            arguments.push(argument);
+        }
+        Ok(EntryPoint {
+            function,
+            args: arguments,
+        })
+    }
+
     /// Spawn a new process that will execute `entry` against `module`.
     ///
     /// The process and BEAM task are joined in `ResidentStore` and enqueued on
@@ -2294,6 +2396,7 @@ impl Scheduler {
         reserved.publish(&mut self.kernel)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn spawn_beam_fiber_entry(
         &mut self,
         module: Arc<ActivatedExecutionModule>,
@@ -2454,6 +2557,7 @@ impl Scheduler {
         })
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn reserve_direct_beam_process<'placement>(
         kernel: &mut crate::ProcessKernel,
         placement_directory: &'placement dreamvm_resources::cross_sched::MigrationOverride,
@@ -2539,6 +2643,149 @@ impl Scheduler {
         })
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn reserve_direct_beam_process<'placement>(
+        kernel: &mut crate::ProcessKernel,
+        placement_directory: &'placement dreamvm_resources::cross_sched::MigrationOverride,
+        scheduler_count: usize,
+        module: Arc<ActivatedExecutionModule>,
+        entry: EntryPoint,
+        opts: SpawnOpts,
+    ) -> Result<ReservedBeamProcess<'placement>, DirectSpawnError> {
+        use dreamvm_gc::ProcessRegionOwnedTermImportBatchInstallPreparationFailure as ImportFailure;
+
+        let EntryPoint { function, args } = entry;
+        let argument_count = args.len();
+        let arity = u32::try_from(argument_count).map_err(|_| DirectSpawnError::ArityOverflow {
+            arity: argument_count,
+        })?;
+        if !module.belongs_to_vm(kernel.state().identity_domain()) {
+            return Err(DirectSpawnError::ForeignModule {
+                module: module.module().module_name().clone(),
+            });
+        }
+        let portable = module.module();
+        let module_name =
+            module
+                .atom(portable.name)
+                .cloned()
+                .ok_or_else(|| DirectSpawnError::ForeignModule {
+                    module: portable.module_name().clone(),
+                })?;
+        let entry_ip = portable
+            .resolve_function(function.atom(), arity)
+            .ok_or_else(|| DirectSpawnError::UndefinedFunction {
+                module: module_name,
+                function: function.clone(),
+                arity,
+            })?;
+
+        let identity_domain = kernel.state().identity_domain().clone();
+        let admission_home = kernel.state().cross_sched_home();
+        #[cfg(all(test, feature = "fault-inject"))]
+        if direct_admission_failpoint(DirectAdmissionFailpoint::BeforeProcessReservation, None) {
+            return Err(DirectSpawnError::SystemLimit);
+        }
+
+        let mut process = kernel
+            .reserve_direct_process(opts)
+            .map_err(|_| DirectSpawnError::SystemLimit)?;
+        let pid = process.pid().clone();
+        #[cfg(all(test, feature = "fault-inject"))]
+        if direct_admission_failpoint(
+            DirectAdmissionFailpoint::AfterProcessReservation,
+            Some(&pid),
+        ) {
+            return Err(DirectSpawnError::SystemLimit);
+        }
+
+        let placement = if let Some(home) = admission_home
+            && crate::scheduler_set::home_index(&pid, &identity_domain, scheduler_count)
+                != Some(home)
+        {
+            Some(
+                placement_directory
+                    .prepare_fresh_set(&pid, home)
+                    .map_err(direct_placement_reservation_error)?,
+            )
+        } else {
+            None
+        };
+        #[cfg(all(test, feature = "fault-inject"))]
+        if direct_admission_failpoint(
+            DirectAdmissionFailpoint::AfterPlacementReservation,
+            Some(&pid),
+        ) {
+            return Err(DirectSpawnError::SystemLimit);
+        }
+
+        let mut interp = process
+            .with_initial_term_scope(|scope| {
+                ProcessImpl::<LatencyPolicy>::prepare_selected_spawn_in_term_scope(
+                    pid.clone(),
+                    &scope,
+                    argument_count,
+                )
+            })
+            .ok_or(DirectSpawnError::SystemLimit)?;
+        let mut arguments = Some(args);
+        if argument_count != 0 {
+            let atom_table = kernel.state().arc_atom_table();
+            let lease = kernel.state().term_domain_lease();
+            let import = process.with_selected_direct_entry_term_scope(|mut scope, roots| {
+                interp
+                    .with_selected_spawn_argument_slots(argument_count, |outputs| {
+                        let prepared = scope.prepare_guarded_owned_term_import_batch_install(
+                            lease,
+                            &mut arguments,
+                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                            outputs,
+                            |admission| {
+                                let admitted = roots.admit(admission);
+                                debug_assert!(admitted.is_empty());
+                                Ok::<_, core::convert::Infallible>(
+                                    dreamvm_gc::Rootset::with_capacity(0),
+                                )
+                            },
+                        );
+                        let installer = match prepared {
+                            Ok(installer) => installer,
+                            Err(
+                                ImportFailure::Inventory(_)
+                                | ImportFailure::RootScratchAllocationFailure,
+                            ) => return SelectedFreshChildImport::Retry,
+                            Err(
+                                ImportFailure::TermDomain(_)
+                                | ImportFailure::OwnedTerm(_)
+                                | ImportFailure::OutputArity { .. },
+                            ) => return SelectedFreshChildImport::Fatal,
+                        };
+                        match installer.install_import_batch() {
+                            Ok(commit) if !commit.retirement_incident => {
+                                SelectedFreshChildImport::Installed
+                            }
+                            Ok(_) | Err(_) => SelectedFreshChildImport::Fatal,
+                        }
+                    })
+                    .expect("a validated BEAM arity fits the reserved X bank")
+            });
+            match import {
+                Ok(SelectedFreshChildImport::Installed) => {}
+                Ok(SelectedFreshChildImport::Retry)
+                | Ok(SelectedFreshChildImport::Fatal)
+                | Err(_) => return Err(DirectSpawnError::SystemLimit),
+            }
+        }
+        debug_assert!(arguments.as_ref().is_none_or(Vec::is_empty));
+        interp.ip = entry_ip;
+        let task = Task::new(pid.clone(), interp, module);
+        Ok(ReservedBeamProcess {
+            process,
+            placement,
+            task,
+        })
+    }
+
     /// Admit one private selected Fiber Eval child from canonical argument
     /// owners, then publish it only after every fallible import step completes.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -2546,6 +2793,27 @@ impl Scheduler {
         &mut self,
         request: crate::task::PreparedResidentFiberEval,
     ) -> SelectedFiberEvalAdmission {
+        match self.spawn_selected_fiber_eval_runner_after_join(request, (), |_, _, ()| {}) {
+            SelectedFiberEvalJoinedAdmission::Ready(pid) => SelectedFiberEvalAdmission::Ready(pid),
+            SelectedFiberEvalJoinedAdmission::Retry(request, ()) => {
+                SelectedFiberEvalAdmission::Retry(request)
+            }
+            SelectedFiberEvalJoinedAdmission::Unavailable(request, ()) => {
+                SelectedFiberEvalAdmission::Unavailable(request)
+            }
+            SelectedFiberEvalJoinedAdmission::Fatal(()) => SelectedFiberEvalAdmission::Fatal,
+        }
+    }
+
+    /// Prepare one selected Fiber Eval child and join caller authority at the
+    /// allocation-complete edge immediately before process visibility.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn spawn_selected_fiber_eval_runner_after_join<P>(
+        &mut self,
+        request: crate::task::PreparedResidentFiberEval,
+        payload: P,
+        join: impl FnOnce(&mut crate::io::SchedulerIo, &DreamPid, P),
+    ) -> SelectedFiberEvalJoinedAdmission<P> {
         use dreamvm_gc::ProcessRegionOwnedTermImportBatchInstallPreparationFailure as ImportFailure;
 
         let crate::task::PreparedResidentFiberEval {
@@ -2556,13 +2824,14 @@ impl Scheduler {
         } = request;
         let argument_count = arguments.len();
         let Ok(arity) = u32::try_from(argument_count) else {
-            return SelectedFiberEvalAdmission::Unavailable(
+            return SelectedFiberEvalJoinedAdmission::Unavailable(
                 crate::task::PreparedResidentFiberEval {
                     module,
                     function,
                     deadline_ms,
                     arguments,
                 },
+                payload,
             );
         };
         let module_idx = AtomIndex::pack(module.clone(), 0, 0);
@@ -2574,13 +2843,14 @@ impl Scheduler {
             module
         } else {
             let Some(module_owner) = self.acquire_current_dispatch_module(&module_idx) else {
-                return SelectedFiberEvalAdmission::Unavailable(
+                return SelectedFiberEvalJoinedAdmission::Unavailable(
                     crate::task::PreparedResidentFiberEval {
                         module,
                         function,
                         deadline_ms,
                         arguments,
                     },
+                    payload,
                 );
             };
             if module_owner
@@ -2588,32 +2858,34 @@ impl Scheduler {
                 .resolve_function(function_idx.atom(), arity)
                 .is_none()
             {
-                return SelectedFiberEvalAdmission::Unavailable(
+                return SelectedFiberEvalJoinedAdmission::Unavailable(
                     crate::task::PreparedResidentFiberEval {
                         module,
                         function,
                         deadline_ms,
                         arguments,
                     },
+                    payload,
                 );
             }
             module_owner
         };
         if !activated.belongs_to_vm(self.kernel.state().identity_domain()) {
             drop(arguments);
-            return SelectedFiberEvalAdmission::Fatal;
+            return SelectedFiberEvalJoinedAdmission::Fatal(payload);
         }
         let Some(entry_ip) = activated
             .module()
             .resolve_function(function_idx.atom(), arity)
         else {
-            return SelectedFiberEvalAdmission::Unavailable(
+            return SelectedFiberEvalJoinedAdmission::Unavailable(
                 crate::task::PreparedResidentFiberEval {
                     module,
                     function,
                     deadline_ms,
                     arguments,
                 },
+                payload,
             );
         };
 
@@ -2622,12 +2894,15 @@ impl Scheduler {
         let mut process = match self.kernel.reserve_direct_process(SpawnOpts::default()) {
             Ok(process) => process,
             Err(_) => {
-                return SelectedFiberEvalAdmission::Retry(crate::task::PreparedResidentFiberEval {
-                    module,
-                    function,
-                    deadline_ms,
-                    arguments,
-                });
+                return SelectedFiberEvalJoinedAdmission::Retry(
+                    crate::task::PreparedResidentFiberEval {
+                        module,
+                        function,
+                        deadline_ms,
+                        arguments,
+                    },
+                    payload,
+                );
             }
         };
         let pid = process.pid().clone();
@@ -2641,13 +2916,14 @@ impl Scheduler {
             match self.env.migration_override.prepare_fresh_set(&pid, home) {
                 Ok(placement) => Some(placement),
                 Err(_) => {
-                    return SelectedFiberEvalAdmission::Retry(
+                    return SelectedFiberEvalJoinedAdmission::Retry(
                         crate::task::PreparedResidentFiberEval {
                             module,
                             function,
                             deadline_ms,
                             arguments,
                         },
+                        payload,
                     );
                 }
             }
@@ -2702,7 +2978,7 @@ impl Scheduler {
             match import {
                 Ok(SelectedFreshChildImport::Installed) => {}
                 Ok(SelectedFreshChildImport::Retry) => {
-                    return SelectedFiberEvalAdmission::Retry(
+                    return SelectedFiberEvalJoinedAdmission::Retry(
                         crate::task::PreparedResidentFiberEval {
                             module,
                             function,
@@ -2711,10 +2987,11 @@ impl Scheduler {
                                 .take()
                                 .expect("a retryable child import retains every argument"),
                         },
+                        payload,
                     );
                 }
                 Ok(SelectedFreshChildImport::Fatal) | Err(_) => {
-                    return SelectedFiberEvalAdmission::Fatal;
+                    return SelectedFiberEvalJoinedAdmission::Fatal(payload);
                 }
             }
         }
@@ -2725,9 +3002,12 @@ impl Scheduler {
             placement,
             task: Task::new(pid.clone(), interp, activated),
         };
-        match reserved.publish(&mut self.kernel) {
-            Ok(pid) => SelectedFiberEvalAdmission::Ready(pid),
-            Err(_) => SelectedFiberEvalAdmission::Fatal,
+        let io = &mut self.io;
+        match reserved.publish_after_join(&mut self.kernel, payload, |pid, payload| {
+            join(io, pid, payload);
+        }) {
+            Ok(pid) => SelectedFiberEvalJoinedAdmission::Ready(pid),
+            Err((_error, payload)) => SelectedFiberEvalJoinedAdmission::Fatal(payload),
         }
     }
 
@@ -9666,6 +9946,7 @@ impl Scheduler {
     #[cfg(feature = "term-heap-kernel-migration")]
     fn selected_native_continuation_pending(&self) -> bool {
         self.io.pending_selected_native_apply_result_head.is_some()
+            || self.io.pending_selected_apply_mfa.is_some()
             || self.io.pending_selected_native_apply_fun.is_some()
     }
 

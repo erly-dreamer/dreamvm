@@ -21,9 +21,11 @@ use dreamvm_messaging::{
 use dreamvm_process::{DirectoryGeneration, PidDirectory};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::RustPanicMessage;
-use dreamvm_term::{OffHeapTerm, Pid, Ref, VmIdentityDomain};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::OffHeapTerm;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{OwnedTerm, PreparedTermBuildPlan};
+use dreamvm_term::{Pid, Ref, VmIdentityDomain};
 use erly_symbols::{Atom, NodeName};
 
 use crate::{EvalArgs, LiveNodeIdentity};
@@ -889,6 +891,16 @@ fn retire_selected_native_exit_source(source: SelectedNativeExitSource) {
     };
     if let Err(replacement) =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+    {
+        std::mem::forget(replacement);
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn retire_selected_apply_mfa_source(source: crate::SelectedApplyMfaSource) {
+    if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)))
+        && let Err(replacement) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
     {
         std::mem::forget(replacement);
     }
@@ -2410,11 +2422,18 @@ pub enum HostOp {
         /// The `get_until` token correlating the result to the suspended request.
         token: u64,
         /// The tokenizer module (e.g. `io_lib`).
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         module: Atom,
         /// The tokenizer function (e.g. `get_until`).
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         function: Atom,
         /// The apply args (`[S, Data1, Enc, Xtra]`), already DREAM-converted.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         args: Vec<OffHeapTerm>,
+        /// Rootless target and ordered semantic arguments prepared before
+        /// selected ingress.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        source: crate::SelectedApplyMfaSource,
     },
 
     /// Evaluate `catch module:function(args)` on the VM and hand the outcome
@@ -2444,11 +2463,18 @@ pub enum HostOp {
         /// scheduler's native-apply registry.
         token: u64,
         /// The module to apply.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         module: Atom,
         /// The function to apply.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         function: Atom,
         /// The apply args, already DREAM-converted.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         args: Vec<OffHeapTerm>,
+        /// Rootless target and ordered semantic arguments prepared before
+        /// selected ingress.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        source: crate::SelectedApplyMfaSource,
     },
 
     /// Apply an Erlang closure value (not an `M:F`) on the VM and hand the
@@ -2895,11 +2921,17 @@ pub enum ResidentHostOp {
         /// Correlation token.
         token: u64,
         /// Module atom.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         module: Atom,
         /// Function atom.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         function: Atom,
         /// Detached arguments.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         args: Vec<OffHeapTerm>,
+        /// Rootless selected target and ordered semantic arguments.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        source: crate::SelectedApplyMfaSource,
     },
     /// Arm a native timer owned by this resident.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -3070,6 +3102,7 @@ impl ResidentHostOp {
                 reason,
                 ack,
             },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::ApplyMfa {
                 token,
                 module,
@@ -3081,6 +3114,12 @@ impl ResidentHostOp {
                 module,
                 function,
                 args,
+            },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ApplyMfa { token, source } => HostOp::ApplyMfa {
+                device_pid: pid,
+                token,
+                source,
             },
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::ArmNativeTimer {
@@ -3200,6 +3239,10 @@ impl ResidentHostOp {
             }
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::TerminateSelf { .. } => {}
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ApplyMfa { source, .. } => retire_selected_apply_mfa_source(source),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            Self::ApplyMfa { .. } => {}
             Self::SupervisedHostTaskStopped { .. }
             | Self::Monitor { ack: None, .. }
             | Self::CommitMonitor { .. }
@@ -3207,7 +3250,6 @@ impl ResidentHostOp {
             | Self::Link { ack: None, .. }
             | Self::CommitLink { .. }
             | Self::Unlink { ack: None, .. }
-            | Self::ApplyMfa { .. }
             | Self::CommitNativeTimer { .. }
             | Self::CancelNativeTimer { ack: None, .. } => {}
             #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -3730,6 +3772,7 @@ impl ResidentHostEffects {
                 reason,
                 ack,
             } if &from == resident => ResidentHostOp::Exit { to, reason, ack },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::ApplyMfa {
                 device_pid,
                 token,
@@ -3742,6 +3785,12 @@ impl ResidentHostEffects {
                 function,
                 args,
             },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            HostOp::ApplyMfa {
+                device_pid,
+                token,
+                source,
+            } if &device_pid == resident => ResidentHostOp::ApplyMfa { token, source },
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::ArmNativeTimer {
                 ref_,

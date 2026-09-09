@@ -237,7 +237,12 @@ fn interp_oracle_passes() {
             };
             let oracle_entry = to_oracle_entry(entry);
             match &entry.known_divergence {
-                None => assert_matches_oracle(&call_result, &oracle_entry),
+                None => {
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    assert_matches_oracle(&call_result, &oracle_entry);
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    assert_matches_oracle(call_result, &oracle_entry);
+                }
                 Some(reason) => assert_known_divergence(entry, &call_result, reason),
             }
             total_verified += 1;

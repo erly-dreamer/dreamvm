@@ -66,7 +66,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 #[cfg(feature = "runtime")]
-pub use dreamvm::Term;
+pub use dreamvm::{Term, VmRunValue};
 #[cfg(feature = "runtime")]
 use dreamvm::{Vm, VmError};
 #[cfg(not(feature = "runtime"))]
@@ -273,7 +273,7 @@ impl Default for Harness {
 #[cfg(feature = "runtime")]
 pub struct CallResult {
     /// The raw result from [`Vm::call`].
-    pub result: Result<Term, VmError>,
+    pub result: Result<VmRunValue, VmError>,
 }
 
 #[cfg(feature = "runtime")]
@@ -283,10 +283,25 @@ impl CallResult {
     /// # Panics
     ///
     /// Panics with a descriptive message if the call returned an error.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn expect_ok(self) -> Term {
         match self.result {
             Ok(t) => t,
             Err(e) => panic!("expected Ok result, got Err: {e}"),
+        }
+    }
+
+    /// Assert the selected call succeeded and return its heap-independent
+    /// owner.
+    ///
+    /// # Panics
+    ///
+    /// Panics with a descriptive message if the call returned an error.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn expect_ok(self) -> VmRunValue {
+        match self.result {
+            Ok(value) => value,
+            Err(error) => panic!("expected Ok result, got Err: {error}"),
         }
     }
 
@@ -297,6 +312,7 @@ impl CallResult {
     /// Panics if the call returned `Ok` or if it returned a non-exception VM
     /// error (e.g. `UnknownModule` or an interpreter fault that is not a
     /// user-visible exception).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn expect_exception(self) -> dreamvm_error::Exception {
         match self.result {
             Err(VmError::CallError(interp_err)) => {
@@ -317,16 +333,64 @@ impl CallResult {
         }
     }
 
+    /// Assert the selected call raised an exception and return its exact
+    /// heap-independent terminal.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the call returned `Ok` or if it returned a non-exception VM
+    /// error.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn expect_exception(self) -> dreamvm_interp::OwnedUncaughtException {
+        match self.result {
+            Err(VmError::CallError(interp_err)) => match interp_err {
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => exception,
+                other => panic!(
+                    "expected exception (InterpError::OwnedUncaughtException), \
+                     got interpreter fault: {other}"
+                ),
+            },
+            Err(other) => panic!("expected exception (CallError), got: {other}"),
+            Ok(value) => panic!("expected exception, got Ok({value:?})"),
+        }
+    }
+
     /// Assert that the call returned a specific value.
     ///
     /// # Panics
     ///
     /// Panics if the result is `Err` or if the returned term differs from
     /// `expected`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn expect_value(self, expected: Term) {
         let got = self.expect_ok();
         assert_eq!(
             got, expected,
+            "CallResult: expected {expected:?}, got {got:?}"
+        );
+    }
+
+    /// Assert that the selected call returned a value equal to `expected`.
+    ///
+    /// The selected result remains an [`VmRunValue`] owner and is projected
+    /// directly to ETF for the assertion. It is never reconstructed as a
+    /// legacy owning [`Term`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the result is `Err`, either value cannot be represented as
+    /// ETF, or the projected values differ.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn expect_value(self, expected: Term) {
+        let got = self.expect_ok();
+        let got = dreamvm_etf::owned_to_etf(got).unwrap_or_else(|error| {
+            panic!("CallResult: selected result projection failed: {error}")
+        });
+        let expected_value = dreamvm_etf::dream_to_etf(&expected).unwrap_or_else(|error| {
+            panic!("CallResult: expected value projection failed: {error}")
+        });
+        assert_eq!(
+            got, expected_value,
             "CallResult: expected {expected:?}, got {got:?}"
         );
     }
@@ -392,10 +456,14 @@ impl<'a> CallBuilder<'a> {
     pub fn then_exception(self, class: dreamvm_error::Class) {
         let result = self.harness.call(&self.module, &self.function, &self.args);
         let exc = result.expect_exception();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let observed = exc.class;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let observed = exc.class();
         assert_eq!(
-            exc.class, class,
+            observed, class,
             "then_exception: expected class {class:?}, got {:?}",
-            exc.class
+            observed
         );
     }
 }
@@ -483,6 +551,10 @@ pub fn load_oracle(path: impl AsRef<Path>) -> Result<OracleFile, HarnessError> {
 ///
 /// Panics with a diff-shaped message on any mismatch.
 ///
+/// The default composition borrows `call_result`. The selected term-kernel
+/// composition consumes it so each heap-independent result or exception owner
+/// can be projected without cloning.
+///
 /// # Term-notation coverage
 ///
 /// `expected_value` and `expected_reason` are parsed via
@@ -495,12 +567,17 @@ pub fn load_oracle(path: impl AsRef<Path>) -> Result<OracleFile, HarnessError> {
 /// checked through this function; call [`parse_term_with_bindings`] from the
 /// consuming test instead.
 #[cfg(feature = "runtime")]
-pub fn assert_matches_oracle(call_result: &CallResult, entry: &OracleEntry) {
-    match (
-        &call_result.result,
-        &entry.expected_value,
-        &entry.expected_exception,
-    ) {
+pub fn assert_matches_oracle(
+    #[cfg(not(feature = "term-heap-kernel-migration"))] call_result: &CallResult,
+    #[cfg(feature = "term-heap-kernel-migration")] call_result: CallResult,
+    entry: &OracleEntry,
+) {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let result = &call_result.result;
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let result = call_result.result;
+
+    match (result, &entry.expected_value, &entry.expected_exception) {
         // Normal return expected.
         (Ok(got), Some(expected_str), None) => {
             let expected_term = parse_term_notation(expected_str).unwrap_or_else(|e| {
@@ -509,14 +586,37 @@ pub fn assert_matches_oracle(call_result: &CallResult, entry: &OracleEntry) {
                     entry.name, expected_str
                 )
             });
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             assert_eq!(
                 *got, expected_term,
                 "oracle entry {:?}: expected {expected_str:?}, got {got:?}",
                 entry.name
             );
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                let got_value = dreamvm_etf::owned_to_etf(got).unwrap_or_else(|error| {
+                    panic!(
+                        "oracle entry {:?}: cannot project selected result: {error}",
+                        entry.name
+                    )
+                });
+                let expected_value =
+                    dreamvm_etf::dream_to_etf(&expected_term).unwrap_or_else(|error| {
+                        panic!(
+                            "oracle entry {:?}: cannot project expected value: {error}",
+                            entry.name
+                        )
+                    });
+                assert_eq!(
+                    got_value, expected_value,
+                    "oracle entry {:?}: expected {expected_str:?}, got {got_value:?}",
+                    entry.name
+                );
+            }
         }
 
         // Exception expected.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         (Err(VmError::CallError(interp_err)), None, Some(expected_class)) => {
             // Only InterpError::Exception is a user-visible BEAM exception.
             // Other CallError variants (InstructionPointerOutOfRange,
@@ -550,6 +650,57 @@ pub fn assert_matches_oracle(call_result: &CallResult, entry: &OracleEntry) {
                     exc.value, expected_reason,
                     "oracle entry {:?}: expected exception reason {reason_str:?}, got {:?}",
                     entry.name, exc.value
+                );
+            }
+        }
+
+        // Selected exceptions retain heap-independent reason and stacktrace
+        // owners after physical process close.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        (Err(VmError::CallError(interp_err)), None, Some(expected_class)) => {
+            let exc = match interp_err {
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => exception,
+                other => panic!(
+                    "oracle entry {:?}: expected BEAM exception of class \
+                     {expected_class:?}, got interpreter fault: {other}",
+                    entry.name
+                ),
+            };
+            let (class, _flags, reason, _stacktrace) = exc.into_parts();
+            assert_eq!(
+                class.as_str(),
+                expected_class.as_str(),
+                "oracle entry {:?}: expected exception class {expected_class:?}, \
+                 got {:?}",
+                entry.name,
+                class.as_str()
+            );
+            if let Some(reason_str) = &entry.expected_reason {
+                let expected_reason = parse_term_notation(reason_str).unwrap_or_else(|error| {
+                    panic!(
+                        "oracle entry {:?}: cannot parse expected_reason {reason_str:?} \
+                         as a term: {error}",
+                        entry.name
+                    )
+                });
+                let got_reason = dreamvm_etf::owned_to_etf(reason).unwrap_or_else(|error| {
+                    panic!(
+                        "oracle entry {:?}: cannot project selected exception reason: {error}",
+                        entry.name
+                    )
+                });
+                let expected_reason =
+                    dreamvm_etf::dream_to_etf(&expected_reason).unwrap_or_else(|error| {
+                        panic!(
+                            "oracle entry {:?}: cannot project expected exception reason: {error}",
+                            entry.name
+                        )
+                    });
+                assert_eq!(
+                    got_reason, expected_reason,
+                    "oracle entry {:?}: expected exception reason {reason_str:?}, got \
+                     {got_reason:?}",
+                    entry.name
                 );
             }
         }
@@ -1587,12 +1738,104 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_call_result_projects_owned_value_without_legacy_rebuild() {
+        let result = CallResult {
+            result: Ok(dreamvm_term::OwnedTerm::portable_small(7)
+                .expect("seven belongs to the portable small domain")),
+        };
+        result.expect_value(Term::from(7_i64));
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_oracle_helper_consumes_owned_value_terminal() {
+        let result = CallResult {
+            result: Ok(dreamvm_term::OwnedTerm::portable_small(7)
+                .expect("seven belongs to the portable small domain")),
+        };
+        let entry = OracleEntry {
+            name: "selected_value".to_string(),
+            args: Vec::new(),
+            expected_value: Some("7".to_string()),
+            expected_exception: None,
+            expected_reason: None,
+        };
+
+        assert_matches_oracle(result, &entry);
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_oracle_helper_consumes_owned_exception_terminal() {
+        let exception = dreamvm_interp::OwnedUncaughtException::new(
+            dreamvm_error::Class::Error,
+            dreamvm_error::ExceptionFlags::new(),
+            dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("badarg")),
+            dreamvm_term::OwnedTerm::portable_nil(),
+        );
+        let result = CallResult {
+            result: Err(VmError::CallError(
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+            )),
+        };
+        let entry = OracleEntry {
+            name: "selected_badarg".to_string(),
+            args: Vec::new(),
+            expected_value: None,
+            expected_exception: Some("error".to_string()),
+            expected_reason: Some("badarg".to_string()),
+        };
+
+        assert_matches_oracle(result, &entry);
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_call_result_returns_owned_exception_terminal() {
+        let exception = dreamvm_interp::OwnedUncaughtException::new(
+            dreamvm_error::Class::Error,
+            dreamvm_error::ExceptionFlags::new(),
+            dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("badarg")),
+            dreamvm_term::OwnedTerm::portable_nil(),
+        );
+        let result = CallResult {
+            result: Err(VmError::CallError(
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+            )),
+        };
+
+        assert_eq!(
+            result.expect_exception().class(),
+            dreamvm_error::Class::Error
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_oracle_assertion_source_keeps_owned_projection_linear() {
+        let source = include_str!("lib.rs");
+        let assertion = source
+            .split_once("pub fn assert_matches_oracle(")
+            .expect("oracle assertion remains public")
+            .1
+            .split_once("// Term-notation parser")
+            .expect("oracle assertion remains before the term parser")
+            .0;
+
+        assert!(assertion.contains("call_result: CallResult"));
+        assert_eq!(assertion.matches("owned_to_etf(got)").count(), 1);
+        assert!(assertion.contains("exc.into_parts()"));
+        assert_eq!(assertion.matches("owned_to_etf(reason)").count(), 1);
+        assert!(!assertion.contains(".clone()"));
+    }
+
+    #[test]
     fn call_factorial_0_returns_1_via_expect_ok() {
         let mut h = Harness::new();
         h.load_fixture("factorial").unwrap();
         let result = h.call("factorial", "fact", &[Term::from(0i64)]);
-        let val = result.expect_ok();
-        assert_eq!(val, Term::from(1i64), "fact(0) must return 1");
+        result.expect_value(Term::from(1i64));
     }
 
     #[test]
@@ -1610,8 +1853,12 @@ mod tests {
         // raise_error/1 raises an error exception.
         let result = h.call("exceptions", "raise_error", &[Term::from(1i64)]);
         let exc = result.expect_exception();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let class = exc.class;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let class = exc.class();
         assert_eq!(
-            exc.class,
+            class,
             dreamvm_error::Class::Error,
             "raise_error/1 must produce an Error-class exception"
         );
@@ -1623,7 +1870,7 @@ mod tests {
         let h = Harness::new();
         // No module loaded -- UnknownModule is an Err.
         let result = h.call("nonexistent_xyz", "foo", &[]);
-        result.expect_ok();
+        let _ = result.expect_ok();
     }
 
     #[test]
@@ -1761,7 +2008,10 @@ expected_exception = "error"
             expected_exception: None,
             expected_reason: None,
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_matches_oracle(&result, &entry);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert_matches_oracle(result, &entry);
     }
 
     #[test]
@@ -1776,7 +2026,10 @@ expected_exception = "error"
             expected_exception: Some("error".to_string()),
             expected_reason: None,
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_matches_oracle(&result, &entry);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert_matches_oracle(result, &entry);
     }
 
     #[test]
@@ -1792,7 +2045,10 @@ expected_exception = "error"
             expected_exception: Some("error".to_string()),
             expected_reason: Some("42".to_string()),
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_matches_oracle(&result, &entry);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert_matches_oracle(result, &entry);
     }
 
     // A wrong class or reason must fail instead of satisfying the general
@@ -1813,7 +2069,10 @@ expected_exception = "error"
             expected_exception: Some("error".to_string()),
             expected_reason: None,
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_matches_oracle(&result, &entry);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert_matches_oracle(result, &entry);
     }
 
     #[test]
@@ -1830,7 +2089,10 @@ expected_exception = "error"
             expected_exception: Some("error".to_string()),
             expected_reason: Some("99".to_string()),
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_matches_oracle(&result, &entry);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert_matches_oracle(result, &entry);
     }
 
     #[test]
@@ -1847,7 +2109,10 @@ expected_exception = "error"
             expected_reason: Some("undef".to_string()),
         };
 
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_matches_oracle(&result, &entry);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert_matches_oracle(result, &entry);
     }
 
     #[test]
@@ -1882,7 +2147,10 @@ expected_exception = "error"
             expected_exception: None,
             expected_reason: None,
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_matches_oracle(&result, &entry);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert_matches_oracle(result, &entry);
     }
 
     // -----------------------------------------------------------------------

@@ -56,9 +56,10 @@ runtime additionally keeps its `HostOp` carrier `Clone + Eq`.
 
 The request path is:
 
-- For MFA requests, convert ETF arguments into the inherited `OffHeapTerm`
-  input before queueing. This selected input seam is separate from the bounded
-  result terminal.
+- For selected MFA requests, compile ETF arguments into rootless semantic
+  recipes before queueing. The scheduler builds at most one argument per
+  service pass and retains the exact source on refusal. The default runtime
+  converts those arguments into inherited `OffHeapTerm` values.
 - For selected fun requests, prepare rootless semantic recipes before queueing;
   the scheduler builds the owned fun and arguments after admission. The default
   runtime converts those ETF values directly into DREAM terms.
@@ -69,8 +70,12 @@ The request path is:
   receiver leaves a closed sender in the map until this drain observes and
   retires it; a missing sender instead means another terminal already consumed
   the token.
-- Resolve the target and spawn a transient BEAM process.
-- Store an `ApplyResultRoute::Native` entry keyed by that process pid.
+- Resolve the target and prepare a transient BEAM process. Selected MFA
+  requests reserve route-map capacity before child admission, then install the
+  exact `ApplyResultRoute::Native` under the private pid after every fallible
+  seat preparation and before the resident or pid becomes visible. A rejected
+  admission returns the untouched route to the FIFO head.
+- Publish the prepared child only after its result route is installed.
 - When the process exits, retain its return or caught reason in a bounded ETF
   encoder FIFO and send the completed result to the waiting native task.
 - In the selected runtime, the receiver validates and projects the segmented
@@ -87,10 +92,12 @@ The transient process may yield, receive messages, spawn processes, or run for
 many scheduler slots. Its pid, rather than the current slot, owns the result
 route.
 
-The same trampoline also serves other result sinks. File-device callbacks
+The default trampoline also serves other result sinks. File-device callbacks
 route results into a device mailbox. Off-VM eval uses a channel alias and keeps
 exception class and stacktrace separate. Erlang module tracers use follow-up
-routes for `enabled/3` and discard the return from `trace/5`.
+routes for `enabled/3` and discard the return from `trace/5`. Selected
+file-device and native MFA requests instead share the scheduler's private
+semantic-source builder and fresh-child admission path.
 
 ## Closure calls
 
@@ -182,9 +189,10 @@ and real scheduler execution:
 
 - `native_callback_into_beam` covers MFA and closure values, exceptions,
   captured environments, and default unresolved-target parity. The selected
-  result terminal and unresolved close branch currently have recursive source
-  evidence and feature-aligned compilation only. Executable selected proof
-  awaits the separate input and EntryPoint cut.
+  result terminal, semantic MFA input, and unresolved close branch have
+  recursive source evidence and feature-aligned compilation. Executable
+  selected unresolved-target parity still awaits its separate target-lifecycle
+  cut.
 - `custom_epmd_module_dispatch` covers `register_node/3` and `port_please/2`.
 - `erl_tracer_module` covers the tracer callback sequence.
 - `sni_fun_dynamic` proves certificate selection through a real TLS handshake.

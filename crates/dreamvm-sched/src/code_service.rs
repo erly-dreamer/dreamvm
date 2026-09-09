@@ -30,6 +30,8 @@ use dreamvm_interp::{
 use dreamvm_ir::DreamModule;
 use dreamvm_loader::LoadedModuleInfo;
 use dreamvm_process::TrapFuture;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::ReprView;
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Term};
@@ -4033,12 +4035,19 @@ impl Scheduler {
             .atom_table
             .existing(function_name)
             .expect("the activated coordinator published its function atom");
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let entry = EntryPoint {
+            function,
+            args: vec![Term::atom(module.clone())],
+        };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let entry = EntryPoint {
+            function,
+            args: vec![OwnedTerm::portable_atom(module.clone())],
+        };
         self.try_spawn_activated_on_load_coordinator(
             owner,
-            EntryPoint {
-                function,
-                args: vec![Term::atom(module.clone())],
-            },
+            entry,
             module,
             destination,
             recover_failed,

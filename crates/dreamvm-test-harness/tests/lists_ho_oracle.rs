@@ -56,7 +56,10 @@ fn every_ho_only_entry_matches_the_pinned_otp_oracle() {
             entry.oracle.name
         );
         let result = harness.run_scheduled("lists_ho_oracle", &entry.oracle.name, &[]);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_matches_oracle(&result, &entry.oracle);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert_matches_oracle(result, &entry.oracle);
         executed += 1;
     }
 

@@ -27,6 +27,7 @@
 use std::sync::Arc;
 
 use dreamvm_code_server::{BootInstruction, BootScript, BootScriptError};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_etf::etf_to_dream;
 use dreamvm_nif::OwnedTerm;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -503,7 +504,10 @@ fn start_boot_driver(
                 if entry.name.as_str() == "application_controller"
         )
     });
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let script_term = build_script_term(scheduler, script).map_err(BootExecError::ArgConversion)?;
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let script_term = build_script_etf(scheduler, script);
 
     let driver_idx = scheduler
         .atom_table()
@@ -519,13 +523,16 @@ fn start_boot_driver(
         .atom_table()
         .intern(BOOT_DRIVER_FUNCTION)
         .expect("atom table cap exceeded interning boot driver function");
-    let driver_pid = scheduler.spawn_activated_boot_driver(
-        driver_module,
-        EntryPoint {
-            function: function_idx,
-            args: vec![script_term],
-        },
-    );
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let entry = EntryPoint {
+        function: function_idx,
+        args: vec![script_term],
+    };
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let entry = scheduler
+        .prepare_selected_direct_entry(function_idx, &[script_term])
+        .map_err(|error| BootExecError::ArgConversion(error.to_string()))?;
+    let driver_pid = scheduler.spawn_activated_boot_driver(driver_module, entry);
     driver_pid
         .local_parts(scheduler.vm_identity_domain())
         .expect("boot driver must belong to this VM");
@@ -673,6 +680,7 @@ fn apply_path_directives(
 // ---------------------------------------------------------------------------
 
 /// Build the script Term the boot driver consumes. See [`BootExecutor::run`].
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn build_script_term(scheduler: &Scheduler, script: &BootScript) -> Result<Term, String> {
     let atom_table = scheduler.arc_atom_table();
     let intern = |s: &str| {
@@ -744,7 +752,67 @@ fn build_script_term(scheduler: &Scheduler, script: &BootScript) -> Result<Term,
     Ok(proper_list(items))
 }
 
+/// Build the portable selected script source without creating resident words.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_script_etf(scheduler: &Scheduler, script: &BootScript) -> erly_etf::Term {
+    let atom = |name: &str| erly_etf::Term::Atom(Atom::known(name));
+    let mut items = Vec::with_capacity(script.instructions.len());
+    let embedded = scheduler.env.boot_mode.get() == dreamvm_config::BootMode::Embedded;
+    let mut prim_load = true;
+
+    for instruction in &script.instructions {
+        match instruction {
+            BootInstruction::PrimLoad(modules) => {
+                if prim_load {
+                    items.push(erly_etf::Term::Tuple(vec![
+                        atom("prim_load"),
+                        etf_proper_list(
+                            modules.iter().cloned().map(erly_etf::Term::Atom).collect(),
+                        ),
+                    ]));
+                }
+            }
+            BootInstruction::KernelLoadCompleted => prim_load = embedded,
+            BootInstruction::KernelProcess(entry) => {
+                items.push(erly_etf::Term::Tuple(vec![
+                    atom("kernel_process"),
+                    erly_etf::Term::Atom(entry.name.clone()),
+                    build_mfa_etf(&entry.module, &entry.function, &entry.args),
+                ]));
+            }
+            BootInstruction::Apply(entry) => {
+                items.push(erly_etf::Term::Tuple(vec![
+                    atom("apply"),
+                    build_mfa_etf(&entry.module, &entry.function, &entry.args),
+                ]));
+            }
+            BootInstruction::PreLoaded(_)
+            | BootInstruction::Progress(_)
+            | BootInstruction::Path(_) => {}
+        }
+    }
+    etf_proper_list(items)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_mfa_etf(module: &Atom, function: &Atom, args: &[erly_etf::Term]) -> erly_etf::Term {
+    erly_etf::Term::Tuple(vec![
+        erly_etf::Term::Atom(module.clone()),
+        erly_etf::Term::Atom(function.clone()),
+        etf_proper_list(args.to_vec()),
+    ])
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn etf_proper_list(elements: Vec<erly_etf::Term>) -> erly_etf::Term {
+    erly_etf::Term::List {
+        elements,
+        tail: Box::new(erly_etf::Term::Nil),
+    }
+}
+
 /// Build a `{Mod, Fun, Args}` tuple term from a directive's ETF args.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn build_mfa_term(
     atom_table: &Arc<dreamvm_atom_table::AtomTable>,
     module: &Atom,
@@ -770,12 +838,14 @@ fn build_mfa_term(
 }
 
 /// Construct a tuple term.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn tuple(elems: Vec<Term>) -> Term {
     Term::tuple(elems)
 }
 
 /// Construct a proper Erlang list term (cons cells terminated by nil) from a
 /// Rust `Vec<Term>`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn proper_list(items: Vec<Term>) -> Term {
     let mut acc = Term::nil();
     for item in items.into_iter().rev() {

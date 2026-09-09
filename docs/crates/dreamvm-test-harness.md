@@ -30,9 +30,11 @@ runtime.
 
 The `term-heap-kernel-migration` feature is the mutually exclusive selected
 runtime composition. It enables `runtime` and forwards the same selection
-through `dreamvm`, `dreamvm-error`, `dreamvm-interp`, and `dreamvm-term`. A
-scheduler selected test therefore cannot pull the default facade or callback
-ABI back through this dev dependency.
+through `dreamvm`, `dreamvm-error`, `dreamvm-etf`, `dreamvm-interp`, and
+`dreamvm-term`. The direct `dreamvm-etf` dependency projects selected result
+and exception owners for semantic assertions. A scheduler selected test
+therefore cannot pull the default facade or callback ABI back through this dev
+dependency.
 
 ## VM harness
 
@@ -50,6 +52,16 @@ Both return `CallResult`. Tests can extract a value with `expect_ok`, inspect
 an exception with `expect_exception`, or compare a value with `expect_value`.
 The `given_module` / `when_called` / `then_returns` helpers provide the same
 behavior in a fluent form when that reads more clearly in a test.
+
+In the selected term-kernel composition, `CallResult` retains the facade's
+heap-independent `VmRunValue` owner. `expect_ok` returns that owner, while
+`expect_exception` returns the selected `OwnedUncaughtException` terminal.
+Value and oracle assertions project those owners directly to ETF for semantic
+comparison and never reconstruct a legacy owning `Term`. The selected
+`assert_matches_oracle` consumes its `CallResult` and consumes an exception
+terminal into its semantic parts, so neither result nor reason is cloned for
+projection. The default composition keeps the existing borrowed assertion
+API.
 
 ```rust
 use dreamvm::Term;
@@ -187,6 +199,7 @@ runtime.
 The important workspace dependencies are:
 
 - `dreamvm` for `Vm`, `VmError`, and the public `Term` facade;
+- `dreamvm-etf` for selected owned-result and exception projection;
 - `dreamvm-error` and `dreamvm-interp` for exception inspection;
 - `dreamvm-test-fixtures` for committed fixture bytes;
 - `dreamvm-term`, `erly-symbols`, and `num-bigint` for notation parsing;

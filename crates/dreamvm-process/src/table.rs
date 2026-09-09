@@ -11528,6 +11528,30 @@ impl SelectedFiberEvalFreshRootAuthority {
     }
 }
 
+/// Proof that one still-private direct BEAM child has no process-owned roots.
+///
+/// The token is minted only while the reserved process remains `Created` and
+/// its complete process root census is empty. It admits that exact empty
+/// inventory during the one entry-argument import transaction and exposes no
+/// word or heap authority of its own.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedDirectEntryFreshRootAuthority {
+    _private: (),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDirectEntryFreshRootAuthority {
+    /// Admit the proven-empty process inventory for one guarded import.
+    #[doc(hidden)]
+    pub fn admit<'scan>(
+        &self,
+        _admission: &mut dreamvm_gc::ProcessRegionRootAdmission<'scan>,
+    ) -> dreamvm_gc::Rootset<'scan> {
+        dreamvm_gc::Rootset::with_capacity(0)
+    }
+}
+
 /// Proof that one still-private Fiber resolver child has no resident roots.
 ///
 /// The token exists only inside the exact process-table HRTB scope while the
@@ -11641,6 +11665,33 @@ impl ReservedProcess {
         }
         Ok(self.process.heap.with_term_scope(|scope| {
             run(scope, SelectedFiberEvalFreshRootAuthority { _private: () })
+        }))
+    }
+
+    /// Run one selected direct-entry import under an exact empty inventory.
+    ///
+    /// This purpose terminal refuses any process whose resident status or root
+    /// census changed before argument installation. The higher-ranked callback
+    /// keeps the heap scope and empty-root proof inside private admission.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_selected_direct_entry_term_scope<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(
+            dreamvm_gc::ProcessTermScope<'scope>,
+            SelectedDirectEntryFreshRootAuthority,
+        ) -> R,
+    ) -> Result<R, RuntimeAdmissionMismatch> {
+        let process = stored_process(&self.process);
+        if process.status != ProcessStatus::Created || process.execution_root_counts().total() != 0
+        {
+            return Err(RuntimeAdmissionMismatch);
+        }
+        Ok(self.process.heap.with_term_scope(|scope| {
+            run(
+                scope,
+                SelectedDirectEntryFreshRootAuthority { _private: () },
+            )
         }))
     }
 

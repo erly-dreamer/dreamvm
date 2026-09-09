@@ -245,8 +245,10 @@ then queues an MFA or fun apply. The scheduler runs the callback as a real BEAM
 process and returns its ETF-encoded `catch` result. Request methods return the
 feature-independent `NativeCallbackReceiver`, which supports await,
 nonblocking, and blocking consumption while keeping selected result projection
-off the scheduler. A slot-scoped thread-local makes the correct VM's handle
-available to native BIF code and is cleared at the end of the slot.
+off the scheduler. Selected MFA and fun requests compile rootless semantic
+recipes before ingress; the host operation carries no raw DREAM term or
+destination heap authority. A slot-scoped thread-local makes the correct VM's
+handle available to native BIF code and is cleared at the end of the slot.
 
 `EvalHandle` clones retain the VM's shared `VmIdentityDomain`. An embedded
 runtime creates its host handle while the VM is non-distributed; named

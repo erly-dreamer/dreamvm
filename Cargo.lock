@@ -2580,6 +2580,7 @@ version = "0.8.0-dev"
 dependencies = [
  "dreamvm",
  "dreamvm-error",
+ "dreamvm-etf",
  "dreamvm-interp",
  "dreamvm-term",
  "dreamvm-test-fixtures",

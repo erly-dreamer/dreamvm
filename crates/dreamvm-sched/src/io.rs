@@ -19,7 +19,9 @@ use std::sync::Arc;
 
 use dreamvm_node_substrate::NativeApplyPending;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_node_substrate::{SelectedNativeApplyFunSource, SelectedNativeApplyFunTarget};
+use dreamvm_node_substrate::{
+    SelectedApplyMfaSource, SelectedNativeApplyFunSource, SelectedNativeApplyFunTarget,
+};
 use dreamvm_port::{PortIdGenerator, PortTable};
 use dreamvm_process::RoutedPidSignal;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -135,6 +137,36 @@ pub(crate) enum PendingSelectedNativeApplyFunState {
     Ready {
         target: SelectedNativeApplyFunTarget,
         values: Vec<OwnedTerm>,
+    },
+    Spawn(crate::task::PreparedResidentFiberEval),
+}
+
+/// One selected MFA application retained at the HostOp FIFO head.
+///
+/// The source is rootless until the scheduler prepares each argument recipe.
+/// Every later state owns the complete predecessor authority, including the
+/// result route, so allocation or child-admission refusal cannot let a later
+/// HostOp overtake this application.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingSelectedApplyMfa {
+    pub(crate) state: PendingSelectedApplyMfaState,
+    pub(crate) route: ApplyResultRoute,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingSelectedApplyMfaState {
+    Source(SelectedApplyMfaSource),
+    Build {
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        remaining: Vec<dreamvm_etf::SelectedEtfTermBuildRecipe>,
+        current: Option<(Vec<OwnedTerm>, dreamvm_term::PreparedTermBuildPlan)>,
+        arguments: Vec<OwnedTerm>,
+    },
+    Ready {
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        arguments: Vec<OwnedTerm>,
     },
     Spawn(crate::task::PreparedResidentFiberEval),
 }
@@ -669,6 +701,14 @@ pub struct SchedulerIo {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) pending_selected_native_apply_fun: Option<PendingSelectedNativeApplyFun>,
 
+    /// Selected MFA input retained before the next HostOp may overtake it.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) pending_selected_apply_mfa: Option<PendingSelectedApplyMfa>,
+
+    /// One-shot source-capacity refusal for selected MFA continuation tests.
+    #[cfg(all(feature = "term-heap-kernel-migration", test))]
+    pub(crate) selected_apply_mfa_capacity_fault: bool,
+
     /// The transient runner pid backing each in-flight eval, keyed by its
     /// channel-alias ref, so
     /// [`HostOp::CancelChannelAlias`](dreamvm_node_substrate::HostOp::CancelChannelAlias) can
@@ -1053,6 +1093,10 @@ impl SchedulerIo {
             native_apply_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_selected_native_apply_fun: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_selected_apply_mfa: None,
+            #[cfg(all(feature = "term-heap-kernel-migration", test))]
+            selected_apply_mfa_capacity_fault: false,
             eval_runners: HashMap::new(),
             next_module_load_intent: 1,
             module_load_intents: HashMap::new(),

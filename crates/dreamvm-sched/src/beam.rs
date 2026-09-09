@@ -130,6 +130,8 @@ use dreamvm_process::{
 };
 use dreamvm_resources::DistInboxSender;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
 #[cfg(test)]
 use dreamvm_term::VmWireIdentity;
 use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
@@ -677,7 +679,11 @@ pub struct EntryPoint {
     /// Atom index of the function name within the module.
     pub function: AtomIndex,
     /// Arguments to place in `X[0..args.len()]`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub args: Vec<Term>,
+    /// Canonical argument owners imported into the unpublished child heap.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub args: Vec<OwnedTerm>,
 }
 
 /// A typed failure before a direct BEAM child becomes observable.
@@ -1347,6 +1353,12 @@ impl Drop for Scheduler {
                 for sender in pending_senders.into_values() {
                     let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         drop(sender);
+                    }));
+                    retain_first_panic(retired, &mut first_panic);
+                }
+                if let Some(pending) = self.io.pending_selected_apply_mfa.take() {
+                    let retired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop(pending);
                     }));
                     retain_first_panic(retired, &mut first_panic);
                 }
@@ -2927,6 +2939,7 @@ impl Scheduler {
         {
             runnable
                 || self.io.pending_selected_native_apply_result_head.is_some()
+                || self.io.pending_selected_apply_mfa.is_some()
                 || self.io.pending_selected_native_apply_fun.is_some()
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -6107,10 +6120,13 @@ impl Scheduler {
         };
 
         // Build the `shutdown` atom argument (OTP passes `Reason`).
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let shutdown_arg = Term::atom_indexed(match self.env.atom_table.intern("shutdown") {
             Ok(a) => a,
             Err(_) => return true,
         });
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let shutdown_arg = OwnedTerm::portable_atom(erly_symbols::Atom::known("shutdown"));
 
         // Spawn Mod:Fun(shutdown) as an ordinary transient process.
         let hook_pid = match self.try_spawn_activated_module(
@@ -7918,6 +7934,38 @@ mod tests {
             .acquire_current_for_dispatch(module_name.atom())
             .expect("direct spawn publishes one callable owner");
         assert!(Arc::ptr_eq(&dispatch, &callable));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_direct_entry_imports_owned_arguments_before_publication() {
+        let atom_table = AtomTable::default();
+        let (module, function) = make_module(
+            &atom_table,
+            "selected_direct_argument",
+            "run",
+            1,
+            1,
+            vec![Instruction::Label { n: 1 }, Instruction::Return],
+        );
+        let mut scheduler = make_scheduler_with_atom_table(atom_table);
+        let argument = erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("owned")),
+            erly_etf::Term::Integer(41),
+        ]);
+        let entry = scheduler
+            .prepare_selected_direct_entry(function, &[argument.clone()])
+            .expect("portable argument preparation succeeds");
+        let pid = scheduler
+            .try_spawn(module, entry, SpawnOpts::default())
+            .expect("the private child imports and publishes");
+
+        let result = scheduler
+            .run_entry(&pid)
+            .expect("the entry returns its first argument");
+        let result = dreamvm_etf::owned_to_etf(result)
+            .expect("the selected return owner converts to portable ETF");
+        assert_eq!(result, argument);
     }
 
     #[test]

@@ -1279,6 +1279,16 @@ is dropped with its exact `+P` and publication reservations if task or placement
 preparation stops. Direct undefined entry is a typed pre-admission error;
 BEAM-visible asynchronous `undef` remains on the SpawnIntent path.
 
+In the selected build, `EntryPoint` carries canonical `OwnedTerm` arguments
+rather than resident `Term` words. Direct facade and boot inputs first become
+portable ETF, then `prepare_selected_direct_entry` constructs their independent
+owners before process reservation begins. Admission validates the function,
+reserves the process and placement, prepares the interpreter argument slots,
+and installs the complete batch through the child's purpose-named fresh-root
+scope. Task construction and pid publication occur only after that import
+commits. The default build retains its cfg-isolated raw `Term` entry and
+`ProcessImpl::new` plus `set_args` path.
+
 The embedded boot driver follows that same direct-admission transaction. The
 scheduler snapshots its fixed `erlang:apply/2` initial-call observation and
 optional registered group leader immediately before admission, then installs
@@ -1710,6 +1720,18 @@ the child only after the import commits. The result route is one-shot and
 returns owned value, reason, and stacktrace roles without a resident-word or
 legacy term bridge. Deadline expiry wins before child publication or result
 delivery, removes the route, and kills a published runner without replay.
+
+Selected file-device and native MFA requests use the same fresh-child terminal
+without borrowing a source process. Their rootless semantic source occupies the
+HostOp FIFO head through explicit Source, Build, Ready, and Spawn phases. One
+argument or one phase advances per scheduler pass, and allocation or child
+admission refusal restores the exact phase before later host work can dequeue.
+The scheduler reserves result-map capacity before admission. Once the private
+pid and resident seat are fully prepared, an allocation-free commit tail
+installs the exact Device or Native route before the resident seat, pid, or run
+token becomes visible. Missing or unresolved targets retain the current close
+or drop behavior until the separate target-lifecycle cut supplies the exact OTP
+`undef` result.
 
 Selected Fiber Exit also uses one task-private transaction. It freezes a
 local resident route or remote distribution admission before building the

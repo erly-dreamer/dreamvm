@@ -686,6 +686,13 @@ owners were exhausted. Neither API exposes a word slice or process field. This
 is deliberately a selected process-holder census, not yet the scheduler's
 terminal all-holder root authority.
 
+A still-private direct BEAM child opens argument installation only through
+`ReservedProcess::with_selected_direct_entry_term_scope`. That purpose-named
+authority is minted while the process remains `Created` and the complete
+execution-root census is empty. Its higher-ranked scope admits exactly that
+empty inventory for one complete owned-argument import. It exposes no resident
+word or reusable heap capability and cannot outlive the transaction.
+
 `ResidentOps` forwards writable-binary preparation, installation, finish, and
 fresh finalization only through the current `ProcessTermScope`. The operation
 accepts the scheduler's sealed complete inventory and returns purpose-specific

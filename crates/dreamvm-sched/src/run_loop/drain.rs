@@ -3997,6 +3997,13 @@ impl Scheduler {
                     }
                     progressed = true;
                 }
+                if self.io.pending_selected_apply_mfa.is_some() {
+                    self.drive_pending_selected_apply_mfa();
+                    if self.io.pending_selected_apply_mfa.is_some() {
+                        self.arm_selected_native_continuation_retry();
+                    }
+                    break;
+                }
                 if self.io.pending_selected_native_apply_fun.is_some() {
                     self.drive_pending_selected_native_apply_fun();
                     if self.io.pending_selected_native_apply_fun.is_some() {
@@ -4023,6 +4030,10 @@ impl Scheduler {
                     self.apply_host_op(op);
                     progressed = true;
                 }
+                if self.io.pending_selected_apply_mfa.is_some() {
+                    self.arm_selected_native_continuation_retry();
+                    break;
+                }
                 if self.io.pending_selected_native_apply_fun.is_some() {
                     self.arm_selected_native_continuation_retry();
                     break;
@@ -4036,6 +4047,10 @@ impl Scheduler {
                     self.apply_host_op(op);
                     external_taken += 1;
                     progressed = true;
+                }
+                if self.io.pending_selected_apply_mfa.is_some() {
+                    self.arm_selected_native_continuation_retry();
+                    break;
                 }
                 if self.io.pending_selected_native_apply_fun.is_some() {
                     self.arm_selected_native_continuation_retry();
@@ -5300,6 +5315,7 @@ impl Scheduler {
             // Native file-device get_until VM-apply trampoline (KA-3): spawn a
             // transient process to evaluate one `catch module:function(args)`
             // tokenizer step. See `apply_host_apply_mfa`.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::ApplyMfa {
                 device_pid,
                 token,
@@ -5315,10 +5331,17 @@ impl Scheduler {
                     .map(dreamvm_term::OffHeapTerm::into_term)
                     .collect(),
             ),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            HostOp::ApplyMfa {
+                device_pid,
+                token,
+                source,
+            } => self.apply_host_apply_mfa(device_pid, token, source),
 
             // Native-callback-into-BEAM (dist coordinator / TLS hook / socket
             // op): evaluate `catch module:function(args)` and hand the outcome
             // back through a native one-shot channel. See `apply_host_apply_mfa_native`.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::ApplyMfaNative {
                 token,
                 module,
@@ -5332,6 +5355,10 @@ impl Scheduler {
                     .map(dreamvm_term::OffHeapTerm::into_term)
                     .collect(),
             ),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            HostOp::ApplyMfaNative { token, source } => {
+                self.apply_host_apply_mfa_native(token, source)
+            }
 
             // Native-callback-into-BEAM, fun form (a TLS `sni_fun` / `verify_fun`
             // -- a closure value, not an `M:F`): enter the closure body and hand
@@ -5666,6 +5693,7 @@ impl Scheduler {
     ///
     /// A `None` from the deposit-pop means the caller cancelled before the drain
     /// saw this op: nothing to register, nothing to spawn.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn apply_host_eval(
         &mut self,
         alias: DreamRef,
@@ -5954,6 +5982,7 @@ impl Scheduler {
     /// deliver `{'EXIT', undef}` directly, exactly the `{'EXIT', _}` shape the
     /// device maps to `{error, Func}`. In practice `io_lib`/`erl_scan` are core
     /// stdlib and always loaded, so this is a robustness guard, not a hot path.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn apply_host_apply_mfa(
         &mut self,
         device_pid: DreamPid,
@@ -5990,6 +6019,7 @@ impl Scheduler {
     /// only the result SINK differs (a native one-shot channel vs a device
     /// mailbox). If the receiver was already dropped (the native caller cancelled
     /// before the drain) there is nothing to resume, so the op is discarded.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn apply_host_apply_mfa_native(
         &mut self,
         token: u64,
@@ -6019,6 +6049,275 @@ impl Scheduler {
                 pending: crate::io::SelectedNativeApplyResult::awaiting(reply),
             },
         );
+    }
+
+    /// Retain one selected file-device MFA source at the HostOp FIFO head.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn apply_host_apply_mfa(
+        &mut self,
+        device_pid: DreamPid,
+        token: u64,
+        source: dreamvm_node_substrate::SelectedApplyMfaSource,
+    ) {
+        if self.local_pid_key(&device_pid).is_none() {
+            drop(source);
+            return;
+        }
+        self.retain_selected_apply_mfa(
+            source,
+            crate::io::ApplyResultRoute::Device {
+                device_pid,
+                token,
+                pending: None,
+                pending_next: None,
+            },
+        );
+    }
+
+    /// Retain one selected native-callback MFA source and its exact reply route.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn apply_host_apply_mfa_native(
+        &mut self,
+        token: u64,
+        source: dreamvm_node_substrate::SelectedApplyMfaSource,
+    ) {
+        let reply = self
+            .io
+            .native_apply_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&token);
+        let Some(reply) = reply else {
+            drop(source);
+            return;
+        };
+        self.retain_selected_apply_mfa(
+            source,
+            crate::io::ApplyResultRoute::Native {
+                pending: crate::io::SelectedNativeApplyResult::awaiting(reply),
+            },
+        );
+    }
+
+    /// Install one selected MFA continuation before another HostOp may dequeue.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn retain_selected_apply_mfa(
+        &mut self,
+        source: dreamvm_node_substrate::SelectedApplyMfaSource,
+        route: crate::io::ApplyResultRoute,
+    ) {
+        assert!(
+            self.io.pending_selected_apply_mfa.is_none(),
+            "one selected MFA owns the HostOp FIFO head"
+        );
+        self.io.pending_selected_apply_mfa = Some(crate::io::PendingSelectedApplyMfa {
+            state: crate::io::PendingSelectedApplyMfaState::Source(source),
+            route,
+        });
+    }
+
+    /// Advance one selected MFA state transition without admitting later work.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn drive_pending_selected_apply_mfa(&mut self) {
+        use crate::io::{PendingSelectedApplyMfa, PendingSelectedApplyMfaState};
+
+        let Some(pending) = self.io.pending_selected_apply_mfa.take() else {
+            return;
+        };
+        let PendingSelectedApplyMfa { state, route } = pending;
+        match state {
+            PendingSelectedApplyMfaState::Source(source) => {
+                #[cfg(test)]
+                if std::mem::take(&mut self.io.selected_apply_mfa_capacity_fault) {
+                    self.io.pending_selected_apply_mfa = Some(PendingSelectedApplyMfa {
+                        state: PendingSelectedApplyMfaState::Source(source),
+                        route,
+                    });
+                    return;
+                }
+                let mut arguments = Vec::new();
+                if arguments.try_reserve_exact(source.value_count()).is_err() {
+                    self.io.pending_selected_apply_mfa = Some(PendingSelectedApplyMfa {
+                        state: PendingSelectedApplyMfaState::Source(source),
+                        route,
+                    });
+                    return;
+                }
+                let (module, function, mut remaining) = source.into_parts();
+                remaining.reverse();
+                self.io.pending_selected_apply_mfa = Some(PendingSelectedApplyMfa {
+                    state: PendingSelectedApplyMfaState::Build {
+                        module,
+                        function,
+                        remaining,
+                        current: None,
+                        arguments,
+                    },
+                    route,
+                });
+            }
+            PendingSelectedApplyMfaState::Build {
+                module,
+                function,
+                mut remaining,
+                mut current,
+                mut arguments,
+            } => {
+                if current.is_none() {
+                    let Some(source) = remaining.pop() else {
+                        self.io.pending_selected_apply_mfa = Some(PendingSelectedApplyMfa {
+                            state: PendingSelectedApplyMfaState::Ready {
+                                module,
+                                function,
+                                arguments,
+                            },
+                            route,
+                        });
+                        return;
+                    };
+                    match source.prepare_plan() {
+                        Ok(plan) => current = Some((Vec::new(), plan)),
+                        Err(RegionSetTermBuildRejection::Allocation) => {
+                            remaining.push(source);
+                            self.io.pending_selected_apply_mfa = Some(PendingSelectedApplyMfa {
+                                state: PendingSelectedApplyMfaState::Build {
+                                    module,
+                                    function,
+                                    remaining,
+                                    current: None,
+                                    arguments,
+                                },
+                                route,
+                            });
+                            return;
+                        }
+                        Err(_) => {
+                            drop((source, remaining, arguments));
+                            self.fail_selected_apply_result_route(route);
+                            return;
+                        }
+                    }
+                }
+                let (owned, plan) = current
+                    .take()
+                    .expect("one selected MFA argument build is current");
+                match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                    self.kernel.state().term_domain_lease(),
+                    owned,
+                    plan,
+                    |atom: erly_symbols::Atom| {
+                        self.kernel.state().atom_table().intern(atom.as_str())
+                    },
+                ) {
+                    Ok((argument, retirement_incident)) => {
+                        if retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::apply_mfa",
+                                "selected MFA argument retirement contained a panic"
+                            );
+                        }
+                        arguments.push(argument);
+                    }
+                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry {
+                        owned,
+                        plan,
+                    }) => current = Some((owned, plan)),
+                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                        retirement_incident,
+                    }) => {
+                        if retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::apply_mfa",
+                                "selected MFA argument publication contained a panic"
+                            );
+                        }
+                        drop((remaining, arguments));
+                        self.fail_selected_apply_result_route(route);
+                        return;
+                    }
+                }
+                self.io.pending_selected_apply_mfa = Some(PendingSelectedApplyMfa {
+                    state: PendingSelectedApplyMfaState::Build {
+                        module,
+                        function,
+                        remaining,
+                        current,
+                        arguments,
+                    },
+                    route,
+                });
+            }
+            PendingSelectedApplyMfaState::Ready {
+                module,
+                function,
+                arguments,
+            } => {
+                self.io.pending_selected_apply_mfa = Some(PendingSelectedApplyMfa {
+                    state: PendingSelectedApplyMfaState::Spawn(
+                        crate::task::PreparedResidentFiberEval {
+                            module,
+                            function,
+                            deadline_ms: u64::MAX,
+                            arguments,
+                        },
+                    ),
+                    route,
+                });
+            }
+            PendingSelectedApplyMfaState::Spawn(request) => {
+                self.admit_selected_apply_mfa(request, route);
+            }
+        }
+    }
+
+    /// Publish one selected MFA runner only after reserving its result route.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn admit_selected_apply_mfa(
+        &mut self,
+        request: crate::task::PreparedResidentFiberEval,
+        route: crate::io::ApplyResultRoute,
+    ) {
+        if self.io.apply_result_routes.try_reserve(1).is_err() {
+            self.io.pending_selected_apply_mfa = Some(crate::io::PendingSelectedApplyMfa {
+                state: crate::io::PendingSelectedApplyMfaState::Spawn(request),
+                route,
+            });
+            return;
+        }
+        let identity_domain = self.kernel.state().identity_domain().clone();
+        match self.spawn_selected_fiber_eval_runner_after_join(
+            request,
+            route,
+            move |io, runner, route| {
+                debug_assert!(matches!(
+                    &route,
+                    crate::io::ApplyResultRoute::Device { .. }
+                        | crate::io::ApplyResultRoute::Native { .. }
+                ));
+                let key = runner
+                    .local_parts(&identity_domain)
+                    .expect("a selected MFA runner belongs to this VM");
+                assert!(
+                    io.apply_result_routes.insert(key, route).is_none(),
+                    "a private selected MFA runner receives one result route"
+                );
+            },
+        ) {
+            super::SelectedFiberEvalJoinedAdmission::Ready(_) => {}
+            super::SelectedFiberEvalJoinedAdmission::Retry(request, route) => {
+                self.io.pending_selected_apply_mfa = Some(crate::io::PendingSelectedApplyMfa {
+                    state: crate::io::PendingSelectedApplyMfaState::Spawn(request),
+                    route,
+                });
+            }
+            super::SelectedFiberEvalJoinedAdmission::Unavailable(request, route) => {
+                drop(request);
+                self.fail_selected_apply_result_route(route);
+            }
+            super::SelectedFiberEvalJoinedAdmission::Fatal(route) => {
+                self.fail_selected_apply_result_route(route);
+            }
+        }
     }
 
     /// Spawn the transient applier for a [`HostOp::ApplyFunNative`], the fun form
@@ -6454,6 +6753,7 @@ impl Scheduler {
     /// delivers the outcome to the route's sink). If neither a native target nor
     /// a loaded export exists, deliver `{'EXIT', undef}` directly so the caller
     /// stops rather than hanging.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn spawn_apply_trampoline(
         &mut self,
         module: erly_symbols::Atom,
@@ -6519,6 +6819,7 @@ impl Scheduler {
         )
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn spawn_apply_trampoline_ready(
         &mut self,
         module: erly_symbols::Atom,
@@ -6723,6 +7024,7 @@ impl Scheduler {
     ///
     /// OTP: `send_to_tracer_nif` calls `enabled` then, on `trace`, the trace
     /// callback (`erl_trace.c` `call_enabled_tracer` + `send_to_tracer_nif_raw`).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn spawn_module_trace_enabled(&mut self, intent: dreamvm_bif_erlang::trace::ModuleTraceIntent) {
         let dreamvm_bif_erlang::trace::ModuleTraceIntent {
             module,
@@ -13312,6 +13614,7 @@ impl Scheduler {
         //
         // Gate on `has_module_tracers`: when no module tracer is registered,
         // the thread-local check is pure waste (~2% of ring's cycles).
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if dreamvm_bif_erlang::trace::has_module_tracers()
             && dreamvm_bif_erlang::trace::has_pending_module_traces()
         {
@@ -14893,6 +15196,7 @@ impl Scheduler {
     /// Run a `global` or `via` destination's `whereis_name/1` callback in a
     /// transient BEAM process. The fiber's trap becomes event-idle until the
     /// apply-result route continues the retained send or call.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn start_fiber_resolver(
         &mut self,
         fiber: &DreamPid,
@@ -17262,6 +17566,103 @@ mod selected_apply_route_fail_close_tests {
             .expect("one fixture reply remains pending")
             .1;
         (sender, receiver)
+    }
+
+    #[test]
+    fn selected_mfa_capacity_retry_preserves_order_without_replay() {
+        let mut scheduler = scheduler();
+        let source = dreamvm_node_substrate::SelectedApplyMfaSource::from_etf(
+            Atom::known("sample"),
+            Atom::known("run"),
+            &[
+                erly_etf::Term::Atom(Atom::known("first")),
+                erly_etf::Term::Atom(Atom::known("second")),
+            ],
+            scheduler.vm_identity_domain(),
+        )
+        .expect("the selected MFA fixture remains rootless");
+        scheduler.io.pending_selected_apply_mfa = Some(crate::io::PendingSelectedApplyMfa {
+            state: crate::io::PendingSelectedApplyMfaState::Source(source),
+            route: crate::io::ApplyResultRoute::Discard,
+        });
+
+        scheduler.io.selected_apply_mfa_capacity_fault = true;
+        scheduler.drive_pending_selected_apply_mfa();
+        assert!(matches!(
+            scheduler
+                .io
+                .pending_selected_apply_mfa
+                .as_ref()
+                .map(|pending| &pending.state),
+            Some(crate::io::PendingSelectedApplyMfaState::Source(source))
+                if source.value_count() == 2
+        ));
+
+        scheduler.drive_pending_selected_apply_mfa();
+        let Some(crate::io::PendingSelectedApplyMfa {
+            state:
+                crate::io::PendingSelectedApplyMfaState::Build {
+                    remaining,
+                    arguments,
+                    ..
+                },
+            ..
+        }) = scheduler.io.pending_selected_apply_mfa.as_ref()
+        else {
+            panic!("a successful source admission advances to Build")
+        };
+        assert_eq!(remaining.len(), 2);
+        assert!(arguments.is_empty());
+
+        scheduler.drive_pending_selected_apply_mfa();
+        scheduler.drive_pending_selected_apply_mfa();
+        let Some(crate::io::PendingSelectedApplyMfa {
+            state:
+                crate::io::PendingSelectedApplyMfaState::Build {
+                    remaining,
+                    arguments,
+                    ..
+                },
+            ..
+        }) = scheduler.io.pending_selected_apply_mfa.as_ref()
+        else {
+            panic!("two bounded builds retain the exact argument cohort")
+        };
+        assert!(remaining.is_empty());
+        assert_eq!(arguments.len(), 2);
+        assert_eq!(
+            arguments[0]
+                .as_portable_atom()
+                .map(erly_symbols::Atom::as_str),
+            Some("first")
+        );
+        assert_eq!(
+            arguments[1]
+                .as_portable_atom()
+                .map(erly_symbols::Atom::as_str),
+            Some("second")
+        );
+
+        scheduler.drive_pending_selected_apply_mfa();
+        assert!(matches!(
+            scheduler
+                .io
+                .pending_selected_apply_mfa
+                .as_ref()
+                .map(|pending| &pending.state),
+            Some(crate::io::PendingSelectedApplyMfaState::Ready { arguments, .. })
+                if arguments.len() == 2
+        ));
+        scheduler.drive_pending_selected_apply_mfa();
+        assert!(matches!(
+            scheduler
+                .io
+                .pending_selected_apply_mfa
+                .as_ref()
+                .map(|pending| &pending.state),
+            Some(crate::io::PendingSelectedApplyMfaState::Spawn(request))
+                if request.arguments.len() == 2
+        ));
     }
 
     fn assert_device_apply_message(message: &Term, token: u64, result_atom: &str, raised: bool) {
