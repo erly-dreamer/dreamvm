@@ -9589,6 +9589,7 @@ impl ProcessState {
     }
 
     /// Snapshot subscribers for one native signal.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[doc(hidden)]
     pub fn signal_subscribers_for(&self, sig_name: &str) -> Vec<Pid> {
         self.os_signal_inbox.subscribers_for(sig_name)
@@ -13174,8 +13175,14 @@ impl ProcessTable {
 
     /// The native pids subscribed to `sig_name`, for the signal drain
     /// fan-out. Empty when no native process trapped the signal.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn signal_subscribers_for(&self, sig_name: &str) -> Vec<Pid> {
         self.os_signal_inbox.subscribers_for(sig_name)
+    }
+
+    /// Whether at least one native process subscribed to `sig_name`.
+    pub fn has_signal_subscribers(&self, sig_name: &str) -> bool {
+        self.os_signal_inbox.has_native_subscribers(sig_name)
     }
 
     /// Drop `pid` from `sig_name`'s subscriber list after a failed delivery (a

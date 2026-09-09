@@ -954,13 +954,13 @@ pub(crate) enum ResidentStagedSeqTrace {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentStagedMessage {
-    /// Retain one selected timer payload for ordinary mailbox publication.
+    /// Retain one selected system payload without changing the receiver token.
     ///
-    /// Timer delivery preserves the destination process's current sequential
-    /// trace token. The returned recipe therefore owns exactly one canonical
-    /// payload and carries no sender-side label or token mutation.
+    /// VM-generated messages such as OS-signal notifications have no sending
+    /// process token. They preserve the destination's current sequential-trace
+    /// token rather than applying ordinary user-send reset semantics.
     #[doc(hidden)]
-    pub fn try_from_selected_timer_payload(
+    pub fn try_from_selected_system_payload(
         payload: dreamvm_term::OwnedTerm,
     ) -> Result<Self, dreamvm_term::OwnedTerm> {
         let mut source = Vec::new();
@@ -972,8 +972,20 @@ impl ResidentStagedMessage {
             Ok(message) => Ok(message),
             Err(mut source) => Err(source
                 .pop()
-                .expect("the selected timer source retains exactly one payload")),
+                .expect("the selected system source retains exactly one payload")),
         }
+    }
+
+    /// Retain one selected timer payload for ordinary mailbox publication.
+    ///
+    /// Timer delivery preserves the destination process's current sequential
+    /// trace token. The returned recipe therefore owns exactly one canonical
+    /// payload and carries no sender-side label or token mutation.
+    #[doc(hidden)]
+    pub fn try_from_selected_timer_payload(
+        payload: dreamvm_term::OwnedTerm,
+    ) -> Result<Self, dreamvm_term::OwnedTerm> {
+        Self::try_from_selected_system_payload(payload)
     }
 
     /// Couple one source-detached payload batch to its exact scalar token state.
@@ -14596,6 +14608,20 @@ impl Inbox {
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod migration_tests {
     use super::*;
+
+    #[test]
+    fn selected_system_payload_preserves_the_destination_sequence_token() {
+        let message = ResidentStagedMessage::try_from_selected_system_payload(
+            OwnedTerm::portable_atom(erly_symbols::Atom::known("sigterm")),
+        )
+        .expect("one selected system payload reserves its exact role");
+
+        assert!(matches!(message.token, ResidentStagedSeqTrace::Preserve));
+        assert!(
+            matches!(message.source, ResidentStagedMessageSource::Owned(ref roles) if roles.len() == 1)
+        );
+        assert!(!message.priority);
+    }
 
     fn owned_cohort(terms: Vec<OwnedTerm>) -> OwnedTermCohort {
         let mut storage =

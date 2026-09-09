@@ -7137,6 +7137,23 @@ mod tests {
         Scheduler::new(atom_table, bif_table)
     }
 
+    fn drain_os_signal_queue(scheduler: &mut Scheduler) {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        scheduler.deliver_async_io_messages();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            for _ in 0..64 {
+                scheduler.deliver_async_io_messages();
+                if !scheduler.vm_registries().os_signal_inbox.has_pending()
+                    && scheduler.io.pending_selected_os_signal.is_none()
+                {
+                    return;
+                }
+            }
+            panic!("selected OS-signal fan-out exceeded its bounded stage budget");
+        }
+    }
+
     #[test]
     fn scheduler_drop_closes_retained_on_load_effect_after_resident_sweep() {
         let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
@@ -10693,7 +10710,7 @@ mod tests {
 
         // The OS watcher would push the signal name; inject it and run the drain.
         sched.vm_registries().os_signal_inbox.push("sigwinch");
-        sched.deliver_async_io_messages();
+        drain_os_signal_queue(&mut sched);
 
         let messages = sched
             .test_with_resident(&sub, |process| process.inbox.peek_all())
@@ -10744,12 +10761,12 @@ mod tests {
         let b = subscribe(&mut vm_b);
         vm_a.vm_registries().os_signal_inbox.push("sigwinch");
         vm_b.vm_registries().os_signal_inbox.push("sigwinch");
-        vm_a.deliver_async_io_messages();
-        vm_b.deliver_async_io_messages();
+        drain_os_signal_queue(&mut vm_a);
+        drain_os_signal_queue(&mut vm_b);
         vm_a.vm_registries().os_signal_inbox.push("sigwinch");
         vm_b.vm_registries().os_signal_inbox.push("sigwinch");
-        vm_b.deliver_async_io_messages();
-        vm_a.deliver_async_io_messages();
+        drain_os_signal_queue(&mut vm_b);
+        drain_os_signal_queue(&mut vm_a);
         assert_eq!(message_count(&vm_a, &a), 2);
         assert_eq!(message_count(&vm_b, &b), 2);
 
@@ -10758,8 +10775,8 @@ mod tests {
         let c = subscribe(&mut vm_c);
         vm_b.vm_registries().os_signal_inbox.push("sigwinch");
         vm_c.vm_registries().os_signal_inbox.push("sigwinch");
-        vm_c.deliver_async_io_messages();
-        vm_b.deliver_async_io_messages();
+        drain_os_signal_queue(&mut vm_c);
+        drain_os_signal_queue(&mut vm_b);
         assert_eq!(message_count(&vm_c, &c), 1);
         assert_eq!(message_count(&vm_b, &b), 3);
     }
@@ -10794,8 +10811,8 @@ mod tests {
 
         vm_a.vm_registries().os_signal_inbox.push("sigterm");
         vm_b.vm_registries().os_signal_inbox.push("sigterm");
-        vm_b.deliver_async_io_messages();
-        vm_a.deliver_async_io_messages();
+        drain_os_signal_queue(&mut vm_b);
+        drain_os_signal_queue(&mut vm_a);
         assert_eq!(
             vm_a.test_with_resident(&server_a, |process| process.inbox.message_len())
                 .unwrap(),
@@ -10806,6 +10823,106 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_signal_fanout_routes_to_a_sibling_in_event_order_after_wake_incidents() {
+        use dreamvm_process::SpawnOpts;
+
+        let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
+        let mut schedulers = set.into_schedulers();
+        let mut sender = schedulers.remove(0);
+        let mut receiver = schedulers.remove(0);
+        let subscriber = receiver.test_admit_resident(SpawnOpts::default());
+        receiver.test_with_resident_ops(|residents| {
+            residents.subscribe_signal(subscriber.clone(), "sigterm");
+            residents.subscribe_signal(subscriber.clone(), "sigcont");
+        });
+        sender
+            .kernel
+            .state_mut()
+            .set_cross_sched_waker(Box::new(|_| panic!("injected OS-signal wake panic")));
+        sender.vm_registries().os_signal_inbox.push("sigterm");
+        sender.vm_registries().os_signal_inbox.push("sigcont");
+
+        drain_os_signal_queue(&mut sender);
+        // Both messages commit before their routed wake callbacks report the
+        // injected incidents. A later drive must not replay either event.
+        drain_os_signal_queue(&mut sender);
+        receiver.test_with_resident_ops(|residents| residents.ingest(&subscriber));
+        let messages = receiver
+            .test_with_resident(&subscriber, |process| process.inbox.peek_all())
+            .expect("the sibling subscriber remains resident");
+        assert_eq!(messages.len(), 2);
+        let signal_names: Vec<_> = messages
+            .iter()
+            .map(|message| match message.view() {
+                ReprView::Tuple(fields) if fields.len() == 2 => match fields[1].view() {
+                    ReprView::Atom(signal) => signal.atom().as_str(),
+                    other => panic!("signal payload must be an atom: {other:?}"),
+                },
+                other => panic!("signal message must be a pair: {other:?}"),
+            })
+            .collect();
+        assert_eq!(signal_names, ["sigterm", "sigcont"]);
+        assert!(!sender.vm_registries().os_signal_inbox.has_pending());
+        assert!(sender.io.pending_selected_os_signal.is_none());
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_signal_fanout_prunes_dead_native_targets_after_advancing() {
+        use dreamvm_process::SpawnOpts;
+
+        let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
+        let subscriber = scheduler.test_admit_resident(SpawnOpts::default());
+        scheduler.test_with_resident_ops(|residents| {
+            residents.subscribe_signal(subscriber.clone(), "sigterm")
+        });
+        scheduler.terminate_process(&subscriber, ExitReason::Kill);
+        scheduler.vm_registries().os_signal_inbox.push("sigterm");
+
+        drain_os_signal_queue(&mut scheduler);
+
+        assert!(
+            !scheduler
+                .vm_registries()
+                .os_signal_inbox
+                .has_native_subscribers("sigterm")
+        );
+        assert!(!scheduler.vm_registries().os_signal_inbox.has_pending());
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn dropping_a_signal_holder_releases_the_exact_suffix_to_a_sibling() {
+        use dreamvm_process::SpawnOpts;
+
+        let set = SchedulerSet::build(make_scheduler_with_atom_table(AtomTable::default()), 2);
+        let mut schedulers = set.into_schedulers();
+        let mut first = schedulers.remove(0);
+        let mut survivor = schedulers.remove(0);
+        let subscriber = survivor.test_admit_resident(SpawnOpts::default());
+        survivor.test_with_resident_ops(|residents| {
+            residents.subscribe_signal(subscriber.clone(), "sigterm")
+        });
+        first.vm_registries().os_signal_inbox.push("sigterm");
+
+        // The first transition claims the VM-global front and retains Source.
+        first.deliver_async_io_messages();
+        assert!(first.io.pending_selected_os_signal.is_some());
+        drop(first);
+
+        drain_os_signal_queue(&mut survivor);
+        survivor.test_with_resident_ops(|residents| residents.ingest(&subscriber));
+        assert_eq!(
+            survivor
+                .test_with_resident(&subscriber, |process| process.inbox.message_len())
+                .expect("the subscriber remains resident"),
+            1
+        );
+        assert!(!survivor.vm_registries().os_signal_inbox.has_pending());
     }
 
     #[test]

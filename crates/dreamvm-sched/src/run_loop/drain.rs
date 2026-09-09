@@ -57,9 +57,7 @@ use super::helpers::{build_busy_port_monitor_msg, collect_list_terms};
 use crate::{NoprocReply, Scheduler, Task};
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn restore_routed_port_monitor_down(
-    down: dreamvm_port::PortMonitorDown,
-) -> CrossSchedSignal {
+fn restore_routed_port_monitor_down(down: dreamvm_port::PortMonitorDown) -> CrossSchedSignal {
     CrossSchedSignal::PortMonitorDown(dreamvm_resources::CrossSchedPortMonitorDown::new(
         down.observer,
         down.mref,
@@ -2965,10 +2963,12 @@ impl Scheduler {
                     Ok(prepared) => prepared,
                     Err(_) => return Err(restore_routed_port_monitor_down(down)),
                 };
-                let publication = match self
-                    .kernel
-                    .publish_selected_message_owned_build_plan(&down.observer, plan, owned, true)
-                {
+                let publication = match self.kernel.publish_selected_message_owned_build_plan(
+                    &down.observer,
+                    plan,
+                    owned,
+                    true,
+                ) {
                     Ok(publication) => publication,
                     Err(_) => return Err(restore_routed_port_monitor_down(down)),
                 };
@@ -11497,6 +11497,260 @@ impl Scheduler {
     /// (`tcp_message`/`tcp_closed_message`/`tcp_error_message`/
     /// `packet_passive_message`); ports -- `erts/emulator/beam/io.c`
     /// `deliver_read_message`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_selected_os_signal_recipient(
+        &mut self,
+        mut pending: crate::io::PendingSelectedOsSignalFanout,
+        delivery: dreamvm_resources::os_signal_inbox::SelectedOsSignalDelivery,
+        prune_missing_native: bool,
+    ) {
+        let completed = pending
+            .claim
+            .as_mut()
+            .expect("one selected OS-signal holder retains its front claim")
+            .advance();
+        if prune_missing_native && delivery.recipient().is_native() {
+            self.env
+                .vm_registries
+                .os_signal_inbox
+                .prune_subscriber(delivery.signal_name(), delivery.recipient().target());
+        }
+        if completed {
+            pending
+                .claim
+                .take()
+                .expect("one completed selected OS-signal holder retains its claim")
+                .commit();
+        } else {
+            self.io.pending_selected_os_signal = Some(pending);
+        }
+    }
+
+    /// Advance one bounded selected OS-signal fan-out transition.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn drive_pending_selected_os_signal(&mut self) {
+        use crate::io::{
+            PendingSelectedOsSignalFanout, PendingSelectedOsSignalState, SelectedOsSignalMessage,
+        };
+
+        if self.io.pending_selected_os_signal.is_none() {
+            let signal_server = self
+                .env
+                .atom_table
+                .by_name("erl_signal_server")
+                .and_then(|name| self.kernel.services.whereis_name(&name))
+                .and_then(|registered| match registered {
+                    dreamvm_process::RegName::Pid(pid) => Some(pid),
+                    dreamvm_process::RegName::Port(_) => None,
+                });
+            let claim = match self
+                .env
+                .vm_registries
+                .os_signal_inbox
+                .claim_front(signal_server)
+            {
+                Ok(Some(claim)) => claim,
+                Ok(None) | Err(_) => return,
+            };
+            self.io.pending_selected_os_signal = Some(PendingSelectedOsSignalFanout {
+                claim: Some(claim),
+                state: None,
+            });
+        }
+
+        let mut pending = self
+            .io
+            .pending_selected_os_signal
+            .take()
+            .expect("one selected OS-signal holder was observed");
+        let Some(state) = pending.state.take() else {
+            let delivery = pending
+                .claim
+                .as_ref()
+                .expect("one selected OS-signal holder retains its front claim")
+                .current();
+            let Some(delivery) = delivery else {
+                pending
+                    .claim
+                    .take()
+                    .expect("one empty selected OS-signal fan-out retains its claim")
+                    .commit();
+                return;
+            };
+            let signal = match self.env.atom_table.by_name(delivery.signal_name()) {
+                Some(signal) => signal,
+                None => match self.env.atom_table.intern(delivery.signal_name()) {
+                    Ok(signal) => signal,
+                    Err(_) => {
+                        self.io.pending_selected_os_signal = Some(pending);
+                        return;
+                    }
+                },
+            };
+            pending.state = Some(PendingSelectedOsSignalState::Source {
+                delivery,
+                source: SelectedOsSignalMessage {
+                    signal: signal.atom().clone(),
+                },
+            });
+            self.io.pending_selected_os_signal = Some(pending);
+            return;
+        };
+
+        match state {
+            PendingSelectedOsSignalState::Source { delivery, source } => {
+                let route = match self
+                    .kernel
+                    .state()
+                    .prepare_resident_delivery_route(delivery.recipient().target())
+                {
+                    Ok(Some(route)) => route,
+                    Ok(None) => {
+                        self.settle_selected_os_signal_recipient(pending, delivery, true);
+                        return;
+                    }
+                    Err(()) => {
+                        pending.state =
+                            Some(PendingSelectedOsSignalState::Source { delivery, source });
+                        self.io.pending_selected_os_signal = Some(pending);
+                        return;
+                    }
+                };
+                match dreamvm_nif::SelectedEncodeRecipe::try_from_owned(source) {
+                    Ok(recipe) => {
+                        let (owned, plan) = recipe.into_parts();
+                        pending.state = Some(PendingSelectedOsSignalState::Build {
+                            delivery,
+                            route,
+                            owned,
+                            plan,
+                        });
+                    }
+                    Err(failure) => {
+                        let dreamvm_nif::SelectedEncodeFailure {
+                            source,
+                            owned_roles,
+                            rejection: _,
+                        } = failure;
+                        drop(owned_roles);
+                        pending.state =
+                            Some(PendingSelectedOsSignalState::Source { delivery, source });
+                    }
+                }
+                self.io.pending_selected_os_signal = Some(pending);
+            }
+            PendingSelectedOsSignalState::Build {
+                delivery,
+                route,
+                owned,
+                plan,
+            } => match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                self.kernel.state().term_domain_lease(),
+                owned,
+                plan,
+                |atom: erly_symbols::Atom| self.kernel.state().atom_table().intern(atom.as_str()),
+            ) {
+                Ok((message, retirement_incident)) => {
+                    if retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::os_signal",
+                            "selected OS-signal build contained a retirement panic"
+                        );
+                    }
+                    pending.state = Some(PendingSelectedOsSignalState::Owned {
+                        delivery,
+                        route,
+                        message,
+                    });
+                    self.io.pending_selected_os_signal = Some(pending);
+                }
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                    pending.state = Some(PendingSelectedOsSignalState::Build {
+                        delivery,
+                        route,
+                        owned,
+                        plan,
+                    });
+                    self.io.pending_selected_os_signal = Some(pending);
+                }
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                    retirement_incident,
+                }) => {
+                    if retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::os_signal",
+                            "selected OS-signal materialization failed after owner commit"
+                        );
+                    }
+                    self.settle_selected_os_signal_recipient(pending, delivery, false);
+                }
+            },
+            PendingSelectedOsSignalState::Owned {
+                delivery,
+                route,
+                message,
+            } => match dreamvm_process::ResidentStagedMessage::try_from_selected_system_payload(
+                message,
+            ) {
+                Ok(message) => {
+                    pending.state = Some(PendingSelectedOsSignalState::Staged {
+                        delivery,
+                        route,
+                        message,
+                    });
+                    self.io.pending_selected_os_signal = Some(pending);
+                }
+                Err(message) => {
+                    pending.state = Some(PendingSelectedOsSignalState::Owned {
+                        delivery,
+                        route,
+                        message,
+                    });
+                    self.io.pending_selected_os_signal = Some(pending);
+                }
+            },
+            PendingSelectedOsSignalState::Staged {
+                delivery,
+                route,
+                message,
+            } => match route.prepare_user_message_recover(message) {
+                Ok(publication) => {
+                    pending.state = Some(PendingSelectedOsSignalState::Prepared {
+                        delivery,
+                        publication,
+                    });
+                    self.io.pending_selected_os_signal = Some(pending);
+                }
+                Err((route, message)) => {
+                    pending.state = Some(PendingSelectedOsSignalState::Staged {
+                        delivery,
+                        route,
+                        message,
+                    });
+                    self.io.pending_selected_os_signal = Some(pending);
+                }
+            },
+            PendingSelectedOsSignalState::Prepared {
+                delivery,
+                publication,
+            } => {
+                let outcome = self.kernel.with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, publication)
+                });
+                match outcome {
+                    Ok(true) => self.settle_selected_os_signal_recipient(pending, delivery, false),
+                    Ok(false) => self.settle_selected_os_signal_recipient(pending, delivery, true),
+                    Err(incident) => {
+                        // Message and routed wake commit before the only
+                        // fallible callback. Do not replay an accepted signal.
+                        crate::host_attachment::retire_panic_contained(incident);
+                        self.settle_selected_os_signal_recipient(pending, delivery, false);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn deliver_async_io_messages(&mut self) {
         #[cfg(feature = "term-heap-kernel-migration")]
         self.deliver_selected_pg_notifications();
@@ -12205,6 +12459,9 @@ impl Scheduler {
         for sig_name in self.kernel.state_mut().take_pending_signal_arms() {
             dreamvm_bif_erlang::arm_signal_watcher(&sig_name, Arc::clone(&self.env.vm_registries));
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.drive_pending_selected_os_signal();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if self.env.vm_registries.os_signal_inbox.has_pending() {
             for event in self.env.vm_registries.os_signal_inbox.drain() {
                 // Intern the signal atom name (e.g. "sigwinch") into the VM atom table.
@@ -16271,12 +16528,7 @@ mod selected_apply_route_fail_close_tests {
         assert_eq!(reason.as_portable_atom(), Some(&reason_atom));
 
         let signal = CrossSchedSignal::PortMonitorDown(
-            dreamvm_resources::CrossSchedPortMonitorDown::new(
-                target,
-                restored_ref,
-                object,
-                reason,
-            ),
+            dreamvm_resources::CrossSchedPortMonitorDown::new(target, restored_ref, object, reason),
         );
         assert!(
             scheduler

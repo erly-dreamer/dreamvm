@@ -32,14 +32,14 @@ use dreamvm_interp::{
 use dreamvm_ir::DreamModule;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_nif::{CanonicalMapBuildBudget, Encode, SelectedEncodeContext, SelectedEncodeRecipe};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_process::PendingApplyFun;
 #[cfg(not(feature = "unsafe-arena"))]
 use dreamvm_process::Process;
 use dreamvm_process::{
     CurrentResident, ExitReason, ProcessServices, ProcessStatus, RegName, ReservedProcess,
     ResidentOps, SpawnOpts,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::PendingApplyFun;
 use dreamvm_resources::cross_sched::{
     MigrationOverrideReservationError, PreparedMigrationOverride,
 };

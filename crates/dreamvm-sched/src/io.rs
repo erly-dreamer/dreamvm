@@ -27,6 +27,8 @@ use dreamvm_resources::cross_sched::OwnedBatchDrain;
 use dreamvm_resources::cross_sched::{
     Channel, CrossSchedSignal, Receiver as CrossSchedReceiver, Sender as CrossSchedSender,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::os_signal_inbox::{SelectedOsSignalDelivery, SelectedOsSignalFrontClaim};
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::OffHeapTerm;
@@ -37,6 +39,78 @@ use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, VmIdentityDomain};
 use crate::NoprocReply;
 use crate::autoload::{AutoloadCompletion, AutoloadPrepared, ModuleLoadIntentId};
 use crate::code_service::CodeOperationPrepared;
+
+/// Semantic `{notify, Signal}` source retained before selected materialization.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct SelectedOsSignalMessage {
+    pub(crate) signal: erly_symbols::Atom,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_nif::Encode for SelectedOsSignalMessage {
+    fn selected_owned_role_count(&self) -> usize {
+        0
+    }
+
+    fn encode_selected<'build>(
+        &self,
+        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        let notify = context.atom(erly_symbols::Atom::known("notify"))?;
+        let signal = context.atom(self.signal.clone())?;
+        context.tuple(&[notify, signal])
+    }
+}
+
+/// One bounded selected OS-signal recipient transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingSelectedOsSignalState {
+    Source {
+        delivery: SelectedOsSignalDelivery,
+        source: SelectedOsSignalMessage,
+    },
+    Build {
+        delivery: SelectedOsSignalDelivery,
+        route: dreamvm_process::PreparedResidentDeliveryRoute,
+        owned: Vec<OwnedTerm>,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    },
+    Owned {
+        delivery: SelectedOsSignalDelivery,
+        route: dreamvm_process::PreparedResidentDeliveryRoute,
+        message: OwnedTerm,
+    },
+    Staged {
+        delivery: SelectedOsSignalDelivery,
+        route: dreamvm_process::PreparedResidentDeliveryRoute,
+        message: dreamvm_process::ResidentStagedMessage,
+    },
+    Prepared {
+        delivery: SelectedOsSignalDelivery,
+        publication: dreamvm_process::PreparedResidentSignalDelivery,
+    },
+}
+
+/// Exact VM-global signal-front claim and its current bounded delivery stage.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingSelectedOsSignalFanout {
+    pub(crate) claim: Option<SelectedOsSignalFrontClaim>,
+    pub(crate) state: Option<PendingSelectedOsSignalState>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingSelectedOsSignalFanout {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take()
+            && let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(state)))
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        // The claim drops after its staged owner is contained. Its Drop only
+        // releases the VM-global front id; queue-owned suffix progress remains.
+    }
+}
 
 /// One selected native fun application retained at the HostOp FIFO head.
 ///
@@ -381,6 +455,10 @@ pub struct SchedulerIo {
     /// Exact socket delivery and drain suffix retained after admission refusal.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) pending_selected_socket_deliveries: Option<PendingSelectedSocketDeliveries>,
+
+    /// Exact selected OS-signal front and current recipient transaction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) pending_selected_os_signal: Option<PendingSelectedOsSignalFanout>,
 
     /// Wake signal for the daemon's idle select.
     ///
@@ -770,6 +848,8 @@ impl SchedulerIo {
             pending_selected_nodedown: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_selected_socket_deliveries: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_selected_os_signal: None,
             dist_inbox_notify: Arc::new(tokio::sync::Notify::new()),
             sched_inbox_tx,
             sched_inbox_rx,

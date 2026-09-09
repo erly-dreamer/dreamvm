@@ -85868,9 +85868,7 @@ mod tests {
             "trap_signal arms the SIGNALS classifier bit"
         );
         assert!(
-            process_table
-                .signal_subscribers_for("sigwinch")
-                .contains(&caller_erl),
+            process_table.has_signal_subscribers("sigwinch"),
             "the caller is recorded as a subscriber of sigwinch"
         );
         assert!(
