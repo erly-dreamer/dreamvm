@@ -114,7 +114,10 @@ sequential-trace propagation. Async detached work uses `Node::reply`; an
 ordinary OS thread uses `Node::reply_blocking`. Both wait for VM ingress
 capacity. Process-home receive paths bind `ReplyTo` to their VM; a process
 context or `Node` rejects a capability from another VM before routing its
-canonical pid or alias values.
+canonical pid or alias values. In the selected composition, detached replies
+retain the exact reply tag and `Send + 'static` payload as one move-only source.
+The scheduler prepares its destination-owned tuple only after ordered ingress
+accepts that source; capacity retry never rebuilds or replays it.
 
 The hidden `ReplyScope` wrapper is purpose-specific vocabulary over the
 runtime's shared `VmIdentityDomain`, not a separate allocation identity.

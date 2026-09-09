@@ -207,7 +207,12 @@ In the selected composition, `HostOp::Eval` carries one
 `SelectedEncodeSource` per argument. Each source is `Send` and owns its exact
 Rust value; the scheduler creates a destination recipe only after the FIFO
 admits the request. Default eval retains detached `OffHeapTerm` arguments.
-Off-VM message sends remain a separate `HostOp::OffVmSend` boundary.
+Default off-VM message sends remain a separate `HostOp::OffVmSend` boundary.
+The selected sibling is `HostOp::OffVmSendSource`. Its single
+`SelectedHostSendSource` can retain either an ordinary typed message or the
+complete scoped tag and value of a detached reply. Both remain semantic while
+bounded ingress owns the FIFO head, including across scheduler-local capacity
+retry, and every rejection retires the exact source once.
 An awaiting dispatch takes its capacity wait before it deposits anything, so a
 caller that gives up mid-wait (a timeout, a cancelled task) leaves no
 completion sender in the eval registry. The reservation it acquires completes

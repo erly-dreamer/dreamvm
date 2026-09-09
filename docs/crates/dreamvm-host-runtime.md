@@ -325,7 +325,11 @@ routing, including tracing, sequential-trace propagation, and delivery to a
 process owned by another scheduler. `Node::reply(reply_to, value).await` is the
 escape hatch when a process deliberately hands the reply capability to
 detached work. It waits for bounded ingress capacity and rejects a capability
-bound to another VM. Synchronous hosts use `Node::reply_blocking`.
+bound to another VM. In the selected composition, the capability's exact tag
+and a `Send + 'static` typed value remain one semantic source until the
+scheduler prepares the destination-owned reply. No host task constructs a
+DREAM term or destination recipe. Synchronous hosts use
+`Node::reply_blocking` with the same ownership contract.
 
 Fibers are the exception to off-scheduler execution. Their coroutine stacks
 run on the scheduler thread and cooperate through receive, send, call, and

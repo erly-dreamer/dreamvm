@@ -385,6 +385,7 @@ pub struct SelectedHostSendSource {
 enum SelectedHostSendSourceKind {
     Etf(dreamvm_etf::SelectedEtfTermBuildRecipe),
     Typed(SelectedNodeMessageSource),
+    Reply(SelectedNodeReplySource),
     RustPanic(RustPanicMessage),
 }
 
@@ -650,6 +651,14 @@ impl SelectedHostSendSource {
         }
     }
 
+    /// Retain one already-scoped reply source for the off-VM send lane.
+    #[doc(hidden)]
+    pub fn from_reply_source(source: SelectedNodeReplySource) -> Self {
+        Self {
+            source: SelectedHostSendSourceKind::Reply(source),
+        }
+    }
+
     /// Prepare one scheduler-local lexical plan without consuming the source
     /// on recoverable allocation pressure.
     #[doc(hidden)]
@@ -667,6 +676,24 @@ impl SelectedHostSendSource {
                 Err(_) => SelectedHostSendPreparation::Fatal { incident: None },
             },
             SelectedHostSendSourceKind::Typed(source) => match source.prepare() {
+                SelectedNodeReplyPreparation::Ready {
+                    recipe,
+                    retirement_incident,
+                } => {
+                    let (owned, plan) = recipe.into_parts();
+                    SelectedHostSendPreparation::Ready {
+                        owned,
+                        plan,
+                        retirement_incident,
+                    }
+                }
+                SelectedNodeReplyPreparation::Retry(_) => SelectedHostSendPreparation::Retry,
+                SelectedNodeReplyPreparation::Fatal {
+                    rejection: _,
+                    incident,
+                } => SelectedHostSendPreparation::Fatal { incident },
+            },
+            SelectedHostSendSourceKind::Reply(source) => match source.prepare() {
                 SelectedNodeReplyPreparation::Ready {
                     recipe,
                     retirement_incident,
@@ -724,6 +751,7 @@ impl SelectedHostSendSource {
                 None
             }
             SelectedHostSendSourceKind::Typed(source) => source.retire_with_incident(),
+            SelectedHostSendSourceKind::Reply(source) => source.retire_with_incident(),
             SelectedHostSendSourceKind::RustPanic(message) => {
                 drop(message);
                 None

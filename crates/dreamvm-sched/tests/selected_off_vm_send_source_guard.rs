@@ -1,5 +1,17 @@
 //! Source laws for selected off-VM fire-and-forget sends.
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::sync::Arc;
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_nif::__private::{BuiltTerm, RegionSetTermBuildRejection};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_nif::{Encode, SelectedEncodeContext};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_node_substrate::{SelectedHostSendPreparation, SelectedHostSendSource};
+
 fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'source str {
     let start = source
         .find(declaration)
@@ -77,6 +89,187 @@ fn node_send_and_cast_retain_typed_sources_until_scheduler_settlement() {
     assert!(cast.contains("context.atom(Atom::known(\"$gen_cast\"))"));
     assert!(cast.contains("self.request.encode_selected(context)"));
     assert!(cast.contains("context.tuple(&[cast, request])"));
+}
+
+#[test]
+fn node_detached_reply_retains_one_scoped_source_until_scheduler_settlement() {
+    let node = include_str!("../../dreamvm-host-runtime/src/node.rs");
+    let host_op = include_str!("../../dreamvm-node-substrate/src/host_op.rs");
+
+    for default_signature in [
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    pub async fn reply(\n        &self,\n        reply_to: ReplyTo,\n        value: impl Encode,",
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    pub fn reply_blocking(\n        &self,\n        reply_to: ReplyTo,\n        value: impl Encode,",
+    ] {
+        assert!(
+            node.contains(default_signature),
+            "default detached reply lost {default_signature}"
+        );
+    }
+
+    for selected_signature in [
+        "pub async fn reply<T>(&self, reply_to: ReplyTo, value: T)",
+        "pub fn reply_blocking<T>(",
+    ] {
+        let body = declaration_body(node, selected_signature);
+        assert!(body.contains("T: Encode + Send + 'static"));
+        assert!(body.contains("into_scoped_node_reply_source("));
+        assert!(body.contains("SelectedNodeReplySourceFailure"));
+        assert!(body.contains("drop((capability, value))"));
+        assert!(body.contains("DetachedReplyError::Scope(error)"));
+        assert_eq!(
+            body.matches("SelectedHostSendSource::from_reply_source(source)")
+                .count(),
+            1
+        );
+        for forbidden in [
+            "into_scoped_reply_parts",
+            "SelectedEncodeRecipe",
+            "OffHeapTerm",
+            "Term::",
+            ".clone()",
+            "from_raw",
+            "as_term",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "selected detached reply retained {forbidden}"
+            );
+        }
+    }
+    assert_eq!(
+        node.matches("SelectedHostSendSource::from_reply_source(source)")
+            .count(),
+        2,
+        "only the async and blocking detached reply terminals wrap this source"
+    );
+
+    let source_kind = declaration_body(host_op, "enum SelectedHostSendSourceKind");
+    assert!(source_kind.contains("Reply(SelectedNodeReplySource)"));
+    assert!(!source_kind.contains("OffHeapTerm"));
+    assert!(!source_kind.contains("SelectedEncodeRecipe"));
+
+    let constructor = declaration_body(
+        host_op,
+        "pub fn from_reply_source(source: SelectedNodeReplySource)",
+    );
+    assert!(constructor.contains("SelectedHostSendSourceKind::Reply(source)"));
+    assert!(!constructor.contains("prepare()"));
+    assert!(!constructor.contains("clone()"));
+
+    let send_source = declaration_body(host_op, "impl SelectedHostSendSource");
+    let prepare = declaration_body(send_source, "pub fn prepare(&mut self)");
+    let reply = prepare
+        .find("SelectedHostSendSourceKind::Reply(source)")
+        .expect("reply source has one direct preparation arm");
+    let reply_arm = &prepare[reply..];
+    assert!(reply_arm.contains("source.prepare()"));
+    assert!(reply_arm.contains("SelectedNodeReplyPreparation::Retry(_)"));
+    assert!(reply_arm.contains("recipe.into_parts()"));
+
+    let retire = declaration_body(send_source, "pub fn retire_with_incident(self)");
+    assert!(
+        retire
+            .contains("SelectedHostSendSourceKind::Reply(source) => source.retire_with_incident()")
+    );
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct RetrySelectedReply {
+    attempts: Arc<AtomicUsize>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Encode for RetrySelectedReply {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        }
+        context.signed(97)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_reply_source<T: Encode + Send + 'static>(
+    value: T,
+) -> dreamvm_messaging::SelectedNodeReplySource {
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let capability = dreamvm_messaging::ReplyTo::from_selected_parts(
+        domain.mint_pid(79, 0).expect("valid selected caller pid"),
+        domain
+            .mint_ref_words(&[2, 3, 5, 7, 11])
+            .expect("valid selected reply reference"),
+        dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("selected_reply_tag")),
+        false,
+    );
+    capability
+        .into_unscoped_node_reply_source(value)
+        .map(|(_, source)| source)
+        .unwrap_or_else(|_| panic!("an unscoped capability retains one reply source"))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_host_reply_carrier_retries_the_exact_source() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let mut source =
+        SelectedHostSendSource::from_reply_source(selected_reply_source(RetrySelectedReply {
+            attempts: Arc::clone(&attempts),
+        }));
+
+    assert!(matches!(
+        source.prepare(),
+        SelectedHostSendPreparation::Retry
+    ));
+    let SelectedHostSendPreparation::Ready {
+        owned,
+        plan: _,
+        retirement_incident,
+    } = source.prepare()
+    else {
+        panic!("the retained reply source prepares on retry")
+    };
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(owned.len(), 1);
+    assert_eq!(
+        owned[0].as_portable_atom().map(erly_symbols::Atom::as_str),
+        Some("selected_reply_tag")
+    );
+    assert!(!retirement_incident);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct CountSelectedReplyDrop(Arc<AtomicUsize>);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Encode for CountSelectedReplyDrop {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        context.signed(101)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for CountSelectedReplyDrop {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_host_reply_carrier_retires_the_unprepared_source_once() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let source = SelectedHostSendSource::from_reply_source(selected_reply_source(
+        CountSelectedReplyDrop(Arc::clone(&drops)),
+    ));
+
+    assert!(source.retire_with_incident().is_none());
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 
 #[test]

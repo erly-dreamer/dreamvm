@@ -49,7 +49,11 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use dreamvm_messaging::runtime::{ReplyTarget, into_scoped_reply_parts};
+use dreamvm_messaging::runtime::ReplyTarget;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_messaging::runtime::into_scoped_node_reply_source;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_messaging::runtime::into_scoped_reply_parts;
 use dreamvm_messaging::{ReplyScopeError, ReplyTo, Request};
 #[cfg(feature = "beam")]
 use dreamvm_nif::imports::{
@@ -1905,6 +1909,7 @@ impl Node {
     /// Dropping this future before VM ingress accepts the reply abandons it.
     /// After this method returns `Ok(())`, the reply is queued and cannot be
     /// recalled.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn reply(
         &self,
         reply_to: ReplyTo,
@@ -1915,6 +1920,32 @@ impl Node {
         let dest = reply_target_to_send_dest(target, self.eval.vm_identity_domain());
         self.eval
             .send(dest, OffHeapTerm::detach(&msg))
+            .await
+            .map_err(|_| DetachedReplyError::VmStopped)
+    }
+
+    /// Selected counterpart to [`Self::reply`] retaining the complete reply
+    /// source until scheduler-local preparation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub async fn reply<T>(&self, reply_to: ReplyTo, value: T) -> Result<(), DetachedReplyError>
+    where
+        T: Encode + Send + 'static,
+    {
+        let (target, source) =
+            into_scoped_node_reply_source(reply_to, self.eval.reply_scope(), value).map_err(
+                |failure| {
+                    let dreamvm_messaging::SelectedNodeReplySourceFailure {
+                        capability,
+                        value,
+                        error,
+                    } = failure;
+                    drop((capability, value));
+                    DetachedReplyError::Scope(error)
+                },
+            )?;
+        let dest = reply_target_to_send_dest(target, self.eval.vm_identity_domain());
+        self.eval
+            .send(dest, SelectedHostSendSource::from_reply_source(source))
             .await
             .map_err(|_| DetachedReplyError::VmStopped)
     }
@@ -1933,6 +1964,7 @@ impl Node {
     ///
     /// Panics on Tokio's current-thread runtime or a DREAM scheduler/fiber.
     /// Multi-thread Tokio tasks hand their worker off while this call runs.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn reply_blocking(
         &self,
         reply_to: ReplyTo,
@@ -1944,6 +1976,32 @@ impl Node {
             let dest = reply_target_to_send_dest(target, self.eval.vm_identity_domain());
             self.eval
                 .send_blocking(dest, OffHeapTerm::detach(&msg))
+                .map_err(|_| DetachedReplyError::VmStopped)
+        })
+    }
+
+    /// Selected blocking counterpart to [`Self::reply`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn reply_blocking<T>(&self, reply_to: ReplyTo, value: T) -> Result<(), DetachedReplyError>
+    where
+        T: Encode + Send + 'static,
+    {
+        crate::blocking::run(|| {
+            let (target, source) =
+                into_scoped_node_reply_source(reply_to, self.eval.reply_scope(), value).map_err(
+                    |failure| {
+                        let dreamvm_messaging::SelectedNodeReplySourceFailure {
+                            capability,
+                            value,
+                            error,
+                        } = failure;
+                        drop((capability, value));
+                        DetachedReplyError::Scope(error)
+                    },
+                )?;
+            let dest = reply_target_to_send_dest(target, self.eval.vm_identity_domain());
+            self.eval
+                .send_blocking(dest, SelectedHostSendSource::from_reply_source(source))
                 .map_err(|_| DetachedReplyError::VmStopped)
         })
     }

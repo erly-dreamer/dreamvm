@@ -167,7 +167,11 @@ If ownership of the reply leaves the receiving process, move the `ReplyTo`
 into that work and use `node.reply(from, response).await`. The node waits for
 bounded VM ingress capacity and rejects a reply capability received by another
 VM. An ordinary OS thread uses `reply_blocking`. These forms are for detached
-work, where there is no longer a process context to apply the effect.
+work, where there is no longer a process context to apply the effect. With
+`term-heap-kernel-migration`, the response must implement
+`Encode + Send + 'static`. The capability tag and response move together into
+ordered ingress, and the scheduler constructs their reply tuple without an
+off-thread DREAM term.
 
 You can move a `ReplyTo` into state and answer later. While it is outstanding,
 do not block the receive loop on work that may call back into the same process;

@@ -195,9 +195,10 @@ fn contain_panic_payload(payload: SelectedNodeReplyPanic) {
 
 /// One move-only, thread-safe semantic reply source for the Node HostOp lane.
 ///
-/// It owns no term build plan. The scheduler invokes [`Self::prepare`] only
-/// after exact RustHost and destination admission, and a retry leaves the same
-/// source installed in this carrier.
+/// It owns no term build plan. A resident scheduler invokes [`Self::prepare`]
+/// only after exact RustHost and destination admission. An off-VM reply retains
+/// it behind ordered ingress before preparation. A retry leaves the same source
+/// installed in this carrier.
 #[doc(hidden)]
 #[must_use = "a selected node reply source must be prepared or retired"]
 pub struct SelectedNodeReplySource {
