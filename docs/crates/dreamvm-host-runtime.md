@@ -184,8 +184,11 @@ ordinary host threads can wait indefinitely or apply one deadline to monitor
 registration and exit observation. The handle is an address rather than an
 owning join handle: dropping it does not stop the process, and waiting after the
 process has gone returns `noproc`. Local and remote waits use the same monitor
-contract. Casts and sends share destination resolution and bounded ingress;
-only the cast's standard `'$gen_cast'` envelope differs.
+contract. In the selected term-kernel composition, the monitored completion
+route moves its exact `OwnedTerm` reason, or an unexpected ordinary completion,
+directly into the public wait result. It does not rebuild either terminal
+through a legacy term. Casts and sends share destination resolution and bounded
+ingress; only the cast's standard `'$gen_cast'` envelope differs.
 
 `Node` itself has the same value-like identity contract for its VM scope.
 Clones compare and hash equally; handles into independent VMs remain distinct,

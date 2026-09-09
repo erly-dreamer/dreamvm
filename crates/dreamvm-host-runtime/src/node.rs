@@ -955,10 +955,22 @@ impl ProcessHandle {
             return Err(WaitError::VmStopped);
         }
         match rx.await {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Ok(Err(reason)) => {
+                cancellation.disarm();
+                Ok(reason)
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Ok(Err(reason)) => {
                 cancellation.disarm();
                 Ok(OwnedTerm::from_raw(reason.as_term()))
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Ok(Ok(completion)) => {
+                cancellation.disarm();
+                Err(WaitError::UnexpectedCompletion(completion))
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Ok(Ok(completion)) => {
                 cancellation.disarm();
                 Err(WaitError::UnexpectedCompletion(OwnedTerm::from_raw(
@@ -1019,10 +1031,22 @@ impl ProcessHandle {
                 return Err(WaitError::VmStopped);
             }
             match rx.recv() {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Ok(Err(reason)) => {
+                    cancellation.disarm();
+                    Ok(reason)
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 Ok(Err(reason)) => {
                     cancellation.disarm();
                     Ok(OwnedTerm::from_raw(reason.as_term()))
                 }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Ok(Ok(completion)) => {
+                    cancellation.disarm();
+                    Err(WaitError::UnexpectedCompletion(completion))
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 Ok(Ok(completion)) => {
                     cancellation.disarm();
                     Err(WaitError::UnexpectedCompletion(OwnedTerm::from_raw(
@@ -1071,10 +1095,22 @@ impl ProcessHandle {
                 }
             }
             match deadline.recv(&rx) {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Ok(Err(reason)) => {
+                    cancellation.disarm();
+                    Ok(reason)
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 Ok(Err(reason)) => {
                     cancellation.disarm();
                     Ok(OwnedTerm::from_raw(reason.as_term()))
                 }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Ok(Ok(completion)) => {
+                    cancellation.disarm();
+                    Err(WaitError::UnexpectedCompletion(completion))
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 Ok(Ok(completion)) => {
                     cancellation.disarm();
                     Err(WaitError::UnexpectedCompletion(OwnedTerm::from_raw(
