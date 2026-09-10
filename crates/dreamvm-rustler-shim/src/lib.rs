@@ -2649,10 +2649,12 @@ pub mod __private {
     pub mod error {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         pub use dreamvm_error::BifRegistration;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        pub use dreamvm_error::OffHeapException;
         pub use dreamvm_error::{
             BifCostMetadata, BifCostModel, BifDeclaration, BifSchedule, BifVisibility,
             DeclaredBifCostKind, DeclaredBifCostProvenance, Exception, NativeAuthoringSurface,
-            NativeOutcome, OffHeapException, ReductionChargeOwner,
+            NativeOutcome, ReductionChargeOwner,
         };
     }
 

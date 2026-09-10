@@ -10,7 +10,7 @@ excluded_nonproduction_features = ["alias-trace", "code-lifetime-tournament", "c
 
 [[category]]
 name = "detached-term"
-current_debt_loci = 117
+current_debt_loci = 108
 
 [[category]]
 name = "legacy-heap"
@@ -118,78 +118,6 @@ category = "detached-term"
 path = "crates/dreamvm-code-server/src/activated_module.rs"
 owner = "dreamvm_code_server::activated_module::struct ActivatedExecutionModule[0]"
 ast_path = "field:literals/detached-term[0]"
-construct = "OffHeapTerm"
-
-[[debt]]
-profile = "selected-beam"
-category = "detached-term"
-path = "crates/dreamvm-error/src/exception.rs"
-owner = "dreamvm_error::exception::struct OffHeapException[0]"
-ast_path = "field:captured_stack/detached-term[0]"
-construct = "OffHeapTerm"
-
-[[debt]]
-profile = "selected-beam"
-category = "detached-term"
-path = "crates/dreamvm-error/src/exception.rs"
-owner = "dreamvm_error::exception::struct OffHeapException[0]"
-ast_path = "field:prebuilt_top_frame/detached-term[0]"
-construct = "OffHeapTerm"
-
-[[debt]]
-profile = "selected-beam"
-category = "detached-term"
-path = "crates/dreamvm-error/src/exception.rs"
-owner = "dreamvm_error::exception::struct OffHeapException[0]"
-ast_path = "field:provided_stacktrace/detached-term[0]"
-construct = "OffHeapTerm"
-
-[[debt]]
-profile = "selected-beam"
-category = "detached-term"
-path = "crates/dreamvm-error/src/exception.rs"
-owner = "dreamvm_error::exception::struct OffHeapException[0]"
-ast_path = "field:synthetic_top_frame/detached-term[0]"
-construct = "OffHeapTerm"
-
-[[debt]]
-profile = "selected-beam"
-category = "detached-term"
-path = "crates/dreamvm-error/src/exception.rs"
-owner = "dreamvm_error::exception::struct OffHeapException[0]"
-ast_path = "field:synthetic_top_frame/detached-term[1]"
-construct = "OffHeapTerm"
-
-[[debt]]
-profile = "selected-beam"
-category = "detached-term"
-path = "crates/dreamvm-error/src/exception.rs"
-owner = "dreamvm_error::exception::struct OffHeapException[0]"
-ast_path = "field:synthetic_top_frame/detached-term[2]"
-construct = "OffHeapTerm"
-
-[[debt]]
-profile = "selected-beam"
-category = "detached-term"
-path = "crates/dreamvm-error/src/exception.rs"
-owner = "dreamvm_error::exception::struct OffHeapException[0]"
-ast_path = "field:top_frame_args/detached-term[0]"
-construct = "OffHeapTerm"
-
-[[debt]]
-profile = "selected-beam"
-category = "detached-term"
-path = "crates/dreamvm-error/src/exception.rs"
-owner = "dreamvm_error::exception::struct OffHeapException[0]"
-ast_path = "field:top_frame_error_info/detached-term[0]"
-construct = "OffHeapTerm"
-
-[[debt]]
-profile = "selected-beam"
-category = "detached-term"
-path = "crates/dreamvm-error/src/exception.rs"
-owner = "dreamvm_error::exception::struct OffHeapException[0]"
-ast_path = "field:value/detached-term[0]"
 construct = "OffHeapTerm"
 
 [[debt]]

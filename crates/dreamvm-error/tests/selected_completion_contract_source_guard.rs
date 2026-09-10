@@ -1,5 +1,6 @@
 //! Exact structural guard for the selected completion and yielding-root law.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -25,6 +26,161 @@ fn workspace_root() -> PathBuf {
         .parent()
         .expect("workspace crates directory remains below the workspace root")
         .to_owned()
+}
+
+fn count_rust_occurrences(root: &Path, needle: &str) -> BTreeMap<String, usize> {
+    fn visit(
+        workspace: &Path,
+        directory: &Path,
+        needle: &str,
+        counts: &mut BTreeMap<String, usize>,
+    ) {
+        for entry in fs::read_dir(directory)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", directory.display()))
+        {
+            let entry = entry.expect("Rust source directory entry");
+            let path = entry.path();
+            if path.is_dir() {
+                visit(workspace, &path, needle, counts);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let contents = source(&path);
+                let count = contents.matches(needle).count();
+                if count != 0 {
+                    let relative = path
+                        .strip_prefix(workspace)
+                        .expect("source remains below workspace")
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    assert!(
+                        counts.insert(relative.clone(), count).is_none(),
+                        "duplicate source path in exception census: {relative}"
+                    );
+                }
+            }
+        }
+    }
+
+    let mut counts = BTreeMap::new();
+    let crates = root.join("crates");
+    for entry in fs::read_dir(&crates)
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", crates.display()))
+    {
+        let source_root = entry.expect("workspace crate entry").path().join("src");
+        if source_root.is_dir() {
+            visit(root, &source_root, needle, &mut counts);
+        }
+    }
+    counts
+}
+
+#[test]
+fn selected_exception_transfer_has_no_legacy_off_heap_authority() {
+    let root = workspace_root();
+    let actual = count_rust_occurrences(&root, "OffHeapException");
+    let expected = BTreeMap::from([
+        (
+            "crates/dreamvm-bif-erlang/src/dirty_rustler_vm.rs".to_owned(),
+            2,
+        ),
+        ("crates/dreamvm-bif-inet/src/tcp.rs".to_owned(), 1),
+        ("crates/dreamvm-bif-macro/src/lib.rs".to_owned(), 2),
+        ("crates/dreamvm-bif-ssl/src/tls.rs".to_owned(), 1),
+        ("crates/dreamvm-error/src/exception.rs".to_owned(), 4),
+        ("crates/dreamvm-error/src/lib.rs".to_owned(), 3),
+        ("crates/dreamvm-interp/src/code_service.rs".to_owned(), 4),
+        ("crates/dreamvm-rustler-shim/src/lib.rs".to_owned(), 1),
+        ("crates/dreamvm-sched/src/code_service.rs".to_owned(), 4),
+    ]);
+    assert_eq!(
+        actual, expected,
+        "every legacy exception-transfer occurrence must remain explicitly accounted"
+    );
+
+    let exception = source(root.join("crates/dreamvm-error/src/exception.rs"));
+    for item in [
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n#[derive(Debug, Clone, PartialEq)]\npub struct OffHeapException",
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\nimpl OffHeapException",
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\nconst _: () = {\n    const fn assert_send_sync<T: Send + Sync>() {}\n    assert_send_sync::<OffHeapException>();",
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    #[test]\n    fn off_heap_round_trip_preserves_every_exception_field()",
+    ] {
+        assert!(
+            exception.contains(item),
+            "legacy exception item lost its direct cfg: {item}"
+        );
+    }
+
+    let facade = source(root.join("crates/dreamvm-error/src/lib.rs"));
+    assert!(facade.contains(
+        "pub use exception::Exception;\n#[cfg(not(feature = \"term-heap-kernel-migration\"))]\npub use exception::OffHeapException;"
+    ));
+    let rustler = source(root.join("crates/dreamvm-rustler-shim/src/lib.rs"));
+    assert!(rustler.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        pub use dreamvm_error::OffHeapException;"
+    ));
+
+    let interp = source(root.join("crates/dreamvm-interp/src/code_service.rs"));
+    for legacy in [
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\nuse dreamvm_error::{Exception, OffHeapException};",
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\ntype LoadBinaryPurgeCompletion = Result<OffHeapTerm, OffHeapException>;",
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\nfn load_binary_trap_completion",
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    pub fn complete(&self, outcome: Result<OffHeapTerm, OffHeapException>",
+    ] {
+        assert!(
+            interp.contains(legacy),
+            "interpreter legacy transfer lost its cfg: {legacy}"
+        );
+    }
+    assert!(interp.contains(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\ntype LoadBinaryPurgeCompletion = TrapCompletion;"
+    ));
+    let scheduler = source(root.join("crates/dreamvm-sched/src/code_service.rs"));
+    for legacy in [
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\nuse dreamvm_error::{Exception, OffHeapException};",
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\npub(crate) struct CodeServiceReply",
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\nfn code_reply",
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n                    {\n                        reply\n                            .outcome",
+    ] {
+        assert!(
+            scheduler.contains(legacy),
+            "scheduler legacy transfer lost its cfg: {legacy}"
+        );
+    }
+    let selected_reply = lexical_section(
+        &scheduler,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\npub(crate) struct CodeServiceReply",
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\nfn code_reply",
+    );
+    assert!(selected_reply.contains("completion: TrapCompletion"));
+    assert!(!selected_reply.contains("OffHeapException"));
+
+    let provider = source(root.join("crates/dreamvm-bif-erlang/src/dirty_rustler_vm.rs"));
+    assert!(provider.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\nuse dreamvm_error::{Exception, NativeOutcome, OffHeapException};"
+    ));
+    assert!(
+        provider
+            .contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\npub fn run_admitted")
+    );
+    let macro_source = source(root.join("crates/dreamvm-bif-macro/src/lib.rs"));
+    let legacy = macro_source
+        .find("::__dreamvm_legacy_stateless_bif! {\n                #legacy")
+        .expect("dirty legacy shim stays inside its selector");
+    let rejection = macro_source[legacy..]
+        .find("selected stateless dispatch rejects dirty BIF registrations")
+        .map(|offset| legacy + offset)
+        .expect("selected dirty declaration stays rejected");
+    assert!(legacy < rejection);
+
+    let inet = source(root.join("crates/dreamvm-bif-inet/src/tcp.rs"));
+    assert!(inet.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    #[test]\n    fn bif_without_runtime_returns_no_runtime_error()"
+    ));
+    let ssl = source(root.join("crates/dreamvm-bif-ssl/src/tls.rs"));
+    assert!(
+        ssl.contains(
+            "#[cfg(all(test, not(feature = \"term-heap-kernel-migration\")))]\nmod tests {"
+        )
+    );
 }
 
 #[test]

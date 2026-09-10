@@ -3,10 +3,11 @@
 //! BEAM exceptions and the control values shared across native dispatch.
 //!
 //! [`Exception`] carries an `error`, `exit`, or `throw` reason through the
-//! interpreter, and [`OffHeapException`] is the owned form used when an
-//! exception crosses a process-heap boundary. The crate also defines the
-//! internal [`NativeOutcome`] dispatch protocol and the continuation data
-//! shared by the BIF, process, interpreter, and scheduler crates.
+//! interpreter. Default execution uses `OffHeapException` when an exception
+//! crosses a process-heap boundary; selected execution uses `OwnedException`.
+//! The crate also defines the internal [`NativeOutcome`] dispatch protocol and
+//! the continuation data shared by the BIF, process, interpreter, and
+//! scheduler crates.
 //!
 //! # Example
 //!
@@ -32,7 +33,8 @@
 //!
 //! - [`Exception`] is the process-local raised value: class, `freason` flags,
 //!   reason term, and stack trace.
-//! - [`OffHeapException`] owns a detached copy for cross-thread transfer.
+//! - `OffHeapException` owns a detached copy for default cross-thread transfer;
+//!   `OwnedException` is the selected move-only transfer form.
 //! - [`Class`], [`ExceptionFlags`], [`StackTrace`], [`StackFrame`], and
 //!   [`Location`] expose the exception's components.
 //! - [`NativeOutcome`] is the internal BIF dispatch protocol (return, raise,
@@ -69,7 +71,9 @@ mod stack_trace;
 pub use app_env::AppEnvLookupError;
 pub use catch_frame::CatchFrame;
 pub use class::Class;
-pub use exception::{Exception, OffHeapException};
+pub use exception::Exception;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use exception::OffHeapException;
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use exception::{

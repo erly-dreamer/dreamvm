@@ -135,6 +135,25 @@ fn panicking_dirty(_cancel: CancelToken) -> i64 {
     panic!("injected dirty worker panic")
 }
 
+fn detached_dirty_exception() -> Exception {
+    Exception::error_3(Term::int(71), Term::int(72), Term::int(73)).with_synthetic_top_frame(
+        Term::int(74),
+        Term::int(75),
+        Term::int(76),
+    )
+}
+
+#[bif(
+    module = "dirty_runtime_test",
+    name = "raise",
+    arity = 0,
+    cost = 1,
+    schedule = "dirty_io"
+)]
+fn raising_dirty(_cancel: CancelToken) -> Result<i64, Exception> {
+    Err(detached_dirty_exception())
+}
+
 #[bif(
     module = "dirty_runtime_test",
     name = "saturation",
@@ -549,4 +568,22 @@ fn no_runtime_worker_panic_becomes_rust_panic() {
         PANIC_CONTAINMENT_OBSERVED.load(Ordering::SeqCst),
         "the dirty worker must mark its joined panic as contained before the panic hook runs"
     );
+}
+
+#[test]
+fn dirty_generated_raise_preserves_the_exact_detached_exception() {
+    let _fallback_test_lock = FALLBACK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    dreamvm_resources::async_bif::set_current_pid(test_pid());
+    let outcome = raising_dirty_shim(&[]);
+    dreamvm_resources::async_bif::clear_current_pid();
+
+    let future = match outcome {
+        NativeOutcome::Trap(future) => future,
+        other => panic!("attributed dirty raise must trap, got {other:?}"),
+    };
+    let exception = block_on_without_runtime(future).expect_err("dirty body must raise");
+
+    assert_eq!(exception, detached_dirty_exception());
 }

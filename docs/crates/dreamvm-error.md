@@ -56,7 +56,9 @@ In the legacy configuration, an ordinary `Exception` may contain terms backed
 by a process arena and must not cross an ownership boundary unchanged.
 `OffHeapException::detach` copies every term into owned storage;
 `into_exception` materializes it for the receiving owner. Unconverted dirty,
-code-service, and manual producer paths still use that pair.
+code-service, and manual producer paths still use that pair. The type and its
+public export are absent under `term-heap-kernel-migration`; selected code
+cannot retain it as a shadow transfer authority.
 
 Under `term-heap-kernel-migration`, `ResidentException` is the process-local
 holder. Its required reason and optional stacktrace-related values occupy one

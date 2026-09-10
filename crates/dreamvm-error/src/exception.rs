@@ -5,9 +5,11 @@
 //! Generic [`Exception::error`], [`Exception::exit`], and [`Exception::throw`]
 //! preserve an arbitrary reason term.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::OffHeapTerm;
+use dreamvm_term::Term;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{ExecutionWord, OwnedTermCohort};
-use dreamvm_term::{OffHeapTerm, Term};
 
 use crate::class::Class;
 use crate::flags::ExceptionFlags;
@@ -985,6 +987,7 @@ impl OwnedException {
 /// schedulers use this representation while an exception crosses back to the
 /// scheduler thread, then call [`Self::into_exception`] at the receiving
 /// ownership boundary.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct OffHeapException {
     class: Class,
@@ -1000,6 +1003,7 @@ pub struct OffHeapException {
     omit_raise_site_frame: bool,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl OffHeapException {
     /// Copy every term payload into independently owned storage.
     pub fn detach(exception: Exception) -> Self {
@@ -1067,6 +1071,7 @@ impl OffHeapException {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<OffHeapException>();
@@ -2431,6 +2436,7 @@ mod tests {
         exception
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn off_heap_round_trip_preserves_every_exception_field() {
         let exception = exception_with_every_term_slot();
