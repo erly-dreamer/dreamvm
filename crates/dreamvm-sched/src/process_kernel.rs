@@ -34501,9 +34501,6 @@ impl ProcessKernel {
             crate::spawn_child::ChildCloseReason::Source(_) => {
                 unreachable!("a native source is built before claimed owner-exit selection")
             }
-            crate::spawn_child::ChildCloseReason::RuntimeSelected => {
-                unreachable!("a runtime marker is resolved before owner-exit selection")
-            }
         }
     }
 
@@ -41509,16 +41506,43 @@ impl ProcessKernel {
         progressed
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn take_spawn_child_requests(&mut self) -> Vec<SpawnChildRequest> {
         self.spawn_child_rx.try_iter().collect()
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn take_one_spawn_child_request(&mut self) -> Option<SpawnChildRequest> {
+        self.spawn_child_rx.try_recv().ok()
+    }
+
     #[cfg(not(feature = "beam"))]
     fn drain_spawn_requests(&mut self) -> bool {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let requests = self.take_spawn_child_requests();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let progressed = !requests.is_empty();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let mut progressed = false;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let mut requests = requests.into_iter();
         let cleanup = self.spawn_child_sender();
-        for request in requests {
+        loop {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            let Some(request) = requests.next() else {
+                break;
+            };
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let request = {
+                let Some(request) = (!self.selected_host_op_cutoff_active())
+                    .then(|| self.take_one_spawn_child_request())
+                    .flatten()
+                else {
+                    break;
+                };
+                progressed = true;
+                request
+            };
             match request.into_kind() {
                 crate::spawn_child::SpawnChildRequestKind::Admit {
                     opts,

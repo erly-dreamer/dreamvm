@@ -2946,7 +2946,9 @@ impl Scheduler {
 
     /// Whether this scheduler has any runnable process on its run queue.
     ///
-    /// The public view of the Store's run-lane membership.
+    /// The public view of the Store's run-lane membership. In the selected
+    /// profile it also remains true while bounded native continuation or
+    /// HostOp-cutoff work owns the next scheduler turn.
     pub fn has_runnable_work(&self) -> bool {
         let runnable =
             self.kernel.has_runnable_resident() || self.has_runnable_on_load_terminal_effect();
@@ -2956,6 +2958,7 @@ impl Scheduler {
                 || self.io.pending_selected_native_apply_result_head.is_some()
                 || self.io.pending_selected_apply_mfa.is_some()
                 || self.io.pending_selected_native_apply_fun.is_some()
+                || self.kernel.selected_host_op_cutoff_active()
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         runnable

@@ -4350,20 +4350,39 @@ impl Scheduler {
     /// Run queued child factories and cleanup requests under `&mut Scheduler`.
     ///
     /// Rust hosts cannot borrow the scheduler, so they enqueue a
-    /// [`crate::SpawnChildRequest`] and wait off-thread. The drain takes the
-    /// complete queued batch before invoking a factory, releasing the receiver
-    /// borrow while the factory holds `&mut self`.
+    /// [`crate::SpawnChildRequest`] and wait off-thread. The default drain takes
+    /// the complete queued batch before invoking a factory. The selected drain
+    /// releases the receiver borrow after each dequeue and consumes a FIFO
+    /// prefix until a source installs the HostOp cutoff.
     ///
     /// Spawn requests run in queue order and return an armed child lease. A
     /// factory panic becomes [`crate::ChildFactoryPanic`] for the waiting host;
     /// it does not unwind through the scheduler thread. Reap requests cancel a
     /// pending fiber bootstrap before terminating the unclaimed child.
     pub(super) fn drain_spawn_child_requests(&mut self) {
-        // Collect first: a factory takes `&mut Scheduler`, so the kernel must
-        // release its receiver borrow before the factory runs.
-        let requests = self.kernel.take_spawn_child_requests();
+        // Collect first in the default profile: a factory takes
+        // `&mut Scheduler`, so the kernel must release its receiver borrow
+        // before the factory runs.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let mut requests = self.kernel.take_spawn_child_requests().into_iter();
         let cleanup = self.kernel.spawn_child_sender();
-        for req in requests {
+        loop {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            let Some(req) = requests.next() else {
+                break;
+            };
+            #[cfg(feature = "term-heap-kernel-migration")]
+            // A selected source close may install the bounded off-VM build
+            // cutoff. Consume the FIFO prefix request by request until the
+            // channel is empty or a source installs that cutoff. In the
+            // latter case every suffix remains in channel order for the
+            // bounded continuation retry.
+            let Some(req) = (!self.kernel.selected_host_op_cutoff_active())
+                .then(|| self.kernel.take_one_spawn_child_request())
+                .flatten()
+            else {
+                break;
+            };
             match req.into_kind() {
                 crate::spawn_child::SpawnChildRequestKind::Admit {
                     opts,
@@ -4479,31 +4498,18 @@ impl Scheduler {
                     }
                     #[cfg(feature = "term-heap-kernel-migration")]
                     {
-                        if matches!(
-                            reason,
-                            crate::spawn_child::ChildCloseReason::RuntimeSelected
-                        ) {
-                            if let Some(close) = ticket.claim_runtime_close() {
-                                self.finish_claimed_owner_child_close(&pid, generation, close);
-                            }
-                            continue;
-                        }
                         let terminal = match reason {
-                            crate::spawn_child::ChildCloseReason::Kill => self
-                                .kernel
-                                .select_startup_close_request(
+                            crate::spawn_child::ChildCloseReason::Kill => {
+                                self.kernel.select_owned_startup_close_request(
                                     &pid,
                                     generation,
                                     kind,
-                                    dreamvm_process::ExitReason::Kill,
+                                    dreamvm_process::SelectedStartupCloseReason::from_owned(
+                                        OwnedTerm::portable_atom(Atom::known("killed")),
+                                    ),
                                     &ticket,
                                 )
-                                .map(|terminal| {
-                                    terminal.map_or(
-                                        crate::process_kernel::ResidentTerminalStart::Missing,
-                                        crate::process_kernel::ResidentTerminalStart::Ready,
-                                    )
-                                }),
+                            }
                             crate::spawn_child::ChildCloseReason::Owned(reason) => {
                                 self.kernel.select_owned_startup_close_request(
                                     &pid, generation, kind, reason, &ticket,
@@ -4517,9 +4523,6 @@ impl Scheduler {
                                     Some((Some(kind), Arc::clone(&ticket))),
                                 );
                                 continue;
-                            }
-                            crate::spawn_child::ChildCloseReason::RuntimeSelected => {
-                                unreachable!("the selected runtime marker is handled above")
                             }
                         }
                         .expect("a matching startup close retains its exact terminal authority");

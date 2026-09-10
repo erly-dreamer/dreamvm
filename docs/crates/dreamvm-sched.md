@@ -1740,6 +1740,17 @@ task under the withdrawn resident heap before commit. A rejected commit
 reclaims the deposited token, so neither path leaves a parallel legacy
 `Term`-argument authority.
 
+A selected native child's runtime slot moves a pre-ready close reason into the
+exact-generation `Close` request before releasing its slot mutex. The request,
+not a later weak lookup of the runtime slot, owns that reason through scheduler
+selection, retry, physical resident cleanup, and completion of the startup
+ticket. A semantic source close also participates in the HostOp cutoff. The
+selected child-request drain therefore consumes the FIFO prefix one request at
+a time until the queue is empty or a source installs the cutoff. It stops
+dequeuing while that cutoff is active, leaving every later request in channel
+order until the source is built or retired. The default child-request batch is
+unchanged.
+
 Selected fiber body completion stays inside the trap terminal. If an error
 wins before readiness, the startup close claim consumes its exact
 `SelectedNativeExitSource`; refusal restores the same source to the body. Once

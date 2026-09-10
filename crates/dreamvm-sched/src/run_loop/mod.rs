@@ -10026,6 +10026,7 @@ impl Scheduler {
         self.io.pending_selected_native_apply_result_head.is_some()
             || self.io.pending_selected_apply_mfa.is_some()
             || self.io.pending_selected_native_apply_fun.is_some()
+            || self.kernel.selected_host_op_cutoff_active()
     }
 
     /// Arm the bounded retry wake for selected native callback work.

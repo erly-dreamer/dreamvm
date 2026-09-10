@@ -6,8 +6,10 @@
     feature = "test-observability"
 ))]
 
+use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
+use std::task::{Context, Poll, Waker};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
@@ -131,6 +133,274 @@ fn selected_scheduler() -> Scheduler {
     Scheduler::new(AtomTable::default(), bif_table)
 }
 
+fn drive_exact_close(
+    scheduler: &mut Scheduler,
+    completion: &dreamvm_sched::TestStartupCompletionObservation,
+) {
+    let mut last = None;
+    for _ in 0..128 {
+        if completion.is_completed() {
+            return;
+        }
+        last = Some(scheduler.run_one());
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("the exact startup close reaches its bounded terminal: {last:?}");
+}
+
+#[test]
+fn delivered_activation_claim_loss_closes_after_every_slot_owner_drops() {
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _runtime_context = runtime.enter();
+    let mut scheduler = selected_scheduler();
+    let baseline = scheduler.test_resident_count();
+    scheduler.set_max_processes(
+        u32::try_from(baseline)
+            .expect("the resident count fits +P")
+            .saturating_add(1),
+    );
+    let (receipt, runtime_receiver) = pending_child(&mut scheduler);
+    let pid = receipt.pid().clone();
+    let completion = receipt.test_startup_completion_observation();
+    let mut activation = Box::pin(receipt.activate());
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        activation.as_mut().poll(&mut context),
+        Poll::Pending
+    ));
+
+    let _ = scheduler.run_one();
+    drop(activation);
+    drop(runtime_receiver);
+
+    drive_exact_close(&mut scheduler, &completion);
+    assert_eq!(
+        completion
+            .selected_reason_atom()
+            .expect("activation claim loss publishes one selected reason")
+            .as_str(),
+        "killed"
+    );
+    assert!(!scheduler.test_contains_resident(&pid));
+    assert_eq!(scheduler.test_resident_count(), baseline);
+    let replacement = scheduler
+        .try_test_admit_resident(SpawnOpts::default())
+        .expect("claim loss returns the exact +P slot");
+    scheduler.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
+}
+
+#[test]
+fn receiver_loss_before_runtime_binding_carries_the_preselected_reason() {
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _runtime_context = runtime.enter();
+    let mut scheduler = selected_scheduler();
+    let baseline = scheduler.test_resident_count();
+    scheduler.set_max_processes(
+        u32::try_from(baseline)
+            .expect("the resident count fits +P")
+            .saturating_add(1),
+    );
+    let (runtime_tx, runtime_rx) = mpsc::channel();
+    let (pid_tx, pid_rx) = mpsc::channel();
+    let (completion_tx, completion_rx) = mpsc::channel();
+    let plan = ChildPlan::new(
+        SpawnOpts::default(),
+        Box::new(move |admission, runtime_receiver| {
+            runtime_tx
+                .send(runtime_receiver)
+                .expect("the fixture retains the unbound runtime receiver");
+            let seat = admission
+                .seat_rust_process(IdleProcess, ChildConfig::new("prebound-close-idle"))?;
+            pid_tx
+                .send(seat.pid().clone())
+                .expect("the fixture retains the published PID");
+            completion_tx
+                .send(
+                    admission
+                        .test_staged_startup_completion_observation()
+                        .expect("the seated child retains its startup ticket"),
+                )
+                .expect("the fixture retains the completion observation");
+            Ok(seat)
+        }),
+    );
+    let (request, reply) = SpawnChildRequest::new_async(plan);
+    scheduler
+        .spawn_child_sender()
+        .send(request)
+        .expect("the child request enters the scheduler");
+    let _ = scheduler.run_one();
+    let pid = pid_rx.recv().expect("the builder publishes one PID");
+    let completion = completion_rx
+        .recv()
+        .expect("the builder publishes one startup observation");
+
+    drop(
+        runtime_rx
+            .recv()
+            .expect("the builder publishes one runtime receiver"),
+    );
+    let mut reply = Box::pin(reply);
+    let mut context = Context::from_waker(Waker::noop());
+    let Poll::Ready(Ok(Err(error))) = reply.as_mut().poll(&mut context) else {
+        panic!("binding after receiver loss returns its selected startup terminal")
+    };
+    assert!(matches!(
+        error.downcast_ref::<dreamvm_sched::ChildReadyError>(),
+        Some(dreamvm_sched::ChildReadyError::ActivationFailed)
+    ));
+
+    drive_exact_close(&mut scheduler, &completion);
+    assert_eq!(
+        completion
+            .selected_reason_atom()
+            .expect("prebound close publishes one selected reason")
+            .as_str(),
+        "killed"
+    );
+    assert!(!scheduler.test_contains_resident(&pid));
+    assert_eq!(scheduler.test_resident_count(), baseline);
+    let replacement = scheduler
+        .try_test_admit_resident(SpawnOpts::default())
+        .expect("prebound close returns the exact +P slot");
+    scheduler.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
+}
+
+#[test]
+fn one_selected_drain_consumes_the_complete_non_source_close_prefix() {
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _runtime_context = runtime.enter();
+    let mut scheduler = selected_scheduler();
+    let baseline = scheduler.test_resident_count();
+    scheduler.set_max_processes(
+        u32::try_from(baseline)
+            .expect("the resident count fits +P")
+            .saturating_add(2),
+    );
+    let (first_receipt, first_receiver) = pending_child(&mut scheduler);
+    let first_pid = first_receipt.pid().clone();
+    let first_completion = first_receipt.test_startup_completion_observation();
+    let (second_receipt, second_receiver) = pending_child(&mut scheduler);
+    let second_pid = second_receipt.pid().clone();
+    let second_completion = second_receipt.test_startup_completion_observation();
+
+    let mut first_activation = Box::pin(first_receipt.activate());
+    let mut second_activation = Box::pin(second_receipt.activate());
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        first_activation.as_mut().poll(&mut context),
+        Poll::Pending
+    ));
+    assert!(matches!(
+        second_activation.as_mut().poll(&mut context),
+        Poll::Pending
+    ));
+    let _ = scheduler.run_one();
+
+    // Both delivered activation claims are abandoned before either close is
+    // drained. Their direct Kill requests form one non-Source FIFO prefix.
+    drop(first_activation);
+    drop(second_activation);
+    drop(first_receiver);
+    drop(second_receiver);
+    let _ = scheduler.run_one();
+
+    for completion in [&first_completion, &second_completion] {
+        assert_eq!(
+            completion
+                .selected_retained_reason_atom()
+                .expect("one drain consumes every non-Source close request")
+                .as_str(),
+            "killed"
+        );
+    }
+    let terminal = scheduler.run();
+    assert!(first_completion.is_completed());
+    assert!(second_completion.is_completed());
+    assert!(
+        matches!(terminal, dreamvm_sched::RunResult::Drained),
+        "the autonomous driver settles both selected closes: {terminal:?}"
+    );
+    assert!(!scheduler.test_contains_resident(&first_pid));
+    assert!(!scheduler.test_contains_resident(&second_pid));
+    assert_eq!(scheduler.test_resident_count(), baseline);
+}
+
+#[test]
+fn native_source_cutoff_retains_the_close_fifo_suffix() {
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _runtime_context = runtime.enter();
+    let mut scheduler = selected_scheduler();
+    let baseline = scheduler.test_resident_count();
+    scheduler.set_max_processes(
+        u32::try_from(baseline)
+            .expect("the resident count fits +P")
+            .saturating_add(2),
+    );
+    let (first_receipt, mut first_receiver) = pending_child(&mut scheduler);
+    let first_pid = first_receipt.pid().clone();
+    let first_completion = first_receipt.test_startup_completion_observation();
+    let first_active = activate_child(&mut scheduler, first_receipt);
+    let first_runtime = first_receiver
+        .take_if_active()
+        .expect("the first activation releases its runtime");
+
+    let (second_receipt, mut second_receiver) = pending_child(&mut scheduler);
+    let second_pid = second_receipt.pid().clone();
+    let second_completion = second_receipt.test_startup_completion_observation();
+    let second_active = activate_child(&mut scheduler, second_receipt);
+    let second_runtime = second_receiver
+        .take_if_active()
+        .expect("the second activation releases its runtime");
+    let first_close = first_runtime
+        .fail_initialization_claim(dreamvm_node_substrate::SelectedNativeExitSource::kill())
+        .expect("the first child accepts one selected source");
+    let second_close = second_runtime
+        .fail_initialization_claim(dreamvm_node_substrate::SelectedNativeExitSource::kill())
+        .expect("the second child accepts one selected source");
+
+    drop(first_active);
+    drop(first_runtime);
+    drop(first_receiver);
+    drop(second_active);
+    drop(second_runtime);
+    drop(second_receiver);
+
+    let first_result = scheduler.run_one();
+    assert!(!first_completion.is_completed());
+    assert!(
+        !second_completion.is_completed(),
+        "the source cutoff leaves the later Close request in its FIFO"
+    );
+    assert!(
+        matches!(first_result, dreamvm_sched::RunResult::Drained),
+        "the bounded Source cutoff may empty the resident lanes: {first_result:?}"
+    );
+    assert!(
+        scheduler.has_runnable_work(),
+        "the public work predicate retains the off-VM continuation"
+    );
+    let terminal = scheduler.run();
+    assert!(
+        first_completion.is_completed() && second_completion.is_completed(),
+        "the autonomous driver drains both exact sources: {terminal:?}"
+    );
+    for close in [first_close, second_close] {
+        assert_eq!(
+            close
+                .wait_reason_blocking()
+                .expect("each source close publishes its exact reason")
+                .as_portable_atom()
+                .expect("kill materializes as one portable atom")
+                .as_str(),
+            "killed"
+        );
+    }
+    assert!(!scheduler.test_contains_resident(&first_pid));
+    assert!(!scheduler.test_contains_resident(&second_pid));
+    assert_eq!(scheduler.test_resident_count(), baseline);
+}
+
 #[test]
 fn activated_pre_ready_close_reaches_one_exact_terminal() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
@@ -146,19 +416,11 @@ fn activated_pre_ready_close_reaches_one_exact_terminal() {
     let close = runtime_owner
         .fail_initialization_claim(dreamvm_node_substrate::SelectedNativeExitSource::kill())
         .expect("the active pre-ready child accepts one exact close source");
+    drop(active);
+    drop(runtime_owner);
+    drop(runtime);
 
-    let mut last = None;
-    for _ in 0..128 {
-        if completion.is_completed() {
-            break;
-        }
-        last = Some(scheduler.run_one());
-    }
-
-    assert!(
-        completion.is_completed(),
-        "the exact close reaches its bounded scheduler terminal: {last:?}"
-    );
+    drive_exact_close(&mut scheduler, &completion);
     let reason = close
         .wait_reason_blocking()
         .expect("the scheduler publishes the exact selected reason");
@@ -171,8 +433,6 @@ fn activated_pre_ready_close_reaches_one_exact_terminal() {
     );
     assert!(completion.is_completed());
     assert!(!scheduler.test_contains_resident(&pid));
-    drop(active);
-    drop(runtime_owner);
 }
 
 #[test]
@@ -193,6 +453,9 @@ fn owner_exit_reservation_refusal_stays_current_then_closes_once() {
     let close = runtime_owner
         .fail_initialization_claim(dreamvm_node_substrate::SelectedNativeExitSource::kill())
         .expect("the active pre-ready child accepts one exact close source");
+    drop(active);
+    drop(runtime_owner);
+    drop(child_runtime);
 
     scheduler.test_force_next_selected_owner_exit_monitor_tag_reservation_failure();
     let mut first_last = None;
@@ -250,8 +513,6 @@ fn owner_exit_reservation_refusal_stays_current_then_closes_once() {
         let _ = scheduler.run_one();
     }
     assert!(!scheduler.test_contains_resident(&pid));
-    drop(active);
-    drop(runtime_owner);
 }
 
 #[test]
