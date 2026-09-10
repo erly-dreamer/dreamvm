@@ -52,11 +52,12 @@ fused recursion now parks its
 native continuation and resumes through the exact retained wrapper instead of
 reconstructing interpreter frames at every scheduler slot. Focused `mf/1` and
 `mg/1` coverage proves exact results and reductions across multiple slots,
-native re-entry, and stale-epoch rejection. A generated release also decodes a
-retained literal ETF, a retained bit-syntax command material, and a retained
-select-case vector, plus a retained operand vector with dense literal
-references, then executes the matching ordinary entries natively against
-pinned C BEAM. A retained map-association entry also accepts and returns
+native re-entry, and stale-epoch rejection. A generated release also resolves a
+retained module-value coordinate through the exact activated generation,
+decodes a retained bit-syntax command material and select-case vector, and
+resolves a retained operand vector with dense literal references before
+executing the matching ordinary entries natively against pinned C BEAM. A
+retained map-association entry also accepts and returns
 heap-owned maps across the native boundary while preserving pinned C BEAM
 behavior. Dynamic float-register entries remain rejected from static
 retention, with a generated release preserving their typed bytecode behavior
@@ -158,9 +159,10 @@ performance-analysis capability.
 > result. Another generated release decodes the exact linked select-case vector
 > for `select_arity_test:arity/1`, takes the three-element tuple branch natively,
 > and preserves the pinned C BEAM result. The retained
-> `bignum_literal:pair/0` entry likewise decodes its linked literal ETF into a
-> generation-owned term, completes natively, and preserves the pinned compound
-> bignum result. The retained `jit_shared_callout_literals:wrap/1` entry resolves
+> `bignum_literal:pair/0` entry likewise resolves its linked module-value
+> coordinate through the exact activated generation into a generation-owned
+> term, completes natively, and preserves the pinned compound bignum result. The
+> retained `jit_shared_callout_literals:wrap/1` entry resolves
 > its linked operand vector to three generation-owned atom literals and the live
 > argument register, completes natively, and preserves the pinned tuple result.
 > A retained `map_ops_test:assoc_guarded/3` entry updates a heap-owned map
@@ -254,9 +256,10 @@ performance-analysis capability.
   `select_arity_test:arity/1` definition likewise carries its exact linked
   select-case vector, takes the three-element tuple branch natively, and returns
   the pinned C BEAM result. The retained `bignum_literal:pair/0` definition
-  carries its exact linked literal ETF, decodes the bytes into a
-  generation-owned term, completes natively, and returns the pinned compound
-  bignum result. The retained `jit_shared_callout_literals:wrap/1` definition
+  carries its exact linked module-value coordinate, resolves it through the
+  exact activated generation into a generation-owned term, completes natively,
+  and returns the pinned compound bignum result. The retained
+  `jit_shared_callout_literals:wrap/1` definition
   carries its exact linked operand vector, resolves dense literal ordinals and
   the live argument register, completes natively, and returns the pinned tuple
   result. A retained `callext_bif_loop:run/2` self-tail loop repeatedly reaches
@@ -514,9 +517,9 @@ execution.
 The retained `select_arity_test:arity/1` entry consumes its linked select-case
 vector, selects the three-element tuple branch, and preserves the pinned C BEAM
 atom result through native execution.
-The retained `bignum_literal:pair/0` entry consumes its linked literal ETF,
-returns the decoded generation-owned tuple, and preserves both pinned C BEAM
-bignums through native execution.
+The retained `bignum_literal:pair/0` entry consumes its linked module-value
+coordinate, resolves it through the exact activated generation, and preserves
+both pinned C BEAM bignums through native execution.
 The retained `jit_shared_callout_literals:wrap/1` entry consumes its linked
 operand vector, resolves its literal and register elements, and preserves the
 pinned C BEAM tuple through native execution.
@@ -637,9 +640,9 @@ exact control-flow vector, executable startup decodes its linked bytes into the
 matching code context, and the ordinary entry takes the expected branch
 natively with the pinned C BEAM result.
 Generated-release literal coverage proves the retained manifest names the exact
-ETF material, executable startup decodes its linked bytes into a
-generation-owned term, and the ordinary entry returns the compound bignum tuple
-natively with the pinned C BEAM result.
+module-value coordinate, executable startup resolves it through the exact
+activated generation into a generation-owned term, and the ordinary entry
+returns the compound bignum tuple natively with the pinned C BEAM result.
 Generated-release operand coverage proves the retained manifest names the exact
 operand vector, executable startup resolves its dense literal references into
 generation-owned terms, and the ordinary entry combines them with a live

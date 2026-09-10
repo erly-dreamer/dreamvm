@@ -6089,7 +6089,7 @@ mod tests {
     }
 
     #[test]
-    fn generated_static_catalog_executes_linked_literal_material() {
+    fn generated_static_catalog_executes_linked_module_value_coordinate() {
         generated_static_catalog_executes_case(StaticExecutionCase {
             fixture: "bignum_literal",
             retained_function: "pair",
@@ -6097,7 +6097,9 @@ mod tests {
             args: &[],
             expected_result: "{1267650600228229401496703205376,-1606938044258990275541962092341162602522202993782792835301376}",
             artifact: StaticArtifactExpectation::RetainedEntry,
-            required_material_kind: Some(dreamvm_native_code::ArtifactMaterialKind::LiteralEtf),
+            required_material_kind: Some(
+                dreamvm_native_code::ArtifactMaterialKind::ModuleValueCoordinate,
+            ),
             entry_role: dreamvm_native_code::NativeFunctionRole::Entry,
             local_context_role: None,
             exact_source_fallback: false,
