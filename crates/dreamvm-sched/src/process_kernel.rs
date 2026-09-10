@@ -12,6 +12,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+#[cfg(all(
+    feature = "beam",
+    feature = "term-heap-kernel-migration",
+    feature = "test-observability"
+))]
+thread_local! {
+    static TEST_SELECTED_RESIDENT_ACTION_INSTALL_RETRY: Cell<u8> = const { Cell::new(0) };
+}
+
+#[cfg(all(
+    feature = "beam",
+    feature = "term-heap-kernel-migration",
+    feature = "test-observability"
+))]
+fn take_test_selected_resident_action_install_retry() -> bool {
+    TEST_SELECTED_RESIDENT_ACTION_INSTALL_RETRY.with(|remaining| {
+        let attempts = remaining.get();
+        if attempts == 0 {
+            return false;
+        }
+        remaining.set(attempts - 1);
+        true
+    })
+}
+
 use dreamvm_atom_table::AtomTable;
 #[cfg(not(feature = "beam"))]
 use dreamvm_error::MailboxAwait;
@@ -28143,6 +28168,45 @@ impl Drop for ProcessKernel {
 }
 
 impl ProcessKernel {
+    /// Force the next selected resident Action installation on this thread to
+    /// retain its exact staged front for one scheduler retry.
+    #[cfg(all(
+        feature = "beam",
+        feature = "term-heap-kernel-migration",
+        feature = "test-observability"
+    ))]
+    #[doc(hidden)]
+    pub fn test_force_next_selected_resident_action_install_retry() {
+        // An empty `run_one` retries Action after inbound work and once more
+        // while checking spawn activation before it reports the retained
+        // Action. Cover both bounded attempts as one observable owner turn.
+        TEST_SELECTED_RESIDENT_ACTION_INSTALL_RETRY.set(2);
+    }
+
+    /// Submit one selected NIF callback document through the production
+    /// stable-delivery route.
+    #[cfg(all(
+        feature = "beam",
+        feature = "term-heap-kernel-migration",
+        feature = "test-observability"
+    ))]
+    #[doc(hidden)]
+    pub fn test_selected_nif_callback_send(
+        scheduler: &mut crate::Scheduler,
+        target: &DreamPid,
+        message: Arc<dreamvm_bif_traits::NifCallTermDocument>,
+    ) -> bool {
+        let mut callback = crate::SchedulerResourceCallbackEnv {
+            kernel: &mut scheduler.kernel,
+            _scope: std::marker::PhantomData,
+        };
+        dreamvm_bif_traits::NifResourceCallbackEnv::nif_send_selected(
+            &mut callback,
+            target,
+            message,
+        )
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn activate_embedded_shutdown_authority(&mut self) {
         assert_eq!(
@@ -29661,6 +29725,13 @@ impl ProcessKernel {
                                         );
                                     }
                                 };
+                                #[cfg(feature = "test-observability")]
+                                if resident.has_current_pending_action()
+                                    && take_test_selected_resident_action_install_retry()
+                                {
+                                    drop(transaction);
+                                    break ResidentStagedDrainTransaction::Parked;
+                                }
                                 let publication = transaction.take_publication();
                                 let (x_extent, y_extent) =
                                     task.interp.suspended_execution_root_extents();
@@ -29797,6 +29868,15 @@ impl ProcessKernel {
                                             );
                                         }
                                     };
+                                    #[cfg(feature = "test-observability")]
+                                    if action.is_some()
+                                        && take_test_selected_resident_action_install_retry()
+                                    {
+                                        drop(transaction);
+                                        return TasklessResidentStagedDrainStep::Terminal(
+                                            ResidentStagedDrainTransaction::Parked,
+                                        );
+                                    }
                                     let publication = transaction.take_publication();
                                     let plan = RootCountPlan::taskless(process);
                                     let authorities = TasklessResidentRootAuthorities {
@@ -29997,7 +30077,7 @@ impl ProcessKernel {
                 ResidentExecutionKind::PendingSpawn => unreachable!(),
             };
 
-            match transaction {
+            return match transaction {
                 ResidentStagedDrainTransaction::Drained {
                     retirement_incident,
                 } => ResidentStagedDrainOutcome::Drained {
