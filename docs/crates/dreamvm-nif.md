@@ -37,6 +37,14 @@ cannot depend on the SDK facade.
 - `Decode` produces an owned Rust value from `TermRef<'_>` in the default
   composition. In the selected composition, `OwnedDecodeSession<T>` advances
   source projection and typed decoding under an explicit work budget.
+- `SelectedSemanticTermDocumentSession` is the selected escape from an
+  already-owned BEAM value into an immutable, source-free host document. Each
+  call attempts one fixed positive slice, returns the same move-only session
+  on pending or capacity work, and returns the exact `OwnedTerm` source beside
+  either the completed document or a typed rejection. Capacity requests and
+  an exhausted total-work bound can return without charging source work. The
+  document implements canonical BEAM-value equality, ordering, hashing, and
+  selected encoding.
 - `DecodeRef<'a>` borrows data such as `&'a str` or `&'a [u8]` without copying
   in the default composition. It is intentionally absent from the selected
   surface because no process-heap borrow may escape a native call slot.
@@ -114,6 +122,16 @@ The selected boundary removes ambient arena construction and the doc-hidden
 source, an opaque bounded visit cursor, and generated decoder state. Every
 pending, capacity, or failure outcome returns the exact session or source, so
 a scheduler can retry without walking or rebuilding the graph again.
+
+An application that must keep an open-ended selected value as a Rust-side key
+uses `SelectedSemanticTermDocumentSession`. The completed document contains
+only canonical identities and immutable host storage. It has no resident root,
+heap owner, or runtime capability. Maps compare and hash by canonical BEAM map
+semantics rather than insertion order, and small and arbitrary-precision
+integers use one exact integer order. Dropping an unfinished session or source
+retires its exact owner under panic containment. A magic-reference recovery
+association may already have been published by a completed bounded source
+projection; it is a weak recovery hook, not another value owner.
 
 Selected encoding has two purpose-specific owners. Same-thread fiber code
 produces `SelectedEncodeRecipe { owned_roles, plan }` directly. Off-thread

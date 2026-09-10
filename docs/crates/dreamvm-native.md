@@ -196,6 +196,12 @@ destination's private representation can grow with an additive feature without
 changing native source. `CallError` and `SendError` likewise keep one variant
 set in both capability modes; native-only runtimes simply never produce the
 `Resolve` arm.
+
+Default BEAM builds accept any encodable `global` or `via` name. The selected
+term-kernel build narrows those two constructors to a source-free semantic
+document, with direct `Atom` conversion for ordinary names. Open-ended selected
+names are prepared through the lower `dreamvm-nif` bounded document session;
+the SDK does not forward a second facade constructor or raw term carrier.
 The blocking form resolves `global` and `via` destinations through the same
 registry callback as the async form. Lookup failures retain their
 `CallError::Resolve` context instead of becoming generic non-repliers.

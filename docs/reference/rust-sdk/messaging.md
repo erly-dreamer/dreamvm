@@ -314,7 +314,24 @@ dependency enables DREAM's additive `beam` feature in the same Cargo graph.
 destinations returned by `MultiCallOutcome` as map or set keys. Equality uses
 the complete address. A process destination includes its VM scope, so two
 independent VMs cannot collide just because they minted the same pid value.
-`global` and `via` names use exact BEAM-term equality through `OwnedTerm`.
+In the default runtime, `global` and `via` accept any `Encode` value and keep
+its exact BEAM value in an `OwnedTerm`. The selected term-kernel runtime accepts
+a source-free semantic document instead. `Atom` converts directly, so ordinary
+atom registry names keep the same call shape:
+
+```rust
+let global = NodeDest::global(atom("service"));
+let via = NodeDest::via(atom("registry"), atom("service"));
+```
+
+For an open-ended selected value that already exists as an `OwnedTerm`, drive
+`dreamvm_nif::SelectedSemanticTermDocumentSession` until it returns `Ready`,
+reserving requested `CursorWork` capacity before retry and retrying the same
+session when host-only `DocumentWork` storage is unavailable. Every non-ready
+result retains the exact move-only session or source. This feature-specific
+pre-1.0 API does not promise arbitrary selected `impl Encode` parity.
+Completed documents compare and hash by the represented BEAM value, including
+insertion-independent maps and exact integer semantics.
 
 A `ProcessHandle` combines a provenance-preserving DREAM pid with private VM
 scope. DREAM can run more than one independent local VM, and those VMs can
@@ -367,6 +384,13 @@ cancellation point before the final send is accepted. Once `send` or `cast`
 returns `Ok(())`, the message is queued and cannot be recalled. This changes
 only the Rust host API; BEAM code calling `gen_server:cast/2` keeps OTP's
 always-`ok` behavior.
+
+If selected result projection cannot reserve its bounded host workspace or
+cannot project the immutable result, `ResolveError::ResultUnavailable` returns
+the exact unconsumed `OwnedTerm`. `ResolveError::NotPid` remains reserved for a
+successfully projected registry value whose semantic family is not pid. The
+resolver retires the successful pid result owner under containment before it
+constructs `SendDest`.
 
 ### `Dest` inside a process home
 

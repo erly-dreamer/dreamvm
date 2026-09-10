@@ -596,6 +596,465 @@ fn encode_nif_call_term<'build>(
         Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
     }
 }
+
+const SELECTED_SEMANTIC_TERM_DOCUMENT_SLICE_WORK: usize = 256;
+const SELECTED_SEMANTIC_TERM_DOCUMENT_MAX_WORK: usize = 16 * 1024 * 1024;
+
+/// One source-free canonical selected term document.
+///
+/// This carrier owns only immutable host data and canonical identities. It
+/// contains no process word, RegionSet, heap owner, or runtime capability.
+/// Equality, ordering, hashing, and selected encoding compare the represented
+/// BEAM value rather than the document's physical layout.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct SelectedSemanticTermDocument(dreamvm_bif_traits::NifCallTermDocument);
+
+impl SelectedSemanticTermDocument {
+    fn from_projected(document: dreamvm_bif_traits::NifLoadTermDocument) -> Self {
+        let node = document.root();
+        Self(dreamvm_bif_traits::NifCallTermDocument::Bounded {
+            document: Arc::new(document),
+            node,
+        })
+    }
+}
+
+impl std::fmt::Debug for SelectedSemanticTermDocument {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedSemanticTermDocument")
+            .field("kind", &self.0.kind_name())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for SelectedSemanticTermDocument {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for SelectedSemanticTermDocument {}
+
+impl PartialOrd for SelectedSemanticTermDocument {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SelectedSemanticTermDocument {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp(&other.0)
+    }
+}
+
+impl std::hash::Hash for SelectedSemanticTermDocument {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.0, state);
+    }
+}
+
+impl From<Atom> for SelectedSemanticTermDocument {
+    fn from(atom: Atom) -> Self {
+        Self(dreamvm_bif_traits::NifCallTermDocument::Atom(atom))
+    }
+}
+
+impl Encode for SelectedSemanticTermDocument {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        encode_nif_call_term(&self.0, context)
+    }
+}
+
+/// Exact selected owner retained while a semantic document is built.
+#[must_use = "a semantic-document source must be consumed or explicitly retired"]
+#[doc(hidden)]
+pub struct SelectedSemanticTermDocumentSource {
+    source: Option<OwnedTerm>,
+}
+
+impl std::fmt::Debug for SelectedSemanticTermDocumentSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedSemanticTermDocumentSource")
+            .finish_non_exhaustive()
+    }
+}
+
+impl SelectedSemanticTermDocumentSource {
+    /// Wrap one exact owner without projecting or inspecting it.
+    pub fn from_owned(source: OwnedTerm) -> Self {
+        Self {
+            source: Some(source),
+        }
+    }
+
+    /// Recover the exact retained owner.
+    pub fn into_owned(mut self) -> OwnedTerm {
+        self.take_source()
+    }
+
+    fn take_source(&mut self) -> OwnedTerm {
+        self.source
+            .take()
+            .expect("semantic-document source consumed once")
+    }
+
+    /// Retire the exact retained owner while containing destructor incidents.
+    ///
+    /// # Errors
+    ///
+    /// Returns an incident marker when destroying the owner panics. The panic
+    /// and its payload remain contained.
+    pub fn retire(mut self) -> Result<(), SelectedSemanticTermDocumentRetirementIncident> {
+        let source = self.take_source();
+        match catch_unwind(AssertUnwindSafe(|| drop(source))) {
+            Ok(()) => Ok(()),
+            Err(incident) => {
+                contain_selected_encode_panic(incident);
+                Err(SelectedSemanticTermDocumentRetirementIncident)
+            }
+        }
+    }
+}
+
+impl Drop for SelectedSemanticTermDocumentSource {
+    fn drop(&mut self) {
+        if let Some(source) = self.source.take()
+            && let Err(incident) = catch_unwind(AssertUnwindSafe(|| drop(source)))
+        {
+            contain_selected_encode_panic(incident);
+        }
+    }
+}
+
+/// A contained owner-destructor incident during semantic-document retirement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct SelectedSemanticTermDocumentRetirementIncident;
+
+/// Structural failure while constructing a source-free semantic document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedSemanticTermDocumentStructureRejection {
+    /// More than one root was observed.
+    MultipleRoots,
+    /// Container boundaries were unbalanced.
+    Unbalanced,
+    /// A container emitted the wrong number of children.
+    ChildArity,
+    /// Binary chunks exceeded the declared significant-bit length.
+    BinaryLength,
+    /// Semantic output storage was unavailable.
+    Storage,
+}
+
+/// Why a bounded selected semantic-document session terminated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedSemanticTermDocumentRejection {
+    /// The fixed total semantic-work bound was exhausted.
+    WorkLimit,
+    /// The lower cursor rejected an empty work slice.
+    EmptyWorkBudget,
+    /// The semantic event stream was structurally invalid.
+    Document(SelectedSemanticTermDocumentStructureRejection),
+    /// Host-only traversal storage was unavailable.
+    Storage,
+    /// The immutable source failed its sealed projection contract.
+    Projection,
+    /// A resource cannot enter this source-free document.
+    Resource,
+    /// An internal-only term family reached this boundary.
+    PrivateTerm,
+    /// A magic-reference recovery association could not be preserved.
+    MagicReference,
+    /// A completed or rejected lower session was resumed.
+    Terminal,
+}
+
+/// Capacity required before a semantic-document session can continue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedSemanticTermDocumentCapacityRequest {
+    /// The source cursor needs this total traversal-stack capacity.
+    CursorWork(usize),
+    /// Host-only semantic storage must reserve for the next fixed slice.
+    DocumentWork(usize),
+}
+
+/// Why explicit cursor-capacity growth was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedSemanticTermDocumentCapacityRejection {
+    /// Requested capacity was below the live traversal stack length.
+    CapacityShrink,
+    /// Host allocation failed.
+    Storage,
+    /// The lower cursor was already terminal.
+    Terminal,
+}
+
+/// Failed cursor-capacity preparation retaining the exact session.
+#[must_use = "capacity failure retains the semantic-document session"]
+#[doc(hidden)]
+pub struct SelectedSemanticTermDocumentCapacityFailure {
+    /// Exact move-only continuation.
+    pub session: SelectedSemanticTermDocumentSession,
+    /// Typed capacity rejection.
+    pub rejection: SelectedSemanticTermDocumentCapacityRejection,
+}
+
+/// Move-only bounded projection of one owned term into a source-free document.
+#[must_use = "a semantic-document session must resume, finish, or recover its source"]
+#[doc(hidden)]
+pub struct SelectedSemanticTermDocumentSession {
+    session: Option<dreamvm_bif_traits::NifLoadTermDocumentSession>,
+    work_remaining: usize,
+}
+
+impl std::fmt::Debug for SelectedSemanticTermDocumentSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedSemanticTermDocumentSession")
+            .field("work_remaining", &self.work_remaining)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SelectedSemanticTermDocumentSession {
+    /// Retain one exact owned source without inspecting it.
+    pub fn new(source: OwnedTerm) -> Self {
+        Self {
+            session: Some(dreamvm_bif_traits::NifLoadTermDocumentSession::new(source)),
+            work_remaining: SELECTED_SEMANTIC_TERM_DOCUMENT_MAX_WORK,
+        }
+    }
+
+    fn from_session(
+        session: dreamvm_bif_traits::NifLoadTermDocumentSession,
+        work_remaining: usize,
+    ) -> Self {
+        Self {
+            session: Some(session),
+            work_remaining,
+        }
+    }
+
+    /// Recover the exact source retained by this session.
+    pub fn into_source(mut self) -> SelectedSemanticTermDocumentSource {
+        let source = self.take_session().into_source();
+        SelectedSemanticTermDocumentSource::from_owned(source)
+    }
+
+    fn take_session(&mut self) -> dreamvm_bif_traits::NifLoadTermDocumentSession {
+        self.session
+            .take()
+            .expect("semantic-document session consumed once")
+    }
+
+    /// Grow the opaque traversal stack between bounded source reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact session with a typed rejection when the requested
+    /// capacity cannot be reserved or the lower cursor is terminal.
+    #[allow(clippy::result_large_err)] // boxing would make exact recovery itself fallible
+    pub fn reserve_cursor_capacity(
+        mut self,
+        required: usize,
+    ) -> Result<Self, SelectedSemanticTermDocumentCapacityFailure> {
+        let session = self.take_session();
+        match session.reserve_cursor_capacity(required) {
+            Ok(session) => {
+                self.session = Some(session);
+                Ok(self)
+            }
+            Err(failure) => Err(SelectedSemanticTermDocumentCapacityFailure {
+                session: Self::from_session(failure.session, self.work_remaining),
+                rejection: map_semantic_document_capacity_rejection(failure.rejection),
+            }),
+        }
+    }
+
+    /// Attempt to advance by one fixed positive semantic-work slice.
+    ///
+    /// Capacity requests and an already exhausted total-work bound can return
+    /// without charging source work.
+    pub fn resume(mut self) -> SelectedSemanticTermDocumentProgress {
+        let session = self.take_session();
+        if self.work_remaining == 0 {
+            return SelectedSemanticTermDocumentProgress::Failed {
+                source: SelectedSemanticTermDocumentSource::from_owned(session.into_source()),
+                rejection: SelectedSemanticTermDocumentRejection::WorkLimit,
+                work_charged: 0,
+            };
+        }
+        let budget = self
+            .work_remaining
+            .min(SELECTED_SEMANTIC_TERM_DOCUMENT_SLICE_WORK);
+        match session.resume(budget) {
+            dreamvm_bif_traits::NifLoadTermDocumentProgress::Pending {
+                session,
+                work_charged,
+            } => SelectedSemanticTermDocumentProgress::Pending {
+                session: Self::from_session(
+                    session,
+                    self.work_remaining.saturating_sub(work_charged),
+                ),
+                work_charged,
+            },
+            dreamvm_bif_traits::NifLoadTermDocumentProgress::NeedCapacity {
+                session,
+                request,
+                work_charged,
+            } => SelectedSemanticTermDocumentProgress::NeedCapacity {
+                session: Self::from_session(
+                    session,
+                    self.work_remaining.saturating_sub(work_charged),
+                ),
+                request: map_semantic_document_capacity_request(request),
+                work_charged,
+            },
+            dreamvm_bif_traits::NifLoadTermDocumentProgress::Ready {
+                source,
+                document,
+                work_charged,
+            } => SelectedSemanticTermDocumentProgress::Ready {
+                source: SelectedSemanticTermDocumentSource::from_owned(source),
+                document: SelectedSemanticTermDocument::from_projected(document),
+                work_charged,
+            },
+            dreamvm_bif_traits::NifLoadTermDocumentProgress::Failed {
+                source,
+                rejection,
+                work_charged,
+            } => SelectedSemanticTermDocumentProgress::Failed {
+                source: SelectedSemanticTermDocumentSource::from_owned(source),
+                rejection: map_semantic_document_rejection(rejection),
+                work_charged,
+            },
+        }
+    }
+}
+
+impl Drop for SelectedSemanticTermDocumentSession {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take() {
+            drop(SelectedSemanticTermDocumentSource::from_owned(
+                session.into_source(),
+            ));
+        }
+    }
+}
+
+/// Progress from one bounded semantic-document slice.
+#[must_use = "semantic-document progress must be resumed or settled"]
+#[doc(hidden)]
+pub enum SelectedSemanticTermDocumentProgress {
+    /// More source projection work remains.
+    Pending {
+        /// Exact move-only continuation.
+        session: SelectedSemanticTermDocumentSession,
+        /// Work charged by this slice.
+        work_charged: usize,
+    },
+    /// Host-only traversal or semantic storage must grow before retry.
+    NeedCapacity {
+        /// Exact move-only continuation.
+        session: SelectedSemanticTermDocumentSession,
+        /// Exact capacity request.
+        request: SelectedSemanticTermDocumentCapacityRequest,
+        /// Work charged before the request.
+        work_charged: usize,
+    },
+    /// The source-free semantic document is complete.
+    Ready {
+        /// Exact retained source.
+        source: SelectedSemanticTermDocumentSource,
+        /// Canonical source-free semantic value.
+        document: SelectedSemanticTermDocument,
+        /// Work charged by this slice.
+        work_charged: usize,
+    },
+    /// Projection or construction failed.
+    Failed {
+        /// Exact retained source.
+        source: SelectedSemanticTermDocumentSource,
+        /// Typed rejection.
+        rejection: SelectedSemanticTermDocumentRejection,
+        /// Work charged before rejection.
+        work_charged: usize,
+    },
+}
+
+fn map_semantic_document_capacity_request(
+    request: dreamvm_bif_traits::NifLoadTermDocumentCapacityRequest,
+) -> SelectedSemanticTermDocumentCapacityRequest {
+    match request {
+        dreamvm_bif_traits::NifLoadTermDocumentCapacityRequest::CursorWork(required) => {
+            SelectedSemanticTermDocumentCapacityRequest::CursorWork(required)
+        }
+        dreamvm_bif_traits::NifLoadTermDocumentCapacityRequest::DocumentWork(required) => {
+            SelectedSemanticTermDocumentCapacityRequest::DocumentWork(required)
+        }
+    }
+}
+
+fn map_semantic_document_capacity_rejection(
+    rejection: OwnedTermVisitCursorCapacityRejection,
+) -> SelectedSemanticTermDocumentCapacityRejection {
+    match rejection {
+        OwnedTermVisitCursorCapacityRejection::CapacityShrink => {
+            SelectedSemanticTermDocumentCapacityRejection::CapacityShrink
+        }
+        OwnedTermVisitCursorCapacityRejection::Storage => {
+            SelectedSemanticTermDocumentCapacityRejection::Storage
+        }
+        OwnedTermVisitCursorCapacityRejection::Terminal => {
+            SelectedSemanticTermDocumentCapacityRejection::Terminal
+        }
+    }
+}
+
+fn map_semantic_document_rejection(
+    rejection: dreamvm_bif_traits::NifLoadTermDocumentSessionRejection,
+) -> SelectedSemanticTermDocumentRejection {
+    use dreamvm_bif_traits::NifLoadTermDocumentSessionRejection as Lower;
+    match rejection {
+        Lower::EmptyWorkBudget => SelectedSemanticTermDocumentRejection::EmptyWorkBudget,
+        Lower::Document(rejection) => {
+            SelectedSemanticTermDocumentRejection::Document(match rejection {
+                dreamvm_bif_traits::NifLoadTermDocumentRejection::MultipleRoots => {
+                    SelectedSemanticTermDocumentStructureRejection::MultipleRoots
+                }
+                dreamvm_bif_traits::NifLoadTermDocumentRejection::Unbalanced => {
+                    SelectedSemanticTermDocumentStructureRejection::Unbalanced
+                }
+                dreamvm_bif_traits::NifLoadTermDocumentRejection::ChildArity => {
+                    SelectedSemanticTermDocumentStructureRejection::ChildArity
+                }
+                dreamvm_bif_traits::NifLoadTermDocumentRejection::BinaryLength => {
+                    SelectedSemanticTermDocumentStructureRejection::BinaryLength
+                }
+                dreamvm_bif_traits::NifLoadTermDocumentRejection::Storage => {
+                    SelectedSemanticTermDocumentStructureRejection::Storage
+                }
+            })
+        }
+        Lower::Storage => SelectedSemanticTermDocumentRejection::Storage,
+        Lower::Projection => SelectedSemanticTermDocumentRejection::Projection,
+        Lower::Resource => SelectedSemanticTermDocumentRejection::Resource,
+        Lower::PrivateTerm => SelectedSemanticTermDocumentRejection::PrivateTerm,
+        Lower::MagicReference => SelectedSemanticTermDocumentRejection::MagicReference,
+        Lower::Terminal => SelectedSemanticTermDocumentRejection::Terminal,
+    }
+}
+
 /// One move-only destination-owned selected encoding.
 #[must_use = "a selected encoding must enter the scheduler send transaction or be retired"]
 pub struct SelectedEncodeRecipe {
@@ -2843,6 +3302,45 @@ mod tests {
         }
     }
 
+    fn project_semantic_document(
+        mut session: SelectedSemanticTermDocumentSession,
+    ) -> (
+        SelectedSemanticTermDocumentSource,
+        SelectedSemanticTermDocument,
+        usize,
+        usize,
+    ) {
+        let mut slices = 0usize;
+        let mut cursor_reservations = 0usize;
+        loop {
+            slices = slices.saturating_add(1);
+            match session.resume() {
+                SelectedSemanticTermDocumentProgress::Pending {
+                    session: pending, ..
+                } => session = pending,
+                SelectedSemanticTermDocumentProgress::NeedCapacity {
+                    session: pending,
+                    request: SelectedSemanticTermDocumentCapacityRequest::CursorWork(required),
+                    ..
+                } => {
+                    cursor_reservations = cursor_reservations.saturating_add(1);
+                    session = pending
+                        .reserve_cursor_capacity(required)
+                        .unwrap_or_else(|failure| failure.session);
+                }
+                SelectedSemanticTermDocumentProgress::NeedCapacity {
+                    session: pending, ..
+                } => session = pending,
+                SelectedSemanticTermDocumentProgress::Ready {
+                    source, document, ..
+                } => return (source, document, slices, cursor_reservations),
+                SelectedSemanticTermDocumentProgress::Failed { rejection, .. } => {
+                    panic!("semantic document rejected: {rejection:?}")
+                }
+            }
+        }
+    }
+
     fn unordered_callback_map() -> Arc<NifCallTermDocument> {
         let document = Arc::new(NifLoadTermDocument::from_bounded_visit(
             NifLoadTermDocumentParts {
@@ -3053,6 +3551,126 @@ mod tests {
             });
         let (roles, _plan) = recipe.into_parts();
         assert!(roles.is_empty());
+    }
+
+    #[test]
+    fn selected_semantic_document_atom_is_canonical_and_source_free() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let left = SelectedSemanticTermDocument::from(Atom::known("registry_name"));
+        let right = SelectedSemanticTermDocument::from(Atom::known("registry_name"));
+        assert_eq!(left, right);
+        let mut left_hash = DefaultHasher::new();
+        left.hash(&mut left_hash);
+        let mut right_hash = DefaultHasher::new();
+        right.hash(&mut right_hash);
+        assert_eq!(left_hash.finish(), right_hash.finish());
+        let recipe = SelectedEncodeRecipe::try_from_owned(left)
+            .unwrap_or_else(|failure| panic!("semantic atom recipe: {:?}", failure.rejection));
+        assert!(recipe.into_parts().0.is_empty());
+    }
+
+    #[test]
+    fn selected_semantic_document_types_are_thread_safe_and_continuations_are_move_only() {
+        fn assert_send<T: Send>() {}
+        fn assert_send_sync<T: Send + Sync>() {}
+
+        assert_send_sync::<SelectedSemanticTermDocument>();
+        assert_send::<SelectedSemanticTermDocumentSource>();
+        assert_send::<SelectedSemanticTermDocumentSession>();
+        assert_send::<SelectedSemanticTermDocumentCapacityFailure>();
+    }
+
+    #[test]
+    fn selected_semantic_document_capacity_failure_recovers_the_exact_source() {
+        let expected = Atom::known("capacity_source");
+        let source = OwnedTerm::portable_atom(expected.clone());
+        let failure = match SelectedSemanticTermDocumentSession::new(source)
+            .reserve_cursor_capacity(usize::MAX)
+        {
+            Ok(_) => panic!("impossible cursor allocation must reject"),
+            Err(failure) => failure,
+        };
+        assert_eq!(
+            failure.rejection,
+            SelectedSemanticTermDocumentCapacityRejection::Storage
+        );
+
+        let source = failure.session.into_source().into_owned();
+        let (source, decoded) = drive::<Atom>(OwnedDecodeSession::new(source));
+        assert_eq!(decoded, expected);
+        assert_eq!(source.as_portable_atom(), Some(&expected));
+    }
+
+    #[test]
+    fn selected_semantic_document_work_limit_recovers_the_exact_source() {
+        let expected = Atom::known("work_limit_source");
+        let source = OwnedTerm::portable_atom(expected.clone());
+        let session = SelectedSemanticTermDocumentSession::from_session(
+            dreamvm_bif_traits::NifLoadTermDocumentSession::new(source),
+            0,
+        );
+        let source = match session.resume() {
+            SelectedSemanticTermDocumentProgress::Failed {
+                source,
+                rejection: SelectedSemanticTermDocumentRejection::WorkLimit,
+                work_charged: 0,
+            } => source,
+            _ => panic!("zero total work must return the typed work-limit terminal"),
+        };
+
+        let source = source.into_owned();
+        let (source, decoded) = drive::<Atom>(OwnedDecodeSession::new(source));
+        assert_eq!(decoded, expected);
+        assert_eq!(source.as_portable_atom(), Some(&expected));
+    }
+
+    #[test]
+    fn selected_semantic_document_unfinished_drop_and_explicit_retirement_are_contained() {
+        let drop_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(SelectedSemanticTermDocumentSession::new(
+                OwnedTerm::portable_atom(Atom::known("unfinished_source")),
+            ));
+        }));
+        assert!(drop_result.is_ok());
+
+        let retire_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            SelectedSemanticTermDocumentSource::from_owned(OwnedTerm::portable_atom(Atom::known(
+                "explicitly_retired_source",
+            )))
+            .retire()
+        }));
+        assert_eq!(retire_result.expect("retirement remains contained"), Ok(()));
+    }
+
+    #[test]
+    fn selected_semantic_document_projection_is_multislice_and_exact() {
+        const DEPTH: usize = 300;
+
+        let identity_domain = VmIdentityDomain::new();
+        let callback_document = local_fun_callback_document(&identity_domain, DEPTH);
+        let recipe = SelectedEncodeRecipe::try_from_borrowed(&callback_document)
+            .unwrap_or_else(|_| panic!("semantic source recipe must seal"));
+        let (roles, plan) = recipe.into_parts();
+        assert!(roles.is_empty());
+        let (materialized, fixture) =
+            materialize_in_domain(plan, identity_domain.clone(), Some(DEPTH * 3));
+        let (source, semantic, slices, cursor_reservations) =
+            project_semantic_document(SelectedSemanticTermDocumentSession::new(materialized));
+        assert!(slices > 1);
+        assert!(
+            cursor_reservations > 0,
+            "the same deep session must observe, reserve, and resume CursorWork"
+        );
+        assert_eq!(semantic.0, *callback_document);
+
+        let roundtrip = SelectedEncodeRecipe::try_from_owned(semantic)
+            .unwrap_or_else(|failure| panic!("semantic roundtrip: {:?}", failure.rejection));
+        assert!(roundtrip.into_parts().0.is_empty());
+        source.retire().expect("materialized source retires");
+        drop(callback_document);
+        drop(fixture);
     }
 
     #[test]

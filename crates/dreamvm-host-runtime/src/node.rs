@@ -55,7 +55,7 @@ use dreamvm_messaging::runtime::into_scoped_node_reply_source;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_messaging::runtime::into_scoped_reply_parts;
 use dreamvm_messaging::{ReplyScopeError, ReplyTo, Request};
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 use dreamvm_nif::ExceptionClass;
 #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 use dreamvm_nif::encode_to_term;
@@ -68,7 +68,8 @@ use dreamvm_nif::{BeamException, ConvError, Decode, Encode, OwnedTerm};
 use dreamvm_nif::{
     OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeRejection, OwnedDecodeSession,
     SelectedDecodeProgress, SelectedEncodeContext, SelectedEncodeSource, SelectedNodeId,
-    SelectedNodeKind, SelectedTermDocument,
+    SelectedNodeKind, SelectedSemanticTermDocument, SelectedSemanticTermDocumentSource,
+    SelectedTermDocument,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_nif::{TermBuilder, TermRef, encode_owned_to_term};
@@ -91,9 +92,10 @@ use dreamvm_sched::{
 use dreamvm_sched::{ResidentChildSpawner, ResidentRuntime};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::OwnedTermRolePath;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{AtomIndex, OffHeapTerm, ReprView, Term};
 use dreamvm_term::{
-    AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term, TermTransferError,
-    next_ref_counter, ref_counter_words,
+    Pid as DreamPid, Ref as DreamRef, TermTransferError, next_ref_counter, ref_counter_words,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use erly_genserver_core::GenServerError;
@@ -1406,14 +1408,18 @@ impl Encode for ProcessHandle {
 ///
 /// Process destinations retain their VM-scoped [`ProcessHandle`], while local
 /// names retain their canonical [`Atom`]. BEAM-capable builds add named-node,
-/// `global`, and `via` constructors and matching inspection accessors. The
+/// `global`, and `via` constructors and matching inspection accessors. Default
+/// builds accept arbitrary [`Encode`] values for registry names. The selected
+/// migration build accepts a source-free `SelectedSemanticTermDocument`
+/// instead, with [`Atom`] conversion as the common convenience. The
 /// representation is private so enabling an additive Cargo feature cannot
 /// invalidate an application's exhaustive match.
 ///
 /// Equality and hashing follow the complete address. In particular, process
 /// destinations include the handle's private VM scope, so equal canonical pid
 /// values from independent VMs remain distinct keys. `global` and `via` names
-/// use [`OwnedTerm`]'s exact BEAM-term equality and hashing.
+/// use exact BEAM-value equality and hashing, independent of the selected
+/// semantic document's physical layout.
 ///
 /// A raw canonical [`Pid`] and `dreamvm_messaging::Dest` deliberately do not
 /// convert into this type because neither carries the VM scope required for
@@ -1427,10 +1433,14 @@ enum NodeDestRepr {
     LocalName(Atom),
     #[cfg(feature = "beam")]
     NameOnNode(Atom, NodeName),
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     Global(OwnedTerm),
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    Global(SelectedSemanticTermDocument),
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     Via(Atom, OwnedTerm),
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    Via(Atom, SelectedSemanticTermDocument),
 }
 
 impl NodeDest {
@@ -1454,17 +1464,33 @@ impl NodeDest {
     }
 
     /// Address a process through `global:whereis_name/1`.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     #[must_use]
     pub fn global(name: impl Encode) -> Self {
         Self(NodeDestRepr::Global(OwnedTerm::encode_owned(name)))
     }
 
+    /// Address a process through `global:whereis_name/1` with one source-free
+    /// selected semantic name.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[must_use]
+    pub fn global(name: impl Into<SelectedSemanticTermDocument>) -> Self {
+        Self(NodeDestRepr::Global(name.into()))
+    }
+
     /// Address a process through `module:whereis_name/1`.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     #[must_use]
     pub fn via(module: Atom, name: impl Encode) -> Self {
         Self(NodeDestRepr::Via(module, OwnedTerm::encode_owned(name)))
+    }
+
+    /// Address a process through `module:whereis_name/1` with one source-free
+    /// selected semantic name.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[must_use]
+    pub fn via(module: Atom, name: impl Into<SelectedSemanticTermDocument>) -> Self {
+        Self(NodeDestRepr::Via(module, name.into()))
     }
 
     /// Borrow the VM-scoped process handle, when this is a process address.
@@ -1496,7 +1522,7 @@ impl NodeDest {
     }
 
     /// Borrow the encoded name, when this is a `global` address.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     #[must_use]
     pub fn as_global(&self) -> Option<&OwnedTerm> {
         match &self.0 {
@@ -1505,11 +1531,32 @@ impl NodeDest {
         }
     }
 
+    /// Borrow the source-free name, when this is a selected `global` address.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[must_use]
+    pub fn as_global(&self) -> Option<&SelectedSemanticTermDocument> {
+        match &self.0 {
+            NodeDestRepr::Global(name) => Some(name),
+            _ => None,
+        }
+    }
+
     /// Borrow the registry module and encoded name, when this is a `via`
     /// address.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     #[must_use]
     pub fn as_via(&self) -> Option<(&Atom, &OwnedTerm)> {
+        match &self.0 {
+            NodeDestRepr::Via(module, name) => Some((module, name)),
+            _ => None,
+        }
+    }
+
+    /// Borrow the registry module and source-free name, when this is a
+    /// selected `via` address.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[must_use]
+    pub fn as_via(&self) -> Option<(&Atom, &SelectedSemanticTermDocument)> {
         match &self.0 {
             NodeDestRepr::Via(module, name) => Some((module, name)),
             _ => None,
@@ -3962,7 +4009,7 @@ impl Node {
     }
 
     /// Eval `module:whereis_name(Name)` and map its pid result by locality.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     async fn resolve_whereis(
         &self,
         module: Atom,
@@ -4000,9 +4047,40 @@ impl Node {
         }
     }
 
+    /// Eval `module:whereis_name(Name)` with one selected semantic name and
+    /// decode its result without borrowing a process-resident term.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    async fn resolve_whereis(
+        &self,
+        module: Atom,
+        name: &SelectedSemanticTermDocument,
+        timeout: Duration,
+    ) -> Result<SendDest, ResolveDestError> {
+        let registry = module.clone();
+        let outcome = self
+            .eval_outcome_atoms(
+                module,
+                Atom::known("whereis_name"),
+                vec![SelectedEncodeSource::from_owned(name.clone())],
+                timeout,
+            )
+            .await
+            .map_err(|source| {
+                if matches!(source, EvalError::VmStopped) {
+                    ResolveDestError::VmStopped
+                } else {
+                    ResolveDestError::Resolve(ResolveError::Eval {
+                        module: registry.clone(),
+                        source,
+                    })
+                }
+            })?;
+        selected_resolved_pid(registry, outcome, self.eval.vm_identity_domain())
+    }
+
     /// Blocking counterpart to [`Self::resolve_whereis`], sharing the caller's
     /// deadline instead of creating a second timeout window.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     fn resolve_whereis_blocking(
         &self,
         module: Atom,
@@ -4037,6 +4115,36 @@ impl Node {
                 returned: OwnedTerm::from_raw(&outcome),
             })),
         }
+    }
+
+    /// Selected blocking counterpart to [`Self::resolve_whereis`], sharing
+    /// the caller's deadline and retaining one exact result owner.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn resolve_whereis_blocking(
+        &self,
+        module: Atom,
+        name: &SelectedSemanticTermDocument,
+        deadline: BlockingDeadline,
+    ) -> Result<SendDest, ResolveDestError> {
+        let registry = module.clone();
+        let outcome = self
+            .eval_blocking_owned_atoms(
+                module,
+                Atom::known("whereis_name"),
+                vec![SelectedEncodeSource::from_owned(name.clone())],
+                deadline,
+            )
+            .map_err(|source| {
+                if matches!(source, EvalError::VmStopped) {
+                    ResolveDestError::VmStopped
+                } else {
+                    ResolveDestError::Resolve(ResolveError::Eval {
+                        module: registry.clone(),
+                        source,
+                    })
+                }
+            })?;
+        selected_resolved_pid(registry, outcome, self.eval.vm_identity_domain())
     }
 
     /// Start a raw or typed Rust service from a reusable specification.
@@ -5120,6 +5228,22 @@ pub enum ResolveError {
         /// The complete value returned by the registry.
         returned: OwnedTerm,
     },
+    /// Selected result projection or capacity preparation failed before the
+    /// registry result could be classified.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ResultUnavailable {
+        /// Canonical registry module (`global` or the requested `via` module).
+        module: Atom,
+        /// The exact unconsumed registry result.
+        returned: OwnedTerm,
+    },
+    /// The successfully decoded selected registry result raised an incident
+    /// while its final owner was retired.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ResultRetirementIncident {
+        /// Canonical registry module (`global` or the requested `via` module).
+        module: Atom,
+    },
 }
 
 impl std::fmt::Display for ResolveError {
@@ -5134,6 +5258,18 @@ impl std::fmt::Display for ResolveError {
                     "{module}:whereis_name/1 returned {returned:?}, not a pid"
                 )
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ResultUnavailable { module, returned } => {
+                write!(
+                    f,
+                    "{module}:whereis_name/1 result {returned:?} could not be projected"
+                )
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ResultRetirementIncident { module } => write!(
+                f,
+                "{module}:whereis_name/1 result owner raised a retirement incident"
+            ),
         }
     }
 }
@@ -5143,6 +5279,97 @@ impl std::error::Error for ResolveError {
         match self {
             Self::Eval { source, .. } => Some(source),
             Self::NotPid { .. } => None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ResultUnavailable { .. } | Self::ResultRetirementIncident { .. } => None,
+        }
+    }
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+const SELECTED_RESOLVE_PID_SLICE_WORK: usize = 256;
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+const SELECTED_RESOLVE_PID_MAX_WORK: usize = 16 * 1024 * 1024;
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn selected_resolved_pid(
+    module: Atom,
+    outcome: OwnedTerm,
+    identity_domain: &dreamvm_term::VmIdentityDomain,
+) -> Result<SendDest, ResolveDestError> {
+    let mut session = OwnedDecodeSession::<DreamPid>::new(outcome);
+    let mut work_remaining = SELECTED_RESOLVE_PID_MAX_WORK;
+    loop {
+        if work_remaining == 0 {
+            return Err(ResolveDestError::Resolve(ResolveError::ResultUnavailable {
+                module,
+                returned: session.into_source(),
+            }));
+        }
+        match session.resume(SELECTED_RESOLVE_PID_SLICE_WORK.min(work_remaining)) {
+            OwnedDecodeProgress::Pending {
+                session: pending,
+                work_charged,
+            } => {
+                if work_charged == 0 {
+                    return Err(ResolveDestError::Resolve(ResolveError::ResultUnavailable {
+                        module,
+                        returned: pending.into_source(),
+                    }));
+                }
+                work_remaining = work_remaining.saturating_sub(work_charged);
+                session = pending;
+            }
+            OwnedDecodeProgress::NeedCapacity {
+                session: pending,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                work_charged,
+            } => {
+                work_remaining = work_remaining.saturating_sub(work_charged);
+                session = match pending.reserve_cursor_capacity(required) {
+                    Ok(session) => session,
+                    Err(failure) => {
+                        return Err(ResolveDestError::Resolve(ResolveError::ResultUnavailable {
+                            module,
+                            returned: failure.session.into_source(),
+                        }));
+                    }
+                };
+            }
+            OwnedDecodeProgress::NeedCapacity {
+                session: pending, ..
+            } => {
+                return Err(ResolveDestError::Resolve(ResolveError::ResultUnavailable {
+                    module,
+                    returned: pending.into_source(),
+                }));
+            }
+            OwnedDecodeProgress::Ready { source, value, .. } => {
+                if SelectedSemanticTermDocumentSource::from_owned(source)
+                    .retire()
+                    .is_err()
+                {
+                    return Err(ResolveDestError::Resolve(
+                        ResolveError::ResultRetirementIncident { module },
+                    ));
+                }
+                return Ok(pid_to_send_dest(value, identity_domain));
+            }
+            OwnedDecodeProgress::Failed {
+                source,
+                rejection: OwnedDecodeRejection::Typed(_),
+                ..
+            } => {
+                return Err(ResolveDestError::Resolve(ResolveError::NotPid {
+                    module,
+                    returned: source,
+                }));
+            }
+            OwnedDecodeProgress::Failed { source, .. } => {
+                return Err(ResolveDestError::Resolve(ResolveError::ResultUnavailable {
+                    module,
+                    returned: source,
+                }));
+            }
         }
     }
 }
@@ -5713,7 +5940,7 @@ fn validate_mfa_arity(target: &Mfa, argument_count: usize) -> Result<(), EvalErr
 }
 
 /// Is `t` the atom `name`?
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 fn is_atom(t: &Term, name: &str) -> bool {
     matches!(t.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == name)
 }

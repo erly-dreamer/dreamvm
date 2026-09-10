@@ -148,6 +148,13 @@ keeps the same module identity beside the eval failure. Display implementations
 summarize these values, but application code can use the atom or decode the
 original `OwnedTerm` without parsing text.
 
+Selected resolution distinguishes a semantic non-pid reply from local result
+projection or capacity failure. `ResolveError::ResultUnavailable` returns the
+exact unconsumed result for the latter. A successfully decoded pid is not
+routed until its source owner has been retired under containment;
+`ResultRetirementIncident` reports the otherwise impossible destructor
+incident without publishing a destination.
+
 `Node::multi_call` and `multi_call_blocking` encode the request once and return
 one `MultiCallOutcome` per input destination, in input order. Each outcome keeps
 either the decoded reply or the complete `CallError`; partial success never
@@ -160,16 +167,23 @@ composition, its indexed one-shot routes move exact owned replies and exit
 reasons into the gather channel. Arrival order never changes input order, and
 neither terminal is cloned or reconstructed through the legacy term family.
 
-`NodeDest::global` and `NodeDest::via` encode arbitrary Rust names into
-`OwnedTerm` once. `NodeDest` keeps its representation private and exposes
-typed `as_*` accessors for process, local-name, named-node, global, and via
-forms. This lets Cargo add the BEAM destination forms without changing the
-shape native callers compile against. Destinations compare and hash by their
-complete address, so a multi-call result can be matched or indexed by its
-original input. Process destinations retain the handle's VM scope; equal raw
-pids from independent VMs are different keys. `CallError`, `SendError`,
-`ResolveError`, and `EvalError` remain definition-available in both feature
-modes for the same reason; a native-only runtime does not produce their
+In the default composition, `NodeDest::global` and `NodeDest::via` encode an
+arbitrary Rust name into `OwnedTerm` once. The selected composition accepts a
+completed `SelectedSemanticTermDocument`; an `Atom` converts directly for the
+common registry-name case. An open-ended selected `OwnedTerm` must first pass
+through `SelectedSemanticTermDocumentSession`, whose bounded projection keeps
+the exact owner on pending, capacity, and failure outcomes. This deliberate
+pre-1.0 feature-specific narrowing avoids a second raw or resident term
+authority.
+
+`NodeDest` keeps its representation private and exposes typed `as_*` accessors
+for process, local-name, named-node, global, and via forms. Destinations compare
+and hash by their complete address and exact BEAM name value, so a multi-call
+result can be matched or indexed by its original input. Selected map names are
+insertion-order independent. Process destinations retain the handle's VM
+scope; equal raw pids from independent VMs are different keys. `CallError`,
+`SendError`, `ResolveError`, and `EvalError` remain definition-available in
+both feature modes; a native-only runtime does not produce their
 resolution/evaluation arms and still avoids the BEAM dependency graph.
 
 `ProcessHandle` retains the exact DREAM pid and the `Node` that created it,
