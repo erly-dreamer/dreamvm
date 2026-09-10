@@ -873,6 +873,7 @@ enum IoDirection {
 enum TerminalReason {
     Closed,
     ConnectionReset,
+    PacketTooLarge,
 }
 
 impl TerminalReason {
@@ -885,6 +886,7 @@ impl TerminalReason {
                 std::io::ErrorKind::ConnectionReset,
                 "connection reset by peer",
             ),
+            Self::PacketTooLarge => packet_too_large_error(),
         }
     }
 }
@@ -899,6 +901,11 @@ struct IoTerminal {
     /// direction stays open. A shown reset is retained separately in
     /// `delayed_read` only until its first delivery.
     read_half_closed: bool,
+    /// An oversized framed packet with `exit_on_close = false` disables the
+    /// inet driver's read selection without declaring peer EOF. Later passive
+    /// receives therefore remain pending until their own timeout, while the
+    /// write direction stays live.
+    packet_read_disabled: bool,
     delayed_read: Option<TerminalReason>,
     delayed_write: Option<TerminalReason>,
     active_notice: Option<TerminalReason>,
@@ -1377,7 +1384,9 @@ pub struct SoftOpts {
     /// `{packet_size, N}` -- maximum packet body size for framed TCP receives.
     /// A non-zero limit is checked as soon as the framing header reveals the
     /// body length; line-oriented modes check the full line. Oversized packets
-    /// fail with `emsgsize` and close the read side. Default 0 (unlimited).
+    /// fail with `emsgsize`. The default `exit_on_close` policy closes the
+    /// descriptor; when it is false, further reads stay pending and writes
+    /// remain live. Default 0 (unlimited).
     ///
     /// OTP: `prim_inet:type_opt_1(packet_size)` -> `uint` (`prim_inet.erl:1779`).
     pub packet_size: u32,
@@ -1893,10 +1902,12 @@ impl SocketState {
 /// `.await` in the loop. This avoids the blocking-inside-async antipattern that
 /// the original `lock().await` held-across-`select!` posed.
 ///
-/// `socket_close` signals `shutdown.notify_one()`. The reader exits on the
-/// next `select!` iteration and drops the read half (closing the read side).
-/// The write half drops when the last `Arc` clone of `SocketInner` releases
-/// after the resource table entry is removed.
+/// `socket_close` signals `shutdown.notify_waiters()`. Terminal read transitions
+/// share that wake after recording their durable I/O state. The active reader
+/// exits through that state, while an explicit-close waiter re-arms after a
+/// terminal-only wake. The reader drops the read half when it exits. The write
+/// half drops when the last `Arc` clone of `SocketInner` releases after the
+/// resource table entry is removed.
 ///
 /// Using the read half (not a full duplex lock) means a concurrent `send` on
 /// the write half is never blocked by this reader. In active mode
@@ -1925,7 +1936,7 @@ impl SocketInner {
             .io_terminal
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        terminal.read_closed || terminal.read_half_closed
+        terminal.read_closed || terminal.read_half_closed || terminal.packet_read_disabled
     }
 
     fn preflight_io(&self, direction: IoDirection) -> Result<(), std::io::Error> {
@@ -2070,6 +2081,64 @@ impl SocketInner {
         (result, true)
     }
 
+    /// Serialize an oversized framed packet before waking waiters or releasing
+    /// either socket half.
+    ///
+    /// OTP routes `tcp_remain` packet failures through `tcp_recv_error` with
+    /// `EMSGSIZE` (`inet_drv.c:13084-13085`, `13141-13142`). That transition
+    /// closes the full descriptor when `exit_on_close` is true and only the
+    /// read side when it is false. Active delivery publishes the error before
+    /// the close notification (`inet_drv.c:12782-12799`).
+    fn finish_packet_too_large(&self, delivery: IoErrorDelivery) -> std::io::Error {
+        let (result, shutdown) = {
+            let mut terminal = self
+                .io_terminal
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+
+            if terminal.read_closed || terminal.read_half_closed {
+                if delivery == IoErrorDelivery::PassiveCurrent
+                    && let Some(reason) = terminal.delayed_read.take()
+                {
+                    return reason.into_error();
+                }
+                return if terminal.read_half_closed && !terminal.read_closed {
+                    TerminalReason::Closed.into_error()
+                } else {
+                    std::io::Error::new(std::io::ErrorKind::NotConnected, "socket is not connected")
+                };
+            }
+
+            let exit_on_close = self
+                .exit_on_close
+                .load(std::sync::atomic::Ordering::Relaxed);
+            terminal.read_closed = exit_on_close;
+            terminal.read_half_closed = false;
+            terminal.packet_read_disabled = !exit_on_close;
+            terminal.write_closed = exit_on_close;
+            if delivery == IoErrorDelivery::ActiveReader {
+                if self.active_budget.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                    terminal.active_notice = Some(TerminalReason::PacketTooLarge);
+                } else {
+                    terminal.delayed_read = Some(TerminalReason::PacketTooLarge);
+                }
+            }
+
+            (
+                TerminalReason::PacketTooLarge.into_error(),
+                if exit_on_close {
+                    std::net::Shutdown::Both
+                } else {
+                    std::net::Shutdown::Read
+                },
+            )
+        };
+
+        let _ = socket2::SockRef::from(&*self.socket_fd).shutdown(shutdown);
+        self.shutdown.notify_waiters();
+        result
+    }
+
     /// Serialize an orderly peer EOF with reset/error terminal transitions.
     ///
     /// A passive receive either returns `closed` immediately or, when it has
@@ -2190,6 +2259,11 @@ fn publish_active_terminal(
                 "econnreset".to_string(),
             )
         }
+        TerminalReason::PacketTooLarge => {
+            dreamvm_resources::socket_delivery::SocketMessage::ErrorThenClosed(
+                "emsgsize".to_string(),
+            )
+        }
     };
     let _ = tx.send(message);
     true
@@ -2288,7 +2362,8 @@ pub fn spawn_socket_reader(
                 // active reactivation behavior.
                 let outcome = drain_active_frames(&inner, &[], &tx);
                 if outcome.packet_error {
-                    let _ = tx.send(SocketMessage::ErrorThenClosed("emsgsize".to_string()));
+                    inner.finish_packet_too_large(IoErrorDelivery::ActiveReader);
+                    let _ = publish_active_terminal(&inner, &tx);
                     waker.wake();
                     if inner
                         .exit_on_close
@@ -2346,7 +2421,8 @@ pub fn spawn_socket_reader(
                 _ = rearm.notified() => {
                     let outcome = drain_active_frames(&inner, &[], &tx);
                     if outcome.packet_error {
-                        let _ = tx.send(SocketMessage::ErrorThenClosed("emsgsize".to_string()));
+                        inner.finish_packet_too_large(IoErrorDelivery::ActiveReader);
+                        let _ = publish_active_terminal(&inner, &tx);
                         waker.wake();
                         if inner.exit_on_close.load(std::sync::atomic::Ordering::Relaxed) {
                             let _ = inner.write_half.lock().await.take();
@@ -2403,7 +2479,8 @@ pub fn spawn_socket_reader(
                     // budget so any remainder is held raw for a later re-frame.
                     let outcome = drain_active_frames(&inner, &buf[..n], &tx);
                     if outcome.packet_error {
-                        let _ = tx.send(SocketMessage::ErrorThenClosed("emsgsize".to_string()));
+                        inner.finish_packet_too_large(IoErrorDelivery::ActiveReader);
+                        let _ = publish_active_terminal(&inner, &tx);
                         waker.wake();
                         if inner
                             .exit_on_close
@@ -3550,6 +3627,7 @@ pub async fn socket_recv_framed(
         Ok(None) => {}
         Err(FrameError::PacketTooLarge) => {
             leftover.clear();
+            let error = inner.finish_packet_too_large(IoErrorDelivery::PassiveCurrent);
             let mut rh = inner.read_half.lock().await;
             *rh = None;
             if inner
@@ -3558,7 +3636,7 @@ pub async fn socket_recv_framed(
             {
                 let _ = inner.write_half.lock().await.take();
             }
-            return Err(packet_too_large_error());
+            return Err(error);
         }
     }
 
@@ -3591,6 +3669,7 @@ pub async fn socket_recv_framed(
             Ok(None) => {}
             Err(FrameError::PacketTooLarge) => {
                 leftover.clear();
+                let error = inner.finish_packet_too_large(IoErrorDelivery::PassiveCurrent);
                 *rh = None;
                 if inner
                     .exit_on_close
@@ -3598,7 +3677,7 @@ pub async fn socket_recv_framed(
                 {
                     let _ = inner.write_half.lock().await.take();
                 }
-                return Err(packet_too_large_error());
+                return Err(error);
             }
         }
     }
@@ -3649,6 +3728,7 @@ pub(crate) async fn socket_recv_http(
         Ok(Some(line)) => line,
         Err(FrameError::PacketTooLarge) => {
             leftover.clear();
+            let error = inner.finish_packet_too_large(IoErrorDelivery::PassiveCurrent);
             let mut rh = inner.read_half.lock().await;
             *rh = None;
             if inner
@@ -3657,7 +3737,7 @@ pub(crate) async fn socket_recv_http(
             {
                 let _ = inner.write_half.lock().await.take();
             }
-            return Err(packet_too_large_error());
+            return Err(error);
         }
         Ok(None) => {
             let mut rh = passive_read_half(inner).await?;
@@ -3696,6 +3776,7 @@ pub(crate) async fn socket_recv_http(
                     Ok(None) => {}
                     Err(FrameError::PacketTooLarge) => {
                         leftover.clear();
+                        let error = inner.finish_packet_too_large(IoErrorDelivery::PassiveCurrent);
                         *rh = None;
                         if inner
                             .exit_on_close
@@ -3703,7 +3784,7 @@ pub(crate) async fn socket_recv_http(
                         {
                             let _ = inner.write_half.lock().await.take();
                         }
-                        return Err(packet_too_large_error());
+                        return Err(error);
                     }
                 }
             }
@@ -3760,24 +3841,30 @@ pub(crate) fn socket_closed_error() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "socket is closed")
 }
 
-/// Resolve once this socket has been closed, immediately if it already has.
+/// Resolve once this socket has been explicitly closed, immediately if it
+/// already has.
 ///
 /// The arm-then-check discipline [`SocketInner::closed`] describes, in one
 /// place so every waiter inherits it: register interest in the broadcast
 /// first, then read the durable flag. A close that lands before the arm is
 /// seen through the flag; one that lands after is seen through the broadcast.
 ///
-/// Held by a `select!` arm rather than polled, so a receive parked on a
-/// descriptor nobody will ever write to still ends when the socket is closed.
+/// The notification also wakes I/O after a terminal read transition. Such a
+/// wake does not mean `gen_tcp:close/1` ran, so this future re-arms until the
+/// durable explicit-close flag is set. Held by a `select!` arm rather than
+/// polled, so a receive parked on a descriptor nobody will ever write to still
+/// ends when the socket is closed.
 pub async fn socket_closed_signal(inner: &SocketInner) {
-    let closed = inner.shutdown.notified();
-    tokio::pin!(closed);
-    // `notify_waiters` only reaches waiters already registered when it runs.
-    closed.as_mut().enable();
-    if inner.closed.load(std::sync::atomic::Ordering::Acquire) {
-        return;
+    loop {
+        let closed = inner.shutdown.notified();
+        tokio::pin!(closed);
+        // `notify_waiters` only reaches waiters already registered when it runs.
+        closed.as_mut().enable();
+        if inner.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        closed.await;
     }
-    closed.await;
 }
 
 /// Half-close a socket via the duplicated fd kept for socket options.
@@ -4464,6 +4551,114 @@ mod tests {
             Some(TerminalReason::Closed),
             "open graceful writes must not consume the dormant close"
         );
+    }
+
+    #[tokio::test]
+    async fn packet_too_large_exit_on_close_true_is_emsgsize_then_enotconn() {
+        let inner = loopback_inner().await;
+
+        let current = inner.finish_packet_too_large(IoErrorDelivery::PassiveCurrent);
+        #[cfg(unix)]
+        assert_eq!(current.raw_os_error(), Some(libc::EMSGSIZE));
+        #[cfg(not(unix))]
+        assert_eq!(current.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            inner.preflight_io(IoDirection::Read).unwrap_err().kind(),
+            std::io::ErrorKind::NotConnected
+        );
+        assert_eq!(
+            inner.preflight_io(IoDirection::Write).unwrap_err().kind(),
+            std::io::ErrorKind::NotConnected
+        );
+    }
+
+    #[tokio::test]
+    async fn packet_too_large_exit_on_close_false_parks_reads_and_keeps_writes_live() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (inner, mut peer) = loopback_pair_inner().await;
+        inner
+            .exit_on_close
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+
+        let current = inner.finish_packet_too_large(IoErrorDelivery::PassiveCurrent);
+        #[cfg(unix)]
+        assert_eq!(current.raw_os_error(), Some(libc::EMSGSIZE));
+        #[cfg(not(unix))]
+        assert_eq!(current.kind(), std::io::ErrorKind::InvalidData);
+        let _ = inner.read_half.lock().await.take();
+        assert!(inner.preflight_io(IoDirection::Read).is_ok());
+        assert!(inner.preflight_io(IoDirection::Write).is_ok());
+        let mut later_read = Box::pin(passive_read_half(&inner));
+        tokio::select! {
+            biased;
+            _ = &mut later_read => panic!("disabled packet read completed instead of awaiting its timeout"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        socket_send(&inner, b"x".to_vec())
+            .await
+            .expect("packet failure must leave the write direction live");
+        let mut byte = [0_u8; 1];
+        peer.read_exact(&mut byte)
+            .await
+            .expect("peer receives data after a read-only packet failure");
+        assert_eq!(&byte, b"x");
+
+        socket_close(&inner);
+        let error = match later_read.await {
+            Ok(_) => panic!("explicit close returned read ownership"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn active_packet_too_large_retains_one_error_then_closed_notice() {
+        use dreamvm_resources::socket_delivery::{ActiveMode, SocketMessage};
+
+        let inner = loopback_inner().await;
+        inner.arm_budget(ActiveMode::True);
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let current = inner.finish_packet_too_large(IoErrorDelivery::ActiveReader);
+        #[cfg(unix)]
+        assert_eq!(current.raw_os_error(), Some(libc::EMSGSIZE));
+        #[cfg(not(unix))]
+        assert_eq!(current.kind(), std::io::ErrorKind::InvalidData);
+        assert!(publish_active_terminal(&inner, &tx));
+        assert!(matches!(
+            rx.try_recv().expect("active packet terminal"),
+            SocketMessage::ErrorThenClosed(reason) if reason == "emsgsize"
+        ));
+        assert!(!publish_active_terminal(&inner, &tx));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn explicit_close_signal_ignores_packet_terminal_wakeups() {
+        let inner = loopback_inner().await;
+        let mut signal = Box::pin(socket_closed_signal(&inner));
+        tokio::select! {
+            biased;
+            () = &mut signal => panic!("an open socket completed its close signal"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        inner.finish_packet_too_large(IoErrorDelivery::PassiveCurrent);
+        tokio::select! {
+            biased;
+            () = &mut signal => panic!("a terminal-only wake completed the close signal"),
+            () = tokio::task::yield_now() => {}
+        }
+
+        socket_close(&inner);
+        tokio::time::timeout(std::time::Duration::from_millis(500), signal)
+            .await
+            .expect("explicit close completes the close signal");
     }
 
     #[tokio::test]

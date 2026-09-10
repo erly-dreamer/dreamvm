@@ -288,11 +288,17 @@ behalf: for a datagram socket the reader parks and leaves everything in the
 kernel receive queue, which is where the next `gen_udp:recv/2,3` reads it from,
 and a re-arm resumes with the arrival order across the passive window intact.
 
-An oversized framed TCP packet returns `{error, emsgsize}` in passive mode or
-delivers `tcp_error` followed by `tcp_closed` in active mode, then closes the
-read side. DREAM checks a non-zero limit from the framing header before it
-allocates or waits for the declared body. As in OTP, `packet_size` is not a UDP
-open option; setting the common option later does not limit whole datagrams.
+An oversized framed TCP packet records its terminal state before waking the
+owner or releasing a socket half. With the default `{exit_on_close, true}`, a
+passive receive returns `{error, emsgsize}` and later reads and writes return
+`{error, enotconn}`. With `{exit_on_close, false}`, the current receive still
+returns `{error, emsgsize}`, later receives remain pending until their own
+timeout, and the write side remains live. Active delivery sends `tcp_error`
+before `tcp_closed`. This matches the pinned OTP inet driver's `tcp_remain` to
+`tcp_recv_error(EMSGSIZE)` path and its `tcp_recv_error` close policy. DREAM
+checks a non-zero limit from the framing header before it allocates or waits
+for the declared body. As in OTP, `packet_size` is not a UDP open option;
+setting the common option later does not limit whole datagrams.
 
 On Linux, classic UDP supports per-datagram IP control values. `recvtos`,
 `recvttl`, and `recvtclass` enable `recvmsg` collection for passive and active

@@ -63,9 +63,9 @@ use tokio::net::TcpListener;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::atoms::atom_inet_async;
 use crate::atoms::{
-    atom_badarg, atom_closed, atom_eacces, atom_eaddrinuse, atom_econnrefused, atom_einval,
-    atom_emfile, atom_emsgsize, atom_enotconn, atom_error, atom_etimedout, atom_no_runtime,
-    atom_ok, atom_timeout,
+    atom_badarg, atom_closed, atom_eacces, atom_eaddrinuse, atom_econnrefused, atom_econnreset,
+    atom_einval, atom_emfile, atom_emsgsize, atom_enotconn, atom_error, atom_etimedout,
+    atom_no_runtime, atom_ok, atom_timeout,
 };
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
@@ -363,6 +363,7 @@ fn io_error_atom(e: &std::io::Error) -> erly_symbols::Atom {
     match e.kind() {
         std::io::ErrorKind::AddrInUse => atom_eaddrinuse(),
         std::io::ErrorKind::ConnectionRefused => atom_econnrefused(),
+        std::io::ErrorKind::ConnectionReset => atom_econnreset(),
         std::io::ErrorKind::TimedOut => atom_etimedout(),
         std::io::ErrorKind::NotConnected => atom_enotconn(),
         std::io::ErrorKind::PermissionDenied => atom_eacces(),
@@ -709,8 +710,12 @@ fn soft_opts_from_opts(opts: &Term) -> crate::resource::SoftOpts {
     let mut built = crate::resource::SoftOpts::default();
     let mut current = opts;
     while let ReprView::Cons(cell_h, cell_t) = current.view() {
-        if let Ok(SetoptsEntry::Soft(set)) = parse_setopts_entry(cell_h) {
-            apply_soft_opt(&mut built, &set);
+        match parse_setopts_entry(cell_h) {
+            Ok(SetoptsEntry::Soft(set)) => apply_soft_opt(&mut built, &set),
+            Ok(SetoptsEntry::ExitOnClose(value)) => {
+                apply_soft_opt(&mut built, &SoftOptSet::ExitOnClose(value));
+            }
+            _ => {}
         }
         current = cell_t;
     }
@@ -9830,6 +9835,15 @@ mod tests {
     fn io_error_term_message_too_large_maps_to_emsgsize_atom() {
         let t = io_error_term(&os_error(libc::EMSGSIZE));
         assert_eq!(error_reason_of(t), "emsgsize");
+    }
+
+    #[test]
+    fn io_error_term_kind_only_connection_reset_maps_to_econnreset_atom() {
+        let error = std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset without a raw OS error",
+        );
+        assert_eq!(error_reason_of(io_error_term(&error)), "econnreset");
     }
 
     /// `EACCES` / `PermissionDenied` -> `eacces`.

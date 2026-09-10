@@ -3,8 +3,10 @@
 //! OTP's inet driver passes `packet_size` to `packet_get_length`. A non-zero
 //! value limits the packet body declared by length-bearing modes and the whole
 //! line in line-oriented modes. An oversized packet closes the read side with
-//! `emsgsize`: passive receives subsequently return `enotconn`; active sockets
-//! deliver `tcp_error` followed by `tcp_closed`.
+//! `emsgsize`: with the default `exit_on_close = true`, passive receives
+//! subsequently return `enotconn`; with `exit_on_close = false`, later receives
+//! time out while writes remain live. Active sockets deliver `tcp_error`
+//! followed by `tcp_closed`.
 
 mod support;
 
@@ -18,6 +20,7 @@ const PROBE: &str = r#"#!/usr/bin/env escript
 
 main(_) ->
     passive(inet, {127,0,0,1}, []),
+    passive_exit_on_close_false(),
     active_line(),
     option_change(),
     udp_rejects_option(),
@@ -45,6 +48,19 @@ passive(Label, Address, FamilyOpts) ->
     R2 = gen_tcp:recv(S, 0, 100),
     W = gen_tcp:send(S, <<"x">>),
     io:format("~w=~w/~w/~w~n", [Label,R1,R2,W]),
+    gen_tcp:close(S), gen_tcp:close(C), gen_tcp:close(L).
+
+passive_exit_on_close_false() ->
+    {L,S,C} = pair({127,0,0,1}, [],
+                   [binary,{active,false},{packet,2},{packet_size,3},
+                    {exit_on_close,false}],
+                   [binary,{active,false},{packet,raw}]),
+    ok = gen_tcp:send(C, <<0,4,"abcd">>),
+    R1 = gen_tcp:recv(S, 0, 3000),
+    R2 = gen_tcp:recv(S, 0, 100),
+    R3 = gen_tcp:recv(S, 0, 100),
+    W = gen_tcp:send(S, <<"x">>),
+    io:format("exit_false=~w/~w/~w/~w~n", [R1,R2,R3,W]),
     gen_tcp:close(S), gen_tcp:close(C), gen_tcp:close(L).
 
 active_line() ->
@@ -152,6 +168,7 @@ fn framed_tcp_packet_size_matches_otp() {
         otp.lines().collect::<Vec<_>>(),
         [
             "inet={error,emsgsize}/{error,enotconn}/{error,enotconn}",
+            "exit_false={error,emsgsize}/{error,timeout}/{error,timeout}/ok",
             "active={tcp_error,socket,emsgsize}/{tcp_closed,socket}",
             "change={ok,<<97,98,99,100>>}/{error,emsgsize}",
             "udp=badarg/ok/4",
