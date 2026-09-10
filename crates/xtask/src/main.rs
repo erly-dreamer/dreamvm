@@ -623,8 +623,8 @@ fn usage() {
     );
     eprintln!("  check-runtime-shims   validate ADR 0048 runtime shim markers and ledger rows");
     eprintln!(
-        "  check-slice-5b-census verify the generated selected legacy-authority census; \
-         --write regenerates it"
+        "  check-slice-5b-census verify the generated legacy-authority profile censuses; \
+         --write regenerates them"
     );
     eprintln!(
         "  check-facade-aliases  assert the Rustler shim's `__private` exports every name \

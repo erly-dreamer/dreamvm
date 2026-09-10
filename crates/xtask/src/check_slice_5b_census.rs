@@ -1,10 +1,10 @@
-//! Generate and verify the C1 Slice 5b selected legacy-authority census.
+//! Generate and verify the C1 Slice 5b legacy-authority profile censuses.
 //!
-//! This is deliberately a source checkpoint, not the selected compilation
-//! matrix. It parses production Rust sources, evaluates item-level cfgs for the
-//! exact migration composition, and records every remaining legacy holder or
-//! authority spelling. The committed manifest makes movement and deletion
-//! reviewable without turning a prose count into a second inventory.
+//! This is deliberately a source checkpoint, not the compilation matrix. It
+//! parses production Rust sources, evaluates item-level cfgs for three explicit
+//! production profiles, and records every remaining legacy holder or authority
+//! spelling. The committed manifests make movement and deletion reviewable
+//! without turning a prose count into a second inventory.
 
 use quote::ToTokens;
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,9 +12,147 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use syn::visit::{self, Visit};
 
-const CENSUS_PATH: &str = "docs/design/term/slice-5b-negative-census.toml";
+const SELECTED_CENSUS_PATH: &str = "docs/design/term/slice-5b-negative-census.toml";
+const DEFAULT_CENSUS_PATH: &str = "docs/design/term/slice-5b-default-live-negative-census.toml";
+const NATIVE_CENSUS_PATH: &str = "docs/design/term/slice-5b-legacy-native-negative-census.toml";
 const EXCEPTIONS_PATH: &str = "docs/design/term/slice-5b-census-exceptions.toml";
 const SELECTED_FEATURE: &str = "term-heap-kernel-migration";
+const EVIDENCE_ONLY_FEATURES: &[&str] = &[
+    "alias-trace",
+    "code-lifetime-tournament",
+    "code-lifetime-tournament-loom",
+    "fault-inject",
+    "legacy-term-tests",
+    "native-text-corpus",
+    "register-storage-tournament",
+    "term-address-tournament",
+    "term-major-density-packet",
+    "test-observability",
+];
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Profile {
+    DefaultLive,
+    SelectedBeam,
+    LegacyNativeExecution,
+}
+
+impl Profile {
+    const ALL: [Self; 3] = [
+        Self::DefaultLive,
+        Self::SelectedBeam,
+        Self::LegacyNativeExecution,
+    ];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::DefaultLive => "default-live",
+            Self::SelectedBeam => "selected-beam",
+            Self::LegacyNativeExecution => "legacy-native-execution",
+        }
+    }
+
+    const fn census_path(self) -> &'static str {
+        match self {
+            Self::DefaultLive => DEFAULT_CENSUS_PATH,
+            Self::SelectedBeam => SELECTED_CENSUS_PATH,
+            Self::LegacyNativeExecution => NATIVE_CENSUS_PATH,
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|profile| profile.as_str() == value)
+    }
+
+    /// Truth for the authority-defining features in this profile.
+    ///
+    /// Unlisted additive production features remain `Unknown`, so the source
+    /// census conservatively includes both branches rather than hiding a term
+    /// owner behind an unrelated capability. Test-only features are rejected
+    /// separately by [`cfg_truth`].
+    fn feature_truth(self, feature: &str) -> CfgTruth {
+        if is_evidence_only_feature(feature) {
+            return CfgTruth::False;
+        }
+        match self {
+            Self::DefaultLive => match feature {
+                SELECTED_FEATURE => CfgTruth::False,
+                "beam"
+                | "native-processes"
+                | "unsafe-arena"
+                | "unsafe-jit"
+                | "legacy-owning-term-abi" => CfgTruth::True,
+                _ => CfgTruth::Unknown,
+            },
+            Self::SelectedBeam => match feature {
+                SELECTED_FEATURE | "beam" | "native-processes" => CfgTruth::True,
+                "unsafe-arena" | "unsafe-jit" | "legacy-owning-term-abi" => CfgTruth::False,
+                _ => CfgTruth::Unknown,
+            },
+            Self::LegacyNativeExecution => match feature {
+                SELECTED_FEATURE => CfgTruth::False,
+                "beam" | "native-processes" | "unsafe-jit" | "legacy-owning-term-abi" => {
+                    CfgTruth::True
+                }
+                _ => CfgTruth::Unknown,
+            },
+        }
+    }
+
+    fn includes_crate(self, crate_name: &str) -> bool {
+        match self {
+            Self::DefaultLive | Self::SelectedBeam => true,
+            Self::LegacyNativeExecution => matches!(
+                crate_name,
+                "dreamvm-cli"
+                    | "dreamvm-interp"
+                    | "dreamvm-jit-cranelift"
+                    | "dreamvm-native-code"
+                    | "dreamvm-sched"
+                    | "dreamvm-term"
+            ),
+        }
+    }
+
+    const fn enabled_authority_features(self) -> &'static [&'static str] {
+        match self {
+            Self::DefaultLive => &[
+                "beam",
+                "legacy-owning-term-abi",
+                "native-processes",
+                "unsafe-arena",
+                "unsafe-jit",
+            ],
+            Self::SelectedBeam => &["beam", "native-processes", SELECTED_FEATURE],
+            Self::LegacyNativeExecution => &[
+                "beam",
+                "legacy-owning-term-abi",
+                "native-processes",
+                "unsafe-jit",
+            ],
+        }
+    }
+
+    const fn disabled_authority_features(self) -> &'static [&'static str] {
+        match self {
+            Self::DefaultLive | Self::LegacyNativeExecution => &[SELECTED_FEATURE],
+            Self::SelectedBeam => &["legacy-owning-term-abi", "unsafe-arena", "unsafe-jit"],
+        }
+    }
+
+    const fn crate_scope(self) -> &'static str {
+        match self {
+            Self::DefaultLive | Self::SelectedBeam => "all-runtime-crates",
+            Self::LegacyNativeExecution => "legacy-native-owner-crates",
+        }
+    }
+}
+
+fn is_evidence_only_feature(feature: &str) -> bool {
+    EVIDENCE_ONLY_FEATURES.contains(&feature)
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Category {
@@ -54,6 +192,7 @@ impl Category {
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Locus {
+    profile: Profile,
     category: Category,
     path: String,
     owner: String,
@@ -73,61 +212,87 @@ struct Exception {
     reason: String,
 }
 
-/// Verify, or deliberately regenerate, the exact selected legacy-authority
-/// census.
+/// Verify, or deliberately regenerate, every profile census.
 pub(crate) fn cmd_check_slice_5b_census(write: bool) -> Result<(), String> {
     let root = workspace_root()?;
-    let findings = collect_workspace_findings(&root)?;
     let exceptions = parse_exceptions(&root)?;
-    let debt = apply_exceptions(&findings, &exceptions)?;
-    let rendered = render_census(&debt, &exceptions);
-    let census_path = root.join(CENSUS_PATH);
+    verify_compiler_probe_wiring(&root)?;
+    let profiles = Profile::ALL
+        .into_iter()
+        .map(|profile| {
+            let findings = collect_workspace_findings(&root, profile)?;
+            let profile_exceptions = exceptions
+                .iter()
+                .filter(|exception| exception.locus.profile == profile)
+                .cloned()
+                .collect::<Vec<_>>();
+            let debt = apply_exceptions(&findings, &profile_exceptions)?;
+            let rendered = render_census(profile, &debt, &profile_exceptions);
+            Ok((profile, debt.len(), profile_exceptions.len(), rendered))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
 
-    if write {
-        fs::write(&census_path, rendered)
-            .map_err(|error| format!("write {CENSUS_PATH}: {error}"))?;
-        eprintln!(
-            "check-slice-5b-census: wrote {CENSUS_PATH} ({} debt loci, {} exceptions)",
-            debt.len(),
-            exceptions.len()
-        );
-        return Ok(());
+    for (profile, debt_count, exception_count, rendered) in &profiles {
+        let relative = profile.census_path();
+        let census_path = root.join(relative);
+
+        if write {
+            fs::write(&census_path, rendered)
+                .map_err(|error| format!("write {relative}: {error}"))?;
+            eprintln!(
+                "check-slice-5b-census: wrote {relative} ({} debt loci, {} exceptions)",
+                debt_count, exception_count
+            );
+        } else {
+            let committed = fs::read_to_string(&census_path)
+                .map_err(|error| format!("read {relative}: {error}; run with --write"))?;
+            if committed != rendered.as_str() {
+                return Err(format!(
+                    "{relative} does not match the {} production profile; run \
+                     `cargo xtask check-slice-5b-census --write` and review every changed locus",
+                    profile.as_str()
+                ));
+            }
+        }
     }
 
-    let committed = fs::read_to_string(&census_path)
-        .map_err(|error| format!("read {CENSUS_PATH}: {error}; run with --write"))?;
-    if committed != rendered {
-        return Err(format!(
-            "{CENSUS_PATH} does not match selected production source; run \
-             `cargo xtask check-slice-5b-census --write` and review every changed locus"
-        ));
-    }
+    let total_debt = profiles
+        .iter()
+        .try_fold(0usize, |total, profile| total.checked_add(profile.1));
+    let total_debt = total_debt.expect("Slice 5b profile debt count overflowed");
+    let total_exceptions = profiles
+        .iter()
+        .try_fold(0usize, |total, profile| total.checked_add(profile.2));
+    let total_exceptions = total_exceptions.expect("Slice 5b profile exception count overflowed");
 
     eprintln!(
-        "check-slice-5b-census: ok ({} debt loci, {} structural exceptions)",
-        debt.len(),
-        exceptions.len()
+        "check-slice-5b-census: {} ({} profile debt loci, {} structural exceptions)",
+        if write { "wrote all profiles" } else { "ok" },
+        total_debt,
+        total_exceptions
     );
     Ok(())
 }
 
-fn collect_workspace_findings(root: &Path) -> Result<Vec<Finding>, String> {
-    let units = production_rust_sources(root)?;
+fn collect_workspace_findings(root: &Path, profile: Profile) -> Result<Vec<Finding>, String> {
+    let units = production_rust_sources(root, profile)?;
     let mut findings = Vec::new();
     let mut loci = BTreeSet::new();
 
     for unit in units {
         let mut visitor = CensusVisitor::new(
+            profile,
             unit.path.clone(),
             unit.crate_name,
             unit.module_prefix,
-            &unit.file.items,
+            unit.root_bindings,
         );
         visitor.visit_file(&unit.file);
         for finding in visitor.findings {
             if !loci.insert(finding.locus.clone()) {
                 return Err(format!(
-                    "duplicate Slice 5b census identity {}:{}:{} [{}]",
+                    "duplicate Slice 5b census identity {}:{}:{}:{} [{}]",
+                    finding.locus.profile.as_str(),
                     finding.locus.path,
                     finding.locus.owner,
                     finding.locus.ast_path,
@@ -145,15 +310,23 @@ struct SourceUnit {
     path: String,
     crate_name: String,
     module_prefix: Vec<String>,
+    root_bindings: TermBindings,
     file: syn::File,
 }
 
 struct DiscoveryContext<'a> {
     root: &'a Path,
     crate_name: &'a str,
+    profile: Profile,
 }
 
-fn production_rust_sources(root: &Path) -> Result<Vec<SourceUnit>, String> {
+#[derive(Default)]
+struct DiscoveredSources {
+    seen: BTreeSet<(PathBuf, Vec<String>)>,
+    units: Vec<SourceUnit>,
+}
+
+fn production_rust_sources(root: &Path, profile: Profile) -> Result<Vec<SourceUnit>, String> {
     let crates_dir = root.join("crates");
     let mut crate_dirs = fs::read_dir(&crates_dir)
         .map_err(|error| format!("read {}: {error}", crates_dir.display()))?
@@ -168,8 +341,7 @@ fn production_rust_sources(root: &Path) -> Result<Vec<SourceUnit>, String> {
         .collect::<Vec<_>>();
     crate_dirs.sort();
 
-    let mut units = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut discovered = DiscoveredSources::default();
     for crate_dir in crate_dirs {
         let manifest_path = crate_dir.join("Cargo.toml");
         if !manifest_path.is_file() {
@@ -185,9 +357,13 @@ fn production_rust_sources(root: &Path) -> Result<Vec<SourceUnit>, String> {
             .and_then(|name| name.to_str())
             .expect("filtered UTF-8 crate directory")
             .replace('-', "_");
+        if !profile.includes_crate(&crate_name.replace('_', "-")) {
+            continue;
+        }
         let context = DiscoveryContext {
             root,
             crate_name: &crate_name,
+            profile,
         };
         for source in roots {
             let module_dir = source
@@ -199,11 +375,13 @@ fn production_rust_sources(root: &Path) -> Result<Vec<SourceUnit>, String> {
                 &source,
                 &module_dir,
                 vec![crate_name.clone()],
-                &mut seen,
-                &mut units,
+                TermBindings::default(),
+                false,
+                &mut discovered,
             )?;
         }
     }
+    let mut units = discovered.units;
     units.sort_by(|left, right| {
         (&left.path, &left.module_prefix).cmp(&(&right.path, &right.module_prefix))
     });
@@ -293,8 +471,9 @@ fn discover_source_unit(
     source: &Path,
     module_dir: &Path,
     module_prefix: Vec<String>,
-    seen: &mut BTreeSet<(PathBuf, Vec<String>)>,
-    units: &mut Vec<SourceUnit>,
+    inherited_bindings: TermBindings,
+    inherit_bindings_lexically: bool,
+    discovered: &mut DiscoveredSources,
 ) -> Result<(), String> {
     let canonical_source = source
         .canonicalize()
@@ -307,34 +486,58 @@ fn discover_source_unit(
         .strip_prefix(&canonical_root)
         .map_err(|_| {
             format!(
-                "selected production source {} escapes the workspace",
-                source.display()
+                "{} production source {} escapes the workspace",
+                context.profile.as_str(),
+                source.display(),
             )
         })?;
     let path = relative
         .to_str()
-        .ok_or_else(|| format!("non-UTF-8 selected source path {}", relative.display()))?
+        .ok_or_else(|| {
+            format!(
+                "non-UTF-8 {} source path {}",
+                context.profile.as_str(),
+                relative.display(),
+            )
+        })?
         .replace('\\', "/");
-    if !seen.insert((canonical_source.clone(), module_prefix.clone())) {
+    if !discovered
+        .seen
+        .insert((canonical_source.clone(), module_prefix.clone()))
+    {
         return Ok(());
     }
 
     let text =
         fs::read_to_string(&canonical_source).map_err(|error| format!("read {path}: {error}"))?;
     let file = syn::parse_file(&text).map_err(|error| format!("parse {path}: {error}"))?;
+    let mut root_bindings = term_bindings(
+        &file.items,
+        context.crate_name == "dreamvm_term",
+        context.profile,
+    );
+    if inherit_bindings_lexically
+        || file
+            .items
+            .iter()
+            .any(|item| is_super_glob_use(item, context.profile))
+    {
+        root_bindings.extend(inherited_bindings);
+    }
     discover_child_modules(
         context,
         &canonical_source,
         module_dir,
         &module_prefix,
         &file.items,
-        seen,
-        units,
+        &root_bindings,
+        discovered,
     )?;
-    units.push(SourceUnit {
+    discovered.units.push(SourceUnit {
         path,
         crate_name: context.crate_name.to_owned(),
         module_prefix,
+        root_bindings,
         file,
     });
     Ok(())
@@ -346,11 +549,11 @@ fn discover_child_modules(
     module_dir: &Path,
     module_prefix: &[String],
     items: &[syn::Item],
-    seen: &mut BTreeSet<(PathBuf, Vec<String>)>,
-    units: &mut Vec<SourceUnit>,
+    parent_bindings: &TermBindings,
+    discovered: &mut DiscoveredSources,
 ) -> Result<(), String> {
     for item in items {
-        if !selected_attrs(item_attrs(item)) {
+        if !profile_attrs(item_attrs(item), context.profile) {
             continue;
         }
         match item {
@@ -358,14 +561,21 @@ fn discover_child_modules(
                 let mut child_prefix = module_prefix.to_vec();
                 child_prefix.push(module.ident.to_string());
                 if let Some((_, items)) = &module.content {
+                    let mut inline_bindings = term_bindings(items, false, context.profile);
+                    if items
+                        .iter()
+                        .any(|item| is_super_glob_use(item, context.profile))
+                    {
+                        inline_bindings.extend(parent_bindings.clone());
+                    }
                     discover_child_modules(
                         context,
                         source,
                         &module_dir.join(module.ident.to_string()),
                         &child_prefix,
                         items,
-                        seen,
-                        units,
+                        &inline_bindings,
+                        discovered,
                     )?;
                     continue;
                 }
@@ -385,7 +595,12 @@ fn discover_child_modules(
                     }
                 });
                 let candidates = if let Some(explicit) = explicit {
-                    vec![module_dir.join(explicit)]
+                    vec![
+                        source
+                            .parent()
+                            .expect("module source has parent")
+                            .join(explicit),
+                    ]
                 } else {
                     let name = module.ident.to_string();
                     vec![
@@ -395,7 +610,8 @@ fn discover_child_modules(
                 };
                 let Some(child) = candidates.into_iter().find(|path| path.is_file()) else {
                     return Err(format!(
-                        "selected module {} in {} has no source file",
+                        "{} profile module {} in {} has no source file",
+                        context.profile.as_str(),
                         module.ident,
                         source.display()
                     ));
@@ -410,8 +626,9 @@ fn discover_child_modules(
                     &child,
                     &child_module_dir,
                     child_prefix,
-                    seen,
-                    units,
+                    parent_bindings.clone(),
+                    false,
+                    discovered,
                 )?;
             }
             syn::Item::Macro(item_macro) if item_macro.mac.path.is_ident("include") => {
@@ -428,8 +645,9 @@ fn discover_child_modules(
                         &included,
                         module_dir,
                         module_prefix.to_vec(),
-                        seen,
-                        units,
+                        parent_bindings.clone(),
+                        true,
+                        discovered,
                     )?;
                 }
             }
@@ -452,7 +670,7 @@ impl TermBindings {
     }
 }
 
-fn term_bindings(items: &[syn::Item], crate_owns_term: bool) -> TermBindings {
+fn term_bindings(items: &[syn::Item], crate_owns_term: bool, profile: Profile) -> TermBindings {
     let mut bindings = TermBindings::default();
     if crate_owns_term {
         bindings.terms.insert("Term".to_owned());
@@ -461,7 +679,7 @@ fn term_bindings(items: &[syn::Item], crate_owns_term: bool) -> TermBindings {
         let syn::Item::Use(item_use) = item else {
             continue;
         };
-        if selected_attrs(&item_use.attrs) {
+        if profile_attrs(&item_use.attrs, profile) {
             collect_term_use(&item_use.tree, &mut Vec::new(), &mut bindings);
         }
     }
@@ -507,11 +725,11 @@ fn collect_term_use(tree: &syn::UseTree, prefix: &mut Vec<String>, bindings: &mu
     }
 }
 
-fn is_super_glob_use(item: &syn::Item) -> bool {
+fn is_super_glob_use(item: &syn::Item, profile: Profile) -> bool {
     matches!(
         item,
         syn::Item::Use(item_use)
-            if selected_attrs(&item_use.attrs)
+            if profile_attrs(&item_use.attrs, profile)
                 && matches!(
                     &item_use.tree,
                     syn::UseTree::Path(path)
@@ -522,6 +740,7 @@ fn is_super_glob_use(item: &syn::Item) -> bool {
 }
 
 struct CensusVisitor {
+    profile: Profile,
     path: String,
     crate_name: String,
     owners: Vec<String>,
@@ -534,13 +753,14 @@ struct CensusVisitor {
 
 impl CensusVisitor {
     fn new(
+        profile: Profile,
         path: String,
         crate_name: String,
         module_prefix: Vec<String>,
-        items: &[syn::Item],
+        root_bindings: TermBindings,
     ) -> Self {
-        let root_bindings = term_bindings(items, crate_name == "dreamvm_term");
         Self {
+            profile,
             path,
             crate_name,
             owners: module_prefix,
@@ -571,6 +791,7 @@ impl CensusVisitor {
         *ordinal += 1;
         self.findings.push(Finding {
             locus: Locus {
+                profile: self.profile,
                 category,
                 path: self.path.clone(),
                 owner,
@@ -651,13 +872,13 @@ impl<'ast> Visit<'ast> for CensusVisitor {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let bindings = term_bindings(&items, false);
+        let bindings = term_bindings(&items, false, self.profile);
         self.with_term_bindings(bindings, |visitor| visit::visit_block(visitor, block));
     }
 
     fn visit_item(&mut self, item: &'ast syn::Item) {
         let attrs = item_attrs(item);
-        if !selected_attrs(attrs) {
+        if !profile_attrs(attrs, self.profile) {
             return;
         }
         let owner = item_owner(item);
@@ -669,8 +890,11 @@ impl<'ast> Visit<'ast> for CensusVisitor {
             visit::visit_item_mod(self, module);
             return;
         };
-        let mut bindings = term_bindings(items, false);
-        if items.iter().any(is_super_glob_use) {
+        let mut bindings = term_bindings(items, false, self.profile);
+        if items
+            .iter()
+            .any(|item| is_super_glob_use(item, self.profile))
+        {
             bindings.extend(self.term_bindings.last().cloned().unwrap_or_default());
         }
         self.with_term_bindings(bindings, |visitor| {
@@ -679,7 +903,7 @@ impl<'ast> Visit<'ast> for CensusVisitor {
     }
 
     fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
-        if !selected_attrs(impl_item_attrs(item)) {
+        if !profile_attrs(impl_item_attrs(item), self.profile) {
             return;
         }
         let owner = impl_item_owner(item);
@@ -687,7 +911,7 @@ impl<'ast> Visit<'ast> for CensusVisitor {
     }
 
     fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
-        if !selected_attrs(trait_item_attrs(item)) {
+        if !profile_attrs(trait_item_attrs(item), self.profile) {
             return;
         }
         let owner = trait_item_owner(item);
@@ -695,14 +919,14 @@ impl<'ast> Visit<'ast> for CensusVisitor {
     }
 
     fn visit_foreign_item(&mut self, item: &'ast syn::ForeignItem) {
-        if !selected_attrs(foreign_item_attrs(item)) {
+        if !profile_attrs(foreign_item_attrs(item), self.profile) {
             return;
         }
         visit::visit_foreign_item(self, item);
     }
 
     fn visit_field(&mut self, field: &'ast syn::Field) {
-        if !selected_attrs(&field.attrs) {
+        if !profile_attrs(&field.attrs, self.profile) {
             return;
         }
         if field
@@ -721,7 +945,7 @@ impl<'ast> Visit<'ast> for CensusVisitor {
     }
 
     fn visit_variant(&mut self, variant: &'ast syn::Variant) {
-        if selected_attrs(&variant.attrs) {
+        if profile_attrs(&variant.attrs, self.profile) {
             self.with_member(format!("variant:{}", variant.ident), |visitor| {
                 visit::visit_variant(visitor, variant);
             });
@@ -729,7 +953,7 @@ impl<'ast> Visit<'ast> for CensusVisitor {
     }
 
     fn visit_arm(&mut self, arm: &'ast syn::Arm) {
-        if selected_attrs(&arm.attrs) {
+        if profile_attrs(&arm.attrs, self.profile) {
             visit::visit_arm(self, arm);
         }
     }
@@ -870,7 +1094,7 @@ fn foreign_item_attrs(item: &syn::ForeignItem) -> &[syn::Attribute] {
     }
 }
 
-fn selected_attrs(attrs: &[syn::Attribute]) -> bool {
+fn profile_attrs(attrs: &[syn::Attribute], profile: Profile) -> bool {
     for attr in attrs {
         if attr.path().is_ident("cfg") {
             let syn::Meta::List(list) = &attr.meta else {
@@ -879,7 +1103,7 @@ fn selected_attrs(attrs: &[syn::Attribute]) -> bool {
             let Ok(predicate) = syn::parse2::<syn::Meta>(list.tokens.clone()) else {
                 return false;
             };
-            if !cfg_may_be_selected(&predicate) {
+            if !cfg_may_be_live(&predicate, profile) {
                 return false;
             }
         } else if attr.path().is_ident("cfg_attr") {
@@ -895,10 +1119,10 @@ fn selected_attrs(attrs: &[syn::Attribute]) -> bool {
             let Some(condition) = arguments.next() else {
                 continue;
             };
-            if cfg_is_selected(&condition)
+            if cfg_is_true(&condition, profile)
                 && arguments.any(|nested| {
                     nested.path().is_ident("cfg")
-                        && matches!(nested, syn::Meta::List(ref list) if syn::parse2::<syn::Meta>(list.tokens.clone()).is_ok_and(|predicate| !cfg_may_be_selected(&predicate)))
+                        && matches!(nested, syn::Meta::List(ref list) if syn::parse2::<syn::Meta>(list.tokens.clone()).is_ok_and(|predicate| !cfg_may_be_live(&predicate, profile)))
                 })
             {
                 return false;
@@ -915,21 +1139,21 @@ enum CfgTruth {
     True,
 }
 
-fn cfg_may_be_selected(meta: &syn::Meta) -> bool {
-    cfg_truth(meta) != CfgTruth::False
+fn cfg_may_be_live(meta: &syn::Meta, profile: Profile) -> bool {
+    cfg_truth(meta, profile) != CfgTruth::False
 }
 
-fn cfg_is_selected(meta: &syn::Meta) -> bool {
-    cfg_truth(meta) == CfgTruth::True
+fn cfg_is_true(meta: &syn::Meta, profile: Profile) -> bool {
+    cfg_truth(meta, profile) == CfgTruth::True
 }
 
-fn cfg_truth(meta: &syn::Meta) -> CfgTruth {
+fn cfg_truth(meta: &syn::Meta, profile: Profile) -> CfgTruth {
     match meta {
         syn::Meta::Path(path) => match path.get_ident().map(ToString::to_string).as_deref() {
-            Some("unix") if cfg!(unix) => CfgTruth::True,
-            Some("unix") => CfgTruth::False,
-            Some("windows") if cfg!(windows) => CfgTruth::True,
-            Some("windows") => CfgTruth::False,
+            // Both target families are supported. Keep either branch in each
+            // profile manifest instead of making the developer host part of
+            // durable census identity.
+            Some("unix" | "windows") => CfgTruth::Unknown,
             Some("test" | "loom" | "acceptance" | "acceptance_strict_perf" | "docsrs") => {
                 CfgTruth::False
             }
@@ -937,21 +1161,28 @@ fn cfg_truth(meta: &syn::Meta) -> CfgTruth {
             None => CfgTruth::False,
         },
         syn::Meta::NameValue(name_value) if name_value.path.is_ident("feature") => {
-            if matches!(&name_value.value, syn::Expr::Lit(expr) if matches!(&expr.lit, syn::Lit::Str(value) if value.value() == SELECTED_FEATURE))
-            {
-                CfgTruth::True
-            } else {
-                CfgTruth::False
+            match &name_value.value {
+                syn::Expr::Lit(expr) => match &expr.lit {
+                    syn::Lit::Str(value) => profile.feature_truth(&value.value()),
+                    _ => CfgTruth::False,
+                },
+                _ => CfgTruth::False,
             }
         }
-        syn::Meta::NameValue(name_value) => selected_target_value(name_value),
+        syn::Meta::NameValue(name_value) => supported_target_union_value(name_value),
         syn::Meta::List(list) if list.path.is_ident("all") => {
             let Some(items) = parse_cfg_list(list) else {
                 return CfgTruth::False;
             };
-            if items.iter().any(|item| cfg_truth(item) == CfgTruth::False) {
+            if items
+                .iter()
+                .any(|item| cfg_truth(item, profile) == CfgTruth::False)
+            {
                 CfgTruth::False
-            } else if items.iter().all(|item| cfg_truth(item) == CfgTruth::True) {
+            } else if items
+                .iter()
+                .all(|item| cfg_truth(item, profile) == CfgTruth::True)
+            {
                 CfgTruth::True
             } else {
                 CfgTruth::Unknown
@@ -961,9 +1192,15 @@ fn cfg_truth(meta: &syn::Meta) -> CfgTruth {
             let Some(items) = parse_cfg_list(list) else {
                 return CfgTruth::False;
             };
-            if items.iter().any(|item| cfg_truth(item) == CfgTruth::True) {
+            if items
+                .iter()
+                .any(|item| cfg_truth(item, profile) == CfgTruth::True)
+            {
                 CfgTruth::True
-            } else if items.iter().all(|item| cfg_truth(item) == CfgTruth::False) {
+            } else if items
+                .iter()
+                .all(|item| cfg_truth(item, profile) == CfgTruth::False)
+            {
                 CfgTruth::False
             } else {
                 CfgTruth::Unknown
@@ -976,7 +1213,7 @@ fn cfg_truth(meta: &syn::Meta) -> CfgTruth {
             if items.len() != 1 {
                 CfgTruth::False
             } else {
-                match cfg_truth(&items[0]) {
+                match cfg_truth(&items[0], profile) {
                     CfgTruth::False => CfgTruth::True,
                     CfgTruth::Unknown => CfgTruth::Unknown,
                     CfgTruth::True => CfgTruth::False,
@@ -993,30 +1230,82 @@ fn parse_cfg_list(list: &syn::MetaList) -> Option<Vec<syn::Meta>> {
         .map(|items| items.into_iter().collect())
 }
 
-fn selected_target_value(name_value: &syn::MetaNameValue) -> CfgTruth {
+fn supported_target_union_value(name_value: &syn::MetaNameValue) -> CfgTruth {
     let syn::Expr::Lit(expr) = &name_value.value else {
         return CfgTruth::False;
     };
-    let syn::Lit::Str(value) = &expr.lit else {
+    let syn::Lit::Str(_) = &expr.lit else {
         return CfgTruth::False;
     };
-    let value = value.value();
-    let matches = if name_value.path.is_ident("target_os") {
-        value == std::env::consts::OS
-    } else if name_value.path.is_ident("target_arch") {
-        value == std::env::consts::ARCH
-    } else if name_value.path.is_ident("target_family") {
-        (value == "unix" && cfg!(unix)) || (value == "windows" && cfg!(windows))
-    } else if name_value.path.is_ident("target_pointer_width") {
-        value == usize::BITS.to_string()
-    } else {
-        return CfgTruth::Unknown;
-    };
-    if matches {
-        CfgTruth::True
-    } else {
-        CfgTruth::False
+    // Named target predicates and unrecognized name/value cfgs are retained as
+    // a conservative supported-target union. The manifest records structural
+    // debt, not one developer machine's target selection.
+    CfgTruth::Unknown
+}
+
+fn verify_compiler_probe_wiring(root: &Path) -> Result<(), String> {
+    let matrix_path = root.join("scripts/check-term-heap-kernel-matrix.sh");
+    let matrix = fs::read_to_string(&matrix_path)
+        .map_err(|error| format!("read {}: {error}", matrix_path.display()))?;
+    let justfile = fs::read_to_string(root.join("justfile"))
+        .map_err(|error| format!("read justfile: {error}"))?;
+    verify_compiler_probe_sources(&matrix, &justfile)
+}
+
+fn verify_compiler_probe_sources(matrix: &str, justfile: &str) -> Result<(), String> {
+    let commands = shell_logical_commands(matrix);
+    for required in [
+        "cargo check -p dreamvm-cli",
+        "cargo check -p dreamvm-cli --no-default-features --features term-heap-kernel-migration",
+        "cargo check -p dreamvm-cli --no-default-features --features term-heap-kernel-migration,unsafe-jit",
+        "cargo check -p dreamvm-jit-cranelift --no-default-features --features term-heap-kernel-migration,unsafe-jit",
+    ] {
+        if !commands.iter().any(|command| {
+            command == required
+                || command
+                    .strip_suffix(required)
+                    .is_some_and(|prefix| prefix.ends_with(' '))
+        }) {
+            return Err(format!(
+                "scripts/check-term-heap-kernel-matrix.sh no longer carries the generated-consumer probe {required:?}"
+            ));
+        }
     }
+    if !justfile
+        .lines()
+        .any(|line| line.trim() == "bash scripts/check-term-heap-kernel-matrix.sh")
+    {
+        return Err(
+            "justfile no longer exposes the separate generated-consumer compilation matrix"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn shell_logical_commands(source: &str) -> Vec<String> {
+    let mut commands = Vec::new();
+    let mut current = String::new();
+    for line in source.lines() {
+        let line = line.trim();
+        if line.is_empty() || (current.is_empty() && line.starts_with('#')) {
+            continue;
+        }
+        let continues = line.ends_with('\\');
+        let fragment = line.strip_suffix('\\').unwrap_or(line).trim_end();
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(fragment);
+        if !continues {
+            commands.push(current.split_whitespace().collect::<Vec<_>>().join(" "));
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        commands.push(current.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    commands
 }
 
 fn parse_exceptions(root: &Path) -> Result<Vec<Exception>, String> {
@@ -1043,10 +1332,10 @@ fn parse_exceptions_source(source: &str) -> Result<Vec<Exception>, String> {
     if table
         .get("schema_version")
         .and_then(toml::Value::as_integer)
-        != Some(1)
+        != Some(2)
     {
         return Err(format!(
-            "{EXCEPTIONS_PATH} schema_version must be integer 1"
+            "{EXCEPTIONS_PATH} schema_version must be integer 2"
         ));
     }
     let rows = table
@@ -1067,6 +1356,7 @@ fn parse_exceptions_source(source: &str) -> Result<Vec<Exception>, String> {
             .as_table()
             .ok_or_else(|| format!("{EXCEPTIONS_PATH} exception {ordinal} must be a table"))?;
         let allowed = BTreeSet::from([
+            "profile",
             "category",
             "path",
             "owner",
@@ -1090,12 +1380,17 @@ fn parse_exceptions_source(source: &str) -> Result<Vec<Exception>, String> {
                     format!("{EXCEPTIONS_PATH} exception {ordinal} needs nonempty {field}")
                 })
         };
+        let profile_name = string("profile")?;
+        let profile = Profile::parse(&profile_name).ok_or_else(|| {
+            format!("{EXCEPTIONS_PATH} exception {ordinal} has unknown profile {profile_name:?}")
+        })?;
         let category_name = string("category")?;
         let category = Category::parse(&category_name).ok_or_else(|| {
             format!("{EXCEPTIONS_PATH} exception {ordinal} has unknown category {category_name:?}")
         })?;
         let exception = Exception {
             locus: Locus {
+                profile,
                 category,
                 path: string("path")?,
                 owner: string("owner")?,
@@ -1114,7 +1409,8 @@ fn parse_exceptions_source(source: &str) -> Result<Vec<Exception>, String> {
         }
         if !loci.insert(exception.locus.clone()) {
             return Err(format!(
-                "{EXCEPTIONS_PATH} repeats {}:{}:{} [{}]",
+                "{EXCEPTIONS_PATH} repeats {}:{}:{}:{} [{}]",
+                exception.locus.profile.as_str(),
                 exception.locus.path,
                 exception.locus.owner,
                 exception.locus.ast_path,
@@ -1138,7 +1434,8 @@ fn apply_exceptions(
     for exception in exceptions {
         let Some(finding) = by_locus.get(&exception.locus) else {
             return Err(format!(
-                "stale Slice 5b exception {}:{}:{} [{}] matches no selected finding",
+                "stale Slice 5b exception {}:{}:{}:{} [{}] matches no profile finding",
+                exception.locus.profile.as_str(),
                 exception.locus.path,
                 exception.locus.owner,
                 exception.locus.ast_path,
@@ -1147,7 +1444,8 @@ fn apply_exceptions(
         };
         if finding.construct != exception.construct {
             return Err(format!(
-                "stale Slice 5b exception {}:{}:{} [{}] expected construct {:?}, found {:?}",
+                "stale Slice 5b exception {}:{}:{}:{} [{}] expected construct {:?}, found {:?}",
+                exception.locus.profile.as_str(),
                 exception.locus.path,
                 exception.locus.owner,
                 exception.locus.ast_path,
@@ -1168,13 +1466,24 @@ fn apply_exceptions(
         .collect())
 }
 
-fn render_census(findings: &[Finding], exceptions: &[Exception]) -> String {
+fn render_census(profile: Profile, findings: &[Finding], exceptions: &[Exception]) -> String {
     let mut output = String::from(
         "# Generated by `cargo xtask check-slice-5b-census --write`.\n\
-         # Do not edit. This is selected source debt, not proof of cutover readiness.\n\
-         schema_version = 1\n\
-         feature = \"term-heap-kernel-migration\"\n\n",
+         # Do not edit. This is profile source debt, not proof of cutover readiness.\n\
+         schema_version = 2\n",
     );
+    push_toml_string(&mut output, "profile", profile.as_str());
+    push_toml_string(&mut output, "crate_scope", profile.crate_scope());
+    push_toml_string(&mut output, "target_scope", "supported-target-union");
+    output.push_str("enabled_authority_features = [");
+    push_toml_string_array(&mut output, profile.enabled_authority_features());
+    output.push_str("]\n");
+    output.push_str("disabled_authority_features = [");
+    push_toml_string_array(&mut output, profile.disabled_authority_features());
+    output.push_str("]\n");
+    output.push_str("excluded_nonproduction_features = [");
+    push_toml_string_array(&mut output, EVIDENCE_ONLY_FEATURES);
+    output.push_str("]\n\n");
     let counts = findings
         .iter()
         .fold(BTreeMap::new(), |mut counts, finding| {
@@ -1198,6 +1507,7 @@ fn render_census(findings: &[Finding], exceptions: &[Exception]) -> String {
     }
     for finding in findings {
         output.push_str("[[debt]]\n");
+        push_toml_string(&mut output, "profile", finding.locus.profile.as_str());
         push_toml_string(&mut output, "category", finding.locus.category.as_str());
         push_toml_string(&mut output, "path", &finding.locus.path);
         push_toml_string(&mut output, "owner", &finding.locus.owner);
@@ -1207,6 +1517,7 @@ fn render_census(findings: &[Finding], exceptions: &[Exception]) -> String {
     }
     for exception in exceptions {
         output.push_str("[[structural_exception]]\n");
+        push_toml_string(&mut output, "profile", exception.locus.profile.as_str());
         push_toml_string(&mut output, "category", exception.locus.category.as_str());
         push_toml_string(&mut output, "path", &exception.locus.path);
         push_toml_string(&mut output, "owner", &exception.locus.owner);
@@ -1219,6 +1530,15 @@ fn render_census(findings: &[Finding], exceptions: &[Exception]) -> String {
         output.pop();
     }
     output
+}
+
+fn push_toml_string_array(output: &mut String, values: &[&str]) {
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            output.push_str(", ");
+        }
+        output.push_str(&toml::Value::String((*value).to_owned()).to_string());
+    }
 }
 
 fn push_toml_string(output: &mut String, key: &str, value: &str) {
@@ -1241,14 +1561,16 @@ fn workspace_root() -> Result<PathBuf, String> {
 mod tests {
     use super::*;
 
-    fn findings(source: &str) -> Vec<Finding> {
+    fn findings(profile: Profile, source: &str) -> Vec<Finding> {
         let source = format!("use dreamvm_term::Term;\n{source}");
         let file = syn::parse_file(&source).expect("fixture parses");
+        let root_bindings = term_bindings(&file.items, false, profile);
         let mut visitor = CensusVisitor::new(
+            profile,
             "crates/dreamvm-fixture/src/lib.rs".to_owned(),
             "dreamvm_fixture".to_owned(),
             vec!["dreamvm_fixture".to_owned()],
-            &file.items,
+            root_bindings,
         );
         visitor.visit_file(&file);
         visitor
@@ -1260,6 +1582,7 @@ mod tests {
     #[test]
     fn selected_cfg_keeps_selected_and_common_but_excludes_default_and_tests() {
         let found = findings(
+            Profile::SelectedBeam,
             r#"
             struct Common { value: Term }
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -1268,6 +1591,8 @@ mod tests {
             struct DefaultOnly { value: Term }
             #[cfg(test)]
             struct TestOnly { value: Term }
+            #[cfg(feature = "test-observability")]
+            struct ObservabilityOnly { value: Term }
             #[cfg(all(feature = "term-heap-kernel-migration", not(test)))]
             struct SelectedProduction { value: Term }
             "#,
@@ -1287,15 +1612,57 @@ mod tests {
 
     #[test]
     fn exact_ast_occurrences_keep_repeated_equal_constructs_distinct() {
-        let found = findings("struct Holder { first: Term, second: Term }\n");
+        let found = findings(
+            Profile::SelectedBeam,
+            "struct Holder { first: Term, second: Term }\n",
+        );
         assert_eq!(found.len(), 2);
         assert_ne!(found[0].locus, found[1].locus);
         assert_ne!(found[0].locus.ast_path, found[1].locus.ast_path);
     }
 
     #[test]
+    fn default_profile_detects_default_only_heap_and_root_authorities() {
+        let source = r#"
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            struct HeapRegions { value: Term }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            struct LegacyRootsetAdapter { value: Term }
+        "#;
+        let default = findings(Profile::DefaultLive, source);
+        assert!(default.iter().any(|finding| {
+            finding.locus.category == Category::LegacyHeap
+                && finding.construct == "struct HeapRegions"
+        }));
+        assert!(default.iter().any(|finding| {
+            finding.locus.category == Category::LegacyRootset
+                && finding.construct == "struct LegacyRootsetAdapter"
+        }));
+
+        let selected = findings(Profile::SelectedBeam, source);
+        assert!(selected.is_empty());
+    }
+
+    #[test]
+    fn native_profile_detects_unsafe_jit_legacy_product_paths() {
+        let source = r#"
+            #[cfg(feature = "unsafe-jit")]
+            fn execute() {
+                let product = NativeExecutionProduct::LegacyOwningAbi12;
+                drop(product);
+            }
+        "#;
+        let native = findings(Profile::LegacyNativeExecution, source);
+        assert!(native.iter().any(|finding| {
+            finding.locus.category == Category::LegacyNativeProduct
+                && finding.construct.contains("LegacyOwningAbi12")
+        }));
+        assert!(findings(Profile::SelectedBeam, source).is_empty());
+    }
+
+    #[test]
     fn structural_exception_must_match_exact_locus_and_construct() {
-        let found = findings("struct Holder { value: Term }\n");
+        let found = findings(Profile::SelectedBeam, "struct Holder { value: Term }\n");
         let exact = Exception {
             locus: found[0].locus.clone(),
             construct: found[0].construct.clone(),
@@ -1312,7 +1679,7 @@ mod tests {
         assert!(
             apply_exceptions(&found, &[stale])
                 .expect_err("stale exception must fail")
-                .contains("matches no selected finding")
+                .contains("matches no profile finding")
         );
     }
 
@@ -1330,63 +1697,159 @@ mod tests {
     }
 
     #[test]
-    fn module_walk_follows_only_selected_reachable_source_files() {
+    fn selected_module_walk_reaches_out_of_line_beam_module_and_inherits_term_alias() {
         let root = tempfile::tempdir().expect("workspace fixture");
         let src = root.path().join("crates/dreamvm-fixture/src");
         fs::create_dir_all(&src).expect("fixture source directory");
         fs::write(
             src.join("lib.rs"),
             r#"
+                use dreamvm_term::Term as ProcessWord;
                 mod common;
-                #[cfg(feature = "term-heap-kernel-migration")]
-                mod selected;
+                #[cfg(all(
+                    feature = "term-heap-kernel-migration",
+                    feature = "beam"
+                ))]
+                mod selected_beam;
+                #[cfg(feature = "second-production-feature")]
+                #[path = "alternate_backend.rs"]
+                mod alternate_backend;
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 mod default_only;
             "#,
         )
         .expect("fixture root");
         fs::write(src.join("common.rs"), "struct Common { value: Term }\n").expect("common module");
-        fs::write(src.join("selected.rs"), "struct Selected { value: Term }\n")
-            .expect("selected module");
+        fs::write(
+            src.join("selected_beam.rs"),
+            "use super::*;\nstruct SelectedBeam { value: ProcessWord }\n",
+        )
+        .expect("selected beam module");
         fs::write(
             src.join("default_only.rs"),
             "struct DefaultOnly { value: Term }\n",
         )
         .expect("default module");
+        fs::write(
+            src.join("alternate_backend.rs"),
+            "use super::*;\nstruct AlternateBackend { value: ProcessWord }\n",
+        )
+        .expect("alternate backend module");
 
-        let mut units = Vec::new();
+        let mut discovered = DiscoveredSources::default();
         let context = DiscoveryContext {
             root: root.path(),
             crate_name: "dreamvm_fixture",
+            profile: Profile::SelectedBeam,
         };
         discover_source_unit(
             &context,
             &src.join("lib.rs"),
             &src,
             vec!["dreamvm_fixture".to_owned()],
-            &mut BTreeSet::new(),
-            &mut units,
+            TermBindings::default(),
+            false,
+            &mut discovered,
         )
         .expect("discover selected fixture modules");
+        let units = discovered.units;
         let paths = units
-            .into_iter()
-            .map(|unit| unit.path)
+            .iter()
+            .map(|unit| unit.path.clone())
             .collect::<BTreeSet<_>>();
         assert_eq!(
             paths,
             BTreeSet::from([
+                "crates/dreamvm-fixture/src/alternate_backend.rs".to_owned(),
                 "crates/dreamvm-fixture/src/common.rs".to_owned(),
                 "crates/dreamvm-fixture/src/lib.rs".to_owned(),
-                "crates/dreamvm-fixture/src/selected.rs".to_owned(),
+                "crates/dreamvm-fixture/src/selected_beam.rs".to_owned(),
             ])
+        );
+        let selected = units
+            .iter()
+            .find(|unit| unit.path.ends_with("selected_beam.rs"))
+            .expect("selected beam source is present");
+        let mut visitor = CensusVisitor::new(
+            Profile::SelectedBeam,
+            selected.path.clone(),
+            selected.crate_name.clone(),
+            selected.module_prefix.clone(),
+            selected.root_bindings.clone(),
+        );
+        visitor.visit_file(&selected.file);
+        assert!(visitor.findings.iter().any(|finding| {
+            finding.locus.category == Category::OwningTerm && finding.construct == "ProcessWord"
+        }));
+    }
+
+    #[test]
+    fn supported_target_branches_form_a_conservative_union() {
+        let found = findings(
+            Profile::DefaultLive,
+            r#"
+                #[cfg(unix)]
+                struct UnixOwner { value: Term }
+                #[cfg(windows)]
+                struct WindowsOwner { value: Term }
+                #[cfg(target_os = "linux")]
+                struct LinuxOwner { value: Term }
+            "#,
+        );
+        let owners = found
+            .iter()
+            .map(|finding| finding.locus.owner.as_str())
+            .collect::<BTreeSet<_>>();
+        assert!(owners.iter().any(|owner| owner.contains("UnixOwner")));
+        assert!(owners.iter().any(|owner| owner.contains("WindowsOwner")));
+        assert!(owners.iter().any(|owner| owner.contains("LinuxOwner")));
+    }
+
+    #[test]
+    fn generated_consumer_probe_wiring_is_fail_closed() {
+        let matrix = r#"
+            cargo check -p dreamvm-cli
+            cargo check -p dreamvm-cli --no-default-features \
+                --features term-heap-kernel-migration
+            cargo check -p dreamvm-cli --no-default-features \
+                --features term-heap-kernel-migration,unsafe-jit
+            cargo check -p dreamvm-jit-cranelift --no-default-features \
+                --features term-heap-kernel-migration,unsafe-jit
+        "#;
+        let justfile = "bash scripts/check-term-heap-kernel-matrix.sh";
+        verify_compiler_probe_sources(matrix, justfile).expect("complete probe wiring");
+        assert!(
+            verify_compiler_probe_sources(
+                &matrix.replace(
+                    "cargo check -p dreamvm-jit-cranelift",
+                    "cargo check -p dreamvm-jit-cranelift-renamed",
+                ),
+                justfile,
+            )
+            .expect_err("missing generated-native probe")
+            .contains("generated-consumer probe")
+        );
+        assert!(
+            verify_compiler_probe_sources(matrix, "")
+                .expect_err("missing matrix exposure")
+                .contains("no longer exposes")
+        );
+        assert!(
+            verify_compiler_probe_sources(
+                &matrix.replacen("cargo check -p dreamvm-cli\n", "", 1),
+                justfile,
+            )
+            .expect_err("selected command must not impersonate the default probe")
+            .contains("\"cargo check -p dreamvm-cli\"")
         );
     }
 
     #[test]
     fn exception_schema_rejects_broad_duplicate_and_incomplete_waivers() {
         let complete = r#"
-            schema_version = 1
+            schema_version = 2
             [[exception]]
+            profile = "selected-beam"
             category = "owning-term"
             path = "crates/dreamvm-fixture/src/lib.rs"
             owner = "dreamvm_fixture::struct PublicBoundary"
@@ -1414,7 +1877,7 @@ mod tests {
                 .expect_err("missing reason")
                 .contains("needs nonempty reason")
         );
-        let duplicate = format!("{complete}\n{}", complete.replace("schema_version = 1", ""));
+        let duplicate = format!("{complete}\n{}", complete.replace("schema_version = 2", ""));
         assert!(
             parse_exceptions_source(&duplicate)
                 .expect_err("duplicate exact locus")
@@ -1428,11 +1891,31 @@ mod tests {
         let justfile = include_str!("../../../justfile");
         assert!(main.contains("Some(\"check-slice-5b-census\")"));
         assert!(main.contains("\"xtask check-slice-5b-census\""));
-        assert!(
-            justfile.contains(
-                "sweep_step \"Slice 5b census\"       'cargo xtask check-slice-5b-census'"
-            )
-        );
+        assert!(justfile.contains(
+            "sweep_step \"Slice 5b profile censuses\" 'cargo xtask check-slice-5b-census'"
+        ));
         assert!(!justfile.contains("term-heap-kernel-matrix --check-slice-5b-census"));
+    }
+
+    #[test]
+    fn manifests_keep_configuration_profiles_separate() {
+        let source = "struct Holder { value: Term }\n";
+        let default = findings(Profile::DefaultLive, source);
+        let selected = findings(Profile::SelectedBeam, source);
+        let default_rendered = render_census(Profile::DefaultLive, &default, &[]);
+        let selected_rendered = render_census(Profile::SelectedBeam, &selected, &[]);
+        assert!(default_rendered.contains("profile = \"default-live\""));
+        assert!(selected_rendered.contains("profile = \"selected-beam\""));
+        assert!(!default_rendered.contains("profile = \"selected-beam\""));
+        assert!(
+            default
+                .iter()
+                .all(|finding| { finding.locus.profile == Profile::DefaultLive })
+        );
+        assert!(
+            selected
+                .iter()
+                .all(|finding| { finding.locus.profile == Profile::SelectedBeam })
+        );
     }
 }
