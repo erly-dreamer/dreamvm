@@ -130,6 +130,7 @@ impl Drop for ProcessCapacityReleaseWakeGuard {
 #[cfg(feature = "term-heap-kernel-migration")]
 enum PendingResidentMaterializationAttempt {
     Installed,
+    BeamYield,
     RustlerNifComplete,
     NativeFiber(crate::task::PendingNativeFiberSendSuccess),
     FiberEval(crate::task::PreparedResidentFiberEval),
@@ -550,7 +551,9 @@ struct BeamSlotDriver<'slot> {
     io: &'slot mut crate::io::SchedulerIo,
     code_service: &'slot dreamvm_interp::CodeServiceHandle,
     id: crate::SchedulerId,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     wakeups_scratch: &'slot mut Vec<dreamvm_interp::Wake>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     signal_wakeups_scratch: &'slot mut Vec<DreamPid>,
     deleted_modules_scratch: &'slot mut Vec<AtomIndex>,
     sched_profile_active: &'slot mut bool,
@@ -794,7 +797,7 @@ enum PendingActiveBeamOutcome {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PendingActiveBeamCompletion {
-    fn new(pid: DreamPid, result: OwnedTerm, post_effect: PostBeamSlotEffect) -> Self {
+    pub(crate) fn new(pid: DreamPid, result: OwnedTerm, post_effect: PostBeamSlotEffect) -> Self {
         Self {
             pid,
             outcome: PendingActiveBeamOutcome::Returned(result),
@@ -827,6 +830,46 @@ impl PendingActiveBeamCompletion {
 }
 
 impl BeamSlotDriver<'_> {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn take_default_message_wakes(&mut self) -> Vec<dreamvm_interp::Wake> {
+        std::mem::take(self.wakeups_scratch)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn take_default_message_wakes(&mut self) -> Vec<dreamvm_interp::Wake> {
+        Vec::new()
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn restore_default_message_wakes(&mut self, wakes: Vec<dreamvm_interp::Wake>) {
+        *self.wakeups_scratch = wakes;
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn restore_default_message_wakes(&mut self, wakes: Vec<dreamvm_interp::Wake>) {
+        assert!(wakes.is_empty(), "selected resident callbacks publish no raw message wake");
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn take_default_signal_wakes(&mut self) -> Vec<DreamPid> {
+        std::mem::take(self.signal_wakeups_scratch)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn take_default_signal_wakes(&mut self) -> Vec<DreamPid> {
+        Vec::new()
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn restore_default_signal_wakes(&mut self, wakes: Vec<DreamPid>) {
+        *self.signal_wakeups_scratch = wakes;
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn restore_default_signal_wakes(&mut self, wakes: Vec<DreamPid>) {
+        assert!(wakes.is_empty(), "selected resident callbacks publish no raw signal wake");
+    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     fn select_active_uncaught_exception(
         &mut self,
@@ -1057,6 +1100,7 @@ impl BeamSlotDriver<'_> {
         RunResult::Waiting(pid)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn drain_slot_local_message_wakeups(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
@@ -1115,6 +1159,7 @@ impl BeamSlotDriver<'_> {
         woken
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn drain_slot_local_signal_wakeups(
         &mut self,
         active: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
@@ -1773,7 +1818,9 @@ impl Scheduler {
             code_operations: _,
             id,
             logical_slot_clock: _,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             wakeups_scratch,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             signal_wakeups_scratch,
             deleted_modules_scratch,
             sched_profile_active,
@@ -1805,7 +1852,9 @@ impl Scheduler {
                 io,
                 code_service,
                 id: *id,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 wakeups_scratch,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 signal_wakeups_scratch,
                 deleted_modules_scratch,
                 sched_profile_active,
@@ -3322,6 +3371,10 @@ impl Scheduler {
                 slots_left: HALT_DRAIN_SLOT_BUDGET,
             });
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Some(pid) = self.kernel.pending_resident_action_front() {
+            return Some(RunResult::ResidentActionWait(pid));
+        }
         self.kernel.finish_quiescence_fences();
         if self.native_resource_domain.has_pending_finalizers() {
             return None;
@@ -3907,7 +3960,7 @@ impl Scheduler {
                                 active_kernel.with_resident_ops(
                                     &mut heap_scope,
                                     |residents| {
-                                        residents.queue_wakeup(erl_pid.clone());
+                                        let _ = residents.publish_pending_trap(&erl_pid);
                                     },
                                 );
                             } else {
@@ -4261,8 +4314,8 @@ impl Scheduler {
                                 Err(InterpError::Yielded {
                                     resume_ip: task.interp.ip,
                                 }),
-                                std::mem::take(slot.wakeups_scratch),
-                                std::mem::take(slot.signal_wakeups_scratch),
+                                slot.take_default_message_wakes(),
+                                slot.take_default_signal_wakes(),
                                 std::mem::take(slot.deleted_modules_scratch),
                                 resume_start.map(|start| start.elapsed()),
                             );
@@ -4275,8 +4328,8 @@ impl Scheduler {
                                 Err(InterpError::Yielded {
                                     resume_ip: task.interp.ip,
                                 }),
-                                std::mem::take(slot.wakeups_scratch),
-                                std::mem::take(slot.signal_wakeups_scratch),
+                                slot.take_default_message_wakes(),
+                                slot.take_default_signal_wakes(),
                                 std::mem::take(slot.deleted_modules_scratch),
                                 resume_start.map(|start| start.elapsed()),
                             );
@@ -4286,8 +4339,8 @@ impl Scheduler {
                                 Err(InterpError::SelectedSendFailed(
                                     dreamvm_interp::SelectedSendFailure::Publication,
                                 )),
-                                std::mem::take(slot.wakeups_scratch),
-                                std::mem::take(slot.signal_wakeups_scratch),
+                                slot.take_default_message_wakes(),
+                                slot.take_default_signal_wakes(),
                                 std::mem::take(slot.deleted_modules_scratch),
                                 resume_start.map(|start| start.elapsed()),
                             );
@@ -4738,6 +4791,9 @@ impl Scheduler {
                                     crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
                                 ) => PendingResidentMaterializationAttempt::Installed,
                                 crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                    crate::task::PendingResidentSendOutcome::BeamYield,
+                                ) => PendingResidentMaterializationAttempt::BeamYield,
+                                crate::process_kernel::RunningResidentSendSettlement::Installed(
                                     crate::task::PendingResidentSendOutcome::NativeFiber(outcome),
                                 ) => PendingResidentMaterializationAttempt::NativeFiber(outcome),
                                 crate::process_kernel::RunningResidentSendSettlement::Installed(
@@ -4975,6 +5031,17 @@ impl Scheduler {
                     }
                     match attempt {
                         PendingResidentMaterializationAttempt::Installed => continue,
+                        PendingResidentMaterializationAttempt::BeamYield => {
+                            break (
+                                Err(InterpError::Yielded {
+                                    resume_ip: task.interp.ip,
+                                }),
+                                slot.take_default_message_wakes(),
+                                slot.take_default_signal_wakes(),
+                                std::mem::take(slot.deleted_modules_scratch),
+                                resume_start.map(|_| operand_materialization_elapsed),
+                            );
+                        }
                         PendingResidentMaterializationAttempt::RustlerNifComplete => {
                             debug_assert!(active_kernel.process().pending_trap.is_some());
                             active_kernel.process_mut().status = ProcessStatus::TrapWaiting;
@@ -4995,8 +5062,8 @@ impl Scheduler {
                                 Err(InterpError::Yielded {
                                     resume_ip: task.interp.ip,
                                 }),
-                                std::mem::take(slot.wakeups_scratch),
-                                std::mem::take(slot.signal_wakeups_scratch),
+                                slot.take_default_message_wakes(),
+                                slot.take_default_signal_wakes(),
                                 std::mem::take(slot.deleted_modules_scratch),
                                 resume_start.map(|_| operand_materialization_elapsed),
                             );
@@ -5012,8 +5079,8 @@ impl Scheduler {
                                 Err(InterpError::Yielded {
                                     resume_ip: task.interp.ip,
                                 }),
-                                std::mem::take(slot.wakeups_scratch),
-                                std::mem::take(slot.signal_wakeups_scratch),
+                                slot.take_default_message_wakes(),
+                                slot.take_default_signal_wakes(),
                                 std::mem::take(slot.deleted_modules_scratch),
                                 resume_start.map(|_| operand_materialization_elapsed),
                             );
@@ -5065,8 +5132,8 @@ impl Scheduler {
                                 Err(InterpError::Yielded {
                                     resume_ip: task.interp.ip,
                                 }),
-                                std::mem::take(slot.wakeups_scratch),
-                                std::mem::take(slot.signal_wakeups_scratch),
+                                slot.take_default_message_wakes(),
+                                slot.take_default_signal_wakes(),
                                 std::mem::take(slot.deleted_modules_scratch),
                                 resume_start.map(|_| operand_materialization_elapsed),
                             );
@@ -5084,8 +5151,8 @@ impl Scheduler {
                                 Err(InterpError::Yielded {
                                     resume_ip: task.interp.ip,
                                 }),
-                                std::mem::take(slot.wakeups_scratch),
-                                std::mem::take(slot.signal_wakeups_scratch),
+                                slot.take_default_message_wakes(),
+                                slot.take_default_signal_wakes(),
                                 std::mem::take(slot.deleted_modules_scratch),
                                 resume_start.map(|_| operand_materialization_elapsed),
                             );
@@ -5183,8 +5250,8 @@ impl Scheduler {
                                 Err(InterpError::Yielded {
                                     resume_ip: task.interp.ip,
                                 }),
-                                std::mem::take(slot.wakeups_scratch),
-                                std::mem::take(slot.signal_wakeups_scratch),
+                                slot.take_default_message_wakes(),
+                                slot.take_default_signal_wakes(),
                                 std::mem::take(slot.deleted_modules_scratch),
                                 resume_start.map(|_| operand_materialization_elapsed),
                             );
@@ -5192,8 +5259,8 @@ impl Scheduler {
                         PendingResidentMaterializationAttempt::Fatal(error) => {
                             break (
                                 Err(error),
-                                std::mem::take(slot.wakeups_scratch),
-                                std::mem::take(slot.signal_wakeups_scratch),
+                                slot.take_default_message_wakes(),
+                                slot.take_default_signal_wakes(),
                                 std::mem::take(slot.deleted_modules_scratch),
                                 resume_start.map(|_| operand_materialization_elapsed),
                             );
@@ -5210,8 +5277,8 @@ impl Scheduler {
                                 Err(InterpError::Yielded {
                                     resume_ip: task.interp.ip,
                                 }),
-                                std::mem::take(slot.wakeups_scratch),
-                                std::mem::take(slot.signal_wakeups_scratch),
+                                slot.take_default_message_wakes(),
+                                slot.take_default_signal_wakes(),
                                 std::mem::take(slot.deleted_modules_scratch),
                                 elapsed,
                             );
@@ -5322,8 +5389,6 @@ impl Scheduler {
                                     &slot.env.vm_registries.prepared_code,
                                 ),
                                 code_load_epoch: Arc::clone(&slot.env.code_load_epoch),
-                                wakeups: std::mem::take(slot.wakeups_scratch),
-                                signal_wakeups: std::mem::take(slot.signal_wakeups_scratch),
                                 lists_ho_bif_table: Some(&slot.env.bifs.lists_ho_bif_table),
                                 maps_ho_bif_table: Some(&slot.env.bifs.maps_ho_bif_table),
                                 ets_bif_table: Some(&slot.env.bifs.ets_bif_table),
@@ -5408,8 +5473,8 @@ impl Scheduler {
                             resource_registry::clear_current_process();
                             async_bif::clear_slot_pid_only(slot.async_bif_vm_state);
                             let slot_elapsed = slot_start.map(|start| start.elapsed());
-                            let wakeups = proc_ctx.wakeups;
-                            let signal_wakeups = proc_ctx.signal_wakeups;
+                            let wakeups = Vec::new();
+                            let signal_wakeups = Vec::new();
                             let deleted_modules =
                                 std::mem::take(&mut proc_ctx.deleted_modules);
                             (
@@ -5466,8 +5531,8 @@ impl Scheduler {
                     // Vec in its place) so the slot reuses the prior slot's capacity
                     // instead of reallocating from zero. The drained buffer is handed
                     // back at the post-dispatch wakeup loops below.
-                    wakeups: std::mem::take(slot.wakeups_scratch),
-                    signal_wakeups: std::mem::take(slot.signal_wakeups_scratch),
+                    wakeups: slot.take_default_message_wakes(),
+                    signal_wakeups: slot.take_default_signal_wakes(),
                     lists_ho_bif_table: Some(&slot.env.bifs.lists_ho_bif_table),
                     maps_ho_bif_table: Some(&slot.env.bifs.maps_ho_bif_table),
                     ets_bif_table: Some(&slot.env.bifs.ets_bif_table),
@@ -5626,8 +5691,8 @@ impl Scheduler {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 match iteration_result {
                     Err(InterpError::LexicalSemanticWorkspaceRequested { resume_ip }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -5665,8 +5730,8 @@ impl Scheduler {
                         resume_ip: _,
                         allocation_retry,
                     }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -5688,8 +5753,8 @@ impl Scheduler {
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
                     Err(InterpError::LexicalSemanticFailure(_)) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -5707,8 +5772,8 @@ impl Scheduler {
                         resume_ip: _,
                         allocation_retry,
                     }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -5728,8 +5793,8 @@ impl Scheduler {
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
                     Ok(return_value) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -5743,8 +5808,8 @@ impl Scheduler {
                                 owned_return_value = Some(detached);
                                 break (
                                     Ok(return_value),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -5759,8 +5824,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::OperandMaterializationRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -5779,8 +5844,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -5788,8 +5853,8 @@ impl Scheduler {
                             RunningResidentMaterialization::Fatal(failure) => {
                                 break (
                                     Err(InterpError::OperandMaterializationFailed(failure)),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -5797,8 +5862,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::GetMapElementsSettlementRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -5816,8 +5881,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -5827,8 +5892,8 @@ impl Scheduler {
                             ) => {
                                 break (
                                     Err(InterpError::GetMapElementsSettlementFailed(failure)),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -5836,8 +5901,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::MapUpdateSettlementRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -5888,8 +5953,8 @@ impl Scheduler {
                                 let _ = active_kernel.complete_lexical_semantic_service();
                                 break (
                                     Err(InterpError::MapUpdateSettlementFailed(failure)),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -5897,8 +5962,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::WritableConstructionSettlementRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -5919,8 +5984,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -5935,8 +6000,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -5944,8 +6009,8 @@ impl Scheduler {
                             crate::process_kernel::RunningWritableConstructionSettlement::Fatal(failure) => {
                                 break (
                                     Err(failure),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -5953,8 +6018,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::WritableInitializationRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -5973,8 +6038,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -5982,8 +6047,8 @@ impl Scheduler {
                             crate::process_kernel::RunningWritableInitialization::Fatal(failure) => {
                                 break (
                                     Err(failure),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -5991,8 +6056,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::ListDeconstructionRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6011,8 +6076,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6020,8 +6085,8 @@ impl Scheduler {
                             RunningResidentMaterialization::Fatal(failure) => {
                                 break (
                                     Err(InterpError::ListDeconstructionFailed(failure)),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6029,8 +6094,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::TupleElementProjectionRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6049,8 +6114,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6058,8 +6123,8 @@ impl Scheduler {
                             RunningResidentMaterialization::Fatal(failure) => {
                                 break (
                                     Err(InterpError::TupleElementProjectionFailed(failure)),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6067,8 +6132,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::UpdateRecordMaterializationRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6087,8 +6152,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6096,8 +6161,8 @@ impl Scheduler {
                             RunningResidentMaterialization::Fatal(failure) => {
                                 break (
                                     Err(InterpError::UpdateRecordMaterializationFailed(failure)),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6105,8 +6170,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::ProcessDictionarySettlementRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6125,8 +6190,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6134,8 +6199,8 @@ impl Scheduler {
                             RunningResidentMaterialization::Fatal(failure) => {
                                 break (
                                     Err(InterpError::ProcessDictionarySettlementFailed(failure)),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6143,8 +6208,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::PersistentTermSettlementRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6163,8 +6228,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6172,8 +6237,8 @@ impl Scheduler {
                             RunningResidentMaterialization::Fatal(failure) => {
                                 break (
                                     Err(InterpError::PersistentTermSettlementFailed(failure)),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6181,8 +6246,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::EtsSettlementRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6200,8 +6265,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6209,8 +6274,8 @@ impl Scheduler {
                             RunningResidentMaterialization::Fatal(failure) => {
                                 break (
                                     Err(InterpError::EtsSettlementFailed(failure)),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6218,8 +6283,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::ResidentNifInitSettlementRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6243,8 +6308,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6258,8 +6323,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6269,8 +6334,8 @@ impl Scheduler {
                             ) => {
                                 break (
                                     Err(InterpError::ResidentNifInitSettlementFailed(failure)),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6278,8 +6343,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::SelectValMaterializationRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6298,8 +6363,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6307,8 +6372,8 @@ impl Scheduler {
                             RunningResidentMaterialization::Fatal(failure) => {
                                 break (
                                     Err(InterpError::SelectValMaterializationFailed(failure)),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6316,8 +6381,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::PutRecordMaterializationRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6336,8 +6401,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6345,8 +6410,8 @@ impl Scheduler {
                             RunningResidentMaterialization::Fatal(failure) => {
                                 break (
                                     Err(InterpError::PutRecordMaterializationFailed(failure)),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6354,8 +6419,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::ModuleInfoMaterializationRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6374,8 +6439,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6383,8 +6448,8 @@ impl Scheduler {
                             RunningResidentMaterialization::Fatal(failure) => {
                                 break (
                                     Err(InterpError::ModuleInfoMaterializationFailed(failure)),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6392,8 +6457,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::SelectedTracePatternSourceRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6412,8 +6477,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6421,8 +6486,8 @@ impl Scheduler {
                             RunningResidentMaterialization::Fatal(failure) => {
                                 break (
                                     Err(InterpError::SelectedTracePatternSourceFailed(failure)),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6430,8 +6495,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::SelectedCallTraceEmissionRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6445,8 +6510,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6454,8 +6519,8 @@ impl Scheduler {
                             RunningResidentMaterialization::Fatal(failure) => {
                                 break (
                                     Err(InterpError::SelectedCallTraceEmissionFailed(failure)),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6463,8 +6528,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::SelectedSendRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6478,6 +6543,19 @@ impl Scheduler {
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::BeamContinue,
                             ) => continue,
+                            crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                crate::task::PendingResidentSendOutcome::BeamYield,
+                            ) => {
+                                break (
+                                    Err(InterpError::Yielded {
+                                        resume_ip: task.interp.ip,
+                                    }),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
                             ) => unreachable!(
@@ -6509,8 +6587,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6520,8 +6598,8 @@ impl Scheduler {
                             ) => {
                                 break (
                                     Err(InterpError::SelectedSendFailed(failure)),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6529,8 +6607,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::RuntimeDebuggerSendRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6547,6 +6625,11 @@ impl Scheduler {
                             ) => continue,
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::BeamContinue,
+                            ) => unreachable!(
+                                "a runtime debugger send cannot settle a BEAM send"
+                            ),
+                            crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                crate::task::PendingResidentSendOutcome::BeamYield,
                             ) => unreachable!(
                                 "a runtime debugger send cannot settle a BEAM send"
                             ),
@@ -6582,8 +6665,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6591,8 +6674,8 @@ impl Scheduler {
                             crate::process_kernel::RunningResidentSendSettlement::Fatal(failure) => {
                                 break (
                                     Err(InterpError::SelectedSendFailed(failure)),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6600,8 +6683,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::ResidentReceiveRemovalRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6630,8 +6713,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6649,8 +6732,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::ResidentReceiveFailed(_)) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         task.interp.abort_resident_receive_candidate();
                         let _ = active_kernel.complete_receive_removal_service();
@@ -6661,8 +6744,8 @@ impl Scheduler {
                         continue;
                     }
                     Err(InterpError::ResidentExceptionMaterializationRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6690,8 +6773,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::StatelessBifDispatchRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6711,8 +6794,8 @@ impl Scheduler {
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
                                     }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6720,8 +6803,8 @@ impl Scheduler {
                             RunningResidentMaterialization::Fatal(failure) => {
                                 break (
                                     Err(InterpError::StatelessBifDispatchFailed(failure)),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -6729,8 +6812,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::ProcessBifSettlementReady { completion }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6823,8 +6906,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::ResidentPortSettlementRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6903,8 +6986,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::ProcessBifPrepublicationFailed { failure: _ }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6916,8 +6999,8 @@ impl Scheduler {
                         continue;
                     }
                     Err(InterpError::ResidentPortPrepublicationFailed { failure: _ }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6929,8 +7012,8 @@ impl Scheduler {
                         continue;
                     }
                     Err(InterpError::ResidentIntrospectServiceBoundary) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -6953,7 +7036,7 @@ impl Scheduler {
                                     active_kernel.with_resident_ops(
                                         &mut heap_scope,
                                         |residents| {
-                                            residents.queue_wakeup(erl_pid.clone());
+                                            let _ = residents.publish_pending_trap(&erl_pid);
                                         },
                                     );
                                 } else {
@@ -7023,8 +7106,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::ResidentIntrospectAdmissionFailed) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -7037,8 +7120,8 @@ impl Scheduler {
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
                     Err(InterpError::ResidentInternalSystemTaskAdmissionFailed) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -7051,8 +7134,8 @@ impl Scheduler {
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
                     Err(InterpError::ResidentInternalSystemTaskServiceBoundary) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -7065,8 +7148,8 @@ impl Scheduler {
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
                     Err(InterpError::ResidentSignalServiceBoundary) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -7081,8 +7164,8 @@ impl Scheduler {
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
                     Err(InterpError::ResidentExceptionUnwindRequested { request }) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -7109,8 +7192,8 @@ impl Scheduler {
                                         Err(InterpError::Yielded {
                                             resume_ip: task.interp.ip,
                                         }),
-                                        std::mem::take(slot.wakeups_scratch),
-                                        std::mem::take(slot.signal_wakeups_scratch),
+                                        slot.take_default_message_wakes(),
+                                        slot.take_default_signal_wakes(),
                                         std::mem::take(slot.deleted_modules_scratch),
                                         iteration_elapsed
                                             .map(|_| operand_materialization_elapsed),
@@ -7133,8 +7216,8 @@ impl Scheduler {
                                         Err(InterpError::Yielded {
                                             resume_ip: task.interp.ip,
                                         }),
-                                        std::mem::take(slot.wakeups_scratch),
-                                        std::mem::take(slot.signal_wakeups_scratch),
+                                        slot.take_default_message_wakes(),
+                                        slot.take_default_signal_wakes(),
                                         std::mem::take(slot.deleted_modules_scratch),
                                         iteration_elapsed
                                             .map(|_| operand_materialization_elapsed),
@@ -7142,8 +7225,8 @@ impl Scheduler {
                                 }
                                 break (
                                     Err(InterpError::ResidentExceptionUncaughtReady { terminal }),
-                                    std::mem::take(slot.wakeups_scratch),
-                                    std::mem::take(slot.signal_wakeups_scratch),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),
                                     iteration_elapsed.map(|_| operand_materialization_elapsed),
                                 );
@@ -7158,8 +7241,8 @@ impl Scheduler {
                         }
                     }
                     Err(InterpError::ResidentExceptionReady) => {
-                        *slot.wakeups_scratch = iteration_wakeups;
-                        *slot.signal_wakeups_scratch = iteration_signal_wakeups;
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
                         *slot.deleted_modules_scratch = iteration_deleted_modules;
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
@@ -7187,8 +7270,11 @@ impl Scheduler {
                 );
             };
             #[cfg(feature = "test-observability")]
-            slot.authority_observation
-                .record_schedule_boundary(task.interp.x_regs.len(), task.interp.y_top);
+            {
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                slot.authority_observation
+                    .record_schedule_boundary(x_extent, y_extent);
+            }
             let post_slot_fcalls = task.interp.fcalls;
             let post_slot_trace_flags = task.interp.trace_flags;
             let post_slot_ip = task.interp.ip;
@@ -7797,22 +7883,14 @@ impl Scheduler {
             // scratch fields so steady-state slots retain their allocation. The
             // message count feeds wake classification; typed-signal wakes use the
             // same Store-owned membership authority.
-            slot.drain_slot_local_message_wakeups(
-                &mut active_kernel,
-                #[cfg(feature = "term-heap-kernel-migration")]
-                &mut heap_scope,
-                &mut wakeups,
-            );
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            slot.drain_slot_local_message_wakeups(&mut active_kernel, &mut wakeups);
             // Hand the drained (empty, capacity-preserved) buffer back to the
             // per-scheduler scratch so the next slot's `ProcessBifCtx` reuses it.
-            *slot.wakeups_scratch = wakeups;
-            slot.drain_slot_local_signal_wakeups(
-                &mut active_kernel,
-                #[cfg(feature = "term-heap-kernel-migration")]
-                &mut heap_scope,
-                &mut signal_wakeups,
-            );
-            *slot.signal_wakeups_scratch = signal_wakeups;
+            slot.restore_default_message_wakes(wakeups);
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            slot.drain_slot_local_signal_wakeups(&mut active_kernel, &mut signal_wakeups);
+            slot.restore_default_signal_wakes(signal_wakeups);
 
             // GC trigger: slot-boundary collection between wakeup drain and spawn drain.
             //
@@ -10345,6 +10423,11 @@ impl Scheduler {
                     self.park_for_process_capacity(wait);
                     continue;
                 }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                RunResult::ResidentActionWait(_) => {
+                    self.park_for_io(10);
+                    continue;
+                }
                 // Both terminal-for-this-process states: keep driving
                 // until the resident run lanes are fully drained.
                 RunResult::Exited(_, _, _) | RunResult::Exception(_, _) => continue,
@@ -10519,6 +10602,11 @@ impl Scheduler {
                 }
                 RunResult::Yielded(_) => continue,
                 RunResult::Waiting(_) => continue,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                RunResult::ResidentActionWait(_) => {
+                    self.park_for_io(10);
+                    continue;
+                }
                 RunResult::ProcessCapacityWait(wait) => {
                     self.park_for_process_capacity(wait);
                     continue;
@@ -10848,7 +10936,7 @@ mod gc_boundary_tests {
 }
 
 #[cfg(test)]
-mod selected_active_callback_source_tests {
+mod selected_hibernate_source_tests {
     fn function_body<'a>(source: &'a str, signature: &str) -> &'a str {
         source
             .split_once(signature)
@@ -10859,44 +10947,6 @@ mod selected_active_callback_source_tests {
                 || panic!("{signature} retains a following method"),
                 |(body, _)| body,
             )
-    }
-
-    #[test]
-    fn active_wake_callbacks_retain_the_live_selected_heap_scope() {
-        let source = include_str!("mod.rs");
-        for (signature, callback_count) in [
-            ("fn drain_slot_local_message_wakeups(", 2),
-            ("fn drain_slot_local_signal_wakeups(", 5),
-        ] {
-            let body = function_body(source, signature);
-            assert!(body.contains("heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>"));
-            assert_eq!(
-                body.matches("active.with_resident_ops(").count(),
-                callback_count,
-                "{signature} keeps one callback per wake classification"
-            );
-            assert_eq!(
-                body.matches("heap_scope,").count(),
-                callback_count,
-                "every selected callback borrows the exact active heap scope"
-            );
-            assert!(
-                !body.contains("active.with_resident_ops(|residents|"),
-                "the selected helper cannot use the default callback shape"
-            );
-        }
-
-        let compact = source.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert_eq!(
-            compact
-                .matches(
-                    "active_kernel.with_resident_ops( &mut heap_scope, |residents| { \
-                     residents.queue_wakeup(erl_pid.clone()); }, );"
-                )
-                .count(),
-            2,
-            "both running introspection completions nominate through the live heap scope"
-        );
     }
 
     #[test]

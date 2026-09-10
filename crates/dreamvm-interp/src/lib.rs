@@ -1452,6 +1452,7 @@ pub struct ProcessBifCtx<'a> {
     /// already flipped it `Runnable`), a plain one is resolved via
     /// `wake_eligible` first. This decouples send semantics from Store lane
     /// publication in `dreamvm-sched`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub wakeups: Vec<Wake>,
     /// PIDs of processes whose signal queues received a new signal this slot.
     ///
@@ -1465,6 +1466,7 @@ pub struct ProcessBifCtx<'a> {
     /// `erts_proc_notify_new_sig` when a non-message signal is enqueued in the
     /// outer queue (`erl_proc_sig_queue.c` signal-enqueue functions call
     /// `erts_proc_notify_new_sig` after inserting into the outer queue).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub signal_wakeups: Vec<dreamvm_term::Pid>,
     /// Higher-order `lists:*` BIF dispatch table (v0.4 A4).
     ///
@@ -1884,7 +1886,16 @@ impl ProcessBifCtx<'_> {
         // timer is on this worker's wheel, so the timer-free hot path pays no
         // clock cost. Mirrors the scheduler-side gate's R2c deadline discipline.
         if self.resident_ops.has_due_timer()
-            || self.resident_ops.has_pending_wakeups()
+            || {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    self.resident_ops.has_pending_wakeups()
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    self.resident_ops.has_pending_resident_actions()
+                }
+            }
             || self.resident_ops.has_pending_trap_candidates()
         {
             return false;
@@ -2265,7 +2276,9 @@ impl<'a> ProcessBifCtx<'a> {
             atom_table,
             prepared_code: Arc::new(dreamvm_bif_erlang::prepared_code::PreparedCodeRegistry::new()),
             code_load_epoch: Arc::new(CodeLoadEpoch::new()),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             wakeups: Vec::new(),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             signal_wakeups: Vec::new(),
             lists_ho_bif_table: None,
             maps_ho_bif_table: None,
@@ -35565,6 +35578,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    /// Prevalidate every interpreter mutation required after send publication.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn validate_selected_send_completion(
+        &self,
+        request: &SelectedSendRequest,
+        current_provider_generation: u64,
+    ) -> Result<(), SelectedSendFailure> {
+        self.validate_selected_send_provider(request, current_provider_generation)?;
+        self.x_regs
+            .get(1)
+            .ok_or(SelectedSendFailure::StaleRequest)?;
+        self.ip
+            .checked_add(1)
+            .ok_or(SelectedSendFailure::StaleRequest)?;
+        Ok(())
+    }
+
     /// Lend the still-rooted message argument to the scheduler terminal.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -35654,27 +35685,30 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.install_selected_send_detach(request, detach)
     }
 
-    /// Acknowledge every trace and payload phase before advancing the send.
+    /// Infallibly acknowledge a prevalidated send after every publication.
+    ///
+    /// [`Self::validate_selected_send_completion`] checks the holder, provider,
+    /// message register, and next instruction before any trace or payload can
+    /// become visible. No interpreter mutation occurs between that check and
+    /// this commit.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn complete_selected_send(
-        &mut self,
-        request: SelectedSendRequest,
-    ) -> Result<(), SelectedSendFailure> {
-        self.validate_selected_send_request(&request)?;
+    pub fn complete_selected_send(&mut self, request: SelectedSendRequest) {
+        self.validate_selected_send_request(&request)
+            .expect("a published selected send retains its prevalidated holder");
         let message = self
             .x_regs
             .get(1)
             .copied()
-            .ok_or(SelectedSendFailure::StaleRequest)?;
-        self.x_regs[0] = message;
-        self.charge_raw_reductions(dreamvm_bif_erlang::SEND_COST);
-        self.ip = self
+            .expect("a published selected send retains its prevalidated message register");
+        let next_ip = self
             .ip
             .checked_add(1)
-            .ok_or(SelectedSendFailure::StaleRequest)?;
+            .expect("a published selected send retains its prevalidated next instruction");
+        self.x_regs[0] = message;
+        self.charge_raw_reductions(dreamvm_bif_erlang::SEND_COST);
+        self.ip = next_ip;
         self.selected_send = None;
-        Ok(())
     }
 
     /// Clear a failed send boundary so it cannot replay after containment.
@@ -35740,30 +35774,42 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(self.validate_runtime_debugger_send_request(request)?.result)
     }
 
-    /// Replace the delivered envelope with the exact runtime BIF result.
+    /// Build the exact runtime BIF result before any debugger send becomes
+    /// visible.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_runtime_debugger_send_completion(
+        &self,
+        request: &RuntimeDebuggerSendRequest,
+        delivered: bool,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        atom_table: &dreamvm_atom_table::AtomTable,
+    ) -> Result<ExecutionWord, SelectedSendFailure> {
+        self.validate_runtime_debugger_send_request(request)?;
+        let atom = atom_table
+            .existing(if delivered { "ok" } else { "noproc" })
+            .ok_or(SelectedSendFailure::StaleRequest)?;
+        terms
+            .atom_word(&atom)
+            .map_err(|_| SelectedSendFailure::StaleRequest)
+    }
+
+    /// Infallibly replace the delivered envelope after every publication.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn complete_runtime_debugger_send(
         &mut self,
         request: RuntimeDebuggerSendRequest,
-        delivered: bool,
-        terms: &dreamvm_process::ProcessTermContext<'_>,
-        atom_table: &dreamvm_atom_table::AtomTable,
-    ) -> Result<(), SelectedSendFailure> {
-        self.validate_runtime_debugger_send_request(&request)?;
-        let atom = atom_table
-            .existing(if delivered { "ok" } else { "noproc" })
-            .ok_or(SelectedSendFailure::StaleRequest)?;
-        let result = terms
-            .atom_word(&atom)
-            .map_err(|_| SelectedSendFailure::StaleRequest)?;
+        result: ExecutionWord,
+    ) {
+        self.validate_runtime_debugger_send_request(&request)
+            .expect("a published debugger send retains its prevalidated holder");
         let holder = self
             .resident_stateless_bif
             .as_mut()
             .expect("a validated debugger request retains its holder");
         holder.result = result;
         holder.runtime_debugger_notify = None;
-        Ok(())
     }
 
     /// Retire a failed runtime debugger send without replaying its envelope.
@@ -43997,6 +44043,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     })
                 }) {
                     NativeOutcome::Return(t) => {
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         c.signal_wakeups
                             .extend(c.resident_ops.take_pending_wakeups());
                         Ok(t)
@@ -51439,6 +51486,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if matches!(&outcome, NativeOutcome::Return(_)) {
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 drain_pending_pdict_writes(self.process, ctx);
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 ctx.signal_wakeups
                     .extend(ctx.resident_ops.take_pending_wakeups());
             } else {
@@ -54356,14 +54404,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             return None;
         };
-        #[cfg(feature = "test-observability")]
+        #[cfg(all(
+            feature = "test-observability",
+            not(feature = "term-heap-kernel-migration")
+        ))]
         let normalized = operation.is_some();
-        #[cfg(feature = "test-observability")]
+        #[cfg(all(
+            feature = "test-observability",
+            not(feature = "term-heap-kernel-migration")
+        ))]
         let mut caller_available = false;
         if let Some(operation) = operation {
             let submission = self.proc_ctx.as_ref().and_then(|ctx| {
                 let caller = ctx.resident_ops.current_pid()?.clone();
-                #[cfg(feature = "test-observability")]
+                #[cfg(all(
+                    feature = "test-observability",
+                    not(feature = "term-heap-kernel-migration")
+                ))]
                 {
                     caller_available = true;
                 }
@@ -54455,7 +54512,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let code_result = self.proc_ctx.as_mut().and_then(|ctx| {
             dispatch_code_bif(self.process, ctx, func_name, arity, self.bif_table)
         })?;
-        #[cfg(feature = "test-observability")]
+        #[cfg(all(
+            feature = "test-observability",
+            not(feature = "term-heap-kernel-migration")
+        ))]
         if let Some(observation) = self
             .proc_ctx
             .as_ref()
@@ -66256,6 +66316,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             }
                             #[cfg(not(feature = "term-heap-kernel-migration"))]
                             drain_pending_pdict_writes(self.process, ctx);
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
                             ctx.signal_wakeups
                                 .extend(ctx.resident_ops.take_pending_wakeups());
                             self.advance_after_intercept(is_tail)

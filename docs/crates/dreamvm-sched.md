@@ -1170,16 +1170,20 @@ display, and observability boundaries.
 shape:
 
 - Observe the per-VM halt latch and expire due timers.
-- Drain staged wakeups created by prior exits and timer delivery.
+- In the default runtime, drain staged wake nominations created by prior exits
+  and timer delivery. The selected runtime instead drains a fixed prefix of
+  exact resident actions under their destination `RunLease`.
 - Fold socket and port delivery, completed traps, distribution events, host
   effects, substrate queries, child-spawn requests, Rust hosts, the
   file-device service, and cross-scheduler signals into scheduler-owned state.
   Selected classic-inet quiescence completions are staged before socket
   delivery. After any retained delivery suffix completes, the slot performs a
   fresh live-registry drain and admits that batch before pausing the provider.
-- Drain wakeups again. This second drain is load-bearing: an inbound event may
-  make a process runnable after the first drain, and returning `Drained` before
-  enqueueing it would strand the process.
+- In the default runtime, drain wake nominations again. In the selected
+  runtime, drain the admitted resident-action prefix again. This second pass
+  is load-bearing: an inbound event may make a process runnable after the first
+  drain, and returning `Drained` before the exact destination transaction has
+  settled would strand the process.
 - Observe Store lane state and check the runnable-to-queue invariant in debug
   builds.
 - Lease one active BEAM resident, mark it `Running`, reset its interpreter budget, and
@@ -1187,6 +1191,13 @@ shape:
 - Account reductions, apply the process result, run boundary GC when needed,
   drain slot-produced wakeups and spawn intents, enforce configured resource
   caps, and perform exit cleanup.
+
+When a bounded selected pass retains a resident action, `run_one` returns
+`ResidentActionWait` with the exact resident instead of reporting `Drained`.
+Production drivers arm the scheduler notifier and park for at most 10 ms before
+retrying. A notification can wake the driver sooner, while the bounded fallback
+prevents a missed notification from stranding the retained FIFO front. The
+park does not consume a scheduler slot or reduction budget.
 
 After selection, the scheduler derives the resident process's packed local key
 once. The RunLease keeps the exact Task and Process withdrawn for the whole
@@ -2367,11 +2378,12 @@ full sweep and roots mutable process slots directly so a moving collector
 rewrites the state that will actually resume.
 
 A lifecycle-only process has no interpreter root set. Its owner scheduler
-serves system GC from the ordinary native signal drain using the taskless
-variant of the same schema. Before that variant can claim native execution
-roots absent, the outer `ProcessKernel` exhaustively classifies its fields and
-checks that neither the Rust-host registry nor the native-fiber registry owns
-the pid. A resident opaque owner cannot expose arbitrary user state or a
+serves system GC while folding the selected resident `Action`, using the
+taskless variant of the same schema. The Store's exhaustive execution kind
+must identify `Taskless` before the outer `ProcessKernel` can mint the
+zero-root authority; the kernel then retains the Rust-host and native-fiber
+registry absence proof through root traversal. A resident opaque owner cannot
+expose arbitrary user state or a
 suspended coroutine stack, so system GC replies `false` instead of inventing a
 zero-root proof. A plain runtime helper has an owner-minted absence proof and
 collects its inbox, process continuations, and process-owned options normally.

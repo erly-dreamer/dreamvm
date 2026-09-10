@@ -1408,10 +1408,25 @@ impl ResidentAccess<'_> {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn queue_wakeup(&mut self, pid: DreamPid) {
         match self {
             Self::Current(lease) => lease.queue_wakeup(pid),
             Self::Unleased(store) => store.queue_wakeup(pid),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_postlease_reconcile(
+        &mut self,
+        request: dreamvm_process::PreparedResidentPostleaseReconcile,
+    ) -> Result<
+        crate::resident_store::PreparedResidentReconcile,
+        dreamvm_process::PreparedResidentPostleaseReconcile,
+    > {
+        match self {
+            Self::Current(lease) => lease.prepare_postlease_reconcile(request),
+            Self::Unleased(store) => store.prepare_postlease_reconcile(request),
         }
     }
 
@@ -1433,14 +1448,7 @@ impl ResidentAccess<'_> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn commit_prepared_wakeup(&mut self, wake: dreamvm_resources::PreparedOwnedBatch<DreamPid>) {
-        match self {
-            Self::Current(lease) => lease.commit_prepared_wakeup(wake),
-            Self::Unleased(store) => store.commit_prepared_wakeup(wake),
-        }
-    }
-
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn has_pending_wakeups(&self) -> bool {
         match self {
             Self::Current(lease) => lease.has_pending_wakeups(),
@@ -1448,6 +1456,15 @@ impl ResidentAccess<'_> {
         }
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn has_pending_resident_actions(&self) -> bool {
+        match self {
+            Self::Current(lease) => lease.has_pending(PendingResidentKind::Action),
+            Self::Unleased(store) => store.has_pending(PendingResidentKind::Action),
+        }
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn take_pending_wakeups(&mut self) -> Vec<DreamPid> {
         match self {
             Self::Current(lease) => lease.take_pending_wakeups(),
@@ -2465,6 +2482,8 @@ fn prepare_selected_introspect_plan(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CurrentLeaseDisposition {
     Restore,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    Parked,
     Queued,
 }
 
@@ -2493,6 +2512,17 @@ fn membership_for_status(before: &ProcessStatus, after: &ProcessStatus) -> PeerD
     PeerDisposition::Restore
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn apply_status_disposed<R>(
+    process: &mut dreamvm_process::Process,
+    write: impl FnOnce(&mut dreamvm_process::Process) -> R,
+) -> (R, PeerDisposition) {
+    let before = process.status.clone();
+    let value = write(process);
+    let disposition = membership_for_status(&before, &process.status);
+    (value, disposition)
+}
+
 /// Consume one selected resident lease into its already classified membership.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn finish_selected_lease_disposition(
@@ -2512,6 +2542,62 @@ fn finish_selected_lease_disposition(
         #[cfg(all(test, feature = "test-observability"))]
         PeerDisposition::Close => {
             unreachable!("a selected publication cannot close its destination resident")
+        }
+    }
+}
+
+/// Consume the exact lease which folded one selected resident Action.
+///
+/// Stable ingress either makes a BEAM resident runnable immediately or moves
+/// the remaining native, parked, or semantic work to the pre-sized Service
+/// authority. A retry keeps Action indexed and restores the exact origin.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn finish_selected_staged_action_lease(
+    mut lease: RunLease<'_>,
+    kind: ResidentExecutionKind,
+    transaction: &ResidentStagedDrainTransaction,
+    action_owned: bool,
+) -> Result<(), ResidentSeatError> {
+    if !action_owned {
+        return lease.restore_origin();
+    }
+    match transaction {
+        ResidentStagedDrainTransaction::Parked => lease.restore_origin(),
+        ResidentStagedDrainTransaction::Fatal(_)
+        | ResidentStagedDrainTransaction::NativeSystemTaskRejected { .. }
+        | ResidentStagedDrainTransaction::NativeIntrospectRejected { .. } => lease.restore_origin(),
+        ResidentStagedDrainTransaction::IntrospectBoundary { .. } => {
+            lease.retain_immediate_general_service();
+            lease.restore_origin()
+        }
+        ResidentStagedDrainTransaction::Drained { .. } => {
+            if kind != ResidentExecutionKind::Beam || lease.process().flags.is_fiber {
+                lease.retain_immediate_general_service();
+                return lease.restore_origin();
+            }
+            if lease.process().wake_eligible() {
+                lease.process_mut().status = ProcessStatus::Runnable;
+            }
+            match lease.process().status {
+                ProcessStatus::Runnable | ProcessStatus::Exiting(_) => {
+                    if lease.origin_is_queued() {
+                        lease.restore_origin()
+                    } else {
+                        let _ = lease.finish_queued(false);
+                        Ok(())
+                    }
+                }
+                ProcessStatus::Waiting
+                | ProcessStatus::TrapWaiting
+                | ProcessStatus::Hibernated
+                | ProcessStatus::Suspended => {
+                    lease.retain_immediate_general_service();
+                    lease.restore_origin()
+                }
+                ProcessStatus::Created | ProcessStatus::Running | ProcessStatus::Exited => {
+                    lease.restore_origin()
+                }
+            }
         }
     }
 }
@@ -2636,7 +2722,10 @@ impl ResidentCallbackContext<'_, '_> {
                 route_control_to_home: Self::route_control_to_home,
                 has_due_timer: Self::has_due_timer,
                 has_pending_trap_candidates: Self::has_pending_trap_candidates,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 has_pending_wakeups: Self::has_pending_wakeups,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                has_pending_resident_actions: Self::has_pending_resident_actions,
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 route_or_deliver_introspect_reply: Self::route_or_deliver_introspect_reply,
                 register_name: Self::register_name,
@@ -2727,11 +2816,13 @@ impl ResidentCallbackContext<'_, '_> {
                 take_pending_self_gc: Self::take_pending_self_gc,
                 take_pending_self_system_task: Self::take_pending_self_system_task,
                 take_pending_self_signal_drain: Self::take_pending_self_signal_drain,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 take_pending_wakeups: Self::take_pending_wakeups,
                 clear_slot_entry_one_shots: Self::clear_slot_entry_one_shots,
                 arm_pending_self_gc: Self::arm_pending_self_gc,
                 arm_pending_self_system_task: Self::arm_pending_self_system_task,
                 arm_pending_self_signal_drain: Self::arm_pending_self_signal_drain,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 queue_wakeups: Self::queue_wakeups,
                 queue_dist_monitor: Self::queue_dist_monitor,
                 queue_dist_demonitor: Self::queue_dist_demonitor,
@@ -2921,6 +3012,47 @@ impl ResidentCallbackContext<'_, '_> {
             let value = write(process);
             (value, membership_for_status(&before, &process.status))
         })
+    }
+
+    /// Consume one prepared exact address under a status-derived disposition.
+    ///
+    /// The semantic action already proved the resident generation and route.
+    /// Committing through this surface never falls back to PID lookup or a
+    /// second directory observation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn write_exact_process_by_status<R>(
+        &mut self,
+        address: crate::resident_store::ResidentAddress,
+        write: impl FnOnce(&mut dreamvm_process::Process) -> R,
+    ) -> Result<R, ResidentSeatError> {
+        match &mut self.residents {
+            ResidentAccess::Current(resident) if resident.is_current_address(address) => {
+                resident.prevalidate_close()?;
+                let (value, disposition) = apply_status_disposed(resident.process_mut(), write);
+                match disposition {
+                    PeerDisposition::Restore => {}
+                    PeerDisposition::Parked => self
+                        .current_disposition
+                        .set(CurrentLeaseDisposition::Parked),
+                    PeerDisposition::Queued { .. } => self
+                        .current_disposition
+                        .set(CurrentLeaseDisposition::Queued),
+                    #[cfg(all(test, feature = "test-observability"))]
+                    PeerDisposition::Close => unreachable!(
+                        "a selected semantic action cannot close its destination resident"
+                    ),
+                }
+                Ok(value)
+            }
+            ResidentAccess::Current(resident) => resident
+                .with_peer_process_address_mut(address, |_, process| {
+                    apply_status_disposed(process, write)
+                }),
+            ResidentAccess::Unleased(store) => store
+                .with_resident_address_disposed(address, |resident| {
+                    apply_status_disposed(&mut resident.process, write)
+                }),
+        }
     }
 
     /// Write one resident of this owner -- current or not -- and name its
@@ -3706,8 +3838,14 @@ impl ResidentCallbackContext<'_, '_> {
             .has_pending(crate::resident_store::PendingResidentKind::Trap)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn has_pending_wakeups(&self) -> bool {
         self.residents.has_pending_wakeups()
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn has_pending_resident_actions(&self) -> bool {
+        self.residents.has_pending(PendingResidentKind::Action)
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -5196,6 +5334,7 @@ impl ResidentCallbackContext<'_, '_> {
                 });
             }
             if fully_clear {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 self.residents.queue_wakeup(target);
             }
             return Some(total);
@@ -5227,6 +5366,7 @@ impl ResidentCallbackContext<'_, '_> {
             .flatten();
         let (total, fully_clear, target) = outcome?;
         if fully_clear {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             self.residents.queue_wakeup(target);
         }
         Some(total)
@@ -5329,6 +5469,7 @@ impl ResidentCallbackContext<'_, '_> {
         self.residents.take_self_signal_drain()
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn take_pending_wakeups(&mut self) -> Vec<DreamPid> {
         self.residents.take_pending_wakeups()
     }
@@ -5345,6 +5486,7 @@ impl ResidentCallbackContext<'_, '_> {
         self.residents.request_self_signal_drain();
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn queue_wakeups(&mut self, wakeups: &mut dyn Iterator<Item = DreamPid>) {
         for pid in wakeups {
             self.residents.queue_wakeup(pid);
@@ -5429,6 +5571,9 @@ impl ResidentCallbackContext<'_, '_> {
 /// residents together, and a value that borrowed only the resident fields
 /// could not produce them at all.
 impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    type PreparedPostleaseReconcile = crate::resident_store::PreparedResidentReconcile;
+
     fn state(&self) -> &ProcessState {
         self.state
     }
@@ -5453,6 +5598,7 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         self.write_process_by_status(pid, visit)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn queue_wakeup(&mut self, pid: DreamPid) {
         self.residents.queue_wakeup(pid);
     }
@@ -5470,11 +5616,75 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
-    fn commit_prepared_local_wakeup(
+    fn prepare_postlease_reconcile(
         &mut self,
-        wake: dreamvm_resources::PreparedOwnedBatch<DreamPid>,
-    ) {
-        self.residents.commit_prepared_wakeup(wake);
+        request: dreamvm_process::PreparedResidentPostleaseReconcile,
+    ) -> Result<Self::PreparedPostleaseReconcile, dreamvm_process::PreparedResidentPostleaseReconcile>
+    {
+        self.residents.prepare_postlease_reconcile(request)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_postlease_reconcile(&mut self, prepared: Self::PreparedPostleaseReconcile) {
+        use crate::resident_store::PreparedResidentReconcile;
+        use dreamvm_process::ResidentPostleaseReconcileCause;
+
+        match prepared {
+            PreparedResidentReconcile::StableIngress(prepared) => {
+                self.residents.commit_pending(prepared);
+            }
+            PreparedResidentReconcile::Semantic { address, cause } => {
+                let dist_cleanup = match cause {
+                    ResidentPostleaseReconcileCause::StableIngress => {
+                        unreachable!("stable ingress uses the coalesced action index")
+                    }
+                    ResidentPostleaseReconcileCause::ReleaseSuspend { suspender } => {
+                        self.write_exact_process_by_status(address, |process| {
+                            if process
+                                .rare_opt_mut()
+                                .is_some_and(|rare| rare.suspenders.remove(&suspender).is_some())
+                                && !process.has_suspend_hold()
+                                && process.status == ProcessStatus::Suspended
+                            {
+                                process.status = ProcessStatus::Runnable;
+                            }
+                        })
+                        .expect("a prepared suspend release retains its exact resident");
+                        None
+                    }
+                    ResidentPostleaseReconcileCause::ReleaseDistBusyHold { port } => {
+                        let target = self
+                            .write_exact_process_by_status(address, |process| {
+                                let target = process.pid.clone();
+                                let removed = process
+                                    .rare_opt_mut()
+                                    .is_some_and(|rare| rare.dist_busy_ports.remove(&port));
+                                if removed
+                                    && !process.has_suspend_hold()
+                                    && process.status == ProcessStatus::Suspended
+                                {
+                                    process.status = ProcessStatus::Runnable;
+                                }
+                                target
+                            })
+                            .expect("a prepared distribution resume retains its exact resident");
+                        Some((target, port))
+                    }
+                    ResidentPostleaseReconcileCause::AutoloadReady => {
+                        self.write_exact_process_by_status(address, |process| {
+                            if process.wake_eligible() {
+                                process.status = ProcessStatus::Runnable;
+                            }
+                        })
+                        .expect("a prepared autoload wake retains its exact resident");
+                        None
+                    }
+                };
+                if let Some((target, port)) = dist_cleanup {
+                    self.state.commit_selected_dist_port_resume(&target, &port);
+                }
+            }
+        }
     }
 
     fn take_monitor_tag(
@@ -11075,6 +11285,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn has_current_resident_action(&self) -> bool {
+        match &self.context.residents {
+            ResidentAccess::Current(resident) => resident.has_current_pending_action(),
+            ResidentAccess::Unleased(_) => false,
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn complete_current_resident_action(&mut self) {
+        let ResidentAccess::Current(resident) = &mut self.context.residents else {
+            unreachable!("an active resident action owns the current lease")
+        };
+        resident.complete_current_pending_action();
+    }
+
     /// Whether this active resident is retained by the Service retry lane.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn has_pending_resident_service(&self) -> bool {
@@ -11412,6 +11638,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let mut preclose_panic = None;
         loop {
             let Some(front) = drain.claim_front() else {
+                if resident.has_current_pending_action() {
+                    resident.complete_current_pending_action();
+                }
                 return ActiveSelectedStagingDrain::Drained { preclose_panic };
             };
             let preparation = resident
@@ -11429,6 +11658,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     let retired = front.seal_admission_and_retire();
                     let mut containment = contain_failed_resident_staged_front(retired, None);
                     containment.preclose_panic = preclose_panic;
+                    if resident.has_current_pending_action() {
+                        resident.complete_current_pending_action();
+                    }
                     return ActiveSelectedStagingDrain::Fatal(containment);
                 }
             };
@@ -11495,6 +11727,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             let mut containment =
                                 contain_failed_resident_staged_front(retired, system_task_failure);
                             containment.preclose_panic = preclose_panic;
+                            if resident.has_current_pending_action() {
+                                resident.complete_current_pending_action();
+                            }
                             return ActiveSelectedStagingDrain::Fatal(containment);
                         }
                     }
@@ -15026,15 +15261,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     crate::task::PendingResidentSendDestination::Dead
                 ) {
                     let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
-                    return match task.interp.complete_runtime_debugger_send(
-                        request,
+                    return match task.interp.prepare_runtime_debugger_send_completion(
+                        &request,
                         false,
                         &terms,
                         self.context.state.atom_table(),
                     ) {
-                        Ok(()) => RunningResidentSendSettlement::Installed(
-                            crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
-                        ),
+                        Ok(result) => {
+                            task.interp.complete_runtime_debugger_send(request, result);
+                            RunningResidentSendSettlement::Installed(
+                                crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
+                            )
+                        }
                         Err(failure) => RunningResidentSendSettlement::Fatal(failure),
                     };
                 }
@@ -16194,7 +16432,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if let crate::task::PendingResidentSendCompletion::Beam(request) = &completion
             && let Err(failure) = task
                 .interp
-                .validate_selected_send_provider(request, provider_generation)
+                .validate_selected_send_completion(request, provider_generation)
         {
             let failure = self.abort_selected_send_completion(task, &mut completion, failure);
             return RunningResidentSendSettlement::Fatal(failure);
@@ -16205,6 +16443,40 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let failure = self.abort_selected_send_completion(task, &mut completion, failure);
             return RunningResidentSendSettlement::Fatal(failure);
         }
+        let debugger_completion = match &completion {
+            crate::task::PendingResidentSendCompletion::RuntimeDebugger(request) => {
+                let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
+                match task.interp.prepare_runtime_debugger_send_completion(
+                    request,
+                    true,
+                    &terms,
+                    self.context.state.atom_table(),
+                ) {
+                    Ok(result) => Some(result),
+                    Err(failure) => {
+                        let failure =
+                            self.abort_selected_send_completion(task, &mut completion, failure);
+                        return RunningResidentSendSettlement::Fatal(failure);
+                    }
+                }
+            }
+            _ => None,
+        };
+        let postpublication_containment =
+            match self.prepare_running_process_bif_postpublication_containment() {
+                Ok(containment) => containment,
+                Err(_) => {
+                    return RunningResidentSendSettlement::Retry(
+                        crate::task::PendingResidentSend::Prepared {
+                            completion,
+                            provider_generation: expected_provider_generation,
+                            ordinary,
+                            seq_trace,
+                            payload,
+                        },
+                    );
+                }
+            };
         match self.commit_selected_native_fiber_send_prepublication(&mut completion) {
             SelectedNativeFiberPrepublication::Continue => {}
             SelectedNativeFiberPrepublication::CompleteNoProcess => {
@@ -16320,28 +16592,77 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         match completion {
             crate::task::PendingResidentSendCompletion::Beam(request) => {
-                match task.interp.complete_selected_send(request) {
-                    Ok(()) => RunningResidentSendSettlement::Installed(
+                task.interp.complete_selected_send(request);
+                if !self.has_current_resident_action() {
+                    drop(postpublication_containment);
+                    return RunningResidentSendSettlement::Installed(
                         crate::task::PendingResidentSendOutcome::BeamContinue,
-                    ),
-                    Err(failure) => RunningResidentSendSettlement::Fatal(failure),
+                    );
+                }
+                match self.drain_current_selected_staging(task, heap_scope) {
+                    ActiveSelectedStagingDrain::Drained {
+                        preclose_panic: None,
+                    } => {
+                        drop(postpublication_containment);
+                        RunningResidentSendSettlement::Installed(
+                            crate::task::PendingResidentSendOutcome::BeamContinue,
+                        )
+                    }
+                    ActiveSelectedStagingDrain::Parked { preclose_panic } => {
+                        if let Some(incident) = preclose_panic {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        drop(postpublication_containment);
+                        RunningResidentSendSettlement::Installed(
+                            crate::task::PendingResidentSendOutcome::BeamYield,
+                        )
+                    }
+                    ActiveSelectedStagingDrain::Drained {
+                        preclose_panic: Some(incident),
+                    } => {
+                        crate::host_attachment::retire_panic_contained(incident);
+                        drop(postpublication_containment);
+                        RunningResidentSendSettlement::Installed(
+                            crate::task::PendingResidentSendOutcome::BeamYield,
+                        )
+                    }
+                    ActiveSelectedStagingDrain::Fatal(mut fatal) => {
+                        if let Err(incident) =
+                            commit_contained_staged_failures(&mut self.context, &mut fatal)
+                        {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        let completion = crate::run_loop::PendingActiveBeamCompletion::new(
+                            self.process().pid.clone(),
+                            OwnedTerm::portable_small(0)
+                                .expect("zero belongs to the portable small domain"),
+                            crate::run_loop::PostBeamSlotEffect::None,
+                        );
+                        self.contain_running_process_bif_postpublication(
+                            task,
+                            heap_scope,
+                            postpublication_containment,
+                            completion,
+                        );
+                        RunningResidentSendSettlement::Installed(
+                            crate::task::PendingResidentSendOutcome::BeamYield,
+                        )
+                    }
                 }
             }
             crate::task::PendingResidentSendCompletion::RuntimeDebugger(request) => {
-                let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
-                match task.interp.complete_runtime_debugger_send(
+                drop(postpublication_containment);
+                task.interp.complete_runtime_debugger_send(
                     request,
-                    true,
-                    &terms,
-                    self.context.state.atom_table(),
-                ) {
-                    Ok(()) => RunningResidentSendSettlement::Installed(
-                        crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
-                    ),
-                    Err(failure) => RunningResidentSendSettlement::Fatal(failure),
-                }
+                    debugger_completion
+                        .expect("one prepared debugger send retains its result word"),
+                );
+                RunningResidentSendSettlement::Installed(
+                    crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
+                )
             }
             crate::task::PendingResidentSendCompletion::NativeFiber(completion) => {
+                drop(postpublication_containment);
                 match finish_selected_native_fiber_send(completion) {
                     Ok(outcome) => RunningResidentSendSettlement::Installed(
                         crate::task::PendingResidentSendOutcome::NativeFiber(outcome),
@@ -16353,11 +16674,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
             crate::task::PendingResidentSendCompletion::RustHost => {
+                drop(postpublication_containment);
                 RunningResidentSendSettlement::Installed(
                     crate::task::PendingResidentSendOutcome::RustHostComplete,
                 )
             }
             mut rustler @ crate::task::PendingResidentSendCompletion::RustlerNif { .. } => {
+                drop(postpublication_containment);
                 debug_assert!(rustler.complete_rustler_nif());
                 RunningResidentSendSettlement::Installed(
                     crate::task::PendingResidentSendOutcome::RustlerNifComplete,
@@ -16366,14 +16689,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             crate::task::PendingResidentSendCompletion::NifInit {
                 mut request,
                 code_server: _,
-            } => RunningResidentSendSettlement::Installed(
-                crate::task::PendingResidentSendOutcome::NifInitContinue(
-                    request
-                        .take()
-                        .expect("one completed NIF-init send retains its continuation"),
-                ),
-            ),
+            } => {
+                drop(postpublication_containment);
+                RunningResidentSendSettlement::Installed(
+                    crate::task::PendingResidentSendOutcome::NifInitContinue(
+                        request
+                            .take()
+                            .expect("one completed NIF-init send retains its continuation"),
+                    ),
+                )
+            }
             crate::task::PendingResidentSendCompletion::InetControl(pending) => {
+                drop(postpublication_containment);
                 RunningResidentSendSettlement::Installed(
                     crate::task::PendingResidentSendOutcome::InetControl(pending),
                 )
@@ -28288,7 +28615,6 @@ impl ProcessKernel {
                     attempt,
                     dreamvm_timer::now_ms().saturating_add(delay),
                 );
-                residents.queue_wakeup(pid);
                 return Ok(Some(DrivenBeam {
                     value,
                     prepared_terminal: None,
@@ -28369,7 +28695,6 @@ impl ProcessKernel {
                     let delay = selected_owner_exit_retry_delay_ms(attempt);
                     claim.repark_selected(attempt, dreamvm_timer::now_ms().saturating_add(delay));
                     drop(claim);
-                    residents.queue_wakeup(pid);
                     Ok(Some(DrivenBeam {
                         value,
                         prepared_terminal: None,
@@ -29253,10 +29578,27 @@ impl ProcessKernel {
             return ResidentStagedDrainOutcome::Missing;
         };
         if kind == ResidentExecutionKind::PendingSpawn {
+            self.residents
+                .claim_current_thread()
+                .expect("the pending child action stays on its exact Store home");
+            if let Some(mut lease) = self
+                .residents
+                .lease_pid(target)
+                .expect("a classified pending child retains Store authority")
+            {
+                lease.retain_immediate_general_service();
+                lease
+                    .restore_origin()
+                    .expect("one pending child retains its exact parked origin");
+            }
             return ResidentStagedDrainOutcome::PendingSpawn;
         }
 
         loop {
+            let action_owned = self
+                .residents
+                .resident_has_pending_action(target)
+                .unwrap_or(false);
             let transaction = match kind {
                 ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless => {
                     let atom_table = Arc::clone(&self.atom_table);
@@ -29281,6 +29623,9 @@ impl ProcessKernel {
                             let mut retirement_incident = false;
                             loop {
                                 let Some(front) = drain.claim_front() else {
+                                    if resident.has_current_pending_action() {
+                                        resident.complete_current_pending_action();
+                                    }
                                     break ResidentStagedDrainTransaction::Drained {
                                         retirement_incident,
                                     };
@@ -29308,6 +29653,9 @@ impl ProcessKernel {
                                         front,
                                     ) => {
                                         let retired = front.seal_admission_and_retire();
+                                        if resident.has_current_pending_action() {
+                                            resident.complete_current_pending_action();
+                                        }
                                         break ResidentStagedDrainTransaction::Fatal(
                                             contain_failed_resident_staged_front(retired, None),
                                         );
@@ -29379,6 +29727,9 @@ impl ProcessKernel {
                                             Err(()) => {
                                                 let retired = transaction
                                                     .seal_admission_after_source_transit();
+                                                if resident.has_current_pending_action() {
+                                                    resident.complete_current_pending_action();
+                                                }
                                                 break ResidentStagedDrainTransaction::Fatal(
                                                     contain_failed_resident_staged_front(
                                                         retired,
@@ -29396,10 +29747,14 @@ impl ProcessKernel {
                         let mut retirement_incident = false;
                         loop {
                             let step = lease
-                                .with_taskless_gc_scope(|process, mut heap_scope, store_roots| {
+                                .with_taskless_action_gc_scope(|process, mut heap_scope, store_roots, action| {
+                                    let mut action = action;
                                     let producer = process.inbox.producer();
                                     let mut drain = producer.begin_guarded_resident_drain();
                                     let Some(front) = drain.claim_front() else {
+                                        if let Some(action) = action.take() {
+                                            action.complete();
+                                        }
                                         return TasklessResidentStagedDrainStep::Terminal(
                                             ResidentStagedDrainTransaction::Drained {
                                                 retirement_incident: false,
@@ -29430,6 +29785,9 @@ impl ProcessKernel {
                                             front,
                                         ) => {
                                             let retired = front.seal_admission_and_retire();
+                                            if let Some(action) = action.take() {
+                                                action.complete();
+                                            }
                                             return TasklessResidentStagedDrainStep::Terminal(
                                                 ResidentStagedDrainTransaction::Fatal(
                                                     contain_failed_resident_staged_front(
@@ -29495,6 +29853,9 @@ impl ProcessKernel {
                                                 Err(()) => {
                                                     let retired = transaction
                                                         .seal_admission_after_source_transit();
+                                                    if let Some(action) = action.take() {
+                                                        action.complete();
+                                                    }
                                                     TasklessResidentStagedDrainStep::Terminal(
                                                         ResidentStagedDrainTransaction::Fatal(
                                                             contain_failed_resident_staged_front(
@@ -29538,9 +29899,8 @@ impl ProcessKernel {
                     | ResidentExecutionKind::RustHost
                     | ResidentExecutionKind::PendingSpawn => unreachable!(),
                 };
-                    lease
-                        .restore_origin()
-                        .expect("a guarded staging drain restores exact resident membership");
+                    finish_selected_staged_action_lease(lease, kind, &transaction, action_owned)
+                        .expect("one staged action consumes its exact lease disposition");
                     transaction
                 }
                 ResidentExecutionKind::Fiber | ResidentExecutionKind::RustHost => {
@@ -29555,12 +29915,16 @@ impl ProcessKernel {
                         return ResidentStagedDrainOutcome::Missing;
                     };
                     let transaction = lease.with_exact_resident(|mut resident, _heap_scope| {
+                    let mut retirement_incident = false;
                     let producer = resident.process().inbox.producer();
                     let mut drain = producer.begin_guarded_resident_drain();
                     loop {
                         let Some(front) = drain.claim_front() else {
+                            if resident.has_current_pending_action() {
+                                resident.complete_current_pending_action();
+                            }
                             break ResidentStagedDrainTransaction::Drained {
-                                retirement_incident: false,
+                                retirement_incident,
                             };
                         };
                         if front.is_selected_introspect_request() {
@@ -29601,6 +29965,9 @@ impl ProcessKernel {
                                 front,
                             ) => {
                                 let retired = front.seal_admission_and_retire();
+                                if resident.has_current_pending_action() {
+                                    resident.complete_current_pending_action();
+                                }
                                 break ResidentStagedDrainTransaction::Fatal(
                                     contain_failed_resident_staged_front(retired, None),
                                 );
@@ -29610,9 +29977,12 @@ impl ProcessKernel {
                             .process_mut()
                             .publish_running_rootless_resident_inbox(publication);
                         match publication {
-                            Ok(_) => {}
+                            Ok(incident) => retirement_incident |= incident,
                             Err(publication) => {
                                 let retired = publication.seal_admission_and_retire();
+                                if resident.has_current_pending_action() {
+                                    resident.complete_current_pending_action();
+                                }
                                 break ResidentStagedDrainTransaction::Fatal(
                                     contain_failed_resident_staged_front(retired, None),
                                 );
@@ -29620,9 +29990,8 @@ impl ProcessKernel {
                         };
                     }
                 });
-                    lease
-                        .restore_origin()
-                        .expect("a native staged drain restores exact resident membership");
+                    finish_selected_staged_action_lease(lease, kind, &transaction, action_owned)
+                        .expect("one native staged action consumes its exact lease disposition");
                     transaction
                 }
                 ResidentExecutionKind::PendingSpawn => unreachable!(),
@@ -31443,20 +31812,6 @@ impl ProcessKernel {
 
         let mut owned = Some(owned);
         let mut plan = Some(plan);
-        let mut prepared_wake = match dreamvm_resources::PreparedOwnedBatch::try_with_capacity(1) {
-            Ok(prepared) => prepared,
-            Err(_) => {
-                if retire_selected_device_apply_attempt(&mut owned, &mut plan) {
-                    return SelectedDeviceApplyPublication::Fatal {
-                        failure: ResidentMailboxPublicationFailure::OutputAllocation,
-                        retirement_incident: true,
-                    };
-                }
-                return SelectedDeviceApplyPublication::Retry;
-            }
-        };
-        prepared_wake.push_prepared(target.clone());
-
         let atom_table = Arc::clone(&self.atom_table);
         let (state, residents, absence) = match self.split_resident_gc_owner(target) {
             Ok(parts) => parts,
@@ -31772,9 +32127,7 @@ impl ProcessKernel {
                 let postcommit_failure = postcommit_failure.or_else(|| {
                     inject_postcommit_failure.then_some(ResidentSeatError::RecoveryPending)
                 });
-                if wake == ResidentDeliveryWake::Owner {
-                    residents.commit_prepared_wakeup(prepared_wake);
-                }
+                let _ = wake;
                 SelectedDeviceApplyPublication::Published {
                     outcome,
                     postcommit_failure,
@@ -32385,9 +32738,7 @@ impl ProcessKernel {
                 let incident =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(unused_tag)))
                         .err();
-                if wake == ResidentDeliveryWake::Owner {
-                    residents.queue_wakeup(target);
-                }
+                let _ = (target, wake);
                 SelectedDistSpawnReplyPublication::Settled {
                     incident,
                     retirement_incident,
@@ -32696,9 +33047,7 @@ impl ProcessKernel {
         };
         finish_selected_lease_disposition(lease, disposition)
             .map_err(ResidentMailboxPublicationFailure::Resident)?;
-        if wake == ResidentDeliveryWake::Owner {
-            residents.queue_wakeup(outcome.target.clone());
-        }
+        let _ = wake;
         Ok(Some(outcome))
     }
 
@@ -34149,7 +34498,6 @@ impl ProcessKernel {
                 0,
                 dreamvm_timer::now_ms(),
             );
-            residents.queue_wakeup(pending_pid);
             return Ok(ResidentTerminalStart::Deferred);
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -34487,7 +34835,6 @@ impl ProcessKernel {
                     return Ok(ResidentTerminalStart::Missing);
                 };
                 let pid = claim.park_override(retry, message, 0, dreamvm_timer::now_ms());
-                self.residents.queue_wakeup(pid);
                 Ok(ResidentTerminalStart::Deferred)
             }
             SelectedSupervisedHostStop::LivePanicked { message } => {
@@ -34649,7 +34996,6 @@ impl ProcessKernel {
                     next_attempt,
                     dreamvm_timer::now_ms().saturating_add(delay),
                 );
-                self.residents.queue_wakeup(pid);
                 Ok(ResidentTerminalStart::Deferred)
             }
             SelectedOwnerExitPrepareDisposition::Capacity
@@ -34694,7 +35040,6 @@ impl ProcessKernel {
                     next_attempt,
                     dreamvm_timer::now_ms().saturating_add(delay),
                 );
-                self.residents.queue_wakeup(pid);
                 Ok(ResidentTerminalStart::Deferred)
             }
         }
@@ -35098,7 +35443,6 @@ impl ProcessKernel {
                 now_ms,
             )
         };
-        self.residents.queue_wakeup(pending_pid);
         Ok(None)
     }
 
@@ -35539,6 +35883,35 @@ impl ProcessKernel {
             self.residents.rotate_pending_service_front();
         }
         None
+    }
+
+    /// Observe the exact-generation resident at the owner-action FIFO front.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn pending_resident_action_front(&self) -> Option<DreamPid> {
+        self.residents.pending_action_front_pid()
+    }
+
+    /// Snapshot the finite owner-action frontier for one scheduler turn.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn pending_resident_action_len(&self) -> usize {
+        self.residents
+            .pending_len(crate::resident_store::PendingResidentKind::Action)
+    }
+
+    /// Commit one exact routed owner action after its sibling handoff arrives.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_routed_resident_action(
+        &mut self,
+        request: dreamvm_process::PreparedResidentPostleaseReconcile,
+    ) -> bool {
+        self.with_resident_owner(|owner| {
+            let prepared = match ResidentOwner::prepare_postlease_reconcile(owner, request) {
+                Ok(prepared) => prepared,
+                Err(_) => return false,
+            };
+            ResidentOwner::commit_postlease_reconcile(owner, prepared);
+            true
+        })
     }
 
     /// Re-arm one still-current service observation after a retryable result.
@@ -38622,12 +38995,6 @@ impl ProcessKernel {
         }
         activation.publish();
         lease.finish_parked();
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            if self.resident_has_staged_ingress(pid) {
-                self.queue_wakeup(pid.clone());
-            }
-        }
         true
     }
 
@@ -38723,12 +39090,6 @@ impl ProcessKernel {
         activation.publish();
         lease.finish_parked();
         self.host_attachments.mark_active_gated(pid, key, gate);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            if self.resident_has_staged_ingress(pid) {
-                self.queue_wakeup(pid.clone());
-            }
-        }
         true
     }
 
@@ -40766,7 +41127,6 @@ impl ProcessKernel {
             }
             return false;
         }
-        self.queue_wakeup(caller);
         true
     }
 
@@ -42687,17 +43047,32 @@ impl ProcessKernel {
                         continue;
                     }
                     let from_key = from.clone();
-                    let should_wake = self
-                        .with_resident_mut(&from_key, |process| {
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    let _ = self
+                        .with_rescheduled_resident_mut(&from_key, |process| {
                             process.push_signal(Signal::UnlinkAck {
                                 from: resident_pid.clone(),
                                 id,
                             });
-                            process.status == ProcessStatus::Waiting
+                            if process.status == ProcessStatus::Waiting {
+                                process.status = ProcessStatus::Runnable;
+                            }
                         })
-                        .unwrap_or(false);
-                    if should_wake {
-                        self.queue_wakeup(from.clone());
+                        .is_some();
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    {
+                        let should_wake = self
+                            .with_resident_mut(&from_key, |process| {
+                                process.push_signal(Signal::UnlinkAck {
+                                    from: resident_pid.clone(),
+                                    id,
+                                });
+                                process.status == ProcessStatus::Waiting
+                            })
+                            .unwrap_or(false);
+                        if should_wake {
+                            self.queue_wakeup(from.clone());
+                        }
                     }
                 }
                 Signal::UnlinkAck { from, id } => {
@@ -44905,7 +45280,7 @@ impl ProcessKernel {
     }
 
     /// Resume every sender parked on one distribution port.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn resume_dist_port(&mut self, dist_port: &dreamvm_term::Port) {
         self.with_resident_owner(|owner| owner.resume_dist_port(dist_port));
     }
@@ -45073,66 +45448,89 @@ impl ProcessKernel {
                     payload,
                     timer_ref,
                     kind,
-                } => {
-                    self.forget_selected_native_timer_owner(&timer_ref);
-                    match kind {
-                        dreamvm_timer::DeliveryKind::ReceiveTimeout
-                        | dreamvm_timer::DeliveryKind::AwaitTimeout
-                        | dreamvm_timer::DeliveryKind::FiberWake => {
+                } => match kind {
+                    dreamvm_timer::DeliveryKind::ReceiveTimeout => {
+                        let dreamvm_timer::SelectedTimerDestination::Pid(target) = destination
+                        else {
                             if let Some(payload) = payload {
                                 retire_contained(payload);
                             }
-                            let dreamvm_timer::SelectedTimerDestination::Pid(target) = destination
-                            else {
-                                return 1;
-                            };
-                            match kind {
-                                dreamvm_timer::DeliveryKind::ReceiveTimeout => {
-                                    self.with_resident_ops(|residents| {
-                                        residents.fire_receive_timeout(&target, &timer_ref)
-                                    });
-                                }
-                                dreamvm_timer::DeliveryKind::FiberWake => {
-                                    self.with_resident_ops(|residents| {
-                                        residents.fire_fiber_wake(&target, &timer_ref)
-                                    });
-                                }
-                                // Selected mailbox waits use the resident receive
-                                // service and never arm this retired legacy kind.
-                                dreamvm_timer::DeliveryKind::AwaitTimeout => {}
-                                dreamvm_timer::DeliveryKind::Wrapped
-                                | dreamvm_timer::DeliveryKind::Bare => unreachable!(),
-                            }
+                            self.forget_selected_native_timer_owner(&timer_ref);
+                            return 1;
+                        };
+                        if !self.settle_selected_receive_timeout(&target, &timer_ref) {
+                            pending.restore(PendingSelectedTimerDeliveryState::Due {
+                                destination: dreamvm_timer::SelectedTimerDestination::Pid(target),
+                                payload,
+                                timer_ref,
+                                kind,
+                            });
+                            self.pending_selected_timer_delivery = Some(pending);
                             return 1;
                         }
-                        dreamvm_timer::DeliveryKind::Wrapped
-                        | dreamvm_timer::DeliveryKind::Bare => {
-                            let Some(payload) = payload else {
-                                return 1;
-                            };
-                            let target = match destination {
-                                dreamvm_timer::SelectedTimerDestination::Pid(target) => {
-                                    Some(target)
-                                }
-                                dreamvm_timer::SelectedTimerDestination::Name(name) => self
-                                    .services
-                                    .whereis_name(&AtomIndex::pack(name, 0, 0))
-                                    .and_then(|registered| match registered {
-                                        RegName::Pid(target) => Some(target),
-                                        RegName::Port(_) => None,
-                                    }),
-                            };
-                            let Some(target) = target else {
-                                retire_contained(payload);
-                                return 1;
-                            };
-                            pending.restore(PendingSelectedTimerDeliveryState::Resolved {
-                                target,
-                                payload,
-                            });
+                        if let Some(payload) = payload {
+                            retire_contained(payload);
                         }
+                        self.forget_selected_native_timer_owner(&timer_ref);
+                        return 1;
                     }
-                }
+                    dreamvm_timer::DeliveryKind::FiberWake => {
+                        let dreamvm_timer::SelectedTimerDestination::Pid(target) = destination
+                        else {
+                            if let Some(payload) = payload {
+                                retire_contained(payload);
+                            }
+                            self.forget_selected_native_timer_owner(&timer_ref);
+                            return 1;
+                        };
+                        if !self.settle_selected_fiber_wake(&target, &timer_ref) {
+                            pending.restore(PendingSelectedTimerDeliveryState::Due {
+                                destination: dreamvm_timer::SelectedTimerDestination::Pid(target),
+                                payload,
+                                timer_ref,
+                                kind,
+                            });
+                            self.pending_selected_timer_delivery = Some(pending);
+                            return 1;
+                        }
+                        if let Some(payload) = payload {
+                            retire_contained(payload);
+                        }
+                        self.forget_selected_native_timer_owner(&timer_ref);
+                        return 1;
+                    }
+                    dreamvm_timer::DeliveryKind::AwaitTimeout => {
+                        if let Some(payload) = payload {
+                            retire_contained(payload);
+                        }
+                        self.forget_selected_native_timer_owner(&timer_ref);
+                        return 1;
+                    }
+                    dreamvm_timer::DeliveryKind::Wrapped | dreamvm_timer::DeliveryKind::Bare => {
+                        self.forget_selected_native_timer_owner(&timer_ref);
+                        let Some(payload) = payload else {
+                            return 1;
+                        };
+                        let target = match destination {
+                            dreamvm_timer::SelectedTimerDestination::Pid(target) => Some(target),
+                            dreamvm_timer::SelectedTimerDestination::Name(name) => self
+                                .services
+                                .whereis_name(&AtomIndex::pack(name, 0, 0))
+                                .and_then(|registered| match registered {
+                                    RegName::Pid(target) => Some(target),
+                                    RegName::Port(_) => None,
+                                }),
+                        };
+                        let Some(target) = target else {
+                            retire_contained(payload);
+                            return 1;
+                        };
+                        pending.restore(PendingSelectedTimerDeliveryState::Resolved {
+                            target,
+                            payload,
+                        });
+                    }
+                },
                 PendingSelectedTimerDeliveryState::Resolved { target, payload } => {
                     let route = match self.state.prepare_resident_delivery_route(&target) {
                         Ok(Some(route)) => route,
@@ -45189,6 +45587,52 @@ impl ProcessKernel {
                     return 1;
                 }
             }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_selected_receive_timeout(&mut self, target: &DreamPid, timer_ref: &DreamRef) -> bool {
+        let present = self.contains_resident(target);
+        match self.with_rescheduled_resident_mut(target, |process| {
+            if process.receive_timer.as_ref() != Some(timer_ref) {
+                return;
+            }
+            process.receive_timer = None;
+            process.receive_timed_out = process.receive_timeout_ip.take();
+            if process.wake_eligible() {
+                process.status = ProcessStatus::Runnable;
+            }
+        }) {
+            Some(()) => true,
+            None => !present,
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_selected_fiber_wake(&mut self, target: &DreamPid, timer_ref: &DreamRef) -> bool {
+        let prepared = match self
+            .residents
+            .prepare_pending_pid(target, PendingResidentKind::Trap)
+        {
+            Ok(prepared) => prepared,
+            Err(ResidentSeatError::StaleDirectory | ResidentSeatError::ForeignPid) => return true,
+            Err(_) => return false,
+        };
+        let present = self.contains_resident(target);
+        let publish = self.with_rescheduled_resident_mut(target, |process| {
+            if process.fiber_wake_timer() != Some(timer_ref) {
+                return false;
+            }
+            process.take_fiber_wake_timer();
+            process.flags.is_fiber && process.pending_trap.is_some()
+        });
+        match publish {
+            Some(true) => {
+                self.residents.commit_prepared_pending(prepared);
+                true
+            }
+            Some(false) => true,
+            None => !present,
         }
     }
 
@@ -45725,11 +46169,6 @@ impl ProcessKernel {
         self.residents.pending_wakeup_nominations()
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-    pub(crate) fn pending_wakeup_nominations(&self) -> Vec<DreamPid> {
-        self.residents.pending_wakeup_nominations()
-    }
-
     /// Read one resident held by this owner.
     pub(crate) fn with_resident<R>(
         &self,
@@ -45939,6 +46378,8 @@ impl ProcessKernel {
         };
         match disposition {
             CurrentLeaseDisposition::Restore => lease.restore_origin()?,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            CurrentLeaseDisposition::Parked => lease.finish_parked(),
             CurrentLeaseDisposition::Queued => {
                 let _queued = lease.finish_queued(false);
             }
@@ -46106,12 +46547,13 @@ impl ProcessKernel {
     }
 
     /// Record that `pid` may have become runnable.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn queue_wakeup(&mut self, pid: DreamPid) {
         self.residents.queue_wakeup(pid);
     }
 
     /// Take every nominated wake.
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn take_pending_wakeups(&mut self) -> Vec<DreamPid> {
         self.residents.take_pending_wakeups()
     }
@@ -46176,6 +46618,49 @@ impl ProcessKernel {
             }
             self.state.route_control_to_home(home, signal)
         }
+    }
+
+    /// Resume one autoload waiter through an exact-generation owner action.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn publish_selected_autoload_ready(&mut self, target: &DreamPid) -> bool {
+        let route = match self.state.pid_directory_handle().resolve_route(target) {
+            Ok(route) => route,
+            Err(_) => return false,
+        };
+        let home = match route.state() {
+            dreamvm_process::ResolvedPidRouteState::PendingSpawn { home }
+            | dreamvm_process::ResolvedPidRouteState::Active { home } => home,
+            dreamvm_process::ResolvedPidRouteState::Moving { .. } => return false,
+        };
+        if self.state.cross_sched_home() == Some(home) || self.contains_resident(target) {
+            return self.commit_routed_resident_action(
+                dreamvm_process::PreparedResidentPostleaseReconcile::autoload_ready(route),
+            );
+        }
+        let signal = dreamvm_resources::cross_sched::CrossSchedSignal::AutoloadReady {
+            target: target.clone(),
+        };
+        let routed = match dreamvm_process::RoutedPidSignal::new(route, signal) {
+            Ok(routed) => routed,
+            Err(_) => return false,
+        };
+        self.state.repost_routed_pid_signal(home, routed)
+    }
+
+    /// Release one dead suspender under the target's current exact generation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_selected_release_suspend(
+        &mut self,
+        target: &DreamPid,
+        suspender: DreamPid,
+    ) -> bool {
+        let route = match self.state.pid_directory_handle().resolve_route(target) {
+            Ok(route) => route,
+            Err(_) => return false,
+        };
+        self.commit_routed_resident_action(
+            dreamvm_process::PreparedResidentPostleaseReconcile::release_suspend(route, suspender),
+        )
     }
 
     /// Drive installed Rust hosts and report each host's work to `observe`.
@@ -48706,6 +49191,8 @@ mod tests {
                 } else {
                     match disposition {
                         CurrentLeaseDisposition::Restore => lease.finish_parked(),
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        CurrentLeaseDisposition::Parked => lease.finish_parked(),
                         CurrentLeaseDisposition::Queued => {
                             let _queued = lease.finish_queued(false);
                         }

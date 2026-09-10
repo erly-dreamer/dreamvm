@@ -960,6 +960,7 @@ impl Scheduler {
     /// unified "signal-enqueued, schedule if parked" gate. DREAM splits it
     /// across this drain (for out-of-slot events) and the per-slot
     /// `signal_wakeups` drain (for in-slot BIF calls).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(super) fn drain_resident_signal_wakeups(&mut self) {
         // Take the list by value so the loop body can freely re-borrow the
         // process kernel. `drain` (not `into_iter`) keeps its capacity; hand it
@@ -1031,6 +1032,56 @@ impl Scheduler {
         // next slot's wakeups reuse the allocation. If the loop body enqueued
         // fresh wakeups into the field, those are kept and this buffer dropped.
         self.kernel.restore_wakeups_buffer(pending);
+    }
+
+    /// Drive at most one exact-generation resident action under its owner.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(super) fn drain_resident_signal_wakeups(&mut self) {
+        let frontier = self.kernel.pending_resident_action_len();
+        for _ in 0..frontier {
+            let Some(pid) = self.kernel.pending_resident_action_front() else {
+                break;
+            };
+            if self.kernel.resident_has_pending_owner_exit(&pid) {
+                break;
+            }
+            if self.kernel.resident_has_pending_service(&pid)
+                && !self.kernel.resident_has_staged_high_priority_signal(&pid)
+            {
+                break;
+            }
+            match self.kernel.drain_selected_resident_staging(&pid) {
+                crate::process_kernel::ResidentStagedDrainOutcome::Missing => {}
+                crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
+                | crate::process_kernel::ResidentStagedDrainOutcome::Parked => {
+                    break;
+                }
+                crate::process_kernel::ResidentStagedDrainOutcome::Fatal(fatal) => {
+                    self.kernel.finish_resident_staged_fatal(&pid, fatal);
+                }
+                crate::process_kernel::ResidentStagedDrainOutcome::Drained {
+                    retirement_incident,
+                } => {
+                    if retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::staged_delivery",
+                            "staged delivery committed after contained owner retirement panic"
+                        );
+                    }
+                }
+                crate::process_kernel::ResidentStagedDrainOutcome::IntrospectBoundary {
+                    retirement_incident,
+                } => {
+                    if retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::staged_delivery",
+                            "introspection prefix committed after contained owner retirement panic"
+                        );
+                    }
+                    break;
+                }
+            }
+        }
     }
 
     /// Apply the full holder and status wake policy after stable ingress is
@@ -1468,8 +1519,8 @@ impl Scheduler {
                             process.status = ProcessStatus::Waiting;
                         });
                     }
-                    if resume_target || self.kernel.resident_has_staged_ingress(pid) {
-                        self.kernel.queue_wakeup(pid.clone());
+                    if resume_target {
+                        let _ = self.kernel.publish_pending_trap(pid);
                     }
                 }
                 Ok(false) => {}
@@ -2410,7 +2461,7 @@ impl Scheduler {
             && let Ok(mut guard) = slot.lock()
         {
             *guard = Some(result);
-            self.kernel.queue_wakeup(requester.clone());
+            let _ = self.kernel.publish_pending_trap(requester);
         }
     }
 
@@ -2747,6 +2798,37 @@ impl Scheduler {
         }
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn apply_local_routed_pid_signal(&mut self, routed: RoutedPidSignal) {
+        let (route, signal) = routed.into_parts();
+        match signal {
+            CrossSchedSignal::Wake { target: _ } => {
+                let _ = self.kernel.commit_routed_resident_action(
+                    dreamvm_process::PreparedResidentPostleaseReconcile::stable_ingress(route),
+                );
+            }
+            CrossSchedSignal::ReleaseSuspend { target, suspender } => {
+                if self.local_pid_key(&target).is_none() {
+                    return;
+                }
+                let _ = self.kernel.commit_routed_resident_action(
+                    dreamvm_process::PreparedResidentPostleaseReconcile::release_suspend(
+                        route, suspender,
+                    ),
+                );
+            }
+            CrossSchedSignal::AutoloadReady { target: _ } => {
+                let _ = self.kernel.commit_routed_resident_action(
+                    dreamvm_process::PreparedResidentPostleaseReconcile::autoload_ready(route),
+                );
+            }
+            _ => {
+                debug_assert!(false, "the exact delivery lane carried another record");
+            }
+        }
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn apply_local_routed_pid_signal(&mut self, routed: RoutedPidSignal) {
         let (_, signal) = routed.into_parts();
         match signal {
@@ -2768,46 +2850,7 @@ impl Scheduler {
     fn apply_staged_delivery_wake(&mut self, target: DreamPid) {
         #[cfg(feature = "term-heap-kernel-migration")]
         {
-            if self.kernel.resident_has_pending_owner_exit(&target) {
-                return;
-            }
-            match self.kernel.drain_selected_resident_staging(&target) {
-                crate::process_kernel::ResidentStagedDrainOutcome::Missing => return,
-                crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
-                | crate::process_kernel::ResidentStagedDrainOutcome::Parked => {
-                    self.nominate_selected_resident_service(&target, 0);
-                    return;
-                }
-                crate::process_kernel::ResidentStagedDrainOutcome::Fatal(fatal) => {
-                    self.kernel.finish_resident_staged_fatal(&target, fatal);
-                    return;
-                }
-                crate::process_kernel::ResidentStagedDrainOutcome::Drained {
-                    retirement_incident,
-                } => {
-                    if retirement_incident {
-                        tracing::error!(
-                            target: "dreamvm_sched::staged_delivery",
-                            "staged delivery committed after contained owner retirement panic"
-                        );
-                    }
-                }
-                crate::process_kernel::ResidentStagedDrainOutcome::IntrospectBoundary {
-                    retirement_incident,
-                } => {
-                    if retirement_incident {
-                        tracing::error!(
-                            target: "dreamvm_sched::staged_delivery",
-                            "routed introspection prefix committed after contained owner retirement panic"
-                        );
-                    }
-                    if !self.finish_drained_resident_signal_wakeup(&target, true) {
-                        self.nominate_selected_resident_service(&target, 0);
-                    }
-                    return;
-                }
-            }
-            self.kernel.queue_wakeup(target);
+            let _ = target;
             return;
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -3574,6 +3617,11 @@ impl Scheduler {
                 self.apply_staged_delivery_wake(target);
             }
 
+            #[cfg(feature = "term-heap-kernel-migration")]
+            CrossSchedSignal::AutoloadReady { target } => {
+                let _ = self.kernel.publish_selected_autoload_ready(&target);
+            }
+
             // A cross-process introspection request cannot be answered here:
             // the snapshot values
             // (call_stack / pdict / ip) live in the layer-7 `ProcessImpl`,
@@ -3727,7 +3775,7 @@ impl Scheduler {
                     *guard = Some(result);
                     // Wake the requester so `resume_completed_traps` polls its
                     // now-resolvable trap promptly (the requester is `TrapWaiting`).
-                    self.kernel.queue_wakeup(target);
+                    let _ = self.kernel.publish_pending_trap(&target);
                 }
             }
 
@@ -3902,6 +3950,13 @@ impl Scheduler {
                 if self.local_pid_key(&target).is_none() {
                     return;
                 }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let _ = self
+                        .kernel
+                        .commit_selected_release_suspend(&target, suspender);
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 self.kernel.with_resident_ops(|residents| {
                     residents.release_suspend_of(&suspender, &target)
                 });
@@ -4099,6 +4154,7 @@ impl Scheduler {
     /// interpreter loop of its own. Rust hosts and fibers share this path.
     fn drain_native_process_signals(&mut self, pid: &DreamPid) {
         self.kernel.drain_native_process_signals(pid);
+        #[cfg(feature = "term-heap-kernel-migration")]
         if self
             .kernel
             .with_resident(pid, dreamvm_process::Process::has_deferred_message_builders)
@@ -4107,7 +4163,9 @@ impl Scheduler {
             // One native drain advances one bounded builder slice. Publish a
             // fresh owner-thread turn instead of looping through an unbounded
             // charlist in this one.
-            self.kernel.queue_wakeup(pid.clone());
+            let _ = self
+                .kernel
+                .nominate_pending_resident_service(pid, 0, dreamvm_timer::now_ms());
         }
     }
 
@@ -7936,10 +7994,9 @@ impl Scheduler {
         if installed.is_none() {
             return;
         }
-        self.kernel.with_resident_mut(&fiber, |process| {
+        self.kernel.with_rescheduled_resident_mut(&fiber, |process| {
             process.status = ProcessStatus::Runnable;
         });
-        self.kernel.queue_wakeup(fiber);
     }
 
     /// Cross one selected resolver request into a private `whereis_name/1`
@@ -8060,10 +8117,9 @@ impl Scheduler {
         if installed.is_none() {
             return;
         }
-        self.kernel.with_resident_mut(&fiber, |process| {
+        self.kernel.with_rescheduled_resident_mut(&fiber, |process| {
             process.status = ProcessStatus::Runnable;
         });
-        self.kernel.queue_wakeup(fiber);
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -8278,10 +8334,9 @@ impl Scheduler {
         if installed.is_none() {
             return;
         }
-        self.kernel.with_resident_mut(&fiber, |process| {
+        self.kernel.with_rescheduled_resident_mut(&fiber, |process| {
             process.status = ProcessStatus::Runnable;
         });
-        self.kernel.queue_wakeup(fiber);
     }
 
     /// Route a transient applier's raised exception without first collapsing
@@ -12440,12 +12495,14 @@ impl Scheduler {
         }
         if self
             .kernel
-            .with_resident_mut(&target, |proc| {
+            .with_rescheduled_resident_mut(&target, |proc| {
                 proc.push_signal(Signal::Demonitor { ref_id: mref });
+                if proc.wake_eligible() {
+                    proc.status = ProcessStatus::Runnable;
+                }
             })
             .is_some()
         {
-            self.kernel.queue_wakeup(target);
         }
     }
 
@@ -12860,7 +12917,11 @@ impl Scheduler {
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
                         if should_wake && let Some(owner) = self.kernel.resident_pid(&owner) {
-                            self.kernel.queue_wakeup(owner);
+                            let _ = self.kernel.nominate_pending_resident_service(
+                                &owner,
+                                0,
+                                dreamvm_timer::now_ms(),
+                            );
                         }
                     }
                     crate::process_kernel::SelectedSocketDataAdmission::Absent => {}
@@ -12896,7 +12957,11 @@ impl Scheduler {
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
                         if should_wake && let Some(owner) = self.kernel.resident_pid(&owner) {
-                            self.kernel.queue_wakeup(owner);
+                            let _ = self.kernel.nominate_pending_resident_service(
+                                &owner,
+                                0,
+                                dreamvm_timer::now_ms(),
+                            );
                         }
                     }
                     crate::process_kernel::SelectedSocketDataAdmission::Absent => {}
@@ -12935,7 +13000,11 @@ impl Scheduler {
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
                         if should_wake && let Some(owner) = self.kernel.resident_pid(&owner) {
-                            self.kernel.queue_wakeup(owner);
+                            let _ = self.kernel.nominate_pending_resident_service(
+                                &owner,
+                                0,
+                                dreamvm_timer::now_ms(),
+                            );
                         }
                     }
                     crate::process_kernel::SelectedSocketDataAdmission::Absent => {}
@@ -12974,7 +13043,11 @@ impl Scheduler {
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
                         if should_wake && let Some(owner) = self.kernel.resident_pid(&owner) {
-                            self.kernel.queue_wakeup(owner);
+                            let _ = self.kernel.nominate_pending_resident_service(
+                                &owner,
+                                0,
+                                dreamvm_timer::now_ms(),
+                            );
                         }
                     }
                     crate::process_kernel::SelectedSocketDataAdmission::Absent => {}
@@ -13013,7 +13086,11 @@ impl Scheduler {
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
                         if should_wake && let Some(owner) = self.kernel.resident_pid(&owner) {
-                            self.kernel.queue_wakeup(owner);
+                            let _ = self.kernel.nominate_pending_resident_service(
+                                &owner,
+                                0,
+                                dreamvm_timer::now_ms(),
+                            );
                         }
                     }
                     crate::process_kernel::SelectedSocketDataAdmission::Absent => {}
@@ -13052,7 +13129,11 @@ impl Scheduler {
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
                         if should_wake && let Some(owner) = self.kernel.resident_pid(&owner) {
-                            self.kernel.queue_wakeup(owner);
+                            let _ = self.kernel.nominate_pending_resident_service(
+                                &owner,
+                                0,
+                                dreamvm_timer::now_ms(),
+                            );
                         }
                     }
                     crate::process_kernel::SelectedSocketDataAdmission::Absent => {}
@@ -13091,7 +13172,11 @@ impl Scheduler {
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
                         if should_wake && let Some(owner) = self.kernel.resident_pid(&owner) {
-                            self.kernel.queue_wakeup(owner);
+                            let _ = self.kernel.nominate_pending_resident_service(
+                                &owner,
+                                0,
+                                dreamvm_timer::now_ms(),
+                            );
                         }
                     }
                     crate::process_kernel::SelectedSocketDataAdmission::Absent => {}
@@ -13133,7 +13218,11 @@ impl Scheduler {
                             // arrival-positioned placeholder is already
                             // visible before this wake becomes observable.
                             if let Some(owner) = self.kernel.resident_pid(&owner) {
-                                self.kernel.queue_wakeup(owner);
+                                let _ = self.kernel.nominate_pending_resident_service(
+                                    &owner,
+                                    0,
+                                    dreamvm_timer::now_ms(),
+                                );
                             }
                         }
                     }
@@ -14688,14 +14777,13 @@ impl Scheduler {
                     }
                     let _ = self.kernel.arm_fiber_wake(pid, deadline_ms);
                     self.schedule_timer_wake(deadline_ms.saturating_sub(now));
-                    self.kernel.with_resident_mut(pid, |process| {
+                    self.kernel.with_rescheduled_resident_mut(pid, |process| {
                         process.set_fiber_park(FiberPark::EvalPending {
                             runner: None,
                             deadline_ms,
                         });
                         process.status = ProcessStatus::Runnable;
                     });
-                    self.kernel.queue_wakeup(dream_pid);
                     return false;
                 }
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -14836,10 +14924,9 @@ impl Scheduler {
                         });
                         return true;
                     }
-                    self.kernel.with_resident_mut(pid, |proc| {
+                    self.kernel.with_rescheduled_resident_mut(pid, |proc| {
                         proc.status = dreamvm_process::ProcessStatus::Runnable;
                     });
-                    self.kernel.queue_wakeup(dream_pid);
                     return false;
                 }
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -14876,11 +14963,10 @@ impl Scheduler {
                     if installed.is_none() {
                         return true;
                     }
-                    self.kernel.with_resident_mut(pid, |process| {
+                    self.kernel.with_rescheduled_resident_mut(pid, |process| {
                         process.set_fiber_park(FiberPark::ResolverPending { runner: None });
                         process.status = ProcessStatus::Runnable;
                     });
-                    self.kernel.queue_wakeup(dream_pid);
                     return false;
                 }
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -14909,10 +14995,9 @@ impl Scheduler {
                     if installed.is_none() {
                         return true;
                     }
-                    self.kernel.with_resident_mut(pid, |process| {
+                    self.kernel.with_rescheduled_resident_mut(pid, |process| {
                         process.status = ProcessStatus::Runnable;
                     });
-                    self.kernel.queue_wakeup(dream_pid);
                     return false;
                 }
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -14951,10 +15036,9 @@ impl Scheduler {
                     if installed.is_none() {
                         return true;
                     }
-                    self.kernel.with_resident_mut(pid, |process| {
+                    self.kernel.with_rescheduled_resident_mut(pid, |process| {
                         process.status = ProcessStatus::Runnable;
                     });
-                    self.kernel.queue_wakeup(dream_pid);
                     return false;
                 }
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -14987,10 +15071,9 @@ impl Scheduler {
                     if installed.is_none() {
                         return true;
                     }
-                    self.kernel.with_resident_mut(pid, |process| {
+                    self.kernel.with_rescheduled_resident_mut(pid, |process| {
                         process.status = ProcessStatus::Runnable;
                     });
-                    self.kernel.queue_wakeup(dream_pid);
                     return false;
                 }
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -15034,10 +15117,9 @@ impl Scheduler {
                     if installed.is_none() {
                         return true;
                     }
-                    self.kernel.with_resident_mut(pid, |process| {
+                    self.kernel.with_rescheduled_resident_mut(pid, |process| {
                         process.status = ProcessStatus::Runnable;
                     });
-                    self.kernel.queue_wakeup(dream_pid);
                     return false;
                 }
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -15074,10 +15156,9 @@ impl Scheduler {
                     if installed.is_none() {
                         return true;
                     }
-                    self.kernel.with_resident_mut(pid, |process| {
+                    self.kernel.with_rescheduled_resident_mut(pid, |process| {
                         process.status = ProcessStatus::Runnable;
                     });
-                    self.kernel.queue_wakeup(dream_pid);
                     return false;
                 }
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -15174,11 +15255,10 @@ impl Scheduler {
                     if installed.is_none() {
                         return true;
                     }
-                    self.kernel.with_resident_mut(pid, |process| {
+                    self.kernel.with_rescheduled_resident_mut(pid, |process| {
                         process.set_fiber_park(FiberPark::ResolverPending { runner: None });
                         process.status = ProcessStatus::Runnable;
                     });
-                    self.kernel.queue_wakeup(dream_pid);
                     return false;
                 }
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -15590,14 +15670,13 @@ impl Scheduler {
             return;
         }
         self.schedule_timer_wake(wake_in_ms);
-        self.kernel.with_resident_mut(pid, |process| {
+        self.kernel.with_rescheduled_resident_mut(pid, |process| {
             process.status = ProcessStatus::Runnable;
         });
         let fiber = self
             .kernel
             .resident_pid(pid)
             .expect("an admitted selected timer arm retains its fiber resident");
-        self.kernel.queue_wakeup(fiber);
     }
 
     /// Admit one selected gen-call without exposing a mailbox or term
@@ -15690,14 +15769,13 @@ impl Scheduler {
         if installed.is_none() {
             return;
         }
-        self.kernel.with_resident_mut(pid, |process| {
+        self.kernel.with_rescheduled_resident_mut(pid, |process| {
             process.status = ProcessStatus::Runnable;
         });
         let fiber = self
             .kernel
             .resident_pid(pid)
             .expect("an admitted selected gen-call retains its fiber resident");
-        self.kernel.queue_wakeup(fiber);
     }
 
     /// The `multi_call` scatter: one gen_call wire-out per server, all watched
@@ -15726,14 +15804,13 @@ impl Scheduler {
         if installed.is_none() {
             return;
         }
-        self.kernel.with_resident_mut(pid, |process| {
+        self.kernel.with_rescheduled_resident_mut(pid, |process| {
             process.status = ProcessStatus::Runnable;
         });
         let fiber = self
             .kernel
             .resident_pid(pid)
             .expect("an admitted selected multi-call retains its fiber resident");
-        self.kernel.queue_wakeup(fiber);
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -16853,9 +16930,6 @@ impl Scheduler {
                             "selected spawn argument import contained an owner panic"
                         );
                     }
-                    if self.kernel.resident_has_staged_ingress(&pid) {
-                        self.kernel.queue_wakeup(pid);
-                    }
                 }
                 SelectedPendingBeamActivation::Fatal => {
                     self.terminate_process_immediately(&pid, ExitReason::SystemLimit);
@@ -17177,10 +17251,6 @@ impl Scheduler {
                         activated,
                         "a prepared pending-spawn activation retains its exact resident plan"
                     );
-                    #[cfg(feature = "term-heap-kernel-migration")]
-                    if self.kernel.resident_has_staged_ingress(&pid) {
-                        self.kernel.queue_wakeup(pid.clone());
-                    }
                 }
                 dreamvm_process::SpawnIntent::BadArityFun { closure } => {
                     // `spawn_opt(Fun, _)` with mismatched arity: exit the

@@ -1039,9 +1039,10 @@ per-PID authority; the non-PID owner remains separate.
 
 ### P13. Status, queue membership, wake, notify, and source activity (`MAPPED`)
 
-- **Current entries:** `crates/dreamvm-interp/src/lib.rs`: `Wake`,
-  `Wake::{plain, preflipped}`, and `ProcessBifCtx` fields `table`, `wakeups`,
-  and `signal_wakeups`; `crates/dreamvm-process/src/process.rs`:
+- **Current entries:** in the default runtime,
+  `crates/dreamvm-interp/src/lib.rs`: `Wake`, `Wake::{plain, preflipped}`, and
+  `ProcessBifCtx` fields `table`, `wakeups`, and `signal_wakeups`;
+  `crates/dreamvm-process/src/process.rs`:
   `ProcessStatus` and `Process::wake_eligible`;
   `crates/dreamvm-process/src/table.rs`: `pending_wakeups` and
   `ProcessTable::{take_pending_wakeups, restore_wakeups_buffer,
@@ -1051,26 +1052,36 @@ per-PID authority; the non-PID owner remains separate.
   `Pool::{prepare_direct_task_admission, enqueue, enqueue_front, insert_parked,
   dequeue, reenqueue, park, wake, wake_preflipped}` and its
   `in_queue` membership set;
-  `crates/dreamvm-sched/src/beam.rs`: `Scheduler` fields `wakeups_scratch` and
-  `signal_wakeups_scratch`, plus
+  `crates/dreamvm-sched/src/beam.rs`: default-only `Scheduler` fields
+  `wakeups_scratch` and `signal_wakeups_scratch`, plus
   `Scheduler::{wake_for_signal, resume_after_timeout, sync_task_priority,
   set_process_priority}`;
   `crates/dreamvm-sched/src/run_loop/mod.rs`:
   `Scheduler::schedule_timer_wake`;
   `crates/dreamvm-sched/src/run_loop/drain.rs`:
   `drain_table_signal_wakeups`, `unpark_if_pending_inbox`, and
-  `route_fiber_trap_wake`; `SchedulerIo` notify fields;
+  `route_fiber_trap_wake`; `SchedulerIo` notify fields. In the selected
+  runtime, `crates/dreamvm-sched/src/resident_store.rs` owns
+  `PendingResidentKind::Action` and its exact resident index, while
+  `crates/dreamvm-sched/src/process_kernel.rs` folds stable ingress under the
+  leased owner and consumes the resulting resident disposition;
   `crates/dreamvm-resources/src/cross_sched.rs`:
   `CrossSchedulerActivity::{record, snapshot}`.
-- **Current authority:** runnable status, pending wake vectors, run-queue
+- **Current authority:** in the default runtime, runnable status, pending wake
+  vectors, run-queue
   membership, queue tokens, exact-route staged-delivery wakes, raw completion
   wakes, Tokio notification permits, and source quiescence generations are
   separate facts. Exact wakes revalidate directory generation, route epoch,
   state, and producer, but queue membership still does not encode a monotonic
   arrival frontier and only coalesces duplicates.
-  Interpreter slot vectors, scheduler scratch buffers and drains, signal wakes,
-  timer-expiry wakes, and preflipped priority wakes each perform part of the
-  status-to-queue transition. `resume_after_timeout` separately consumes the
+  Interpreter slot vectors, scheduler scratch buffers and drains, signal
+  wakes, timer-expiry wakes, and preflipped priority wakes each perform part
+  of the status-to-queue transition. In the selected runtime those raw scratch
+  fields and drains are absent: shared run-loop arms call cfg-specific helpers
+  whose selected forms accept only empty legacy results, and the exact
+  resident `Action` plus its status-derived lease disposition own runnable
+  publication. `RunResult::ResidentActionWait` reports retained selected work
+  without claiming quiescence. `resume_after_timeout` separately consumes the
   table's resume IP and edits the task continuation, while
   `set_process_priority` mutates process flags and then synchronizes the
   separately owned task priority. Parentless direct admission now retains pool
@@ -1096,11 +1107,13 @@ per-PID authority; the non-PID owner remains separate.
   dequeue. It never mutates a still-queued resident.
   Applied-quiescence compares source generations only after routed consequences
   are visible.
-- **Bridge or deletion:** delete `pending_wakeups`, `CrossSchedSignal::Wake`,
-  stolen-token repair, and duplicate status-plus-membership transitions after
-  one wake operation is authoritative. Remove `ProcessBifCtx::wakeups`,
-  `signal_wakeups`, both scheduler scratch buffers, and restore-by-convention
-  when their producers call that operation directly. Fold
+- **Bridge or deletion:** selected production has removed
+  `ProcessBifCtx::{wakeups, signal_wakeups}`, both scheduler scratch buffers,
+  and their raw drains in favor of the resident `Action` authority. The
+  default runtime retains those vectors and cfg-isolated take/restore helpers.
+  Delete its `pending_wakeups`, `CrossSchedSignal::Wake`, stolen-token repair,
+  and duplicate status-plus-membership transitions only after one default wake
+  operation is authoritative. Fold
   `resume_after_timeout`, `sync_task_priority`, and `set_process_priority` into
   lease-scoped continuation and queue-policy operations over the joined
   resident. Retain notifies as hints only.

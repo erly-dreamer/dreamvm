@@ -55,6 +55,57 @@ fn position(source: &str, needle: &str) -> usize {
         .unwrap_or_else(|| panic!("missing selected exception step: {needle}"))
 }
 
+fn assert_default_wake_scratch_is_cfg_isolated(run_loop: &str) {
+    for body in [
+        r#"#[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn take_default_message_wakes(&mut self) -> Vec<dreamvm_interp::Wake> {
+        std::mem::take(self.wakeups_scratch)
+    }"#,
+        r#"#[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn restore_default_message_wakes(&mut self, wakes: Vec<dreamvm_interp::Wake>) {
+        *self.wakeups_scratch = wakes;
+    }"#,
+        r#"#[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn take_default_signal_wakes(&mut self) -> Vec<DreamPid> {
+        std::mem::take(self.signal_wakeups_scratch)
+    }"#,
+        r#"#[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn restore_default_signal_wakes(&mut self, wakes: Vec<DreamPid>) {
+        *self.signal_wakeups_scratch = wakes;
+    }"#,
+    ] {
+        assert!(
+            run_loop.contains(body),
+            "default wake scratch helper drifted"
+        );
+    }
+    for body in [
+        r#"#[cfg(feature = "term-heap-kernel-migration")]
+    fn take_default_message_wakes(&mut self) -> Vec<dreamvm_interp::Wake> {
+        Vec::new()
+    }"#,
+        r#"#[cfg(feature = "term-heap-kernel-migration")]
+    fn restore_default_message_wakes(&mut self, wakes: Vec<dreamvm_interp::Wake>) {
+        assert!(wakes.is_empty(), "selected resident callbacks publish no raw message wake");
+    }"#,
+        r#"#[cfg(feature = "term-heap-kernel-migration")]
+    fn take_default_signal_wakes(&mut self) -> Vec<DreamPid> {
+        Vec::new()
+    }"#,
+        r#"#[cfg(feature = "term-heap-kernel-migration")]
+    fn restore_default_signal_wakes(&mut self, wakes: Vec<DreamPid>) {
+        assert!(wakes.is_empty(), "selected resident callbacks publish no raw signal wake");
+    }"#,
+    ] {
+        assert!(
+            run_loop.contains(body),
+            "selected wake helper must remain scratch-free"
+        );
+    }
+    assert!(!run_loop.contains("slot.wakeups_scratch"));
+    assert!(!run_loop.contains("slot.signal_wakeups_scratch"));
+}
+
 #[test]
 fn selected_unwind_moves_prearmed_marks_only_after_fallible_work() {
     let root = workspace_root();
@@ -143,6 +194,7 @@ fn scheduler_sequences_events_before_handler_or_owner_exit() {
 #[test]
 fn scheduler_exception_terminals_recover_slot_scratch_without_double_charging() {
     let run_loop = read(workspace_root().join("crates/dreamvm-sched/src/run_loop/mod.rs"));
+    assert_default_wake_scratch_is_cfg_isolated(&run_loop);
     let unwind = run_loop
         .split_once("Err(InterpError::ResidentExceptionUnwindRequested { request }) =>")
         .map(|(_, suffix)| suffix)
@@ -151,10 +203,13 @@ fn scheduler_exception_terminals_recover_slot_scratch_without_double_charging() 
         .map(|(arm, _)| arm)
         .expect("selected exception-unwind scheduler arm end");
 
-    let restore_wakeups = position(unwind, "*slot.wakeups_scratch = iteration_wakeups;");
+    let restore_wakeups = position(
+        unwind,
+        "slot.restore_default_message_wakes(iteration_wakeups);",
+    );
     let restore_signals = position(
         unwind,
-        "*slot.signal_wakeups_scratch = iteration_signal_wakeups;",
+        "slot.restore_default_signal_wakes(iteration_signal_wakeups);",
     );
     let restore_modules = position(
         unwind,
@@ -171,8 +226,8 @@ fn scheduler_exception_terminals_recover_slot_scratch_without_double_charging() 
     assert!(charge < install);
 
     for scratch in [
-        "std::mem::take(slot.wakeups_scratch)",
-        "std::mem::take(slot.signal_wakeups_scratch)",
+        "slot.take_default_message_wakes()",
+        "slot.take_default_signal_wakes()",
         "std::mem::take(slot.deleted_modules_scratch)",
     ] {
         assert_eq!(

@@ -1055,6 +1055,12 @@ pub enum CrossSchedSignal {
         /// The process to ingest + schedule.
         target: Pid,
     },
+    /// A completed module-autoload flight made one parked waiter runnable.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    AutoloadReady {
+        /// The exact-generation waiter owned by the destination scheduler.
+        target: Pid,
+    },
     /// An introspection request (`erlang:process_info(OtherPid, Key)` for a
     /// snapshot key) routed to the target's owning scheduler.
     ///
@@ -1415,6 +1421,10 @@ impl CrossSchedSignal {
                 let _: &CrossSchedSystemTask = task;
             }
             Self::Wake { target } => {
+                let _: &Pid = target;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::AutoloadReady { target } => {
                 let _: &Pid = target;
             }
             #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -2099,6 +2109,8 @@ impl CrossSchedSignal {
             | CrossSchedSignal::ResumeProcess { target, .. }
             | CrossSchedSignal::ReleaseSuspend { target, .. }
             | CrossSchedSignal::SetTraceFlags { target, .. } => target,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            CrossSchedSignal::AutoloadReady { target } => target,
             #[cfg(feature = "term-heap-kernel-migration")]
             CrossSchedSignal::PortMonitorDown(down) => down.target(),
             #[cfg(not(feature = "term-heap-kernel-migration"))]

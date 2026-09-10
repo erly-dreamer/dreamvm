@@ -1728,6 +1728,8 @@ pub(crate) enum PendingNativeFiberSendContinuation {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum PendingResidentSendOutcome {
     BeamContinue,
+    /// The send committed, but current-target ingress remains owner work.
+    BeamYield,
     RuntimeDebuggerContinue,
     NativeFiber(PendingNativeFiberSendSuccess),
     RustHostComplete,

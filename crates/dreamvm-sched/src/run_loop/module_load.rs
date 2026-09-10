@@ -639,11 +639,23 @@ impl Scheduler {
     }
 
     fn wake_autoload_waiter(&mut self, waiter: DreamPid) {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            let _ = self.kernel.publish_selected_autoload_ready(&waiter);
+            return;
+        }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
         let wake = crate::CrossSchedSignal::Wake {
             target: waiter.clone(),
         };
         if !self.kernel.try_route_cross_sched(wake) {
-            self.kernel.queue_wakeup(waiter);
+            self.kernel.with_rescheduled_resident_mut(&waiter, |process| {
+                if process.wake_eligible() {
+                    process.status = dreamvm_process::ProcessStatus::Runnable;
+                }
+            });
+        }
         }
     }
 

@@ -96,7 +96,7 @@ fn selected_callback_semantics_are_canonical_without_resource_byte_clones() {
 }
 
 #[test]
-fn selected_message_commit_publishes_before_the_only_fallible_wake_step() {
+fn selected_message_commit_contains_postcommit_wake_incidents_without_replay() {
     let process = include_str!("../../dreamvm-process/src/table.rs");
     let commit = section(
         process,
@@ -113,9 +113,13 @@ fn selected_message_commit_publishes_before_the_only_fallible_wake_step() {
         .find("wake_commit.commit()")
         .expect("routed wake publication remains explicit");
     let finish = routed
-        .find("outbox.finish_prepared_routed_wake(home)?")
-        .expect("routed wake completion remains the fallible terminal");
+        .find(
+            "contain_selected_routed_wake_incident(owner, outbox.finish_prepared_routed_wake(home));",
+        )
+        .expect("routed wake completion contains a postcommit callback incident");
     assert!(message < wake && wake < finish);
+    assert!(routed[finish..].contains("Ok(true)"));
+    assert!(!routed.contains("finish_prepared_routed_wake(home)?"));
 }
 
 #[test]

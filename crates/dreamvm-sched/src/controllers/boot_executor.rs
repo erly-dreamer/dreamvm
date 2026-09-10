@@ -1071,12 +1071,23 @@ fn drive_until_exit(
         .register_waker(std::sync::Arc::new({
             let driver = std::thread::current();
             move || driver.unpark()
-        }));
+    }));
     for _ in 0..budget {
         if let Some(hook) = progress_hook.as_deref_mut() {
             hook(scheduler);
         }
-        match scheduler.run_one() {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let result = scheduler.run_one();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let result = loop {
+            let result = scheduler.run_one();
+            if matches!(result, RunResult::ResidentActionWait(_)) {
+                scheduler.park_for_io_public(MSCHEDULER_POLL_INTERVAL_MS);
+                continue;
+            }
+            break result;
+        };
+        match result {
             RunResult::ProcessCapacityWait(wait) => {
                 scheduler.park_for_process_capacity(wait);
                 continue;

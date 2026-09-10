@@ -7601,6 +7601,10 @@ fn run_erl_shim_flags_scaled(
                             RunResult::ProcessCapacityWait(wait) => {
                                 sib.park_for_process_capacity(wait);
                             }
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            RunResult::ResidentActionWait(_) => {
+                                sib.park_for_io_public(10);
+                            }
                             RunResult::Drained => {
                                 if forced_scheduler_stop_requested(&stop_sib, &sib) {
                                     break;
@@ -10477,6 +10481,11 @@ where
                         scheduler.park_for_process_capacity(wait);
                         break;
                     }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    dreamvm_sched::RunResult::ResidentActionWait(_) => {
+                        scheduler.park_for_io_public(10);
+                        break;
+                    }
                     dreamvm_sched::RunResult::Drained => break,
                     _ => {}
                 }
@@ -10494,6 +10503,8 @@ where
 enum ServeRunObservation {
     Drained,
     ProcessCapacityWait(dreamvm_sched::ProcessCapacityWait),
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ResidentActionWait,
     Continue,
     Stop(u8),
 }
@@ -10508,6 +10519,8 @@ fn observe_serve_run_result(
 
     match result {
         RunResult::ProcessCapacityWait(wait) => ServeRunObservation::ProcessCapacityWait(wait),
+        #[cfg(feature = "term-heap-kernel-migration")]
+        RunResult::ResidentActionWait(_) => ServeRunObservation::ResidentActionWait,
         RunResult::Drained => ServeRunObservation::Drained,
         RunResult::NodeTerminated(reason) => {
             daemon_enote!("dreamvm daemon: node terminated: {reason:?}");
@@ -10552,6 +10565,11 @@ where
                 match observe_serve_run_result(scheduler.run_one(), shim_runner) {
                     ServeRunObservation::ProcessCapacityWait(wait) => {
                         scheduler.park_for_process_capacity(wait);
+                        break;
+                    }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    ServeRunObservation::ResidentActionWait => {
+                        scheduler.park_for_io_public(10);
                         break;
                     }
                     ServeRunObservation::Drained => break,
@@ -11023,6 +11041,11 @@ async fn drive_scheduler_until_signal(
                         scheduler.park_for_process_capacity(wait);
                         break;
                     }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    RunResult::ResidentActionWait(_) => {
+                        scheduler.park_for_io_public(10);
+                        break;
+                    }
                     RunResult::Drained => {
                         // Primary-local runnable work is empty. Teardown is
                         // complete only after the shared live-set watch proves
@@ -11138,6 +11161,10 @@ async fn drive_scheduler_until_signal(
                         match sib.run_one() {
                             RunResult::ProcessCapacityWait(wait) => {
                                 sib.park_for_process_capacity(wait);
+                            }
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            RunResult::ResidentActionWait(_) => {
+                                sib.park_for_io_public(10);
                             }
                             // Drained: no runnable work. Park briefly waiting for
                             // a cross-scheduler signal or a stop. The bounded park
@@ -11465,6 +11492,11 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
                 RunResult::ProcessCapacityWait(wait) => {
                     scheduler.park_for_process_capacity(wait);
                 }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                RunResult::ResidentActionWait(_) => {
+                    scheduler.park_for_io_public(10);
+                    break;
+                }
                 RunResult::Drained => {
                     // Primary-local work is empty. A sibling application
                     // master may still be waiting on its own timer or ingress,
@@ -11654,6 +11686,11 @@ async fn run_until_signal(
                 match observe_serve_run_result(scheduler.run_one(), &mut shim_runner) {
                     ServeRunObservation::ProcessCapacityWait(wait) => {
                         scheduler.park_for_process_capacity(wait);
+                        break;
+                    }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    ServeRunObservation::ResidentActionWait => {
+                        scheduler.park_for_io_public(10);
                         break;
                     }
                     ServeRunObservation::Drained => {
@@ -12043,6 +12080,10 @@ fn finish_on_demand_dist(
                     RunResult::ProcessCapacityWait(wait) => {
                         scheduler.park_for_process_capacity(wait);
                     }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    RunResult::ResidentActionWait(_) => {
+                        scheduler.park_for_io_public(10);
+                    }
                     RunResult::Drained => std::thread::yield_now(),
                     _ => {}
                 }
@@ -12104,6 +12145,10 @@ fn stop_on_demand_dist(
                     match scheduler.run_one() {
                         dreamvm_sched::RunResult::ProcessCapacityWait(wait) => {
                             scheduler.park_for_process_capacity(wait);
+                        }
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        dreamvm_sched::RunResult::ResidentActionWait(_) => {
+                            scheduler.park_for_io_public(10);
                         }
                         dreamvm_sched::RunResult::Drained => std::thread::yield_now(),
                         _ => {}

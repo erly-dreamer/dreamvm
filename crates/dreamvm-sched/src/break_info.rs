@@ -382,7 +382,7 @@ impl Scheduler {
         if !self.kernel.resident_is_alive(pid) {
             return false;
         }
-        let pushed = self.kernel.with_resident_mut(pid, |process| {
+        let pushed = self.kernel.with_rescheduled_resident_mut(pid, |process| {
             process.push_signal(Signal::Exit {
                 from: pid.clone(),
                 reason: ExitReason::Kill,
@@ -391,9 +391,11 @@ impl Scheduler {
                 trace_token: None,
                 priority: false,
             });
+            if !matches!(process.status, dreamvm_process::ProcessStatus::Exiting(_) | dreamvm_process::ProcessStatus::Exited) {
+                process.status = dreamvm_process::ProcessStatus::Runnable;
+            }
         });
         if pushed.is_some() {
-            self.kernel.queue_wakeup(pid.clone());
             return true;
         }
         false

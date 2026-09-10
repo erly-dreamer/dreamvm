@@ -229,6 +229,8 @@ fn pid_target(signal: &CrossSchedSignal) -> Option<&Pid> {
         | CrossSchedSignal::ReleaseSuspend { target, .. }
         | CrossSchedSignal::SetTraceFlags { target, .. } => Some(target),
         #[cfg(feature = "term-heap-kernel-migration")]
+        CrossSchedSignal::AutoloadReady { target } => Some(target),
+        #[cfg(feature = "term-heap-kernel-migration")]
         CrossSchedSignal::PortMonitorDown(down) => Some(down.target()),
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         CrossSchedSignal::AccessTimer { .. } => None,

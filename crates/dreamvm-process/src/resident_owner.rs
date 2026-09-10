@@ -39,6 +39,10 @@ use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, Port as DreamPort, Ref as DreamR
 use crate::MsgToken;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::SendError;
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::{
+    PidMigrationError, PidRouteRelation, PreparedResidentPostleaseReconcile, ResolvedPidRouteState,
+};
 use crate::{Process, ProcessState, ProcessStatus, TrapFuture};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::PreparedOwnedBatch;
@@ -49,6 +53,10 @@ use dreamvm_resources::PreparedOwnedBatch;
 /// scheduler kernel.
 #[doc(hidden)]
 pub trait ResidentOwner {
+    /// Owner-private allocation reservation for one exact resident action.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    type PreparedPostleaseReconcile;
+
     /// The resident-independent half of this owner.
     fn state(&self) -> &ProcessState;
 
@@ -88,6 +96,7 @@ pub trait ResidentOwner {
     /// A standalone table records a candidate and lets its caller resolve
     /// eligibility at drain time; the production Store decides eagerly and
     /// encodes the answer as queue membership. Both accept the same nomination.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn queue_wakeup(&mut self, pid: Pid);
 
     /// Queue a BEAM runner abandoned by an exiting fiber for scheduler-side
@@ -98,13 +107,32 @@ pub trait ResidentOwner {
     #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_prepared_fiber_apply_cancels(&mut self, runners: PreparedOwnedBatch<Pid>);
 
-    /// Commit one allocation-complete local wake nomination.
+    /// Reserve the owner-private action storage for one exact-route request.
     ///
-    /// Multi-scheduler owner-exit publication uses the exact routed lane even
-    /// when a target was observed on this home. This local lane is therefore
-    /// the one-scheduler terminal only.
+    /// Failure returns the intact observational request. Success proves the
+    /// subsequent commit is allocation-free and infallible, so a producer can
+    /// reserve here before mutating resident state or publishing ingress.
     #[cfg(feature = "term-heap-kernel-migration")]
-    fn commit_prepared_local_wakeup(&mut self, wake: PreparedOwnedBatch<Pid>);
+    fn prepare_postlease_reconcile(
+        &mut self,
+        request: PreparedResidentPostleaseReconcile,
+    ) -> Result<Self::PreparedPostleaseReconcile, PreparedResidentPostleaseReconcile>;
+
+    /// Commit one allocation-complete exact resident action.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_postlease_reconcile(&mut self, prepared: Self::PreparedPostleaseReconcile);
+
+    /// Observe and double-contain a notification callback panic after an exact
+    /// routed record is already durable. The record remains published and is
+    /// found by the destination scheduler's bounded poll fallback.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn contain_postcommit_routed_wake_incident(&mut self, incident: Box<dyn std::any::Any + Send>) {
+        if let Err(later) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+        {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(later)));
+        }
+    }
 
     /// Take the custom DOWN tag retained for one monitor ref.
     ///
@@ -920,49 +948,55 @@ pub trait ResidentOwner {
         sender: &Pid,
         dist_port: &DreamPort,
     ) -> Result<(), ()> {
-        let needs_wake = self
-            .with_resident(sender, |process| {
-                process.status == ProcessStatus::Suspended
-                    && process.rare_opt().is_some_and(|rare| {
-                        rare.dist_busy_ports.contains(dist_port)
-                            && rare.suspenders.is_empty()
-                            && !rare.dist_busy_ports.iter().any(|held| held != dist_port)
-                    })
-            })
-            .unwrap_or(false);
-        let wake = if needs_wake {
-            let mut wake = PreparedOwnedBatch::try_with_capacity(1).map_err(|_| ())?;
-            wake.push_prepared(sender.clone());
-            Some(wake)
-        } else {
-            None
-        };
-        let resumed = self
-            .with_resident_mut(sender, |process| {
-                let removed = process
-                    .rare_opt_mut()
-                    .is_some_and(|rare| rare.dist_busy_ports.remove(dist_port));
-                if removed
-                    && !process.has_suspend_hold()
-                    && process.status == ProcessStatus::Suspended
-                {
-                    process.status = ProcessStatus::Runnable;
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false);
-        self.state_mut()
-            .commit_selected_dist_port_resume(sender, dist_port);
-        match (resumed, wake) {
-            (true, Some(wake)) => self.commit_prepared_local_wakeup(wake),
-            (false, Some(wake)) => drop(wake),
-            (true, None) => {
-                debug_assert!(false, "a selected busy-dist resume prebuilds its wake")
+        let directory = self.state().pid_directory_handle();
+        let route = match directory.resolve_route(sender) {
+            Ok(route) => route,
+            Err(PidMigrationError::NotLive | PidMigrationError::StaleGeneration) => {
+                self.state_mut()
+                    .commit_selected_dist_port_resume(sender, dist_port);
+                return Ok(());
             }
-            (false, None) => {}
+            Err(PidMigrationError::ForeignPid) => {
+                panic!("a selected busy-dist snapshot retained a foreign sender")
+            }
+            Err(
+                PidMigrationError::RoutesDisabled
+                | PidMigrationError::MissingRoute
+                | PidMigrationError::NotActive
+                | PidMigrationError::StaleEpoch
+                | PidMigrationError::StaleSource
+                | PidMigrationError::StaleDestination
+                | PidMigrationError::SameDestination
+                | PidMigrationError::HomeOutOfRange
+                | PidMigrationError::RouteEpochExhausted
+                | PidMigrationError::CorruptState,
+            ) => return Err(()),
+        };
+        if matches!(route.state(), ResolvedPidRouteState::Moving { .. }) {
+            return Err(());
         }
+        let request =
+            PreparedResidentPostleaseReconcile::release_dist_busy_hold(route, dist_port.clone());
+        let prepared = match self.prepare_postlease_reconcile(request) {
+            Ok(prepared) => prepared,
+            Err(request) => match directory.re_resolve_route(request.route()) {
+                PidRouteRelation::NotLive
+                | PidRouteRelation::StaleGeneration
+                | PidRouteRelation::StaleProducer => {
+                    self.state_mut()
+                        .commit_selected_dist_port_resume(sender, dist_port);
+                    return Ok(());
+                }
+                PidRouteRelation::Superseded { .. } | PidRouteRelation::UnexpectedMoving => {
+                    return Err(());
+                }
+                PidRouteRelation::Current => return Err(()),
+                PidRouteRelation::FutureEpoch | PidRouteRelation::CorruptTransition => {
+                    panic!("a selected busy-dist snapshot observed a corrupt sender route")
+                }
+            },
+        };
+        self.commit_postlease_reconcile(prepared);
         Ok(())
     }
 
@@ -1008,6 +1042,7 @@ pub trait ResidentOwner {
     ///
     /// OTP: the outbound queue draining below `erts_dist_buf_busy_limit / 2`
     /// resumes the whole suspended set in one shot.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn resume_dist_port(&mut self, dist_port: &DreamPort) {
         for sender in self.state_mut().take_dist_port_parked(dist_port) {
             let resumed = self.with_resident_mut(&sender, |process| {

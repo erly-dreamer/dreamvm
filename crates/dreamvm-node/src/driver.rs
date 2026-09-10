@@ -2233,6 +2233,11 @@ where
                         scheduler.park_for_process_capacity(wait);
                         return true;
                     }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    RunResult::ResidentActionWait(_) => {
+                        scheduler.park_for_io_public(10);
+                        return true;
+                    }
                     RunResult::Drained => return true,
                     _ => {}
                 }

@@ -696,6 +696,9 @@ impl SchedulerRuntime {
                         if park_for_process_capacity_if_needed(&result, &mut sibling) {
                             continue;
                         }
+                        if park_for_resident_action_if_needed(&result, &mut sibling) {
+                            continue;
+                        }
                         if matches!(result, RunResult::Drained)
                             && !scheduler_has_pollable_traps(&sibling)
                         {
@@ -850,6 +853,9 @@ impl SchedulerRuntime {
                         service.drive(&mut scheduler, &drive_handle);
                     }
                     if park_for_process_capacity_if_needed(&result, &mut scheduler) {
+                        continue;
+                    }
+                    if park_for_resident_action_if_needed(&result, &mut scheduler) {
                         continue;
                     }
                     if matches!(result, RunResult::Drained)
@@ -1248,6 +1254,9 @@ fn drive_until_terminal(
         if park_for_process_capacity_if_needed(&result, scheduler) {
             continue;
         }
+        if park_for_resident_action_if_needed(&result, scheduler) {
+            continue;
+        }
         if shutdown_run_is_terminal(&result, scheduler, wait_for_managed_shutdown) {
             // The service cycle may have admitted scheduler work after the
             // slot reported `Drained`. Recheck once before declaring the whole
@@ -1256,6 +1265,9 @@ fn drive_until_terminal(
                 return true;
             }
             let recheck = scheduler.run_one();
+            if park_for_resident_action_if_needed(&recheck, scheduler) {
+                continue;
+            }
             if shutdown_run_is_terminal(&recheck, scheduler, wait_for_managed_shutdown) {
                 return true;
             }
@@ -1299,6 +1311,9 @@ fn drain_to_quiescence(scheduler: &mut Scheduler) {
         if park_for_process_capacity_if_needed(&result, scheduler) {
             continue;
         }
+        if park_for_resident_action_if_needed(&result, scheduler) {
+            continue;
+        }
         if run_is_terminal(result) && !scheduler_has_pollable_traps(scheduler) {
             return;
         }
@@ -1316,6 +1331,20 @@ fn park_for_process_capacity_if_needed(result: &RunResult, scheduler: &mut Sched
 
 #[cfg(not(feature = "beam"))]
 fn park_for_process_capacity_if_needed(_result: &RunResult, _scheduler: &mut Scheduler) -> bool {
+    false
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn park_for_resident_action_if_needed(result: &RunResult, scheduler: &mut Scheduler) -> bool {
+    let RunResult::ResidentActionWait(_) = result else {
+        return false;
+    };
+    scheduler.park_for_io_public(10);
+    true
+}
+
+#[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+fn park_for_resident_action_if_needed(_result: &RunResult, _scheduler: &mut Scheduler) -> bool {
     false
 }
 

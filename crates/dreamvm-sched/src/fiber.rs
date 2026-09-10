@@ -353,12 +353,6 @@ impl Scheduler {
         directory_activation.publish();
         lease.finish_parked();
         self.track_pending_fiber_bootstrap(pid.clone(), token);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            if self.kernel.resident_has_staged_ingress(pid) {
-                self.kernel.queue_wakeup(pid.clone());
-            }
-        }
         Ok(())
     }
 

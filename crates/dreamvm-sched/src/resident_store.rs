@@ -20,6 +20,8 @@ use std::thread::ThreadId;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_gc::{ProcessHeap, ProcessTermScope};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::PreparedResidentPostleaseReconcile;
 use dreamvm_process::{
     DirectoryGeneration, PidDirectory, PidMigrationError, PidRouteRelation, Process,
     ProcessPriority, ProcessStatus, ResidentCloseClaim, ResolvedPidRoute, ResolvedPidRouteState,
@@ -403,6 +405,24 @@ impl BeamResidentStoreRootAuthority<'_> {
 #[cfg(feature = "beam")]
 pub(crate) struct TasklessResidentStoreRootAuthority<'scope> {
     _scope: PhantomData<&'scope mut ()>,
+}
+
+/// Exact taskless capability for retiring the current Action while ingress is locked.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+pub(crate) struct CurrentPendingResidentAction<'scope> {
+    index: &'scope mut PendingResidentIndex,
+    address: ResidentAddress,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+impl CurrentPendingResidentAction<'_> {
+    pub(crate) fn complete(self) {
+        assert!(
+            self.index.members.contains(&self.address.slot),
+            "one taskless action completion retains its exact membership"
+        );
+        self.index.remove(self.address.slot);
+    }
 }
 
 /// Exact Store-side zero-root proof for one Rust-host resident projection.
@@ -1177,6 +1197,8 @@ pub(crate) enum PendingResidentKind {
     OwnerExit,
     #[cfg(feature = "term-heap-kernel-migration")]
     Service,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    Action,
 }
 
 #[derive(Clone, Copy)]
@@ -1184,6 +1206,17 @@ pub(crate) struct PreparedPendingResident {
     address: ResidentAddress,
     kind: PendingResidentKind,
     insert: bool,
+}
+
+/// Allocation-complete owner-private preparation for one selected resident
+/// transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PreparedResidentReconcile {
+    StableIngress(PreparedPendingResident),
+    Semantic {
+        address: ResidentAddress,
+        cause: dreamvm_process::ResidentPostleaseReconcileCause,
+    },
 }
 
 #[derive(Default)]
@@ -1381,6 +1414,17 @@ impl Drop for CommittedResidentInitialRoute<'_> {
         if store.pending_service.members.contains(&self.address.slot)
             && let Some(address) = store
                 .pending_service
+                .order
+                .iter_mut()
+                .find(|pending| pending.slot == self.address.slot)
+            && address.route == Some(RouteEpoch::INITIAL)
+        {
+            address.route = None;
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if store.pending_action.members.contains(&self.address.slot)
+            && let Some(address) = store
+                .pending_action
                 .order
                 .iter_mut()
                 .find(|pending| pending.slot == self.address.slot)
@@ -1650,8 +1694,6 @@ pub(crate) struct ResidentStore {
     recovery: Option<RecoveryMarker>,
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pending_wakeups: Vec<Pid>,
-    #[cfg(feature = "term-heap-kernel-migration")]
-    pending_wakeups: OwnedBatchQueue<Pid>,
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pending_fiber_apply_cancels: Vec<Pid>,
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -1664,6 +1706,8 @@ pub(crate) struct ResidentStore {
     pending_owner_exit: PendingResidentIndex,
     #[cfg(feature = "term-heap-kernel-migration")]
     pending_service: PendingResidentIndex,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_action: PendingResidentIndex,
     #[cfg(feature = "test-observability")]
     wake_observation: crate::authority_observation::WakeMembershipCounters,
     #[cfg(feature = "test-observability")]
@@ -1690,7 +1734,7 @@ impl ResidentStore {
     /// owns the status translation (`run_loop::drain` classifies each nominee
     /// before linking it). Calling this test helper in its place could schedule
     /// an active BEAM resident whose status says it is not runnable.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn drain_pending_wakeups(&mut self) -> Result<usize, ResidentSeatError> {
         self.require_home()?;
         if self.recovery.is_some() {
@@ -1746,8 +1790,6 @@ impl ResidentStore {
             recovery: None,
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             pending_wakeups: Vec::new(),
-            #[cfg(feature = "term-heap-kernel-migration")]
-            pending_wakeups: OwnedBatchQueue::new(),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             pending_fiber_apply_cancels: Vec::new(),
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -1760,6 +1802,8 @@ impl ResidentStore {
             pending_owner_exit: PendingResidentIndex::default(),
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_service: PendingResidentIndex::default(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_action: PendingResidentIndex::default(),
             #[cfg(feature = "test-observability")]
             wake_observation: crate::authority_observation::WakeMembershipCounters::default(),
             #[cfg(feature = "test-observability")]
@@ -2212,6 +2256,9 @@ impl ResidentStore {
         #[cfg(feature = "term-heap-kernel-migration")]
         self.pending_service
             .prepare_live_resident_bound(self.index.len().saturating_add(1))?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.pending_action
+            .prepare_live_resident_bound(self.index.len().saturating_add(1))?;
         if limited {
             self.limited_residents
                 .try_reserve(1)
@@ -2253,6 +2300,10 @@ impl ResidentStore {
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         if !self.pending_service.prepare_insert(slot)? {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if !self.pending_action.prepare_insert(slot)? {
             return Err(ResidentSeatError::StaleDirectory);
         }
         self.next_resident_generation = resident;
@@ -2420,11 +2471,6 @@ impl ResidentStore {
     #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn pending_wakeup_nominations(&self) -> &[Pid] {
         &self.pending_wakeups
-    }
-
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-    pub(crate) fn pending_wakeup_nominations(&self) -> Vec<Pid> {
-        self.pending_wakeups.iter().cloned().collect()
     }
 
     /// Hand a drained wake buffer back so the steady state reuses one
@@ -2988,6 +3034,31 @@ impl ResidentStore {
         Ok(Some(value))
     }
 
+    /// Mutate one already prepared exact resident and select its membership.
+    ///
+    /// Unlike the PID-shaped convenience surface, this consumes the retained
+    /// address directly. No directory observation or route re-resolution can
+    /// intervene between preparation and lease acquisition.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn with_resident_address_disposed<R>(
+        &mut self,
+        address: ResidentAddress,
+        visit: impl FnOnce(&mut ResidentBody) -> (R, PeerDisposition),
+    ) -> Result<R, ResidentSeatError> {
+        let mut lease = self.lease(address)?;
+        let (value, disposition) = visit(lease.body_mut());
+        match disposition {
+            PeerDisposition::Restore => lease.restore_origin()?,
+            PeerDisposition::Parked => lease.finish_parked(),
+            PeerDisposition::Queued { front } => {
+                let _queued = lease.finish_queued(front);
+            }
+            #[cfg(all(test, feature = "test-observability"))]
+            PeerDisposition::Close => return Err(ResidentSeatError::StaleDirectory),
+        }
+        Ok(value)
+    }
+
     /// Observe heap scalars for one parked resident without exposing its heap.
     pub(crate) fn process_heap_observation(
         &self,
@@ -3117,6 +3188,8 @@ impl ResidentStore {
             PendingResidentKind::OwnerExit => !self.pending_owner_exit.order.is_empty(),
             #[cfg(feature = "term-heap-kernel-migration")]
             PendingResidentKind::Service => !self.pending_service.order.is_empty(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            PendingResidentKind::Action => !self.pending_action.order.is_empty(),
         }
     }
 
@@ -3145,29 +3218,66 @@ impl ResidentStore {
         }
     }
 
+    /// Reserve the pre-sized scheduler action index for one exact route.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_postlease_reconcile(
+        &mut self,
+        request: PreparedResidentPostleaseReconcile,
+    ) -> Result<PreparedResidentReconcile, PreparedResidentPostleaseReconcile> {
+        if !matches!(
+            self.directory.re_resolve_route(request.route()),
+            PidRouteRelation::Current
+        ) {
+            return Err(request);
+        }
+        let route_key = request.route().key();
+        let Ok(Some(address)) = self.observe(route_key.pid()) else {
+            return Err(request);
+        };
+        if address.directory != route_key.directory_generation()
+            || address.route != Some(route_key.route_epoch())
+        {
+            return Err(request);
+        }
+        let stable_ingress = matches!(
+            request.cause(),
+            dreamvm_process::ResidentPostleaseReconcileCause::StableIngress
+        );
+        let insert = if stable_ingress {
+            let Ok(insert) = self.pending_action.prepare_insert(address.slot) else {
+                return Err(request);
+            };
+            Some(insert)
+        } else {
+            None
+        };
+        let (_, cause) = request.into_parts();
+        Ok(match insert {
+            Some(insert) => PreparedResidentReconcile::StableIngress(PreparedPendingResident {
+                address,
+                kind: PendingResidentKind::Action,
+                insert,
+            }),
+            None => PreparedResidentReconcile::Semantic { address, cause },
+        })
+    }
+
     /// Nominate a resident for a slot-boundary wake.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn queue_wakeup(&mut self, pid: Pid) {
         self.pending_wakeups.push(pid);
     }
 
-    /// Commit one allocation-complete owner-exit wake nomination.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn commit_prepared_wakeup(&mut self, wake: PreparedOwnedBatch<Pid>) {
-        self.pending_wakeups.commit_prepared(wake);
-    }
-
     /// Whether any resident has been nominated for a wake.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn has_pending_wakeups(&self) -> bool {
         !self.pending_wakeups.is_empty()
     }
 
     /// Take every nomination staged since the last drain.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn take_pending_wakeups(&mut self) -> Vec<Pid> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let pending = std::mem::take(&mut self.pending_wakeups);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let pending = self.pending_wakeups.drain().collect();
-        pending
+        std::mem::take(&mut self.pending_wakeups)
     }
 
     #[cfg(test)]
@@ -3265,6 +3375,16 @@ impl ResidentStore {
         {
             return Err(ResidentSeatError::StaleDirectory);
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self.pending_action.members.contains(&slot_id)
+            && !self
+                .pending_action
+                .order
+                .iter()
+                .any(|pending| pending.slot == slot_id && pending.route.is_none())
+        {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
         let address = ResidentAddress {
             key,
             directory: generation,
@@ -3308,6 +3428,19 @@ impl ResidentStore {
         if self.pending_service.members.contains(&slot_id) {
             let pending_address = self
                 .pending_service
+                .order
+                .iter_mut()
+                .find(|pending| pending.slot == slot_id)
+                .ok_or(ResidentSeatError::StaleDirectory)?;
+            if pending_address.route.is_some() {
+                return Err(ResidentSeatError::StaleDirectory);
+            }
+            pending_address.route = Some(RouteEpoch::INITIAL);
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self.pending_action.members.contains(&slot_id) {
+            let pending_address = self
+                .pending_action
                 .order
                 .iter_mut()
                 .find(|pending| pending.slot == slot_id)
@@ -3370,7 +3503,17 @@ impl ResidentStore {
             PendingResidentKind::Trap => self.pending_trap.order.len(),
             PendingResidentKind::OwnerExit => self.pending_owner_exit.order.len(),
             PendingResidentKind::Service => self.pending_service.order.len(),
+            PendingResidentKind::Action => self.pending_action.order.len(),
         }
+    }
+
+    /// Observe the exact-generation resident at the owner-action FIFO front.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn pending_action_front_pid(&self) -> Option<Pid> {
+        let address = *self.pending_action.order.first()?;
+        self.prevalidate_address(address)
+            .expect("an indexed resident Action retains its exact generation");
+        Some(self.resident_body(address).process.pid.clone())
     }
 
     /// Observe the FIFO front of the owner-exit retry index without claiming
@@ -3426,7 +3569,6 @@ impl ResidentStore {
             return Ok(false);
         };
         pending.set_retry_not_before_ms(now_ms);
-        self.queue_wakeup(pid.clone());
         Ok(true)
     }
 
@@ -3545,6 +3687,16 @@ impl ResidentStore {
         };
         self.prevalidate_address(address)?;
         Ok(self.resident_body(address).pending_service.is_some())
+    }
+
+    /// Whether one exact live resident retains the stable-ingress Action.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn resident_has_pending_action(&self, pid: &Pid) -> Result<bool, ResidentSeatError> {
+        let Some(address) = self.observe(pid)? else {
+            return Ok(false);
+        };
+        self.prevalidate_address(address)?;
+        Ok(self.pending_action.members.contains(&address.slot))
     }
 
     /// Whether one exact live resident owns a semantic Service barrier.
@@ -3729,6 +3881,8 @@ impl ResidentStore {
             PendingResidentKind::OwnerExit => &mut self.pending_owner_exit,
             #[cfg(feature = "term-heap-kernel-migration")]
             PendingResidentKind::Service => &mut self.pending_service,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            PendingResidentKind::Action => &mut self.pending_action,
         }
     }
 
@@ -3740,6 +3894,8 @@ impl ResidentStore {
         self.pending_owner_exit.remove(slot);
         #[cfg(feature = "term-heap-kernel-migration")]
         self.pending_service.remove(slot);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.pending_action.remove(slot);
     }
 
     fn retire_closed_slot(&mut self, address: ResidentAddress) {
@@ -4677,6 +4833,55 @@ impl<'store> RunLease<'store> {
         self.body_mut().pending_service = None;
     }
 
+    /// Retain one immediate General Service disposition under this exact
+    /// withdrawn lease. Every index allocation was reserved when the resident
+    /// was seated, so this tail is infallible.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn retain_immediate_general_service(&mut self) {
+        if self.body().pending_owner_exit.is_some()
+            || self.body().deferred_owner_exit.is_some()
+            || matches!(
+                self.process().status,
+                ProcessStatus::Exiting(_) | ProcessStatus::Exited
+            )
+        {
+            return;
+        }
+        let address = self.address;
+        let insert = self
+            .store_mut()
+            .pending_service
+            .prepare_insert(address.slot)
+            .expect("resident seating reserves one Service index entry");
+        match self.body_mut().pending_service.as_mut() {
+            Some(pending) => {
+                assert!(!insert, "an attached Service retains index membership");
+                if pending.kind == PendingResidentServiceKind::General {
+                    pending.attempt = 0;
+                    pending.retry_not_before_ms = 0;
+                }
+            }
+            None => {
+                assert!(insert, "a new Service attachment owns a new index entry");
+                self.body_mut().pending_service = Some(PendingResidentServiceRetry {
+                    kind: PendingResidentServiceKind::General,
+                    attempt: 0,
+                    retry_not_before_ms: 0,
+                });
+                self.commit_pending(PreparedPendingResident {
+                    address,
+                    kind: PendingResidentKind::Service,
+                    insert,
+                });
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn origin_is_queued(&self) -> bool {
+        matches!(self.origin, LeaseOrigin::Queued(_))
+    }
+
     #[cfg(feature = "beam")]
     fn validate_gc_root_authority(&self) -> Result<(), ResidentRootAuthorityBlock> {
         self.prevalidate();
@@ -4702,6 +4907,7 @@ impl<'store> RunLease<'store> {
             next_lease_generation,
             next_resident_generation,
             recovery,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             pending_wakeups,
             pending_fiber_apply_cancels,
             limited_residents,
@@ -4712,6 +4918,8 @@ impl<'store> RunLease<'store> {
             pending_owner_exit,
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_service,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_action,
             #[cfg(feature = "test-observability")]
             wake_observation,
             #[cfg(feature = "test-observability")]
@@ -4737,8 +4945,6 @@ impl<'store> RunLease<'store> {
         let _: &Option<RecoveryMarker> = recovery;
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &Vec<Pid> = pending_wakeups;
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let _: &OwnedBatchQueue<Pid> = pending_wakeups;
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &Vec<Pid> = pending_fiber_apply_cancels;
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -4751,6 +4957,8 @@ impl<'store> RunLease<'store> {
         let _: &PendingResidentIndex = pending_owner_exit;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &PendingResidentIndex = pending_service;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &PendingResidentIndex = pending_action;
         #[cfg(feature = "test-observability")]
         let _: &crate::authority_observation::WakeMembershipCounters = wake_observation;
         #[cfg(feature = "test-observability")]
@@ -4952,6 +5160,53 @@ impl<'store> RunLease<'store> {
                 TasklessResidentStoreRootAuthority {
                     _scope: PhantomData,
                 },
+            )
+        }))
+    }
+
+    /// Consume one taskless GC scope beside its pending Action token, when the
+    /// caller entered through the Action index.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn with_taskless_action_gc_scope<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(
+            &'scope mut Process,
+            ProcessTermScope<'scope>,
+            TasklessResidentStoreRootAuthority<'scope>,
+            Option<CurrentPendingResidentAction<'scope>>,
+        ) -> R,
+    ) -> Result<R, ResidentRootAuthorityBlock> {
+        self.validate_gc_root_authority()?;
+        if self.body().execution.kind() != ResidentExecutionKind::Taskless {
+            return Err(ResidentRootAuthorityBlock::Execution(
+                self.body().execution.kind(),
+            ));
+        }
+        let address = self.address;
+        let store = self
+            .store
+            .as_deref_mut()
+            .expect("an armed taskless lease retains its resident store");
+        let action = store
+            .pending_action
+            .members
+            .contains(&address.slot)
+            .then(|| CurrentPendingResidentAction {
+                index: &mut store.pending_action,
+                address,
+            });
+        let body = self
+            .body
+            .as_deref_mut()
+            .expect("an armed taskless lease owns its body");
+        Ok(body.heap.with_term_scope(|heap_scope| {
+            run(
+                &mut body.process,
+                heap_scope,
+                TasklessResidentStoreRootAuthority {
+                    _scope: PhantomData,
+                },
+                action,
             )
         }))
     }
@@ -6161,6 +6416,21 @@ impl ActiveBeamResidentScope<'_> {
             .contains(&self.address.slot)
     }
 
+    /// Mint the zero-root Store proof for this exact taskless projection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn taskless_store_root_authority(
+        &mut self,
+    ) -> TasklessResidentStoreRootAuthority<'_> {
+        assert_eq!(
+            self.execution_kind,
+            ResidentExecutionKind::Taskless,
+            "only a taskless resident mints the taskless Store proof"
+        );
+        TasklessResidentStoreRootAuthority {
+            _scope: PhantomData,
+        }
+    }
+
     /// Current allocation-retry attempt for a semantic Service barrier.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn lexical_semantic_service_attempt(&self) -> Option<u8> {
@@ -6602,6 +6872,31 @@ impl ActiveBeamResidentScope<'_> {
         self.store.has_pending(kind)
     }
 
+    /// Whether the active resident owns this exact pending action.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn has_current_pending_action(&self) -> bool {
+        self.store
+            .pending_action
+            .members
+            .contains(&self.address.slot)
+            && self
+                .store
+                .pending_action
+                .order
+                .iter()
+                .any(|address| *address == self.address)
+    }
+
+    /// Retire the active resident's exact action after its transaction settles.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn complete_current_pending_action(&mut self) {
+        assert!(
+            self.has_current_pending_action(),
+            "one current action completion retains its exact generation"
+        );
+        self.store.pending_action.remove(self.address.slot);
+    }
+
     pub(crate) fn prepare_pending_pid(
         &mut self,
         pid: &Pid,
@@ -6625,6 +6920,60 @@ impl ActiveBeamResidentScope<'_> {
             address,
             kind,
             insert,
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_postlease_reconcile(
+        &mut self,
+        request: PreparedResidentPostleaseReconcile,
+    ) -> Result<PreparedResidentReconcile, PreparedResidentPostleaseReconcile> {
+        if !matches!(
+            self.store.directory.re_resolve_route(request.route()),
+            PidRouteRelation::Current
+        ) {
+            return Err(request);
+        }
+        let route_key = request.route().key();
+        let address = if self.addresses_pid(route_key.pid()) {
+            if self.prevalidate().is_err() {
+                return Err(request);
+            }
+            self.address
+        } else {
+            let Ok(Some(address)) = self.address_by_pid(route_key.pid()) else {
+                return Err(request);
+            };
+            if self.store.prevalidate_address(address).is_err() {
+                return Err(request);
+            }
+            address
+        };
+        if address.directory != route_key.directory_generation()
+            || address.route != Some(route_key.route_epoch())
+        {
+            return Err(request);
+        }
+        let stable_ingress = matches!(
+            request.cause(),
+            dreamvm_process::ResidentPostleaseReconcileCause::StableIngress
+        );
+        let insert = if stable_ingress {
+            let Ok(insert) = self.store.pending_action.prepare_insert(address.slot) else {
+                return Err(request);
+            };
+            Some(insert)
+        } else {
+            None
+        };
+        let (_, cause) = request.into_parts();
+        Ok(match insert {
+            Some(insert) => PreparedResidentReconcile::StableIngress(PreparedPendingResident {
+                address,
+                kind: PendingResidentKind::Action,
+                insert,
+            }),
+            None => PreparedResidentReconcile::Semantic { address, cause },
         })
     }
 
@@ -6669,14 +7018,17 @@ impl ActiveBeamResidentScope<'_> {
         pids
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn take_pending_wakeups(&mut self) -> Vec<Pid> {
         self.store.take_pending_wakeups()
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn has_pending_wakeups(&self) -> bool {
         self.store.has_pending_wakeups()
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn queue_wakeup(&mut self, pid: Pid) {
         self.store.queue_wakeup(pid);
     }
@@ -6688,11 +7040,6 @@ impl ActiveBeamResidentScope<'_> {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn commit_prepared_fiber_apply_cancels(&mut self, runners: PreparedOwnedBatch<Pid>) {
         self.store.commit_prepared_fiber_apply_cancels(runners);
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn commit_prepared_wakeup(&mut self, wake: PreparedOwnedBatch<Pid>) {
-        self.store.commit_prepared_wakeup(wake);
     }
 
     pub(crate) fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
@@ -6731,7 +7078,7 @@ impl ActiveBeamResidentScope<'_> {
         std::mem::take(self.pending_self_signal_drain)
     }
 
-    fn with_peer_process_address_mut<R>(
+    pub(crate) fn with_peer_process_address_mut<R>(
         &mut self,
         peer: ResidentAddress,
         visit: impl FnOnce(&mut Process, &mut Process) -> (R, PeerDisposition),
@@ -6749,6 +7096,12 @@ impl ActiveBeamResidentScope<'_> {
             self.origin,
         )?;
         Ok(value)
+    }
+
+    /// Whether one prepared exact address names the active resident.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn is_current_address(&self, address: ResidentAddress) -> bool {
+        address == self.address
     }
 
     pub(crate) fn with_peer_process_mut<R>(
@@ -9641,6 +9994,8 @@ mod tests {
             PendingResidentKind::Spawn,
             PendingResidentKind::Introspect,
             PendingResidentKind::Trap,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            PendingResidentKind::Action,
         ] {
             assert!(
                 fixture
@@ -9665,6 +10020,8 @@ mod tests {
             PendingResidentKind::Spawn,
             PendingResidentKind::Introspect,
             PendingResidentKind::Trap,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            PendingResidentKind::Action,
         ] {
             assert!(fixture.store.take_pending(kind).is_empty());
         }

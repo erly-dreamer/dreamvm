@@ -48,6 +48,57 @@ fn position(source: &str, needle: &str) -> usize {
         .unwrap_or_else(|| panic!("missing resident operand terminal step: {needle}"))
 }
 
+fn assert_default_wake_scratch_is_cfg_isolated(run_loop: &str) {
+    for body in [
+        r#"#[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn take_default_message_wakes(&mut self) -> Vec<dreamvm_interp::Wake> {
+        std::mem::take(self.wakeups_scratch)
+    }"#,
+        r#"#[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn restore_default_message_wakes(&mut self, wakes: Vec<dreamvm_interp::Wake>) {
+        *self.wakeups_scratch = wakes;
+    }"#,
+        r#"#[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn take_default_signal_wakes(&mut self) -> Vec<DreamPid> {
+        std::mem::take(self.signal_wakeups_scratch)
+    }"#,
+        r#"#[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn restore_default_signal_wakes(&mut self, wakes: Vec<DreamPid>) {
+        *self.signal_wakeups_scratch = wakes;
+    }"#,
+    ] {
+        assert!(
+            run_loop.contains(body),
+            "default wake scratch helper drifted"
+        );
+    }
+    for body in [
+        r#"#[cfg(feature = "term-heap-kernel-migration")]
+    fn take_default_message_wakes(&mut self) -> Vec<dreamvm_interp::Wake> {
+        Vec::new()
+    }"#,
+        r#"#[cfg(feature = "term-heap-kernel-migration")]
+    fn restore_default_message_wakes(&mut self, wakes: Vec<dreamvm_interp::Wake>) {
+        assert!(wakes.is_empty(), "selected resident callbacks publish no raw message wake");
+    }"#,
+        r#"#[cfg(feature = "term-heap-kernel-migration")]
+    fn take_default_signal_wakes(&mut self) -> Vec<DreamPid> {
+        Vec::new()
+    }"#,
+        r#"#[cfg(feature = "term-heap-kernel-migration")]
+    fn restore_default_signal_wakes(&mut self, wakes: Vec<DreamPid>) {
+        assert!(wakes.is_empty(), "selected resident callbacks publish no raw signal wake");
+    }"#,
+    ] {
+        assert!(
+            run_loop.contains(body),
+            "selected wake helper must remain scratch-free"
+        );
+    }
+    assert!(!run_loop.contains("slot.wakeups_scratch"));
+    assert!(!run_loop.contains("slot.signal_wakeups_scratch"));
+}
+
 #[test]
 fn operand_commit_retains_every_owner_until_infallible_publication() {
     let root = workspace_root();
@@ -83,6 +134,7 @@ fn operand_commit_retains_every_owner_until_infallible_publication() {
 fn materialization_retries_inside_the_withdrawn_slot() {
     let root = workspace_root();
     let run_loop = read(root.join("crates/dreamvm-sched/src/run_loop/mod.rs"));
+    assert_default_wake_scratch_is_cfg_isolated(&run_loop);
     let run_slot = rust_item(&run_loop, "fn run_one_slot(");
     let request = position(
         run_slot,
@@ -92,18 +144,37 @@ fn materialization_retries_inside_the_withdrawn_slot() {
         &run_slot[request..],
         ".install_running_operand_materialization(",
     ) + request;
-    let retry = position(&run_slot[install..], "Ok(()) => continue") + install;
+    let retry = position(
+        &run_slot[install..],
+        "RunningResidentMaterialization::Installed => continue",
+    ) + install;
     let terminal = position(
         run_slot,
         "Err(error @ InterpError::OperandMaterializationFailed(_))",
     );
+    let arm_end = position(
+        &run_slot[request..],
+        "Err(InterpError::GetMapElementsSettlementRequested { request })",
+    ) + request;
 
     assert!(request < install);
     assert!(install < retry);
     assert!(retry < terminal);
-    let request_arm = &run_slot[request..retry];
-    assert!(request_arm.contains("slot.wakeups_scratch"));
-    assert!(request_arm.contains("slot.signal_wakeups_scratch"));
+    let request_arm = &run_slot[request..arm_end];
+    assert!(request_arm.contains("slot.restore_default_message_wakes(iteration_wakeups)"));
+    assert!(request_arm.contains("slot.restore_default_signal_wakes(iteration_signal_wakeups)"));
+    assert_eq!(
+        request_arm
+            .matches("slot.take_default_message_wakes()")
+            .count(),
+        2
+    );
+    assert_eq!(
+        request_arm
+            .matches("slot.take_default_signal_wakes()")
+            .count(),
+        2
+    );
     assert!(request_arm.contains("slot.deleted_modules_scratch"));
     assert!(!request_arm.contains("slot.loaded_modules_scratch"));
     assert!(!request_arm.contains("RunResult::Waiting"));

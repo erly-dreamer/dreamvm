@@ -911,6 +911,15 @@ pub enum RunResult {
     /// [`Scheduler::park_for_process_capacity`] before retrying so a release
     /// between observation and notification arming cannot be lost.
     ProcessCapacityWait(ProcessCapacityWait),
+    /// A selected resident Action remains retained behind a bounded blocker.
+    ///
+    /// Production drive loops arm the scheduler notifier and park for at most
+    /// 10 ms before retrying, so a notification can wake them early while the
+    /// bounded fallback prevents a missed notification from stranding work.
+    /// Direct one-slot callers can observe the exact resident that withheld
+    /// quiescence without treating the empty run lane as fully drained.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ResidentActionWait(dreamvm_term::Pid),
     /// The given process used its full reduction budget and was re-enqueued.
     ///
     /// The scheduler returned control to the caller; the process will run
@@ -1186,6 +1195,7 @@ pub struct Scheduler {
     /// hint (see the drain in `run_loop`): a resident-local fast send that flips
     /// a parked receiver to `Runnable` records the priority so the drain enqueues
     /// it without re-entering resident storage.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     wakeups_scratch: Vec<dreamvm_interp::Wake>,
 
     /// Per-scheduler scratch backing `ProcessBifCtx.signal_wakeups` (the
@@ -1195,6 +1205,7 @@ pub struct Scheduler {
     /// wakeup classes never cross-contaminate (a pid drained into the message
     /// buffer must not be mis-processed by the signal-wakeup loop, and vice
     /// versa). Empty in slots with no signal traffic (e.g. plain pingpong).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     signal_wakeups_scratch: Vec<DreamPid>,
 
     /// Per-scheduler scratch backing `ProcessBifCtx.deleted_modules`.
@@ -1993,7 +2004,9 @@ impl Scheduler {
             logical_slot_clock: 0,
             // Empty until the first slot fills + drains them; thereafter each
             // retains its capacity across slots (clear-don't-realloc).
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             wakeups_scratch: Vec::new(),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             signal_wakeups_scratch: Vec::new(),
             deleted_modules_scratch: Vec::new(),
             sched_profile_active: false,
@@ -2179,7 +2192,9 @@ impl Scheduler {
             // or other siblings): a pid pushed into a slot's ProcessBifCtx is
             // homed on this scheduler, so draining it back here is correct and
             // never crosses a sibling's table.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             wakeups_scratch: Vec::new(),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             signal_wakeups_scratch: Vec::new(),
             deleted_modules_scratch: Vec::new(),
             sched_profile_active: false,
@@ -4177,6 +4192,7 @@ impl Scheduler {
     }
 
     /// Snapshot wake nominations without consuming the production queue.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[doc(hidden)]
     pub fn test_pending_wakeup_nominations(&self) -> Vec<DreamPid> {
         self.kernel.pending_wakeup_nominations().to_vec()
@@ -4383,7 +4399,11 @@ impl Scheduler {
     }
 
     pub(crate) fn queue_resident_wakeup(&mut self, pid: DreamPid) {
-        self.kernel.queue_wakeup(pid);
+        self.kernel.with_rescheduled_resident_mut(&pid, |process| {
+            if process.wake_eligible() {
+                process.status = ProcessStatus::Runnable;
+            }
+        });
     }
 
     /// Capture one owned resident identity for boot-time native validation.
@@ -6153,7 +6173,18 @@ impl Scheduler {
         // from hanging the node indefinitely.
         const SHUTDOWN_FUNC_SLOT_BUDGET: usize = 500_000;
         for _ in 0..SHUTDOWN_FUNC_SLOT_BUDGET {
-            match self.run_one() {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            let result = self.run_one();
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let result = loop {
+                let result = self.run_one();
+                if matches!(result, RunResult::ResidentActionWait(_)) {
+                    self.park_for_io(10);
+                    continue;
+                }
+                break result;
+            };
+            match result {
                 RunResult::Exited(pid, _, _) if pid == hook_pid => {
                     tracing::debug!("shutdown_func {mod_name}:{fun_name}/1 completed");
                     return true;
@@ -8574,6 +8605,8 @@ mod tests {
                 RunResult::ProcessCapacityWait(wait) => {
                     panic!("unexpected process-capacity wait: {wait:?}")
                 }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                RunResult::ResidentActionWait(_) => {}
                 RunResult::Exited(pid, _, _) => exited.push(pid),
                 RunResult::Yielded(_) => {}
                 RunResult::Exception(_, err) => panic!("unexpected exception: {:?}", err),

@@ -1247,7 +1247,7 @@ transition visible to the scheduler. Resident operations return an exact peer
 disposition or append to the Store's pending-wakeup index; the Store consumes
 that result and publishes exactly one lane membership.
 
-Ordinary arrivals use `Process::wake_eligible()`:
+Default-runtime ordinary arrivals use `Process::wake_eligible()` directly:
 
 - a BEAM process waiting in `receive` may wake for an arrival;
 - a native mailbox await or fiber park may opt into mailbox wakeups;
@@ -1258,16 +1258,23 @@ Ordinary arrivals use `Process::wake_eligible()`:
 
 An arrival that does not wake a process is still delivered when its semantics
 require delivery. Wake eligibility controls scheduling, not whether the inbox
-keeps the entry.
+keeps the entry. In selected production, arrival admission instead retains one
+exact resident `Action`. Its owner folds the stable ingress prefix under a
+lease, uses `wake_eligible` for an active BEAM resident, and consumes the
+status-derived disposition into exactly one run-lane outcome. Rust-host and
+fiber residents retain their service action rather than publishing a raw wake
+vector.
 
 An explicit suspend covers a process already parked in a plain BEAM receive.
 On the first total hold, `ProcessTable::suspend_target` and the call-scoped
 `ResidentOps` semantic callback project `Waiting` to `Suspended`. Messages
 continue to enter the inbox in arrival order, but cannot publish a wake while
 the hold remains. Nested holds from the same or different suspenders keep that
-status; the last matching resume changes it to `Runnable` and publishes one
-pending wake. `TrapWaiting` and `Hibernated` remain outside this projection
-because each owns a distinct continuation protocol.
+status. The last matching resume changes it to `Runnable`; default production
+publishes one pending wake, while selected production consumes the callback's
+status-derived disposition into one queue membership. `TrapWaiting` and
+`Hibernated` remain outside this projection because each owns a distinct
+continuation protocol.
 
 The Store-backed implementation has the same exact obligation.
 The scheduler's callback-backed `ResidentOwner::suspend_target`

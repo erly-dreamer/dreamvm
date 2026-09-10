@@ -237,7 +237,10 @@ declare_resident_semantic_callbacks! {
         fn route_control_to_home(home: usize, signal: CrossSchedSignal) -> bool;
         fn has_due_timer() -> bool;
         fn has_pending_trap_candidates() -> bool;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         fn has_pending_wakeups() -> bool;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        fn has_pending_resident_actions() -> bool;
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         fn route_or_deliver_introspect_reply(
             requester: &Pid,
@@ -400,11 +403,13 @@ declare_resident_semantic_callbacks! {
         fn take_pending_self_gc() -> bool;
         fn take_pending_self_system_task() -> bool;
         fn take_pending_self_signal_drain() -> bool;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         fn take_pending_wakeups() -> Vec<Pid>;
         fn clear_slot_entry_one_shots() -> ();
         fn arm_pending_self_gc() -> ();
         fn arm_pending_self_system_task() -> ();
         fn arm_pending_self_signal_drain() -> ();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         fn queue_wakeups(wakeups: &mut dyn Iterator<Item = Pid>) -> ();
         fn queue_dist_monitor(pending: PendingDistMonitor) -> ();
         fn queue_dist_demonitor(pending: PendingDistDemonitor) -> ();
@@ -1493,8 +1498,14 @@ impl ResidentSemanticBackend for ProcessTable {
         ProcessTable::prepare_receive_trace(self, target)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn has_pending_wakeups(&self) -> bool {
         !self.pending_wakeups.is_empty()
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn has_pending_resident_actions(&self) -> bool {
+        false
     }
 
     fn take_pending_self_gc(&mut self) -> bool {
@@ -1509,6 +1520,7 @@ impl ResidentSemanticBackend for ProcessTable {
         ProcessTable::take_pending_self_signal_drain(self)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn take_pending_wakeups(&mut self) -> Vec<Pid> {
         ProcessTable::take_pending_wakeups(self)
     }
@@ -1531,6 +1543,7 @@ impl ResidentSemanticBackend for ProcessTable {
         self.pending_self_signal_drain = true;
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn queue_wakeups(&mut self, wakeups: &mut dyn Iterator<Item = Pid>) {
         for wake in wakeups {
             self.pending_wakeups.push(wake);
@@ -7396,7 +7409,10 @@ impl<'a> ResidentOps<'a> {
         let Some(wake) = wake else {
             return false;
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.backend.queue_wakeups(&mut std::iter::once(wake));
+        #[cfg(feature = "term-heap-kernel-migration")]
+        drop(wake);
         true
     }
 
@@ -8111,8 +8127,16 @@ impl<'a> ResidentOps<'a> {
 
     /// Whether this scheduler has staged wake obligations.
     #[must_use]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn has_pending_wakeups(&self) -> bool {
         self.backend.has_pending_wakeups()
+    }
+
+    /// Whether this scheduler has exact resident owner actions to settle.
+    #[must_use]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn has_pending_resident_actions(&self) -> bool {
+        self.backend.has_pending_resident_actions()
     }
 
     /// Consume the immediate self-GC yield obligation.
@@ -8131,6 +8155,7 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Drain table-produced wake obligations.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn take_pending_wakeups(&mut self) -> Vec<Pid> {
         self.backend.take_pending_wakeups()
     }
@@ -8434,12 +8459,14 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Extend the table-owned wake obligation list.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn queue_wakeups(&mut self, wakeups: impl IntoIterator<Item = Pid>) {
         let mut wakeups = wakeups.into_iter();
         self.backend.queue_wakeups(&mut wakeups);
     }
 
     /// Queue one wake obligation.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn queue_wakeup(&mut self, pid: Pid) {
         let mut wakeups = std::iter::once(pid);
         self.backend.queue_wakeups(&mut wakeups);
@@ -8588,6 +8615,7 @@ impl<'a> ResidentOps<'a> {
         });
         if delivered {
             let mut wakeups = std::iter::once(target.clone());
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             self.backend.queue_wakeups(&mut wakeups);
         }
         delivered
@@ -9152,6 +9180,7 @@ impl<'a> ResidentOps<'a> {
         };
         if wake {
             let mut wakeups = std::iter::once(target.clone());
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             self.backend.queue_wakeups(&mut wakeups);
         }
         true
@@ -9383,7 +9412,10 @@ impl<'a> ResidentOps<'a> {
             return false;
         };
         if let Some(wake) = wake {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             self.backend.queue_wakeups(&mut std::iter::once(wake));
+            #[cfg(feature = "term-heap-kernel-migration")]
+            drop(wake);
         }
         true
     }
