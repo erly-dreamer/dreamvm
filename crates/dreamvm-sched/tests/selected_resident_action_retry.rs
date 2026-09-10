@@ -17,6 +17,7 @@ use dreamvm_bif_traits::{
 use dreamvm_error::BifVisibility;
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, ProcessKernel, RunResult, Scheduler, SchedulerSet};
+use dreamvm_term::{DecodedExecutionWord, execution_word_proof};
 use erly_symbols::Atom;
 
 #[test]
@@ -74,18 +75,19 @@ fn resident_action_retry_retains_one_exact_front_until_next_run() {
         }
     }
     assert!(matches!(receiver.run_one(), RunResult::Drained));
-    let message = Arc::new(NifCallTermDocument::Atom(Atom::known(
-        "resident_action_retry",
-    )));
     assert!(ProcessKernel::test_selected_nif_callback_send(
         &mut sender,
         &target,
-        Arc::clone(&message),
+        Arc::new(NifCallTermDocument::Atom(Atom::known(
+            "resident_action_front",
+        ))),
     ));
     assert!(ProcessKernel::test_selected_nif_callback_send(
         &mut sender,
         &target,
-        message,
+        Arc::new(NifCallTermDocument::Atom(Atom::known(
+            "resident_action_suffix",
+        ))),
     ));
     ProcessKernel::test_force_next_selected_resident_action_install_retry();
     let first = receiver.run_one();
@@ -111,6 +113,64 @@ fn resident_action_retry_retains_one_exact_front_until_next_run() {
         Some(2),
         "the next owner turn installs the retained front and suffix exactly once"
     );
+
+    let front = receiver
+        .atom_table()
+        .intern("resident_action_front")
+        .expect("intern front")
+        .index();
+    let suffix = receiver
+        .atom_table()
+        .intern("resident_action_suffix")
+        .expect("intern suffix")
+        .index();
+    let proof = execution_word_proof();
+    let observed = receiver
+        .test_with_resident_mut_preserving_membership(&target, |process| {
+            let mut word = proof.nil();
+            let front_candidate = process
+                .inbox
+                .install_current_resident_receive_candidate(&mut word)
+                .expect("front receive candidate remains exact")
+                .expect("front receive candidate is present");
+            let first = proof
+                .classify_public(word)
+                .expect("front receive candidate is public");
+            process
+                .inbox
+                .advance_resident_receive_candidate(&front_candidate)
+                .expect("advance past exact front");
+            let suffix_candidate = process
+                .inbox
+                .install_current_resident_receive_candidate(&mut word)
+                .expect("suffix receive candidate remains exact")
+                .expect("suffix receive candidate is present");
+            let second = proof
+                .classify_public(word)
+                .expect("suffix receive candidate is public");
+            process
+                .inbox
+                .advance_resident_receive_candidate(&suffix_candidate)
+                .expect("advance past exact suffix");
+            let no_replay = process
+                .inbox
+                .install_current_resident_receive_candidate(&mut word)
+                .expect("receive cursor remains valid")
+                .is_none();
+            process.inbox.reset_save();
+            (first, second, no_replay)
+        })
+        .expect("target remains resident");
+    assert_eq!(
+        observed,
+        (
+            DecodedExecutionWord::Atom(front),
+            DecodedExecutionWord::Atom(suffix),
+            true,
+        ),
+        "the retried Action retains the exact ordered payloads with no replay"
+    );
+
     let mut drained = false;
     for _ in 0..4 {
         let result = receiver.run_one();
