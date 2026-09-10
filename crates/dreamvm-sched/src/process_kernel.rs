@@ -28566,6 +28566,21 @@ impl ProcessKernel {
         self.state.pid_directory_handle().directory_generation(pid)
     }
 
+    /// Fail the next selected owner-exit monitor-tag reservation before its
+    /// resident close is published.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    pub(crate) fn test_force_next_selected_owner_exit_monitor_tag_reservation_failure(&self) {
+        self.state
+            .test_force_next_selected_owner_exit_monitor_tag_reservation_failure();
+    }
+
+    /// Whether the current scheduler thread still holds the injected failure.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    pub(crate) fn test_selected_owner_exit_monitor_tag_reservation_failure_pending(&self) -> bool {
+        self.state
+            .test_selected_owner_exit_monitor_tag_reservation_failure_pending()
+    }
+
     /// Issue one native-child request from an exact resident lease for a test.
     ///
     /// This is the test counterpart of the in-slot `ResidentOps` call. It

@@ -4249,6 +4249,24 @@ impl Scheduler {
         self.kernel.test_resident_generation(pid)
     }
 
+    /// Fail the next selected owner-exit monitor-tag reservation before its
+    /// resident close is published.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_force_next_selected_owner_exit_monitor_tag_reservation_failure(&self) {
+        self.kernel
+            .test_force_next_selected_owner_exit_monitor_tag_reservation_failure();
+    }
+
+    /// Whether the current scheduler thread still holds the injected failure.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn test_selected_owner_exit_monitor_tag_reservation_failure_pending(&self) -> bool {
+        self.kernel
+            .test_selected_owner_exit_monitor_tag_reservation_failure_pending()
+    }
+
     /// Issue one native-child request from an exact resident for a test.
     ///
     /// The scheduler withdraws the caller and binds its generation-backed

@@ -40,6 +40,33 @@ fn close_preparation_precedes_directory_retirement() {
 }
 
 #[test]
+fn owner_exit_monitor_tag_capacity_precedes_the_close_claim() {
+    let process = include_str!("../../dreamvm-process/src/table.rs");
+    let prepare = rust_item(process, "pub fn prepare_selected_owner_exit<");
+    let monitor_tag_reservation = prepare
+        .find("try_reserve_exact(snapshot.selected_monitor_tag_refs.len())")
+        .expect("selected monitor-tag capacity is reserved");
+    let close_preparation = prepare
+        .find("prepare_selected_resident_close(")
+        .expect("the exact directory close is prepared");
+    assert!(monitor_tag_reservation < close_preparation);
+
+    let close_success = prepare
+        .find("let (close, detached) = match prepared_close")
+        .expect("the close claim and detached roots return together");
+    let handoff = prepare
+        .find("handoff(PreparedSelectedOwnerExit")
+        .expect("the complete close is handed to the scheduler");
+    let claimed_interval = &prepare[close_success..handoff];
+    for forbidden in ["try_reserve", ".map_err(", "?;"] {
+        assert!(
+            !claimed_interval.contains(forbidden),
+            "fallible work remains after the close claim: {forbidden}"
+        );
+    }
+}
+
+#[test]
 fn startup_reason_and_ticket_survive_the_retry_authority() {
     let kernel = include_str!("../src/process_kernel.rs");
     let selection = rust_item(kernel, "fn select_owned_startup_close_inner(");
@@ -69,16 +96,17 @@ fn startup_reason_and_ticket_survive_the_retry_authority() {
 fn claimed_child_close_finishes_before_bootstrap_reaping() {
     let drain = include_str!("../src/run_loop/drain.rs");
     let finish = rust_item(drain, "fn finish_claimed_owner_child_close(");
-    let select = finish
+    let ordinary_start = finish
         .find("select_claimed_startup_close_request")
         .expect("the exact reason enters owner-exit selection");
-    let terminal = finish
+    let ordinary = &finish[ordinary_start..];
+    let terminal = ordinary
         .find("finish_prepared_selected_process_immediately")
         .expect("the prepared close reaches physical retirement");
-    let reap = finish
+    let reap = ordinary
         .find("reap_pending_fiber_bootstrap")
         .expect("the stale bootstrap is reaped afterward");
-    assert!(select < terminal && terminal < reap);
+    assert!(terminal < reap);
     for forbidden in ["Term::", "OffHeapTerm", "ExecutionWord", "into_raw"] {
         assert!(
             !finish.contains(forbidden),

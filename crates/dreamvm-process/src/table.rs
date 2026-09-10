@@ -180,6 +180,13 @@ use crate::process::{
     PidRegistrySet, PortRegistryMap, Process, ProcessPriority, ProcessStatus, SpawnDefaultsStore,
     SpawnIntent, SpawnOpts, TrapFuture, process_status_atom_name,
 };
+
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+thread_local! {
+    static FAIL_NEXT_SELECTED_OWNER_EXIT_MONITOR_TAG_RESERVATION: Cell<bool> = const {
+        Cell::new(false)
+    };
+}
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::process::{MsgToken, PreparedSpawnParent, SeqTraceToken};
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -5366,6 +5373,15 @@ pub fn prepare_selected_owner_exit<DetachError>(
     } else {
         snapshot.trace.as_ref().map(|trace| trace.fanout_parts())
     };
+    let mut selected_monitor_tags = Vec::new();
+    #[cfg(feature = "test-observability")]
+    if FAIL_NEXT_SELECTED_OWNER_EXIT_MONITOR_TAG_RESERVATION.with(|failure| failure.replace(false))
+    {
+        return Err(SelectedOwnerExitPrepareError::Storage);
+    }
+    selected_monitor_tags
+        .try_reserve_exact(snapshot.selected_monitor_tag_refs.len())
+        .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
     let mut detach = Some(detach);
     let prepared_close = owner.state_mut().prepare_selected_resident_close(
         &exact_pid,
@@ -6000,10 +6016,6 @@ pub fn prepare_selected_owner_exit<DetachError>(
         }
     };
     *exit_trace = None;
-    let mut selected_monitor_tags = Vec::new();
-    selected_monitor_tags
-        .try_reserve_exact(snapshot.selected_monitor_tag_refs.len())
-        .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
 
     handoff(PreparedSelectedOwnerExit {
         pid: exact_pid,
@@ -6534,6 +6546,22 @@ pub fn contain_prepared_selected_owner_exit(
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessState {
+    /// Fail the next selected owner-exit monitor-tag reservation on this
+    /// thread before the resident close becomes visible.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_force_next_selected_owner_exit_monitor_tag_reservation_failure(&self) {
+        FAIL_NEXT_SELECTED_OWNER_EXIT_MONITOR_TAG_RESERVATION.with(|failure| failure.set(true));
+    }
+
+    /// Whether this thread still has an armed owner-exit reservation failure.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn test_selected_owner_exit_monitor_tag_reservation_failure_pending(&self) -> bool {
+        FAIL_NEXT_SELECTED_OWNER_EXIT_MONITOR_TAG_RESERVATION.with(Cell::get)
+    }
+
     /// Resolve one live selected destination and prebuild its exact wake.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]

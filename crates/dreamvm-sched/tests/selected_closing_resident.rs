@@ -84,10 +84,7 @@ fn activate_child(
     active
 }
 
-#[test]
-fn activated_pre_ready_close_reaches_one_exact_terminal() {
-    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
-    let _runtime_context = runtime.enter();
+fn selected_scheduler() -> Scheduler {
     fn fixture_bif<'call>(
         call: &mut NativeCall<'call>,
         _args: BifArgs<'call>,
@@ -111,7 +108,14 @@ fn activated_pre_ready_close_reaches_one_exact_terminal() {
             origin: module_path!(),
         },
     ));
-    let mut scheduler = Scheduler::new(AtomTable::default(), bif_table);
+    Scheduler::new(AtomTable::default(), bif_table)
+}
+
+#[test]
+fn activated_pre_ready_close_reaches_one_exact_terminal() {
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _runtime_context = runtime.enter();
+    let mut scheduler = selected_scheduler();
     let (receipt, mut runtime) = pending_child(&mut scheduler);
     let pid = receipt.pid().clone();
     let completion = receipt.test_startup_completion_observation();
@@ -146,6 +150,85 @@ fn activated_pre_ready_close_reaches_one_exact_terminal() {
         "killed"
     );
     assert!(completion.is_completed());
+    assert!(!scheduler.test_contains_resident(&pid));
+    drop(active);
+    drop(runtime_owner);
+}
+
+#[test]
+fn owner_exit_reservation_refusal_stays_current_then_closes_once() {
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _runtime_context = runtime.enter();
+    let mut scheduler = selected_scheduler();
+    let (receipt, mut child_runtime) = pending_child(&mut scheduler);
+    let pid = receipt.pid().clone();
+    let generation = scheduler
+        .test_resident_generation(&pid)
+        .expect("the pending child has one published generation");
+    let completion = receipt.test_startup_completion_observation();
+    let active = activate_child(&mut scheduler, receipt);
+    let runtime_owner = child_runtime
+        .take_if_active()
+        .expect("activation releases the exact sealed runtime");
+    let close = runtime_owner
+        .fail_initialization_claim(dreamvm_node_substrate::SelectedNativeExitSource::kill())
+        .expect("the active pre-ready child accepts one exact close source");
+
+    scheduler.test_force_next_selected_owner_exit_monitor_tag_reservation_failure();
+    let mut first_last = None;
+    for _ in 0..128 {
+        first_last = Some(scheduler.run_one());
+        if !scheduler.test_selected_owner_exit_monitor_tag_reservation_failure_pending() {
+            break;
+        }
+    }
+    assert!(
+        !scheduler.test_selected_owner_exit_monitor_tag_reservation_failure_pending(),
+        "the production owner-exit preparation reaches the injected reservation: {first_last:?}"
+    );
+    assert!(
+        !completion.is_completed(),
+        "a preclaim reservation refusal cannot publish the close terminal"
+    );
+    assert_eq!(
+        scheduler.test_resident_generation(&pid),
+        Some(generation),
+        "reservation refusal leaves the exact PID generation current"
+    );
+    assert!(scheduler.test_contains_resident(&pid));
+    assert_eq!(
+        scheduler.test_with_resident_mut_rescheduled(&pid, |_| ()),
+        Some(()),
+        "the ordinary live lease parks cleanly after reservation refusal"
+    );
+    assert_eq!(scheduler.test_resident_generation(&pid), Some(generation));
+
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    let mut retry_last = None;
+    for _ in 0..128 {
+        if completion.is_completed() {
+            break;
+        }
+        retry_last = Some(scheduler.run_one());
+    }
+    assert!(
+        completion.is_completed(),
+        "the retained ordinary lease later reaches its exact close: {retry_last:?}"
+    );
+    let reason = close
+        .wait_reason_blocking()
+        .expect("the scheduler publishes the exact selected reason once");
+    assert_eq!(
+        reason
+            .as_portable_atom()
+            .expect("kill is materialized as a portable atom")
+            .as_str(),
+        "killed"
+    );
+    assert!(!scheduler.test_contains_resident(&pid));
+    for _ in 0..4 {
+        let _ = scheduler.run_one();
+    }
     assert!(!scheduler.test_contains_resident(&pid));
     drop(active);
     drop(runtime_owner);
