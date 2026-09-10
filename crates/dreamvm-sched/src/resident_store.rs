@@ -5859,6 +5859,26 @@ impl<'store> RunLease<'store> {
         }
     }
 
+    /// Retire startup cleanup whose exact terminal already completed.
+    ///
+    /// Selected shutdown drains child ingress before halting residents. A
+    /// rejected preclose request can therefore complete the startup ticket
+    /// while its resident cleanup baton remains installed. This removes only
+    /// that completed baton, preserving its already published reason. An
+    /// absent cleanup is already disarmed; an armed or closing cleanup remains
+    /// installed for its purpose-specific terminal selection.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn retire_completed_startup_terminal(&mut self) -> bool {
+        let Some(cleanup) = self.body_mut().startup_cleanup.as_ref() else {
+            return true;
+        };
+        if !cleanup.terminal_is_completed() {
+            return false;
+        }
+        self.body_mut().startup_cleanup.take();
+        true
+    }
+
     /// Retire a startup owner which has already lost to runtime readiness.
     ///
     /// No exit reason is consumed because the ready runtime has no pending

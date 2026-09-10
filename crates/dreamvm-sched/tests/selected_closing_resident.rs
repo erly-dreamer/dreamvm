@@ -17,6 +17,7 @@ use dreamvm_bif_traits::{
     BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall, NativeOutcome,
 };
 use dreamvm_error::BifVisibility;
+use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{
     ChildConfig, ChildPlan, RootRustHostConfig, Scheduler, SchedulerSet, SpawnChildRequest,
@@ -25,6 +26,8 @@ use dreamvm_sched::{
 struct IdleProcess;
 
 struct CountedProcess(Arc<AtomicUsize>);
+
+struct FiberDropProbe(Arc<AtomicUsize>);
 
 impl dreamvm_rust_process::RustProcess for IdleProcess {
     fn handle_message_owned(
@@ -45,6 +48,12 @@ impl dreamvm_rust_process::RustProcess for CountedProcess {
 }
 
 impl Drop for CountedProcess {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Drop for FiberDropProbe {
     fn drop(&mut self) {
         self.0.fetch_add(1, Ordering::SeqCst);
     }
@@ -90,6 +99,17 @@ fn pending_counted_child(
     dreamvm_sched::ChildReceipt,
     dreamvm_sched::ResidentRuntimeReceiver,
 ) {
+    pending_counted_child_with_config(scheduler, drops, ChildConfig::new("closing-counted"))
+}
+
+fn pending_counted_child_with_config(
+    scheduler: &mut Scheduler,
+    drops: Arc<AtomicUsize>,
+    config: ChildConfig,
+) -> (
+    dreamvm_sched::ChildReceipt,
+    dreamvm_sched::ResidentRuntimeReceiver,
+) {
     let (runtime_tx, runtime_rx) = mpsc::channel();
     let plan = ChildPlan::new(
         SpawnOpts::default(),
@@ -97,7 +117,7 @@ fn pending_counted_child(
             runtime_tx
                 .send(runtime)
                 .expect("the fixture retains its runtime receiver");
-            admission.seat_rust_process(CountedProcess(drops), ChildConfig::new("closing-counted"))
+            admission.seat_rust_process(CountedProcess(drops), config)
         }),
     );
     let (request, reply) = SpawnChildRequest::new_blocking(plan);
@@ -111,6 +131,104 @@ fn pending_counted_child(
             .recv()
             .expect("the scheduler returns an admission result")
             .expect("the child is seated"),
+        runtime_rx
+            .recv()
+            .expect("the builder yields its sealed runtime receiver"),
+    )
+}
+
+fn pending_counted_fiber(
+    scheduler: &mut Scheduler,
+    drops: Arc<AtomicUsize>,
+) -> (
+    dreamvm_sched::ChildReceipt,
+    dreamvm_sched::ResidentRuntimeReceiver,
+) {
+    let (runtime_tx, runtime_rx) = mpsc::channel();
+    let plan = ChildPlan::new(
+        SpawnOpts::default(),
+        Box::new(move |admission, runtime| {
+            runtime_tx
+                .send(runtime)
+                .expect("the fixture retains its runtime receiver");
+            let drop_probe = FiberDropProbe(drops);
+            let fiber = FiberFuture::from_body(
+                FiberBuild {
+                    label: "selected-pending-shutdown-fiber".to_owned(),
+                    stack_bytes: DEFAULT_STACK_BYTES,
+                    on_init_ack: None,
+                    on_pre_ack_fault: None,
+                },
+                move |_fiber| {
+                    let _drop_probe = drop_probe;
+                    panic!("an unactivated shutdown fiber must never execute");
+                },
+            )
+            .expect("the fixture allocates one bounded fiber stack");
+            admission.seat_fiber(fiber, ChildConfig::new("closing-fiber"))
+        }),
+    );
+    let (request, reply) = SpawnChildRequest::new_blocking(plan);
+    scheduler
+        .spawn_child_sender()
+        .send(request)
+        .expect("the child request enters the scheduler");
+    let _ = scheduler.run_one();
+    (
+        reply
+            .recv()
+            .expect("the scheduler returns an admission result")
+            .expect("the fiber child is seated"),
+        runtime_rx
+            .recv()
+            .expect("the builder yields its sealed runtime receiver"),
+    )
+}
+
+fn pending_counted_waiting_fiber(
+    scheduler: &mut Scheduler,
+    drops: Arc<AtomicUsize>,
+) -> (
+    dreamvm_sched::ChildReceipt,
+    dreamvm_sched::ResidentRuntimeReceiver,
+) {
+    let (runtime_tx, runtime_rx) = mpsc::channel();
+    let plan = ChildPlan::new(
+        SpawnOpts::default(),
+        Box::new(move |admission, runtime| {
+            runtime_tx
+                .send(runtime)
+                .expect("the fixture retains its runtime receiver");
+            let drop_probe = FiberDropProbe(drops);
+            let fiber = FiberFuture::from_body(
+                FiberBuild {
+                    label: "selected-ready-release-failure-fiber".to_owned(),
+                    stack_bytes: DEFAULT_STACK_BYTES,
+                    on_init_ack: None,
+                    on_pre_ack_fault: None,
+                },
+                move |fiber| {
+                    let _drop_probe = drop_probe;
+                    loop {
+                        let _ = fiber.recv::<u64>();
+                    }
+                },
+            )
+            .expect("the fixture allocates one bounded fiber stack");
+            admission.seat_fiber(fiber, ChildConfig::new("ready-failure-fiber"))
+        }),
+    );
+    let (request, reply) = SpawnChildRequest::new_blocking(plan);
+    scheduler
+        .spawn_child_sender()
+        .send(request)
+        .expect("the child request enters the scheduler");
+    let _ = scheduler.run_one();
+    (
+        reply
+            .recv()
+            .expect("the scheduler returns an admission result")
+            .expect("the waiting fiber child is seated"),
         runtime_rx
             .recv()
             .expect("the builder yields its sealed runtime receiver"),
@@ -180,6 +298,496 @@ fn drive_exact_close(
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     panic!("the exact startup close reaches its bounded terminal: {last:?}");
+}
+
+fn selected_scheduler_pair() -> (Scheduler, Scheduler) {
+    let set = SchedulerSet::build_with_home_of(selected_scheduler(), 2, Arc::new(|_| 0));
+    let mut schedulers = set.into_schedulers();
+    let owner = schedulers.remove(0);
+    let sibling = schedulers.remove(0);
+    assert!(schedulers.is_empty());
+    (owner, sibling)
+}
+
+#[test]
+fn embedded_drop_closes_an_open_pending_child_with_normal() {
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _runtime_context = runtime.enter();
+    let (mut owner, mut sibling) = selected_scheduler_pair();
+    let baseline = owner.test_resident_count() + sibling.test_resident_count();
+    owner.set_max_processes(
+        u32::try_from(baseline)
+            .expect("the resident count fits +P")
+            .saturating_add(1),
+    );
+    let registration = erly_symbols::Atom::from_utf8(b"selected_open_pending_shutdown")
+        .expect("the registered name is valid");
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (receipt, runtime_receiver) = pending_counted_child_with_config(
+        &mut owner,
+        Arc::clone(&drops),
+        ChildConfig::new("closing-counted").registered(registration.clone()),
+    );
+    let pid = receipt.pid().clone();
+    assert!(owner.test_resident_generation(&pid).is_some());
+    let completion = receipt.test_startup_completion_observation();
+    let registered = owner
+        .atom_table()
+        .existing(registration.as_str())
+        .expect("child configuration interns its registered name");
+    assert_eq!(
+        sibling.process_services().whereis_name(&registered),
+        Some(dreamvm_process::RegName::Pid(pid.clone()))
+    );
+
+    // Keep every external startup owner live. Embedded scheduler shutdown must
+    // select portable normal through the resident's exact startup cleanup,
+    // then finish the same physical close before Scheduler::drop returns.
+    drop(owner);
+
+    assert!(completion.is_completed());
+    assert_eq!(
+        completion
+            .selected_reason_atom()
+            .expect("open VM halt publishes one selected reason")
+            .as_str(),
+        "normal"
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(sibling.test_resident_generation(&pid), None);
+    assert_eq!(sibling.process_services().whereis_name(&registered), None);
+    let replacement = sibling
+        .try_test_admit_resident(SpawnOpts::default())
+        .expect("embedded halt returns the exact +P seat");
+    assert!(sibling.test_resident_generation(&replacement).is_some());
+
+    drop(receipt);
+    drop(runtime_receiver);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    sibling.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
+    sibling.begin_vm_shutdown();
+}
+
+#[test]
+fn embedded_drop_preserves_a_preclosed_pending_child_kill() {
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _runtime_context = runtime.enter();
+    let (mut owner, mut sibling) = selected_scheduler_pair();
+    let baseline = owner.test_resident_count() + sibling.test_resident_count();
+    owner.set_max_processes(
+        u32::try_from(baseline)
+            .expect("the resident count fits +P")
+            .saturating_add(1),
+    );
+    let registration = erly_symbols::Atom::from_utf8(b"selected_preclosed_pending_shutdown")
+        .expect("the registered name is valid");
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (receipt, runtime_receiver) = pending_counted_child_with_config(
+        &mut owner,
+        Arc::clone(&drops),
+        ChildConfig::new("closing-counted").registered(registration.clone()),
+    );
+    let pid = receipt.pid().clone();
+    let completion = receipt.test_startup_completion_observation();
+    let registered = owner
+        .atom_table()
+        .existing(registration.as_str())
+        .expect("child configuration interns its registered name");
+
+    // Dropping the external owners queues Kill before shutdown. Ingress
+    // retirement completes that exact ticket; the subsequent resident halt
+    // must disarm it without replacing the result with normal.
+    drop(receipt);
+    drop(runtime_receiver);
+    assert!(!completion.is_completed());
+    drop(owner);
+
+    assert!(completion.is_completed());
+    assert_eq!(
+        completion
+            .selected_reason_atom()
+            .expect("preclosed shutdown retains its selected reason")
+            .as_str(),
+        "killed"
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(sibling.test_resident_generation(&pid), None);
+    assert_eq!(sibling.process_services().whereis_name(&registered), None);
+    let replacement = sibling
+        .try_test_admit_resident(SpawnOpts::default())
+        .expect("preclosed halt returns the exact +P seat");
+    for _ in 0..4 {
+        let _ = sibling.run_one();
+    }
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    sibling.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
+    sibling.begin_vm_shutdown();
+}
+
+#[test]
+fn embedded_drop_closes_an_open_pending_fiber_with_normal() {
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _runtime_context = runtime.enter();
+    let mut scheduler = selected_scheduler();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (receipt, runtime_receiver) = pending_counted_fiber(&mut scheduler, Arc::clone(&drops));
+    let completion = receipt.test_startup_completion_observation();
+
+    drop(scheduler);
+
+    assert!(completion.is_completed());
+    assert_eq!(
+        completion
+            .selected_reason_atom()
+            .expect("open fiber halt publishes one selected reason")
+            .as_str(),
+        "normal"
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    drop(receipt);
+    drop(runtime_receiver);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn embedded_drop_waits_for_an_inflight_exact_close_publication() {
+    let (setup_tx, setup_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = mpsc::channel();
+    let (shutdown_started_tx, shutdown_started_rx) = mpsc::channel();
+    let (shutdown_done_tx, shutdown_done_rx) = mpsc::channel();
+    let owner_thread = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+        let _runtime_context = runtime.enter();
+        let (mut owner, sibling) = selected_scheduler_pair();
+        let baseline = owner.test_resident_count() + sibling.test_resident_count();
+        owner.set_max_processes(
+            u32::try_from(baseline)
+                .expect("the resident count fits +P")
+                .saturating_add(1),
+        );
+        let registration = erly_symbols::Atom::from_utf8(b"selected_inflight_shutdown_close")
+            .expect("the registered name is valid");
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (receipt, runtime_receiver) = pending_counted_child_with_config(
+            &mut owner,
+            Arc::clone(&drops),
+            ChildConfig::new("closing-counted").registered(registration.clone()),
+        );
+        let pid = receipt.pid().clone();
+        let completion = receipt.test_startup_completion_observation();
+        let registered = owner
+            .atom_table()
+            .existing(registration.as_str())
+            .expect("child configuration interns its registered name");
+        let active = activate_child(&mut owner, receipt);
+        setup_tx
+            .send((
+                sibling,
+                active,
+                runtime_receiver,
+                completion,
+                pid,
+                registered,
+                drops,
+            ))
+            .expect("the fixture publishes its external startup owners");
+
+        shutdown_rx.recv().expect("the fixture starts shutdown");
+        shutdown_started_tx
+            .send(())
+            .expect("the fixture reports shutdown entry");
+        drop(owner);
+        shutdown_done_tx
+            .send(())
+            .expect("the fixture reports contained shutdown");
+    });
+    let (mut sibling, active, runtime_receiver, completion, pid, registered, drops) = setup_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("the owner publishes its close-race fixture");
+    let (close_reached_tx, close_reached_rx) = mpsc::channel();
+    let (close_release_tx, close_release_rx) = mpsc::channel();
+    active.test_pause_next_selected_close_before_enqueue(close_reached_tx, close_release_rx);
+    let close_thread = std::thread::spawn(move || drop(active));
+    close_reached_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("the exact Kill leaves the slot before child-lane publication");
+
+    shutdown_tx
+        .send(())
+        .expect("the owner thread remains live at the race boundary");
+    shutdown_started_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("scheduler shutdown reaches its ingress fence");
+    assert!(matches!(
+        shutdown_done_rx.recv_timeout(std::time::Duration::from_millis(25)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    close_release_tx
+        .send(())
+        .expect("the exact close publication resumes");
+    close_thread
+        .join()
+        .expect("the close producer cannot unwind at shutdown");
+    shutdown_done_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("shutdown finishes the exact close after publication");
+    owner_thread
+        .join()
+        .expect("embedded shutdown cannot unwind at the close handoff");
+
+    assert!(completion.is_completed());
+    assert_eq!(
+        completion
+            .selected_reason_atom()
+            .expect("the in-flight exact close preserves its reason")
+            .as_str(),
+        "killed"
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(sibling.test_resident_generation(&pid), None);
+    assert_eq!(sibling.process_services().whereis_name(&registered), None);
+    let replacement = sibling
+        .try_test_admit_resident(SpawnOpts::default())
+        .expect("the exact shutdown close returns its sole +P seat");
+    for _ in 0..4 {
+        let _ = sibling.run_one();
+    }
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    drop(runtime_receiver);
+    sibling.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
+    sibling.begin_vm_shutdown();
+}
+
+#[test]
+fn embedded_drop_waits_for_inflight_receiver_loss_close_publication() {
+    let (setup_tx, setup_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = mpsc::channel();
+    let (shutdown_started_tx, shutdown_started_rx) = mpsc::channel();
+    let (shutdown_done_tx, shutdown_done_rx) = mpsc::channel();
+    let owner_thread = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+        let _runtime_context = runtime.enter();
+        let (mut owner, sibling) = selected_scheduler_pair();
+        let baseline = owner.test_resident_count() + sibling.test_resident_count();
+        owner.set_max_processes(
+            u32::try_from(baseline)
+                .expect("the resident count fits +P")
+                .saturating_add(1),
+        );
+        let registration = erly_symbols::Atom::from_utf8(b"selected_receiver_loss_shutdown")
+            .expect("the registered name is valid");
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (receipt, runtime_receiver) = pending_counted_child_with_config(
+            &mut owner,
+            Arc::clone(&drops),
+            ChildConfig::new("closing-counted").registered(registration.clone()),
+        );
+        let pid = receipt.pid().clone();
+        let completion = receipt.test_startup_completion_observation();
+        let registered = owner
+            .atom_table()
+            .existing(registration.as_str())
+            .expect("child configuration interns its registered name");
+        let active = activate_child(&mut owner, receipt);
+        setup_tx
+            .send((
+                sibling,
+                active,
+                runtime_receiver,
+                completion,
+                pid,
+                registered,
+                drops,
+            ))
+            .expect("the fixture publishes its receiver-loss owners");
+
+        shutdown_rx.recv().expect("the fixture starts shutdown");
+        shutdown_started_tx
+            .send(())
+            .expect("the fixture reports shutdown entry");
+        drop(owner);
+        shutdown_done_tx
+            .send(())
+            .expect("the fixture reports contained shutdown");
+    });
+    let (mut sibling, active, runtime_receiver, completion, pid, registered, drops) = setup_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("the owner publishes its receiver-loss fixture");
+    let (close_reached_tx, close_reached_rx) = mpsc::channel();
+    let (close_release_tx, close_release_rx) = mpsc::channel();
+    active.test_pause_next_selected_close_before_enqueue(close_reached_tx, close_release_rx);
+    let close_thread = std::thread::spawn(move || drop(runtime_receiver));
+    close_reached_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("receiver loss selects Kill before child-lane publication");
+
+    shutdown_tx
+        .send(())
+        .expect("the owner thread remains live at the receiver-loss boundary");
+    shutdown_started_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("scheduler shutdown reaches its ingress fence");
+    assert!(matches!(
+        shutdown_done_rx.recv_timeout(std::time::Duration::from_millis(25)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    close_release_tx
+        .send(())
+        .expect("the receiver-loss close publication resumes");
+    close_thread
+        .join()
+        .expect("receiver loss cannot unwind at shutdown");
+    shutdown_done_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("shutdown finishes the receiver-loss close after publication");
+    owner_thread
+        .join()
+        .expect("embedded shutdown cannot unwind at receiver loss");
+
+    assert!(completion.is_completed());
+    assert_eq!(
+        completion
+            .selected_reason_atom()
+            .expect("receiver loss preserves its selected reason")
+            .as_str(),
+        "killed"
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(sibling.test_resident_generation(&pid), None);
+    assert_eq!(sibling.process_services().whereis_name(&registered), None);
+    let replacement = sibling
+        .try_test_admit_resident(SpawnOpts::default())
+        .expect("receiver-loss cleanup returns its sole +P seat");
+    for _ in 0..4 {
+        let _ = sibling.run_one();
+    }
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    drop(active);
+    sibling.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
+    sibling.begin_vm_shutdown();
+}
+
+#[test]
+fn embedded_drop_waits_for_inflight_ready_release_failure_close() {
+    let (setup_tx, setup_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = mpsc::channel();
+    let (shutdown_started_tx, shutdown_started_rx) = mpsc::channel();
+    let (shutdown_done_tx, shutdown_done_rx) = mpsc::channel();
+    let owner_thread = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+        let _runtime_context = runtime.enter();
+        let (mut owner, sibling) = selected_scheduler_pair();
+        let baseline = owner.test_resident_count() + sibling.test_resident_count();
+        owner.set_max_processes(
+            u32::try_from(baseline)
+                .expect("the resident count fits +P")
+                .saturating_add(1),
+        );
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (receipt, runtime_receiver) =
+            pending_counted_waiting_fiber(&mut owner, Arc::clone(&drops));
+        let pid = receipt.pid().clone();
+        let completion = receipt.test_startup_completion_observation();
+        let active = activate_child(&mut owner, receipt);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let ready_thread = std::thread::spawn(move || {
+            ready_tx
+                .send(active.finish_ready_claim_blocking())
+                .expect("the fixture retains its ready claim")
+        });
+        let ready = loop {
+            match ready_rx.try_recv() {
+                Ok(result) => break result.expect("the owner publishes one ready claim"),
+                Err(mpsc::TryRecvError::Empty) => {
+                    let _ = owner.run_one();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("the ready-claim worker disconnected")
+                }
+            }
+        };
+        ready_thread.join().expect("the ready-claim worker joins");
+        setup_tx
+            .send((sibling, ready, runtime_receiver, completion, pid, drops))
+            .expect("the fixture publishes its ready-failure owners");
+
+        shutdown_rx.recv().expect("the fixture starts shutdown");
+        shutdown_started_tx
+            .send(())
+            .expect("the fixture reports shutdown entry");
+        drop(owner);
+        shutdown_done_tx
+            .send(())
+            .expect("the fixture reports contained shutdown");
+    });
+    let (mut sibling, ready, runtime_receiver, completion, pid, drops) = setup_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("the owner publishes its ready-failure fixture");
+    let (close_reached_tx, close_reached_rx) = mpsc::channel();
+    let (close_release_tx, close_release_rx) = mpsc::channel();
+    ready.test_force_next_selected_ready_release_failure(close_reached_tx, close_release_rx);
+    let ready_thread = std::thread::spawn(move || ready.consume());
+    close_reached_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("ready release failure selects Kill before child-lane publication");
+
+    shutdown_tx
+        .send(())
+        .expect("the owner thread remains live at the ready-failure boundary");
+    shutdown_started_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("scheduler shutdown reaches its ingress fence");
+    assert!(matches!(
+        shutdown_done_rx.recv_timeout(std::time::Duration::from_millis(25)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    close_release_tx
+        .send(())
+        .expect("the ready-failure close publication resumes");
+    assert!(matches!(
+        ready_thread
+            .join()
+            .expect("ready acceptance cannot unwind at shutdown"),
+        Err(dreamvm_sched::ChildReadyError::StartupTerminated)
+    ));
+    shutdown_done_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("shutdown finishes the ready-failure close after publication");
+    owner_thread
+        .join()
+        .expect("embedded shutdown cannot unwind at ready failure");
+
+    assert!(completion.is_completed());
+    assert_eq!(
+        completion
+            .selected_reason_atom()
+            .expect("ready release failure preserves its selected reason")
+            .as_str(),
+        "killed"
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(sibling.test_resident_generation(&pid), None);
+    let replacement = sibling
+        .try_test_admit_resident(SpawnOpts::default())
+        .expect("ready-failure cleanup returns its sole +P seat");
+    for _ in 0..4 {
+        let _ = sibling.run_one();
+    }
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    drop(runtime_receiver);
+    sibling.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
+    sibling.begin_vm_shutdown();
+}
+
+#[test]
+fn bound_slot_raw_disconnect_settles_exactly_once() {
+    let mut scheduler = selected_scheduler();
+    assert_eq!(
+        dreamvm_sched::test_bound_selected_close_raw_disconnect(&mut scheduler),
+        (true, true, true, true),
+        "the value-only probe observes exact identity, synchronous completion, killed, and refusal"
+    );
+    scheduler.begin_vm_shutdown();
 }
 
 #[test]

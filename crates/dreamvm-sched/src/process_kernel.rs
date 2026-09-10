@@ -107,9 +107,11 @@ use dreamvm_resources::cross_sched::{
 use dreamvm_resources::{CrossSchedulerActivity, ResourceOwner, ResourceOwnerRegistry};
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_resources::{OwnedMessageEnvelope, OwnedMessagePayload, StagedToken};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{ExecutionWord, OwnedBinaryBytes, OwnedTerm, SchedulerTermLease};
+use dreamvm_term::{ExecutionWord, OwnedBinaryBytes, SchedulerTermLease};
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{PreparedTermBuildPlan, RegionSetPinnedTerm, RegionSetTermBuildRejection};
 #[cfg(test)]
@@ -34798,9 +34800,18 @@ impl ProcessKernel {
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         {
-            if !lease.select_ready_startup_terminal() {
+            let startup_selected = if lease.retire_completed_startup_terminal() {
+                true
+            } else {
+                let reason = dreamvm_process::SelectedStartupCloseReason::from_owned(
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
+                );
+                lease.select_owned_startup_terminal(reason)
+                    || lease.retire_completed_startup_terminal()
+            };
+            if !startup_selected {
                 lease.finish_parked();
-                return Err(ResidentTerminalPrepareError::StartupOwnedReasonRequired);
+                return Err(ResidentTerminalPrepareError::StartupTerminalChanged);
             }
             prepared.startup_selected = true;
         }

@@ -118,6 +118,7 @@ fn claimed_child_close_finishes_before_bootstrap_reaping() {
 #[test]
 fn runtime_close_request_carries_the_exact_selected_reason_once() {
     let spawn = include_str!("../src/spawn_child.rs");
+    let lib = include_str!("../src/lib.rs");
     let kernel = include_str!("../src/process_kernel.rs");
     let beam_drain = include_str!("../src/run_loop/drain.rs");
     let beam = include_str!("../src/beam.rs");
@@ -130,39 +131,148 @@ fn runtime_close_request_carries_the_exact_selected_reason_once() {
 
     let close = rust_item(spawn, "fn close_with_reason_claim(");
     let native = rust_item(spawn, "fn close_with_native_source_claim(");
+    let receiver_lost = rust_item(spawn, "fn receiver_lost(&self)");
+    let accept_ready = rust_item(spawn, "fn accept_ready(&self)");
+    let publication = rust_item(spawn, "fn publish_selected_bound_close(");
     let binding = rust_item(spawn, "fn bind_cleanup(");
-    let prebound = &binding[binding
-        .rfind("let reason = match &mut slot.terminal")
-        .expect("the late binding recovers its preselected reason")..];
-    for (name, function) in [("runtime", close), ("native", native)] {
-        let take = function
-            .find(".reason\n                    .take()")
-            .unwrap_or_else(|| panic!("{name} close takes its selected reason from the slot"));
-        let unlock = function[take..]
-            .find("drop(slot)")
-            .map(|offset| take + offset)
-            .unwrap_or_else(|| panic!("{name} close releases the slot mutex"));
-        let enqueue = function
-            .rfind("cleanup.close_with_reason(reason)")
-            .unwrap_or_else(|| panic!("{name} close moves the exact reason into its request"));
+    assert!(close.contains("self.publish_selected_bound_close(slot, reason)"));
+    assert!(native.contains("self.publish_selected_bound_close("));
+    assert!(
+        receiver_lost.contains("self.publish_selected_bound_close(slot, ChildCloseReason::Kill)")
+    );
+    assert!(
+        accept_ready.contains("self.publish_selected_bound_close(slot, ChildCloseReason::Kill)")
+    );
+    let selected_receiver = receiver_lost
+        .rsplit_once("#[cfg(feature = \"term-heap-kernel-migration\")]")
+        .expect("receiver loss has one selected branch")
+        .1;
+    let selected_receiver_bound = selected_receiver
+        .split_once("let selected = slot.select_close")
+        .expect("receiver loss keeps its unbound terminal after the bound branch")
+        .0;
+    let selected_ready_failure = accept_ready
+        .rsplit_once("#[cfg(feature = \"term-heap-kernel-migration\")]")
+        .expect("ready failure has one selected terminal branch")
+        .1
+        .split_once("slot.cleanup.take()")
+        .expect("ready success follows its selected failure terminal")
+        .0;
+    for (name, selected_branch) in [
+        ("receiver loss", selected_receiver_bound),
+        ("ready failure", selected_ready_failure),
+    ] {
+        assert!(selected_branch.contains("self.publish_selected_bound_close("));
+        for forbidden in ["cleanup.close", ".select_close(", "drop(slot)"] {
+            assert!(
+                !selected_branch.contains(forbidden),
+                "selected {name} retains split close handoff: {forbidden}"
+            );
+        }
+    }
+    assert!(close.contains("cleanup.close_with_reason(reason)"));
+    assert!(!native.contains("cleanup.close_with_reason(reason)"));
+
+    let gate = publication
+        .find("sender.with_open_raw(|raw|")
+        .expect("the selected close holds the shared shutdown gate");
+    let take = publication
+        .find(".reason\n                        .take()")
+        .expect("the selected close takes its exact reason under the gate");
+    let pause = publication
+        .find("close_enqueue_pause.take()")
+        .expect("the race probe pauses at the exact ownership handoff");
+    let enqueue = publication
+        .find("raw.send(request)")
+        .expect("the selected close publishes without reacquiring the gate");
+    let unlock = publication
+        .find("drop(slot)")
+        .expect("the selected close unlocks only after publication");
+    let rejection = publication
+        .find("settle_disconnected_child_close(reason, ticket)")
+        .expect("a disconnected close settles before releasing the gate");
+    assert!(
+        gate < take && take < pause && pause < enqueue && enqueue < unlock && unlock < rejection,
+        "selected close publication and rejection settlement stay one transaction"
+    );
+
+    let prebound = binding
+        .rfind("let sender = cleanup.sender.clone()")
+        .map(|offset| &binding[offset..])
+        .expect("the late binding retains its shutdown-fenced sender");
+    let prebound_gate = prebound
+        .find("sender.with_open_raw(|raw|")
+        .expect("late binding holds the shutdown gate");
+    let prebound_select = prebound
+        .find("slot.select_late_cleanup_close(&cleanup.ticket)")
+        .expect("late binding selects its exact close under the gate");
+    let prebound_send = prebound
+        .find("raw.send(request)")
+        .expect("late binding publishes through the raw fenced sender");
+    let prebound_unlock = prebound
+        .find("drop(slot)")
+        .expect("late binding releases the slot after publication");
+    assert!(
+        prebound_gate < prebound_select
+            && prebound_select < prebound_send
+            && prebound_send < prebound_unlock,
+        "open late binding publishes before releasing the slot"
+    );
+    let sealed = prebound
+        .find("if opened.is_none()")
+        .expect("late binding handles a sealed child lane");
+    let sealed_branch = &prebound[sealed..];
+    let sealed_select = sealed_branch
+        .find("slot.select_late_cleanup_close(&cleanup.ticket)")
+        .expect("sealed late binding selects its retained close");
+    let sealed_settle = sealed_branch
+        .find("settle_disconnected_child_close(reason, cleanup.ticket)")
+        .expect("sealed late binding settles its exact ticket");
+    let sealed_unlock = sealed_branch
+        .find("drop(slot)")
+        .expect("sealed late binding unlocks after settlement");
+    assert!(
+        sealed_select < sealed_settle && sealed_settle < sealed_unlock,
+        "sealed late binding settles before releasing the slot"
+    );
+
+    let sender = rust_item(spawn, "fn with_open_raw<R>(");
+    assert!(sender.contains("self.ingress_gate.with_open(|| publish(&self.sender))"));
+
+    let probe_marker = "pub fn test_bound_selected_close_raw_disconnect(";
+    let probe_start = spawn
+        .find(probe_marker)
+        .expect("the executable disconnect probe exposes only value observations");
+    let probe_attributes = &spawn[probe_start.saturating_sub(180)..probe_start];
+    assert!(probe_attributes.contains(
+        "#[cfg(all(feature = \"term-heap-kernel-migration\", feature = \"test-observability\"))]"
+    ));
+    let probe_signature = &spawn[probe_start
+        ..probe_start
+            + spawn[probe_start..]
+                .find('{')
+                .expect("the disconnect probe has a body")];
+    assert!(probe_signature.contains(") -> (bool, bool, bool, bool)"));
+    for forbidden in [
+        "ResidentRuntimeSlot",
+        "SelectedIngressGate",
+        "ChildRequestSender",
+        "StartupCloseTicket",
+        "StartupCloseClaim",
+        "OwnedTerm",
+        "Pid",
+    ] {
         assert!(
-            take < unlock && unlock < enqueue,
-            "{name} close handoff order"
+            !probe_signature.contains(forbidden),
+            "the disconnect probe leaks private authority: {forbidden}"
         );
     }
-    let take = prebound
-        .find("reason: None")
-        .expect("a prebound close leaves no duplicate slot reason");
-    let unlock = prebound
-        .find("drop(slot)")
-        .expect("a prebound close releases the slot mutex");
-    let enqueue = prebound
-        .find("cleanup.close_with_reason(reason)")
-        .expect("a prebound close moves its exact reason into the request");
-    assert!(
-        take < unlock && unlock < enqueue,
-        "prebound close handoff order"
-    );
+    let probe_export = lib
+        .find("pub use spawn_child::test_bound_selected_close_raw_disconnect;")
+        .expect("the selected integration composition can call the value-only probe");
+    assert!(lib[probe_export.saturating_sub(180)..probe_export].contains(
+        "#[cfg(all(feature = \"term-heap-kernel-migration\", feature = \"test-observability\"))]"
+    ));
 
     let request = rust_item(
         spawn,
@@ -223,4 +333,45 @@ fn preclosed_claims_cannot_consume_a_reasonless_close_ticket() {
             .unwrap_or_else(|| panic!("{name} finally takes the exact reason"));
         assert!(present < claim && claim < take, "{name} claim ordering");
     }
+}
+
+#[test]
+fn vm_halt_selects_normal_or_retires_an_already_completed_startup() {
+    let kernel = include_str!("../src/process_kernel.rs");
+    let store = include_str!("../src/resident_store.rs");
+    let spawn = include_str!("../src/spawn_child.rs");
+    let beam = include_str!("../src/beam.rs");
+
+    let halt = rust_item(kernel, "pub(crate) fn select_resident_halt(");
+    let default = halt
+        .find("prepared.select_halt(&mut lease)")
+        .expect("default halt retains its ordinary normal selector");
+    let selected = halt
+        .find("lease.retire_completed_startup_terminal()")
+        .expect("selected halt first recognizes a completed startup terminal");
+    let normal = halt
+        .find("OwnedTerm::portable_atom(erly_symbols::Atom::known(\"normal\"))")
+        .expect("an open selected startup receives portable normal");
+    let owned = halt
+        .find("lease.select_owned_startup_terminal(reason)")
+        .expect("selected halt consumes the purpose-owned startup reason");
+    let raced = halt
+        .rfind("lease.retire_completed_startup_terminal()")
+        .expect("selected halt accepts a concurrent exact completion");
+    assert!(default < selected && selected < normal && normal < owned && owned < raced);
+    assert!(!halt.contains("select_owned_replacement_host_exit"));
+    assert!(!halt.contains("Atom::known(\"killed\")"));
+
+    let completed = rust_item(store, "pub(crate) fn retire_completed_startup_terminal(");
+    assert!(completed.contains("cleanup.terminal_is_completed()"));
+    assert!(completed.contains("self.body_mut().startup_cleanup.take()"));
+    let exact = rust_item(spawn, "pub(crate) fn terminal_is_completed(&self)");
+    assert!(exact.contains("self.ticket.is_completed()"));
+
+    let embedded = rust_item(beam, "impl Drop for Scheduler");
+    assert!(embedded.contains("shutdown.retire_selected_ingress()"));
+    assert!(embedded.contains("shutdown.halt_resident(&pid)"));
+    let standalone = rust_item(kernel, "fn shutdown_residents_contained(&mut self)");
+    assert!(standalone.contains("self.retire_selected_shutdown_ingress()"));
+    assert!(standalone.contains(".select_resident_halt(&pid)"));
 }

@@ -778,6 +778,15 @@ builder's typed error or panic classification is preserved. Successful
 acceptance retires the unused fallback owner, and neither path opens a
 host-operation queue.
 
+VM halt keeps the same startup authority instead of substituting an ordinary
+process-exit path. An open `PendingSpawn` child receives the portable `normal`
+reason used by the default halt selector, and the common contained terminal
+then retires its resident, name, attachment, and `+P` seat. If shutdown ingress
+already completed a preclosed startup ticket, halt disarms the resident copy
+without replacing that ticket's reason. A queued owner-loss close therefore
+remains `killed`, while a runtime which already won readiness retains the
+ordinary no-startup-cleanup path.
+
 After a successful builder return, one sealed runtime slot owns the sole close
 baton. Runtime wiring installs while the generation remains `PendingSpawn`.
 Owner activation publishes `Active` and returns an armed claim; consuming that

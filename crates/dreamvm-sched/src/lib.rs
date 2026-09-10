@@ -138,6 +138,9 @@ pub use process_kernel::{
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use spawn_child::StartupCloseInterrupted;
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[doc(hidden)]
+pub use spawn_child::test_bound_selected_close_raw_disconnect;
 pub use spawn_child::{
     ActiveChildReceipt, ChildActivationWiring, ChildAdmission, ChildAdmissionError, ChildBuilder,
     ChildConfig, ChildFactoryPanic, ChildPlan, ChildReadyClaim, ChildReadyError, ChildReceipt,
