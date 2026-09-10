@@ -156,6 +156,26 @@ fn matching_rust_brace(source: &str, open: usize) -> usize {
     panic!("balanced inline test module")
 }
 
+fn rust_item<'a>(source: &'a str, signature: &str) -> &'a str {
+    let start = source.find(signature).expect("guarded Rust item");
+    let open = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .expect("guarded Rust item body");
+    let close = matching_rust_brace(source, open);
+    &source[start..close]
+}
+
+fn cfg_block<'a>(source: &'a str, marker: &str) -> &'a str {
+    let start = source.find(marker).expect("guarded cfg branch");
+    let open = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .expect("guarded cfg branch body");
+    let close = matching_rust_brace(source, open);
+    &source[start..close]
+}
+
 fn strip_cfg_test_modules(mut source: String) -> String {
     while let Some((attribute_start, module_start)) = next_cfg_test_module(&source) {
         let semicolon = source[module_start..]
@@ -918,9 +938,47 @@ fn callable_generation_authority_and_holder_census_is_exact() {
         "one structural flag carries the local hard-scan signal-drain obligation"
     );
 
+    let run_one_slot = rust_item(run_loop, "fn run_one_slot(");
     assert_eq!(
-        run_loop.matches(".seed_activated_dispatch_module(").count(),
-        1
+        run_one_slot
+            .matches(".seed_activated_dispatch_module(")
+            .count(),
+        2,
+        "the selected and default slot drivers each seed their exact activated owner"
+    );
+    let selected_slot = cfg_block(
+        run_one_slot,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n                {\n                    task.with_optional_lexical_semantic_workspace(",
+    );
+    assert_eq!(
+        selected_slot
+            .matches("interp.seed_activated_dispatch_module(Arc::clone(home_module));")
+            .count(),
+        1,
+        "the selected slot seeds the task's borrowed activated home owner"
+    );
+    assert_eq!(
+        selected_slot
+            .matches("task.interp.seed_activated_dispatch_module")
+            .count(),
+        0
+    );
+    let default_slot = cfg_block(
+        run_one_slot,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n                {\n                let mut resident_backend = active_kernel.resident_callback_backend();",
+    );
+    assert_eq!(
+        default_slot
+            .matches(".seed_activated_dispatch_module(Arc::clone(&task.module));")
+            .count(),
+        1,
+        "the default slot seeds the task's activated module owner"
+    );
+    assert_eq!(
+        default_slot
+            .matches("interp.seed_activated_dispatch_module(Arc::clone(home_module));")
+            .count(),
+        0
     );
     assert!(interp.contains(
         "#[doc(hidden)]\n    pub fn return_module(&self) -> Option<&DreamModule> {\n        self.return_module\n            .as_ref()\n            .map(ExecutionModuleOwner::module)\n    }"
@@ -954,7 +1012,12 @@ fn callable_generation_authority_and_holder_census_is_exact() {
         run_loop
             .matches(".current_dispatch_activated_module()")
             .count(),
-        5
+        6
+    );
+    assert!(run_one_slot.contains(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n            let mut post_long_schedule_mfa = long_schedule_timing_on.then(|| {\n                task.interp\n                    .current_dispatch_activated_module()\n                    .and_then(|module| selected_system_monitor_mfa_at_ip(module, post_slot_ip))\n            });"
+    ),
+    "selected long-schedule reporting reads the exact activated dispatch owner"
     );
     assert_eq!(interp.matches("Arc::new(target_module.clone())").count(), 0);
     assert_eq!(

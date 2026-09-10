@@ -23,6 +23,28 @@ fn bounded<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
         .expect("bounded source region")
 }
 
+fn rust_item<'a>(source: &'a str, signature: &str) -> &'a str {
+    let start = source.find(signature).expect("guarded Rust item");
+    let open = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .expect("guarded Rust item body");
+    let mut depth = 0usize;
+    for (offset, byte) in source.as_bytes()[open..].iter().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[start..open + offset + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("balanced guarded Rust item")
+}
+
 #[test]
 fn all_mutation_producers_carry_the_lock_held_retry() {
     let root = workspace_root();
@@ -113,7 +135,29 @@ fn interpreter_retains_one_operation_and_replays_only_direct_sites() {
     );
     assert!(interp.contains("enum ModuleActivationRetryOperation"));
     assert!(interp.contains("enum RuntimeBifResult"));
-    assert!(interp.contains("if !direct {"));
+    let take_admission = rust_item(&interp, "pub fn take_callable_admission_future(");
+    assert_eq!(
+        take_admission
+            .matches("let retry = state.retry.take()?;")
+            .count(),
+        1,
+        "the exact retained retry is taken once"
+    );
+    let take_retry = take_admission
+        .find("let retry = state.retry.take()?;")
+        .expect("retained retry take");
+    let restore_default_owner = take_admission
+        .find(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        if !state.direct && self.dispatch_module.is_none() {\n            let caller = self.ho_caller_modules.last()?;\n            self.dispatch_module = Some(caller.shared_execution_handle());\n        }",
+        )
+        .expect("default higher-order retry restores its absent dispatch owner");
+    let selected_direct_only = take_admission
+        .find(
+            "#[cfg(feature = \"term-heap-kernel-migration\")]\n        debug_assert!(state.direct, \"selected callable admission is direct-only\");",
+        )
+        .expect("selected retry remains direct-only");
+    assert!(take_retry < restore_default_owner);
+    assert!(restore_default_owner < selected_direct_only);
     assert!(interp.contains("direct_module: site.is_direct().then_some(caller_module)"));
     assert!(interp.contains("self.process.fcalls = fcalls_before_instruction;"));
     assert!(interp.contains("resume_ip: self.process.ip"));
