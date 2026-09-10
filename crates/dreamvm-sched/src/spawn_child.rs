@@ -1611,6 +1611,9 @@ struct StagedChild {
     generation: DirectoryGeneration,
     kind: ChildExecutionKind,
     drive_gate: ChildDriveGate,
+    startup_ticket: Arc<StartupCloseTicket>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    abort_reason: dreamvm_process::SelectedStartupCloseReason,
 }
 
 /// One exact scheduler-local child admission.
@@ -1780,7 +1783,7 @@ impl<'a> ChildAdmission<'a> {
     fn publish_pending(
         &mut self,
         tracker: Option<dreamvm_process::PendingMessageTracker>,
-        execution: crate::resident_store::ResidentExecution,
+        mut execution: crate::resident_store::ResidentExecution,
         prepared_attachment: crate::process_kernel::PreparedResidentAttachment,
         config: &ChildConfig,
         kind: ChildExecutionKind,
@@ -1800,6 +1803,37 @@ impl<'a> ChildAdmission<'a> {
         }
         let pid = reserved.pid().clone();
         let generation = reserved.directory_generation();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let abort_reason = dreamvm_process::SelectedStartupCloseReason::from_owned(
+            OwnedTerm::portable_atom(Atom::known("system_limit")),
+        );
+        let exact_cleanup = ExactChildCleanup::new(pid.clone(), generation, kind);
+        let startup_ticket = Arc::clone(&exact_cleanup.ticket);
+        let cleanup = match &mut execution {
+            #[cfg(feature = "beam")]
+            crate::resident_store::ResidentExecution::PendingSpawn(
+                crate::resident_store::PendingPlan::BeamFiber { cleanup, .. },
+            ) => cleanup,
+            crate::resident_store::ResidentExecution::PendingSpawn(
+                crate::resident_store::PendingPlan::RustHost { cleanup, .. }
+                | crate::resident_store::PendingPlan::Fiber { cleanup, .. },
+            ) => cleanup,
+            #[cfg(feature = "beam")]
+            crate::resident_store::ResidentExecution::PendingSpawn(
+                crate::resident_store::PendingPlan::Beam(_),
+            )
+            | crate::resident_store::ResidentExecution::Active(_) => {
+                unreachable!("child admission publishes one pending native owner")
+            }
+            #[cfg(not(feature = "beam"))]
+            crate::resident_store::ResidentExecution::Active(_) => {
+                unreachable!("child admission publishes one pending native owner")
+            }
+        };
+        assert!(
+            cleanup.replace(exact_cleanup).is_none(),
+            "one child publication carries one exact startup cleanup"
+        );
         #[cfg(feature = "beam")]
         let placement_directory = Some(self.scheduler.migration_override());
         #[cfg(not(feature = "beam"))]
@@ -1822,6 +1856,9 @@ impl<'a> ChildAdmission<'a> {
             generation,
             kind,
             drive_gate,
+            startup_ticket,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            abort_reason,
         });
         self.configure_pending(&pid, config.registration.as_ref())?;
         Ok((pid, generation))
@@ -1859,19 +1896,13 @@ impl<'a> ChildAdmission<'a> {
         staged: StagedChild,
         cleanup: ChildRequestSender,
     ) -> ChildReceipt {
-        let exact_cleanup =
-            ExactChildCleanup::new(staged.pid.clone(), staged.generation, staged.kind);
-        let cleanup_request = exact_cleanup.request(cleanup);
-        let installed = Self::kernel_mut_of(self.scheduler).install_pending_child_cleanup(
-            &staged.pid,
-            staged.generation,
-            staged.kind,
-            exact_cleanup,
-        );
-        assert!(
-            installed.is_ok(),
-            "an accepted child joins its exact resident startup terminal"
-        );
+        let cleanup_request = ChildCleanupRequest {
+            pid: staged.pid.clone(),
+            generation: staged.generation,
+            kind: staged.kind,
+            sender: cleanup,
+            ticket: Arc::clone(&staged.startup_ticket),
+        };
         let resource_owner = staged
             .kind
             .is_rust_host()
@@ -1925,7 +1956,9 @@ impl<'a> ChildAdmission<'a> {
                 .take()
                 .expect("one accepted child consumes prepared eval authority"),
         });
-        ChildReceipt {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let abort_reason = staged.abort_reason;
+        let receipt = ChildReceipt {
             core: Some(ChildReceiptCore {
                 pid: Some(staged.pid.clone()),
                 generation: staged.generation,
@@ -1937,7 +1970,10 @@ impl<'a> ChildAdmission<'a> {
             execution_kind: staged.kind,
             drive_gate: staged.drive_gate,
             runtime_installer: None,
-        }
+        };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        drop(abort_reason);
+        receipt
     }
 
     /// Seat one exact Rust host as this admission's execution kind.
@@ -2072,6 +2108,20 @@ impl<'a> ChildAdmission<'a> {
             })
     }
 
+    /// Observe the exact startup terminal retained by the currently staged
+    /// child without acquiring completion authority.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn test_staged_startup_completion_observation(
+        &self,
+    ) -> Option<TestStartupCompletionObservation> {
+        self.seated
+            .as_ref()
+            .map(|staged| TestStartupCompletionObservation {
+                ticket: Arc::clone(&staged.startup_ticket),
+            })
+    }
+
     pub(crate) fn accept(
         mut self,
         seat: ChildSeat,
@@ -2101,12 +2151,23 @@ impl<'a> ChildAdmission<'a> {
             if staged.kind == ChildExecutionKind::BeamFiber {
                 self.scheduler.reap_pending_fiber_bootstrap(&staged.pid);
             }
-            if staged.kind.is_rust_host() {
-                self.scheduler.reap_failed_hosted_service_start(&staged.pid);
-            } else {
-                self.scheduler
-                    .terminate_process(&staged.pid, dreamvm_process::ExitReason::Kill);
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                if staged.kind.is_rust_host() {
+                    self.scheduler.reap_failed_hosted_service_start(&staged.pid);
+                } else {
+                    self.scheduler
+                        .terminate_process(&staged.pid, dreamvm_process::ExitReason::Kill);
+                }
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.scheduler.reap_failed_child_admission_owned(
+                &staged.pid,
+                staged.generation,
+                staged.kind,
+                staged.abort_reason,
+                &staged.startup_ticket,
+            );
         }
     }
 }
@@ -2391,6 +2452,30 @@ impl TestStartupCompletionObservation {
     #[must_use]
     pub fn is_completed(&self) -> bool {
         self.ticket.is_completed()
+    }
+
+    /// Portable atom carried by the completed selected startup close.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[must_use]
+    pub fn selected_reason_atom(&self) -> Option<Atom> {
+        if !self.ticket.is_completed() {
+            return None;
+        }
+        self.selected_retained_reason_atom()
+    }
+
+    /// Portable atom already retained by an in-progress selected startup close.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[must_use]
+    pub fn selected_retained_reason_atom(&self) -> Option<Atom> {
+        self.ticket
+            .selected_result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .and_then(OwnedTerm::as_portable_atom)
+            .cloned()
     }
 }
 
@@ -2777,7 +2862,6 @@ thread_local! {
 }
 
 /// Which side won the one-shot race between startup completion and close.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StartupTerminalSelection {
     CloseSelected,
@@ -2796,7 +2880,6 @@ enum SelectedRuntimeTerminalSelection {
     AlreadySelected(ChildCloseReason),
 }
 
-#[allow(dead_code)]
 impl ExactChildCleanup {
     pub(crate) fn assert_gc_field_contract(&self) {
         let Self {
@@ -2823,24 +2906,6 @@ impl ExactChildCleanup {
         }
     }
 
-    /// Mint the one receipt-side request handle for this terminal.
-    pub(crate) fn request(&self, sender: ChildRequestSender) -> ChildCleanupRequest {
-        ChildCleanupRequest {
-            pid: self.pid.clone(),
-            generation: self.generation,
-            kind: self.kind,
-            sender,
-            ticket: Arc::clone(&self.ticket),
-        }
-    }
-
-    pub(crate) fn matches_request(&self, request: &ChildCleanupRequest) -> bool {
-        self.pid == request.pid
-            && self.generation == request.generation
-            && self.kind == request.kind
-            && Arc::ptr_eq(&self.ticket, &request.ticket)
-    }
-
     pub(crate) fn matches(
         &self,
         pid: &Pid,
@@ -2860,6 +2925,7 @@ impl ExactChildCleanup {
         self.matches(pid, generation, kind) && Arc::ptr_eq(&self.ticket, ticket)
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn matches_claimed_close(
         &self,
         pid: &Pid,
@@ -4453,7 +4519,13 @@ mod tests {
             dreamvm_node_substrate::SelectedIngressGate::new(),
         );
         let cleanup = ExactChildCleanup::new(pid, generation, kind);
-        let request = cleanup.request(sender);
+        let request = ChildCleanupRequest {
+            pid: cleanup.pid.clone(),
+            generation: cleanup.generation,
+            kind: cleanup.kind,
+            sender,
+            ticket: Arc::clone(&cleanup.ticket),
+        };
         let slot = Arc::new(ResidentRuntimeSlot {
             state: std::sync::Mutex::new(ResidentRuntimeSlotState {
                 phase: ResidentRuntimePhase::Waiting,

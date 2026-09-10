@@ -5891,33 +5891,6 @@ impl<'store> RunLease<'store> {
             .is_none_or(ChildDriveGate::is_released)
     }
 
-    /// Join one receipt-side startup request to this exact pending resident.
-    ///
-    /// Admission seats the execution owner before its cleanup sender is
-    /// available. This closes that transaction by installing the move-only
-    /// resident half of the same ticket before the receipt can escape.
-    pub(crate) fn install_startup_cleanup(
-        &mut self,
-        pid: &Pid,
-        generation: DirectoryGeneration,
-        kind: crate::spawn_child::ChildExecutionKind,
-        cleanup: ExactChildCleanup,
-    ) -> Result<(), ExactChildCleanup> {
-        let body = self.body();
-        let matches = self.addresses_pid(pid)
-            && self.address.directory == generation
-            && body.process.status == ProcessStatus::Created
-            && body.startup_cleanup.is_none()
-            && body.startup_drive_gate.is_some()
-            && body.execution.startup_child_kind(&body.process) == Some(kind)
-            && cleanup.matches(pid, generation, kind);
-        if !matches {
-            return Err(cleanup);
-        }
-        self.body_mut().startup_cleanup = Some(cleanup);
-        Ok(())
-    }
-
     /// Activate one exact native child without releasing its startup terminal.
     pub(crate) fn activate_pending_native_child(
         &mut self,

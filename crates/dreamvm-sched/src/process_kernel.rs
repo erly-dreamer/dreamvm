@@ -34420,6 +34420,33 @@ impl ProcessKernel {
         reason: dreamvm_process::SelectedStartupCloseReason,
         ticket: &Arc<crate::spawn_child::StartupCloseTicket>,
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
+        self.select_owned_startup_close_request_inner(pid, generation, kind, reason, ticket, false)
+    }
+
+    /// Select an exact admission-abort close whose cleanup incidents cannot
+    /// replace the builder result already chosen for the waiting caller.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn select_owned_child_admission_abort(
+        &mut self,
+        pid: &DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        kind: crate::spawn_child::ChildExecutionKind,
+        reason: dreamvm_process::SelectedStartupCloseReason,
+        ticket: &Arc<crate::spawn_child::StartupCloseTicket>,
+    ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
+        self.select_owned_startup_close_request_inner(pid, generation, kind, reason, ticket, true)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn select_owned_startup_close_request_inner(
+        &mut self,
+        pid: &DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        kind: crate::spawn_child::ChildExecutionKind,
+        reason: dreamvm_process::SelectedStartupCloseReason,
+        ticket: &Arc<crate::spawn_child::StartupCloseTicket>,
+        absorb_cleanup_incidents: bool,
+    ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
         if !ticket.claim() {
             return Ok(ResidentTerminalStart::Missing);
         }
@@ -34434,6 +34461,7 @@ impl ProcessKernel {
                 ticket,
             },
             false,
+            absorb_cleanup_incidents,
         )
     }
 
@@ -34468,7 +34496,7 @@ impl ProcessKernel {
             crate::spawn_child::ChildCloseReason::Owned(reason) => {
                 let reason = reason.into_owned();
                 ticket.store_selected_reason(reason.clone());
-                self.select_owned_startup_close_inner(pid, reason, mode, true)
+                self.select_owned_startup_close_inner(pid, reason, mode, true, false)
             }
             crate::spawn_child::ChildCloseReason::Source(_) => {
                 unreachable!("a native source is built before claimed owner-exit selection")
@@ -34493,6 +34521,7 @@ impl ProcessKernel {
             reason,
             ResidentExitMode::ClaimedStartupClose { generation, ticket },
             true,
+            false,
         )
     }
 
@@ -34503,6 +34532,7 @@ impl ProcessKernel {
         replacement: OwnedTerm,
         mode: ResidentExitMode<'_>,
         startup_selected: bool,
+        absorb_cleanup_incidents: bool,
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
         let ticket = match &mode {
             ResidentExitMode::StartupClose { ticket, .. }
@@ -34523,6 +34553,7 @@ impl ProcessKernel {
                 }
             };
         selected.prepared.startup_selected = startup_selected;
+        selected.prepared.absorb_holder_drop_panic = absorb_cleanup_incidents;
         match self.prepare_selected_resident_terminal_inner(selected, Some(replacement), false) {
             Ok(Some(prepared)) => Ok(ResidentTerminalStart::Prepared(prepared)),
             Ok(None) => Ok(ResidentTerminalStart::Deferred),
@@ -39090,21 +39121,6 @@ impl ProcessKernel {
                 terminal_drop_probe: None,
             },
         )
-    }
-
-    pub(crate) fn install_pending_child_cleanup(
-        &mut self,
-        pid: &DreamPid,
-        generation: dreamvm_process::DirectoryGeneration,
-        kind: crate::spawn_child::ChildExecutionKind,
-        cleanup: crate::spawn_child::ExactChildCleanup,
-    ) -> Result<(), crate::spawn_child::ExactChildCleanup> {
-        let Some(mut lease) = self.residents.lease_pid(pid).ok().flatten() else {
-            return Err(cleanup);
-        };
-        let result = lease.install_startup_cleanup(pid, generation, kind, cleanup);
-        lease.finish_parked();
-        result
     }
 
     /// Install the VM's nonresident file-device mailbox driver.

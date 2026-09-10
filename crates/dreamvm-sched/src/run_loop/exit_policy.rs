@@ -475,6 +475,42 @@ impl Scheduler {
         self.finish_selected_process_immediately(selected, 0);
     }
 
+    /// Close one published child whose builder failed before acceptance.
+    ///
+    /// Admission prepares the selected reason before resident publication.
+    /// This terminal moves it into the ordinary complete owner-exit fanout,
+    /// then applies the same scheduler-owned cleanup and retry policy as every
+    /// other immediate selected exit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn reap_failed_child_admission_owned(
+        &mut self,
+        pid: &DreamPid,
+        generation: dreamvm_process::DirectoryGeneration,
+        kind: crate::spawn_child::ChildExecutionKind,
+        reason: dreamvm_process::SelectedStartupCloseReason,
+        ticket: &std::sync::Arc<crate::spawn_child::StartupCloseTicket>,
+    ) {
+        let _capacity_release_wake_guard = self.process_capacity_release_wake_guard();
+        if !self.kernel.contains_resident(pid) {
+            drop(reason);
+            return;
+        }
+        match self
+            .kernel
+            .select_owned_child_admission_abort(pid, generation, kind, reason, ticket)
+            .expect("a failed child admission retains exact terminal authority")
+        {
+            crate::process_kernel::ResidentTerminalStart::Ready(selected) => {
+                self.finish_selected_process_immediately(selected, 0);
+            }
+            crate::process_kernel::ResidentTerminalStart::Prepared(prepared) => {
+                let _ = self.finish_prepared_selected_process_immediately(prepared);
+            }
+            crate::process_kernel::ResidentTerminalStart::Missing
+            | crate::process_kernel::ResidentTerminalStart::Deferred => {}
+        }
+    }
+
     /// Select a queue-cap owner exit without constructing its reason outside
     /// the target resident heap.
     #[cfg(feature = "term-heap-kernel-migration")]

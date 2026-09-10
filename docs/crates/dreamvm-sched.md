@@ -762,15 +762,21 @@ directory generation before PID reservation or builder execution. The builder
 receives one `ChildAdmission` and an inert body-side runtime receiver, never
 `ProcessServices`, ProcessState, a resident Store, a scheduler, a raw sender, or a usable
 runtime capability. Seating installs the exact execution owner as
-`PendingSpawn`, commits any declared registered name, then installs the owner
-behind a closed drive gate and returns only an inert seat token. Atom or name
+`PendingSpawn` together with its generation-bound startup cleanup, commits any
+declared registered name, then installs the owner behind a closed drive gate
+and returns only an inert seat token. The accepted receipt reuses that cleanup
+ticket rather than creating a second terminal authority. Atom or name
 admission failure, later builder failure, runtime installation loss, and
 cancellation all remove the exact name and return the same process slot.
 Before seating, selected child admission can materialize only its bounded
 startup-failure ETF reason under the reserved process's empty root inventory.
 It detaches the result before any mailbox bridge, registered name, execution
-seat, or process publication exists. Failure uses the portable `system_limit`
-owner and does not open a host-operation queue.
+seat, or process publication exists. A post-publication admission failure
+moves the portable `system_limit` owner through that exact startup ticket and
+the ordinary complete exit cleanup. Cleanup incidents remain contained so the
+builder's typed error or panic classification is preserved. Successful
+acceptance retires the unused fallback owner, and neither path opens a
+host-operation queue.
 
 After a successful builder return, one sealed runtime slot owns the sole close
 baton. Runtime wiring installs while the generation remains `PendingSpawn`.
