@@ -4048,23 +4048,9 @@ impl ResidentStore {
             self.recovery.is_none(),
             "a closing lease cannot bypass recovery"
         );
-        self.prevalidate_address(address)
-            .expect("a selected closing address retains its exact Store slot");
-        let body = self.arena[address.slot.index()]
-            .body
-            .as_ref()
-            .expect("a parked selected closing resident retains its body");
-        assert!(
-            owner_exit.matches_resident_close(
-                &self.directory,
-                &body.process.pid,
-                address.directory,
-            ),
-            "a selected closing address joins its original directory claim"
-        );
-        let lease = self
-            .lease(address)
-            .expect("a prevalidated selected closing resident remains leasable");
+        self.prevalidate_closing_installed(address, closing, owner_exit)
+            .expect("a selected closing address retains its exact Store slot and claim");
+        let lease = self.lease_prevalidated(address);
         lease
             .prevalidate_closing(closing, owner_exit)
             .expect("a leased selected closing resident retains its exact claim");
@@ -4342,6 +4328,61 @@ impl ResidentStore {
             Err(error) => return Err(ResidentSeatError::Route(error)),
         };
         if self.validate_route(pid, address.directory, route.as_ref())? != address.route
+            || !body
+                .execution
+                .attachments_match(&self.identity_domain, pid, address.directory)
+        {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prevalidate_closing_installed(
+        &self,
+        address: ResidentAddress,
+        closing: &PreparedClosingResident,
+        owner_exit: &dreamvm_process::PreparedSelectedOwnerExit,
+    ) -> Result<(), ResidentSeatError> {
+        if closing.address != address || self.index.get(&address.key) != Some(&address.slot) {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let slot = self
+            .arena
+            .get(address.slot.index())
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if slot.key != address.key
+            || slot.directory_generation != Some(address.directory)
+            || slot.route_epoch != address.route
+            || slot.resident_generation != address.resident
+            || slot.slot_generation != address.slot_generation
+        {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let origin = match slot.membership {
+            Membership::Parked => LeaseOrigin::Parked,
+            Membership::Queued(gap) => LeaseOrigin::Queued(gap),
+            Membership::Leased { .. }
+            | Membership::Closing { .. }
+            | Membership::Vacant { .. }
+            | Membership::RecoveryPending { .. } => {
+                return Err(ResidentSeatError::StaleDirectory);
+            }
+        };
+        if let LeaseOrigin::Queued(gap) = origin {
+            self.prevalidate_gap(address.slot, gap)?;
+        }
+        self.next_lease_generation
+            .0
+            .checked_add(1)
+            .ok_or(ResidentSeatError::LeaseGenerationExhausted)?;
+        let body = slot
+            .body
+            .as_ref()
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        let pid = &body.process.pid;
+        if ResidentKey::from_pid(&self.identity_domain, pid) != Some(address.key)
+            || !owner_exit.matches_resident_close(&self.directory, pid, address.directory)
             || !body
                 .execution
                 .attachments_match(&self.identity_domain, pid, address.directory)

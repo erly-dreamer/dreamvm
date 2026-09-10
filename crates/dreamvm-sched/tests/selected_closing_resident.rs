@@ -6,7 +6,8 @@
     feature = "test-observability"
 ))]
 
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
@@ -15,9 +16,13 @@ use dreamvm_bif_traits::{
 };
 use dreamvm_error::BifVisibility;
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{ChildConfig, ChildPlan, Scheduler, SpawnChildRequest};
+use dreamvm_sched::{
+    ChildConfig, ChildPlan, RootRustHostConfig, Scheduler, SchedulerSet, SpawnChildRequest,
+};
 
 struct IdleProcess;
+
+struct CountedProcess(Arc<AtomicUsize>);
 
 impl dreamvm_rust_process::RustProcess for IdleProcess {
     fn handle_message_owned(
@@ -25,6 +30,21 @@ impl dreamvm_rust_process::RustProcess for IdleProcess {
         _message: dreamvm_term::OwnedTerm,
     ) -> Vec<dreamvm_term::OwnedTerm> {
         Vec::new()
+    }
+}
+
+impl dreamvm_rust_process::RustProcess for CountedProcess {
+    fn handle_message_owned(
+        &mut self,
+        _message: dreamvm_term::OwnedTerm,
+    ) -> Vec<dreamvm_term::OwnedTerm> {
+        Vec::new()
+    }
+}
+
+impl Drop for CountedProcess {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -232,4 +252,55 @@ fn owner_exit_reservation_refusal_stays_current_then_closes_once() {
     assert!(!scheduler.test_contains_resident(&pid));
     drop(active);
     drop(runtime_owner);
+}
+
+#[test]
+fn nondefault_placement_is_removed_before_exact_closing_reacquire() {
+    let source = include_str!("../src/process_kernel.rs");
+    let function = source
+        .split_once("pub(crate) fn reap_failed_hosted_service_start_with_placement")
+        .expect("the hosted-service reaper exists")
+        .1
+        .split_once("/// Borrow the VM atom table")
+        .expect("the reaper remains one bounded function")
+        .0;
+    let removals = function
+        .match_indices("placement.remove(&pid)")
+        .map(|(offset, _)| offset)
+        .collect::<Vec<_>>();
+    assert_eq!(removals.len(), 2, "both selected terminals remove routing");
+    let ready_finish = function
+        .find("self.finish_selected_resident_terminal(selected)")
+        .expect("the ready terminal uses the common close tail");
+    let prepared_finish = function
+        .find("self.finish_prepared_selected_resident_terminal(prepared)")
+        .expect("the prepared terminal uses the common close tail");
+    assert!(removals[0] < ready_finish);
+    assert!(removals[1] < prepared_finish);
+
+    let set = SchedulerSet::build_with_home_of(selected_scheduler(), 2, Arc::new(|_| 0));
+    let mut schedulers = set.into_schedulers();
+    let mut sibling = schedulers.pop().expect("scheduler two exists");
+    let primary = schedulers.pop().expect("scheduler one exists");
+    let drops = Arc::new(AtomicUsize::new(0));
+    let pid = sibling
+        .admit_root_rust_host(
+            CountedProcess(Arc::clone(&drops)),
+            RootRustHostConfig::new(SpawnOpts::default(), "closing-counted"),
+        )
+        .expect("the selected root host is seated on the sibling owner");
+    let placement = sibling.migration_override();
+    assert_eq!(placement.get(&pid), Some(1));
+
+    sibling.reap_failed_hosted_service_start(&pid);
+
+    assert!(!sibling.test_contains_resident(&pid));
+    assert_eq!(placement.get(&pid), None);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    sibling.reap_failed_hosted_service_start(&pid);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(placement.get(&pid), None);
+    primary.begin_vm_shutdown();
+    drop(sibling);
+    drop(primary);
 }
