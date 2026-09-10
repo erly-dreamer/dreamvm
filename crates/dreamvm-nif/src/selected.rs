@@ -21,7 +21,7 @@ pub use inventory;
 #[cfg(feature = "derive")]
 pub use dreamvm_nif_derive::{Decode, Encode, Inspect};
 #[cfg(feature = "derive")]
-pub use dreamvm_nif_derive::{app_env, beam_module, resource};
+pub use dreamvm_nif_derive::{beam_module, resource};
 pub use dreamvm_resources::{
     NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwner, ResourceOwnerError,
     ResourceState, resource_info_all, resource_info_one,

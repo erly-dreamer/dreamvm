@@ -6,6 +6,8 @@
 //! every change. This covers the complete generated-accessor -> `EnvOps` ->
 //! interpreter -> live `ac_tab` path.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

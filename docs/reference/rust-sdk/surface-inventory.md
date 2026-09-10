@@ -329,6 +329,10 @@ The named modules below remain the complete facade.
 
 ### `dreamvm_native::config` (tier `experimental`, 3 items)
 
+This module is present only in the default owning-term `beam` composition. The
+selected term-kernel composition does not expose application-environment
+accessors.
+
 | Item | Owning subsystem |
 | --- | --- |
 | `AppEnvError` | `dreamvm-nif` |

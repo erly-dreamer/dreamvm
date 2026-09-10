@@ -202,7 +202,7 @@ pub mod __private {
     pub use inventory;
     pub use tokio;
 
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub fn read_app_env<T: nif::Decode>(
         env: &mut dyn bif_traits::EnvOps,
         registration: &nif::app_env::AppEnvRegistration,
@@ -836,7 +836,7 @@ pub mod imports {
     pub use dreamvm_nif_derive::native_beam_module as beam_module;
 }
 
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 pub mod config {
     //! Read the live BEAM application environment through typed accessors.
     //!

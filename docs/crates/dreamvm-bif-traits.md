@@ -30,6 +30,11 @@ exceptions, reductions, and process effects, while the BIF crates cannot
 depend upward on the interpreter that implements those operations. The shared
 `BifProcess` contract keeps that dependency pointed downward.
 
+The default owning-term contract includes `application_env` on `BifProcess`,
+`Env`, and `EnvOps`. The selected term kernel omits that author-facing method:
+it cannot expose the legacy `EtsRegistry` lookup as an authority while the
+bounded `ResidentEtsRegistry` lookup and decode continuation are absent.
+
 The generated stateless BIF path does not use a second policy-aware wrapper.
 Its complete registration descriptor and callback flow through the canonical
 dispatch table, which evaluates costs and isolates panics in one place.

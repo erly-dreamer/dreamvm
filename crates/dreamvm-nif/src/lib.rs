@@ -67,13 +67,14 @@
 //! - [`Decode`] / `DecodeRef` / [`Encode`]: the conversion traits.
 //! - `Bytes` / `ByteList` / `IoData`: owned binary and byte-list codecs.
 //! - [`Resource`]: typed native resource handle.
-//! - `imports` (`#[beam_module]`) and `app_env` (`#[app_env]`): typed
-//!   calls into BEAM modules and application environment reads.
+//! - `imports` (`#[beam_module]`): typed calls into BEAM modules.
+//! - `app_env` (`#[app_env]`): default-composition typed application
+//!   environment reads. The selected term kernel does not expose this module.
 //!
 //! ## Related crates
 //!
 //! - `dreamvm-nif-derive`: the proc-macros behind `#[derive(...)]`,
-//!   `#[beam_module]`, and `#[app_env]`.
+//!   `#[beam_module]`, and the default-only `#[app_env]`.
 //! - `dreamvm-resources`: the [`Resource`] handle and resource-owner runtime.
 //! - `dreamvm-native`: the public SDK facade most applications depend on.
 //!

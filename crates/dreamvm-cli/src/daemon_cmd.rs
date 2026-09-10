@@ -2019,6 +2019,7 @@ fn validate_native_boot_registrations(scheduler: &mut Scheduler) -> Result<(), D
             "native import target module is not loaded yet; validation deferred"
         );
     }
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     for reg in &report.app_env.unset {
         tracing::warn!(
             app = reg.app,
@@ -2026,6 +2027,7 @@ fn validate_native_boot_registrations(scheduler: &mut Scheduler) -> Result<(), D
             "native app-env accessor names an unset key"
         );
     }
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     for reg in &report.app_env.deferred {
         tracing::warn!(
             app = reg.app,

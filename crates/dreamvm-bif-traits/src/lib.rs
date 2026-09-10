@@ -70,7 +70,9 @@
 //! multi-thread runtime and under the no-runtime boot path. Concrete
 //! implementations are out of scope here by design.
 
-use dreamvm_error::{AppEnvLookupError, Exception};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::AppEnvLookupError;
+use dreamvm_error::Exception;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::OffHeapTerm;
 use dreamvm_term::{Pid, Ref, Term};
@@ -856,6 +858,7 @@ pub trait BifProcess {
     /// call returns `Ok(None)`. A real implementation (see
     /// [`Env::application_env`]) returns `Err(AppEnvLookupError)` when the
     /// underlying `ac_tab` read fails.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn application_env(
         &mut self,
         _ctx: &mut Self::Ctx<'_>,
@@ -1136,6 +1139,7 @@ mod tests {
         last_fun_term: Option<Term>,
         last_args: Vec<Term>,
         exception: Option<Exception>,
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         application_env: Option<Term>,
     }
 
@@ -1146,6 +1150,7 @@ mod tests {
                 last_fun_term: None,
                 last_args: Vec::new(),
                 exception: None,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 application_env: None,
             }
         }
@@ -1173,6 +1178,7 @@ mod tests {
             Ok(args.first().cloned().unwrap_or(Term::nil()))
         }
 
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         fn application_env(
             &mut self,
             _ctx: &mut (),
@@ -1311,6 +1317,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn env_ops_reads_application_environment_through_the_call_context() {
         let domain = dreamvm_term::VmIdentityDomain::new();

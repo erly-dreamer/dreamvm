@@ -25,7 +25,9 @@ Attribute macros:
 - `resource` — an opaque, reference-counted handle to Rust state.
 - `beam_module` — typed imports; generates the async, `_blocking`, and `_fiber`
   wrapper per `#[import]`.
-- `app_env` — typed readers over the live OTP application environment.
+- `app_env`: typed readers over the live OTP application environment. The
+  runtime facade exports this macro only in the default owning-term
+  composition; its generated code requires that facade's app-env module.
 
 The `Native*` derives and the `native_*` attributes exist because a consumer
 may depend on the `dreamvm-native` SDK facade or on the component crates

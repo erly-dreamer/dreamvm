@@ -9,7 +9,7 @@ Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 `dreamvm-nif` is DREAM's typed Rust/BEAM conversion layer. It owns the traits
 and borrowed term view used by native functions, typed services, messages,
-imports, and application environment access.
+imports, and default-composition application environment access.
 
 Most application code reaches this surface through `dreamvm-native`:
 
@@ -73,7 +73,8 @@ cannot depend on the SDK facade.
 - `decode_arg` and `encode_return` bridge synchronous BIF signatures to the
   typed codec. Application code normally imports them through `dreamvm-native`.
 - `#[beam_module]` declares typed calls from Rust into BEAM modules.
-- `#[app_env]` declares typed application environment readers.
+- `#[app_env]` declares typed application environment readers in the default
+  owning-term composition.
 
 Current production exposes doc-hidden raw-term helpers for DREAM's dispatch and
 derive implementations. They are implementation seams, not part of the native
@@ -195,13 +196,14 @@ the accepted variants and received tag rather than growing the atom table.
 
 ## Imports and application environment
 
-The import and application-environment modules collect macro registrations at
-link time. Runtime hosts implement separate doc-hidden seams for blocking
-isolated calls, asynchronous isolated calls, inline apply, and component-level
-application environment reads. Through `dreamvm-native`, generated application
-environment accessors instead accept the same `&mut dyn EnvOps` as an
-environment-aware BIF. A generated plain import uses its declared name for the
-async wrapper and adds explicit `_blocking` and `_fiber` wrappers. Each
+The import module and default-only application-environment module collect
+macro registrations at link time. Runtime hosts implement separate doc-hidden
+seams for blocking isolated calls, asynchronous isolated calls, inline apply,
+and component-level application environment reads. Through `dreamvm-native`,
+generated application environment accessors instead accept the same
+`&mut dyn EnvOps` as an environment-aware BIF. A generated plain import uses
+its declared name for the async wrapper and adds explicit `_blocking` and
+`_fiber` wrappers. Each
 isolated wrapper requires an explicit timeout;
 generated inline imports accept only an in-scheduler host and must finish in
 the current scheduler turn. They are available only in the default owning-term
@@ -216,10 +218,17 @@ Embedded applications set the policy through `VmConfig::strict_imports`;
 the default is permissive and no process environment variable is sampled by
 the VM.
 
-Application-environment accessors distinguish three outcomes: `Undefined`
-for an absent key, `Decode` for a value of the wrong Rust type, and `Lookup`
-when the VM could not read its live application state. Lookup errors retain a
-source chain without exposing interpreter or ETS types in the facade.
+Default-composition application-environment accessors distinguish three
+outcomes: `Undefined` for an absent key, `Decode` for a value of the wrong Rust
+type, and `Lookup` when the VM could not read its live application state.
+Lookup errors retain a source chain without exposing interpreter or ETS types
+in the facade.
+
+The selected term kernel does not re-export `#[app_env]`. Its legacy `ac_tab`
+lookup would expose owning `Term` and `EtsRegistry` authority across the
+selected boundary. Restoring this author surface requires one bounded
+`ResidentEtsRegistry` lookup and typed decode continuation that retains exact
+owners on every retry and terminal.
 
 An import always returns `Result<T, ImportError>`. The declared return type is
 the BEAM function's success value. `Result<T, E>` declarations are rejected

@@ -722,6 +722,15 @@ fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
             m.items.len()
         );
         let _ = writeln!(s);
+        if m.name == "config" {
+            let _ = writeln!(
+                s,
+                "This module is present only in the default owning-term `beam` composition. The\n\
+                 selected term-kernel composition does not expose application-environment\n\
+                 accessors."
+            );
+            let _ = writeln!(s);
+        }
         let _ = writeln!(s, "| Item | Owning subsystem |");
         let _ = writeln!(s, "| --- | --- |");
         for i in &m.items {

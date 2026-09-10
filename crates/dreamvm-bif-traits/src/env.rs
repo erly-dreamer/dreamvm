@@ -13,7 +13,9 @@
 //! Term construction remains independent of this handle: `Term` constructors
 //! use the active slot arena and do not require a `heap()` method.
 
-use dreamvm_error::{AppEnvLookupError, Exception};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::AppEnvLookupError;
+use dreamvm_error::Exception;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::OffHeapTerm;
 use dreamvm_term::{Pid, Ref, Term};
@@ -415,6 +417,7 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     /// lock is poisoned; or the underlying `ac_tab` lookup fails for a reason
     /// other than a missing key (a missing key is `Ok(None)`, not an error).
     #[inline]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn application_env(
         &mut self,
         app: &'static str,

@@ -1,16 +1,24 @@
-//! Boot-time validation for statically registered Rust/BEAM imports and app env.
+//! Boot-time validation for statically registered Rust/BEAM imports and,
+//! in the default composition, application-environment accessors.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_nif::app_env::{AppEnvBootReport, AppEnvKeyStatus, validate_registered_app_env};
 use dreamvm_nif::imports::{ImportBootReport, ImportTargetStatus};
 use dreamvm_sched::Scheduler;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 
 /// Results from validating the native registrations linked into the final binary.
+///
+/// The selected term-kernel report contains only imports. Its public app-env
+/// accessor surface remains closed until the resident ETS lookup and decode can
+/// advance as a bounded continuation.
 #[derive(Debug)]
 pub struct NativeBootReport {
     /// Typed BEAM imports checked against the scheduler's callable exports.
     pub imports: ImportBootReport,
     /// Typed application-environment accessors checked against `ac_tab`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub app_env: AppEnvBootReport,
 }
 
@@ -30,6 +38,7 @@ pub struct NativeBootReport {
 /// other thread holding the lock panicked. This is the shared-registry
 /// poison pattern common to the host modules in this crate: it surfaces a
 /// prior real bug elsewhere in the VM rather than one caused by this read.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn validate_native_registrations(scheduler: &mut Scheduler) -> NativeBootReport {
     let import_state = scheduler.native_import_state();
     let imports =
@@ -53,16 +62,38 @@ pub fn validate_native_registrations(scheduler: &mut Scheduler) -> NativeBootRep
     NativeBootReport { imports, app_env }
 }
 
+/// Validate the native import registrations linked into the final binary.
+///
+/// Selected execution reports imports only. Application-environment accessors
+/// remain absent until a bounded resident ETS lookup and typed decode
+/// continuation can implement their live-read contract.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn validate_native_registrations(scheduler: &mut Scheduler) -> NativeBootReport {
+    let import_state = scheduler.native_import_state();
+    let imports =
+        import_state.validate_registered_imports(|module, function, arity| {
+            match scheduler.export_status(module, function, arity) {
+                Some(true) => ImportTargetStatus::Ok,
+                Some(false) => ImportTargetStatus::MissingExport,
+                None => ImportTargetStatus::ModuleNotLoaded,
+            }
+        });
+
+    NativeBootReport { imports }
+}
+
 /// Capture one owned resident identity for boot-time protected ETS reads.
 ///
 /// The existing semantic resident snapshot preserves the resident store's
 /// iteration order. It transiently clones every resident pid even though ETS
 /// needs only the first identity. Validation runs once before readiness, so
 /// this bounded cold cost avoids adding a parallel first-resident operation.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn validation_caller(scheduler: &mut Scheduler) -> Option<DreamPid> {
     scheduler.native_registration_validation_caller()
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn app_env_status(
     caller: Option<&DreamPid>,
     atoms: &dreamvm_atom_table::AtomTable,
@@ -105,11 +136,12 @@ fn app_env_status(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn atom_term(atoms: &dreamvm_atom_table::AtomTable, name: &str) -> Option<Term> {
     atoms.by_name(name).map(Term::atom_indexed)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
 

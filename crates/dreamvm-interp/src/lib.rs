@@ -42451,6 +42451,12 @@ fn process_to_priority(p: dreamvm_process::ProcessPriority) -> dreamvm_bif_trait
     }
 }
 
+/// Read legacy `ac_tab` state for default native accessors and selected
+/// `os_mon` compatibility refreshes.
+///
+/// The selected call surface does not expose this owning-term helper as an
+/// application-environment authority. A public selected accessor needs a
+/// bounded `ResidentEtsRegistry` lookup and decode continuation.
 fn application_env_value(
     atom_table: &AtomTable,
     ets_registry: &Arc<RwLock<EtsRegistry>>,
@@ -42953,6 +42959,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         ctx.persistent_term_table.as_ref()?.get(key)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn application_env(
         &mut self,
         ctx: &mut ProcessBifCtx<'_>,

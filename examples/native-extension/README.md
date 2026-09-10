@@ -6,7 +6,8 @@ instead of through a NIF. Unlike traditional NIFs, these functions run with
 full crash isolation and can access application configuration at runtime.
 
 This example exposes three short Rust functions as the BEAM module
-`native_extension`. BEAM code creates an opaque counter resource, passes it
+`native_extension`. This example targets the default owning-term composition.
+BEAM code creates an opaque counter resource, passes it
 between calls, and observes the same Rust state each time. The amount added by
 each call is multiplied by `increment_scale` from the application's live OTP
 environment. The Erlang caller changes that setting between calls so the
@@ -17,7 +18,10 @@ fit together like this:
 
 - `#[bif]` registers a module, function, and arity that BEAM code can call.
 - `#[resource]` gives a Rust type an opaque, reference-counted BEAM handle.
-- `#[app_env]` generates typed readers for the live application environment.
+- `#[app_env]` generates typed readers for the live application environment in
+  the default composition. The selected term kernel does not expose this
+  accessor until its resident ETS lookup and decode can run as a bounded
+  continuation.
 
 The BIF signatures name `u64` and `Resource<Counter>` directly. DREAM applies
 the same term codec used by messages and imports, so the body does not unpack

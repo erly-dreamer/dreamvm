@@ -87,7 +87,8 @@ them, from the slot's entry sequence rather than from an instruction.
 
 `ProcessBifCtx` is the interpreter's view of scheduler-owned VM state. It
 carries call-scoped `ResidentOps`, code server and code path, ETS and
-persistent-term registries, ports, tracing state, application environment,
+persistent-term registries, ports, tracing state, default native application
+environment access,
 distribution queues, and the per-VM registries needed by process-aware BIFs.
 The context no longer exposes `ProcessTable`. `ResidentOps` supplies semantic
 resident, liveness, delivery, timer, and lifecycle effects plus owned
@@ -95,6 +96,12 @@ observations for one call. It cannot dereference to raw storage, lend a
 resident or collection, cross a thread, or outlive the call. Production binds
 those operations from the current `RunLease` and `ResidentStore`; a bare
 `ProcessTable` remains only the lower-layer reference backend.
+
+Selected execution retains one private legacy `ac_tab` read for refreshing
+`os_mon` configuration before its native callback. That compatibility effect
+is not an `EnvOps` or SDK app-env authority. The public selected surface stays
+closed until a bounded `ResidentEtsRegistry` lookup and typed decode
+continuation can own the complete read.
 
 Trace-pattern installation reaches the sole `dreamvm-ets` trace compiler
 through this call-scoped service boundary before registry publication. The

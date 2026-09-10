@@ -121,6 +121,10 @@ This crate owns:
 - the hidden, stateless-only native measurement subject used by maintainer
   instrumentation, including its observation and outcome refusal boundary.
 
+Default BEAM startup reports both native import and typed app-env registration
+status. The selected term-kernel composition reports imports only and emits no
+app-env warnings because that public accessor surface is not available there.
+
 The following concerns belong elsewhere:
 
 | Concern | Owner |

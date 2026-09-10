@@ -6,7 +6,9 @@
 //! blocking work and a native process home for work which needs to wait and
 //! resume.
 
-use dreamvm_error::{AppEnvLookupError, Exception, NativeOutcome};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::AppEnvLookupError;
+use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::OffHeapTerm;
 use dreamvm_term::{Pid, Ref, Term};
@@ -128,6 +130,7 @@ pub trait EnvOps: NifExternalTermDecoder {
     /// atoms exhausts the atom table, the `ac_tab` registry lock is
     /// poisoned, or the underlying `ac_tab` lookup fails for a reason other
     /// than a missing key.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn application_env(
         &mut self,
         app: &'static str,
@@ -312,6 +315,7 @@ impl<Proc: BifProcess, S: Pole> EnvOps for Env<'_, '_, Proc, S> {
         Env::persistent_term_get(self, key)
     }
     #[inline]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn application_env(
         &mut self,
         app: &'static str,

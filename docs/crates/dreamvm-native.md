@@ -132,8 +132,10 @@ consumer; it is not a requirement that every public item be glob-importable.
   bound to one VM and process.
 - `introspection` provides async typed process and memory summaries, with
   explicit `_blocking` twins for synchronous hosts.
-- `bif`, `env`, `imports`, and `config` are available only with
-  `beam`.
+- `bif`, `env`, and `imports` are available with `beam`. `config` is available
+  in the default owning-term `beam` composition. The selected term kernel
+  excludes it until a bounded resident ETS lookup and typed decode
+  continuation can implement the complete live-read contract.
 
 Synchronous `#[bif]` signatures use the same typed codec as the rest of the
 facade. An author can accept or return `Resource<T>`, integers, strings,

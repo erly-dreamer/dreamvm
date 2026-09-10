@@ -25,8 +25,11 @@ one-minute rule, runtime guarantees, trust boundary, and migration steps.
 ## Start with the checked examples
 
 The [native-extension example](../../../examples/native-extension) is the
-DREAM-native path. It gives BEAM code a typed Rust resource and reads the live
-OTP application environment. From the repository root, check it with:
+DREAM-native path in the default owning-term composition. It gives BEAM code a
+typed Rust resource and reads the live OTP application environment. The
+selected term-kernel composition does not expose `#[app_env]` until its
+resident ETS lookup and typed decode can run as a bounded continuation. From
+the repository root, check the default example with:
 
 ```console
 cargo xtask check-native-extension
