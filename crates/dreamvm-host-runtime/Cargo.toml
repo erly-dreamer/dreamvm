@@ -78,6 +78,9 @@ dreamvm-nif = { path = "../dreamvm-nif" }
 # are owned by this crate. `dreamvm-sched` already depends on messaging, so the
 # edge remains downward and acyclic.
 dreamvm-messaging = { path = "../dreamvm-messaging" }
+# Selected fiber terminals retain a destination-scoped ResumeRecipe until the
+# scheduler owns the exact parked resident and complete root inventory.
+dreamvm-error = { path = "../dreamvm-error" }
 # Native registration validation reads OTP's live `ac_tab` through the ETS
 # registry. dreamvm-ets is layer 7; this crate is layer 8, so the edge is
 # downward and acyclic.
@@ -166,7 +169,6 @@ dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 # exempt from check-layers per ADR 0001.
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-ir = { path = "../dreamvm-ir" }
-dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 sha2 = { workspace = true }

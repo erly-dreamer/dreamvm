@@ -13,15 +13,16 @@ fn selected_future_publishes_only_one_consuming_recipe() {
     let holder = source
         .split("enum FiberResumeResult")
         .nth(1)
-        .and_then(|source| source.split("impl FiberResumeRecipe").next())
+        .and_then(|source| source.split('}').next())
         .expect("selected holder section");
 
     assert!(source.contains("pub(crate) type FiberFutureOutput = TrapCompletion"));
     assert!(source.contains("type Output = FiberFutureOutput"));
-    assert!(source.contains("TrapCompletion::Resume(Box::new("));
+    assert!(source.contains("Poll::Ready(outcome)"));
+    assert!(source.contains("pub fn selected_normal_completion() -> TrapCompletion"));
     assert!(holder.contains("ReturnNormal"));
-    assert!(holder.contains("RaiseAtom"));
     assert!(holder.contains("RaiseRustPanic"));
+    assert!(!holder.contains("RaiseAtom"));
     for forbidden in ["Term,", "Exception,", "OffHeapTerm", "ExecutionWord"] {
         assert!(
             !holder.contains(forbidden),
@@ -40,10 +41,35 @@ fn selected_recipe_uses_only_destination_scoped_terminals() {
         .expect("selected recipe implementation");
 
     assert!(recipe.contains("context.return_term"));
-    assert!(recipe.contains("context.raise_owned_exception"));
     assert!(recipe.contains("context.raise_term"));
+    assert!(!recipe.contains("context.raise_owned_exception"));
     assert!(!recipe.contains("into_raw"));
     assert!(!recipe.contains("OffHeap"));
+    assert!(!source.contains("FiberResumeRecipe::from_outcome"));
+    assert!(!source.contains("selected fiber returned a legacy exception shape"));
+}
+
+#[test]
+fn selected_coroutine_boundary_returns_trap_completion_directly() {
+    let source = fs::read_to_string(crate_root().join("src/future.rs")).expect("future source");
+    assert!(source.contains("type FiberCoroutine = Coroutine<(), (), TrapCompletion>"));
+    assert!(source.contains(
+        "F: FnOnce(&corosensei::Yielder<(), ()>, ()) -> TrapCompletion + Send + 'static"
+    ));
+    assert!(source.contains("F: FnOnce(&mut Fiber) -> TrapCompletion + Send + 'static"));
+
+    let selected_poll = source
+        .split("Ok(CoroutineResult::Return(outcome)) => {")
+        .nth(1)
+        .and_then(|source| source.split("Err(payload) => {").next())
+        .expect("selected return poll arm");
+    assert!(selected_poll.contains("Poll::Ready(outcome)"));
+    for forbidden in ["from_outcome", "from_exception", "Exception", "Term"] {
+        assert!(
+            !selected_poll.contains(forbidden),
+            "selected poll rebuilt a legacy terminal: {forbidden}"
+        );
+    }
 }
 
 #[test]

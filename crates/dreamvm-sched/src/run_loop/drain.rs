@@ -566,6 +566,16 @@ impl ResumeDestination for ParkedTrapResumeDestination<'_> {
             .install_parked_trap_fresh_exception(self.pid, class, plan)
     }
 
+    fn install_raise_owned_terms_build(
+        &mut self,
+        class: ExceptionClass,
+        values: Vec<OwnedTerm>,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), ResumeFailure> {
+        self.kernel
+            .install_parked_trap_owned_fresh_exception(self.pid, class, values, plan)
+    }
+
     fn install_raise_owned_exception(
         &mut self,
         exception: dreamvm_error::OwnedException,

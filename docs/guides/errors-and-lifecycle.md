@@ -53,6 +53,12 @@ let worker = ProcessSpec::thread(|mut ctx| {
 });
 ```
 
+With `term-heap-kernel-migration`, async, thread, and fiber bodies return
+`Result<(), SelectedNativeExitSource>` instead. It supplies the same `normal`,
+`kill`, `stop`, and `shutdown` intent without constructing a DREAM term outside
+the resident scheduler. Typed `stop` and `shutdown` payloads must implement
+`Encode + Send + 'static`.
+
 The distinction matters to supervisors. `normal` and `shutdown` are graceful:
 the process finished its work or was stopped on purpose. Every other reason is
 abnormal, and abnormal is what a `Transient` restart policy reacts to.

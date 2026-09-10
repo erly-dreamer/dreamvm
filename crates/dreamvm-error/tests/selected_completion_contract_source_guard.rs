@@ -113,6 +113,48 @@ fn selected_owned_payloads_use_standard_consuming_recipes() {
 }
 
 #[test]
+fn selected_owned_role_raise_is_one_context_latched_destination_terminal() {
+    let error = source(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"));
+    let destination = lexical_section(
+        &error,
+        "pub trait ResumeDestination {",
+        "/// Nonescaping scheduler authority for one native-completion transaction.",
+    );
+    let context = lexical_section(
+        &error,
+        "pub fn raise_owned_terms_build(",
+        "/// Install one owned exception and finish this resume transaction.",
+    );
+
+    for required in [
+        "fn install_raise_owned_terms_build(",
+        "values: Vec<dreamvm_term::OwnedTerm>",
+        "plan: dreamvm_term::PreparedTermBuildPlan",
+    ] {
+        assert!(destination.contains(required));
+    }
+    assert_eq!(context.matches("self.begin_attempt()?").count(), 1);
+    assert_eq!(
+        context
+            .matches(".install_raise_owned_terms_build(class, values, plan)?")
+            .count(),
+        1
+    );
+    assert_eq!(
+        context
+            .matches("self.terminal = ResumeContextTerminal::Raised")
+            .count(),
+        1
+    );
+    for forbidden in ["Term::", "OffHeapTerm", "from_raw", "into_raw", "clone()"] {
+        assert!(
+            !context.contains(forbidden),
+            "owned-role raise restored forbidden authority: {forbidden}"
+        );
+    }
+}
+
+#[test]
 fn selected_yielding_continuations_retain_only_root_identifiers() {
     let error = source(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"));
     let root_id = lexical_section(
@@ -168,7 +210,8 @@ fn interpreter_slab_owns_and_enumerates_selected_yielding_words() {
         "pub fn visit_execution_roots_mut<'roots>(",
         "/// Declare exact execution-root counts without invoking a mutable visitor.",
     );
-    assert!(inventory.contains("continuation.visit_roots_mut(|slot|"));
+    assert!(inventory.contains("continuation.visit_roots_mut("));
+    assert!(inventory.contains("|slot| visit(InterpreterExecutionRootRole::YieldingBif, slot)"));
     assert!(inventory.contains("InterpreterExecutionRootRole::YieldingBif"));
 }
 

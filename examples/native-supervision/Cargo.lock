@@ -196,6 +196,7 @@ version = "0.8.0-dev"
 dependencies = [
  "dreamvm-atom-table",
  "dreamvm-bif-traits",
+ "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-fiber",
  "dreamvm-messaging",

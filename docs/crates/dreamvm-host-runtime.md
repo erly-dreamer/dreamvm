@@ -764,7 +764,7 @@ pids and registered names, plus the same pid lifecycle operations: `exit`,
 lifecycle operations are awaited; thread and fiber operations follow their
 homes' blocking-looking style. A link to a missing local pid returns
 `ProcessEffectError::NoProcess`.
-With `term-heap-kernel-migration`, async and thread send, reply, and exit
+With `term-heap-kernel-migration`, async, thread, and fiber send, reply, and exit
 payloads must implement `Encode + Send + 'static`. The selected runtime moves
 that one semantic source to the scheduler without a resident word, heap borrow,
 or prepared build plan. Borrowed payloads, `Rc` values, and thread-local
@@ -829,9 +829,12 @@ removes the subscriber. The native-only runtime has no OS-signal watcher and
 returns `ProcessEffectError::SignalUnsupported`; it never reports success for a
 source that cannot deliver.
 
-Process bodies return `Result<(), ExitReason>`. Panics are caught at native
-process boundaries and become abnormal exits. Every service and process home
-uses `SpawnError`: name collisions retain the existing pid or port,
+Default process bodies return `Result<(), ExitReason>`. Selected async,
+thread, and fiber bodies return `Result<(), SelectedNativeExitSource>`; their
+typed `stop` and `shutdown` payloads require `Encode + Send + 'static`. Panics
+are caught at native process boundaries and become abnormal exits. Every
+service and process home uses `SpawnError`: name collisions retain the existing
+pid or port,
 initialization failures retain an `OwnedTerm`, and thread or fiber allocation
 failures retain their `io::Error` source. Thread homes report
 `ThreadPoolSaturated { ceiling }` when full rather than queueing an unbounded

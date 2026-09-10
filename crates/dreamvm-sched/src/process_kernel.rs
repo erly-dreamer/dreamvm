@@ -33244,6 +33244,134 @@ impl ProcessKernel {
         }
     }
 
+    /// Import ordered owned roles and build one fresh exception reason.
+    ///
+    /// The roles, enclosing plan, complete running inventory, and unpublished
+    /// exception output join one destination transaction. No role or partial
+    /// exception becomes resident if preparation or installation rejects.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn install_parked_trap_owned_fresh_exception(
+        &mut self,
+        pid: &DreamPid,
+        class: dreamvm_error::Class,
+        owned: Vec<OwnedTerm>,
+        plan: PreparedTermBuildPlan,
+    ) -> Result<(), dreamvm_error::ResumeFailure> {
+        use dreamvm_error::{
+            RESIDENT_EXCEPTION_TERM_CAPACITY, ResidentExceptionInstallMetadata, ResumeFailure,
+            ResumeFailureKind,
+        };
+        use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
+
+        let metadata = ResidentExceptionInstallMetadata::fresh_reason(class);
+        let atom_table = Arc::clone(&self.atom_table);
+        let (state, residents, absence) = self
+            .split_resident_gc_owner(pid)
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?;
+        let Some(mut lease) = residents
+            .lease_pid(pid)
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
+        else {
+            return Err(ResumeFailure::new(
+                ResumeFailureKind::DestinationUnavailable,
+                false,
+            ));
+        };
+        let term_lease = state.term_domain_lease();
+        let state_roots = state.gc_root_authorities();
+        let native_owner = TaskNativeOwnerAuthority { absence };
+        let transaction = lease.with_active_beam(|scope| {
+            let (task, mut heap_scope, store, mut resident) = scope.into_parts();
+            if resident.process().status != ProcessStatus::TrapWaiting
+                || resident.process().pending_trap.is_some()
+                || task.interp.has_resident_exception()
+            {
+                return Err(ResumeFailure::new(
+                    ResumeFailureKind::DestinationUnavailable,
+                    false,
+                ));
+            }
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let root_plan =
+                RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent);
+            let authorities = BeamResidentRootAuthorities {
+                state: state_roots,
+                store,
+            };
+            let mut task_roots = task.split_gc_roots();
+            let scope = RootScope::split_running(
+                resident.process_mut(),
+                &mut task_roots,
+                native_owner,
+                x_extent,
+                y_extent,
+                authorities,
+            );
+            let inventory = RunningRootInventory::new(scope, root_plan);
+            let mut retained_zero_roots = None;
+            let prepared = heap_scope.prepare_same_vm_owned_term_term_build(
+                term_lease,
+                owned,
+                plan,
+                |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                |admission| {
+                    let inventory = inventory.admit(admission).map_err(|_| ())?;
+                    let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                    retained_zero_roots = Some(zero_roots);
+                    Ok::<_, ()>(roots)
+                },
+            );
+            let prepared = match prepared {
+                Ok(prepared) => prepared,
+                Err(PreparationFailure::Inventory(_)) => {
+                    return Err(ResumeFailure::new(ResumeFailureKind::RootInventory, false));
+                }
+                Err(PreparationFailure::Build(_)) => {
+                    return Err(ResumeFailure::new(ResumeFailureKind::Build, false));
+                }
+                Err(
+                    PreparationFailure::TermDomain(_)
+                    | PreparationFailure::RootScratchAllocationFailure,
+                ) => {
+                    return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+                }
+            };
+            let retained_zero_roots = retained_zero_roots
+                .ok_or_else(|| ResumeFailure::new(ResumeFailureKind::RootInventory, false))?;
+            let commit = prepared
+                .install()
+                .map_err(|_| ResumeFailure::new(ResumeFailureKind::Install, false))?;
+            let (built, _objects, _words, retirement_incident) = commit.into_parts();
+            let owner_nil = heap_scope.nil();
+            let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
+            built.publish_into(&mut installed[0]);
+            drop(retained_zero_roots);
+            task.interp
+                .install_resident_exception(metadata.finish_installed(installed, owner_nil));
+            if retirement_incident {
+                tracing::error!(
+                    target: "dreamvm_sched::trap_resume",
+                    "owned-role trap exception committed after contained owner retirement panic"
+                );
+            }
+            Ok(())
+        });
+        let restored = lease.restore_origin();
+        match transaction {
+            Ok(result) => {
+                restored.expect("an owned-role trap exception restores its exact origin");
+                result
+            }
+            Err(_) => {
+                restored.expect("a rejected owned-role trap exception restores its exact origin");
+                Err(ResumeFailure::new(
+                    ResumeFailureKind::DestinationUnavailable,
+                    false,
+                ))
+            }
+        }
+    }
+
     /// Atomically install one owned exception into a parked trap resident.
     ///
     /// All exception roles enter the destination as one same-backing cohort.
@@ -47279,7 +47407,11 @@ impl Default for ProcessKernel {
 
 #[cfg(test)]
 mod tests {
-    use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, normal_result_term};
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    use dreamvm_fiber::normal_result_term;
+    #[cfg(feature = "term-heap-kernel-migration")]
+    use dreamvm_fiber::selected_normal_completion;
+    use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild};
     use dreamvm_messaging::ProcessEffectError;
     #[cfg(not(feature = "beam"))]
     use dreamvm_messaging::Request;
@@ -47293,6 +47425,19 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
+
+    macro_rules! test_fiber_normal_completion {
+        () => {{
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                Ok(normal_result_term())
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                selected_normal_completion()
+            }
+        }};
+    }
     #[cfg(feature = "beam")]
     use dreamvm_interp::ProcessImpl as InterpreterProcess;
     #[cfg(feature = "beam")]
@@ -50002,7 +50147,7 @@ mod tests {
                     on_init_ack: None,
                     on_pre_ack_fault: None,
                 },
-                |_fiber| Ok(normal_result_term()),
+                |_fiber| test_fiber_normal_completion!(),
             )
             .expect("fiber stack allocation")
         }
@@ -50081,7 +50226,7 @@ mod tests {
                 on_init_ack: None,
                 on_pre_ack_fault: None,
             },
-            |_fiber| Ok(normal_result_term()),
+            |_fiber| test_fiber_normal_completion!(),
         )
         .expect("the fixture allocates a fiber stack");
         let pid = kernel.spawn_fiber(fiber, SpawnOpts::default());
@@ -50434,7 +50579,7 @@ mod tests {
                     on_init_ack: None,
                     on_pre_ack_fault: None,
                 },
-                |_fiber| Ok(normal_result_term()),
+                |_fiber| test_fiber_normal_completion!(),
             )
             .expect("the fixture allocates a fiber stack"),
             resume: Resume::Start,
@@ -51481,7 +51626,7 @@ mod tests {
                     on_init_ack: None,
                     on_pre_ack_fault: None,
                 },
-                |_fiber| Ok(normal_result_term()),
+                |_fiber| test_fiber_normal_completion!(),
             )
             .expect("the fixture allocates a fiber stack"),
             resume: Resume::Start,
@@ -51995,6 +52140,87 @@ mod tests {
             selected_trap_resident_snapshot(&mut kernel, &pid),
             (ProcessStatus::Waiting, false, 0, None),
             "prepublication rejection preserves status, roots, and X0"
+        );
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn selected_owned_role_raise_joins_complete_inventory_before_publication() {
+        let (mut kernel, pid) = selected_parked_trap_kernel();
+        let plan = PreparedTermBuildPlan::build(2, |builder, roots| {
+            let tag = builder.existing(
+                roots
+                    .first()
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let detail = builder.existing(
+                roots
+                    .get(1)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let reason = builder.tuple(&[tag, detail])?;
+            builder.select_result(reason)
+        })
+        .expect("the two-role exit reason plan is valid");
+
+        kernel
+            .install_parked_trap_owned_fresh_exception(
+                &pid,
+                dreamvm_error::Class::Exit,
+                vec![
+                    OwnedTerm::portable_atom(Atom::known("shutdown")),
+                    OwnedTerm::portable_small(73).unwrap(),
+                ],
+                plan,
+            )
+            .expect("the exact parked resident accepts the owned-role raise");
+        assert_eq!(
+            selected_trap_resident_snapshot(&mut kernel, &pid),
+            (ProcessStatus::TrapWaiting, false, 1, None),
+            "the complete exception publishes while the resident remains parked"
+        );
+        assert!(
+            kernel.finish_parked_trap_resume(&pid, dreamvm_error::ResumeContextTerminal::Raised)
+        );
+        assert_eq!(
+            selected_trap_resident_snapshot(&mut kernel, &pid).0,
+            ProcessStatus::Runnable
+        );
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn selected_owned_role_raise_rejection_publishes_no_partial_exception() {
+        let (mut kernel, pid) = selected_parked_trap_kernel();
+        kernel
+            .with_resident_mut(&pid, |process| process.status = ProcessStatus::Waiting)
+            .expect("the fixture resident remains live");
+        let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let reason = builder.existing(
+                roots
+                    .first()
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            builder.select_result(reason)
+        })
+        .expect("the rejected exit reason plan is valid");
+
+        let failure = kernel
+            .install_parked_trap_owned_fresh_exception(
+                &pid,
+                dreamvm_error::Class::Exit,
+                vec![OwnedTerm::portable_atom(Atom::known("shutdown"))],
+                plan,
+            )
+            .expect_err("a non-trap resident rejects the owned-role raise");
+        assert_eq!(
+            failure.kind(),
+            dreamvm_error::ResumeFailureKind::DestinationUnavailable
+        );
+        assert_eq!(
+            selected_trap_resident_snapshot(&mut kernel, &pid),
+            (ProcessStatus::Waiting, false, 0, None),
+            "prepublication rejection preserves status, exception roots, and X0"
         );
     }
 
@@ -53021,7 +53247,7 @@ mod tests {
                 on_init_ack: None,
                 on_pre_ack_fault: None,
             },
-            |_fiber| Ok(normal_result_term()),
+            |_fiber| test_fiber_normal_completion!(),
         )
         .expect("fiber stack allocation");
         let pid = kernel.spawn_fiber(future, SpawnOpts::default());
@@ -53491,7 +53717,7 @@ mod tests {
                 assert_eq!(server, expected);
                 assert!(matches!(result, Err(CallError::Unroutable(_))));
                 completed_in_body.store(true, Ordering::SeqCst);
-                Ok(normal_result_term())
+                test_fiber_normal_completion!()
             },
         )
         .expect("fiber stack allocation");
@@ -53526,7 +53752,7 @@ mod tests {
             move |fiber| {
                 assert!(fiber.park_startup_terminal());
                 completed_in_body.store(true, Ordering::SeqCst);
-                Ok(normal_result_term())
+                test_fiber_normal_completion!()
             },
         )
         .expect("fiber stack allocation");
@@ -53579,7 +53805,7 @@ mod tests {
                     Err(ProcessEffectError::SignalUnsupported)
                 );
                 completed_in_body.store(true, Ordering::SeqCst);
-                Ok(normal_result_term())
+                test_fiber_normal_completion!()
             },
         )
         .expect("fiber stack allocation");

@@ -62,6 +62,7 @@ fn one_resume_context_reaches_every_exact_parked_destination() {
         "install_parked_trap_owned_return",
         "install_parked_trap_owned_return_build",
         "install_parked_trap_fresh_exception",
+        "install_parked_trap_owned_fresh_exception",
         "install_parked_trap_exception",
     ] {
         assert!(
@@ -82,12 +83,52 @@ fn one_resume_context_reaches_every_exact_parked_destination() {
 }
 
 #[test]
+fn owned_role_exception_joins_one_complete_inventory_before_publication() {
+    let root = workspace_root();
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+    let terminal = rust_item(
+        &kernel,
+        "pub(crate) fn install_parked_trap_owned_fresh_exception(",
+    );
+    let inventory = position(terminal, "RunningRootInventory::new");
+    let prepare = position(terminal, "prepare_same_vm_owned_term_term_build(");
+    let admission = position(terminal, "inventory.admit(admission)");
+    let commit = position(terminal, ".install()");
+    let publish = position(
+        terminal,
+        ".install_resident_exception(metadata.finish_installed",
+    );
+    assert!(inventory < prepare);
+    assert!(prepare < admission);
+    assert!(admission < commit);
+    assert!(commit < publish);
+    for required in [
+        "ProcessStatus::TrapWaiting",
+        "pending_trap.is_some()",
+        "has_resident_exception()",
+        "[owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY]",
+        "restore_origin()",
+    ] {
+        assert!(
+            terminal.contains(required),
+            "missing owned-role law: {required}"
+        );
+    }
+    for forbidden in ["Term::", "OffHeapTerm", "from_raw", "into_raw", "clone()"] {
+        assert!(
+            !terminal.contains(forbidden),
+            "owned-role exception restored forbidden authority: {forbidden}"
+        );
+    }
+}
+
+#[test]
 fn return_and_fresh_exception_publish_only_after_complete_root_admission() {
     let root = workspace_root();
     let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
     for (marker, commit, publish) in [
         (
-            "pub(crate) fn install_parked_trap_return(",
+            "fn install_parked_trap_return_with_pg_flush(",
             ".build()",
             "trap_resume_result_partition().publish(built)",
         ),
@@ -206,4 +247,28 @@ fn exit_interrupt_and_real_beam_purge_share_the_body_once_terminal() {
     assert!(fixture.contains("code:soft_purge(Mod)"));
     assert!(fixture.contains("{'EXIT', _From, boom} -> trapped_false"));
     assert!(fixture.contains("after 0 ->"));
+}
+
+#[test]
+fn scheduler_cancellation_retires_the_pending_fiber_under_unwind_containment() {
+    let root = workspace_root();
+    let drain = read(root.join("crates/dreamvm-sched/src/run_loop/drain.rs"));
+
+    let retire = rust_item(&drain, "fn retire_native_resume_owner<T>(owner: T)");
+    assert!(retire.contains("catch_unwind(std::panic::AssertUnwindSafe(|| drop(owner)))"));
+    assert!(retire.contains("catch_unwind(std::panic::AssertUnwindSafe(|| drop(panic_payload)))"));
+    assert!(retire.contains("core::mem::forget(second_payload)"));
+
+    let take = rust_item(&drain, "fn take_pending_trap_for_terminal(");
+    let remove = position(take, "process.pending_trap.take()");
+    let retire_pending = position(take, "retire_native_resume_owner(pending)");
+    assert!(remove < retire_pending);
+    assert!(!take.contains("drop(pending)"));
+
+    let interrupt = rust_item(&drain, "pub(crate) fn interrupt_trap_with_exit_signal(");
+    let fatal = position(interrupt, "p.has_pending_fatal_exit()");
+    let selected_cancel = position(interrupt, "self.take_pending_trap_for_terminal(pid)");
+    let signal_terminal = position(interrupt, "match self.fold_parked_signals(pid)");
+    assert!(fatal < selected_cancel);
+    assert!(selected_cancel < signal_terminal);
 }

@@ -169,6 +169,16 @@ pub trait ResumeDestination {
         plan: dreamvm_term::PreparedTermBuildPlan,
     ) -> Result<(), ResumeFailure>;
 
+    /// Atomically import ordered owned roles and build one fresh exception.
+    fn install_raise_owned_terms_build(
+        &mut self,
+        _class: Class,
+        _values: Vec<dreamvm_term::OwnedTerm>,
+        _plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), ResumeFailure> {
+        Err(ResumeFailure::new(ResumeFailureKind::Install, false))
+    }
+
     /// Atomically install one owned exception into the current resident.
     fn install_raise_owned_exception(
         &mut self,
@@ -390,6 +400,30 @@ impl<'resume> ResumeContext<'resume> {
         Ok(ResumeDisposition::committed_raise())
     }
 
+    /// Import ordered owned roles while building one fresh exception reason.
+    ///
+    /// The roles and prepared plan remain process-independent until the exact
+    /// scheduler destination joins them to its complete resident inventory.
+    /// The destination derives the generic OTP flags and empty trace from
+    /// `class` and publishes the complete exception atomically.
+    ///
+    /// # Errors
+    ///
+    /// Returns the destination's typed prepublication rejection. Calling a
+    /// second terminal operation rejects without consuming another cohort.
+    pub fn raise_owned_terms_build(
+        &mut self,
+        class: Class,
+        values: Vec<dreamvm_term::OwnedTerm>,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.begin_attempt()?;
+        self.destination
+            .install_raise_owned_terms_build(class, values, plan)?;
+        self.terminal = ResumeContextTerminal::Raised;
+        Ok(ResumeDisposition::committed_raise())
+    }
+
     /// Install one owned exception and finish this resume transaction.
     ///
     /// # Errors
@@ -525,6 +559,7 @@ mod resume_context_tests {
         terms: usize,
         owned_terms: usize,
         owned_builds: usize,
+        owned_raises: usize,
         exceptions: usize,
         reject: bool,
     }
@@ -570,6 +605,20 @@ mod resume_context_tests {
             _plan: dreamvm_term::PreparedTermBuildPlan,
         ) -> Result<(), ResumeFailure> {
             self.exceptions += 1;
+            if self.reject {
+                return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+            }
+            Ok(())
+        }
+
+        fn install_raise_owned_terms_build(
+            &mut self,
+            _class: Class,
+            values: Vec<dreamvm_term::OwnedTerm>,
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+        ) -> Result<(), ResumeFailure> {
+            assert_eq!(values.len(), 2);
+            self.owned_raises += 1;
             if self.reject {
                 return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
             }
@@ -687,6 +736,38 @@ mod resume_context_tests {
         );
         assert_eq!(context.into_terminal(), ResumeContextTerminal::Raised);
         assert_eq!(destination.exceptions, 2);
+
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(2, |builder, roots| {
+            let tag = builder.existing(
+                roots
+                    .get(0)
+                    .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let detail = builder.existing(
+                roots
+                    .get(1)
+                    .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let reason = builder.tuple(&[tag, detail])?;
+            builder.select_result(reason)
+        })
+        .unwrap();
+        let mut context = ResumeContext::new(&mut destination);
+        assert!(
+            context
+                .raise_owned_terms_build(
+                    Class::Exit,
+                    vec![
+                        dreamvm_term::OwnedTerm::portable_atom(Atom::known("shutdown")),
+                        dreamvm_term::OwnedTerm::portable_small(73).unwrap(),
+                    ],
+                    plan,
+                )
+                .unwrap()
+                .raised()
+        );
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Raised);
+        assert_eq!(destination.owned_raises, 1);
 
         destination.reject = true;
         let mut context = ResumeContext::new(&mut destination);

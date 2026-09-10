@@ -168,6 +168,11 @@ async process.
 Fibers are experimental. A fiber stays on the scheduler thread that first
 polls it and has a finite stack, which defaults to 1 MiB. Size the stack for
 recursion and large frames, and keep values that cross a fiber wait owned.
+Default fiber bodies return `Result<(), ExitReason>`. With
+`term-heap-kernel-migration`, they return
+`Result<(), SelectedNativeExitSource>` and typed exit payloads require
+`Encode + Send + 'static`. The source stays rootless until the scheduler owns
+the exact parked process and builds its terminal reason.
 
 ## Keep caller-owned work in a BIF
 

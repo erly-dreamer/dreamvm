@@ -147,6 +147,13 @@ recipe through `SelectedNativeExitSource::from_etf`. Typed initialization
 errors stay as move-only semantic encoders. Neither form constructs a term
 until the child has activated and its exact resident terminal accepts the
 source.
+Selected async, thread, and fiber process bodies use this same
+`SelectedNativeExitSource`. Fiber body completion constructs its local
+`TrapCompletion` recipe before waiting on the startup-ready terminal, but the
+coroutine publishes and returns that recipe only after `Ready` wins. A
+pre-ready initialization failure transfers the exact source into the startup
+close. If cancellation wins while the recipe is still local, scheduler-owned
+pending-future retirement drops it and the source under unwind containment.
 The default composition retains its detached compatibility reason until that
 runtime authority is removed.
 

@@ -25,7 +25,8 @@ selection and supervision setup, see [Where Rust code runs](process-homes.md).
 | `Node::multi_call` | Ordered `MultiCallOutcome` values | One `CallError` per failed destination |
 | `Fiber::multi_call` | Ordered `FiberMultiCallOutcome` values | One `FiberCallError` per input pid |
 | `ProcessHandle::wait`, `wait_timeout`, `wait_blocking`, or `wait_timeout_blocking` | BEAM monitor reason | `WaitError` if the VM closes, a deadline elapses, or the completion route is invalid |
-| `ProcessSpec` body | `Ok(())` exits `normal` | `Err(ExitReason)` exits the process |
+| Default `ProcessSpec` body | `Ok(())` exits `normal` | `Err(ExitReason)` exits the process |
+| Selected `ProcessSpec` body | `Ok(())` exits `normal` | `Err(SelectedNativeExitSource)` exits the process |
 | `Node::spawn_supervisor` | Settled initial tree | `SpecError::StartFailed` with a typed cause |
 | Typed gen_server call | Decoded reply | `CallError::ServerDown` if the service stops without replying or panics |
 
@@ -218,7 +219,8 @@ thread. [Environment and suspension](env-and-suspend.md) owns that contract.
 
 ### Process homes
 
-Async, thread, and fiber process bodies return `Result<(), ExitReason>`:
+In the default configuration, async, thread, and fiber process bodies return
+`Result<(), ExitReason>`:
 
 ```rust
 let worker = ProcessSpec::thread(move |mut ctx| {
@@ -237,6 +239,12 @@ let handle = node.spawn_process_blocking(worker)?;
 arbitrary abnormal reason from any `Encode` value.
 `ExitReason::shutdown(value)` creates `{shutdown, Value}`, the usual graceful
 supervisor shutdown shape.
+
+Under `term-heap-kernel-migration`, all three homes instead return
+`Result<(), SelectedNativeExitSource>`. Use `normal`, `kill`, `stop`, or
+`shutdown` on that type. Typed `stop` and `shutdown` payloads require
+`Encode + Send + 'static` because the exact source crosses into the scheduler
+before its reason is constructed under resident authority.
 
 Initialization has a separate result boundary. A process acknowledges startup
 when it calls `ctx.ready()`, reaches its first receive, or completes. An error or

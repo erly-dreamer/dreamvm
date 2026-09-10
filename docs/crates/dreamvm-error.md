@@ -206,8 +206,11 @@ exception values remain inside that consuming recipe; they are not additional
 `TrapCompletion` variants. The recipe consumes itself under
 `ResumeContext<'_>`. That context supplies one exact scheduler destination and
 can atomically return a detached value, an owned value, or a prepared build, or
-raise one `OwnedException`. It cannot return or retain an `ExecutionWord`,
-`TermRef`, process heap, or root handle.
+raise one `OwnedException`. `raise_owned_terms_build` is the sibling terminal
+for ordered owned roles plus one enclosing `PreparedTermBuildPlan`. The
+scheduler imports those roles and builds the exception only after joining the
+destination's complete root inventory. It cannot return or retain an
+`ExecutionWord`, `TermRef`, process heap, or root handle.
 
 The selected-only `resume::return_detached`, `resume::return_owned`, and
 `resume::raise_owned` adapters cover the common cases where a producer already

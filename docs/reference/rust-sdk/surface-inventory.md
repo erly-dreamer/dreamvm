@@ -52,16 +52,16 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_test:rust/2` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_test:unfreeze/0` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface: `dreamvm-native` (202 items, 11 modules)
+## The Rust SDK surface: `dreamvm-native` (203 items, 11 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names 36 common-path items.
+`use dreamvm_native::prelude::*` names 37 common-path items.
 The named modules below remain the complete facade.
 
-### Curated prelude (36 items)
+### Curated prelude (37 items)
 
 - `Atom`
 - `AtomLimit`
@@ -86,6 +86,7 @@ The named modules below remain the complete facade.
 - `ProcessLimit`
 - `ProcessSpec`
 - `Request`
+- `SelectedNativeExitSource`
 - `ServiceContext`
 - `ServiceSpec`
 - `ShutdownError`
@@ -209,7 +210,7 @@ The named modules below remain the complete facade.
 | `VmConfig` | `dreamvm-host-runtime` |
 | `VmConfigNodeExt` | `dreamvm-node` |
 
-### `dreamvm_native::process` (tier `experimental`, 81 items)
+### `dreamvm_native::process` (tier `experimental`, 82 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -267,6 +268,7 @@ The named modules below remain the complete facade.
 | `RegisteredNameOwner` | `dreamvm-host-runtime` |
 | `ResolveError` | `dreamvm-host-runtime` |
 | `RestartType` | `dreamvm-host-runtime` |
+| `SelectedNativeExitSource` | `dreamvm-host-runtime` |
 | `SendError` | `dreamvm-host-runtime` |
 | `ServiceContext` | `dreamvm-host-runtime` |
 | `ServiceSpec` | `dreamvm-host-runtime` |

@@ -920,15 +920,18 @@ pub use node::{
 };
 // Async and bounded-thread process homes.
 pub use process_tier::{
-    AsyncCtx, DEFAULT_THREAD_CEILING, ExitReasonExt, ProcessSpec, RecvTimeout, ThreadCtx,
-    ThreadTierPool, TryRecvError,
+    AsyncCtx, DEFAULT_THREAD_CEILING, ProcessSpec, RecvTimeout, ThreadCtx, ThreadTierPool,
+    TryRecvError,
 };
 // Re-export the process `ExitReason` a tier body returns (`Result<(), ExitReason>`),
 // so authors reach it (and `ExitReasonExt`'s ergonomic constructors) from here.
 pub use dreamvm_messaging::{ProcessEffectError, ProcessMonitor};
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use dreamvm_node_substrate::SelectedNativeExitSource;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dreamvm_process::ExitReason;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use process_tier::ExitReasonExt;
 // Re-export the io sink trait + decoded request enum so consumers can supply a
 // device backend. `IoSink` is the renderer the io device hands
 // each decoded `IoRequest` to.

@@ -308,9 +308,7 @@ mod selected_tests {
     fn trivial_fiber() -> FiberFuture {
         let coroutine = crate::TestCoroutine::new(|_yielder, ()| {
             let _ = channel::take_resume();
-            Ok(dreamvm_term::Term::atom(
-                erly_symbols::Atom::from_utf8(b"ok").expect("ascii atom"),
-            ))
+            crate::future::selected_normal_completion()
         });
         FiberFuture::new(coroutine, "trivial".into())
     }
@@ -357,7 +355,9 @@ mod selected_tests {
             match fiber_bootstrap(&mut call, args) {
                 NativeOutcome::Except(_) => ObservedOutcome::Except,
                 NativeOutcome::TrapFuture(_) => ObservedOutcome::TrapFuture,
-                NativeOutcome::Return(_) | NativeOutcome::YieldingBifStart(_) => {
+                NativeOutcome::Return(_)
+                | NativeOutcome::YieldingBifStart(_)
+                | NativeOutcome::NotHandled => {
                     panic!("the bootstrap returns only a trap or exception")
                 }
             }

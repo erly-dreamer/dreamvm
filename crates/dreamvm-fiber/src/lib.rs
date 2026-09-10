@@ -51,8 +51,9 @@
 //! # Main entry points
 //!
 //! - [`Fiber`]: the body's handle for mailbox receives and VM effects.
-//! - [`FiberFuture`], [`FiberBuild`], [`FiberOutcome`]: the trap future the
-//!   scheduler polls, plus its construction and result types.
+//! - [`FiberFuture`] and [`FiberBuild`]: the trap future the scheduler polls
+//!   and its construction controls. The default configuration also exposes
+//!   `FiberOutcome` for its compatibility terminal.
 //! - [`Desire`], [`Resume`]: the per-poll request and result protocol between a
 //!   suspending method and the scheduler.
 //! - [`fiber_bootstrap`]: the synthetic entry BIF that turns a deposited
@@ -104,7 +105,12 @@ pub mod handle;
 pub mod registry;
 
 pub use channel::{Desire, Resume, TimerDeadline};
-pub use future::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, FiberOutcome, TestCoroutine};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use future::FiberOutcome;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use future::selected_normal_completion;
+pub use future::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, TestCoroutine};
 pub use handle::{
     CallError, EvalError, Fiber, MultiCallOutcome, RecvTimeout, Timeout, UnroutableDest,
 };

@@ -118,6 +118,11 @@ process on it. The home gives you a sequential *style*, not permission to
 block. See [Environment and suspension](env-and-suspend.md) for the full set of
 yield points.
 
+Default fiber bodies return `ExitReason` on failure. The selected term-kernel
+configuration uses `SelectedNativeExitSource` instead, so `stop` and
+`shutdown` payloads that cross into the scheduler must be `Encode + Send +
+'static`.
+
 ## Choosing
 
 | Home | Use it when | Cost |

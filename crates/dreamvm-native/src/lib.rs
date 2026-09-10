@@ -606,11 +606,13 @@ pub mod process {
     //! produce them; [`messaging`](crate::messaging) owns mailbox protocol
     //! shapes.
     //!
-    //! Process bodies return `Result<(), `[`ExitReason`]`>`; the result becomes
-    //! the process exit reason. [`ExitReasonExt`] supplies `shutdown` and `stop`
-    //! constructors. Every service and process home returns [`SpawnError`], so
-    //! initialization, registration, admission, and allocation failures use
-    //! one structurally matchable contract.
+    //! Process bodies return a typed exit result. Default builds use
+    //! `ExitReason` and its `ExitReasonExt` constructors. Selected builds use
+    //! `SelectedNativeExitSource`, whose `shutdown` and `stop` constructors
+    //! retain a rootless semantic source for scheduler-local construction.
+    //! Every service and process home returns [`SpawnError`], so initialization,
+    //! registration, admission, and allocation failures use one structurally
+    //! matchable contract.
     //!
     //! ## Supervision
     //!
@@ -717,21 +719,24 @@ pub mod process {
     pub use crate::fixed_atom::atom;
     pub use dreamvm_host_runtime::AtomTableError;
     pub use dreamvm_host_runtime::HibernateAfter;
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub use dreamvm_host_runtime::SelectedNativeExitSource;
     #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub use dreamvm_host_runtime::register_native_typed_gen_server;
     pub use dreamvm_host_runtime::{
         AsyncCtx, AtomInternError, AutoShutdown, CallError, Child, ChildType, DetachedReplyError,
-        EvalError, ExitReason, ExitReasonExt, HandleCall, IntoNodeDest, Modules, MultiCallOutcome,
-        NoMessage, Node, NodeDest, NodeDestError, PendingWorkLimit, PendingWorkLimitError,
-        PendingWorkLimits, ProcessEffectError, ProcessHandle, ProcessHome, ProcessLimit,
-        ProcessLimitError, ProcessMonitor, ProcessSpec, RecvTimeout, ReferenceMintError,
-        RegisteredNameOwner, ResolveError, RestartType, SendError, ServiceContext, ServiceSpec,
-        ServiceStart, Shutdown, SpawnError, SpecError, SupervisorChild, SupervisorChildCounts,
-        SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
-        SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
-        ThreadCtx, TryRecvError, TypedAction, TypedCallReply, TypedDeferredReply, TypedGenServer,
-        TypedHibernate, WaitError, calls,
+        EvalError, HandleCall, IntoNodeDest, Modules, MultiCallOutcome, NoMessage, Node, NodeDest,
+        NodeDestError, PendingWorkLimit, PendingWorkLimitError, PendingWorkLimits,
+        ProcessEffectError, ProcessHandle, ProcessHome, ProcessLimit, ProcessLimitError,
+        ProcessMonitor, ProcessSpec, RecvTimeout, ReferenceMintError, RegisteredNameOwner,
+        ResolveError, RestartType, SendError, ServiceContext, ServiceSpec, ServiceStart, Shutdown,
+        SpawnError, SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
+        SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
+        SupervisorStartError, SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction,
+        TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate, WaitError, calls,
     };
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub use dreamvm_host_runtime::{ExitReason, ExitReasonExt};
 
     /// A reusable specification for a process hosted on a Tokio task.
     pub type AsyncProcessSpec =
@@ -972,9 +977,13 @@ pub mod prelude {
     pub use crate::embed::VmConfigNodeExt;
     pub use crate::embed::{AtomLimit, ShutdownError, ShutdownOutcome, Vm, VmConfig};
     pub use crate::messaging::{Delivery, DownObject, Request};
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub use crate::process::SelectedNativeExitSource;
     pub use crate::process::{
-        Atom, ExitReason, ExitReasonExt, HandleCall, NoMessage, Node, NodeName, PendingWorkLimits,
-        Pid, ProcessHandle, ProcessLimit, ProcessSpec, ServiceContext, ServiceSpec, TypedAction,
-        TypedCallReply, TypedGenServer, atom, calls,
+        Atom, HandleCall, NoMessage, Node, NodeName, PendingWorkLimits, Pid, ProcessHandle,
+        ProcessLimit, ProcessSpec, ServiceContext, ServiceSpec, TypedAction, TypedCallReply,
+        TypedGenServer, atom, calls,
     };
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub use crate::process::{ExitReason, ExitReasonExt};
 }

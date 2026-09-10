@@ -2510,11 +2510,12 @@ mod selected_tests {
     use std::task::{Context, Poll};
 
     use dreamvm_error::TrapCompletion;
-    use dreamvm_term::Term;
     use futures_util::task::noop_waker_ref;
 
     use super::*;
-    use crate::future::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, FiberFutureOutput};
+    use crate::future::{
+        DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, FiberFutureOutput, selected_normal_completion,
+    };
 
     struct RejectingRequest;
 
@@ -2560,7 +2561,7 @@ mod selected_tests {
         let expected = target.clone();
         let mut future = FiberFuture::from_body(build("selected-send"), move |fiber| {
             assert_eq!(fiber.send(target, 73_i64), Ok(()));
-            Ok(Term::nil())
+            selected_normal_completion()
         })
         .unwrap();
         future.identity_domain_setter()(domain);
@@ -2586,7 +2587,7 @@ mod selected_tests {
         let expected = alias.clone();
         let mut future = FiberFuture::from_body(build("selected-alias-send"), move |fiber| {
             assert_eq!(fiber.send(Dest::Alias(alias), 73_i64), Ok(()));
-            Ok(Term::nil())
+            selected_normal_completion()
         })
         .unwrap();
         future.identity_domain_setter()(domain);
@@ -2619,7 +2620,7 @@ mod selected_tests {
         );
         let mut future = FiberFuture::from_body(build("selected-alias-reply"), move |fiber| {
             assert_eq!(fiber.reply(reply, 74_i64), Ok(()));
-            Ok(Term::nil())
+            selected_normal_completion()
         })
         .unwrap();
         future.identity_domain_setter()(domain);
@@ -2645,7 +2646,7 @@ mod selected_tests {
         let expected = name.clone();
         let mut future = FiberFuture::from_body(build("selected-registered-send"), move |fiber| {
             assert_eq!(fiber.send(name, 75_i64), Ok(()));
-            Ok(Term::nil())
+            selected_normal_completion()
         })
         .unwrap();
         future.identity_domain_setter()(domain);
@@ -2673,7 +2674,7 @@ mod selected_tests {
                 fiber.call(target, RejectingRequest, Timeout::infinity()),
                 Err(CallError::EncodingUnavailable)
             ));
-            Ok(Term::nil())
+            selected_normal_completion()
         })
         .unwrap();
         future.identity_domain_setter()(domain);
@@ -2688,7 +2689,7 @@ mod selected_tests {
         let domain = VmIdentityDomain::new();
         let mut future = FiberFuture::from_body(build("selected-receive"), move |fiber| {
             assert!(matches!(fiber.recv::<i64>(), Delivery::Info(79)));
-            Ok(Term::nil())
+            selected_normal_completion()
         })
         .unwrap();
         future.identity_domain_setter()(domain);
@@ -2722,7 +2723,7 @@ mod selected_tests {
                 .eval_mfa(&target, &[19_i64, 23], Duration::from_secs(5))
                 .expect("selected eval return");
             assert_eq!(result, 42);
-            Ok(Term::nil())
+            selected_normal_completion()
         })
         .unwrap();
         future.identity_domain_setter()(domain);
@@ -2802,7 +2803,7 @@ mod selected_tests {
                     .len(),
                 1
             );
-            Ok(Term::nil())
+            selected_normal_completion()
         })
         .unwrap();
         future.identity_domain_setter()(domain);
@@ -2839,7 +2840,7 @@ mod selected_tests {
                 Duration::from_secs(5),
             );
             assert!(matches!(outcome, Err(EvalError::EncodingUnavailable)));
-            Ok(Term::nil())
+            selected_normal_completion()
         })
         .unwrap();
         future.identity_domain_setter()(domain);
@@ -2860,7 +2861,7 @@ mod selected_tests {
                 fiber.pg_monitor(scope, group, Timeout::infinity()),
                 Err(CallError::Unroutable(_))
             ));
-            Ok(Term::nil())
+            selected_normal_completion()
         })
         .unwrap();
         future.identity_domain_setter()(domain);

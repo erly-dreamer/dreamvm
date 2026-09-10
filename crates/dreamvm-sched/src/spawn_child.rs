@@ -1266,13 +1266,6 @@ impl ChildCloseReason {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
-    fn from_owned(reason: OwnedTerm) -> Self {
-        Self::Owned(dreamvm_process::SelectedStartupCloseReason::from_owned(
-            reason,
-        ))
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn into_exit_reason(self) -> Option<dreamvm_process::ExitReason> {
         match self {
             Self::Kill => Some(dreamvm_process::ExitReason::Kill),
@@ -2205,16 +2198,6 @@ impl ResidentRuntime {
             return Err(source);
         };
         slot.close_with_native_source_claim(source)
-    }
-
-    /// Retain the current process-owned fiber reason until its later complete
-    /// fiber terminal cut replaces this explicitly separate path.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    pub fn fail_fiber_initialization_claim(&self, reason: OwnedTerm) -> Option<StartupCloseClaim> {
-        self.startup_slot
-            .get()
-            .and_then(|slot| slot.close_with_reason_claim(ChildCloseReason::from_owned(reason)))
     }
 
     /// Wait until the consuming ready terminal commits or startup closes.

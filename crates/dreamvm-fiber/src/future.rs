@@ -38,17 +38,19 @@ use std::thread::ThreadId;
 
 use corosensei::stack::DefaultStack;
 use corosensei::{Coroutine, CoroutineResult};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
-    Class, ExceptionFlags, OwnedException, OwnedExceptionTermLayout, ResumeContext,
-    ResumeDisposition, ResumeFailure, ResumeFailureKind, ResumeRecipe, StackTrace, TrapCompletion,
+    Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe, TrapCompletion,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_nif::OwnedTerm;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::{OwnedBinaryBytes, OwnedTerm as ResidentOwnedTerm, OwnedTermCohort, ReprView};
-use dreamvm_term::{Term, VmIdentityDomain};
+use dreamvm_term::OwnedBinaryBytes;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::Term;
+use dreamvm_term::VmIdentityDomain;
 
 use crate::channel;
 use crate::handle::Fiber;
@@ -72,6 +74,7 @@ pub type FiberPreAckFault = Box<dyn FnOnce(Vec<u8>) + Send>;
 ///
 /// `Ok(term)` is the normal trap result. `Err(exception)` becomes the
 /// process's abnormal exit.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub type FiberOutcome = Result<Term, Exception>;
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -83,11 +86,6 @@ pub(crate) type FiberFutureOutput = TrapCompletion;
 #[cfg(feature = "term-heap-kernel-migration")]
 enum FiberResumeResult {
     ReturnNormal,
-    RaiseAtom {
-        class: Class,
-        flags: ExceptionFlags,
-        atom: erly_symbols::Atom,
-    },
     RaiseRustPanic(Vec<u8>),
 }
 
@@ -96,80 +94,110 @@ struct FiberResumeRecipe {
     result: FiberResumeResult,
 }
 
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_tests {
+    use super::*;
+    use crate::channel::{self, Resume};
+    use dreamvm_error::{ResumeContextTerminal, ResumeDestination, ResumeFailure, TrapCompletion};
+    use futures_util::task::noop_waker_ref;
+
+    #[derive(Default)]
+    struct Destination {
+        returns: usize,
+        raises: usize,
+    }
+
+    impl ResumeDestination for Destination {
+        fn install_return_term(
+            &mut self,
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+        ) -> Result<(), ResumeFailure> {
+            self.returns += 1;
+            Ok(())
+        }
+
+        fn install_raise_term(
+            &mut self,
+            _class: Class,
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+        ) -> Result<(), ResumeFailure> {
+            self.raises += 1;
+            Ok(())
+        }
+
+        fn install_raise_owned_exception(
+            &mut self,
+            _exception: dreamvm_error::OwnedException,
+        ) -> Result<(), ResumeFailure> {
+            self.raises += 1;
+            Ok(())
+        }
+    }
+
+    fn poll_once(future: &mut FiberFuture) -> TrapCompletion {
+        channel::install(Resume::Start);
+        let mut context = Context::from_waker(noop_waker_ref());
+        let Poll::Ready(completion) = Pin::new(future).poll(&mut context) else {
+            panic!("the selected test fiber must complete on its first poll")
+        };
+        assert!(channel::take_down().is_none());
+        completion
+    }
+
+    fn settle(completion: TrapCompletion) -> (ResumeContextTerminal, usize, usize) {
+        let TrapCompletion::Resume(recipe) = completion;
+        let mut destination = Destination::default();
+        let mut context = ResumeContext::new(&mut destination);
+        let _ = recipe
+            .resume(&mut context)
+            .expect("the selected fiber recipe commits");
+        (
+            context.into_terminal(),
+            destination.returns,
+            destination.raises,
+        )
+    }
+
+    #[test]
+    fn selected_coroutine_returns_its_completion_directly() {
+        let coroutine = TestCoroutine::new(|_yielder, ()| {
+            let _ = channel::take_resume();
+            selected_normal_completion()
+        });
+        let mut future = FiberFuture::new(coroutine, "selected-direct".to_owned());
+
+        assert_eq!(
+            settle(poll_once(&mut future)),
+            (ResumeContextTerminal::Returned, 1, 0)
+        );
+    }
+
+    #[test]
+    fn selected_poll_contains_a_panic_as_one_rootless_raise_recipe() {
+        let build = FiberBuild {
+            label: "selected-panic".to_owned(),
+            stack_bytes: DEFAULT_STACK_BYTES,
+            on_init_ack: None,
+            on_pre_ack_fault: None,
+        };
+        let mut future =
+            FiberFuture::from_body(build, |_fiber| panic!("bounded selected fiber panic"))
+                .expect("the selected test stack allocates");
+
+        assert_eq!(
+            settle(poll_once(&mut future)),
+            (ResumeContextTerminal::Raised, 0, 1)
+        );
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl FiberResumeRecipe {
-    fn from_outcome(outcome: FiberOutcome) -> Self {
-        match outcome {
-            Ok(_) => Self {
-                result: FiberResumeResult::ReturnNormal,
-            },
-            Err(exception) => Self::from_exception(exception),
-        }
-    }
-
-    fn from_exception(exception: Exception) -> Self {
-        let Exception {
-            class,
-            flags,
-            value,
-            stack_trace,
-            top_frame_args,
-            synthetic_top_frame,
-            prebuilt_top_frame,
-            captured_stack,
-            top_frame_error_info,
-            provided_stacktrace,
-            omit_raise_site_frame,
-        } = exception;
-        let has_auxiliary_terms = top_frame_args.is_some()
-            || synthetic_top_frame.is_some()
-            || prebuilt_top_frame.is_some()
-            || captured_stack.is_some()
-            || top_frame_error_info.is_some()
-            || provided_stacktrace.is_some();
-        if !has_auxiliary_terms
-            && stack_trace.is_empty()
-            && !omit_raise_site_frame
-            && let ReprView::Atom(atom) = value.view()
-        {
-            return Self {
-                result: FiberResumeResult::RaiseAtom {
-                    class,
-                    flags,
-                    atom: atom.atom().clone(),
-                },
-            };
-        }
-        if !has_auxiliary_terms
-            && class == Class::Exit
-            && stack_trace.is_empty()
-            && !omit_raise_site_frame
-            && let ReprView::Tuple(fields) = value.view()
-            && let [tag, message] = fields
-            && matches!(tag.view(), ReprView::Atom(atom) if atom.atom().as_str() == "rust_panic")
-            && let ReprView::Binary(message) = message.view()
-        {
-            return Self {
-                result: FiberResumeResult::RaiseRustPanic(message.to_vec()),
-            };
-        }
-        Self {
-            result: FiberResumeResult::RaiseRustPanic(
-                b"selected fiber returned a legacy exception shape".to_vec(),
-            ),
-        }
-    }
-
     fn rust_panic(message: String) -> Self {
         Self {
             result: FiberResumeResult::RaiseRustPanic(message.into_bytes()),
         }
     }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-fn resume_build_failure() -> ResumeFailure {
-    ResumeFailure::new(ResumeFailureKind::Build, false)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -184,23 +212,6 @@ impl ResumeRecipe for FiberResumeRecipe {
                 let normal = builder.atom(erly_symbols::Atom::known("normal"))?;
                 builder.select_result(normal)
             }),
-            FiberResumeResult::RaiseAtom { class, flags, atom } => {
-                let layout =
-                    OwnedExceptionTermLayout::new(false, false, false, false, false, false)
-                        .map_err(|_| resume_build_failure())?;
-                let terms = OwnedTermCohort::new(vec![ResidentOwnedTerm::portable_atom(atom)])
-                    .map_err(|_| resume_build_failure())?;
-                let exception = OwnedException::from_term_cohort(
-                    class,
-                    flags,
-                    StackTrace::empty(),
-                    false,
-                    layout,
-                    terms,
-                )
-                .map_err(|_| resume_build_failure())?;
-                context.raise_owned_exception(exception)
-            }
             FiberResumeResult::RaiseRustPanic(message) => {
                 context.raise_term(Class::Exit, |builder, roots| {
                     debug_assert!(roots.is_empty());
@@ -214,10 +225,23 @@ impl ResumeRecipe for FiberResumeRecipe {
     }
 }
 
+/// Construct the selected normal fiber terminal without a resident word.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn selected_normal_completion() -> TrapCompletion {
+    TrapCompletion::Resume(Box::new(FiberResumeRecipe {
+        result: FiberResumeResult::ReturnNormal,
+    }))
+}
+
 /// The coroutine shape: resume/yield payloads travel over the ambient
 /// per-poll channel (`crate::channel`), so the corosensei generics stay
 /// unit; the yield is just "I parked; the desire is in the channel".
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 type FiberCoroutine = Coroutine<(), (), FiberOutcome>;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+type FiberCoroutine = Coroutine<(), (), TrapCompletion>;
 
 /// A raw coroutine body for scheduler integration tests.
 ///
@@ -232,9 +256,19 @@ pub struct TestCoroutine(FiberCoroutine);
 
 impl TestCoroutine {
     /// Build a raw test coroutine whose pre-poll captures are thread-safe.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn new<F>(body: F) -> Self
     where
         F: FnOnce(&corosensei::Yielder<(), ()>, ()) -> FiberOutcome + Send + 'static,
+    {
+        Self(Coroutine::new(body))
+    }
+
+    /// Build a selected raw test coroutine returning one direct terminal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn new<F>(body: F) -> Self
+    where
+        F: FnOnce(&corosensei::Yielder<(), ()>, ()) -> TrapCompletion + Send + 'static,
     {
         Self(Coroutine::new(body))
     }
@@ -342,6 +376,7 @@ impl FiberFuture {
     /// # Errors
     ///
     /// Returns `Err` only if the coroutine stack allocation fails.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn from_body<F>(build: FiberBuild, body: F) -> std::io::Result<Self>
     where
         F: FnOnce(&mut Fiber) -> FiberOutcome + Send + 'static,
@@ -360,6 +395,48 @@ impl FiberFuture {
         let coroutine = Coroutine::with_stack(stack, move |yielder, ()| -> FiberOutcome {
             // The first resume carries `Resume::Start` (no verb parked yet):
             // consume it, then run the body with a Fiber over this yielder.
+            let _ = channel::take_resume();
+            let mut fiber = Fiber::new(
+                yielder,
+                on_init_ack,
+                body_resource_owner,
+                body_identity_domain,
+            );
+            body(&mut fiber)
+        });
+        Ok(Self {
+            coroutine: Some(coroutine),
+            pinned_to: None,
+            label,
+            on_pre_ack_fault,
+            resource_owner,
+            identity_domain,
+        })
+    }
+
+    /// Wrap a selected fiber body which returns its scheduler terminal
+    /// directly, without a compatibility term or exception projection.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` only if the coroutine stack allocation fails.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn from_body<F>(build: FiberBuild, body: F) -> std::io::Result<Self>
+    where
+        F: FnOnce(&mut Fiber) -> TrapCompletion + Send + 'static,
+    {
+        let FiberBuild {
+            label,
+            stack_bytes,
+            on_init_ack,
+            on_pre_ack_fault,
+        } = build;
+        let stack = DefaultStack::new(stack_bytes)?;
+        let resource_owner = Arc::new(OnceLock::new());
+        let body_resource_owner = Arc::clone(&resource_owner);
+        let identity_domain = Arc::new(OnceLock::new());
+        let body_identity_domain = Arc::clone(&identity_domain);
+        let coroutine = Coroutine::with_stack(stack, move |yielder, ()| {
             let _ = channel::take_resume();
             let mut fiber = Fiber::new(
                 yielder,
@@ -465,9 +542,7 @@ impl Future for FiberFuture {
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
                 {
-                    Poll::Ready(TrapCompletion::Resume(Box::new(
-                        FiberResumeRecipe::from_outcome(outcome),
-                    )))
+                    Poll::Ready(outcome)
                 }
             }
             Err(payload) => {

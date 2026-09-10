@@ -1238,6 +1238,7 @@ dependencies = [
  "dreamvm-bif-os-mon",
  "dreamvm-bif-traits",
  "dreamvm-code-server",
+ "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-ets",
  "dreamvm-fiber",

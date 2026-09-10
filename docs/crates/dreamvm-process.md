@@ -849,10 +849,12 @@ the consuming cleanup tail allocates no destination storage.
 Local replies share one ordered publication carrier; remote Unlink is only
 released because the connection has already removed the pair and emitted its
 one `DOP_UNLINK_ID_ACK`. A future process-applied ACK cutover must migrate both
-the live and exiting paths together. Fiber and Rust-host terminals remain
-retained at the incomplete holder boundary. The same pre-reserved fanout now
-names separate startup-close, Rust-host callback, and Rust-host attachment
-reason owners. Arbitrary reasons allocate those roles before the source close;
+the live and exiting paths together. Selected fiber terminals now pass one
+rootless exit source through their startup arbiter and destination-scoped trap
+resume; Rust-host terminal holders remain at their separate boundary. The same
+pre-reserved fanout now names separate startup-close, Rust-host callback, and
+Rust-host attachment reason owners. Arbitrary reasons allocate those roles
+before the source close;
 scalar reasons mint the same typed portable owners. Their exact order precedes
 sorted links and inbound monitors, while only link and distribution cohorts
 may add the sequence label. Once a live Rust-host callback defers, its startup,

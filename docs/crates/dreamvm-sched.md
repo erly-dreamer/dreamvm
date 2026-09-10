@@ -1663,8 +1663,11 @@ recipe to one parked-resident `ResumeContext`, and records exactly one
 `RootInventory`, builds through its exact `ProcessTermScope`, and publishes the
 one unpublished output through the interpreter's X0 partition. A raise imports
 one-backing `OwnedException` roles through the same heap and inventory before
-installing `ResidentException`. Recipe code receives no Process, heap, root
-slice, register, atom-table, or resident Store handle.
+installing `ResidentException`. The ordered-role raise terminal similarly
+imports every `OwnedTerm` role, applies one `PreparedTermBuildPlan`, and
+publishes the completed `ResidentException` in that same transaction. Recipe
+code receives no Process, heap, root slice, register, atom-table, or resident
+Store handle.
 
 The explicit code service follows that same boundary. Its selected reply and
 retained `load_binary` purge terminal both move one `TrapCompletion`; named
@@ -1719,6 +1722,16 @@ pid generation and startup gate, takes the future once, and builds the same
 task under the withdrawn resident heap before commit. A rejected commit
 reclaims the deposited token, so neither path leaves a parallel legacy
 `Term`-argument authority.
+
+Selected fiber body completion stays inside the trap terminal. If an error
+wins before readiness, the startup close claim consumes its exact
+`SelectedNativeExitSource`; refusal restores the same source to the body. Once
+readiness wins, a private `ResumeRecipe` prepares that source exactly once
+under `ResumeContext`. The parked destination imports its ordered owned roles
+and builds the exit-class reason with the complete running root inventory
+before publishing one resident exception. Preparation or destination refusal
+publishes no partial exception, and the context latch remains the terminal
+truth if retirement reports a contained destructor incident.
 
 Selected Fiber Eval keeps each argument as a destination-owned encode recipe
 until the running fiber's complete root inventory admits one bounded build.

@@ -25,9 +25,9 @@ use std::sync::mpsc::{Receiver as StdReceiver, RecvTimeoutError, Sender as StdSe
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dreamvm_fiber::{
-    Fiber, FiberBuild, FiberFuture, FiberOutcome, exit_outcome, normal_result_term,
-};
+use dreamvm_fiber::{Fiber, FiberBuild, FiberFuture};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_fiber::{FiberOutcome, exit_outcome, normal_result_term};
 
 use crate::RuntimeHostEffects;
 use crate::node::{ProcessHandle, SpawnError, VmScopeId};
@@ -40,17 +40,21 @@ use dreamvm_messaging::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_nif::OwnedDecodeCapacityRequest;
-use dreamvm_nif::{Decode, Encode, OwnedTerm, encode_owned_to_term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_nif::encode_owned_to_term;
+use dreamvm_nif::{Decode, Encode, OwnedTerm};
 #[cfg(test)]
 use dreamvm_node_substrate::HostOpSender;
 use dreamvm_node_substrate::{
     HostMonitorTarget, HostOp, ProcessEffectAck, ProcessEffectOutcome, SendDest,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_node_substrate::{SelectedHostSendSource, SelectedNativeExitSource};
-use dreamvm_process::{
-    ExitReason, PendingMessage, PendingMessageTracker, PendingWorkLimits, SpawnOpts,
+use dreamvm_node_substrate::{
+    SelectedHostSendPreparation, SelectedHostSendSource, SelectedNativeExitSource,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_process::ExitReason;
+use dreamvm_process::{PendingMessage, PendingMessageTracker, PendingWorkLimits, SpawnOpts};
 use dreamvm_resources::ResourceOwner;
 use dreamvm_rust_process::RustProcess;
 use dreamvm_sched::{
@@ -96,16 +100,22 @@ pub(crate) type ThreadBody =
 /// The body's argument is `&mut Fiber`;
 /// it waits on its mailbox with the `Fiber` receive verbs (`recv` / `recv_timeout`
 /// / `recv_refs` / `sleep`) and returns `Result<(), ExitReason>` -- the
-/// closure's return is the process-owned exit reason. Selected async and
-/// thread homes instead return a rootless native exit source.
+/// closure's return is the process-owned exit reason.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) type FiberBody =
     Box<dyn for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), ExitReason> + Send>;
+
+/// A selected fiber body returns one rootless scheduler-buildable terminal.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) type FiberBody =
+    Box<dyn for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), SelectedNativeExitSource> + Send>;
 
 // ---------------------------------------------------------------------------
 // ExitReason ergonomics: add constructors to the existing type rather than
 // forking it.
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod sealed_exit_reason {
     /// Seals [`super::ExitReasonExt`]: it is sugar over the concrete
     /// [`ExitReason`](dreamvm_process::ExitReason), never a generic extension
@@ -125,6 +135,7 @@ mod sealed_exit_reason {
 /// Sealed: implemented for `ExitReason` and nothing else.
 ///
 /// **Stability: experimental.** The constructors may change before 1.0.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub trait ExitReasonExt: sealed_exit_reason::Sealed {
     /// `{shutdown, Reason}` -- the supervisor-honoured graceful stop
     /// (`:transient` restart reads it exactly as an Elixir child's).
@@ -133,6 +144,7 @@ pub trait ExitReasonExt: sealed_exit_reason::Sealed {
     fn stop(reason: impl Encode) -> Self;
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl ExitReasonExt for ExitReason {
     fn shutdown(reason: impl Encode) -> Self {
         let inner = OffHeapTerm::detach(&dreamvm_nif::encode_owned_to_term(reason)).into_term();
@@ -150,6 +162,7 @@ impl ExitReasonExt for ExitReason {
 /// Detach an [`ExitReason`] into the public owned term shared by the init-ACK
 /// and process-exit paths. The two sentinels map to their message atoms
 /// (`normal` / `killed`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn exit_reason_to_owned(r: ExitReason) -> OwnedTerm {
     let term = match r {
         ExitReason::Normal => Term::atom(Atom::known("normal")),
@@ -286,27 +299,6 @@ impl AckLatch {
             }
         }
         Ok(())
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn fail_fiber_initialization(&self, reason: OwnedTerm) -> bool {
-        let Some(runtime) = self.runtime.get() else {
-            return false;
-        };
-        let Some(tx) = self.sender.lock().expect("ack latch poisoned").take() else {
-            return false;
-        };
-        let cleanup = runtime.fail_fiber_initialization_claim(reason.clone());
-        let selected = cleanup.is_some();
-        match tx {
-            InitAckSender::Blocking(tx) => {
-                let _ = tx.send(InitAck::Failed { cleanup });
-            }
-            InitAckSender::Async(tx) => {
-                let _ = tx.send(InitAck::Failed { cleanup });
-            }
-        }
-        selected
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -3548,9 +3540,35 @@ impl ProcessSpec<crate::home::Fiber> {
     /// monitor, demonitor, node monitoring, reply, and one-shot timer
     /// operations. Eval returns `dreamvm_fiber::EvalError::Unavailable` when
     /// the runtime was built without a BEAM engine.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn fiber<F>(body: F) -> Self
     where
         F: for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), ExitReason> + Send + 'static,
+    {
+        Self {
+            registration: None,
+            home: crate::home::Fiber {
+                body: Box::new(body),
+                stack_bytes: None,
+            },
+            link_to_parent: None,
+            trap_exit: false,
+            init_timeout: None,
+            pending_work_limits: PendingWorkLimits::new(),
+        }
+    }
+
+    /// Create a selected process whose VM-owned fiber returns one rootless
+    /// native exit source.
+    ///
+    /// The source remains outside resident words while the startup arbiter
+    /// selects initialization failure or ordinary completion. On ordinary
+    /// completion the scheduler prepares it once under the exact parked
+    /// process and builds the exit exception with the complete root inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn fiber<F>(body: F) -> Self
+    where
+        F: for<'y> FnOnce(&mut Fiber<'y>) -> Result<(), SelectedNativeExitSource> + Send + 'static,
     {
         Self {
             registration: None,
@@ -4016,22 +4034,110 @@ fn finalize_thread(
 // The fiber tier: a VM-owned coroutine stack represented by a pid
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn contain_selected_fiber_terminal_incident(incident: dreamvm_messaging::SelectedNodeReplyPanic) {
+    if let Err(replacement) = std::panic::catch_unwind(AssertUnwindSafe(|| drop(incident))) {
+        std::mem::forget(replacement);
+    }
+}
+
+/// Destination-scoped continuation for one selected fiber exit.
+///
+/// Body completion constructs this local recipe before
+/// [`AckLatch::wait_startup_ready_fiber`]. The coroutine returns it to the
+/// scheduler only after `Ready` wins the startup arbiter. If `Closing` wins,
+/// the scheduler's contained pending-future retirement drops the recipe and
+/// its exact source instead. Preparation therefore happens once, only after
+/// return, while the scheduler holds the exact parked process and its complete
+/// root inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedFiberExitResumeRecipe {
+    source: SelectedHostSendSource,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_error::ResumeRecipe for SelectedFiberExitResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        let Self { mut source } = *self;
+        match source.prepare() {
+            SelectedHostSendPreparation::Ready {
+                owned,
+                plan,
+                retirement_incident,
+            } => {
+                let mut incident = retirement_incident;
+                if let Some(payload) = source.retire_with_incident() {
+                    contain_selected_fiber_terminal_incident(payload);
+                    incident = true;
+                }
+                let settled =
+                    context.raise_owned_terms_build(dreamvm_error::Class::Exit, owned, plan);
+                match settled {
+                    Ok(disposition) if !incident => Ok(disposition),
+                    Ok(_) => Err(dreamvm_error::ResumeFailure::new(
+                        dreamvm_error::ResumeFailureKind::Panicked,
+                        true,
+                    )),
+                    Err(failure) => Err(dreamvm_error::ResumeFailure::new(
+                        failure.kind(),
+                        incident || failure.retirement_incident(),
+                    )),
+                }
+            }
+            SelectedHostSendPreparation::Retry => {
+                let incident = source.retire_with_incident().is_some_and(|payload| {
+                    contain_selected_fiber_terminal_incident(payload);
+                    true
+                });
+                Err(dreamvm_error::ResumeFailure::new(
+                    dreamvm_error::ResumeFailureKind::Build,
+                    incident,
+                ))
+            }
+            SelectedHostSendPreparation::Fatal { incident } => {
+                let mut retirement_incident = incident.is_some();
+                if let Some(payload) = incident {
+                    contain_selected_fiber_terminal_incident(payload);
+                }
+                if let Some(payload) = source.retire_with_incident() {
+                    contain_selected_fiber_terminal_incident(payload);
+                    retirement_incident = true;
+                }
+                Err(dreamvm_error::ResumeFailure::new(
+                    dreamvm_error::ResumeFailureKind::Build,
+                    retirement_incident,
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_fiber_exit_completion(
+    source: SelectedNativeExitSource,
+) -> dreamvm_error::TrapCompletion {
+    dreamvm_error::TrapCompletion::Resume(Box::new(SelectedFiberExitResumeRecipe {
+        source: source.into_host_send_source(),
+    }))
+}
+
 /// Build the [`ChildPlan`] for a fiber (`sync`) spawn.
 ///
-/// The `FiberFuture` is built on the caller thread (wrapping the body's
-/// `Result<(), ExitReason>` into a [`FiberOutcome`] and firing the [`AckLatch`]
-/// at the right moments), then moved into the `Send` factory. It is first polled
-/// and dropped on the scheduler thread, where the pinned-future and
-/// `unsafe impl Send` invariants hold. The init handshake mirrors the async
-/// tier exactly:
+/// The `FiberFuture` is built on the caller thread (wrapping the body's result
+/// into the configured fiber terminal and firing the [`AckLatch`] at the right
+/// moments), then moved into the `Send` factory. It is first polled and dropped
+/// on the scheduler thread, where the pinned-future and `unsafe impl Send`
+/// invariants hold. The init handshake mirrors the async tier exactly:
 ///
 /// - the first receive verb fires `InitAck::Ready` (the body reached its
 ///   receive loop -- `on_init_ack`);
 /// - a loop-less body's completion fires `Ready` (the wrapper's `Ok` arm);
 /// - a pre-ack `Err` fires `InitFailed` (the wrapper's `Err` arm; idempotent,
 ///   so a post-ack `Err` is a no-op and reaches links/monitors via the exit);
-/// - a pre-ack caught panic fires `InitFailed` (`on_pre_ack_fault`, from
-///   `FiberFuture::poll`'s catch_unwind).
+/// - a pre-ack caught panic fires `InitFailed` before its terminal can resume.
 ///
 /// Fails only if the coroutine stack allocation fails.
 pub(crate) fn sync_spawn_factory(
@@ -4072,6 +4178,7 @@ pub(crate) fn sync_spawn_factory(
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn prepare_fiber(
     body: FiberBody,
     registration: Option<&Atom>,
@@ -4141,6 +4248,71 @@ pub(crate) fn prepare_fiber(
         // coroutine; it does not publish a competing ordinary resident exit.
         let _ = done_latch.wait_startup_ready_fiber(fib);
         outcome
+    })
+    .map_err(|source| SpawnError::FiberStackAllocation { source })?;
+    Ok(fiber)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn prepare_fiber(
+    body: FiberBody,
+    registration: Option<&Atom>,
+    stack_bytes: usize,
+    latch: AckLatch,
+) -> Result<FiberFuture, SpawnError> {
+    if stack_bytes > isize::MAX as usize {
+        return Err(SpawnError::FiberStackAllocation {
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "fiber stack size exceeds the platform address range",
+            ),
+        });
+    }
+    let service = registration.map_or_else(
+        || "fiber process".to_owned(),
+        |name| name.as_str().to_owned(),
+    );
+    let ack_hook = latch.clone();
+    let done_latch = latch;
+    let build = FiberBuild {
+        label: service,
+        stack_bytes,
+        on_init_ack: Some(Box::new(move || {
+            let _ = ack_hook.fire(InitAck::Ready);
+        })),
+        // User body panics are caught below so their exact startup source can
+        // pass through the same arbiter as an explicit `Err`.
+        on_pre_ack_fault: None,
+    };
+    let fiber = FiberFuture::from_body(build, move |fib: &mut Fiber| {
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| body(fib)));
+        let completion = match outcome {
+            Ok(Ok(())) => {
+                let _ = done_latch.fire(InitAck::Ready);
+                dreamvm_fiber::selected_normal_completion()
+            }
+            Ok(Err(source)) => match done_latch.fail_initialization(source) {
+                Ok(()) => dreamvm_fiber::selected_normal_completion(),
+                Err(source) => selected_fiber_exit_completion(source),
+            },
+            Err(payload) => {
+                let message =
+                    dreamvm_resources::truncate_panic_message(&payload_string(payload)).to_owned();
+                tracing::error!(
+                    payload = %message,
+                    "native fiber panicked; exiting {{rust_panic, Msg}}"
+                );
+                let source = SelectedNativeExitSource::rust_panic(&message);
+                match done_latch.fail_initialization(source) {
+                    Ok(()) => dreamvm_fiber::selected_normal_completion(),
+                    Err(source) => selected_fiber_exit_completion(source),
+                }
+            }
+        };
+        // A false return happens only on the one destructor resume after exact
+        // owner cleanup selected Closing. Its placeholder is never published.
+        let _ = done_latch.wait_startup_ready_fiber(fib);
+        completion
     })
     .map_err(|source| SpawnError::FiberStackAllocation { source })?;
     Ok(fiber)

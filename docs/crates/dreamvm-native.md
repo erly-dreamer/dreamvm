@@ -211,9 +211,10 @@ distribution for remote pids in a named BEAM runtime. Native-only builds return
 `ProcessEffectError::RemoteUnsupported` for a remote target. Fatal self-exit is
 terminal for the process body and preserves the BEAM reason; a trapping
 self-exit other than `kill` returns and arrives as `Delivery::Exit`.
-With `term-heap-kernel-migration`, async and thread payloads cross an
-off-scheduler boundary and therefore require `Encode + Send + 'static`; fibers
-encode while they remain on the scheduler. The default runtime continues to
+With `term-heap-kernel-migration`, async, thread, and fiber process bodies
+return `SelectedNativeExitSource` on failure. Typed payloads retained by that
+source require `Encode + Send + 'static`; the scheduler constructs the reason
+only under the exact process destination. The default runtime continues to
 accept any `Encode` payload and encodes it before enqueue. Selected send and
 reply methods acknowledge enqueue only. Their scheduler owns the accepted
 source and FIFO cutoff, and a later fatal construction or publication failure
