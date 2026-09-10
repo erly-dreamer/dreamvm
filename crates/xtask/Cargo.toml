@@ -57,6 +57,7 @@ dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 # tags, and the SDK re-export tree, then checks the result against the BIF
 # registries linked above.
 syn = { workspace = true }
+quote = { workspace = true }
 
 tempfile = { workspace = true }
 

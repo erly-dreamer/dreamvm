@@ -7313,6 +7313,7 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "flate2",
+ "quote",
  "rustix",
  "serde_json",
  "sha2",

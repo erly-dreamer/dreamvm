@@ -53,6 +53,28 @@ Layer + integrity gates (wired into `just gate`):
   must be globally unique and form an exact source-path-matched bijection.
   Review still owns the semantic judgment that each adapter is one-way and
   state-free and that its deletion gate is exact.
+- `check-slice-5b-census`: parse every production Rust module reachable in the
+  exact `term-heap-kernel-migration` composition and compare the remaining
+  owning `Term`, `OffHeapTerm`, old heap/rootset, mailbox ownership flag, and
+  legacy native-product loci with the generated
+  `docs/design/term/slice-5b-negative-census.toml`. Locus identity is a
+  repository path, qualified AST owner, named member where one exists, and a
+  deterministic AST occurrence ordinal. Other Cargo features and test cfgs
+  are off; host target predicates are exact, while debug and release-only
+  branches are both included because either is production. Source lines and normalized text are
+  not identity. This keeps formatting and comments from rewriting the census
+  while retaining equal-looking sibling fields and calls as distinct rows.
+  `--write` deliberately regenerates the manifest for review.
+
+  The separate `slice-5b-census-exceptions.toml` ledger can remove only one
+  exact current locus at a time. Each row repeats the generated normalized
+  construct and gives a nonempty reason. Unknown fields, broad paths, duplicate
+  identities, missing findings, and changed constructs fail before manifest
+  comparison, so exceptions cannot silently outlive or widen past their
+  structure. This cheap source check runs in `integrity-core`; the selected
+  compilation and test matrix remains a separate, heavier gate. Passing the
+  census proves only that the committed debt manifest is current, not that the
+  production cutover is ready.
 - `check-facade-aliases`: assert `dreamvm-rustler-shim`'s hidden `__private`
   module exports every name a macro expansion reaches through it. A Rustler
   crate depends on `rustler` alone, so that module is its only route into
