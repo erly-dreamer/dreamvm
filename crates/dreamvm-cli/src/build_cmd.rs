@@ -5509,15 +5509,16 @@ mod tests {
                      \x20       dreamvm_jit_cranelift::dynamic_entry_native_completions();\n\
                      \x20   let insertions_before =\n\
                      \x20       dreamvm_jit_cranelift::jit_cache_insertions();\n\
-                     \x20   let mut dynamic_scheduler = vm.build_persistent_scheduler();\n\
+                     \x20   let mut dynamic_scheduler = vm.build_persistent_scheduler()\n\
+                     \x20       .expect(\"AOT link probe scheduler must build\");\n\
                      \x20   let dynamic_module_name = dynamic_scheduler\n\
                      \x20       .atom_table().intern(\"__MODULE__\").unwrap();\n\
                      \x20   let dynamic_function = dynamic_scheduler\n\
                      \x20       .atom_table().intern(\"__FUNCTION__\").unwrap();\n\
-                     \x20   let dynamic_module = dynamic_scheduler.module_table()\n\
-                     \x20       .get(&dynamic_module_name).unwrap().as_ref().clone();\n\
+                     \x20   let dynamic_module = dynamic_scheduler\n\
+                     \x20       .acquire_current_dispatch_module(&dynamic_module_name).unwrap();\n\
                      \x20   let mut run_variant = || {\n\
-                     \x20       let pid = dynamic_scheduler.spawn(\n\
+                     \x20       let pid = dynamic_scheduler.spawn_activated_module(\n\
                      \x20           dynamic_module.clone(),\n\
                      \x20           dreamvm_sched::EntryPoint {\n\
                      \x20               function: dynamic_function.clone(),\n\
@@ -5582,18 +5583,19 @@ mod tests {
                      \x20       dreamvm_jit_cranelift::dynamic_entry_native_completions();\n\
                      \x20   let insertions_before =\n\
                      \x20       dreamvm_jit_cranelift::jit_cache_insertions();\n\
-                     \x20   let mut dynamic_scheduler = vm.build_persistent_scheduler();\n\
+                     \x20   let mut dynamic_scheduler = vm.build_persistent_scheduler()\n\
+                     \x20       .expect(\"AOT link probe scheduler must build\");\n\
                      \x20   let dynamic_module_name = dynamic_scheduler\n\
                      \x20       .atom_table().intern(\"__MODULE__\").unwrap();\n\
                      \x20   let dynamic_function = dynamic_scheduler\n\
                      \x20       .atom_table().intern(\"__FUNCTION__\").unwrap();\n\
-                     \x20   let dynamic_module = dynamic_scheduler.module_table()\n\
-                     \x20       .get(&dynamic_module_name).unwrap().as_ref().clone();\n\
+                     \x20   let dynamic_module = dynamic_scheduler\n\
+                     \x20       .acquire_current_dispatch_module(&dynamic_module_name).unwrap();\n\
                      \x20   let metrics = dynamic_scheduler\n\
                      \x20       .vm_registries().runtime_metrics.clone();\n\
                      \x20   let mut run_variant = |args| {\n\
                      \x20       let reductions_before = metrics.reductions_total();\n\
-                     \x20       let pid = dynamic_scheduler.spawn(\n\
+                     \x20       let pid = dynamic_scheduler.spawn_activated_module(\n\
                      \x20           dynamic_module.clone(),\n\
                      \x20           dreamvm_sched::EntryPoint {\n\
                      \x20               function: dynamic_function.clone(),\n\
@@ -5755,17 +5757,18 @@ mod tests {
         };
         let current_call_source = match case.execution {
             StaticExecutionExpectation::NativeGcRootCertified => {
-                "\x20   let mut scheduler = vm.build_persistent_scheduler();\n\
+                "\x20   let mut scheduler = vm.build_persistent_scheduler()\n\
+                 \x20       .expect(\"AOT link probe scheduler must build\");\n\
                  \x20   let module_name = scheduler.atom_table()\n\
                  \x20       .intern(\"__MODULE__\").unwrap();\n\
                  \x20   let function = scheduler.atom_table()\n\
                  \x20       .intern(\"__FUNCTION__\").unwrap();\n\
-                 \x20   let module = scheduler.module_table()\n\
-                 \x20       .get(&module_name).unwrap().as_ref().clone();\n\
+                 \x20   let module = scheduler\n\
+                 \x20       .acquire_current_dispatch_module(&module_name).unwrap();\n\
                  \x20   let gc_accounting = scheduler\n\
                  \x20       .vm_registries().gc_accounting.clone();\n\
                  \x20   let gc_collections_before = gc_accounting.totals().0;\n\
-                 \x20   let pid = scheduler.spawn(\n\
+                 \x20   let pid = scheduler.spawn_activated_module(\n\
                  \x20       module,\n\
                  \x20       dreamvm_sched::EntryPoint {\n\
                  \x20           function,\n\
@@ -5798,14 +5801,15 @@ mod tests {
                  \x20   let current_reductions = scheduler_scale_aot_reductions;\n"
             }
             StaticExecutionExpectation::TypedFallbackSaveCalls => {
-                "\x20   let mut scheduler = vm.build_persistent_scheduler();\n\
+                "\x20   let mut scheduler = vm.build_persistent_scheduler()\n\
+                 \x20       .expect(\"AOT link probe scheduler must build\");\n\
                  \x20   let module_name = scheduler.atom_table()\n\
                  \x20       .intern(\"__MODULE__\").unwrap();\n\
                  \x20   let function = scheduler.atom_table()\n\
                  \x20       .intern(\"__FUNCTION__\").unwrap();\n\
-                 \x20   let module = scheduler.module_table()\n\
-                 \x20       .get(&module_name).unwrap().as_ref().clone();\n\
-                 \x20   let pid = scheduler.spawn(\n\
+                 \x20   let module = scheduler\n\
+                 \x20       .acquire_current_dispatch_module(&module_name).unwrap();\n\
+                 \x20   let pid = scheduler.spawn_activated_module(\n\
                  \x20       module,\n\
                  \x20       dreamvm_sched::EntryPoint {\n\
                  \x20           function,\n\
@@ -5896,14 +5900,15 @@ mod tests {
              \x20   function_name: &str,\n\
              \x20   args: Vec<dreamvm::Term>,\n\
              ) -> (dreamvm::Term, u64) {\n\
-             \x20   let mut scheduler = vm.build_persistent_scheduler();\n\
+             \x20   let mut scheduler = vm.build_persistent_scheduler()\n\
+             \x20       .expect(\"AOT link probe scheduler must build\");\n\
              \x20   let module_atom = scheduler.atom_table().intern(module_name).unwrap();\n\
              \x20   let function = scheduler.atom_table().intern(function_name).unwrap();\n\
              \x20   let module = scheduler\n\
-             \x20       .module_table().get(&module_atom).unwrap().as_ref().clone();\n\
+             \x20       .acquire_current_dispatch_module(&module_atom).unwrap();\n\
              \x20   let metrics = scheduler.vm_registries().runtime_metrics.clone();\n\
              \x20   let reductions_before = metrics.reductions_total();\n\
-             \x20   let pid = scheduler.spawn(\n\
+             \x20   let pid = scheduler.spawn_activated_module(\n\
              \x20       module,\n\
              \x20       dreamvm_sched::EntryPoint { function, args },\n\
              \x20       dreamvm_sched::SpawnOpts::default(),\n\
@@ -6317,7 +6322,9 @@ mod tests {
                  dreamvm = {{ path = {} }}\n\
                  dreamvm-cli = {{ path = {}, default-features = false, features = [\"unsafe-arena\", \"unsafe-jit\"] }}\n\
                  dreamvm-interp = {{ path = {}, features = [\"unsafe-jit\"] }}\n\
+                 dreamvm-ir = {{ path = {} }}\n\
                  dreamvm-jit-cranelift = {{ path = {}, features = [\"unsafe-jit\"] }}\n\
+                 dreamvm-loader = {{ path = {} }}\n\
                  dreamvm-native-code = {{ path = {} }}\n\
                  dreamvm-sched = {{ path = {}, features = [\"unsafe-jit\"] }}\n\n\
                  [profile.release]\n\
@@ -6335,9 +6342,16 @@ mod tests {
                         .to_str()
                         .unwrap()
                 ),
+                toml_string(workspace_root.join("crates/dreamvm-ir").to_str().unwrap()),
                 toml_string(
                     workspace_root
                         .join("crates/dreamvm-jit-cranelift")
+                        .to_str()
+                        .unwrap()
+                ),
+                toml_string(
+                    workspace_root
+                        .join("crates/dreamvm-loader")
                         .to_str()
                         .unwrap()
                 ),
@@ -6368,24 +6382,28 @@ mod tests {
              \x20   vm.load_bytes(include_bytes!(concat!(\n\
              \x20       env!(\"CARGO_MANIFEST_DIR\"), \"/.dreamvm/aot-test/old.beam\",\n\
              \x20   ))).unwrap();\n\
-             \x20   let mut scheduler = vm.build_persistent_scheduler();\n\
+             \x20   let mut scheduler = vm.build_persistent_scheduler()\n\
+             \x20       .expect(\"AOT old-code probe scheduler must build\");\n\
              \x20   let module = scheduler.atom_table().intern(\"delete_reload_target\").unwrap();\n\
              \x20   let version = scheduler.atom_table().intern(\"version\").unwrap();\n\
-             \x20   let old = scheduler.module_table().get(&module).unwrap().as_ref().clone();\n\
-             \x20   let old_identity = old.metadata.source_identity;\n\
-             \x20   let old_pid = scheduler.spawn(\n\
+             \x20   let old = scheduler.acquire_current_dispatch_module(&module).unwrap();\n\
+             \x20   let old_identity = old.module().metadata.source_identity;\n\
+             \x20   let old_pid = scheduler.spawn_activated_module(\n\
              \x20       old,\n\
              \x20       dreamvm_sched::EntryPoint { function: version.clone(), args: vec![] },\n\
              \x20       dreamvm_sched::SpawnOpts::default(),\n\
              \x20   );\n\
-             \x20   vm.load_bytes(include_bytes!(concat!(\n\
+             \x20   let current_repr = dreamvm_loader::parse_beam(include_bytes!(concat!(\n\
              \x20       env!(\"CARGO_MANIFEST_DIR\"), \"/.dreamvm/aot-test/current.beam\",\n\
              \x20   ))).unwrap();\n\
-             \x20   let current_scheduler = vm.build_persistent_scheduler();\n\
-             \x20   let current = current_scheduler\n\
-             \x20       .module_table().get(&module).unwrap().as_ref().clone();\n\
-             \x20   assert_ne!(old_identity, current.metadata.source_identity);\n\
-             \x20   scheduler.register_module(std::sync::Arc::new(current.clone()));\n\
+             \x20   let current_source = dreamvm_ir::lower(\n\
+             \x20       &current_repr,\n\
+             \x20       &dreamvm::build_bif_table(),\n\
+             \x20   ).unwrap();\n\
+             \x20   assert_ne!(old_identity, current_source.metadata.source_identity);\n\
+             \x20   let current = scheduler\n\
+             \x20       .activate_portable_module(std::sync::Arc::new(current_source))\n\
+             \x20       .expect(\"current source generation activates in old-code probe scheduler\");\n\
              \x20   let attempts_before =\n\
              \x20       dreamvm_jit_cranelift::static_entry_native_attempts();\n\
              \x20   let completions_before =\n\
@@ -6396,7 +6414,7 @@ mod tests {
              \x20       \"old generation entered retained text\");\n\
              \x20   assert_eq!(dreamvm_jit_cranelift::static_entry_native_completions(), completions_before,\n\
              \x20       \"old generation completed retained text\");\n\
-             \x20   let current_pid = scheduler.spawn(\n\
+             \x20   let current_pid = scheduler.spawn_activated_module(\n\
              \x20       current,\n\
              \x20       dreamvm_sched::EntryPoint { function: version, args: vec![] },\n\
              \x20       dreamvm_sched::SpawnOpts::default(),\n\

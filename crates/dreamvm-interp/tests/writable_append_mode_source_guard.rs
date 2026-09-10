@@ -28,21 +28,45 @@ fn append_private_bit_reaches_the_single_term_mode_selector() {
         "one leading append selector owns the opcode mode"
     );
     assert!(
-        create.contains("*private,\n                first.seg() as usize,"),
-        "the IR private bit and baked segment must survive accumulator extraction"
+        create.contains("value,\n            unit,\n            private,"),
+        "the leading append must destructure the typed IR private bit"
     );
     assert_eq!(
-        create
-            .matches("let append_mode = if append_private")
-            .count(),
+        create.matches("let mode = if *private").count(),
         1,
         "one mode selector translates the typed IR bit"
     );
+
+    let default_stage = create
+        .split("#[cfg(not(feature = \"test-observability\"))]")
+        .nth(1)
+        .and_then(|suffix| suffix.split("let staged = match result").next())
+        .expect("one default writable-append staging branch");
+    assert_eq!(
+        default_stage
+            .matches("source.stage_writable_bitstring(sizing.bits as u64, mode)")
+            .count(),
+        1,
+        "the default path stages one transactional writable append in the selected mode"
+    );
     assert!(
         create.contains("WritableAppendMode::Private")
-            && create.contains("WritableAppendMode::Checked")
-            && create.contains("append_writable_bitstring(&tail, tail_bits, append_mode)"),
-        "both opcode modes must reach the sole Term append seam"
+            && create.contains("WritableAppendMode::Checked"),
+        "both typed opcode modes must reach writable-append staging"
+    );
+
+    let staged_charge = create
+        .find("charge_copy_reductions(process, staged.copied_bits());")
+        .expect("the irreversible staged copy is charged");
+    let later_puts = create
+        .find("for segment in rest")
+        .expect("later construction segments remain explicit");
+    let finish = create
+        .find("staged.finish(&tail, tail_bits).term")
+        .expect("the staged append has one finish boundary");
+    assert!(
+        staged_charge < later_puts && later_puts < finish,
+        "the staged copy charge must precede later puts and final publication"
     );
 
     assert_eq!(
