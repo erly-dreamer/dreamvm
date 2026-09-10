@@ -399,7 +399,9 @@ fn selected_call_ext_process_bifs_reach_the_direct_resident_terminal() {
         .split_once("if let Some(idx) = process_bif_idx {")
         .expect("resolved process BIF branch remains present")
         .1
-        .split_once("} else if module_name == \"lists\"")
+        .split_once(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n            if module_name == \"lists\"",
+        )
         .expect("process BIF branch remains bounded before lists higher-order dispatch")
         .0;
     let default_tail = format!("{DEFAULT_ONLY}\n                {{");

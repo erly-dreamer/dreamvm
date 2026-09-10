@@ -11,6 +11,8 @@ fn selected_yielding_entries_are_live_in_the_runtime_table() {
         ("erlang", "crc32", 1),
         ("erlang", "crc32", 2),
         ("erlang", "length", 1),
+        ("erlang", "max", 2),
+        ("erlang", "min", 2),
         ("erlang", "binary_to_list", 1),
     ] {
         assert!(
@@ -33,7 +35,11 @@ fn selected_entries_admit_the_existing_yielding_state_machines() {
         "pub fn bif_crc32_1_selected<'call>(",
         "pub fn bif_crc32_2_selected<'call>(",
         "pub fn bif_length_selected<'call>(",
+        "pub fn bif_max_selected<'call>(",
+        "pub fn bif_min_selected<'call>(",
         "pub fn bif_binary_to_list_selected<'call>(",
+        "crate::cmp::start_maximum()",
+        "crate::cmp::start_minimum()",
         ") -> dreamvm_bif_traits::NativeOutcome<'call> {",
         "dreamvm_bif_traits::NativeOutcome::YieldingBifStart(",
     ] {
@@ -65,6 +71,8 @@ fn selected_entries_admit_the_existing_yielding_state_machines() {
         "bif_crc32_1_selected",
         "bif_crc32_2_selected",
         "bif_length_selected",
+        "bif_max_selected",
+        "bif_min_selected",
         "bif_binary_to_list_selected",
     ] {
         let source = if selected.starts_with("bif_binary_") && !selected.contains("to_list") {
@@ -95,7 +103,7 @@ fn selected_yielding_registration_census_is_exact() {
     let checksum = include_str!("../src/checksum.rs");
     let stdlib = include_str!("../src/stdlib.rs");
 
-    for (source, selected_entries, starts) in [(binary, 3, 3), (checksum, 2, 2), (stdlib, 2, 2)] {
+    for (source, selected_entries, starts) in [(binary, 3, 3), (checksum, 2, 2), (stdlib, 4, 4)] {
         assert_eq!(
             source.matches("NativeCall<'call>").count(),
             selected_entries
@@ -115,6 +123,8 @@ fn selected_yielding_registration_census_is_exact() {
         (checksum, "pub fn bif_crc32_1("),
         (checksum, "pub fn bif_crc32_2("),
         (stdlib, "pub fn bif_length("),
+        (stdlib, "pub fn bif_max("),
+        (stdlib, "pub fn bif_min("),
         (stdlib, "pub fn bif_binary_to_list("),
     ] {
         let prefix = source
@@ -261,7 +271,19 @@ fn selected_continuations_pin_root_census_and_otp_reduction_boundaries() {
     assert!(stdlib.contains("visited < LENGTH_CELLS_PER_SLICE"));
     assert!(stdlib.contains("remaining.min(BINARY_TO_LIST_BYTES_PER_SLICE)"));
 
-    assert!(interp.contains("continuation.visit_roots_mut(|slot|"));
+    for required in [
+        "continuation.visit_roots_mut(",
+        "self.roots.visit_roots_mut(&mut visit);",
+        "for snapshot in &mut self.map_snapshots.slots",
+        "for root in &mut snapshot.semantic_roots",
+        "for root in &mut self.semantic_pair.semantic_roots",
+        "session.visit_roots_mut(visit);",
+    ] {
+        assert!(
+            interp.contains(required),
+            "selected yielding root visitation lost: {required}"
+        );
+    }
     assert!(interp.contains("map_or(0, ResidentYieldingBif::root_count)"));
     assert!(interp.contains("next_yielding_bif_generation"));
     assert!(interp.contains("YieldingResumeFailure::GenerationExhausted"));

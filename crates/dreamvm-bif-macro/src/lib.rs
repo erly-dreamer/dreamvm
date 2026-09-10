@@ -662,10 +662,10 @@ mod selected_generation_tests {
         assert_eq!(
             actual,
             Census {
-                total: 619,
+                total: 646,
                 legacy_stateless: 477,
-                selected_stateless: 0,
-                process: 132,
+                selected_stateless: 20,
+                process: 139,
                 env: 10,
                 dirty: 3,
             }

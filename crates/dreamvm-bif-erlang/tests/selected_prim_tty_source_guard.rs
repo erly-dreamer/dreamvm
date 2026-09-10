@@ -48,7 +48,18 @@ fn selected_exit_reason_records_the_lexical_argument_prerequisite() {
             .join("dreamvm-bif-erlang.md"),
     )
     .expect("read erlang scope");
-    assert!(docs.contains("selected process-pole exit path remains pending"));
-    assert!(docs.contains("requires `OwnedTerm`"));
-    assert!(docs.contains("opaque `ResidentSignalRoot`"));
+    for required in [
+        "selected process-pole exit path remains pending at its argument boundary",
+        "not admitted by the selected process table",
+        "future lexical row must",
+        "retain the exact `exit/2` reason",
+        "detach it under the caller's complete roots",
+        "before installing an opaque `ResidentSignalRoot`",
+        "`Term`, `OffHeapTerm`, or an inactive owned-signal precursor",
+    ] {
+        assert!(
+            docs.contains(required),
+            "selected exit prerequisite lost its lexical ownership clause: {required}"
+        );
+    }
 }
