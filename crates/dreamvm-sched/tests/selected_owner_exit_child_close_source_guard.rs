@@ -198,3 +198,29 @@ fn runtime_close_request_carries_the_exact_selected_reason_once() {
         );
     }
 }
+
+#[test]
+fn preclosed_claims_cannot_consume_a_reasonless_close_ticket() {
+    let spawn = include_str!("../src/spawn_child.rs");
+    let owner = rust_item(spawn, "pub(crate) fn claim_close_for_owner(");
+    let ready = rust_item(spawn, "fn prepare_ready(");
+    let ready_preclosed = ready
+        .split_once("let Err(error) = operation()")
+        .expect("ready preparation keeps its preclosed branch first")
+        .0;
+
+    for (name, function) in [("owner", owner), ("ready", ready_preclosed)] {
+        let present = function
+            .find("selected.reason.is_some()")
+            .unwrap_or_else(|| panic!("{name} checks the exact reason first"));
+        let claim = function[present..]
+            .find("selected.ticket.claim()")
+            .map(|offset| present + offset)
+            .unwrap_or_else(|| panic!("{name} then claims the exact ticket"));
+        let take = function[claim..]
+            .find(".reason\n")
+            .map(|offset| claim + offset)
+            .unwrap_or_else(|| panic!("{name} finally takes the exact reason"));
+        assert!(present < claim && claim < take, "{name} claim ordering");
+    }
+}

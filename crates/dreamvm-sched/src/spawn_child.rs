@@ -3575,8 +3575,16 @@ impl ResidentRuntimeSlot {
             }
         }
         let (reason, ticket) = match &mut slot.terminal {
-            StartupTerminalState::Closing(selected) if selected.ticket.claim() => {
-                (selected.reason.take()?, Arc::clone(&selected.ticket))
+            StartupTerminalState::Closing(selected)
+                if selected.reason.is_some() && selected.ticket.claim() =>
+            {
+                (
+                    selected
+                        .reason
+                        .take()
+                        .expect("a claimed owner close retains its exact reason"),
+                    Arc::clone(&selected.ticket),
+                )
             }
             StartupTerminalState::Armed
             | StartupTerminalState::Ready
@@ -3617,9 +3625,16 @@ impl ResidentRuntimeSlot {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !slot.is_armed() || slot.cleanup.is_none() {
             let owner_close = match &mut slot.terminal {
-                StartupTerminalState::Closing(selected) if selected.ticket.claim() => {
-                    selected.reason.take().map(|reason| OwnerChildClose {
-                        reason: Some(reason),
+                StartupTerminalState::Closing(selected)
+                    if selected.reason.is_some() && selected.ticket.claim() =>
+                {
+                    Some(OwnerChildClose {
+                        reason: Some(
+                            selected
+                                .reason
+                                .take()
+                                .expect("a claimed ready close retains its exact reason"),
+                        ),
                         ticket: Arc::clone(&selected.ticket),
                     })
                 }

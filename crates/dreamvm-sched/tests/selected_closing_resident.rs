@@ -83,6 +83,40 @@ fn pending_child(
     )
 }
 
+fn pending_counted_child(
+    scheduler: &mut Scheduler,
+    drops: Arc<AtomicUsize>,
+) -> (
+    dreamvm_sched::ChildReceipt,
+    dreamvm_sched::ResidentRuntimeReceiver,
+) {
+    let (runtime_tx, runtime_rx) = mpsc::channel();
+    let plan = ChildPlan::new(
+        SpawnOpts::default(),
+        Box::new(move |admission, runtime| {
+            runtime_tx
+                .send(runtime)
+                .expect("the fixture retains its runtime receiver");
+            admission.seat_rust_process(CountedProcess(drops), ChildConfig::new("closing-counted"))
+        }),
+    );
+    let (request, reply) = SpawnChildRequest::new_blocking(plan);
+    scheduler
+        .spawn_child_sender()
+        .send(request)
+        .expect("the child request enters the scheduler");
+    let _ = scheduler.run_one();
+    (
+        reply
+            .recv()
+            .expect("the scheduler returns an admission result")
+            .expect("the child is seated"),
+        runtime_rx
+            .recv()
+            .expect("the builder yields its sealed runtime receiver"),
+    )
+}
+
 fn activate_child(
     scheduler: &mut Scheduler,
     receipt: dreamvm_sched::ChildReceipt,
@@ -186,6 +220,117 @@ fn delivered_activation_claim_loss_closes_after_every_slot_owner_drops() {
     let replacement = scheduler
         .try_test_admit_resident(SpawnOpts::default())
         .expect("claim loss returns the exact +P slot");
+    scheduler.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
+}
+
+#[test]
+fn preclosed_activation_request_cannot_claim_the_queued_close_ticket() {
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _runtime_context = runtime.enter();
+    let mut scheduler = selected_scheduler();
+    let baseline = scheduler.test_resident_count();
+    scheduler.set_max_processes(
+        u32::try_from(baseline)
+            .expect("the resident count fits +P")
+            .saturating_add(1),
+    );
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (receipt, runtime_receiver) = pending_counted_child(&mut scheduler, Arc::clone(&drops));
+    let pid = receipt.pid().clone();
+    let completion = receipt.test_startup_completion_observation();
+    let mut activation = Box::pin(receipt.activate());
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        activation.as_mut().poll(&mut context),
+        Poll::Pending
+    ));
+
+    // Cancelling the activation moves Kill into a Close request behind its
+    // already queued Activate. The stale reply-closed request must not claim
+    // the now reasonless slot terminal before that exact Close consumes the
+    // ticket.
+    drop(activation);
+    let _ = scheduler.run_one();
+    drive_exact_close(&mut scheduler, &completion);
+
+    assert_eq!(
+        completion
+            .selected_reason_atom()
+            .expect("the queued close retains its selected reason")
+            .as_str(),
+        "killed"
+    );
+    assert!(!scheduler.test_contains_resident(&pid));
+    assert_eq!(scheduler.test_resident_count(), baseline);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    drop(runtime_receiver);
+    for _ in 0..4 {
+        let _ = scheduler.run_one();
+    }
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    let replacement = scheduler
+        .try_test_admit_resident(SpawnOpts::default())
+        .expect("the exact queued close returns its sole +P slot");
+    scheduler.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
+}
+
+#[test]
+fn preclosed_ready_request_cannot_claim_the_queued_native_close_ticket() {
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _runtime_context = runtime.enter();
+    let mut scheduler = selected_scheduler();
+    let baseline = scheduler.test_resident_count();
+    scheduler.set_max_processes(
+        u32::try_from(baseline)
+            .expect("the resident count fits +P")
+            .saturating_add(1),
+    );
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (receipt, mut runtime_receiver) = pending_counted_child(&mut scheduler, Arc::clone(&drops));
+    let pid = receipt.pid().clone();
+    let completion = receipt.test_startup_completion_observation();
+    let active = activate_child(&mut scheduler, receipt);
+    let runtime_owner = runtime_receiver
+        .take_if_active()
+        .expect("activation releases the exact sealed runtime");
+    let mut ready = Box::pin(active.finish_ready());
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(ready.as_mut().poll(&mut context), Poll::Pending));
+    let close = runtime_owner
+        .fail_initialization_claim(dreamvm_node_substrate::SelectedNativeExitSource::kill())
+        .expect("the preclosed child accepts one exact native source");
+
+    // FinishReady is ahead of Close in the child FIFO. It must report the
+    // already selected terminal without claiming the ticket whose exact
+    // source now lives only in the following Close request.
+    let _ = scheduler.run_one();
+    assert!(matches!(
+        ready.as_mut().poll(&mut context),
+        Poll::Ready(Err(dreamvm_sched::ChildReadyError::StartupTerminated))
+    ));
+    drive_exact_close(&mut scheduler, &completion);
+    let reason = close
+        .wait_reason_blocking()
+        .expect("the queued native close publishes its exact reason");
+    assert_eq!(
+        reason
+            .as_portable_atom()
+            .expect("kill materializes as one portable atom")
+            .as_str(),
+        "killed"
+    );
+    drop(runtime_owner);
+    drop(runtime_receiver);
+    assert!(!scheduler.test_contains_resident(&pid));
+    assert_eq!(scheduler.test_resident_count(), baseline);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    for _ in 0..4 {
+        let _ = scheduler.run_one();
+    }
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    let replacement = scheduler
+        .try_test_admit_resident(SpawnOpts::default())
+        .expect("the exact queued source close returns its sole +P slot");
     scheduler.terminate_process(&replacement, dreamvm_process::ExitReason::Kill);
 }
 
