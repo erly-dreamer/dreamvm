@@ -1,0 +1,152 @@
+//! Exact closing-resident ownership across an activated pre-ready failure.
+
+#![cfg(all(
+    feature = "beam",
+    feature = "term-heap-kernel-migration",
+    feature = "test-observability"
+))]
+
+use std::sync::mpsc;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_bif_traits::{
+    BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall, NativeOutcome,
+};
+use dreamvm_error::BifVisibility;
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{ChildConfig, ChildPlan, Scheduler, SpawnChildRequest};
+
+struct IdleProcess;
+
+impl dreamvm_rust_process::RustProcess for IdleProcess {
+    fn handle_message_owned(
+        &mut self,
+        _message: dreamvm_term::OwnedTerm,
+    ) -> Vec<dreamvm_term::OwnedTerm> {
+        Vec::new()
+    }
+}
+
+fn pending_child(
+    scheduler: &mut Scheduler,
+) -> (
+    dreamvm_sched::ChildReceipt,
+    dreamvm_sched::ResidentRuntimeReceiver,
+) {
+    let (runtime_tx, runtime_rx) = mpsc::channel();
+    let plan = ChildPlan::new(
+        SpawnOpts::default(),
+        Box::new(move |admission, runtime| {
+            runtime_tx
+                .send(runtime)
+                .expect("the fixture retains its runtime receiver");
+            admission.seat_rust_process(IdleProcess, ChildConfig::new("closing-idle"))
+        }),
+    );
+    let (request, reply) = SpawnChildRequest::new_blocking(plan);
+    scheduler
+        .spawn_child_sender()
+        .send(request)
+        .expect("the child request enters the scheduler");
+    let _ = scheduler.run_one();
+    (
+        reply
+            .recv()
+            .expect("the scheduler returns an admission result")
+            .expect("the child is seated"),
+        runtime_rx
+            .recv()
+            .expect("the builder yields its sealed runtime receiver"),
+    )
+}
+
+fn activate_child(
+    scheduler: &mut Scheduler,
+    receipt: dreamvm_sched::ChildReceipt,
+) -> dreamvm_sched::ActiveChildReceipt {
+    let (result_tx, result_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        result_tx
+            .send(receipt.activate_blocking())
+            .expect("the fixture retains the activation result")
+    });
+    let active = loop {
+        match result_rx.try_recv() {
+            Ok(result) => break result.expect("activation succeeds"),
+            Err(mpsc::TryRecvError::Empty) => {
+                let _ = scheduler.run_one();
+            }
+            Err(mpsc::TryRecvError::Disconnected) => panic!("activation worker disconnected"),
+        }
+    };
+    worker.join().expect("activation worker joins");
+    active
+}
+
+#[test]
+fn activated_pre_ready_close_reaches_one_exact_terminal() {
+    let runtime = tokio::runtime::Runtime::new().expect("test runtime");
+    let _runtime_context = runtime.enter();
+    fn fixture_bif<'call>(
+        call: &mut NativeCall<'call>,
+        _args: BifArgs<'call>,
+    ) -> NativeOutcome<'call> {
+        call.raise(ExceptionSpec::Badarg)
+            .expect("the fixture-only selected terminal installs")
+    }
+
+    let mut bif_table = BifTable::new();
+    bif_table.extend_entries(dreamvm_bif_erlang::CANONICAL_BIFS.iter().map(
+        |&(module, function, arity)| BifRegistration {
+            module,
+            function,
+            arity,
+            cost_model: BifCostModel::Constant(1),
+            func: fixture_bif,
+            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+            capability: None,
+            visibility: BifVisibility::Public,
+            native_impl: env!("CARGO_PKG_NAME"),
+            origin: module_path!(),
+        },
+    ));
+    let mut scheduler = Scheduler::new(AtomTable::default(), bif_table);
+    let (receipt, mut runtime) = pending_child(&mut scheduler);
+    let pid = receipt.pid().clone();
+    let completion = receipt.test_startup_completion_observation();
+    let active = activate_child(&mut scheduler, receipt);
+    let runtime_owner = runtime
+        .take_if_active()
+        .expect("activation releases the exact sealed runtime");
+    let close = runtime_owner
+        .fail_initialization_claim(dreamvm_node_substrate::SelectedNativeExitSource::kill())
+        .expect("the active pre-ready child accepts one exact close source");
+
+    let mut last = None;
+    for _ in 0..128 {
+        if completion.is_completed() {
+            break;
+        }
+        last = Some(scheduler.run_one());
+    }
+
+    assert!(
+        completion.is_completed(),
+        "the exact close reaches its bounded scheduler terminal: {last:?}"
+    );
+    let reason = close
+        .wait_reason_blocking()
+        .expect("the scheduler publishes the exact selected reason");
+    assert_eq!(
+        reason
+            .as_portable_atom()
+            .expect("kill is materialized as a portable atom")
+            .as_str(),
+        "killed"
+    );
+    assert!(completion.is_completed());
+    assert!(!scheduler.test_contains_resident(&pid));
+    drop(active);
+    drop(runtime_owner);
+}

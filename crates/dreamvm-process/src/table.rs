@@ -4749,6 +4749,24 @@ impl SelectedOwnerExitReasonReplacementFailure {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedSelectedOwnerExit {
+    /// Whether this prepared exit retains the exact resident close authority.
+    ///
+    /// The scheduler uses this narrow predicate to keep a resident withdrawn
+    /// after the directory generation has entered `Closing`. It exposes no
+    /// directory mutation or claim-consumption surface.
+    #[doc(hidden)]
+    pub fn matches_resident_close(
+        &self,
+        directory: &Arc<PidDirectory>,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+    ) -> bool {
+        self.close
+            .directory
+            .as_ref()
+            .is_some_and(|claim| claim.matches(directory, pid, generation))
+    }
+
     /// Replace every prepared owner before startup or host selection.
     ///
     /// A rootless scheduler watcher first prepares a portable scalar reason so

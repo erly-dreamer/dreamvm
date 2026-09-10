@@ -1172,6 +1172,23 @@ impl ResidentAddress {
     }
 }
 
+/// Move-only exact Store address prepared before one selected directory close.
+///
+/// This token is not close authority by itself. Closing-only Store operations
+/// also require the [`dreamvm_process::PreparedSelectedOwnerExit`] which owns
+/// the matching [`ResidentCloseClaim`]. Ordinary [`RunLease`] validation keeps
+/// requiring a current PID-directory route.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PreparedClosingResident {
+    address: ResidentAddress,
+}
+
+/// Prevalidated closing-lease disposition after its claim proof was checked.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PreparedClosingLeaseDisposition {
+    address: ResidentAddress,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg(feature = "beam")]
 struct DequeuePlan {
@@ -3210,6 +3227,22 @@ impl ResidentStore {
         })
     }
 
+    /// Reserve pending work for an exact deferred selected close.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_pending_deferred_selected_closing(
+        &mut self,
+        pid: &Pid,
+        kind: PendingResidentKind,
+    ) -> Result<PreparedPendingResident, ResidentSeatError> {
+        let address = self.deferred_selected_closing_address(pid)?;
+        let insert = self.pending_index_mut(kind).prepare_insert(address.slot)?;
+        Ok(PreparedPendingResident {
+            address,
+            kind,
+            insert,
+        })
+    }
+
     /// Apply a reserved pending-index insertion.
     pub(crate) fn commit_prepared_pending(&mut self, prepared: PreparedPendingResident) {
         if prepared.insert {
@@ -3528,6 +3561,33 @@ impl ResidentStore {
             .as_ref()
             .expect("an indexed owner-exit retry retains its attachment");
         Some((body.process.pid.clone(), pending.retry_not_before_ms()))
+    }
+
+    /// Whether the indexed owner-exit front already owns its directory close.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn pending_owner_exit_front_is_closing(&self) -> Result<bool, ResidentSeatError> {
+        let Some(address) = self.pending_owner_exit.order.first().copied() else {
+            return Ok(false);
+        };
+        self.prevalidate_address(address)?;
+        let body = self.resident_body(address);
+        let Some(prepared) = body
+            .pending_owner_exit
+            .as_ref()
+            .and_then(crate::process_kernel::PendingSelectedResidentTerminal::prepared_closing)
+        else {
+            return Ok(false);
+        };
+        if prepared.closing_resident().address != address
+            || !prepared.closing_owner_exit().matches_resident_close(
+                &self.directory,
+                &body.process.pid,
+                address.directory,
+            )
+        {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        Ok(true)
     }
 
     /// Earliest absolute retry deadline retained by the owner-exit index.
@@ -3970,6 +4030,103 @@ impl ResidentStore {
         Ok(self.lease_prevalidated(address))
     }
 
+    /// Lease one parked selected resident whose directory is already closing.
+    ///
+    /// Ordinary PID lookup is intentionally unavailable after the close claim.
+    /// This path therefore accepts only the pre-claim Store address joined to
+    /// the lower owner-exit's exact `ResidentCloseClaim`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn lease_selected_closing(
+        &mut self,
+        closing: &PreparedClosingResident,
+        owner_exit: &dreamvm_process::PreparedSelectedOwnerExit,
+    ) -> RunLease<'_> {
+        let address = closing.address;
+        self.require_home()
+            .expect("a selected closing resident is leased on its Store home");
+        assert!(
+            self.recovery.is_none(),
+            "a closing lease cannot bypass recovery"
+        );
+        self.prevalidate_address(address)
+            .expect("a selected closing address retains its exact Store slot");
+        let body = self.arena[address.slot.index()]
+            .body
+            .as_ref()
+            .expect("a parked selected closing resident retains its body");
+        assert!(
+            owner_exit.matches_resident_close(
+                &self.directory,
+                &body.process.pid,
+                address.directory,
+            ),
+            "a selected closing address joins its original directory claim"
+        );
+        let lease = self
+            .lease(address)
+            .expect("a prevalidated selected closing resident remains leasable");
+        lease
+            .prevalidate_closing(closing, owner_exit)
+            .expect("a leased selected closing resident retains its exact claim");
+        lease
+    }
+
+    /// Lease the exact prepared close retained by one deferred host terminal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn lease_deferred_selected_closing(
+        &mut self,
+        pid: &Pid,
+    ) -> Result<Option<RunLease<'_>>, ResidentSeatError> {
+        self.require_home()?;
+        if self.recovery.is_some() {
+            return Err(ResidentSeatError::RecoveryPending);
+        }
+        let Some(key) = ResidentKey::from_pid(&self.identity_domain, pid) else {
+            return Ok(None);
+        };
+        if !self.index.contains_key(&key) {
+            return Ok(None);
+        }
+        let address = self.deferred_selected_closing_address(pid)?;
+        self.lease(address).map(Some)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn deferred_selected_closing_address(
+        &self,
+        pid: &Pid,
+    ) -> Result<ResidentAddress, ResidentSeatError> {
+        let key = ResidentKey::from_pid(&self.identity_domain, pid)
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        let slot = self
+            .index
+            .get(&key)
+            .copied()
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        let address = self.current_address(slot)?;
+        let body = self.arena[slot.index()]
+            .body
+            .as_ref()
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if &body.process.pid != pid {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let prepared = body
+            .deferred_owner_exit
+            .as_ref()
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if prepared.closing_resident().address != address
+            || !prepared.closing_owner_exit().matches_resident_close(
+                &self.directory,
+                pid,
+                address.directory,
+            )
+        {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        Ok(address)
+    }
+
     /// Reclaim one exact unwind-restored body for an explicit disposition.
     ///
     /// Ordinary dequeue remains blocked while any recovery is pending. The
@@ -4185,6 +4342,78 @@ impl ResidentStore {
             Err(error) => return Err(ResidentSeatError::Route(error)),
         };
         if self.validate_route(pid, address.directory, route.as_ref())? != address.route
+            || !body
+                .execution
+                .attachments_match(&self.identity_domain, pid, address.directory)
+        {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prevalidate_closing_extracted(
+        &self,
+        address: ResidentAddress,
+        body: &ResidentBody,
+        closing: &PreparedClosingResident,
+        owner_exit: &dreamvm_process::PreparedSelectedOwnerExit,
+    ) -> Result<(), ResidentSeatError> {
+        if closing.address != address || self.index.get(&address.key) != Some(&address.slot) {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let slot = self
+            .arena
+            .get(address.slot.index())
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if slot.key != address.key
+            || slot.directory_generation != Some(address.directory)
+            || slot.route_epoch != address.route
+            || slot.resident_generation != address.resident
+            || slot.slot_generation != address.slot_generation
+            || slot.body.is_some()
+        {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let pid = &body.process.pid;
+        if ResidentKey::from_pid(&self.identity_domain, pid) != Some(address.key)
+            || !owner_exit.matches_resident_close(&self.directory, pid, address.directory)
+            || !body
+                .execution
+                .attachments_match(&self.identity_domain, pid, address.directory)
+        {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prevalidate_closing_claim(
+        &self,
+        address: ResidentAddress,
+        body: &ResidentBody,
+        closing: &PreparedClosingResident,
+        claim: &ResidentCloseClaim,
+    ) -> Result<(), ResidentSeatError> {
+        if closing.address != address || self.index.get(&address.key) != Some(&address.slot) {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let slot = self
+            .arena
+            .get(address.slot.index())
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if slot.key != address.key
+            || slot.directory_generation != Some(address.directory)
+            || slot.route_epoch != address.route
+            || slot.resident_generation != address.resident
+            || slot.slot_generation != address.slot_generation
+            || slot.body.is_some()
+        {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let pid = &body.process.pid;
+        if ResidentKey::from_pid(&self.identity_domain, pid) != Some(address.key)
+            || !claim.matches(&self.directory, pid, address.directory)
             || !body
                 .execution
                 .attachments_match(&self.identity_domain, pid, address.directory)
@@ -4728,6 +4957,57 @@ impl<'store> RunLease<'store> {
 
     pub(crate) fn address(&self) -> ResidentAddress {
         self.address
+    }
+
+    /// Capture this exact current address before a selected close claim.
+    ///
+    /// The returned token has no closing authority until a later Store
+    /// operation joins it to the matching prepared owner-exit claim.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_closing_resident(&self) -> PreparedClosingResident {
+        self.prevalidate();
+        PreparedClosingResident {
+            address: self.address,
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prevalidate_closing(
+        &self,
+        closing: &PreparedClosingResident,
+        owner_exit: &dreamvm_process::PreparedSelectedOwnerExit,
+    ) -> Result<(), ResidentSeatError> {
+        self.store().prevalidate_closing_extracted(
+            self.address,
+            self.body(),
+            closing,
+            owner_exit,
+        )?;
+        let slot = &self.store().arena[self.address.slot.index()];
+        if slot.membership
+            != (Membership::Leased {
+                lease: self.lease_generation,
+                origin: self.origin,
+            })
+            || slot.body.is_some()
+        {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        Ok(())
+    }
+
+    /// Prevalidate parking after the directory generation entered `Closing`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_closing_disposition(
+        &self,
+        closing: &PreparedClosingResident,
+        owner_exit: &dreamvm_process::PreparedSelectedOwnerExit,
+    ) -> PreparedClosingLeaseDisposition {
+        self.prevalidate_closing(closing, owner_exit)
+            .expect("a selected closing lease retains its exact close claim");
+        PreparedClosingLeaseDisposition {
+            address: self.address,
+        }
     }
 
     pub(crate) fn process(&self) -> &Process {
@@ -5355,6 +5635,38 @@ impl<'store> RunLease<'store> {
         run: impl for<'scope> FnOnce(ActiveBeamResidentScope<'scope>, ProcessTermScope<'scope>) -> R,
     ) -> R {
         self.prevalidate();
+        self.with_resident_projection(run)
+    }
+
+    /// Project one closing resident after its exact claim join was validated.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn with_prepared_closing_resident<R>(
+        &mut self,
+        prepared: &PreparedClosingLeaseDisposition,
+        run: impl for<'scope> FnOnce(ActiveBeamResidentScope<'scope>, ProcessTermScope<'scope>) -> R,
+    ) -> R {
+        assert_eq!(
+            prepared.address, self.address,
+            "a prepared closing projection retains its exact resident"
+        );
+        let slot = &self.store().arena[self.address.slot.index()];
+        assert_eq!(
+            slot.membership,
+            Membership::Leased {
+                lease: self.lease_generation,
+                origin: self.origin,
+            },
+            "a prepared closing projection retains its withdrawn body"
+        );
+        assert!(slot.body.is_none());
+        self.with_resident_projection(run)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn with_resident_projection<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(ActiveBeamResidentScope<'scope>, ProcessTermScope<'scope>) -> R,
+    ) -> R {
         let execution_kind = self.body().execution.kind();
         let terminal_attachment = self.body().execution.terminal_attachment();
         let address = self.address;
@@ -6173,6 +6485,30 @@ impl<'store> RunLease<'store> {
 
     pub(crate) fn finish_parked(mut self) {
         self.prevalidate();
+        self.finish_parked_unchecked();
+    }
+
+    /// Restore one claim-validated closing resident to parked membership.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn finish_parked_closing(mut self, prepared: PreparedClosingLeaseDisposition) {
+        assert_eq!(
+            prepared.address, self.address,
+            "a prepared closing disposition retains its exact resident"
+        );
+        let slot = &self.store().arena[self.address.slot.index()];
+        assert_eq!(
+            slot.membership,
+            Membership::Leased {
+                lease: self.lease_generation,
+                origin: self.origin,
+            },
+            "a prepared closing disposition retains its withdrawn body"
+        );
+        assert!(slot.body.is_none());
+        self.finish_parked_unchecked();
+    }
+
+    fn finish_parked_unchecked(&mut self) {
         let body = self.body.take().expect("an armed lease owns its body");
         let address = self.address;
         let slot = &mut self.store_mut().arena[address.slot.index()];
@@ -6249,6 +6585,28 @@ impl<'store> RunLease<'store> {
             directory_claim: Some(directory_claim),
             _thread_bound: PhantomData,
         }
+    }
+
+    /// Consume one exact selected closing address with its original claim.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn begin_close_with_selected_claim(
+        mut self,
+        closing: PreparedClosingResident,
+        directory_claim: ResidentCloseClaim,
+    ) -> CloseTransaction<'store> {
+        self.store()
+            .prevalidate_closing_claim(self.address, self.body(), &closing, &directory_claim)
+            .expect("a selected close consumes its exact resident claim");
+        let slot = &self.store().arena[self.address.slot.index()];
+        assert_eq!(
+            slot.membership,
+            Membership::Leased {
+                lease: self.lease_generation,
+                origin: self.origin,
+            },
+            "a selected close retains its withdrawn resident"
+        );
+        self.begin_close_with_claim(directory_claim)
     }
 
     pub(crate) fn prevalidate_close(&self) -> Result<(), ResidentSeatError> {
