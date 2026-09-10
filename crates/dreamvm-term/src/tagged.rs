@@ -2683,7 +2683,7 @@ mod tests {
     fn deeply_mixed_boxed_term_from(mut term: Term, depth: usize) -> Term {
         let field = test_atom("value");
         for level in 0..depth {
-            term = match level % 5 {
+            term = match level % 4 {
                 0 => Term::tuple(vec![term]),
                 1 => Term::map_from_pairs(vec![(Term::int(0), term)]),
                 2 => wrapping_fun(term),
@@ -2693,11 +2693,15 @@ mod tests {
                     is_exported: false,
                     fields: vec![(field.clone(), term)],
                 }),
-                4 => Term::hamt_map(std::iter::once((Term::int(0), term)).collect()),
                 _ => unreachable!(),
             };
         }
-        term
+        // Keep one real HAMT parent in the destruction graph without making
+        // this Drop test perform an off-heap HAMT detach every fifth level
+        // under the arena feature. The single detach remains a linear walk of
+        // the complete deep value and the final drop still enters that value
+        // through immutable HAMT storage.
+        Term::hamt_map(std::iter::once((Term::int(0), term)).collect())
     }
 
     fn deeply_mixed_boxed_term(depth: usize) -> Term {
@@ -3108,7 +3112,15 @@ mod tests {
     #[test]
     fn drops_deeply_mixed_boxed_payloads_on_a_small_stack() {
         run_on_small_stack("deep-mixed-boxed-drop", || {
-            drop(deeply_mixed_boxed_term(DEEP_DROP_DEPTH));
+            let drops = Arc::new(AtomicUsize::new(0));
+            let term = deeply_mixed_boxed_term_from(counted_resource(&drops), DEEP_DROP_DEPTH);
+
+            DROP_FRONTIER_MAX.with(|peak| peak.set(Some(0)));
+            drop(term);
+            let peak = DROP_FRONTIER_MAX.with(|peak| peak.replace(None).unwrap());
+
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert!(peak <= 2, "unary mixed graph retained {peak} terms");
         });
     }
 
