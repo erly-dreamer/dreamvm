@@ -30,7 +30,7 @@ current_debt_loci = 4
 
 [[category]]
 name = "owning-term"
-current_debt_loci = 7964
+current_debt_loci = 7967
 
 [[debt]]
 profile = "default-live"
@@ -55478,6 +55478,30 @@ category = "owning-term"
 path = "crates/dreamvm-interp/src/lib.rs"
 owner = "dreamvm_interp::fn dispatch_runtime_bif[0]"
 ast_path = "body/owning-term[0]"
+construct = "Term"
+
+[[debt]]
+profile = "default-live"
+category = "owning-term"
+path = "crates/dreamvm-interp/src/lib.rs"
+owner = "dreamvm_interp::fn dynamic_apply_undef_exception[0]"
+ast_path = "body/owning-term[0]"
+construct = "Term"
+
+[[debt]]
+profile = "default-live"
+category = "owning-term"
+path = "crates/dreamvm-interp/src/lib.rs"
+owner = "dreamvm_interp::fn dynamic_apply_undef_exception[0]"
+ast_path = "body/owning-term[1]"
+construct = "Term"
+
+[[debt]]
+profile = "default-live"
+category = "owning-term"
+path = "crates/dreamvm-interp/src/lib.rs"
+owner = "dreamvm_interp::fn dynamic_apply_undef_exception[0]"
+ast_path = "body/owning-term[2]"
 construct = "Term"
 
 [[debt]]

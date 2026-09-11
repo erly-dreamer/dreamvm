@@ -40,6 +40,8 @@ use dreamvm_bif_traits::{BifCostModel, BifRegistration, NativeOutcome};
 use dreamvm_error::BifVisibility;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::{BifCostModel, BifRegistration, BifVisibility, NativeOutcome};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_ir::Instruction;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerRunValue};
@@ -397,10 +399,25 @@ fn fixture_bif_table() -> BifTable {
 /// load), and spawn `caller_name:run(arg)`. Returns the scheduler, the entry
 /// pid, and the lowered caller module (re-spawnable by the caller if needed).
 fn setup(dir: &Path, caller_name: &str, arg: i64) -> (Scheduler, dreamvm_term::Pid) {
+    setup_with_preloads(dir, caller_name, arg, &[], &[])
+}
+
+/// Build the normal focused scheduler after adding exact code paths and
+/// activating the requested modules before the caller snapshot is created.
+fn setup_with_preloads(
+    dir: &Path,
+    caller_name: &str,
+    arg: i64,
+    extra_code_paths: &[&Path],
+    preloads: &[(&Path, &str)],
+) -> (Scheduler, dreamvm_term::Pid) {
     // Scheduler first: the caller is lowered against the SAME atom table the
     // scheduler + the auto-load lowering closure use.
     let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
     sched.code_path_mut().add_pathz(dir.to_path_buf());
+    for path in extra_code_paths {
+        sched.code_path_mut().add_pathz((*path).to_path_buf());
+    }
 
     // Preload `otp/lists`. The selected runtime executes its higher-order
     // functions from this module, while the default runtime can dispatch the
@@ -412,6 +429,9 @@ fn setup(dir: &Path, caller_name: &str, arg: i64) -> (Scheduler, dreamvm_term::P
     sched
         .activate_portable_module(std::sync::Arc::new(lists_module))
         .expect("activate exact lists owner");
+    for (path, module) in preloads {
+        activate_disk_module(&mut sched, path, module);
+    }
 
     let caller_bytes = std::fs::read(dir.join(format!("{caller_name}.beam"))).unwrap();
     let caller_repr = dreamvm_loader::parse_beam(&caller_bytes).expect("parse caller");
@@ -777,6 +797,157 @@ fn apply_last_resolves_unloaded_callee() {
     );
     let (mut sched, entry) = setup(&dir, "d1b_applylast", 21);
     expect_int(drive(&mut sched, &entry), 42, "apply_last");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The pinned stock `error_handler` loads an absent target, verifies its
+/// export, then tail-calls `erlang:apply/3`. The caller snapshot deliberately
+/// predates target activation, so the final dynamic dispatch must resolve the
+/// CodeServer's newly current owner rather than loop or consult the snapshot.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn stock_error_handler_retry_applies_the_newly_current_target() {
+    let otp = match dreamvm_test_toolchain::OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(error) if error.is_absent() => {
+            eprintln!("SKIP: mise OTP 29.0.5 is not installed");
+            return;
+        }
+        Err(error) => panic!("the selected OTP installation is invalid: {error}"),
+    };
+    let erlc = otp.executable("erlc").expect("pinned OTP provides erlc");
+    let kernel_ebin = otp
+        .app_ebin("kernel")
+        .expect("pinned OTP provides the kernel application");
+    let dir = unique_tmpdir("stock-handler-dynamic-retry");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_callee(&erlc, &dir);
+    compile(
+        &erlc,
+        &dir,
+        "d1b_stock_handler_retry",
+        "-module(d1b_stock_handler_retry).\n-export([run/1]).\n\
+         run(X) -> error_handler:undefined_function(d1b_callee, double, [X]).\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_code_server_marker",
+        "-module(d1b_code_server_marker).\n-export([run/1]).\n\
+         run(_) -> receive after infinity -> ok end.\n",
+    );
+
+    let (mut sched, entry) = setup_with_preloads(
+        &dir,
+        "d1b_stock_handler_retry",
+        21,
+        &[kernel_ebin.as_path()],
+        &[
+            (kernel_ebin.as_path(), "error_handler"),
+            (dir.as_path(), "d1b_code_server_marker"),
+        ],
+    );
+    let handler = erly_symbols::Atom::from_utf8(b"error_handler").expect("handler atom");
+    let target = erly_symbols::Atom::from_utf8(b"d1b_callee").expect("target atom");
+    let handler_owner = sched
+        .code_server()
+        .acquire_current_for_dispatch(&handler)
+        .expect("pinned error_handler is current before the caller starts");
+    assert!(
+        handler_owner
+            .module()
+            .instructions
+            .iter()
+            .any(|instruction| {
+                let Instruction::CallExtOnly { arity: 3, dest } = instruction else {
+                    return false;
+                };
+                handler_owner
+                    .atom(dest.module)
+                    .is_some_and(|module| module.atom().as_str() == "erlang")
+                    && handler_owner
+                        .atom(dest.function)
+                        .is_some_and(|function| function.atom().as_str() == "apply")
+            }),
+        "pinned error_handler must retain its tail erlang:apply/3 retry"
+    );
+    drop(handler_owner);
+    let marker =
+        erly_symbols::Atom::from_utf8(b"d1b_code_server_marker").expect("code-server marker atom");
+    let marker_owner = sched
+        .code_server()
+        .acquire_current_for_dispatch(&marker)
+        .expect("code-server marker is current");
+    let run = sched.atom_table().intern("run").expect("marker run atom");
+    let marker_entry = direct_entry(&sched, run, 0);
+    let marker_pid = sched.spawn_activated_module(marker_owner, marker_entry, SpawnOpts::default());
+    let code_server = sched
+        .atom_table()
+        .intern("code_server")
+        .expect("code_server name atom");
+    sched
+        .register_name(code_server, marker_pid)
+        .expect("register a distinct live code_server marker");
+    assert!(
+        !sched.code_server().is_loaded(&target),
+        "target must be absent from the caller's initial snapshot"
+    );
+
+    expect_int(
+        drive(&mut sched, &entry),
+        42,
+        "stock error_handler dynamic retry",
+    );
+    assert!(
+        sched.code_server().is_loaded(&target),
+        "stock error_handler must leave the loaded target current"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A missing dynamic export may enter only the exact current target owner's
+/// exported `'$handle_undefined_function'/2`. This runs in both runtime
+/// compositions so the selected exception/materialization path cannot regress
+/// independently from the default term path.
+#[test]
+fn apply_3_loaded_missing_export_uses_current_target_handler() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("apply3-current-handler");
+    std::fs::create_dir_all(&dir).unwrap();
+    compile(
+        &erlc,
+        &dir,
+        "d1b_apply_handler_target",
+        "-module(d1b_apply_handler_target).\n\
+         -export(['$handle_undefined_function'/2]).\n\
+         '$handle_undefined_function'(missing, [X]) -> X + 10.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_apply_handler_caller",
+        "-module(d1b_apply_handler_caller).\n-export([run/1]).\n\
+         run(X) -> erlang:apply(d1b_apply_handler_target, missing, [X]).\n",
+    );
+    let target =
+        erly_symbols::Atom::from_utf8(b"d1b_apply_handler_target").expect("target module atom");
+    let (mut sched, entry) = setup(&dir, "d1b_apply_handler_caller", 61);
+    assert!(
+        !sched.code_server().is_loaded(&target),
+        "target must begin absent so the retry installs its current owner"
+    );
+    expect_int(
+        drive(&mut sched, &entry),
+        71,
+        "dynamic apply target handler",
+    );
+    assert!(
+        sched.code_server().is_loaded(&target),
+        "the target handler executes only after exact current activation"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

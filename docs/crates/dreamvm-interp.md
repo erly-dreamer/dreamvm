@@ -406,6 +406,17 @@ funnel preserves native, intercept, and process-BIF precedence before ordinary
 CodeServer current generation. The process module table is only a compatibility
 fallback when no CodeServer is present; an old snapshot cannot execute deleted
 code, suppress autoload, or provide a target-module undefined-function hook.
+The dynamic direct-MFA family follows the same authority: `Apply`, `ApplyLast`,
+and the `erlang:apply/3` external entry classify the target as an exact current
+export, an exact current owner missing the export, or an absent module. A
+current export installs that owner, a current miss may enter only that owner's
+`'$handle_undefined_function'/2`, and only absence may request autoload. The
+non-tail form pushes one caller frame. The tail form resolves and stages any
+handler before changing its physical Y/stack state, then deallocates only after
+callee or handler entry commits; retry and terminal unwind retain the original
+frame. The `erlang:apply/3` entry retains expanded target arguments through
+handler selection and restores its outer `{Module, Function, Args}` registers
+only when a genuine module-load retry will re-execute the instruction.
 This current-generation rule also covers a fully-qualified call from old
 same-module code; the local `nif_start` intercept uses its exact module object.
 A named external fun likewise resolves current code and never uses a top-frame

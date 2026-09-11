@@ -30,7 +30,7 @@ current_debt_loci = 1
 
 [[category]]
 name = "owning-term"
-current_debt_loci = 1100
+current_debt_loci = 1103
 
 [[debt]]
 profile = "legacy-native-execution"
@@ -2686,6 +2686,30 @@ category = "owning-term"
 path = "crates/dreamvm-interp/src/lib.rs"
 owner = "dreamvm_interp::fn dispatch_runtime_bif[0]"
 ast_path = "body/owning-term[0]"
+construct = "Term"
+
+[[debt]]
+profile = "legacy-native-execution"
+category = "owning-term"
+path = "crates/dreamvm-interp/src/lib.rs"
+owner = "dreamvm_interp::fn dynamic_apply_undef_exception[0]"
+ast_path = "body/owning-term[0]"
+construct = "Term"
+
+[[debt]]
+profile = "legacy-native-execution"
+category = "owning-term"
+path = "crates/dreamvm-interp/src/lib.rs"
+owner = "dreamvm_interp::fn dynamic_apply_undef_exception[0]"
+ast_path = "body/owning-term[1]"
+construct = "Term"
+
+[[debt]]
+profile = "legacy-native-execution"
+category = "owning-term"
+path = "crates/dreamvm-interp/src/lib.rs"
+owner = "dreamvm_interp::fn dynamic_apply_undef_exception[0]"
+ast_path = "body/owning-term[2]"
 construct = "Term"
 
 [[debt]]

@@ -13627,6 +13627,28 @@ fn args_list_from_slice(regs: &[Term]) -> Term {
     list
 }
 
+/// Build the exact `undef` terminal for a dynamic `M:F(Args)` dispatch.
+///
+/// `Args` is already an Erlang list at `apply/3`; retaining that term avoids
+/// reconstructing it from the temporarily expanded X registers. Tail forms
+/// have discarded the caller continuation logically, so their synthetic top
+/// frame omits the raise site even though physical deallocation is deferred
+/// until a callee or handler entry has committed.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn dynamic_apply_undef_exception(
+    module: Term,
+    function: Term,
+    args: Term,
+    is_tail: bool,
+) -> Exception {
+    let exception = Exception::undef_with_mfa_no_interner(module, function, args);
+    if is_tail {
+        exception.with_omitted_raise_site_frame()
+    } else {
+        exception
+    }
+}
+
 /// Build the `error:badarg` exception OTP raises for `Dest ! Msg` (and
 /// `erlang:send/2,3`) when `Dest` is a bare atom with no registered process or
 /// port -- with the OTP top stack frame.
@@ -44572,6 +44594,47 @@ enum DirectMfaTargetResolution {
     Absent,
 }
 
+/// Resolve one runtime-selected MFA against the VM's exact current code.
+///
+/// A live code server is authoritative even when the process's dispatch-table
+/// snapshot predates activation, replacement, or deletion. Registry-free
+/// compatibility paths retain the exact running owner for a same-module
+/// target and otherwise consult their immutable module-table snapshot.
+fn resolve_dynamic_mfa_target(
+    running_owner: &ExecutionModuleOwner,
+    module_table: Option<&Arc<HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>>,
+    code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
+    target_module: &AtomIndex,
+    target_function: &AtomIndex,
+    arity: u32,
+) -> DirectMfaTargetResolution {
+    let owner = if let Some(server) = code_server {
+        let current = server
+            .lock()
+            .expect("code server lock poisoned")
+            .acquire_current_for_dispatch(target_module.atom());
+        let Some(current) = current else {
+            return DirectMfaTargetResolution::Absent;
+        };
+        ExecutionModuleOwner::activated(current)
+    } else if running_owner.module().module_name() == target_module.atom() {
+        running_owner.shared_execution_handle()
+    } else {
+        let Some(module) = module_table.and_then(|table| table.get(target_module)) else {
+            return DirectMfaTargetResolution::Absent;
+        };
+        ExecutionModuleOwner::activated(Arc::clone(module))
+    };
+
+    match owner
+        .module()
+        .resolve_exported_function(target_function.atom(), arity)
+    {
+        Some(entry_ip) => DirectMfaTargetResolution::CurrentExport { owner, entry_ip },
+        None => DirectMfaTargetResolution::CurrentMissingExport { owner },
+    }
+}
+
 fn resolve_direct_mfa_target(
     caller_module: &ActiveExecutionModule,
     caller_ip: usize,
@@ -60265,57 +60328,77 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             MfaDispatchOutcome::FallThrough => {}
         }
 
-        let code_server = self
-            .proc_ctx
-            .as_ref()
-            .and_then(|context| context.code_server.as_deref());
-        let Some(target_owner) = acquire_external_fun_generation(&module, code_server) else {
-            let autoload_possible =
-                self.proc_ctx.is_some() && !self.process.autoload_already_failed(&module);
-            return self.signal_autoload(
-                label,
-                module,
-                function,
-                arity,
-                autoload_possible,
-                site.is_tail(),
-            );
+        let (code_server, module_table) = match self.proc_ctx.as_ref() {
+            Some(context) => (
+                context.code_server.as_deref(),
+                context
+                    .module_table
+                    .as_ref()
+                    .or(self.process.module_table.as_ref()),
+            ),
+            None => (None, self.process.module_table.as_ref()),
         };
-        let Some(entry_ip) = target_owner
-            .module()
-            .resolve_exported_function(function.atom(), arity)
-        else {
-            let dispatched_to_handler =
-                match self.try_dispatch_error_handler(&module, &function, arity, site.is_tail())? {
+        let can_autoload = code_server.is_some();
+        let resolution = resolve_dynamic_mfa_target(
+            self.cur_module.owner(),
+            module_table,
+            code_server,
+            &module,
+            &function,
+            arity,
+        );
+        let (target_owner, entry_ip) = match resolution {
+            DirectMfaTargetResolution::CurrentExport { owner, entry_ip } => (owner, entry_ip),
+            DirectMfaTargetResolution::CurrentMissingExport { owner } => {
+                let dispatched_to_handler = match self.try_dispatch_error_handler(
+                    &module,
+                    &function,
+                    arity,
+                    site.is_tail(),
+                )? {
                     UndefinedFunctionHandlerDisposition::StockDefault => self
-                        .try_dispatch_module_undefined_handler(
+                        .try_dispatch_module_undefined_handler_with_entry(
                             &module,
                             &function,
                             arity,
-                            site.is_tail(),
+                            UndefinedFunctionEntryMode::Opcode {
+                                is_tail: site.is_tail(),
+                            },
+                            Some(owner),
                         )?,
                     UndefinedFunctionHandlerDisposition::CustomDispatched => true,
                     UndefinedFunctionHandlerDisposition::CustomMissingTerminal => false,
                 };
-            if dispatched_to_handler {
-                return Ok(DispatchStep::Continue);
+                if dispatched_to_handler {
+                    return Ok(DispatchStep::Continue);
+                }
+                trace_dispatch(
+                    label,
+                    &module_name,
+                    &function_name,
+                    arity,
+                    DispatchOutcome::Undef,
+                );
+                return Err(self
+                    .process
+                    .request_synthetic_undef_materialization(
+                        module.atom().clone(),
+                        function.atom().clone(),
+                        arity as usize,
+                        site.is_tail(),
+                    )
+                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
             }
-            trace_dispatch(
-                label,
-                &module_name,
-                &function_name,
-                arity,
-                DispatchOutcome::Undef,
-            );
-            return Err(self
-                .process
-                .request_synthetic_undef_materialization(
-                    module.atom().clone(),
-                    function.atom().clone(),
-                    arity as usize,
+            DirectMfaTargetResolution::Absent => {
+                return self.signal_autoload(
+                    label,
+                    module,
+                    function,
+                    arity,
+                    can_autoload,
                     site.is_tail(),
-                )
-                .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+                );
+            }
         };
         trace_dispatch(
             label,
@@ -63327,22 +63410,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let eff_arity = expanded.len() as u32;
         let target_mod_name = m_idx.atom().as_str().to_owned();
         let target_fun_name = f_idx.atom().as_str().to_owned();
-        // Two-source module-presence (for the FallThrough autoload decision):
-        // proc_ctx.module_table is the live cross-module dispatch table;
-        // process.module_table is the proc_ctx-less fallback (Vm::call /
-        // fun-body dispatch).
-        let target_module_present = self
-            .proc_ctx
-            .as_ref()
-            .and_then(|ctx| ctx.module_table.as_ref())
-            .map(|mt| mt.contains_key(&m_idx))
-            .unwrap_or(false)
-            || self
-                .process
-                .module_table
-                .as_ref()
-                .map(|mt| mt.contains_key(&m_idx))
-                .unwrap_or(false);
         // `apply/3` resolves its target at run time, so control lands on the
         // target's EXPORT ENTRY -- where OTP's breakpoint sits -- even when the
         // target is itself `erlang:apply/2`. That entry used to be counted here,
@@ -63397,53 +63464,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Some(step)
             }
             MfaDispatchOutcome::FallThrough => {
-                // Not an intercept / BIF: user-module dispatch or autoload.
-                if !target_module_present {
-                    // Restore the apply/3 register shape (M, F, Args) so the
-                    // scheduler's post-load re-run of this opcode re-reads them
-                    // from x_regs[0..2]. D1b auto-load hook.
-                    self.process.x_regs[0] = apply_m.clone();
-                    self.process.x_regs[1] = apply_f.clone();
-                    self.process.x_regs[2] = apply_a.clone();
-                    let can_autoload = self
-                        .proc_ctx
-                        .as_ref()
-                        .map(|ctx| ctx.code_server.is_some())
-                        .unwrap_or(false);
-                    return Some(self.signal_autoload(
-                        trace_label,
-                        m_idx.clone(),
-                        f_idx.clone(),
-                        eff_arity,
-                        can_autoload,
-                        is_tail,
-                    ));
-                }
-                // Not a native BIF: dispatch into the user module. The
-                // autoload check above guarantees the target is in SOME
-                // module_table (else the autoload signal already returned).
-                // A `!dispatched` outcome means the module is loaded but the
-                // export is missing -- OTP raises `error:undef`.
-                let target_mod: Option<Arc<ActivatedExecutionModule>> = self
-                    .proc_ctx
-                    .as_ref()
-                    .and_then(|ctx| ctx.module_table.as_ref())
-                    .and_then(|mt| mt.get(&m_idx).cloned())
-                    .or_else(|| {
-                        self.process
+                // The shared funnel has settled intercept/native/process-BIF
+                // precedence. Resolve the remaining user MFA against exact
+                // CodeServer current; a process snapshot is compatibility-only
+                // when no server exists.
+                let (code_server, module_table) = match self.proc_ctx.as_ref() {
+                    Some(context) => (
+                        context.code_server.as_deref(),
+                        context
                             .module_table
                             .as_ref()
-                            .and_then(|mt| mt.get(&m_idx).cloned())
-                    });
-                let dispatched = if let Some(target_mod) = target_mod {
-                    // Export-gated: `apply/3` is cross-module, so it reaches
-                    // only EXPORTED functions -- a private target raises
-                    // undef exactly as the C BEAM resolves apply through the
-                    // export table (e.g. `Float.round/3`, a private helper).
-                    if let Some(entry_ip) = target_mod
-                        .module()
-                        .resolve_exported_function(f_idx.atom(), eff_arity)
-                    {
+                            .or(self.process.module_table.as_ref()),
+                    ),
+                    None => (None, self.process.module_table.as_ref()),
+                };
+                let can_autoload = code_server.is_some();
+                let target = resolve_dynamic_mfa_target(
+                    self.cur_module.owner(),
+                    module_table,
+                    code_server,
+                    &m_idx,
+                    &f_idx,
+                    eff_arity,
+                );
+                match target {
+                    DirectMfaTargetResolution::CurrentExport { owner, entry_ip } => {
                         trace_dispatch(
                             trace_label,
                             &target_mod_name,
@@ -63451,19 +63496,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             eff_arity,
                             DispatchOutcome::UserModule,
                         );
-                        // Chain B (f): count the callee entry. The static CallExt
-                        // path counts at its dispatch site; apply/3 jumps straight
-                        // into the target, so it must count here too (else the
-                        // apply-entered frame is uncounted -- the tprof off-by-one).
                         self.count_dynamic_call_entry(
                             &target_mod_name,
                             &target_fun_name,
                             eff_arity,
                         );
-                        if !is_tail {
-                            let caller = self
-                                .cur_module
-                                .replace(ExecutionModuleOwner::activated(target_mod));
+                        if is_tail {
+                            self.enter_tail_module(owner);
+                        } else {
+                            let caller = self.cur_module.replace(owner);
                             self.process.call_stack.push(ReturnFrame {
                                 return_ip: self.process.ip + 1,
                                 return_module: Some(caller),
@@ -63471,42 +63512,78 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 caller_stack_words: self.process.stack_words,
                                 return_trace: None,
                             });
-                        } else {
-                            // Cross-module tail apply/3: no frame pushed, so stamp
-                            // the current module onto the top frame (C16) before the
-                            // swap so a `None` frame from a local `call` restores the
-                            // right module on the eventual return.
-                            self.enter_tail_module(ExecutionModuleOwner::activated(target_mod));
                         }
                         self.process.ip = entry_ip;
-                        true
-                    } else {
-                        false
+                        Some(Ok(DispatchStep::Continue))
                     }
-                } else {
-                    false
-                };
-                if !dispatched {
-                    // Synthesise the missing-MFA top frame so callers
-                    // pattern-matching on undef stacktraces (call_h,
-                    // gen_server terminate) can detect the unexported
-                    // callback. apply_a is the original args list.
-                    let exc = Exception::undef_with_mfa_no_interner(
-                        apply_m.clone(),
-                        apply_f.clone(),
-                        apply_a.clone(),
-                    );
-                    // Tail apply/3 discarded the caller's CP -- omit the
-                    // raise-site frame so the trace matches OTP (the
-                    // synthesised callee MFA is the new innermost frame).
-                    let exc = if is_tail {
-                        exc.with_omitted_raise_site_frame()
-                    } else {
-                        exc
-                    };
-                    return Some(Err(InterpError::Exception(exc)));
+                    DirectMfaTargetResolution::CurrentMissingExport { owner } => {
+                        let handler = match self
+                            .try_dispatch_error_handler(&m_idx, &f_idx, eff_arity, is_tail)
+                        {
+                            Ok(handler) => handler,
+                            Err(error) => return Some(Err(error)),
+                        };
+                        let dispatched = match handler {
+                            UndefinedFunctionHandlerDisposition::StockDefault => self
+                                .try_dispatch_module_undefined_handler_with_entry(
+                                    &m_idx,
+                                    &f_idx,
+                                    eff_arity,
+                                    UndefinedFunctionEntryMode::Opcode { is_tail },
+                                    Some(owner),
+                                ),
+                            UndefinedFunctionHandlerDisposition::CustomDispatched => Ok(true),
+                            UndefinedFunctionHandlerDisposition::CustomMissingTerminal => Ok(false),
+                        };
+                        match dispatched {
+                            Ok(true) => Some(Ok(DispatchStep::Continue)),
+                            Ok(false) => Some(Err(InterpError::Exception(
+                                dynamic_apply_undef_exception(apply_m, apply_f, apply_a, is_tail),
+                            ))),
+                            Err(error) => Some(Err(error)),
+                        }
+                    }
+                    DirectMfaTargetResolution::Absent => {
+                        let handler = match self
+                            .try_dispatch_error_handler(&m_idx, &f_idx, eff_arity, is_tail)
+                        {
+                            Ok(handler) => handler,
+                            Err(error) => return Some(Err(error)),
+                        };
+                        match handler {
+                            UndefinedFunctionHandlerDisposition::CustomDispatched => {
+                                Some(Ok(DispatchStep::Continue))
+                            }
+                            UndefinedFunctionHandlerDisposition::CustomMissingTerminal => {
+                                Some(Err(InterpError::Exception(dynamic_apply_undef_exception(
+                                    apply_m, apply_f, apply_a, is_tail,
+                                ))))
+                            }
+                            UndefinedFunctionHandlerDisposition::StockDefault => {
+                                let already_failed = self.process.autoload_already_failed(&m_idx);
+                                if can_autoload && !already_failed {
+                                    // Only a genuine load retry restores the
+                                    // outer erlang:apply/3 register shape.
+                                    self.process.x_regs[0] = apply_m;
+                                    self.process.x_regs[1] = apply_f;
+                                    self.process.x_regs[2] = apply_a;
+                                    Some(self.signal_stock_autoload(
+                                        trace_label,
+                                        m_idx,
+                                        f_idx,
+                                        eff_arity,
+                                    ))
+                                } else {
+                                    Some(Err(InterpError::Exception(
+                                        dynamic_apply_undef_exception(
+                                            apply_m, apply_f, apply_a, is_tail,
+                                        ),
+                                    )))
+                                }
+                            }
+                        }
+                    }
                 }
-                Some(Ok(DispatchStep::Continue))
             }
         }
     }
@@ -75448,14 +75525,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// OTP source: erts/emulator/beam/emu/instrs.tab i_apply.
     /// Semantics: M = reg(arity); F = reg(arity+1); call M:F(X[0..arity-1]).
     ///
-    /// Cross-module targets resolve through the shared MFA funnel and the
-    /// module table; an unresolvable one signals an autoload or raises
-    /// `error:undef`, never an interpreter fault.
+    /// Dynamic targets resolve through the shared MFA funnel, then through the
+    /// exact current CodeServer owner. A registry-free compatibility caller
+    /// uses its exact running owner or immutable module-table snapshot.
     /// Opcode helper for [`Instruction::Apply`].
     fn op_apply(
         &mut self,
         arity: &u32,
-        module: &ExecutionModuleDispatchBorrow,
+        _module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
         let arity_usize = *arity as usize;
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -75514,200 +75591,103 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => {
-                // Not a native BIF: fall back to user-module dispatch.
-                // When M is in the loaded module set (or is the current
-                // module) push a cross-module ReturnFrame and jump. When M
-                // is absent, signal auto-load (re-running this apply re-
-                // reads M/F/args from the same registers, untouched).
-                // Resolve the target module from the loaded set. The current
-                // module is always reachable; otherwise consult
-                // `proc_ctx.module_table` (the scheduler-supplied table) and
-                // fall back to `process.module_table` (stashed at first
-                // dispatch_loop entry). The latter is the only table populated
-                // when Apply runs inside a recursive dispatch_loop with no
-                // proc_ctx -- e.g. the `string:equal/4` casefold path, where
-                // `unicode_util:Norm(A0)` compiles to `{apply,1}`. Without the
-                // process.module_table fallback that dynamic apply surfaced as
-                // `undef` while the static `unicode_util:casefold/1` call_ext
-                // (which already has the fallback) resolved fine. Mirrors the
-                // CallExt no-proc_ctx arm.
-                let cross_module = &mod_idx != module.atom(module.name);
-                let target_owner = if cross_module {
-                    self.proc_ctx
-                        .as_ref()
-                        .and_then(|ctx| ctx.module_table.as_ref())
-                        .and_then(|mt| mt.get(&mod_idx).cloned())
-                        .or_else(|| {
-                            self.process
-                                .module_table
-                                .as_ref()
-                                .and_then(|mt| mt.get(&mod_idx).cloned())
-                        })
-                        .map(ExecutionModuleOwner::activated)
-                } else {
-                    None
+                let (code_server, module_table) = match self.proc_ctx.as_ref() {
+                    Some(context) => (
+                        context.code_server.as_deref(),
+                        context
+                            .module_table
+                            .as_ref()
+                            .or(self.process.module_table.as_ref()),
+                    ),
+                    None => (None, self.process.module_table.as_ref()),
                 };
-                let target_module = if let Some(owner) = target_owner.as_ref() {
-                    Some(owner.dispatch_borrow())
-                } else if cross_module {
-                    None
-                } else {
-                    Some(module.shared())
-                };
-                if let Some(target_module) = target_module.as_ref() {
-                    // O(1) MFA -> entry_ip resolution (per-module lazy cache);
-                    // replaces the per-apply `functions.iter().find(...)` scan.
-                    // Export-gated: the `Apply` opcode is a cross-module
-                    // dispatch, so it reaches only EXPORTED functions even
-                    // when applying to self (`apply(?MODULE, Priv, A)` raises
-                    // undef on the C BEAM -- apply always goes via exports).
-                    match target_module.resolve_exported_function(fun_idx.atom(), *arity) {
-                        Some(entry_ip) => {
-                            trace_dispatch(
-                                "Apply",
-                                &mod_name_str,
-                                &fun_name_str,
-                                *arity,
-                                DispatchOutcome::UserModule,
-                            );
-                            // Chain B (f): OTP's callee-entry breakpoint. The
-                            // `apply` opcode jumps straight into the target
-                            // body, so this site is the only one that sees the
-                            // entry; without the seam a callee reached as
-                            // `M:F(Args)` with a run-time `F` was neither
-                            // counted nor reported. Run before the frame push
-                            // so `{caller}` resolves the CALLING position.
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            let return_trace =
-                                self.call_entry_trace(target_module, entry_ip, false);
+                match resolve_dynamic_mfa_target(
+                    self.cur_module.owner(),
+                    module_table,
+                    code_server,
+                    &mod_idx,
+                    &fun_idx,
+                    *arity,
+                ) {
+                    DirectMfaTargetResolution::CurrentExport { owner, entry_ip } => {
+                        trace_dispatch(
+                            "Apply",
+                            &mod_name_str,
+                            &fun_name_str,
+                            *arity,
+                            DispatchOutcome::UserModule,
+                        );
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        let return_trace =
+                            self.call_entry_trace(&owner.dispatch_borrow(), entry_ip, false);
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        let return_trace = None;
+                        let caller = self.cur_module.replace(owner);
+                        self.process.call_stack.push(ReturnFrame {
+                            return_ip: self.process.ip + 1,
+                            return_module: Some(caller),
+                            caller_y_top: self.process.y_top,
+                            caller_stack_words: self.process.stack_words,
+                            return_trace,
                             #[cfg(feature = "term-heap-kernel-migration")]
-                            let return_trace = None;
-                            let return_module = target_owner
-                                .map(|target_owner| self.cur_module.replace(target_owner));
-                            self.process.call_stack.push(ReturnFrame {
-                                return_ip: self.process.ip + 1,
-                                return_module,
-                                caller_y_top: self.process.y_top,
-                                caller_stack_words: self.process.stack_words,
-                                return_trace,
-                                #[cfg(feature = "term-heap-kernel-migration")]
-                                resident_ets_fold: None,
-                            });
-                            self.process.ip = entry_ip;
-                        }
-                        None => {
-                            #[cfg(feature = "term-heap-kernel-migration")]
-                            {
-                                let dispatched_to_handler = match self
-                                    .try_dispatch_error_handler(&mod_idx, &fun_idx, *arity, false)?
-                                {
-                                    UndefinedFunctionHandlerDisposition::StockDefault => self
-                                        .try_dispatch_module_undefined_handler(
-                                            &mod_idx, &fun_idx, *arity, false,
-                                        )?,
-                                    UndefinedFunctionHandlerDisposition::CustomDispatched => true,
-                                    UndefinedFunctionHandlerDisposition::CustomMissingTerminal => {
-                                        false
-                                    }
-                                };
-                                if dispatched_to_handler {
-                                    return Ok(DispatchStep::Continue);
-                                }
-                                trace_dispatch(
-                                    "Apply",
-                                    &mod_name_str,
-                                    &fun_name_str,
-                                    *arity,
-                                    DispatchOutcome::Undef,
-                                );
-                                return Err(self
-                                    .process
-                                    .request_synthetic_undef_materialization(
-                                        mod_idx.atom().clone(),
-                                        fun_idx.atom().clone(),
-                                        *arity as usize,
-                                        false,
-                                    )
-                                    .unwrap_or_else(
-                                        InterpError::ResidentExceptionMaterializationFailed,
-                                    ));
-                            }
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            {
-                                trace_dispatch(
-                                    "Apply",
-                                    &mod_name_str,
-                                    &fun_name_str,
-                                    *arity,
-                                    DispatchOutcome::Undef,
-                                );
-                                // Use the actual args list (not integer arity) for the
-                                // synthetic undef top frame, matching OTP's `build_stacktrace`
-                                // behaviour for the top frame (OTP: `EXF_ARGLIST` flag).
-                                let args_term = {
-                                    let mut list = Term::nil();
-                                    for arg in args.iter().rev() {
-                                        list = Term::cons(arg.clone(), list);
-                                    }
-                                    list
-                                };
-                                return Err(InterpError::Exception(
-                                    dreamvm_error::Exception::undef_with_mfa_no_interner(
-                                        Term::atom_indexed(mod_idx.clone()),
-                                        Term::atom_indexed(fun_idx.clone()),
-                                        args_term,
-                                    ),
-                                ));
-                            }
-                        }
+                            resident_ets_fold: None,
+                        });
+                        self.process.ip = entry_ip;
+                        Ok(DispatchStep::Continue)
                     }
-                } else if let Some(ctx) = self.proc_ctx.as_ref() {
-                    return self.signal_autoload(
-                        "Apply",
-                        mod_idx.clone(),
-                        fun_idx.clone(),
-                        *arity,
-                        ctx.code_server.is_some(),
-                        false,
-                    );
-                } else {
-                    // No self.proc_ctx: no code server reachable, no auto-load
-                    // possible -- raise undef directly (OTP: no code path).
-                    trace_dispatch(
-                        "Apply",
-                        &mod_name_str,
-                        &fun_name_str,
-                        *arity,
-                        DispatchOutcome::Undef,
-                    );
-                    #[cfg(feature = "term-heap-kernel-migration")]
-                    return Err(self
-                        .process
-                        .request_synthetic_undef_materialization(
-                            mod_idx.atom().clone(),
-                            fun_idx.atom().clone(),
-                            *arity as usize,
-                            false,
-                        )
-                        .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    {
+                    DirectMfaTargetResolution::CurrentMissingExport { owner } => {
+                        let dispatched = match self
+                            .try_dispatch_error_handler(&mod_idx, &fun_idx, *arity, false)?
+                        {
+                            UndefinedFunctionHandlerDisposition::StockDefault => self
+                                .try_dispatch_module_undefined_handler_with_entry(
+                                    &mod_idx,
+                                    &fun_idx,
+                                    *arity,
+                                    UndefinedFunctionEntryMode::Opcode { is_tail: false },
+                                    Some(owner),
+                                )?,
+                            UndefinedFunctionHandlerDisposition::CustomDispatched => true,
+                            UndefinedFunctionHandlerDisposition::CustomMissingTerminal => false,
+                        };
+                        if dispatched {
+                            return Ok(DispatchStep::Continue);
+                        }
+                        trace_dispatch(
+                            "Apply",
+                            &mod_name_str,
+                            &fun_name_str,
+                            *arity,
+                            DispatchOutcome::Undef,
+                        );
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        return Err(self
+                            .process
+                            .request_synthetic_undef_materialization(
+                                mod_idx.atom().clone(),
+                                fun_idx.atom().clone(),
+                                *arity as usize,
+                                false,
+                            )
+                            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         return Err(InterpError::Exception(
                             dreamvm_error::Exception::undef_with_mfa_no_interner(
-                                Term::atom_indexed(mod_idx.clone()),
-                                Term::atom_indexed(fun_idx.clone()),
-                                {
-                                    let mut list = Term::nil();
-                                    for arg in args.iter().rev() {
-                                        list = Term::cons(arg.clone(), list);
-                                    }
-                                    list
-                                },
+                                Term::atom_indexed(mod_idx),
+                                Term::atom_indexed(fun_idx),
+                                args_list_from_slice(&args),
                             ),
                         ));
                     }
+                    DirectMfaTargetResolution::Absent => self.signal_autoload(
+                        "Apply",
+                        mod_idx,
+                        fun_idx,
+                        *arity,
+                        code_server.is_some(),
+                        false,
+                    ),
                 }
-                Ok(DispatchStep::Continue)
             }
         }
     }
@@ -75728,7 +75708,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         arity: &u32,
         dealloc: &u16,
-        module: &ExecutionModuleDispatchBorrow,
+        _module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
         let arity_usize = *arity as usize;
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -75776,76 +75756,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => {
-                // Not an intercept / BIF: user-module dispatch or autoload.
-                // Resolve the target module from the loaded set: the current
-                // module is always reachable; otherwise consult
-                // `proc_ctx.module_table` then fall back to
-                // `process.module_table` (the table stashed at first
-                // dispatch_loop entry, the only one populated when ApplyLast
-                // runs inside a recursive dispatch_loop with no proc_ctx).
-                // Mirrors `op_apply` + the CallExt no-proc_ctx arm.
-                let cross_module = &mod_idx != module.atom(module.name);
-                let target_owner = if cross_module {
-                    self.proc_ctx
-                        .as_ref()
-                        .and_then(|ctx| ctx.module_table.as_ref())
-                        .and_then(|mt| mt.get(&mod_idx).cloned())
-                        .or_else(|| {
-                            self.process
-                                .module_table
-                                .as_ref()
-                                .and_then(|mt| mt.get(&mod_idx).cloned())
-                        })
-                        .map(ExecutionModuleOwner::activated)
-                } else {
-                    None
+                // Resolve before mutating the tail frame. Only an exact callee
+                // or handler entry commits the opcode's physical deallocation;
+                // autoload retry and terminal unwind retain the original state.
+                let (code_server, module_table) = match self.proc_ctx.as_ref() {
+                    Some(context) => (
+                        context.code_server.as_deref(),
+                        context
+                            .module_table
+                            .as_ref()
+                            .or(self.process.module_table.as_ref()),
+                    ),
+                    None => (None, self.process.module_table.as_ref()),
                 };
-                // D1b auto-load hook (apply_last/3): a missing module signals
-                // the scheduler to resolve M.beam and RE-RUN this instruction.
-                // This MUST happen BEFORE the destructive Y-slot deallocate; a
-                // re-run after a load would double-pop the stack.
-                if cross_module && target_owner.is_none() {
-                    let can_autoload = self
-                        .proc_ctx
-                        .as_ref()
-                        .map(|ctx| ctx.code_server.is_some())
-                        .unwrap_or(false);
-                    return self.signal_autoload(
-                        "ApplyLast",
-                        mod_idx.clone(),
-                        fun_idx.clone(),
-                        *arity,
-                        can_autoload,
-                        true,
-                    );
-                }
-                let target_module = target_owner
-                    .as_ref()
-                    .map(ExecutionModuleOwner::dispatch_borrow)
-                    .unwrap_or_else(|| module.shared());
-                // Deallocate Y-slots before the tail-jump into the callee, which
-                // expects the caller's frame already popped. Move the watermark
-                // down; do NOT truncate y_stack (latent data is preserved).
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    self.process.y_top = self.process.y_top.saturating_sub(*dealloc as usize);
-                    self.process
-                        .shrink_stack_words((*dealloc as usize).saturating_add(1));
-                }
-                // O(1) MFA -> entry_ip resolution (per-module lazy cache);
-                // replaces the per-apply `functions.iter().find(...)` scan.
-                // Export-gated: `apply_last` is cross-module, so it reaches
-                // only EXPORTED functions even when applying to self
-                // (`apply(?MODULE, Priv, A)` raises undef on the C BEAM).
-                match target_module.resolve_exported_function(fun_idx.atom(), *arity) {
-                    Some(entry_ip) => {
-                        #[cfg(feature = "term-heap-kernel-migration")]
-                        {
-                            self.process.y_top =
-                                self.process.y_top.saturating_sub(*dealloc as usize);
-                            self.process
-                                .shrink_stack_words((*dealloc as usize).saturating_add(1));
-                        }
+                let can_autoload = code_server.is_some();
+                let resolution = resolve_dynamic_mfa_target(
+                    self.cur_module.owner(),
+                    module_table,
+                    code_server,
+                    &mod_idx,
+                    &fun_idx,
+                    *arity,
+                );
+                let committed = match resolution {
+                    DirectMfaTargetResolution::CurrentExport { owner, entry_ip } => {
                         trace_dispatch(
                             "ApplyLast",
                             &mod_name_str,
@@ -75853,86 +75787,79 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             *arity,
                             DispatchOutcome::UserModule,
                         );
-                        // Chain B (f): the tail form of the same callee-entry
-                        // breakpoint. Run before `cur_module` and `ip` move so
-                        // `{caller}` still resolves the CALLING position.
                         #[cfg(not(feature = "term-heap-kernel-migration"))]
-                        let mark = self.call_entry_trace(&target_module, entry_ip, true);
+                        let mark = self.call_entry_trace(&owner.dispatch_borrow(), entry_ip, true);
                         #[cfg(feature = "term-heap-kernel-migration")]
                         let mark = None;
-                        if let Some(target_owner) = target_owner {
-                            // Cross-module tail apply: no frame is pushed, so stamp
-                            // the current module onto the top frame (C16) before the
-                            // swap. A `None` frame from a local `call` must restore
-                            // the right module on the eventual return. Done BEFORE
-                            // the optional tail-trace frame push so the stamp
-                            // repairs the REAL caller frame, not the synthetic one.
-                            self.enter_tail_module(target_owner);
-                        }
-                        self.push_tail_trace_return_frame(mark);
+                        self.enter_tail_module(owner);
                         self.process.ip = entry_ip;
+                        self.push_tail_trace_return_frame(mark);
+                        true
                     }
-                    None => {
-                        #[cfg(feature = "term-heap-kernel-migration")]
-                        {
-                            let dispatched_to_handler = match self
-                                .try_dispatch_error_handler(&mod_idx, &fun_idx, *arity, true)?
-                            {
-                                UndefinedFunctionHandlerDisposition::StockDefault => self
-                                    .try_dispatch_module_undefined_handler(
-                                        &mod_idx, &fun_idx, *arity, true,
-                                    )?,
-                                UndefinedFunctionHandlerDisposition::CustomDispatched => true,
-                                UndefinedFunctionHandlerDisposition::CustomMissingTerminal => false,
-                            };
-                            if dispatched_to_handler {
-                                self.process.y_top =
-                                    self.process.y_top.saturating_sub(*dealloc as usize);
-                                self.process
-                                    .shrink_stack_words((*dealloc as usize).saturating_add(1));
-                                return Ok(DispatchStep::Continue);
+                    DirectMfaTargetResolution::CurrentMissingExport { owner } => {
+                        match self.try_dispatch_error_handler(&mod_idx, &fun_idx, *arity, true)? {
+                            UndefinedFunctionHandlerDisposition::StockDefault => self
+                                .try_dispatch_module_undefined_handler_with_entry(
+                                    &mod_idx,
+                                    &fun_idx,
+                                    *arity,
+                                    UndefinedFunctionEntryMode::Opcode { is_tail: true },
+                                    Some(owner),
+                                )?,
+                            UndefinedFunctionHandlerDisposition::CustomDispatched => true,
+                            UndefinedFunctionHandlerDisposition::CustomMissingTerminal => false,
+                        }
+                    }
+                    DirectMfaTargetResolution::Absent => {
+                        match self.try_dispatch_error_handler(&mod_idx, &fun_idx, *arity, true)? {
+                            UndefinedFunctionHandlerDisposition::CustomDispatched => true,
+                            UndefinedFunctionHandlerDisposition::CustomMissingTerminal => false,
+                            UndefinedFunctionHandlerDisposition::StockDefault => {
+                                if can_autoload && !self.process.autoload_already_failed(&mod_idx) {
+                                    return self.signal_stock_autoload(
+                                        "ApplyLast",
+                                        mod_idx,
+                                        fun_idx,
+                                        *arity,
+                                    );
+                                }
+                                false
                             }
-                            trace_dispatch(
-                                "ApplyLast",
-                                &mod_name_str,
-                                &fun_name_str,
-                                *arity,
-                                DispatchOutcome::Undef,
-                            );
-                            return Err(self
-                                .process
-                                .request_synthetic_undef_materialization(
-                                    mod_idx.atom().clone(),
-                                    fun_idx.atom().clone(),
-                                    *arity as usize,
-                                    true,
-                                )
-                                .unwrap_or_else(
-                                    InterpError::ResidentExceptionMaterializationFailed,
-                                ));
-                        }
-                        #[cfg(not(feature = "term-heap-kernel-migration"))]
-                        {
-                            trace_dispatch(
-                                "ApplyLast",
-                                &mod_name_str,
-                                &fun_name_str,
-                                *arity,
-                                DispatchOutcome::Undef,
-                            );
-                            // Tail `apply` (apply_last) discarded the caller's CP --
-                            // omit the raise-site frame so the trace matches OTP.
-                            return Err(InterpError::Exception(
-                                dreamvm_error::Exception::undef_with_mfa_no_interner(
-                                    Term::atom_indexed(mod_idx.clone()),
-                                    Term::atom_indexed(fun_idx.clone()),
-                                    self.args_list_for_undef(*arity),
-                                )
-                                .with_omitted_raise_site_frame(),
-                            ));
                         }
                     }
+                };
+                if !committed {
+                    trace_dispatch(
+                        "ApplyLast",
+                        &mod_name_str,
+                        &fun_name_str,
+                        *arity,
+                        DispatchOutcome::Undef,
+                    );
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    return Err(self
+                        .process
+                        .request_synthetic_undef_materialization(
+                            mod_idx.atom().clone(),
+                            fun_idx.atom().clone(),
+                            *arity as usize,
+                            true,
+                        )
+                        .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    return Err(InterpError::Exception(
+                        dreamvm_error::Exception::undef_with_mfa_no_interner(
+                            Term::atom_indexed(mod_idx),
+                            Term::atom_indexed(fun_idx),
+                            self.args_list_for_undef(*arity),
+                        )
+                        .with_omitted_raise_site_frame(),
+                    ));
                 }
+
+                self.process.y_top = self.process.y_top.saturating_sub(*dealloc as usize);
+                self.process
+                    .shrink_stack_words((*dealloc as usize).saturating_add(1));
                 Ok(DispatchStep::Continue)
             }
         }
@@ -88780,6 +88707,497 @@ mod tests {
             on_load: None,
         };
         activation.publish(Arc::new(module), info, None)
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn install_dynamic_mfa_test_registers(
+        process: &mut ProcessImpl<LatencyPolicy>,
+        atom_table: &AtomTable,
+        module: &str,
+        function: &str,
+        args: &[Term],
+    ) -> (AtomIndex, AtomIndex) {
+        for (index, arg) in args.iter().enumerate() {
+            process.x_regs[index] = arg.clone();
+        }
+        let module = atom_table
+            .intern(module)
+            .expect("dynamic target module atom");
+        let function = atom_table
+            .intern(function)
+            .expect("dynamic target function atom");
+        process.x_regs[args.len()] = Term::atom_indexed(module.clone());
+        process.x_regs[args.len() + 1] = Term::atom_indexed(function.clone());
+        (module, function)
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn dynamic_mfa_apply_uses_current_replacement_over_stale_snapshot() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let stale = publish_external_mfa_test_module(
+            &mut activation,
+            exported_external_mfa_test_module_at("dynamic_apply_replace", "run", 1, 0),
+        );
+        let replacement_module =
+            exported_external_mfa_test_module_at("dynamic_apply_replace", "run", 1, 3);
+        let replacement_info = dreamvm_loader::LoadedModuleInfo {
+            name: replacement_module.module_name().clone(),
+            md5: [3; 16],
+            on_load: None,
+        };
+        let replacement = activation.publish(Arc::new(replacement_module), replacement_info, None);
+        let target_name = stale
+            .atom(stale.module().name)
+            .expect("stale target name")
+            .clone();
+        let caller = minimal_module(vec![Instruction::Return]);
+        let caller_dispatch = test_dispatch_borrow(&caller);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.ip = 17;
+        install_dynamic_mfa_test_registers(
+            &mut process,
+            &atom_table,
+            "dynamic_apply_replace",
+            "run",
+            &[Term::int(31)],
+        );
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.module_table = Some(Arc::new(HashMap::from([(target_name, stale)])));
+
+        let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
+        assert!(matches!(
+            dispatcher.op_apply(&1, &caller_dispatch),
+            Ok(DispatchStep::Continue)
+        ));
+        assert!(core::ptr::eq(
+            dispatcher.cur_module.activated_module(),
+            replacement.as_ref(),
+        ));
+        assert_eq!(dispatcher.process.ip, 3);
+        assert_eq!(dispatcher.process.call_stack.len(), 1);
+        assert_eq!(dispatcher.process.call_stack[0].return_ip, 18);
+        assert!(core::ptr::eq(
+            dispatcher.process.call_stack[0]
+                .return_module
+                .as_ref()
+                .expect("dynamic Apply retains exactly one caller owner")
+                .activated_module(),
+            caller.as_ref(),
+        ));
+        assert_eq!(dispatcher.process.x_regs[0], Term::int(31));
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn dynamic_mfa_apply_deleted_current_does_not_execute_stale_snapshot() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_code_server::DeleteResult;
+        use dreamvm_process::ProcessTable;
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let stale = publish_external_mfa_test_module(
+            &mut activation,
+            exported_external_mfa_test_module("dynamic_apply_deleted", "run", 1),
+        );
+        let target_name = stale
+            .atom(stale.module().name)
+            .expect("stale target name")
+            .clone();
+        assert!(matches!(
+            activation
+                .server
+                .lock()
+                .expect("test code server lock")
+                .delete_current(target_name.atom()),
+            DeleteResult::Deleted
+        ));
+        let caller = minimal_module(vec![Instruction::Return]);
+        let caller_dispatch = test_dispatch_borrow(&caller);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.ip = 19;
+        install_dynamic_mfa_test_registers(
+            &mut process,
+            &atom_table,
+            "dynamic_apply_deleted",
+            "run",
+            &[Term::int(37)],
+        );
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.module_table = Some(Arc::new(HashMap::from([(target_name.clone(), stale)])));
+
+        let error = {
+            let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
+            dispatcher
+                .op_apply(&1, &caller_dispatch)
+                .expect_err("deleted current code must autoload instead of executing stale code")
+        };
+        assert!(matches!(
+            error,
+            InterpError::ModuleNotLoaded { module, resume_ip: 19 } if module == target_name
+        ));
+        assert_eq!(process.ip, 19);
+        assert!(process.call_stack.is_empty());
+        assert_eq!(process.x_regs[0], Term::int(37));
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn dynamic_mfa_apply_last_exact_owner_handler_commits_then_deallocates() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let target = publish_external_mfa_test_module(
+            &mut activation,
+            exported_external_mfa_test_module(
+                "dynamic_apply_last_handler",
+                "$handle_undefined_function",
+                2,
+            ),
+        );
+        let target_name = target
+            .atom(target.module().name)
+            .expect("target module name")
+            .clone();
+        let caller = minimal_module(vec![Instruction::Return]);
+        let caller_dispatch = test_dispatch_borrow(&caller);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.ip = 23;
+        process.y_stack = vec![Term::int(5), Term::int(7)];
+        process.y_top = 2;
+        process.stack_words = 7;
+        process.call_stack.push(ReturnFrame {
+            return_ip: 41,
+            return_module: None,
+            caller_y_top: 0,
+            caller_stack_words: 0,
+            return_trace: None,
+        });
+        let (_, missing) = install_dynamic_mfa_test_registers(
+            &mut process,
+            &atom_table,
+            "dynamic_apply_last_handler",
+            "missing",
+            &[Term::int(43)],
+        );
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.module_table = Some(Arc::new(HashMap::new()));
+
+        let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
+        assert!(matches!(
+            dispatcher.op_apply_last(&1, &1, &caller_dispatch),
+            Ok(DispatchStep::Continue)
+        ));
+        assert!(core::ptr::eq(
+            dispatcher.cur_module.activated_module(),
+            target.as_ref(),
+        ));
+        assert_eq!(dispatcher.process.ip, 0);
+        assert_eq!(dispatcher.process.y_top, 1);
+        assert_eq!(dispatcher.process.stack_words, 5);
+        assert_eq!(dispatcher.process.call_stack.len(), 1);
+        assert!(core::ptr::eq(
+            dispatcher.process.call_stack[0]
+                .return_module
+                .as_ref()
+                .expect("tail handler stamps the exact caller owner")
+                .activated_module(),
+            caller.as_ref(),
+        ));
+        assert_eq!(dispatcher.process.x_regs[0], Term::atom_indexed(missing));
+        assert_eq!(
+            dispatcher.process.x_regs[1],
+            Term::cons(Term::int(43), Term::nil())
+        );
+        assert!(
+            ctx.code_server
+                .as_ref()
+                .expect("test retains code server")
+                .lock()
+                .expect("test code server lock")
+                .acquire_current_for_dispatch(target_name.atom())
+                .is_some()
+        );
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn dynamic_mfa_apply_last_terminal_preserves_physical_tail_state() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let stale = publish_external_mfa_test_module(
+            &mut activation,
+            exported_external_mfa_test_module("dynamic_apply_last_missing", "missing", 1),
+        );
+        let target_module = portable_empty_module(
+            erly_symbols::Atom::from_utf8(b"dynamic_apply_last_missing")
+                .expect("target module atom"),
+            vec![Instruction::Return],
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let target_info = dreamvm_loader::LoadedModuleInfo {
+            name: target_module.module_name().clone(),
+            md5: [5; 16],
+            on_load: None,
+        };
+        let target = activation.publish(Arc::new(target_module), target_info, None);
+        let target_name = target
+            .atom(target.module().name)
+            .expect("target module name")
+            .clone();
+        let caller = minimal_module(vec![Instruction::Return]);
+        let caller_dispatch = test_dispatch_borrow(&caller);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.ip = 29;
+        process.y_stack = vec![Term::int(11), Term::int(13)];
+        process.y_top = 2;
+        process.stack_words = 9;
+        process.call_stack.push(ReturnFrame {
+            return_ip: 47,
+            return_module: None,
+            caller_y_top: 0,
+            caller_stack_words: 0,
+            return_trace: None,
+        });
+        install_dynamic_mfa_test_registers(
+            &mut process,
+            &atom_table,
+            "dynamic_apply_last_missing",
+            "missing",
+            &[Term::int(53)],
+        );
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.module_table = Some(Arc::new(HashMap::from([(target_name, stale)])));
+
+        let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
+        let error = dispatcher
+            .op_apply_last(&1, &1, &caller_dispatch)
+            .expect_err("current code missing the export must raise without deallocation");
+        let InterpError::Exception(exception) = error else {
+            panic!("missing dynamic tail export returned {error:?}");
+        };
+        assert!(exception.omit_raise_site_frame);
+        assert_eq!(dispatcher.process.ip, 29);
+        assert_eq!(dispatcher.process.y_top, 2);
+        assert_eq!(dispatcher.process.stack_words, 9);
+        assert_eq!(dispatcher.process.call_stack.len(), 1);
+        assert!(dispatcher.process.call_stack[0].return_module.is_none());
+        assert!(core::ptr::eq(
+            dispatcher.cur_module.activated_module(),
+            caller.as_ref(),
+        ));
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn dynamic_mfa_apply3_uses_current_replacement_and_expanded_arguments() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let stale = publish_external_mfa_test_module(
+            &mut activation,
+            exported_external_mfa_test_module_at("dynamic_apply3_replace", "run", 1, 0),
+        );
+        let replacement_module =
+            exported_external_mfa_test_module_at("dynamic_apply3_replace", "run", 1, 4);
+        let replacement_info = dreamvm_loader::LoadedModuleInfo {
+            name: replacement_module.module_name().clone(),
+            md5: [7; 16],
+            on_load: None,
+        };
+        let replacement = activation.publish(Arc::new(replacement_module), replacement_info, None);
+        let target_name = stale
+            .atom(stale.module().name)
+            .expect("stale target name")
+            .clone();
+        let caller = minimal_module(vec![Instruction::Return]);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.ip = 31;
+        let apply_m = Term::atom_indexed(
+            atom_table
+                .intern("dynamic_apply3_replace")
+                .expect("target module atom"),
+        );
+        let apply_f = Term::atom_indexed(atom_table.intern("run").expect("target function atom"));
+        let apply_a = Term::cons(Term::int(59), Term::nil());
+        process.x_regs[0] = apply_m;
+        process.x_regs[1] = apply_f;
+        process.x_regs[2] = apply_a;
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.module_table = Some(Arc::new(HashMap::from([(target_name, stale)])));
+
+        let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
+        assert!(matches!(
+            dispatcher.try_intercept_apply3("erlang", "apply", 3, false, &mut None),
+            Some(Ok(DispatchStep::Continue))
+        ));
+        assert!(core::ptr::eq(
+            dispatcher.cur_module.activated_module(),
+            replacement.as_ref(),
+        ));
+        assert_eq!(dispatcher.process.ip, 4);
+        assert_eq!(dispatcher.process.x_regs[0], Term::int(59));
+        assert_eq!(dispatcher.process.call_stack.len(), 1);
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn dynamic_mfa_apply3_absent_retry_restores_outer_register_shape() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let caller = minimal_module(vec![Instruction::Return]);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.ip = 37;
+        let apply_m = Term::atom_indexed(
+            atom_table
+                .intern("dynamic_apply3_absent")
+                .expect("target module atom"),
+        );
+        let apply_f = Term::atom_indexed(atom_table.intern("run").expect("target function atom"));
+        let apply_a = Term::cons(Term::int(61), Term::nil());
+        process.x_regs[0] = apply_m.clone();
+        process.x_regs[1] = apply_f.clone();
+        process.x_regs[2] = apply_a.clone();
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.module_table = Some(Arc::new(HashMap::new()));
+
+        let error = {
+            let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
+            dispatcher
+                .try_intercept_apply3("erlang", "apply", 3, false, &mut None)
+                .expect("apply/3 owns its native intercept")
+                .expect_err("an absent target requests one stock autoload")
+        };
+        assert!(matches!(
+            error,
+            InterpError::ModuleNotLoaded { module, resume_ip: 37 }
+                if module.atom().as_str() == "dynamic_apply3_absent"
+        ));
+        assert_eq!(process.x_regs[0], apply_m);
+        assert_eq!(process.x_regs[1], apply_f);
+        assert_eq!(process.x_regs[2], apply_a);
+        assert!(process.call_stack.is_empty());
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn dynamic_mfa_apply3_custom_handler_receives_expanded_target_arguments() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let target_module = portable_empty_module(
+            erly_symbols::Atom::from_utf8(b"dynamic_apply3_custom_target")
+                .expect("target module atom"),
+            vec![Instruction::Return],
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let target = publish_external_mfa_test_module(&mut activation, target_module);
+        let handler = publish_external_mfa_test_module(
+            &mut activation,
+            exported_external_mfa_test_module(
+                "dynamic_apply3_custom_handler",
+                "undefined_function",
+                3,
+            ),
+        );
+        let target_name = target
+            .atom(target.module().name)
+            .expect("target module name")
+            .clone();
+        let handler_name = handler
+            .atom(handler.module().name)
+            .expect("handler module name")
+            .clone();
+        let caller = minimal_module(vec![Instruction::Return]);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let pid = process_table.spawn(SpawnOpts::default());
+        let pid = process_table
+            .resident_pid(&pid)
+            .expect("spawned apply process remains resident");
+        let mut process = ProcessImpl::<LatencyPolicy>::new(pid.clone());
+        process.ip = 43;
+        let apply_m = Term::atom_indexed(target_name.clone());
+        let missing = atom_table.intern("missing").expect("missing function atom");
+        let apply_f = Term::atom_indexed(missing.clone());
+        let apply_a = Term::cons(Term::int(67), Term::nil());
+        process.x_regs[0] = apply_m.clone();
+        process.x_regs[1] = apply_f;
+        process.x_regs[2] = apply_a.clone();
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        assert_eq!(
+            ctx.resident_ops
+                .set_error_handler(&pid, handler_name.clone()),
+            Some(None)
+        );
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.module_table = Some(Arc::new(HashMap::from([
+            (target_name, target),
+            (handler_name, Arc::clone(&handler)),
+        ])));
+
+        let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
+        assert!(matches!(
+            dispatcher.try_intercept_apply3("erlang", "apply", 3, false, &mut None),
+            Some(Ok(DispatchStep::Continue))
+        ));
+        assert!(core::ptr::eq(
+            dispatcher.cur_module.activated_module(),
+            handler.as_ref(),
+        ));
+        assert_eq!(dispatcher.process.x_regs[0], apply_m);
+        assert_eq!(dispatcher.process.x_regs[1], Term::atom_indexed(missing));
+        assert_eq!(dispatcher.process.x_regs[2], apply_a);
+        assert_eq!(dispatcher.process.call_stack.len(), 1);
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
