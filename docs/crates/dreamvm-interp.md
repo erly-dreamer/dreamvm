@@ -639,6 +639,14 @@ resident builds the return or exception, including nested native-import and
 module-list results. No `Term` or `OffHeapTerm` conversion crosses the selected
 reply boundary.
 
+A retained `load_binary` hard purge is also an exit-signal barrier. The process
+keeps the exact purge trap and queued signals through its caller-owned scan and
+the code service's final publication result. Selected slot entry suppresses its
+ordinary high-priority signal drain only in those two states. It finishes the
+scan and final result first, then drains the queued signals before processing a
+pending exception or executing any post-load BEAM instruction. Other
+load-binary waits do not gain this deferral.
+
 The release-install ERTS guard uses the same service. It submits the release
 root and target version, traps at the current call instruction, and retries
 with the original argument after the worker reads `releases/RELEASES`.

@@ -1695,6 +1695,14 @@ as a process exit, so an abnormal one is fatal to a parked non-trapping owner
 and never leaves it alive with its operation quietly abandoned. Nothing queued
 is discarded, and no bytecode runs between the fatal signal and the death.
 
+The narrow exception is a retained `code:load_binary/3` hard purge. DREAM keeps
+that caller's exact trap through the old-generation scan and the code service's
+final publication result because the service already owns the validated
+candidate independently. An exit signal remains queued across both phases and
+is drained immediately after the final result, before a pending exception or
+post-load BEAM instruction. Ordinary purge traps and other retained operations
+keep the interrupt behavior above.
+
 OTP authority: `erl_proc_sig_queue.c` `erts_proc_sig_handle_incoming` folds
 every signal it reaches and stops at the one that starts the exit;
 `erts_proc_sig_handle_exit` then drains the remainder, answering a queued

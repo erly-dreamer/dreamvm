@@ -21441,6 +21441,28 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.pending_module_activation_retry.is_some()
     }
 
+    /// Whether a retained `code:load_binary/3` hard purge has finished its
+    /// caller-owned scan but still awaits the code service's final result.
+    ///
+    /// The scheduler uses this root-free observation only to preserve the
+    /// exact parked trap while an already-queued exit remains behind the
+    /// publication barrier. The move-only control and its completion future
+    /// stay owned by this process.
+    #[doc(hidden)]
+    pub fn has_retained_load_binary_signal_barrier(&self) -> bool {
+        self.pending_load_binary_purge
+            .as_ref()
+            .is_some_and(|pending| {
+                matches!(
+                    pending,
+                    PendingLoadBinaryPurge::AwaitingFinal {
+                        drain_deferred_hard_signals: true,
+                        ..
+                    }
+                )
+            })
+    }
+
     fn restore_module_activation_retry_x0(&mut self) {
         let Some(pending) = self.pending_module_activation_retry.as_mut() else {
             return;
@@ -46624,8 +46646,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn run_slot<const JIT: bool>(&mut self) -> Result<ProcessWord, InterpError> {
         #[cfg(feature = "term-heap-kernel-migration")]
         let inline_apply = self.inline_apply_active();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let pending_introspect = self.has_pending_introspect();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let pending_system_code_checks = self.has_pending_system_code_checks();
+        let pending_purge_scan = self.has_pending_purge_scan();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let pending_hard_purge = self.has_pending_hard_purge();
+        let drain_load_binary_hard_signals = self.process.has_retained_load_binary_signal_barrier();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let defer_load_binary_hard_signals = drain_load_binary_hard_signals
+            || (pending_purge_scan
+                && matches!(
+                    self.process.pending_load_binary_purge.as_ref(),
+                    Some(PendingLoadBinaryPurge::Initial(_))
+                ));
         #[cfg(feature = "term-heap-kernel-migration")]
         if !inline_apply
+            && !defer_load_binary_hard_signals
             && self
                 .proc_ctx
                 .as_ref()
@@ -46637,26 +46675,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 drain_signals(context, &caller)?;
             }
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let pending_introspect = self.has_pending_introspect();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let pending_system_code_checks = self.has_pending_system_code_checks();
-        let pending_purge_scan = self.has_pending_purge_scan();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let pending_hard_purge = self.has_pending_hard_purge();
-        let drain_load_binary_hard_signals = self
-            .process
-            .pending_load_binary_purge
-            .as_ref()
-            .is_some_and(|pending| {
-                matches!(
-                    pending,
-                    PendingLoadBinaryPurge::AwaitingFinal {
-                        drain_deferred_hard_signals: true,
-                        ..
-                    }
-                )
-            });
 
         #[cfg(feature = "unsafe-jit")]
         if self.process.native_recursion.is_some()

@@ -176,6 +176,16 @@ fn cfg_block<'a>(source: &'a str, marker: &str) -> &'a str {
     &source[start..close]
 }
 
+fn assert_ordered(source: &str, markers: &[&str], contract: &str) {
+    let mut cursor = 0usize;
+    for marker in markers {
+        let offset = source[cursor..]
+            .find(marker)
+            .unwrap_or_else(|| panic!("{contract}: missing `{marker}`"));
+        cursor += offset + marker.len();
+    }
+}
+
 fn strip_cfg_test_modules(mut source: String) -> String {
     while let Some((attribute_start, module_start)) = next_cfg_test_module(&source) {
         let semicolon = source[module_start..]
@@ -937,6 +947,113 @@ fn callable_generation_authority_and_holder_census_is_exact() {
         interp.matches("drain_deferred_hard_signals").count(),
         4,
         "one structural flag carries the local hard-scan signal-drain obligation"
+    );
+
+    let final_signal_barrier = rust_item(interp, "pub fn has_retained_load_binary_signal_barrier(");
+    assert!(final_signal_barrier.contains(
+        "PendingLoadBinaryPurge::AwaitingFinal {\n                        drain_deferred_hard_signals: true,"
+    ));
+    assert!(!final_signal_barrier.contains("PendingLoadBinaryPurge::Initial"));
+    assert!(!final_signal_barrier.contains("control."));
+
+    let interrupt = rust_item(drain, "pub(crate) fn interrupt_trap_with_exit_signal(");
+    assert!(interrupt.contains(
+        "!process.has_pending_fatal_exit()\n                    || (scan.is_hard\n                        && scan.purpose == dreamvm_process::PendingPurgePurpose::ResumeLoadBinary)"
+    ));
+    assert!(interrupt.contains("task.interp.has_retained_load_binary_signal_barrier()"));
+    let preserved_trap = cfg_block(
+        interrupt,
+        "if surviving_purge_in_flight || surviving_load_binary_final",
+    );
+    assert_eq!(
+        preserved_trap.matches("publish_pending_trap(pid)").count(),
+        1,
+        "the exact retained load-binary barrier republishes one existing trap"
+    );
+    assert!(preserved_trap.contains("return;"));
+    for forbidden in [
+        "take_pending_trap_for_terminal",
+        "fold_parked_signals",
+        ".abort(",
+        "pending_trap = None",
+    ] {
+        assert!(
+            !preserved_trap.contains(forbidden),
+            "the retained barrier must not consume authority through `{forbidden}`"
+        );
+    }
+    assert_ordered(
+        interrupt,
+        &[
+            "if surviving_purge_in_flight || surviving_load_binary_final",
+            "with_resident(pid, |p| p.has_pending_fatal_exit())",
+            "take_pending_trap_for_terminal(pid)",
+            "fold_parked_signals(pid)",
+        ],
+        "retained load-binary trap preservation precedes the generic fatal terminal",
+    );
+
+    let run_slot = rust_item(interp, "fn run_slot<const JIT: bool>(");
+    assert!(run_slot.contains(
+        "let defer_load_binary_hard_signals = drain_load_binary_hard_signals\n            || (pending_purge_scan\n                && matches!(\n                    self.process.pending_load_binary_purge.as_ref(),\n                    Some(PendingLoadBinaryPurge::Initial(_))"
+    ));
+    let selected_early_drain = cfg_block(run_slot, "if !inline_apply");
+    assert!(selected_early_drain.contains("&& !defer_load_binary_hard_signals"));
+    assert_eq!(selected_early_drain.matches("drain_signals(").count(), 1);
+    let final_signal_drain = cfg_block(run_slot, "if drain_load_binary_hard_signals");
+    assert_eq!(final_signal_drain.matches("drain_signals(").count(), 1);
+    assert_ordered(
+        run_slot,
+        &[
+            "let pending_purge_scan = self.has_pending_purge_scan();",
+            "let drain_load_binary_hard_signals = self",
+            "if !inline_apply",
+            "if pending_purge_scan && let Some(future) = self.finish_pending_purge_scan()",
+            "if let Some(future) = self.finish_pending_load_binary_purge()",
+            "if drain_load_binary_hard_signals",
+            "let deferred_message =",
+        ],
+        "slot entry retains the scan and final barriers before draining signals or dispatching bytecode",
+    );
+
+    let settle_load_binary = rust_item(interp, "fn settle_load_binary_purge(");
+    assert_ordered(
+        settle_load_binary,
+        &[
+            "control.continue_after_purge()",
+            "let future = control.completion_future();",
+            "PendingLoadBinaryPurge::AwaitingFinal {",
+            "drain_deferred_hard_signals,",
+            "future",
+        ],
+        "the process decides once and retains its exact final completion before parking",
+    );
+
+    let install_single = rust_item(sched_code_service, "fn install_single_code_operation(");
+    assert_ordered(
+        install_single,
+        &[
+            "self.commit_code_service_candidates(vec![staged])",
+            "self.finish_code_operation(reply);",
+        ],
+        "the code service publishes the retained candidate before completing the caller",
+    );
+    let commit_candidates = rust_item(sched_code_service, "fn commit_code_service_candidates(");
+    assert_ordered(
+        commit_candidates,
+        &[
+            ".commit_staged_modules_for_publication(tokens)",
+            ".register_batch(activated, true)",
+            ".finish_generation_publication(generation_receipt)",
+            "Ok(())",
+        ],
+        "generation and dispatch publication seal before the retained completion",
+    );
+    let complete_operation = rust_item(sched_code_service, "fn complete_taken_code_operation(");
+    assert_eq!(
+        complete_operation.matches("control.complete(").count(),
+        4,
+        "test-observable and ordinary cfg twins complete the default or selected owner exactly once"
     );
 
     let run_one_slot = rust_item(run_loop, "fn run_one_slot(");

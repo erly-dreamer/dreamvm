@@ -16226,21 +16226,34 @@ impl Scheduler {
         // process that made the request. DREAM retains both soft-scan waits and
         // hard-purge victim progress on the trapped caller, so a trappable exit
         // must not cancel either trap and strand the body-once continuation.
-        // Leave the signal queued and keep polling the purge; the interpreter
-        // drains it immediately after the completion barrier, before any
-        // post-purge BEAM instruction can run. A fatal signal takes the
-        // ordinary terminal path below and may discard the caller-owned scan.
+        // A fatal exit ordinarily takes the terminal path below. The one exact
+        // exception is a hard scan that authorizes a retained
+        // `code:load_binary/3` candidate: the code service already owns that
+        // candidate independently, so the caller must keep its trap until the
+        // scan decision and final publication result are both delivered. Leave
+        // the signal queued in either barrier phase; the interpreter drains it
+        // before any post-load BEAM instruction can run.
         let surviving_purge_in_flight = self
             .kernel
             .with_resident(pid, |process| {
-                process
+                let Some(scan) = process
                     .rare_opt()
                     .and_then(|rare| rare.pending_purge_scan.as_ref())
-                    .is_some()
-                    && !process.has_pending_fatal_exit()
+                else {
+                    return false;
+                };
+                !process.has_pending_fatal_exit()
+                    || (scan.is_hard
+                        && scan.purpose == dreamvm_process::PendingPurgePurpose::ResumeLoadBinary)
             })
             .unwrap_or(false);
-        if surviving_purge_in_flight {
+        let surviving_load_binary_final = self
+            .kernel
+            .with_beam_task(pid, |task| {
+                task.interp.has_retained_load_binary_signal_barrier()
+            })
+            .unwrap_or(false);
+        if surviving_purge_in_flight || surviving_load_binary_final {
             self.kernel
                 .with_resident_ops(|residents| residents.publish_pending_trap(pid));
             return;
