@@ -17,7 +17,7 @@ use dreamvm_ir::{
     PortableModuleAtomImage, Register, lower,
 };
 use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason, SchedulerSet};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
 
 const PURGER_HOME: usize = 0;
@@ -72,7 +72,8 @@ fn version_module(atoms: &AtomTable, version: i64) -> (DreamModule, AtomIndex) {
 struct Scenario {
     schedulers: Vec<Scheduler>,
     placement: Arc<Mutex<HashMap<LocalPidKey, usize>>>,
-    module_v1: Arc<ActivatedExecutionModule>,
+    old_self_purger_module: Arc<ActivatedExecutionModule>,
+    driver_module: Arc<ActivatedExecutionModule>,
     module_name: AtomIndex,
     holder: DreamPid,
     holders: Vec<DreamPid>,
@@ -228,20 +229,26 @@ fn stage_old_frames_on_sibling(bootstrap_function: &str, expected_holders: usize
     Scenario {
         schedulers,
         placement,
-        module_v1: arc_v1,
+        old_self_purger_module: arc_v1,
+        driver_module: arc_v2,
         module_name,
         holder,
         holders,
     }
 }
 
-fn spawn_driver(scenario: &mut Scenario, function: &str, args: Vec<Term>) -> DreamPid {
+fn spawn_driver_from(
+    scenario: &mut Scenario,
+    module: Arc<ActivatedExecutionModule>,
+    function: &str,
+    args: Vec<Term>,
+) -> DreamPid {
     let function = scenario.schedulers[PURGER_HOME]
         .atom_table()
         .intern(function)
         .expect("intern driver function");
     let driver = scenario.schedulers[PURGER_HOME].spawn_activated_module(
-        Arc::clone(&scenario.module_v1),
+        module,
         EntryPoint { function, args },
         SpawnOpts::default(),
     );
@@ -257,6 +264,18 @@ fn spawn_driver(scenario: &mut Scenario, function: &str, args: Vec<Term>) -> Dre
             PURGER_HOME,
         );
     driver
+}
+
+fn spawn_driver(scenario: &mut Scenario, function: &str, args: Vec<Term>) -> DreamPid {
+    let current = scenario.schedulers[PURGER_HOME]
+        .acquire_current_dispatch_module(&scenario.module_name)
+        .expect("purge fixture retains its current generation");
+    assert!(
+        Arc::ptr_eq(&current, &scenario.driver_module),
+        "a purge observer must execute current code rather than join the old-code victims"
+    );
+    let driver_module = Arc::clone(&scenario.driver_module);
+    spawn_driver_from(scenario, driver_module, function, args)
 }
 
 fn run_driver(scenario: &mut Scenario, function: &str, args: Vec<Term>) -> Term {
@@ -383,39 +402,31 @@ fn killing_the_purger_does_not_abandon_remaining_victim_batches() {
     let mut scenario = stage_old_frames_on_sibling("bootstrap_many", 12);
     let module = Term::atom_indexed(scenario.module_name.clone());
     let victims = scenario.holders.clone();
-    let driver = spawn_driver(&mut scenario, "do_purge", vec![module]);
-    let mut injected_exit = false;
-    let mut driver_returned = false;
+    let old_self_purger = Arc::clone(&scenario.old_self_purger_module);
+    let driver = spawn_driver_from(&mut scenario, old_self_purger, "do_purge", vec![module]);
+    let mut saw_bounded_batch = false;
+    let mut driver_returned_normally = false;
     for _ in 0..5_000 {
         match scenario.schedulers[PURGER_HOME].run_one() {
-            RunResult::Exited(pid, _, _) if pid == driver => driver_returned = true,
+            RunResult::Exited(pid, reason, _) if pid == driver => {
+                driver_returned_normally = matches!(reason, SchedulerExitReason::Normal);
+            }
             RunResult::Exception(pid, _) if pid == driver => {}
             RunResult::NodeTerminated(reason) => panic!("node terminated: {reason:?}"),
             _ => {}
         }
 
-        if !injected_exit {
-            let first_batch_outstanding = scenario.schedulers[PURGER_HOME]
-                .test_with_resident(&driver, |process| {
-                    process
-                        .rare_opt()
-                        .and_then(|rare| rare.pending_purge_scan.as_ref())
-                        .and_then(|scan| scan.completion.as_ref())
-                        .is_some_and(|completion| {
-                            completion.in_flight.len() == 10 && !completion.waiting.is_empty()
-                        })
-                })
-                .unwrap_or(false);
-            if first_batch_outstanding {
-                // Model an untrappable exit aimed at the caller while its first
-                // bounded batch is still live and a second batch remains unsent.
-                scenario.schedulers[PURGER_HOME].test_with_resident_ops(|residents| {
-                    residents.kill_old_code_holders(std::slice::from_ref(&driver));
-                    residents.queue_wakeup(driver.clone());
-                });
-                injected_exit = true;
-            }
-        }
+        saw_bounded_batch |= scenario.schedulers[PURGER_HOME]
+            .test_with_resident(&driver, |process| {
+                process
+                    .rare_opt()
+                    .and_then(|rare| rare.pending_purge_scan.as_ref())
+                    .and_then(|scan| scan.completion.as_ref())
+                    .is_some_and(|completion| {
+                        completion.in_flight.len() == 10 && !completion.waiting.is_empty()
+                    })
+            })
+            .unwrap_or(false);
 
         for scheduler in scenario.schedulers.iter_mut().skip(1) {
             let _ = scheduler.run_one();
@@ -425,18 +436,18 @@ fn killing_the_purger_does_not_abandon_remaining_victim_batches() {
             .test_with_resident_ops(|residents| !residents.is_alive(&driver));
         let vm_live = scenario.schedulers[PURGER_HOME]
             .test_with_resident_ops(|residents| residents.vm_live_pids());
-        if injected_exit && driver_dead && victims.iter().all(|pid| !vm_live.contains(pid)) {
+        if saw_bounded_batch && driver_dead && victims.iter().all(|pid| !vm_live.contains(pid)) {
             break;
         }
     }
 
     assert!(
-        injected_exit,
-        "test must interrupt the caller while ten kills are outstanding and another batch waits"
+        saw_bounded_batch,
+        "the old-code purger must retain itself while ten kills are outstanding and another batch waits"
     );
     assert!(
-        !driver_returned,
-        "a killed purge caller must not return to BEAM"
+        !driver_returned_normally,
+        "the old-code purger must be killed after its sibling victim batches rather than return normally"
     );
     assert!(
         scenario.schedulers[PURGER_HOME]

@@ -1539,21 +1539,28 @@ fn process_info_on_trap_parked_target_does_not_wedge() {
     // Each snapshot key, probed by its own short-lived introspector. Before the
     // fix EVERY one of these `drive_until_exit` calls returned `None` (hung).
     let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+    let i_atoms = AtomTable::default();
+    let (i_mod, i_fun) = process_info_probe_module(&i_atoms);
+    let probe_module = sched
+        .activate_portable_module(std::sync::Arc::new(i_mod))
+        .expect("activate the retained process-info probe owner");
+    let probe_module_name = sched
+        .atom_table()
+        .existing("pi_introspect")
+        .expect("probe activation interns its module name");
     for key in [
         "current_function",
         "current_stacktrace",
         "status",
         "message_queue_len",
     ] {
-        let i_atoms = AtomTable::default();
-        let (i_mod, i_fun) = process_info_probe_module(&i_atoms);
-        let probe = spawn_portable(
-            &mut sched,
-            i_mod,
+        let probe = sched.spawn_activated_module(
+            std::sync::Arc::clone(&probe_module),
             EntryPoint {
-                function: i_fun,
+                function: i_fun.clone(),
                 args: vec![target_term.clone(), atom(key)],
             },
+            SpawnOpts::default(),
         );
         let result = drive_until_exit(&mut sched, &probe, 500).unwrap_or_else(|| {
             panic!("process_info(TrapWaitingPid, {key}) WEDGED -- the caller never resumed")
@@ -1595,6 +1602,23 @@ fn process_info_on_trap_parked_target_does_not_wedge() {
             "serving introspection off-slot must NOT wake the trap-parked target"
         );
     }
+
+    let current = sched
+        .acquire_current_dispatch_module(&probe_module_name)
+        .expect("the retained probe generation remains current");
+    assert!(
+        std::sync::Arc::ptr_eq(&current, &probe_module),
+        "every probe must execute through the one retained current generation"
+    );
+    assert!(
+        sched
+            .code_server()
+            .entry(probe_module_name.atom())
+            .expect("probe module entry")
+            .old_module()
+            .is_none(),
+        "reusing one activated probe owner must not create an old generation"
+    );
 }
 
 #[test]
