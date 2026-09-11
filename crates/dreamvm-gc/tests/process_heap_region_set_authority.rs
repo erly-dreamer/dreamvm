@@ -1232,7 +1232,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                 (
                     "crates/dreamvm-sched/tests/selected_call_fun_badarg_source_guard.rs"
                         .to_owned(),
-                    1,
+                    2,
                 ),
                 (
                     "crates/dreamvm-sched/tests/selected_exception_terminal_source_guard.rs"
@@ -1268,7 +1268,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                         .to_owned(),
                     2,
                 ),
-                ("crates/dreamvm-interp/src/lib.rs".to_owned(), 47),
+                ("crates/dreamvm-interp/src/lib.rs".to_owned(), 49),
                 ("crates/dreamvm-nif/src/selected.rs".to_owned(), 1),
                 ("crates/dreamvm-port/src/selected.rs".to_owned(), 1),
                 ("crates/dreamvm-process/src/inbox.rs".to_owned(), 8),
@@ -1299,7 +1299,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                     23,
                 ),
             ]),
-            "resident builder edges originate only from typed local-root inventories",
+            "resident builder edges, including the rooted selected lambda-undef fun and argument rebuilds, originate only from typed local-root inventories",
         ),
         (
             concat!("prepare_same_vm_process_cohort_", "install"),
@@ -1561,7 +1561,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         (
             concat!("metadata.finish_", "installed("),
             BTreeMap::from([
-                ("crates/dreamvm-error/src/exception.rs".to_owned(), 9),
+                ("crates/dreamvm-error/src/exception.rs".to_owned(), 10),
                 ("crates/dreamvm-interp/src/lib.rs".to_owned(), 3),
                 ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 7),
             ]),
