@@ -22,9 +22,15 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, NativeCall, NativeOutcome};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::BifVisibility;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::BifResolver;
 use dreamvm_term::{ReprView, Term};
 
 dreamvm_nif::inventory::submit! {
@@ -108,13 +114,23 @@ fn drive_caller(dir: &Path, caller: &str) -> Term {
 }
 
 fn drive_caller_with(dir: &Path, caller: &str, configure: impl FnOnce(&mut Scheduler)) -> Term {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    drive_caller_with_bif_table(dir, caller, BifTable::new(), configure)
+}
+
+fn drive_caller_with_bif_table(
+    dir: &Path,
+    caller: &str,
+    bif_table: BifTable,
+    configure: impl FnOnce(&mut Scheduler),
+) -> Term {
+    let lowering_bif_table = bif_table.clone();
+    let mut sched = Scheduler::new(AtomTable::default(), bif_table);
     configure(&mut sched);
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
     let bytes = std::fs::read(dir.join(format!("{caller}.beam"))).expect("read caller .beam");
     let repr = dreamvm_loader::parse_beam(&bytes).expect("parse caller");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower caller");
+    let module: DreamModule = lower(&repr, &lowering_bif_table).expect("lower caller");
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact caller owner");
@@ -139,6 +155,44 @@ fn drive_caller_with(dir: &Path, caller: &str, configure: impl FnOnce(&mut Sched
         }
     }
     panic!("entry did not reach a terminal state in 4000 slots")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_code_path_shape_bif_table() -> BifTable {
+    fn unexpected_scaffold_bif<'call>(
+        _call: &mut NativeCall<'call>,
+        _args: BifArgs<'call>,
+    ) -> NativeOutcome<'call> {
+        panic!("selected code-path lowering scaffold must never execute")
+    }
+
+    let mut bif_table = BifTable::new();
+    bif_table.extend_process_bif_resolver();
+    let missing = dreamvm_bif_erlang::CANONICAL_BIFS
+        .iter()
+        .copied()
+        .filter(|&(module, function, arity)| {
+            let module =
+                erly_symbols::Atom::from_utf8(module.as_bytes()).expect("canonical module atom");
+            let function = erly_symbols::Atom::from_utf8(function.as_bytes())
+                .expect("canonical function atom");
+            bif_table.resolve_bif(&module, &function, arity).is_none()
+        })
+        .map(|(module, function, arity)| BifRegistration {
+            module,
+            function,
+            arity,
+            cost_model: BifCostModel::Constant(1),
+            func: unexpected_scaffold_bif,
+            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+            capability: None,
+            visibility: BifVisibility::Public,
+            native_impl: env!("CARGO_PKG_NAME"),
+            origin: module_path!(),
+        })
+        .collect::<Vec<_>>();
+    bif_table.extend_entries(missing);
+    bif_table
 }
 
 #[test]
@@ -263,6 +317,11 @@ fn code_path_service_rejects_non_otp_argument_shapes() {
         return;
     };
     let dir = unique_tmpdir("path-argument-shapes");
+    std::fs::write(
+        dir.join("code.beam"),
+        dreamvm_test_fixtures::fixture_bytes("otp/code"),
+    )
+    .expect("write committed OTP code.beam");
     compile(
         &erlc,
         &dir,
@@ -283,7 +342,15 @@ fn code_path_service_rejects_non_otp_argument_shapes() {
               classify(fun() -> code:replace_path(sample, <<\"path\">>) end)}.\n",
     );
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let result = drive_caller(&dir, "code_path_argument_caller");
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let result = drive_caller_with_bif_table(
+        &dir,
+        "code_path_argument_caller",
+        selected_code_path_shape_bif_table(),
+        |_| {},
+    );
     let fields = result.as_tuple().expect("argument classification tuple");
     assert_eq!(fields.len(), 7);
     assert!(fields.iter().all(|field| {
