@@ -121,6 +121,7 @@ fn drive_preemptible(
         .expect("node atom");
     let pid = Pid::external(erly_symbols::Pid::new(node, 0, 0, 0));
     let mut process = dreamvm_interp::Process::new(pid);
+    process.seed_activated_dispatch_module(Arc::clone(module));
     process.set_args(args);
     process.ip = module
         .module()
@@ -164,6 +165,7 @@ fn shared_match_context_falls_back_without_mutating_its_alias() {
         .expect("node atom");
     let pid = Pid::external(erly_symbols::Pid::new(node, 0, 0, 0));
     let mut process = dreamvm_interp::Process::new(pid);
+    process.seed_activated_dispatch_module(Arc::clone(&module));
     process.x_regs[0] = context;
     process.x_regs[1] = Term::int(0);
     process.ip = module

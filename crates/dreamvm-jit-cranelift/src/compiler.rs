@@ -27583,7 +27583,7 @@ mod tests {
 
     #[cfg(feature = "unsafe-jit")]
     fn retained_bytecode_outcome(
-        owner: &ActivatedExecutionModule,
+        owner: &Arc<ActivatedExecutionModule>,
         function: &AtomIndex,
         arity: u32,
         args: &[Term],
@@ -27595,21 +27595,23 @@ mod tests {
             .expect("node atom");
         let pid = dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 0, 0, 0));
         let mut process = dreamvm_interp::Process::new(pid);
+        process.seed_activated_dispatch_module(Arc::clone(owner));
         process.set_args(args);
         process.ip = owner
             .module()
             .resolve_function(function.atom(), arity)
             .expect("fixture entry resolves");
         process.fcalls = budget;
-        let outcome = dreamvm_interp::Dispatcher::new(&mut process, owner, bif_table, None)
-            .with_preemptible(true)
-            .run();
+        let outcome =
+            dreamvm_interp::Dispatcher::new(&mut process, owner.as_ref(), bif_table, None)
+                .with_preemptible(true)
+                .run();
         (outcome, budget - process.fcalls)
     }
 
     #[cfg(feature = "unsafe-jit")]
     fn retained_bytecode_execution(
-        owner: &ActivatedExecutionModule,
+        owner: &Arc<ActivatedExecutionModule>,
         function: &AtomIndex,
         arity: u32,
         args: &[Term],
@@ -27661,11 +27663,12 @@ mod tests {
     fn resume_retained_unwind(
         process: &mut dreamvm_interp::Process,
         frames: Vec<dreamvm_interp::UnwoundFrame>,
-        owner: &ActivatedExecutionModule,
+        owner: &Arc<ActivatedExecutionModule>,
         bif_table: &BifTable,
     ) -> Result<Term, dreamvm_interp::InterpError> {
         reconstruct_retained_unwind(process, frames);
-        dreamvm_interp::Dispatcher::new(process, owner, bif_table, None)
+        process.seed_activated_dispatch_module(Arc::clone(owner));
+        dreamvm_interp::Dispatcher::new(process, owner.as_ref(), bif_table, None)
             .with_preemptible(true)
             .run()
     }
@@ -27673,15 +27676,16 @@ mod tests {
     #[cfg(feature = "unsafe-jit")]
     fn run_bytecode_slots(
         process: &mut dreamvm_interp::Process,
-        owner: &ActivatedExecutionModule,
+        owner: &Arc<ActivatedExecutionModule>,
         bif_table: &BifTable,
         slot_budget: i32,
         mut reductions: i32,
     ) -> (Result<Term, dreamvm_interp::InterpError>, i32, usize) {
         let mut yields = 0;
+        process.seed_activated_dispatch_module(Arc::clone(owner));
         loop {
             let before = process.fcalls;
-            let outcome = dreamvm_interp::Dispatcher::new(process, owner, bif_table, None)
+            let outcome = dreamvm_interp::Dispatcher::new(process, owner.as_ref(), bif_table, None)
                 .with_preemptible(true)
                 .run();
             reductions += before - process.fcalls;
@@ -28049,7 +28053,7 @@ mod tests {
         );
 
         let (bytecode_result, bytecode_reductions) = retained_bytecode_execution(
-            fallback_module.as_ref(),
+            &fallback_module,
             &fallback_function,
             fallback_arity,
             &args,
@@ -28280,7 +28284,7 @@ mod tests {
         let bytecode_counter =
             dispatch_test_bif(&bif_table, "counters", "new", &[Term::int(1), Term::nil()]);
         let (bytecode_result, bytecode_reductions) = retained_bytecode_execution(
-            fixture.module.as_ref(),
+            &fixture.module,
             &fixture.function,
             fixture.arity,
             &[bytecode_counter.clone(), Term::int(ITERATIONS)],
@@ -28447,7 +28451,7 @@ mod tests {
         };
         let retained_reductions = BUDGET - retained_fcalls;
         let (bytecode_result, bytecode_reductions) = retained_bytecode_execution(
-            fixture.module.as_ref(),
+            &fixture.module,
             &fixture.function,
             fixture.arity,
             &args,
@@ -28531,7 +28535,7 @@ mod tests {
         );
 
         let (receive_result, receive_reductions) = retained_bytecode_execution(
-            fixture.module.as_ref(),
+            &fixture.module,
             &receive,
             receive_arity,
             &[],
@@ -28653,7 +28657,7 @@ mod tests {
         );
 
         let (result, reductions) =
-            retained_bytecode_execution(module.as_ref(), &function, arity, &[], &bif_table, BUDGET);
+            retained_bytecode_execution(&module, &function, arity, &[], &bif_table, BUDGET);
         assert_eq!(result, Term::atom("badarity_caught".parse().expect("atom")));
         assert!(reductions > 0);
     }
@@ -28808,7 +28812,7 @@ mod tests {
         }
 
         let (result, reductions) = retained_bytecode_execution(
-            retained.module.as_ref(),
+            &retained.module,
             &retained.function,
             retained.arity,
             &[Term::int(19), Term::int(23)],
@@ -29010,7 +29014,7 @@ mod tests {
         assert!(hook.cache.borrow().compiled.is_empty());
 
         let (bytecode_result, _) = retained_bytecode_execution(
-            retained.module.as_ref(),
+            &retained.module,
             &retained.function,
             retained.arity,
             args,
@@ -29171,7 +29175,7 @@ mod tests {
         );
 
         let (bytecode_result, bytecode_reductions) = retained_bytecode_execution(
-            fallback_module.as_ref(),
+            &fallback_module,
             &fallback_function,
             fallback_arity,
             args,
@@ -29324,7 +29328,7 @@ mod tests {
         bytecode_process.fcalls = SLOT_BUDGET;
         let (bytecode_outcome, bytecode_reductions, bytecode_yields) = run_bytecode_slots(
             &mut bytecode_process,
-            fixture.module.as_ref(),
+            &fixture.module,
             &bif_table,
             SLOT_BUDGET,
             0,
@@ -29464,11 +29468,11 @@ mod tests {
         );
 
         let resumed_outcome =
-            resume_retained_unwind(&mut process, frames, fixture.module.as_ref(), &bif_table);
+            resume_retained_unwind(&mut process, frames, &fixture.module, &bif_table);
         let resumed_reductions = BUDGET - process.fcalls;
 
         let (bytecode_outcome, bytecode_reductions) = retained_bytecode_outcome(
-            fixture.module.as_ref(),
+            &fixture.module,
             &fixture.function,
             fixture.arity,
             args,
@@ -29561,7 +29565,7 @@ mod tests {
         );
 
         let (bytecode_outcome, bytecode_reductions) = retained_bytecode_outcome(
-            fixture.module.as_ref(),
+            &fixture.module,
             &fixture.function,
             fixture.arity,
             args,
@@ -29593,8 +29597,7 @@ mod tests {
             let LeafJitOutcome::Unwound { frames } = outcome else {
                 panic!("{context} must unwind into bytecode");
             };
-            let resumed =
-                resume_retained_unwind(&mut process, frames, fixture.module.as_ref(), &bif_table);
+            let resumed = resume_retained_unwind(&mut process, frames, &fixture.module, &bif_table);
             (resumed, BUDGET - process.fcalls)
         };
 
@@ -29648,7 +29651,7 @@ mod tests {
         assert_eq!(&fallback_regs[..args.len()], args);
         assert_eq!(fallback_fcalls, BUDGET);
         let (fallback_outcome, fallback_reductions) = retained_bytecode_outcome(
-            fixture.module.as_ref(),
+            &fixture.module,
             &fixture.function,
             fixture.arity,
             &fallback_regs[..args.len()],
@@ -29765,7 +29768,7 @@ mod tests {
         );
 
         let (bytecode_result, bytecode_reductions) = retained_bytecode_execution(
-            fixture.module.as_ref(),
+            &fixture.module,
             &fixture.function,
             fixture.arity,
             &args,
@@ -30115,12 +30118,7 @@ mod tests {
                 handles.push(scope.spawn(move || {
                     let args = args();
                     let (expected_result, _) = retained_bytecode_execution(
-                        module.as_ref(),
-                        &function,
-                        arity,
-                        &args,
-                        &bif_table,
-                        BUDGET,
+                        &module, &function, arity, &args, &bif_table, BUDGET,
                     );
                     let hook = retained_test_hook(&bif_table, registration);
                     hook.sync_epoch(&epoch);

@@ -65,6 +65,7 @@ fn interpreter_result(
         .expect("node atom");
     let pid = Pid::external(erly_symbols::Pid::new(node, 0, 0, 0));
     let mut process = dreamvm_interp::Process::new(pid);
+    process.seed_activated_dispatch_module(Arc::clone(module));
     process.set_args(&case.args);
     process.ip = module
         .module()
