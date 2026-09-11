@@ -3,6 +3,9 @@
 use std::fs;
 use std::path::Path;
 
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
 fn declaration_body<'a>(source: &'a str, declaration: &str) -> &'a str {
     let start = source.find(declaration).expect("guarded declaration");
     let open = start + source[start..].find('{').expect("declaration opens");
@@ -214,6 +217,7 @@ fn selected_code_ensure_loaded_uses_lexical_admission_and_the_code_service_termi
             "scheduler lost frozen code:ensure_loaded/1 transaction law: {required}"
         );
     }
+
     let completion = declaration_body(&scheduler, "fn selected_code_completion(");
     assert!(completion.contains("dreamvm_error::resume::return_build"));
     assert!(completion.contains("builder.select_result(value)"));
@@ -792,6 +796,35 @@ fn selected_code_delete_uses_lexical_admission_and_the_code_service_terminal() {
             "scheduler lost code:delete/1 apply law: {required}"
         );
     }
+    let module_registry = fs::read_to_string(
+        manifest
+            .parent()
+            .expect("workspace crates directory")
+            .join("dreamvm-sched/src/module_registry.rs"),
+    )
+    .expect("scheduler module-registry source");
+    let remove = rust_source::item(&module_registry, "pub(crate) fn remove(");
+    let remove_code = rust_source::code(remove);
+    rust_source::ordered(
+        &remove_code,
+        &[
+            "if !current.dispatch.contains_key(module)",
+            "return false;",
+            "let mut next = (*current).clone();",
+            "next.etf_active.extend(next.etf_staged.drain());",
+            "dispatch.remove(module);",
+            "next.exports.retain",
+            "next.all_functions",
+            "self.owner.publish_code(next);",
+        ],
+    );
+    assert_eq!(
+        remove_code
+            .matches("next.etf_active.extend(next.etf_staged.drain());")
+            .count(),
+        1,
+        "one successful delete owns exactly one ETF staging promotion",
+    );
     let completion = declaration_body(&scheduler, "fn selected_code_completion(");
     assert!(completion.contains("dreamvm_error::resume::return_build"));
     assert!(completion.contains("builder.select_result(value)"));

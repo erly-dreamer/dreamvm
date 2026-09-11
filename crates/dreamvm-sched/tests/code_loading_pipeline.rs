@@ -1250,6 +1250,7 @@ fn code_delete_promotes_staged_etf_entry_soft_purge_does_not_and_empty_finish_fl
         })
         .collect();
     let purge_stub = export_ext_binary_literal("purge_lifecycle_stub", "soft_purge", 0);
+    let failed_delete_stub = export_ext_binary_literal("purge_lifecycle_stub", "failed_delete", 0);
     let delete_stub = export_ext_binary_literal("purge_lifecycle_stub", "delete", 0);
     let finish_stub = export_ext_binary_literal("purge_lifecycle_stub", "finish_loading", 0);
 
@@ -1270,6 +1271,12 @@ fn code_delete_promotes_staged_etf_entry_soft_purge_does_not_and_empty_finish_fl
              %% Load v2: v1 -> old, v2 -> curr.\n\
              {{module, purge_target}} = code:load_binary(purge_target, \"purge_target.beam\", V2),\n\
              true  = erlang:check_old_code(purge_target),\n\
+             %% An occupied old generation rejects delete and aborts its flip.\n\
+             FailedDeleteStub = {failed_delete_stub},\n\
+             _ = erlang:binary_to_term(FailedDeleteStub),\n\
+             false = safe(FailedDeleteStub),\n\
+             false = code:delete(purge_target),\n\
+             false = safe(FailedDeleteStub),\n\
              %% Trusted decode stages a stub. Soft purge performs no flip.\n\
              PurgeStub = {purge_stub},\n\
              _ = erlang:binary_to_term(PurgeStub),\n\
@@ -1282,6 +1289,8 @@ fn code_delete_promotes_staged_etf_entry_soft_purge_does_not_and_empty_finish_fl
              _ = erlang:binary_to_term(DeleteStub),\n\
              false = safe(DeleteStub),\n\
              true = code:delete(purge_target),\n\
+             true = safe(FailedDeleteStub),\n\
+             true = safe(PurgeStub),\n\
              true = safe(DeleteStub),\n\
              %% Even an empty finish_loading batch is a successful flip.\n\
              FinishStub = {finish_stub},\n\

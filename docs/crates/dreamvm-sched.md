@@ -244,6 +244,12 @@ the composite registry; there is no slot-local loaded-module list or later
 portable-module mirror. Instruction-pointer observations likewise borrow the
 exact activated dispatch owner, while portable `DreamModule` metadata remains
 an observation and lowering surface rather than execution authority.
+Successful module deletion promotes every staged ETF export entry while
+removing the current dispatch, export, and function views in the same snapshot
+swap. A rejected or absent deletion publishes no registry snapshot and leaves
+those entries staged for the next successful code-index flip. ETF export-entry
+visibility remains monotonic, so deleting a module never removes an already
+active error-handler stub.
 
 Facade and low-level seed assembly publish portable modules as one validated
 batch. Portable owners are only preactivation input. The scheduler activates

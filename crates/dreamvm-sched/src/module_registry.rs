@@ -576,7 +576,12 @@ impl ModuleRegistry {
         })
     }
 
-    /// Remove current dispatch, export, and function views with one swap.
+    /// Commit one successful delete with a single composite snapshot swap.
+    ///
+    /// The delete removes current dispatch, export, and function views while
+    /// promoting every staged ETF export entry into the monotonic active view.
+    /// An absent module returns before either half changes, so a failed delete
+    /// does not become an empty code-index flip.
     pub(crate) fn remove(&self, module: &AtomIndex) -> bool {
         let _writer = self
             .owner
@@ -588,6 +593,7 @@ impl ModuleRegistry {
             return false;
         }
         let mut next = (*current).clone();
+        next.etf_active.extend(next.etf_staged.drain());
         let mut dispatch = (*current.dispatch).clone();
         dispatch.remove(module);
         next.dispatch = Arc::new(dispatch);
