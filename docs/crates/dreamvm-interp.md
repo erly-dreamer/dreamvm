@@ -504,8 +504,12 @@ outer continuation. DREAM does not yet route this local-fun terminal through a
 custom `undefined_lambda/3` error-handler implementation.
 
 An external fun entered by the direct `CallFun` family admits the code
-server's current generation before deciding whether autoload is possible.
-Once the current export misses, the process's configured
+server's current generation before deciding whether autoload is possible. The
+process module table is a visibility cache, not execution authority, so a
+snapshot that predates compilation or activation cannot hide the latest
+current generation. Nor can a stale snapshot suppress autoload or supply a
+target-module undefined-function hook after the CodeServer has no current
+owner. Once the current export misses, the process's configured
 `undefined_function/3` handler has the first decision. A callable custom
 handler runs without loading the target. A configured custom module whose
 callback is unavailable raises the exact target-MFA `undef`; it does not fall
@@ -532,22 +536,25 @@ The same disposition governs external-fun callbacks entered by default native
 higher-order BIFs. The native body first yields a rooted, unentered callback;
 the next slot installs its arguments, in-flight state, and single sentinel,
 then enters the shared `CallFunLast` funnel in an explicit existing-sentinel
-mode. That mode adds no frame, performs no Y-slot or stack-word deallocation,
-and traces the callback as non-tail; the outer higher-order tail was already
-settled before the carrier existed. A callable custom handler becomes the
-callback body; a missing or private callback produces the target-MFA terminal;
-and stock policy converts an absent module to the unentered `PendingApplyFun`
-autoload carrier before joining the scheduler's shared coordinator. A current
-target owner with a missing export remains synchronous and does not create
-another module flight. Wrapper-load, activation, ready, failed, and
-spurious-wake paths preserve the original callback, caller owner, and
-tail-frame fact until one terminal is consumed. Immediate user, handler, and
-`undef` frame omission derives from `PendingApplyFun.omit_raise_site_frame`,
-not from the internal `CallFunLast` dispatch label. An exact callback terminal
-keeps its own frame instead of being relabeled as a fault in the surrounding
-higher-order BIF. Local funs remain distinct: their load attempt and
-`{Fun, Args, []}` terminal continue through the `undefined_lambda/3` contract
-described above, never through `undefined_function/3`.
+mode. Like every external-fun entry, the staged callback admits the
+CodeServer's exact current owner without relying on the process module-table
+snapshot. That mode adds no frame, performs no Y-slot or stack-word
+deallocation, and traces the callback as non-tail; the outer higher-order tail
+was already settled before the carrier existed. A callable custom handler
+becomes the callback body; a missing or private callback produces the
+target-MFA terminal; and stock policy converts an absent module to the
+unentered `PendingApplyFun` autoload carrier before joining the scheduler's
+shared coordinator. A current target owner with a missing export remains
+synchronous and does not create another module flight. Wrapper-load,
+activation, ready, failed, and spurious-wake paths preserve the original
+callback, caller owner, and tail-frame fact until one terminal is consumed.
+Immediate user, handler, and `undef` frame omission derives from
+`PendingApplyFun.omit_raise_site_frame`, not from the internal `CallFunLast`
+dispatch label. An exact callback terminal keeps its own frame instead of
+being relabeled as a fault in the surrounding higher-order BIF. Local funs
+remain distinct: their load attempt and `{Fun, Args, []}` terminal continue
+through the `undefined_lambda/3` contract described above, never through
+`undefined_function/3`.
 
 A dormant fun term owns no lease. A wire-decoded local fun is normalized
 against the receiver's current logical fun table before admission.

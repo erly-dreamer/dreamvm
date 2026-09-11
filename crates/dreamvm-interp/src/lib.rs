@@ -48723,6 +48723,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             target_function,
             arity,
             UndefinedFunctionEntryMode::Opcode { is_tail },
+            None,
         )
     }
 
@@ -48732,23 +48733,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         target_function: &AtomIndex,
         arity: u32,
         entry_mode: UndefinedFunctionEntryMode,
+        admitted_target_owner: Option<ExecutionModuleOwner>,
     ) -> Result<bool, InterpError> {
         let is_tail = entry_mode.is_tail();
         let handler_name = handle_undefined_function_atom_index();
-        let Some(module) = self
-            .proc_ctx
-            .as_ref()
-            .and_then(|c| c.module_table.as_ref())
-            .and_then(|mt| mt.get(target_module).cloned())
-        else {
+        let Some(module_owner) = admitted_target_owner.or_else(|| {
+            self.proc_ctx
+                .as_ref()
+                .and_then(|c| c.module_table.as_ref())
+                .and_then(|mt| mt.get(target_module).cloned())
+                .map(ExecutionModuleOwner::activated)
+        }) else {
             return Ok(false);
         };
         // `function_exported/3`, not merely "defined": OTP consults the export
         // table, so a module with a *private* `'$handle_undefined_function'/2`
         // still crashes with `undef`.
-        let module_ir = module.module();
+        let module_ir = module_owner.module();
         if !module_ir.metadata.exports.iter().any(|(name, arity)| {
-            module.atom(*name).is_some_and(|name| name == &handler_name) && *arity == 2
+            module_owner
+                .activated_module()
+                .atom(*name)
+                .is_some_and(|name| name == &handler_name)
+                && *arity == 2
         }) {
             return Ok(false);
         }
@@ -48756,7 +48763,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .functions
             .iter()
             .find(|f| {
-                module
+                module_owner
+                    .activated_module()
                     .atom(f.name)
                     .is_some_and(|name| name == &handler_name)
                     && f.arity == 2
@@ -48782,11 +48790,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .finish_selected_erl_debugger_reroute_args(Register::X(1))?;
 
             if is_tail {
-                self.enter_tail_module(ExecutionModuleOwner::activated(module));
+                self.enter_tail_module(module_owner);
             } else {
-                let caller = self
-                    .cur_module
-                    .replace(ExecutionModuleOwner::activated(module));
+                let caller = self.cur_module.replace(module_owner);
                 self.process.call_stack.push(ReturnFrame {
                     return_ip: self.process.ip + 1,
                     return_module: Some(caller),
@@ -48806,16 +48812,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             let args_list = self.args_list_for_undef(arity);
             if is_tail {
-                self.enter_tail_module(ExecutionModuleOwner::activated(module));
+                self.enter_tail_module(module_owner);
             } else if entry_mode.reuses_apply_sentinel() {
-                drop(
-                    self.cur_module
-                        .replace(ExecutionModuleOwner::activated(module)),
-                );
+                drop(self.cur_module.replace(module_owner));
             } else {
-                let caller = self
-                    .cur_module
-                    .replace(ExecutionModuleOwner::activated(module));
+                let caller = self.cur_module.replace(module_owner);
                 self.process.call_stack.push(ReturnFrame {
                     return_ip: self.process.ip + 1,
                     return_module: Some(caller),
@@ -74810,94 +74811,95 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let arity_usize = arity as usize;
         let mod_name = module.atom().as_str().to_owned();
         let fun_name = function.atom().as_str().to_owned();
+        let mut current_owner_for_handler = None;
         let dispatched = if let Some(ctx) = self.proc_ctx.as_mut() {
-            if let Some(ref mt) = ctx.module_table {
-                if mt.contains_key(module) {
-                    // The table establishes module visibility. The code
-                    // server independently admits the exact current owner.
-                    let target_owner =
-                        acquire_external_fun_generation(module, ctx.code_server.as_deref());
-                    let entry = target_owner.as_ref().and_then(|owner| {
-                        owner
-                            .module()
-                            .resolve_exported_function(function.atom(), arity)
-                    });
-                    if let (Some(ip), Some(target_owner)) = (entry, target_owner) {
-                        trace_dispatch(
-                            label,
-                            &mod_name,
-                            &fun_name,
-                            arity,
-                            DispatchOutcome::UserModule,
-                        );
-                        dreamvm_bif_erlang::trace::call_profile_enter(
-                            &self.process.pid,
-                            self.process.trace_flags,
-                            self.process.alloc_words,
-                            &mod_name,
-                            &fun_name,
-                            arity,
-                        );
-                        if self.process.trace_flags != 0 {
-                            let call_args: SmallVec<[Term; 4]> = (0..arity_usize)
-                                .map(|i| self.process.x_regs[i].clone())
-                                .collect();
-                            let cur_pid = self.process.pid.clone();
-                            let trace_ctx = TraceCallerContext {
-                                cur_module: self.cur_module.owner().dispatch_borrow(),
-                                cur_ip: self.process.ip,
-                                call_stack: &self.process.call_stack,
-                                tail_call: entry_mode.is_tail(),
-                            };
-                            let _ = maybe_emit_call_trace(
-                                &mut ctx.resident_ops,
-                                &cur_pid,
-                                &mod_name,
-                                &fun_name,
-                                arity,
-                                &call_args,
-                                trace_ctx,
-                            );
-                        }
-                        match entry_mode {
-                            ExternalFunEntryMode::Opcode { dealloc: Some(d) } => {
-                                self.process.y_top = self.process.y_top.saturating_sub(d as usize);
-                                self.process
-                                    .shrink_stack_words((d as usize).saturating_add(1));
-                                let caller = self.cur_module.replace(target_owner);
-                                if let Some(frame) =
-                                    self.process.call_stack.iter_mut().rev().find(|frame| {
-                                        frame.return_ip != TAIL_TRACE_RETURN_SENTINEL
-                                            && frame.return_ip != APPLY_FUN_RETURN_SENTINEL
-                                    })
-                                    && frame.return_module.is_none()
-                                {
-                                    frame.return_module = Some(caller);
-                                }
-                            }
-                            ExternalFunEntryMode::Opcode { dealloc: None } => {
-                                let caller = self.cur_module.replace(target_owner);
-                                self.process.call_stack.push(ReturnFrame {
-                                    return_ip: self.process.ip + 1,
-                                    return_module: Some(caller),
-                                    caller_y_top: self.process.y_top,
-                                    caller_stack_words: self.process.stack_words,
-                                    return_trace: None,
-                                });
-                            }
-                            ExternalFunEntryMode::ExistingApplySentinel { .. } => {
-                                drop(self.cur_module.replace(target_owner));
-                            }
-                        }
-                        self.process.ip = ip;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
+            // External funs always call the latest active generation. The
+            // process module table is a visibility cache and can predate a
+            // module compiled or activated during this process's lifetime, so
+            // exact CodeServer admission cannot depend on that snapshot. The
+            // shared MFA funnel has already settled native, intercept, and BIF
+            // precedence before reaching this user-module tail.
+            let mut target_owner =
+                acquire_external_fun_generation(module, ctx.code_server.as_deref());
+            let entry = target_owner.as_ref().and_then(|owner| {
+                owner
+                    .module()
+                    .resolve_exported_function(function.atom(), arity)
+            });
+            if let Some(ip) = entry {
+                let target_owner = target_owner
+                    .take()
+                    .expect("a resolved export retains its admitted current owner");
+                trace_dispatch(
+                    label,
+                    &mod_name,
+                    &fun_name,
+                    arity,
+                    DispatchOutcome::UserModule,
+                );
+                dreamvm_bif_erlang::trace::call_profile_enter(
+                    &self.process.pid,
+                    self.process.trace_flags,
+                    self.process.alloc_words,
+                    &mod_name,
+                    &fun_name,
+                    arity,
+                );
+                if self.process.trace_flags != 0 {
+                    let call_args: SmallVec<[Term; 4]> = (0..arity_usize)
+                        .map(|i| self.process.x_regs[i].clone())
+                        .collect();
+                    let cur_pid = self.process.pid.clone();
+                    let trace_ctx = TraceCallerContext {
+                        cur_module: self.cur_module.owner().dispatch_borrow(),
+                        cur_ip: self.process.ip,
+                        call_stack: &self.process.call_stack,
+                        tail_call: entry_mode.is_tail(),
+                    };
+                    let _ = maybe_emit_call_trace(
+                        &mut ctx.resident_ops,
+                        &cur_pid,
+                        &mod_name,
+                        &fun_name,
+                        arity,
+                        &call_args,
+                        trace_ctx,
+                    );
                 }
+                match entry_mode {
+                    ExternalFunEntryMode::Opcode { dealloc: Some(d) } => {
+                        self.process.y_top = self.process.y_top.saturating_sub(d as usize);
+                        self.process
+                            .shrink_stack_words((d as usize).saturating_add(1));
+                        let caller = self.cur_module.replace(target_owner);
+                        if let Some(frame) =
+                            self.process.call_stack.iter_mut().rev().find(|frame| {
+                                frame.return_ip != TAIL_TRACE_RETURN_SENTINEL
+                                    && frame.return_ip != APPLY_FUN_RETURN_SENTINEL
+                            })
+                            && frame.return_module.is_none()
+                        {
+                            frame.return_module = Some(caller);
+                        }
+                    }
+                    ExternalFunEntryMode::Opcode { dealloc: None } => {
+                        let caller = self.cur_module.replace(target_owner);
+                        self.process.call_stack.push(ReturnFrame {
+                            return_ip: self.process.ip + 1,
+                            return_module: Some(caller),
+                            caller_y_top: self.process.y_top,
+                            caller_stack_words: self.process.stack_words,
+                            return_trace: None,
+                        });
+                    }
+                    ExternalFunEntryMode::ExistingApplySentinel { .. } => {
+                        drop(self.cur_module.replace(target_owner));
+                    }
+                }
+                self.process.ip = ip;
+                true
             } else {
+                current_owner_for_handler = target_owner;
                 false
             }
         } else {
@@ -74910,11 +74912,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // A loaded module with a missing export is terminal. Only an absent
         // module under the stock handler may join the shared autoload flight.
         let already_failed = self.process.autoload_already_failed(module);
-        let module_present = self
-            .proc_ctx
-            .as_ref()
-            .and_then(|ctx| ctx.module_table.as_ref())
-            .is_some_and(|mt| mt.get(module).is_some());
+        let module_present = current_owner_for_handler.is_some();
         let handler_entry = if entry_mode.reuses_apply_sentinel() {
             UndefinedFunctionEntryMode::ExistingApplySentinel
         } else {
@@ -74942,13 +74940,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         let dispatched_to_handler = match handler {
-            UndefinedFunctionHandlerDisposition::StockDefault => self
-                .try_dispatch_module_undefined_handler_with_entry(
-                    module,
-                    function,
-                    arity,
-                    handler_entry,
-                )?,
+            UndefinedFunctionHandlerDisposition::StockDefault => {
+                if let Some(current_owner) = current_owner_for_handler {
+                    self.try_dispatch_module_undefined_handler_with_entry(
+                        module,
+                        function,
+                        arity,
+                        handler_entry,
+                        Some(current_owner),
+                    )?
+                } else {
+                    false
+                }
+            }
             UndefinedFunctionHandlerDisposition::CustomDispatched => true,
             UndefinedFunctionHandlerDisposition::CustomMissingTerminal => false,
         };
@@ -88690,7 +88694,181 @@ mod tests {
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
-    fn pending_external_mfa_user_export_reuses_sentinel_without_deallocation() {
+    fn external_fun_opcode_current_export_ignores_stale_process_visibility() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let target = publish_external_mfa_test_module(
+            &mut activation,
+            exported_external_mfa_test_module("external_opcode_user", "callback", 1),
+        );
+        let callback = external_fun(&atom_table, "external_opcode_user", "callback", 1);
+        let caller = minimal_module(vec![Instruction::Return]);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.x_regs[0] = Term::int(37);
+        process.ip = 17;
+        process.y_stack = vec![Term::int(5), Term::int(6)];
+        process.y_top = 2;
+        process.stack_words = 9;
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.module_table = Some(Arc::new(HashMap::new()));
+
+        let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
+        assert!(matches!(
+            dispatcher.dispatch_call_fun_term(callback, 1, "CallFun", None),
+            Ok(DispatchStep::Continue)
+        ));
+        assert!(core::ptr::eq(
+            dispatcher.cur_module.activated_module(),
+            target.as_ref(),
+        ));
+        assert_eq!(dispatcher.process.ip, 0);
+        assert_eq!(dispatcher.process.y_top, 2);
+        assert_eq!(dispatcher.process.stack_words, 9);
+        assert_eq!(dispatcher.process.call_stack.len(), 1);
+        let frame = &dispatcher.process.call_stack[0];
+        assert_eq!(frame.return_ip, 18);
+        assert!(core::ptr::eq(
+            frame
+                .return_module
+                .as_ref()
+                .expect("non-tail external fun retains its caller owner")
+                .activated_module(),
+            caller.as_ref(),
+        ));
+        assert_eq!(dispatcher.process.x_regs[0], Term::int(37));
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn external_fun_tail_opcode_preserves_frame_and_deallocates_once() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let target = publish_external_mfa_test_module(
+            &mut activation,
+            exported_external_mfa_test_module("external_opcode_tail", "callback", 1),
+        );
+        let callback = external_fun(&atom_table, "external_opcode_tail", "callback", 1);
+        let caller = minimal_module(vec![Instruction::Return]);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.x_regs[0] = Term::int(38);
+        process.ip = 19;
+        process.y_stack = vec![Term::int(5), Term::int(6), Term::int(7)];
+        process.y_top = 3;
+        process.stack_words = 12;
+        process.call_stack.push(ReturnFrame {
+            return_ip: 29,
+            return_module: None,
+            caller_y_top: 0,
+            caller_stack_words: 0,
+            return_trace: None,
+        });
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.module_table = Some(Arc::new(HashMap::new()));
+
+        let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
+        assert!(matches!(
+            dispatcher.dispatch_call_fun_term(callback, 1, "CallFunLast", Some(2)),
+            Ok(DispatchStep::Continue)
+        ));
+        assert!(core::ptr::eq(
+            dispatcher.cur_module.activated_module(),
+            target.as_ref(),
+        ));
+        assert_eq!(dispatcher.process.ip, 0);
+        assert_eq!(dispatcher.process.y_top, 1);
+        assert_eq!(dispatcher.process.stack_words, 9);
+        assert_eq!(dispatcher.process.call_stack.len(), 1);
+        let frame = &dispatcher.process.call_stack[0];
+        assert_eq!(frame.return_ip, 29);
+        assert!(core::ptr::eq(
+            frame
+                .return_module
+                .as_ref()
+                .expect("tail external fun stamps its existing caller frame")
+                .activated_module(),
+            caller.as_ref(),
+        ));
+        assert_eq!(dispatcher.process.x_regs[0], Term::int(38));
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn external_fun_absent_current_ignores_stale_process_module() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let stale_target = activate_test_module(
+            exported_external_mfa_test_module(
+                "external_opcode_absent",
+                "$handle_undefined_function",
+                2,
+            ),
+            &atom_table,
+        );
+        let target_name = stale_target
+            .atom(stale_target.module().name)
+            .expect("activated stale target name")
+            .clone();
+        let callback = external_fun(&atom_table, "external_opcode_absent", "callback", 1);
+        let caller = minimal_module(vec![Instruction::Return]);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.x_regs[0] = Term::int(39);
+        process.ip = 21;
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.module_table = Some(Arc::new(HashMap::from([(
+            target_name.clone(),
+            stale_target,
+        )])));
+
+        let error = {
+            let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
+            dispatcher
+                .dispatch_call_fun_term(callback, 1, "CallFun", None)
+                .expect_err("a stale process snapshot cannot execute deleted current code")
+        };
+        assert!(matches!(
+            error,
+            InterpError::ModuleNotLoaded { module, resume_ip: 21 }
+                if module == target_name
+        ));
+        assert!(core::ptr::eq(
+            process
+                .dispatch_module
+                .as_ref()
+                .expect("autoload retains the exact caller owner")
+                .activated_module(),
+            caller.as_ref(),
+        ));
+        assert!(process.call_stack.is_empty());
+        assert_eq!(process.x_regs[0], Term::int(39));
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn pending_external_mfa_current_export_ignores_stale_process_visibility() {
         use dreamvm_bif_erlang::ProcessBifTable;
         use dreamvm_process::ProcessTable;
         use std::collections::HashMap;
@@ -88727,10 +88905,7 @@ mod tests {
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         ctx.code_server = Some(Arc::clone(&activation.server));
-        ctx.module_table = Some(Arc::new(HashMap::from([(
-            target_name,
-            Arc::clone(&target),
-        )])));
+        ctx.module_table = Some(Arc::new(HashMap::new()));
 
         let mut dispatcher =
             Dispatcher::<LatencyPolicy>::new(&mut process, &caller, &bif_table, Some(&mut ctx));
@@ -88762,7 +88937,7 @@ mod tests {
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
-    fn pending_external_mfa_immediate_undef_uses_retained_omission_fact() {
+    fn pending_external_mfa_current_missing_export_does_not_autoload() {
         use dreamvm_bif_erlang::ProcessBifTable;
         use dreamvm_process::ProcessTable;
         use std::collections::HashMap;
@@ -88801,10 +88976,7 @@ mod tests {
         let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
         ctx.code_server = Some(Arc::clone(&activation.server));
-        ctx.module_table = Some(Arc::new(HashMap::from([(
-            target_name,
-            Arc::clone(&target),
-        )])));
+        ctx.module_table = Some(Arc::new(HashMap::new()));
 
         let mut dispatcher =
             Dispatcher::<LatencyPolicy>::new(&mut process, &caller, &bif_table, Some(&mut ctx));
@@ -88833,6 +89005,83 @@ mod tests {
                 .map(|pending| &pending.execution),
             Some(ApplyFunExecution::NativeInFlight)
         ));
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn pending_external_mfa_current_owner_supplies_its_undefined_handler() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let target = publish_external_mfa_test_module(
+            &mut activation,
+            exported_external_mfa_test_module(
+                "external_mfa_owner_handler",
+                "$handle_undefined_function",
+                2,
+            ),
+        );
+        let target_name = target
+            .atom(target.module().name)
+            .expect("activated target name")
+            .clone();
+        let callback = external_fun(&atom_table, "external_mfa_owner_handler", "absent", 1);
+        let function = atom_table.intern("absent").expect("function atom");
+        let caller = minimal_module(vec![Instruction::Return]);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.bif_table = Some(Arc::new(bif_table.clone()));
+        process.y_stack = vec![Term::int(10), Term::int(11)];
+        process.y_top = 2;
+        process.stack_words = 7;
+        seed_pending_external_mfa(
+            &mut process,
+            &caller,
+            target_name,
+            function.clone(),
+            callback,
+            vec![Term::int(43)],
+            false,
+        );
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.module_table = Some(Arc::new(HashMap::new()));
+
+        let mut dispatcher =
+            Dispatcher::<LatencyPolicy>::new(&mut process, &caller, &bif_table, Some(&mut ctx));
+        assert!(matches!(
+            dispatcher.dispatch_pending_external_mfa_apply_fun(),
+            Ok(DispatchStep::Continue)
+        ));
+        assert!(core::ptr::eq(
+            dispatcher.cur_module.activated_module(),
+            target.as_ref(),
+        ));
+        assert_eq!(dispatcher.process.y_top, 2);
+        assert_eq!(dispatcher.process.stack_words, 7);
+        assert_eq!(dispatcher.process.call_stack.len(), 1);
+        assert_eq!(
+            dispatcher.process.call_stack[0].return_ip,
+            APPLY_FUN_RETURN_SENTINEL
+        );
+        assert!(matches!(
+            dispatcher
+                .process
+                .pending_apply_fun
+                .last()
+                .map(|pending| &pending.execution),
+            Some(ApplyFunExecution::NativeInFlight)
+        ));
+        assert_eq!(dispatcher.process.x_regs[0], Term::atom_indexed(function));
+        assert_eq!(
+            dispatcher.process.x_regs[1],
+            Term::cons(Term::int(43), Term::nil())
+        );
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
