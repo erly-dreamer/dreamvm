@@ -55432,6 +55432,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                         Err(
                             dreamvm_code_server::PrepareFailedOnLoadPurgeError::CodeServerClosed
+                            | dreamvm_code_server::PrepareFailedOnLoadPurgeError::NoModule {
+                                ..
+                            }
                             | dreamvm_code_server::PrepareFailedOnLoadPurgeError::NoCandidate {
                                 ..
                             }

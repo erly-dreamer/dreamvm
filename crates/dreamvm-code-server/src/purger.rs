@@ -485,10 +485,10 @@ mod tests {
         assert!(
             matches!(
                 purger.prepare_failed_on_load_purge(&name, &mut cs),
-                Err(PrepareFailedOnLoadPurgeError::NoCandidate { module })
+                Err(PrepareFailedOnLoadPurgeError::NoModule { module })
                     if module == name
             ),
-            "the next serialized mutation retires the drained candidate",
+            "the next serialized mutation retires the drained candidate and observes absence",
         );
         assert!(!cs.is_registered(&name));
     }

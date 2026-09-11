@@ -5,8 +5,9 @@
 //! the full CallExt + CallExtOnly dispatch path, not the function in
 //! isolation). Skips cleanly when the `mise`-pinned OTP `erlc` is absent.
 //!
-//! The two-version code-server model returns `false` from either prepare mode
-//! when there is no old generation. No purge token exists in that case, so a
+//! The two-version code-server model returns `false` from ordinary `prepare`
+//! when there is no old generation and from `prepare_on_load` when the module
+//! is not logically registered. No purge token exists in either case, so a
 //! following `abort` or `complete` raises `badarg`, matching OTP's process-local
 //! purge protocol.
 
@@ -91,10 +92,11 @@ fn drive_caller(dir: &Path, caller: &str) -> Term {
 
 /// `erts_internal:purge_module/2` returns the correct atom for each Op.
 ///
-/// Wired to the two-version model; for a never-loaded module (no old
-/// generation), prepare reports `false` and terminal operations have no token:
-/// - `prepare` / `prepare_on_load` -> `false` (no old generation)
-/// - `abort` / `complete`          -> `badarg` (no prepared token)
+/// Wired to the two-version model; for a never-loaded module, both prepare
+/// modes report `false` and terminal operations have no token:
+/// - `prepare` -> `false` (no old generation)
+/// - `prepare_on_load` -> `false` (no registered module)
+/// - `abort` / `complete` -> `badarg` (no prepared token)
 #[test]
 fn erts_internal_purge_module_returns_correct_op_shapes() {
     let Some(erlc) = erlc_path() else {
@@ -143,11 +145,11 @@ fn erts_internal_purge_module_returns_correct_op_shapes() {
         "false",
         "purge_module(_, prepare) must return false without an old generation"
     );
-    // prepare_on_load -> false
+    // prepare_on_load -> false because the module name is absent.
     assert_eq!(
         atom_str(&elems[1]),
         "false",
-        "purge_module(_, prepare_on_load) must return false without an old generation"
+        "purge_module(_, prepare_on_load) must return false for an absent module"
     );
     // abort -> badarg because a failed prepare left no process-local token.
     assert_eq!(

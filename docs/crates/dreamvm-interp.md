@@ -480,6 +480,14 @@ first kill. If its coordinator disappears after that claim, the generation is
 every lease drains, observations treat old as absent and a later applicable
 CodeServer mutation clears the physical slot.
 
+The direct default-runtime `erts_internal:purge_module(Mod,
+prepare_on_load)` intercept maps only the code server's typed `NoModule`
+classification to `false`. A current, old, pending, or preloaded registration
+without the exact failed candidate remains `badarg`. The on-load coordinator
+also treats a disappearing module as its failed terminal rather than reusing
+the direct BIF's absent-module answer, because it already owns a rejected
+candidate transaction.
+
 When neither current nor old owns a local fun identity, the result follows
 OTP's `beam_unloaded_fun` split. A loaded current module yields `badfun`; no
 current module tries autoload and then reaches `undefined_lambda/3` and `undef`.

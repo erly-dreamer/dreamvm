@@ -310,6 +310,11 @@ transaction. Its false arm marks `FailedAwaitingPurge`, then the interpreter's
 rooted CPC barrier drives `prepare_failed_on_load_purge` and the exact hard
 purge token to completion. Code-server close rejects execution, publication,
 and new failed-candidate purge preparation with typed terminal errors.
+Preparation distinguishes a name with no logical current, old, pending, or
+preloaded registration from a registered name whose failed candidate is
+missing. This preserves OTP's direct `erts_internal:purge_module/2`
+`prepare_on_load` false result for an absent module without turning a stale or
+invalid registered-module protocol state into "nothing to purge."
 
 ## Code path and content sources
 

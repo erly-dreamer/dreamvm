@@ -1514,6 +1514,12 @@ pub enum PrepareFailedOnLoadPurgeError {
         /// Exact lock-held reservation observation.
         retry: ModuleActivationRetry,
     },
+    /// The module name is neither logically registered nor preloaded.
+    #[error("module {module} is not registered")]
+    NoModule {
+        /// Module name that has no live code-server registration.
+        module: Atom,
+    },
     /// The module no longer has the failed pending candidate.
     #[error("module {module} has no pending candidate")]
     NoCandidate {
@@ -1560,6 +1566,7 @@ impl PartialEq for PrepareFailedOnLoadPurgeError {
                 Error::ActivationReserved { module: left, .. },
                 Error::ActivationReserved { module: right, .. },
             )
+            | (Error::NoModule { module: left }, Error::NoModule { module: right })
             | (Error::NoCandidate { module: left }, Error::NoCandidate { module: right })
             | (Error::NoOnLoad { module: left }, Error::NoOnLoad { module: right })
             | (Error::NotFailed { module: left }, Error::NotFailed { module: right })
@@ -5680,6 +5687,11 @@ impl CodeServer {
         // physical lane restoration is serialized by the next CodeServer
         // mutation. Reconcile it before resolving the module-keyed retry.
         self.reconcile_abandoned_hard_purge(name);
+        if !self.is_registered(name) && !self.is_preloaded(name) {
+            return Err(PrepareFailedOnLoadPurgeError::NoModule {
+                module: name.clone(),
+            });
+        }
         let entry =
             self.modules
                 .get(name)

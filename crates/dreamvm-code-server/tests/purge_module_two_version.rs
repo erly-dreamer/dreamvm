@@ -4,11 +4,13 @@
 //!
 //! `erts_internal:purge_module(Mod, Op)`'s dispatch arm
 //! (`dreamvm-interp::dispatch::runtime_erts_internal`) keys every op off the
-//! code server's old-generation state -- exactly C BEAM's
-//! `modp->old.code_hdr` check (`beam_bif_load.c::erts_internal_purge_module_2`):
+//! code server's exact generation state, following
+//! `beam_bif_load.c::erts_internal_purge_module_2`:
 //!
-//! - `prepare` / `prepare_on_load` -> `CodeServer::has_old_code` (true iff an
-//!   old generation exists to purge).
+//! - `prepare` probes the ordinary old generation.
+//! - `prepare_on_load` moves an exact rejected pending candidate into hard
+//!   purge. A logically absent module reports `false`; a registered module
+//!   without that candidate is an invalid protocol state.
 //! - `complete` -> `CodeServer::remove_old` (free it), then report whether
 //!   there was one. After this, `check_old_code/1` (`has_old_code`) is false.
 //! - `abort` -> leave the old generation in place; report `false`.
@@ -28,7 +30,9 @@
 use std::sync::Arc;
 
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_code_server::{CodeServer, LoadResult, PrepareCallablePurge};
+use dreamvm_code_server::{
+    CodeServer, LoadResult, PrepareCallablePurge, PrepareFailedOnLoadPurgeError,
+};
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_loader::LoadedModuleInfo;
 use erly_symbols::Atom;
@@ -159,4 +163,60 @@ fn purge_module_abort_leaves_old_generation_in_place() {
         cs.has_old_code(&module),
         "abort must leave the old generation in place (the C BIF does not drop it)"
     );
+}
+
+#[test]
+fn prepare_on_load_distinguishes_absent_from_registered_without_candidate() {
+    let bif_table = BifTable::new();
+    let absent_name = support::atom("absent_prepare_on_load");
+    let mut server = support::code_server();
+
+    assert!(
+        matches!(
+            server.prepare_failed_on_load_purge(&absent_name),
+            Err(PrepareFailedOnLoadPurgeError::NoModule { module })
+                if module == absent_name
+        ),
+        "a name with no logical registration is the OTP false case",
+    );
+
+    let (current, current_info) = load_factorial(&bif_table);
+    let name = current_info.name.clone();
+    support::publish_module(&mut server, current, current_info);
+    assert!(matches!(
+        server.prepare_failed_on_load_purge(&name),
+        Err(PrepareFailedOnLoadPurgeError::NoCandidate { module })
+            if module == name
+    ));
+
+    assert_eq!(
+        server.delete_current(&name),
+        dreamvm_code_server::DeleteResult::Deleted,
+    );
+    assert!(server.has_old_code(&name));
+    assert!(matches!(
+        server.prepare_failed_on_load_purge(&name),
+        Err(PrepareFailedOnLoadPurgeError::NoCandidate { module })
+            if module == name
+    ));
+    complete_old(&mut server, &name);
+    assert!(!server.is_registered(&name));
+    assert!(
+        matches!(
+            server.prepare_failed_on_load_purge(&name),
+            Err(PrepareFailedOnLoadPurgeError::NoModule { module })
+                if module == name
+        ),
+        "a retired entry with no logical generation is absent",
+    );
+
+    let preloaded_name = support::atom("preloaded_prepare_on_load");
+    server
+        .register_preloaded(preloaded_name.clone())
+        .expect("the test name becomes a preloaded registration");
+    assert!(matches!(
+        server.prepare_failed_on_load_purge(&preloaded_name),
+        Err(PrepareFailedOnLoadPurgeError::NoCandidate { module })
+            if module == preloaded_name
+    ));
 }

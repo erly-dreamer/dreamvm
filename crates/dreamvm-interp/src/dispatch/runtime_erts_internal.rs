@@ -122,6 +122,9 @@ pub(crate) fn dispatch_erts_internal_bif(
         // `abort` consumes that matching token, restores Old, wakes admission
         // retries, and returns `false`. `complete` consumes it, retires the
         // exact old generation, wakes retries, and returns `true`.
+        // `prepare_on_load` returns `false` only when the module name is not
+        // logically registered; a registered module without the rejected
+        // candidate remains a protocol error and raises `badarg`.
         //
         // A duplicate prepare, a terminal operation without a token, or a
         // terminal operation naming another module raises `badarg`. A module
@@ -209,6 +212,9 @@ pub(crate) fn dispatch_erts_internal_bif(
                         *token_slot = Some(token);
                         true
                     }
+                    Err(dreamvm_code_server::PrepareFailedOnLoadPurgeError::NoModule {
+                        ..
+                    }) => false,
                     Err(
                         dreamvm_code_server::PrepareFailedOnLoadPurgeError::ActivationReserved {
                             retry,

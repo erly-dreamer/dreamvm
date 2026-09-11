@@ -183,6 +183,76 @@ fn interpreter_retains_one_operation_and_replays_only_direct_sites() {
 }
 
 #[test]
+fn failed_on_load_absence_has_one_direct_false_mapping() {
+    let root = workspace_root();
+    let registry = read(&root, "crates/dreamvm-code-server/src/registry.rs");
+    let erts = read(
+        &root,
+        "crates/dreamvm-interp/src/dispatch/runtime_erts_internal.rs",
+    );
+    let interp = read(&root, "crates/dreamvm-interp/src/lib.rs");
+
+    let errors = bounded(
+        &registry,
+        "pub enum PrepareFailedOnLoadPurgeError",
+        "impl PartialEq for PrepareFailedOnLoadPurgeError",
+    );
+    assert_eq!(errors.matches("NoModule {").count(), 1);
+    assert_eq!(errors.matches("NoCandidate {").count(), 1);
+
+    let prepare = bounded(
+        &registry,
+        "pub fn prepare_failed_on_load_purge(",
+        "fn reconcile_abandoned_hard_purge",
+    );
+    let reconcile = prepare
+        .find("self.reconcile_abandoned_hard_purge(name);")
+        .expect("abandoned hard purge is reconciled first");
+    let classify = prepare
+        .find("if !self.is_registered(name) && !self.is_preloaded(name)")
+        .expect("logical module absence has an exact classification");
+    let entry = prepare
+        .find("self.modules\n                .get(name)")
+        .expect("registered-module candidate validation follows classification");
+    assert!(reconcile < classify && classify < entry);
+
+    let direct = bounded(
+        &erts,
+        "PurgeOp::PrepareOnLoad => match server.prepare_failed_on_load_purge(&module_name)",
+        "PurgeOp::Complete =>",
+    );
+    let absent = direct
+        .find("PrepareFailedOnLoadPurgeError::NoModule")
+        .expect("direct prepare_on_load recognizes logical absence");
+    let absent_false = direct[absent..]
+        .find("false")
+        .map(|offset| absent + offset)
+        .expect("logical absence returns false");
+    let activation = direct
+        .find("PrepareFailedOnLoadPurgeError::ActivationReserved")
+        .expect("activation reservation remains a retry");
+    let other = direct
+        .find("Err(_) =>")
+        .expect("every other failed preparation remains badarg");
+    assert!(absent < absent_false && absent_false < activation && activation < other);
+    assert_eq!(direct.matches("Ok(atom(\"false\"))").count(), 0);
+
+    let shared = bounded(
+        &interp,
+        "fn begin_purge_orchestration(",
+        "fn install_callable_purge_scan(",
+    );
+    let absent = shared
+        .find("PrepareFailedOnLoadPurgeError::NoModule")
+        .expect("the shared coordinator handles a disappearing module");
+    let failed = shared[absent..]
+        .find("Some(PurgeStart::FailedTerminal)")
+        .map(|offset| absent + offset)
+        .expect("coordinator absence remains a failed terminal");
+    assert!(absent < failed);
+}
+
+#[test]
 fn scheduler_install_exit_and_root_laws_remain_explicit() {
     let root = workspace_root();
     let run_loop = read(&root, "crates/dreamvm-sched/src/run_loop/mod.rs");
