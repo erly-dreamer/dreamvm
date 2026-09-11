@@ -3344,8 +3344,17 @@ impl Scheduler {
     }
 
     #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
-    fn finish_empty_run_queue(&mut self) -> Option<RunResult> {
+    fn finish_empty_run_queue(&mut self, process_dispatch_allowed: bool) -> Option<RunResult> {
         self.drain_spawn_intents();
+        // A completed spawn-intent load can activate and front-enqueue its
+        // child during this drain. In the ordinary dispatch path that means
+        // the queue is no longer empty, so continue this `run_one` rather than
+        // publishing a stale `Drained` snapshot to a runtime owner that may
+        // park until a distant timer. An Immediate halt deliberately keeps
+        // process dispatch disabled even when the drain seats a child.
+        if process_dispatch_allowed && self.kernel.has_runnable_resident() {
+            return None;
+        }
         // A capacity release can race the slot-entry recovery attempt. Re-read
         // the shared epoch before reporting an empty queue and consume that
         // retry opportunity now. An unchanged epoch retains the exact effect
@@ -3738,7 +3747,7 @@ impl Scheduler {
             );
 
             if dispatch_halted {
-                if let Some(result) = self.finish_empty_run_queue() {
+                if let Some(result) = self.finish_empty_run_queue(false) {
                     return result;
                 }
                 continue;
@@ -9939,7 +9948,7 @@ impl Scheduler {
             let driven = match driven {
                 Ok(Some(result)) => result,
                 Ok(None) => {
-                    if let Some(result) = self.finish_empty_run_queue() {
+                    if let Some(result) = self.finish_empty_run_queue(true) {
                         return result;
                     }
                     continue;

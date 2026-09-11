@@ -13780,6 +13780,45 @@ mod tests {
         );
     }
 
+    /// A spawn-intent drain that activates the only resident makes the current
+    /// scheduler turn non-empty. The same `run_one` must dispatch that child
+    /// instead of returning a stale `Drained` snapshot to its runtime owner.
+    #[test]
+    fn empty_slot_dispatches_child_activated_by_spawn_intent_drain() {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("factorial"))
+            .expect("parse factorial fixture");
+        let module = dreamvm_ir::lower(&repr, &BifTable::new()).expect("lower factorial fixture");
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        sched
+            .activate_portable_module(Arc::new(module))
+            .expect("activate exact factorial owner");
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let argument = dreamvm_term::OffHeapTerm::detach(&Term::int(0));
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let argument = dreamvm_term::OwnedTerm::portable_small(0)
+            .expect("the factorial argument is one portable small integer");
+
+        let child = sched
+            .test_admit_pending_beam(
+                SpawnOpts::default(),
+                dreamvm_process::SpawnIntent::Mfa {
+                    module: sched
+                        .atom_table()
+                        .intern("factorial")
+                        .expect("intern factorial"),
+                    function: sched.atom_table().intern("fact").expect("intern fact"),
+                    args: vec![argument],
+                },
+            )
+            .expect("pending BEAM child admission");
+
+        let first = sched.run_one();
+        assert!(
+            matches!(first, RunResult::Exited(ref pid, SchedulerExitReason::Normal, _) if pid == &child),
+            "spawn-intent activation must make the empty scheduler turn dispatchable; got {first:?}"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Regression: spawn_intent child precedes already-runnable process
     //
