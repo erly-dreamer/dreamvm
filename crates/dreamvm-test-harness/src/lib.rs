@@ -241,6 +241,16 @@ impl Harness {
         CallResult { result }
     }
 
+    /// Snapshot the recent rendered log events owned by this harness's VM.
+    ///
+    /// The snapshot contains owned values and exposes no logging-backend
+    /// configuration or mutation authority.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn recent_log_events(&self) -> Vec<dreamvm::LogEvent> {
+        self.vm.recent_log_events()
+    }
+
     /// Fluent entry point: bind `name` and return a [`ModuleContext`] for a
     /// call assertion.
     ///

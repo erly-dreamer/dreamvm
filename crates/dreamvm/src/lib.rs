@@ -80,6 +80,10 @@ pub use dreamvm_code_server::CodePath;
 pub use dreamvm_error::{Class, Exception};
 pub use dreamvm_term::{AtomIndex, ReprView, Term};
 
+/// An owned event returned by the VM-local logging observation seam.
+#[doc(hidden)]
+pub use dreamvm_logging::LogEvent;
+
 /// Heap-independent value returned by the low-level execution facade.
 ///
 /// Default builds retain the legacy [`Term`] result. The selected term kernel
@@ -875,6 +879,16 @@ impl Vm {
     #[doc(hidden)]
     pub fn configure_logging(&mut self, capacity: usize, threshold: dreamvm_logging::Threshold) {
         self.seed.configure_logging(capacity, threshold);
+    }
+
+    /// Snapshot this VM's recent rendered log events oldest-first.
+    ///
+    /// The returned values are owned. This observation does not expose the
+    /// mutable logging backend or retain its configuration authority.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn recent_log_events(&self) -> Vec<LogEvent> {
+        self.seed.logging_backend.recent_events()
     }
 
     /// Carry exact generated native-text identity input into persistent
