@@ -100,6 +100,13 @@ violations return `StatelessDispatchFault`; selected dirty rows are rejected
 at admission. Process, environment, apply-fun, and mailbox operations retain
 their separate poles.
 
+The no-probe dynamic-tracing propagation pair is also lexical in the selected
+composition. `erlang:dt_spread_tag/1` accepts `true` or `false` and returns the
+canonical `true` token. `erlang:dt_restore_tag/1` accepts only that `true`
+token; every other value raises `badarg`. These are scalar terminals with no
+owned term roles. The default bodies apply the same validation, matching the
+pinned OTP emulator when VM probes are disabled.
+
 The selected process table admits only explicit lexical process rows from
 `SelectedProcessBifRegistration`. Legacy process and environment registrations
 remain available in default builds, but neither the selected table builder nor

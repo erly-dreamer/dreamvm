@@ -61,6 +61,11 @@ and access to the registered `logger` process. Together they include:
 - loader access through `erl_prim_loader:read_file/1`; and
 - VM-local filename encoding through `file:native_name_encoding/0`.
 
+`file:native_name_encoding/0` is a scalar terminal in both term
+compositions. The selected body reads the same VM-local resolved policy and
+returns the canonical `utf8` or `latin1` atom directly. It retains no argument
+or owning term role and does not route through an interpreter fast path.
+
 The exact Erlang arities matter. In particular, the supported allocation hints
 are `prim_file:advise/4` and `prim_file:allocate/3`, matching the pinned OTP
 surface.

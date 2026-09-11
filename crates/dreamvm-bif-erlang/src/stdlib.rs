@@ -19,7 +19,7 @@ use std::sync::{Arc, OnceLock};
 
 use dreamvm_bif_traits::EnvOps;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, NativeCall};
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_error::{
@@ -9054,12 +9054,14 @@ pub fn bif_string_list_to_float_1(list: Term) -> Result<Term, Exception> {
 // Erlang dtrace surface: `erlang:dt_get_tag/0`, `dt_get_tag_data/0`,
 // `dt_put_tag/1`, `dt_restore_tag/1`, `dt_spread_tag/1`,
 // `dt_prepend_vm_tag_data/1`, `dt_append_vm_tag_data/1`. All are NIF
-// stubs in OTP; DREAM has no dtrace probes so we return safe defaults
-// (`undefined` for getters, identity for tag manipulators). Surfaced by
-// Phoenix's boot path where `gen_server:init_it/6` calls `dt_spread_tag`
-// during process spawn for trace propagation.
+// stubs in OTP. DREAM has no dtrace probes, so getters return `undefined` and
+// the propagation pair retains OTP's no-probe validation and `true` token.
+// Surfaced by Phoenix's boot path where `gen_server:init_it/6` calls
+// `dt_spread_tag` during process spawn for trace propagation.
 //
-// OTP source: `erts/preloaded/src/erlang.erl` -- the NIF stubs.
+// OTP source: `erts/emulator/beam/bif.c`. Without VM probes, spread still
+// validates a boolean and returns `true`; restore accepts only that `true`
+// token and also returns `true`.
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "dt_get_tag", arity = 0, cost = 1)]
 pub fn bif_dt_get_tag_0() -> Result<Term, Exception> {
@@ -9076,17 +9078,74 @@ pub fn bif_dt_put_tag_1(_iodata: Term) -> Result<Term, Exception> {
     Ok(atom_undefined())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "dt_restore_tag", arity = 1, cost = 1)]
-pub fn bif_dt_restore_tag_1(_tag: Term) -> Result<Term, Exception> {
+pub fn bif_dt_restore_tag_1(tag: Term) -> Result<Term, Exception> {
+    match tag.view() {
+        ReprView::Atom(atom) if atom.atom().as_str() == "true" => Ok(atom_true()),
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "dt_spread_tag", arity = 1, cost = 1)]
+pub fn bif_dt_spread_tag_1(boolean: Term) -> Result<Term, Exception> {
+    bool_val(&boolean)?;
     Ok(atom_true())
 }
 
+/// Selected lexical `erlang:dt_restore_tag/1` implementation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "dt_restore_tag", arity = 1, cost = 1)]
+pub fn bif_dt_restore_tag_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let is_true = match args.with_term_ref(0, |tag| tag.as_atom()) {
+        Ok(Ok(Some(atom))) => atom.as_str() == "true",
+        Ok(Ok(None)) => false,
+        Ok(Err(_)) | Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a rejected tracing-tag projection leaves the terminal available");
+        }
+    };
+    if !is_true {
+        return call
+            .raise(ExceptionSpec::Badarg)
+            .expect("an invalid tracing tag leaves the exception terminal available");
+    }
+    call.return_bool(args, true).unwrap_or_else(|_| {
+        call.raise(ExceptionSpec::SystemLimit)
+            .expect("a rejected tracing-tag return leaves the exception terminal available")
+    })
+}
+
+/// Selected lexical `erlang:dt_spread_tag/1` implementation.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "dt_spread_tag", arity = 1, cost = 1)]
-pub fn bif_dt_spread_tag_1(_bool: Term) -> Result<Term, Exception> {
-    // OTP: returns a TagData term that the caller passes to dt_restore_tag
-    // later. We use `undefined` as the sentinel; the no-op dt_restore_tag
-    // accepts it.
-    Ok(atom_undefined())
+pub fn bif_dt_spread_tag_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let is_boolean = match args.with_term_ref(0, |boolean| boolean.as_atom()) {
+        Ok(Ok(Some(atom))) => matches!(atom.as_str(), "true" | "false"),
+        Ok(Ok(None)) => false,
+        Ok(Err(_)) | Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a rejected tracing-tag projection leaves the terminal available");
+        }
+    };
+    if !is_boolean {
+        return call
+            .raise(ExceptionSpec::Badarg)
+            .expect("a non-boolean tracing request leaves the exception terminal available");
+    }
+    call.return_bool(args, true).unwrap_or_else(|_| {
+        call.raise(ExceptionSpec::SystemLimit)
+            .expect("a rejected tracing-tag return leaves the exception terminal available")
+    })
 }
 
 #[dreamvm_bif_macro::bif(

@@ -41,6 +41,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::TimeZone as _;
 use dreamvm_bif_traits::EnvOps;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::cancel::CancelToken;
 use dreamvm_term::{ReprView, Term};
@@ -81,6 +83,7 @@ fn atom_term(name: &str) -> Term {
 /// override stays unset and this BIF falls back to the locale probe (the OTP
 /// auto / `+fna` path): `utf8` on a UTF-8 Linux locale, preserving today's
 /// behaviour.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "file", name = "native_name_encoding", arity = 0, cost = 1)]
 pub fn bif_file_native_name_encoding_0() -> Result<Term, Exception> {
     let atom_name: &[u8] = match crate::encoding::resolve_native_name_encoding() {
@@ -90,6 +93,23 @@ pub fn bif_file_native_name_encoding_0() -> Result<Term, Exception> {
     Ok(Term::atom(
         erly_symbols::Atom::from_utf8(atom_name).expect("static atom"),
     ))
+}
+
+/// Selected lexical `file:native_name_encoding/0` implementation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "file", name = "native_name_encoding", arity = 0, cost = 1)]
+pub fn bif_file_native_name_encoding_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let atom = match crate::encoding::resolve_native_name_encoding() {
+        crate::NativeNameEncoding::Utf8 => erly_symbols::Atom::known("utf8"),
+        crate::NativeNameEncoding::Latin1 => erly_symbols::Atom::known("latin1"),
+    };
+    call.return_atom(args, atom).unwrap_or_else(|_| {
+        call.raise(ExceptionSpec::SystemLimit)
+            .expect("a rejected filename-encoding return leaves the exception terminal available")
+    })
 }
 
 // ---------------------------------------------------------------------------

@@ -30,7 +30,7 @@ current_debt_loci = 1
 
 [[category]]
 name = "owning-term"
-current_debt_loci = 5863
+current_debt_loci = 5858
 
 [[debt]]
 profile = "selected-beam"
@@ -15196,38 +15196,6 @@ construct = "Term"
 profile = "selected-beam"
 category = "owning-term"
 path = "crates/dreamvm-bif-erlang/src/stdlib.rs"
-owner = "dreamvm_bif_erlang::stdlib::fn bif_dt_restore_tag_1[0]"
-ast_path = "body/owning-term[0]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-bif-erlang/src/stdlib.rs"
-owner = "dreamvm_bif_erlang::stdlib::fn bif_dt_restore_tag_1[0]"
-ast_path = "body/owning-term[1]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-bif-erlang/src/stdlib.rs"
-owner = "dreamvm_bif_erlang::stdlib::fn bif_dt_spread_tag_1[0]"
-ast_path = "body/owning-term[0]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-bif-erlang/src/stdlib.rs"
-owner = "dreamvm_bif_erlang::stdlib::fn bif_dt_spread_tag_1[0]"
-ast_path = "body/owning-term[1]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-bif-erlang/src/stdlib.rs"
 owner = "dreamvm_bif_erlang::stdlib::fn bif_element[0]"
 ast_path = "body/owning-term[0]"
 construct = "Term"
@@ -20133,14 +20101,6 @@ profile = "selected-beam"
 category = "owning-term"
 path = "crates/dreamvm-bif-file/src/ops.rs"
 owner = "dreamvm_bif_file::ops::fn bif_erl_prim_loader_read_file_info_1[0]"
-ast_path = "body/owning-term[0]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-bif-file/src/ops.rs"
-owner = "dreamvm_bif_file::ops::fn bif_file_native_name_encoding_0[0]"
 ast_path = "body/owning-term[0]"
 construct = "Term"
 
