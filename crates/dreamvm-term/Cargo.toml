@@ -55,6 +55,10 @@ yoke = { workspace = true }
 triomphe = { version = "0.1.16", default-features = false, optional = true }
 
 [dev-dependencies]
+# Source guards use Rust's parser only in tests so profile filtering follows
+# parsed node boundaries instead of approximating Rust syntax lexically.
+proc-macro2 = { workspace = true, features = ["span-locations"] }
+syn = { workspace = true }
 proptest = { workspace = true }
 trybuild = { workspace = true }
 criterion = { workspace = true }

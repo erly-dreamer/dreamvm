@@ -3,6 +3,9 @@
 use std::fs;
 use std::path::Path;
 
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
 fn process_source(name: &str) -> String {
     fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(name))
         .unwrap_or_else(|error| panic!("failed to read process source {name}: {error}"))
@@ -59,7 +62,19 @@ fn selected_signal_holder_remains_resident_and_recipe_driven() {
     assert!(!signal_fields.contains("OwnedTerm"));
     assert!(!signal_fields.contains("OwnedMessageEnvelope"));
     assert!(!signal_fields.contains("OwnedSeqTraceToken"));
-    assert!(signals.contains("pub(crate) fn visit_execution_roots_mut("));
+    let signals_code = rust_source::code(&signals);
+    let visitor_marker = "pub(crate) fn visit_execution_roots_mut<'roots>(";
+    let visitor = rust_source::item(&signals, visitor_marker);
+    assert_eq!(signals_code.matches(visitor_marker).count(), 1);
+    assert!(
+        visitor
+            .contains("mut visit: impl FnMut(SignalExecutionRootKind, &'roots mut ExecutionWord)")
+    );
+    assert!(rust_source::has_immediate_prefix(
+        &signals,
+        visitor_marker,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    "
+    ));
 }
 
 #[test]

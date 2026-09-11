@@ -3,6 +3,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
+use rust_source::{item as rust_item, ordered};
+
 fn source(path: impl AsRef<Path>) -> String {
     fs::read_to_string(path).expect("guarded Rust source")
 }
@@ -146,12 +151,13 @@ fn inline_receive_and_lifecycle_preflight_before_mutation() {
         ),
     ] {
         let body = function_body(production, signature, next);
-        let preflight = body
+        let body_code = rust_source::code(body);
+        let preflight = body_code
             .find("if self.inline_apply_active()")
             .expect("inline receive preflight");
-        let first_signal_or_mailbox = body
+        let first_signal_or_mailbox = body_code
             .find("drain_signals(")
-            .or_else(|| body.find("peek_current_message("))
+            .or_else(|| body_code.find("peek_current_message("))
             .expect("receive signal or mailbox access");
         assert!(
             preflight < first_signal_or_mailbox,
@@ -176,18 +182,14 @@ fn inline_receive_and_lifecycle_preflight_before_mutation() {
     assert!(hibernate.contains("if self.inline_apply_active()"));
     assert!(hibernate.contains("InterpError::InlineApplyContinuationRequired"));
 
-    let runtime = function_body(
-        production,
-        "    fn try_intercept_runtime_bif(\n",
-        "\n    /// Try the `erlang:hibernate",
+    let runtime = rust_item(production, "fn try_intercept_runtime_bif(");
+    ordered(
+        runtime,
+        &[
+            "if self.inline_apply_active() && module_name == \"erlang\" && func_name == \"halt\"",
+            "dispatch_runtime_bif(",
+        ],
     );
-    let halt_preflight = runtime
-        .find("if self.inline_apply_active() && module_name == \"erlang\" && func_name == \"halt\"")
-        .expect("inline halt preflight");
-    let halt_mutation = runtime
-        .find("dispatch_runtime_bif(")
-        .expect("halt dispatch remains in the runtime intercept");
-    assert!(halt_preflight < halt_mutation);
 }
 
 #[test]
@@ -389,7 +391,32 @@ fn selected_load_nif_intercepts_before_the_unconditional_static_stub() {
         );
     }
     assert!(!selected.contains("dispatch_code_loading_bif("));
-    assert!(!selected.contains("ModuleNifLoadResult"));
+    assert!(selected.contains(".begin_module_nif_load(self.cur_module.activated_module())"));
+    for lifecycle in [
+        "ModuleNifLoadResult::Started(attempt)",
+        "ModuleNifLoadResult::ActivationReserved(retry)",
+        "ModuleNifLoadResult::Reload",
+        "ModuleNifLoadResult::Upgrade",
+        "ModuleNifLoadResult::OldCode",
+        "ModuleNifLoadResult::UnknownGeneration",
+        "ModuleNifLoadResult::NotIntercepted",
+        "ModuleNifLoadResult::UnsupportedEmptyRegistration",
+    ] {
+        assert!(
+            selected.contains(lifecycle),
+            "selected load_nif lost its code-server lifecycle arm: {lifecycle}"
+        );
+    }
+    ordered(
+        selected,
+        &[
+            ".begin_module_nif_load(self.cur_module.activated_module())",
+            "ModuleNifLoadResult::Started(attempt)",
+            "ModuleNifLoadResult::ActivationReserved(retry)",
+            "self.process.park_module_activation_retry(",
+            "self.save_dispatch_module();",
+        ],
+    );
 
     let funnel = function_body(
         production,

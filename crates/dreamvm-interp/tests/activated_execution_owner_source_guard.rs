@@ -3,6 +3,11 @@
 use std::fs;
 use std::path::Path;
 
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
+use rust_source::{has_immediate_prefix, item as rust_item, ordered};
+
 fn lexical_section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
     source
         .split_once(start)
@@ -83,13 +88,29 @@ fn dispatch_and_metadata_paths_keep_the_exact_activation_owner() {
     assert!(select.contains("module: &ExecutionModuleDispatchBorrow"));
     assert!(select.contains("module.shared()"));
 
-    let prepare_select = lexical_section(
+    let prepare_select = rust_item(&source, "fn prepare_select_val(");
+    assert!(has_immediate_prefix(
         &source,
-        "fn prepare_select_val(",
-        "fn validate_resident_select_val_request(",
+        prepare_select,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    "
+    ));
+    assert!(prepare_select.contains("owner: ExecutionModuleDispatchBorrow"));
+    assert!(prepare_select.contains("holder.owner.same_dispatch_owner(&owner)"));
+    assert_eq!(
+        prepare_select
+            .matches("owner: ResidentActivatedOperandOwner::Execution")
+            .count(),
+        2,
+        "literal and case coordinates retain the exact activated owner role"
     );
-    assert!(prepare_select.contains(".activated_module()"));
-    assert!(prepare_select.contains(".operand(value)"));
+    ordered(
+        prepare_select,
+        &[
+            "owner: owner.shared(),",
+            "\n                owner,",
+            "values: activated.into_boxed_slice()",
+        ],
+    );
 
     let backtrace = lexical_section(&source, "fn build_backtrace_text(", "fn prepend_file_line(");
     assert!(backtrace.contains("cur_module: &ExecutionModuleDispatchBorrow"));
@@ -119,21 +140,29 @@ fn dispatch_and_metadata_paths_keep_the_exact_activation_owner() {
 fn fun_admission_fails_closed_without_the_code_server() {
     let source = interpreter_production_source();
 
-    let local = lexical_section(
-        &source,
-        "pub(crate) fn acquire_local_fun_generation(",
-        "fn acquire_external_fun_generation(",
-    );
+    let local = rust_item(&source, "pub(crate) fn acquire_local_fun_generation(");
     assert!(local.contains("let Some(server) = code_server else"));
     assert!(local.contains("return LocalFunGeneration::Unloaded"));
     assert!(!local.contains("ExecutionModuleOwner::activated"));
     assert!(!local.contains("ActivatedExecutionModule"));
 
-    let external = lexical_section(
+    let selected_local = rust_item(&source, "fn acquire_selected_local_fun_generation(");
+    assert!(has_immediate_prefix(
         &source,
-        "fn acquire_external_fun_generation(",
-        "fn prepare_apply2_dispatch<P: SchedulingPolicy>(",
+        selected_local,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n"
+    ));
+    assert!(selected_local.contains("let Some(server) = code_server else"));
+    assert!(selected_local.contains("return LocalFunGeneration::Unloaded"));
+    assert!(selected_local.contains("admit_local_fun_identity("));
+    assert!(
+        selected_local
+            .contains("LocalFunGeneration::Callable(ExecutionModuleOwner::callable(lease))")
     );
+    assert!(!selected_local.contains("ExecutionModuleOwner::activated"));
+    assert!(!selected_local.contains("ActivatedExecutionModule"));
+
+    let external = rust_item(&source, "fn acquire_external_fun_generation(");
     assert!(external.contains("let server = code_server?"));
     assert!(external.contains("admit_current_module(module.atom())"));
     assert!(external.contains(".map(ExecutionModuleOwner::callable)"));

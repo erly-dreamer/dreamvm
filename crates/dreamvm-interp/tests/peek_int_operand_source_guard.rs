@@ -3,6 +3,11 @@
 use std::fs;
 use std::path::Path;
 
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
+use rust_source::{has_immediate_prefix, items as rust_items};
+
 #[test]
 fn integer_peek_is_lexical_and_preserves_the_generic_fallback() {
     let source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"))
@@ -93,22 +98,72 @@ fn integer_peek_is_lexical_and_preserves_the_generic_fallback() {
         );
     }
 
+    assert!(production.contains(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    #[allow(clippy::too_many_arguments)]\n    fn op_gc_bif2("
+    ));
+    assert!(production.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    #[allow(clippy::too_many_arguments)]\n    fn op_gc_bif2("
+    ));
+    assert!(
+        production.contains("#[cfg(feature = \"term-heap-kernel-migration\")]\n    fn op_bif2(")
+    );
+    assert!(
+        production
+            .contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    fn op_bif2(")
+    );
+
     for name in ["fn op_gc_bif2(", "fn op_bif2("] {
-        let body = production
-            .split_once(name)
-            .unwrap_or_else(|| panic!("missing fast-path caller: {name}"))
-            .1
-            .split_once("\n    ///")
-            .unwrap_or_else(|| panic!("fast-path caller remains locally bounded: {name}"))
-            .0;
+        let bodies = rust_items(production, name);
+        assert_eq!(bodies.len(), 2, "one {name} item exists per cfg");
+        let selected = bodies
+            .iter()
+            .copied()
+            .find(|body| rust_source::code(body).contains("dispatch_resident_stateless_opcode"))
+            .unwrap_or_else(|| panic!("missing selected fast-path caller: {name}"));
+        let default = bodies
+            .iter()
+            .copied()
+            .find(|body| {
+                rust_source::code(body).contains("let dispatch_result = self.dispatch_bif")
+            })
+            .unwrap_or_else(|| panic!("missing default fast-path caller: {name}"));
+        let selected_attributes = if name == "fn op_gc_bif2(" {
+            "#[cfg(feature = \"term-heap-kernel-migration\")]\n    #[allow(clippy::too_many_arguments)]\n    "
+        } else {
+            "#[cfg(feature = \"term-heap-kernel-migration\")]\n    "
+        };
+        let default_attributes = if name == "fn op_gc_bif2(" {
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    #[allow(clippy::too_many_arguments)]\n    "
+        } else {
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    "
+        };
+        assert!(has_immediate_prefix(
+            production,
+            selected,
+            selected_attributes
+        ));
+        assert!(has_immediate_prefix(
+            production,
+            default,
+            default_attributes
+        ));
         assert_eq!(
-            body.matches("eval_operand(").count(),
+            default.matches("eval_operand(").count(),
             2,
             "BIF fast path must retain both generic operand evaluations: {name}",
         );
         assert!(
-            body.contains("let dispatch_result = self.dispatch_bif(*bif, &bif_args);"),
+            default.contains("let dispatch_result = self.dispatch_bif(*bif, &bif_args);"),
             "BIF fast path must retain generic dispatch: {name}",
         );
+        assert!(!default.contains("dispatch_resident_stateless_opcode"));
+        assert_eq!(
+            selected
+                .matches("dispatch_resident_stateless_opcode")
+                .count(),
+            1
+        );
+        assert!(!selected.contains("eval_operand("));
+        assert!(!selected.contains("self.dispatch_bif("));
     }
 }

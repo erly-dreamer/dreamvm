@@ -1,42 +1,12 @@
 //! Source guard for dynamic `code:purge/1` activation retry.
 
-fn rust_item<'source>(source: &'source str, marker: &str) -> &'source str {
-    let start = source
-        .find(marker)
-        .unwrap_or_else(|| panic!("missing Rust item: {marker}"));
-    let body = source[start..]
-        .find('{')
-        .map(|offset| start + offset)
-        .unwrap_or_else(|| panic!("missing Rust item body: {marker}"));
-    let mut depth = 0usize;
-    for (offset, byte) in source[body..].bytes().enumerate() {
-        match byte {
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth
-                    .checked_sub(1)
-                    .unwrap_or_else(|| panic!("unbalanced Rust item: {marker}"));
-                if depth == 0 {
-                    return &source[start..=body + offset];
-                }
-            }
-            _ => {}
-        }
-    }
-    panic!("unterminated Rust item: {marker}")
-}
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
+use rust_source::{has_immediate_prefix, item as rust_item, items as rust_items};
 
 fn ordered(haystack: &str, earlier: &str, later: &str) {
-    let earlier = haystack
-        .find(earlier)
-        .unwrap_or_else(|| panic!("missing earlier source marker: {earlier}"));
-    let later = haystack
-        .find(later)
-        .unwrap_or_else(|| panic!("missing later source marker: {later}"));
-    assert!(
-        earlier < later,
-        "source marker must precede {later}: {earlier}"
-    );
+    rust_source::ordered(haystack, &[earlier, later]);
 }
 
 #[test]
@@ -78,17 +48,82 @@ fn dynamic_purge_replays_from_the_existing_register_inventory() {
     );
     ordered(apply3, "self.process.x_regs[2] = apply_a", "Some(step)");
 
-    let apply2 = rust_item(interp, "fn try_intercept_apply2(");
-    assert!(apply2.contains("Err(InterpError::ModuleActivationPending { .. })"));
-    assert!(apply2.contains("rebase_module_activation_retry_on_registers"));
-    assert!(apply2.contains("self.restore_dynamic_apply_args(saved)"));
+    assert!(interp.contains(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    fn try_intercept_apply2("
+    ));
+    assert!(interp.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    fn try_intercept_apply2("
+    ));
+    let apply2_items = rust_items(interp, "fn try_intercept_apply2(");
+    assert_eq!(apply2_items.len(), 2, "one apply/2 item exists per cfg");
+    let selected_apply2 = apply2_items
+        .iter()
+        .copied()
+        .find(|item| {
+            rust_source::code(item).contains("let apply_fun = *self.process.x_regs.first()?;")
+        })
+        .expect("selected apply/2 item");
+    let default_apply2 = apply2_items
+        .iter()
+        .copied()
+        .find(|item| {
+            rust_source::code(item).contains("let saved = self.install_dynamic_apply_args(&args);")
+        })
+        .expect("default apply/2 item");
+    assert!(has_immediate_prefix(
+        interp,
+        selected_apply2,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    "
+    ));
+    assert!(has_immediate_prefix(
+        interp,
+        default_apply2,
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    "
+    ));
+
+    for retained in [
+        "let apply_fun = *self.process.x_regs.first()?;",
+        "let apply_arguments = *self.process.x_regs.get(1)?;",
+        "Err(InterpError::ModuleActivationPending { .. })",
+        "Err(InterpError::CallablePurgePending { .. })",
+        "runtime_dispatch_requires_register_restore(&step)",
+        "self.process.rebase_module_activation_retry_on_registers();",
+        "self.process.x_regs[0] = apply_fun;",
+        "self.process.x_regs[1] = apply_arguments;",
+    ] {
+        assert!(
+            selected_apply2.contains(retained),
+            "selected apply/2 retry lost {retained}"
+        );
+    }
+    assert!(!selected_apply2.contains("install_dynamic_apply_args"));
+    assert!(!selected_apply2.contains("restore_dynamic_apply_args"));
     ordered(
-        apply2,
+        selected_apply2,
+        "self.process.rebase_module_activation_retry_on_registers();",
+        "self.process.x_regs[0] = apply_fun;",
+    );
+    ordered(
+        selected_apply2,
+        "self.process.x_regs[0] = apply_fun;",
+        "self.process.x_regs[1] = apply_arguments;",
+    );
+    ordered(
+        selected_apply2,
+        "self.process.x_regs[1] = apply_arguments;",
+        "Some(step)",
+    );
+
+    assert!(default_apply2.contains("Err(InterpError::ModuleActivationPending { .. })"));
+    assert!(default_apply2.contains("rebase_module_activation_retry_on_registers"));
+    assert!(default_apply2.contains("self.restore_dynamic_apply_args(saved)"));
+    ordered(
+        default_apply2,
         "self.process.rebase_module_activation_retry_on_registers()",
         "self.restore_dynamic_apply_args(saved)",
     );
     ordered(
-        apply2,
+        default_apply2,
         "self.restore_dynamic_apply_args(saved)",
         "return Some(step)",
     );

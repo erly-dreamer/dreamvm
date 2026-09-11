@@ -3,6 +3,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
+use rust_source::{has_immediate_prefix, item as declaration_body, ordered};
+
 fn source(path: impl AsRef<Path>) -> String {
     fs::read_to_string(path).expect("guarded Rust source")
 }
@@ -65,7 +70,36 @@ fn selected_binary_match_is_rooted_from_opcode_through_publication() {
     assert!(interp.contains("finish_resident_binary_match_build"));
     assert!(sched.contains("finish_resident_binary_match_build(target, heap_scope, built)"));
     assert!(gc.contains("pub fn unpack_built_tuple_into_slice("));
-    assert!(interp.contains("answer.destinations.iter().copied().zip(outputs.iter().copied())"));
+    let publication = declaration_body(&interp, "pub fn finish_resident_binary_match_build(");
+    assert!(has_immediate_prefix(
+        &interp,
+        publication,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    #[doc(hidden)]\n    "
+    ));
+    for required in [
+        "holder.generation == target.generation",
+        "holder.target == ResidentBifTarget::BinaryMatch",
+        "holder.terminal.is_none()",
+        ".get_mut(answer.input_count..)",
+        ".filter(|outputs| outputs.len() == answer.destinations.len())",
+        ".unpack_built_tuple_into_slice(result, outputs)",
+        "holder.terminal = Some(ResidentStatelessBifTerminal::Return);",
+    ] {
+        assert!(
+            publication.contains(required),
+            "binary publication lost {required}"
+        );
+    }
+    ordered(
+        publication,
+        &[
+            ".get_mut(answer.input_count..)",
+            ".filter(|outputs| outputs.len() == answer.destinations.len())",
+            ".unpack_built_tuple_into_slice(result, outputs)",
+            "holder.terminal = Some(ResidentStatelessBifTerminal::Return);",
+        ],
+    );
+    assert!(!publication.contains(".iter().copied().zip("));
 
     assert!(term.contains("pub struct PreparedResidentBinaryMatchSource"));
     assert!(term.contains("pub fn prepare_binary_match_source("));

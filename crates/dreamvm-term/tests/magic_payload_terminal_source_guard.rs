@@ -3,6 +3,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
 fn rust_sources(root: &Path, output: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(root).expect("source directory") {
         let path = entry.expect("source entry").path();
@@ -14,23 +17,119 @@ fn rust_sources(root: &Path, output: &mut Vec<PathBuf>) {
     }
 }
 
-fn production_prefix(source: &str) -> &str {
-    source
-        .find("#[cfg(test)]\nmod ")
-        .map_or(source, |boundary| &source[..boundary])
+fn names_direct_magic_payload_authority(source: &str) -> bool {
+    rust_source::names_identifier(source, &["MagicPayload", "MagicRef"])
+}
+
+#[test]
+fn magic_authority_scan_ignores_every_rust_literal_and_comment_form() {
+    for (form, inert) in [
+        ("line comment", "// MagicRef MagicPayload"),
+        (
+            "nested block comment",
+            "/* MagicRef /* MagicPayload */ MagicRef */",
+        ),
+        (
+            "ordinary string",
+            r#"const VALUE: &str = "MagicRef MagicPayload";"#,
+        ),
+        (
+            "byte string",
+            r#"const VALUE: &[u8] = b"MagicRef MagicPayload";"#,
+        ),
+        (
+            "C string",
+            r#"const VALUE: &CStr = c"MagicRef MagicPayload";"#,
+        ),
+        (
+            "zero-hash raw string",
+            r#"const VALUE: &str = r"MagicRef MagicPayload";"#,
+        ),
+        (
+            "hashed raw string",
+            r##"const VALUE: &str = r#"MagicRef " MagicPayload"#;"##,
+        ),
+        (
+            "raw byte string",
+            r###"const VALUE: &[u8] = br##"MagicRef "# MagicPayload"##;"###,
+        ),
+        (
+            "raw C string",
+            r####"const VALUE: &CStr = cr###"MagicRef "## MagicPayload"###;"####,
+        ),
+        (
+            "lifetime",
+            "fn value<'MagicRef>(value: &'MagicRef str) -> &'MagicRef str { value }",
+        ),
+    ] {
+        assert!(
+            !names_direct_magic_payload_authority(inert),
+            "the lexical scan must ignore {form} syntax"
+        );
+    }
+
+    for authority in [
+        "MagicRef",
+        "MagicPayload",
+        "r#MagicRef",
+        "Option<&MagicRef>",
+        "use crate::{MagicPayload};",
+        "fn value() -> (MagicRef, MagicPayload) { unreachable!() }",
+    ] {
+        assert!(
+            names_direct_magic_payload_authority(authority),
+            "the lexical scan must recognize authority in `{authority}`"
+        );
+    }
 }
 
 #[test]
 fn magic_payload_owns_the_only_magic_program_terminal_firewall() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let magic = fs::read_to_string(manifest.join("src/magic.rs")).expect("MagicPayload source");
-    let transfer = fs::read_to_string(manifest.join("src/transfer.rs")).expect("transfer source");
-    let storage = fs::read_to_string(manifest.join("src/execution_word/region_set/storage.rs"))
-        .expect("B5 storage source");
-    let lifecycle = fs::read_to_string(manifest.join("src/execution_word/fragment_lifecycle.rs"))
-        .expect("Fragment lifecycle source");
-    let magic_production = production_prefix(&magic);
-    let transfer_production = production_prefix(&transfer);
+    let workspace = manifest
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let mut sources = Vec::new();
+    for entry in fs::read_dir(workspace.join("crates")).expect("workspace crates") {
+        let root = entry.expect("crate entry").path().join("src");
+        if root.is_dir() {
+            rust_sources(&root, &mut sources);
+        }
+    }
+    let source_views = sources
+        .iter()
+        .map(|path| {
+            (
+                path.clone(),
+                rust_source::ProfiledSource::new(
+                    fs::read_to_string(path).expect("workspace Rust source"),
+                ),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+
+    let magic_path = manifest.join("src/magic.rs");
+    let magic_view = source_views.get(&magic_path).expect("MagicPayload source");
+    let transfer_path = manifest.join("src/transfer.rs");
+    let transfer_view = source_views.get(&transfer_path).expect("transfer source");
+    let transfer = transfer_view.raw();
+    let storage_path = manifest.join("src/execution_word/region_set/storage.rs");
+    let storage = source_views
+        .get(&storage_path)
+        .expect("B5 storage source")
+        .raw();
+    let lifecycle_path = manifest.join("src/execution_word/fragment_lifecycle.rs");
+    let lifecycle = source_views
+        .get(&lifecycle_path)
+        .expect("Fragment lifecycle source")
+        .raw();
+    let magic_production = magic_view
+        .production_if_any(&["MagicPayload", "MagicRef"])
+        .expect("MagicPayload source must name its authority");
+    let transfer_production = transfer_view
+        .production_if_any(&["MagicPayload", "MagicRef"])
+        .expect("transfer source must name its Magic payload");
     let payload_struct = magic_production
         .split_once("pub struct MagicPayload {")
         .map(|(_, tail)| {
@@ -139,30 +238,26 @@ fn magic_payload_owns_the_only_magic_program_terminal_firewall() {
         "Resource-specific terminal evidence remains independent"
     );
 
-    let workspace = manifest
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root");
-    let mut sources = Vec::new();
-    for entry in fs::read_dir(workspace.join("crates")).expect("workspace crates") {
-        let root = entry.expect("crate entry").path().join("src");
-        if root.is_dir() {
-            rust_sources(&root, &mut sources);
-        }
-    }
     let raw_magic_owners: Vec<_> = sources
         .iter()
         .filter(|path| {
-            fs::read_to_string(path).is_ok_and(|source| {
-                production_prefix(&source).lines().any(|line| {
-                    let code = line.trim();
-                    !code.starts_with("//")
-                        && code.contains(":")
-                        && (code.contains(": Arc<dyn Any + Send + Sync>")
-                            || code.contains(": Option<Arc<dyn Any + Send + Sync>>"))
-                        && code.ends_with(',')
+            source_views
+                .get(*path)
+                .expect("cached Rust source")
+                .production_if_any(&[
+                    ": Arc<dyn Any + Send + Sync>",
+                    ": Option<Arc<dyn Any + Send + Sync>>",
+                ])
+                .is_some_and(|production| {
+                    production.lines().any(|line| {
+                        let code = line.trim();
+                        !code.starts_with("//")
+                            && code.contains(":")
+                            && (code.contains(": Arc<dyn Any + Send + Sync>")
+                                || code.contains(": Option<Arc<dyn Any + Send + Sync>>"))
+                            && code.ends_with(',')
+                    })
                 })
-            })
         })
         .collect();
     assert_eq!(
@@ -192,13 +287,14 @@ fn magic_payload_owns_the_only_magic_program_terminal_firewall() {
         let mut authority_sources = Vec::new();
         rust_sources(&source_root, &mut authority_sources);
         for path in authority_sources {
-            let source = fs::read_to_string(&path).expect("authority source");
-            let production = production_prefix(&source);
-            assert!(
-                !production.contains("MagicPayload") && !production.contains("MagicRef"),
-                "{} must not gain Magic payload scanning or rejection policy",
-                path.display()
-            );
+            let source = source_views.get(&path).expect("cached authority source");
+            if let Some(production) = source.production_if_any(&["MagicPayload", "MagicRef"]) {
+                assert!(
+                    !names_direct_magic_payload_authority(production),
+                    "{} must not gain Magic payload scanning or rejection policy",
+                    path.display()
+                );
+            }
         }
     }
 }

@@ -3,6 +3,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
 fn read(path: impl AsRef<Path>) -> String {
     fs::read_to_string(path.as_ref())
         .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.as_ref().display()))
@@ -14,6 +17,10 @@ fn workspace_root() -> PathBuf {
         .and_then(Path::parent)
         .expect("dreamvm-process must remain under <workspace>/crates")
         .to_path_buf()
+}
+
+fn normalized_whitespace(source: &str) -> String {
+    source.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[test]
@@ -249,6 +256,8 @@ fn migration_mailbox_roots_and_io_replies_keep_one_typed_owner_surface() {
     let signals = read(manifest.join("src/signal_queue.rs"));
     let owner = read(manifest.join("src/resident_owner.rs"));
     let table = read(manifest.join("src/table.rs"));
+    let inbox_code = rust_source::code(&inbox);
+    let signals_code = rust_source::code(&signals);
 
     let inner_entry = function_body(&inbox, "pub enum InboxEntry");
     for required in [
@@ -272,12 +281,12 @@ fn migration_mailbox_roots_and_io_replies_keep_one_typed_owner_surface() {
         )
     );
 
-    let staged_entry = function_body(&inbox, "pub enum StagedEntry");
+    let staged_entry = rust_source::item(&inbox, "pub enum StagedEntry");
     assert!(staged_entry.contains("ResidentMessage(ResidentStagedMessage)"));
     assert!(!staged_entry.contains("ExecutionWord"));
-    let staged_message = function_body(&inbox, "pub struct ResidentStagedMessage");
+    let staged_message = rust_source::item(&inbox, "pub struct ResidentStagedMessage");
     for required in [
-        "cohort: dreamvm_term::RegionSetDetachedMailboxCohort",
+        "source: ResidentStagedMessageSource",
         "token: ResidentStagedSeqTrace",
         "priority: bool",
     ] {
@@ -286,6 +295,9 @@ fn migration_mailbox_roots_and_io_replies_keep_one_typed_owner_surface() {
             "one opaque staged message must couple every role: {required}"
         );
     }
+    let staged_source = rust_source::item(&inbox, "enum ResidentStagedMessageSource");
+    assert!(staged_source.contains("ExactCurrent(dreamvm_term::RegionSetDetachedMailboxCohort)"));
+    assert!(staged_source.contains("Owned(Vec<dreamvm_term::OwnedTerm>)"));
 
     assert!(!inbox.contains("ResidentMessageTokenPlan"));
     assert!(!inbox.contains("detach_exact_source"));
@@ -329,11 +341,12 @@ fn migration_mailbox_roots_and_io_replies_keep_one_typed_owner_surface() {
         "the process table cannot retain an inactive direct-stage shadow"
     );
     assert!(inbox.contains("fn stage_relationship_signal("));
-    let relationship = function_body(&inbox, "fn stage_relationship_signal(");
+    let relationship = rust_source::item(&inbox, "fn stage_relationship_signal(");
     assert!(relationship.contains("StagedSignal::from_identity_signal(signal)"));
 
-    let prepared = function_body(&inbox, "pub struct PreparedResidentInboxPublication");
-    assert!(prepared.contains("cohort: dreamvm_term::RegionSetDetachedMailboxCohort"));
+    let prepared = rust_source::item(&inbox, "pub struct PreparedResidentInboxPublication");
+    assert!(prepared.contains("source: ResidentStagedMessageSource"));
+    assert!(!prepared.contains("RegionSetDetachedMailboxCohort"));
     assert!(!inbox.contains("pub fn with_unpublished_roots"));
     assert!(!inbox.contains("pub fn new(\n        credit: ResidentInboxPublicationCredit"));
 
@@ -356,16 +369,20 @@ fn migration_mailbox_roots_and_io_replies_keep_one_typed_owner_surface() {
     assert!(signal_prepared.contains("target: PreparedSignalTarget"));
     assert!(!signal_prepared.contains("[ExecutionWord; 2]"));
     assert_eq!(
-        signals.matches("ResidentSignalRoot::unpublished(").count(),
+        signals_code
+            .matches("ResidentSignalRoot::unpublished(")
+            .count(),
         0,
         "the root mint remains private to the process signal planner"
     );
     assert_eq!(
-        inbox.matches("ResidentSignalRoot::unpublished(").count(),
-        9,
+        inbox_code
+            .matches("ResidentSignalRoot::unpublished(")
+            .count(),
+        11,
         "the fixed purpose constructors and exact in-module census fixtures are the only root minters"
     );
-    let one_root_install = function_body(&inbox, "impl PreparedOneRootSignal");
+    let one_root_install = rust_source::item(&inbox, "impl PreparedOneRootSignal");
     assert_eq!(
         one_root_install
             .matches("ResidentSignalRoot::unpublished(")
@@ -373,34 +390,87 @@ fn migration_mailbox_roots_and_io_replies_keep_one_typed_owner_surface() {
         5,
         "every one-root signal purpose mints its installed role once"
     );
-    let two_root_install = function_body(&inbox, "impl PreparedTwoRootSignal");
+    let two_root_install = rust_source::item(&inbox, "impl PreparedTwoRootSignal");
     assert_eq!(
         two_root_install
             .matches("ResidentSignalRoot::unpublished(")
             .count(),
-        2,
+        4,
         "every two-root signal purpose mints its installed roles once"
+    );
+    let down_install = two_root_install
+        .split_once("Self::DownTagAndReason { ref_id, object } => Signal::Down {")
+        .and_then(|(_, suffix)| suffix.split_once("Self::ExitReasonAndTrace"))
+        .map(|(body, _)| body)
+        .expect("bounded DownTagAndReason install arm");
+    assert_eq!(down_install.matches("unpublished(first)").count(), 1);
+    assert_eq!(down_install.matches("unpublished(second)").count(), 1);
+    assert!(
+        down_install.find("unpublished(first)").expect("tag role")
+            < down_install
+                .find("unpublished(second)")
+                .expect("reason role"),
+        "the Down tag role must precede its reason role"
     );
     assert!(!inbox.contains("pub fn resident_signal_roots"));
     assert!(!inbox.contains("pub fn resident_signal_roots_mut"));
     assert!(!inbox.contains("pub fn with_resident_signal_roots"));
 
-    for required in [
-        "pub type IoReplyCell = Arc<Mutex<Option<ResidentIoReply>>>;",
-        "pub struct ResidentIoReply {",
+    assert_eq!(
+        process
+            .matches("pub type IoReplyCell = Arc<Mutex<Option<ResidentIoReply>>>;")
+            .count(),
+        1
+    );
+    assert_eq!(process.matches("pub struct ResidentIoReply {").count(), 1);
+    let process_code = rust_source::code(&process);
+    let count_roots = rust_source::item(
+        &process,
         "pub fn execution_root_counts(&self) -> ProcessExecutionRootCounts",
-        "pub fn visit_execution_roots_mut(",
-    ] {
-        assert!(
-            process.contains(required),
-            "the process owner must retain its opaque migration seam: {required}"
-        );
-    }
+    );
+    assert!(count_roots.contains("let mut counts = ProcessExecutionRootCounts::zero();"));
+    let visit_roots = rust_source::item(&process, "pub fn visit_execution_roots_mut<'roots>(");
+    assert_eq!(
+        process_code
+            .matches("pub fn visit_execution_roots_mut<'roots>(")
+            .count(),
+        1
+    );
+    assert!(normalized_whitespace(&visit_roots).starts_with(
+        "pub fn visit_execution_roots_mut<'roots>( &'roots mut self, mut visit: impl FnMut(ProcessExecutionRootKind, &'roots mut ExecutionWord), ) -> ProcessSelectedExecutionRootCensus"
+    ));
+    let expected = visit_roots
+        .find("let expected = self.execution_root_counts();")
+        .expect("immutable root census");
+    let traversal = visit_roots
+        .find("let inbox_authority = inbox.visit_roots_mut(")
+        .expect("mutable root traversal");
+    let reconciliation = visit_roots
+        .find("expected, visited,")
+        .expect("root census reconciliation");
+    assert!(expected < traversal && traversal < reconciliation);
 
-    let take = function_body(&residents, "pub fn take_io_reply_waiter(");
-    let register = function_body(&residents, "pub fn register_io_reply_waiter(");
-    assert!(residents.contains(") -> Option<IoReplyCell> {"));
-    assert!(residents.contains("slot: IoReplyCell,"));
+    let residents_code = rust_source::code(&residents);
+    let take = rust_source::item(&residents, "pub fn take_io_reply_waiter(");
+    let register = rust_source::item(&residents, "pub fn register_io_reply_waiter(");
+    assert_eq!(
+        residents_code
+            .matches("pub fn take_io_reply_waiter(")
+            .count(),
+        1
+    );
+    assert!(normalized_whitespace(&take).starts_with(
+        "pub fn take_io_reply_waiter( &mut self, pid: &Pid, monitor_ref: &DreamRef, ) -> Option<IoReplyCell>"
+    ));
+    assert_eq!(
+        residents_code
+            .matches("pub fn register_io_reply_waiter(")
+            .count(),
+        1
+    );
+    assert!(normalized_whitespace(&register).starts_with(
+        "pub fn register_io_reply_waiter( &mut self, pid: &Pid, reply_ref: DreamRef, slot: IoReplyCell, ) -> bool"
+    ));
     assert!(take.contains("take_io_reply_waiter_for_resident_down"));
     assert!(!take.contains("Arc<Mutex") && !register.contains("Arc<Mutex"));
 }
@@ -411,6 +481,7 @@ fn migration_signal_and_cold_holders_have_no_raw_or_off_heap_fallback() {
     let inbox = read(manifest.join("src/inbox.rs"));
     let process = read(manifest.join("src/process.rs"));
     let signals = read(manifest.join("src/signal_queue.rs"));
+    let process_code = rust_source::code(&process);
 
     let signal = function_body(&signals, "pub enum Signal");
     for required in [
@@ -477,19 +548,26 @@ fn migration_signal_and_cold_holders_have_no_raw_or_off_heap_fallback() {
         "pub type IoReplyCell = Arc<Mutex<Option<ResidentIoReply>>>;",
         "pub struct ResidentIoReply {",
         "pub type IntrospectReplyCell = Arc<Mutex<Option<OwnedTerm>>>;",
-        "replies: Vec<(usize, DetachedTerm)>",
-        "server_down: Vec<(usize, DetachedTerm)>",
-        "exception: dreamvm_error::OwnedException",
-        "args: OwnedTermCohort",
+        "replies: Vec<(usize, OwnedTerm)>",
+        "server_down: Vec<(usize, OwnedTerm)>",
+        "args: Vec<OwnedTerm>",
         "closure: OwnedTerm",
         "tuple: OwnedTerm",
         "pub request_id: ResidentSignalRoot",
     ] {
         assert!(
-            process.contains(required),
+            process_code.contains(required),
             "cold process holders must use typed migration ownership: {required}"
         );
     }
+    assert!(
+        !process_code.contains("dreamvm_error::OwnedException"),
+        "the retired process-owned fiber exception holder must stay deleted"
+    );
+    assert!(
+        !process_code.contains("args: OwnedTermCohort"),
+        "zero-arity spawn intents must not acquire a non-empty cohort representation"
+    );
 }
 
 #[test]
@@ -771,8 +849,10 @@ fn scheduler_wedge_diagnostic_uses_one_owned_semantic_capture() {
     }
     assert!(snapshot.contains("(\"<gone>\".to_string(), 0, Vec::new(), None)"));
     assert!(snapshot.contains(
-        "let (status, mailbox_len, messages, initial_call) = summary.as_ref().map_or_else("
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n                    let (status, mailbox_len, messages, initial_call) ="
     ));
+    assert!(snapshot.contains("summary.as_ref().map_or_else("));
+    assert!(snapshot.contains("wedge_status_name(snapshot.status).to_owned()"));
     assert!(snapshot.contains("Vec::<String>::new()"));
     assert!(
         !snapshot.contains("self.kernel.table") && !snapshot.contains("ResidentOps::bind"),
@@ -1078,24 +1158,30 @@ fn production_only(source: &str) -> String {
 #[test]
 fn the_scheduler_scopes_resident_authority_only_at_its_owners() {
     let root = workspace_root();
-    for (relative, expected_with, expected_current_heap, expected_backend) in [
+    for (
+        relative,
+        expected_with,
+        expected_current_heap,
+        expected_bind,
+        expected_bind_current_heap,
+    ) in [
         // Kernel boundaries scope their concrete callback contexts through
         // with_callbacks. The selected native-host path refines one of those
         // scopes with the exact current heap. Interpreter dispatch borrows its
         // backend through the active run scope, so no production kernel item
         // binds a callback backend directly.
-        // The selected Rust-host mailbox drive adds one exact-current heap
-        // refinement for its purpose-bound owned-message detach.
-        ("crates/dreamvm-sched/src/process_kernel.rs", 7, 2, 0),
-        // The run loop binds the ordinary backend and its exact-current heap
-        // refinement through the same named callback surface.
-        ("crates/dreamvm-sched/src/run_loop/mod.rs", 0, 0, 2),
-        ("crates/dreamvm-sched/src/run_loop/drain.rs", 0, 0, 0),
-        ("crates/dreamvm-sched/src/run_loop/helpers.rs", 0, 0, 0),
-        ("crates/dreamvm-sched/src/beam.rs", 0, 0, 0),
-        ("crates/dreamvm-sched/src/break_info.rs", 0, 0, 0),
-        ("crates/dreamvm-sched/src/crashdump.rs", 0, 0, 0),
-        ("crates/dreamvm-sched/src/host_attachment.rs", 0, 0, 0),
+        // Selected file-device receive, BEAM execution, off-slot resident
+        // service, and Rust-host drive each refine one exact-current heap.
+        ("crates/dreamvm-sched/src/process_kernel.rs", 7, 4, 0, 0),
+        // The run loop has one default binding and two selected exact-current
+        // bindings for the BEAM and native-call process slots.
+        ("crates/dreamvm-sched/src/run_loop/mod.rs", 0, 0, 1, 2),
+        ("crates/dreamvm-sched/src/run_loop/drain.rs", 0, 0, 0, 0),
+        ("crates/dreamvm-sched/src/run_loop/helpers.rs", 0, 0, 0, 0),
+        ("crates/dreamvm-sched/src/beam.rs", 0, 0, 0, 0),
+        ("crates/dreamvm-sched/src/break_info.rs", 0, 0, 0, 0),
+        ("crates/dreamvm-sched/src/crashdump.rs", 0, 0, 0, 0),
+        ("crates/dreamvm-sched/src/host_attachment.rs", 0, 0, 0, 0),
     ] {
         let production = production_only(&read(root.join(relative)));
         assert_eq!(
@@ -1111,9 +1197,16 @@ fn the_scheduler_scopes_resident_authority_only_at_its_owners() {
             "{relative} has an unexpected exact-current heap callback scope count"
         );
         assert_eq!(
-            production.matches("ResidentOps::bind_callbacks").count(),
-            expected_backend,
-            "{relative} has an unexpected callback backend count"
+            production.matches("ResidentOps::bind_callbacks(").count(),
+            expected_bind,
+            "{relative} has an unexpected default callback backend count"
+        );
+        assert_eq!(
+            production
+                .matches("ResidentOps::bind_callbacks_with_current_heap(")
+                .count(),
+            expected_bind_current_heap,
+            "{relative} has an unexpected selected callback backend count"
         );
         assert!(!production.contains("ResidentOps::bind("));
     }

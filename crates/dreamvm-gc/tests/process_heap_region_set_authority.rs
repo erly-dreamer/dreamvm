@@ -270,6 +270,466 @@ fn rust_source_token_census(root: &Path, token: &str) -> BTreeMap<String, usize>
     census
 }
 
+fn rust_lexical_code(source: &str) -> String {
+    fn char_literal_end(source: &str, quote: usize) -> Option<usize> {
+        let bytes = source.as_bytes();
+        let content = quote + 1;
+        let closing = if bytes.get(content) == Some(&b'\\') {
+            match bytes.get(content + 1) {
+                Some(b'x') => content + 4,
+                Some(b'u') if bytes.get(content + 2) == Some(&b'{') => source[content + 3..]
+                    .find('}')
+                    .map(|offset| content + 4 + offset)?,
+                Some(_) => content + 2,
+                None => return None,
+            }
+        } else {
+            content + source[content..].chars().next()?.len_utf8()
+        };
+        (bytes.get(closing) == Some(&b'\'')).then_some(closing + 1)
+    }
+
+    let bytes = source.as_bytes();
+    let mut code = bytes.to_vec();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let next = bytes.get(index + 1).copied();
+        if bytes[index] == b'/' && next == Some(b'/') {
+            let end = source[index..]
+                .find('\n')
+                .map_or(bytes.len(), |offset| index + offset);
+            code[index..end].fill(b' ');
+            index = end;
+            continue;
+        }
+        if bytes[index] == b'/' && next == Some(b'*') {
+            let start = index;
+            let mut depth = 1usize;
+            index += 2;
+            while index < bytes.len() && depth != 0 {
+                let next = bytes.get(index + 1).copied();
+                if bytes[index] == b'/' && next == Some(b'*') {
+                    depth += 1;
+                    index += 2;
+                } else if bytes[index] == b'*' && next == Some(b'/') {
+                    depth = depth
+                        .checked_sub(1)
+                        .expect("block-comment depth remains balanced");
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+            code[start..index].fill(b' ');
+            continue;
+        }
+
+        let raw_prefix_len = match (bytes[index], next) {
+            (b'r', _) => Some(1usize),
+            (b'b' | b'c', Some(b'r')) => Some(2usize),
+            _ => None,
+        };
+        if let Some(prefix_len) = raw_prefix_len {
+            let prefix_end = index + prefix_len;
+            let mut quote = prefix_end;
+            while bytes.get(quote) == Some(&b'#') {
+                quote += 1;
+            }
+            if bytes.get(quote) == Some(&b'"') {
+                let hashes = quote - prefix_end;
+                let terminator = format!("\"{}", "#".repeat(hashes));
+                let end = source[quote + 1..]
+                    .find(&terminator)
+                    .map_or(bytes.len(), |offset| quote + 1 + offset + terminator.len());
+                code[index..end].fill(b' ');
+                index = end;
+                continue;
+            }
+        }
+        if bytes[index] == b'"' {
+            let start = index;
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index = (index + 2).min(bytes.len());
+                } else if bytes[index] == b'"' {
+                    index += 1;
+                    break;
+                } else {
+                    index += 1;
+                }
+            }
+            code[start..index].fill(b' ');
+            continue;
+        }
+        if bytes[index] == b'\''
+            && let Some(end) = char_literal_end(source, index)
+        {
+            code[index..end].fill(b' ');
+            index = end;
+            continue;
+        }
+        index += 1;
+    }
+    String::from_utf8(code).expect("lexical Rust source remains UTF-8")
+}
+
+fn without_test_items(source: &str) -> String {
+    fn starts_item(source: &str, cursor: usize) -> bool {
+        let line = source[cursor..]
+            .split_once('\n')
+            .map_or(&source[cursor..], |(line, _)| line)
+            .trim_start();
+        let line = if let Some(public) = line.strip_prefix("pub(") {
+            public
+                .split_once(')')
+                .map(|(_, item)| item.trim_start())
+                .unwrap_or("")
+        } else {
+            line.strip_prefix("pub ").unwrap_or(line)
+        };
+        let line = ["unsafe ", "async ", "default "]
+            .into_iter()
+            .fold(line, |line, prefix| {
+                line.strip_prefix(prefix).unwrap_or(line)
+            });
+        [
+            "const ",
+            "enum ",
+            "extern ",
+            "fn ",
+            "impl ",
+            "impl<",
+            "macro ",
+            "macro_rules!",
+            "mod ",
+            "static ",
+            "struct ",
+            "trait ",
+            "type ",
+            "union ",
+            "use ",
+        ]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+    }
+
+    let mut production = source.as_bytes().to_vec();
+    let mut search = 0usize;
+    while let Some(relative) = source[search..].find("#[") {
+        let attribute_start = search + relative;
+        let mut bracket_depth = 0usize;
+        let mut attribute_end = None;
+        for (offset, byte) in source.as_bytes()[attribute_start..].iter().enumerate() {
+            match byte {
+                b'[' => bracket_depth += 1,
+                b']' => {
+                    bracket_depth = bracket_depth
+                        .checked_sub(1)
+                        .expect("Rust attribute bracket depth remains balanced");
+                    if bracket_depth == 0 {
+                        attribute_end = Some(attribute_start + offset + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let attribute_end = attribute_end.expect("balanced Rust attribute");
+        let attribute: String = source[attribute_start..attribute_end]
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect();
+        let selects_tests = attribute == "#[cfg(test)]"
+            || attribute
+                .strip_prefix("#[cfg(all(")
+                .and_then(|attribute| attribute.strip_suffix("))]"))
+                .is_some_and(|attribute| attribute.split(',').any(|predicate| predicate == "test"));
+        if !selects_tests {
+            search = attribute_end;
+            continue;
+        }
+
+        let mut cursor = attribute_end;
+        loop {
+            cursor += source.as_bytes()[cursor..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_whitespace())
+                .count();
+            if !source[cursor..].starts_with("#[") {
+                break;
+            }
+            let mut depth = 0usize;
+            for byte in &source.as_bytes()[cursor..] {
+                cursor += 1;
+                match byte {
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth = depth
+                            .checked_sub(1)
+                            .expect("adjacent Rust attribute remains balanced");
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !starts_item(source, cursor) {
+            let mut paren_depth = 0usize;
+            let mut bracket_depth = 0usize;
+            let mut node_end = None;
+            let mut body_start = None;
+            for (offset, byte) in source.as_bytes()[cursor..].iter().enumerate() {
+                match byte {
+                    b'(' => paren_depth += 1,
+                    b')' => {
+                        paren_depth = paren_depth
+                            .checked_sub(1)
+                            .expect("test-only Rust node has balanced parentheses")
+                    }
+                    b'[' => bracket_depth += 1,
+                    b']' => {
+                        bracket_depth = bracket_depth
+                            .checked_sub(1)
+                            .expect("test-only Rust node has balanced brackets")
+                    }
+                    b'{' if paren_depth == 0 && bracket_depth == 0 => {
+                        body_start = Some(cursor + offset);
+                        break;
+                    }
+                    b',' | b';' if paren_depth == 0 && bracket_depth == 0 => {
+                        node_end = Some(cursor + offset + 1);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(body_start) = body_start {
+                let mut depth = 0usize;
+                for (offset, byte) in source.as_bytes()[body_start..].iter().enumerate() {
+                    match byte {
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth = depth
+                                .checked_sub(1)
+                                .expect("test-only Rust node has balanced braces");
+                            if depth == 0 {
+                                node_end = Some(body_start + offset + 1);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let node_end = node_end.expect("bounded cfg(test) Rust node");
+            production[attribute_start..node_end].fill(b' ');
+            search = node_end;
+            continue;
+        }
+
+        let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut item_end = None;
+        let mut body_start = None;
+        for (offset, byte) in source.as_bytes()[cursor..].iter().enumerate() {
+            match byte {
+                b'(' => paren_depth += 1,
+                b')' => {
+                    paren_depth = paren_depth
+                        .checked_sub(1)
+                        .expect("test-only Rust item has balanced parentheses")
+                }
+                b'[' => bracket_depth += 1,
+                b']' => {
+                    bracket_depth = bracket_depth
+                        .checked_sub(1)
+                        .expect("test-only Rust item has balanced brackets")
+                }
+                b'{' if paren_depth == 0 && bracket_depth == 0 => {
+                    body_start = Some(cursor + offset);
+                    break;
+                }
+                b';' if paren_depth == 0 && bracket_depth == 0 => {
+                    item_end = Some(cursor + offset + 1);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(body_start) = body_start {
+            let mut depth = 0usize;
+            for (offset, byte) in source.as_bytes()[body_start..].iter().enumerate() {
+                match byte {
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth = depth
+                            .checked_sub(1)
+                            .expect("test-only Rust item has balanced braces");
+                        if depth == 0 {
+                            item_end = Some(body_start + offset + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let item_end = item_end.expect("balanced cfg(test) Rust item");
+        production[attribute_start..item_end].fill(b' ');
+        search = item_end;
+    }
+    String::from_utf8(production).expect("production Rust source remains UTF-8")
+}
+
+fn production_rust_identifier_census(root: &Path, token: &str) -> BTreeMap<String, usize> {
+    fn visit(root: &Path, path: &Path, token: &str, census: &mut BTreeMap<String, usize>) {
+        if path.is_dir() {
+            for entry in fs::read_dir(path).expect("Rust source directory") {
+                visit(
+                    root,
+                    &entry.expect("Rust source entry").path(),
+                    token,
+                    census,
+                );
+            }
+            return;
+        }
+        if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
+            return;
+        }
+        let source = fs::read_to_string(path).expect("Rust source");
+        let source = without_test_items(&rust_lexical_code(&source));
+        let count = source
+            .match_indices(token)
+            .filter(|(offset, _)| {
+                *offset == 0
+                    || !source.as_bytes()[offset - 1].is_ascii_alphanumeric()
+                        && source.as_bytes()[offset - 1] != b'_'
+            })
+            .count();
+        if count != 0 {
+            census.insert(
+                path.strip_prefix(root)
+                    .expect("source beneath workspace")
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+                count,
+            );
+        }
+    }
+
+    let mut census = BTreeMap::new();
+    for entry in fs::read_dir(root.join("crates")).expect("workspace crates directory") {
+        let source_root = entry.expect("workspace crate entry").path().join("src");
+        if source_root.is_dir() {
+            visit(root, &source_root, token, &mut census);
+        }
+    }
+    census
+}
+
+fn lexical_rust_item<'a>(source: &'a str, marker: &str) -> &'a str {
+    let start = source.find(marker).expect("guarded Rust item");
+    let open = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .expect("guarded Rust item body");
+    let mut depth = 0usize;
+    for (offset, byte) in source.as_bytes()[open..].iter().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth
+                    .checked_sub(1)
+                    .expect("guarded Rust item has balanced braces");
+                if depth == 0 {
+                    return &source[start..open + offset + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("balanced guarded Rust item")
+}
+
+fn lexical_item_has_cfg(source: &str, lexical: &str, marker: &str, expected: &str) -> bool {
+    let start = lexical.find(marker).expect("guarded Rust item marker");
+    let expected_lexical = rust_lexical_code(expected);
+    let mut cursor = start;
+    let mut found = false;
+    loop {
+        while cursor != 0 && source.as_bytes()[cursor - 1].is_ascii_whitespace() {
+            cursor -= 1;
+        }
+        let line_start = source[..cursor].rfind('\n').map_or(0, |offset| offset + 1);
+        let line = source[line_start..cursor].trim();
+        if !line.starts_with("#[") {
+            break;
+        }
+        found |= line == expected && lexical[line_start..cursor].trim() == expected_lexical.trim();
+        if line_start == 0 {
+            break;
+        }
+        cursor = line_start;
+    }
+    found
+}
+
+#[test]
+fn resume_authority_census_ignores_literals_comments_and_test_items() {
+    let source = r####"
+        // ResumeContext::new( and impl ResumeDestination for Ghost {}
+        /* ResumeContext::new( /* impl ResumeDestination for Ghost {} */ */
+        const NORMAL: &str = "ResumeContext::new( impl ResumeDestination for Ghost {}";
+        const BYTE: &[u8] = b"ResumeContext::new( impl ResumeDestination for Ghost {}";
+        const C_STRING: &CStr = c"ResumeContext::new( impl ResumeDestination for Ghost {}";
+        const RAW: &str = r#"ResumeContext::new( impl ResumeDestination for Ghost {}"#;
+        const RAW_BYTE: &[u8] = br##"ResumeContext::new( "# impl ResumeDestination for Ghost {}"##;
+        const RAW_C: &CStr = cr###"ResumeContext::new( "## impl ResumeDestination for Ghost {}"###;
+        const CHAR: char = '{';
+        const BYTE_CHAR: u8 = b'}';
+        fn lifetime<'ResumeDestination>(value: &'ResumeDestination str) {}
+
+        #[cfg(test)]
+        mod tests {
+            fn ghost() { ResumeContext::new(); }
+            impl ResumeDestination for Ghost {}
+        }
+
+        #[cfg(all(feature = "selected", test))]
+        fn selected_test() { ResumeContext::new(); }
+
+        let _nested_initializer = Some(Fixture {
+            #[cfg(test)]
+            test_only_field: false,
+            production_field: true,
+        });
+
+        fn production_statement() {
+            #[cfg(test)]
+            let test_only_value = ResumeContext::new();
+            ResumeContext::new();
+        }
+
+        #[cfg(any(test, feature = "selected"))]
+        fn selected_production() { ResumeContext::new(); }
+
+        #[cfg(not(test))]
+        impl ResumeDestination for Live {}
+    "####;
+    let lexical = rust_lexical_code(source);
+    let production = without_test_items(&lexical);
+    assert_eq!(production.matches("ResumeContext::new(").count(), 2);
+    assert_eq!(production.matches("ResumeDestination for").count(), 1);
+    let selected = lexical_rust_item(&production, "fn selected_production()");
+    assert_eq!(selected.matches("ResumeContext::new(").count(), 1);
+    let destination = lexical_rust_item(&production, "impl ResumeDestination for Live");
+    assert_eq!(destination.matches("ResumeDestination for").count(), 1);
+}
+
 #[test]
 fn activated_module_literal_authority_is_batch_only() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -325,7 +785,7 @@ fn activated_module_literal_authority_is_batch_only() {
                     "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
                     4,
                 ),
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 3),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 8),
             ]),
             "only the scheduler and focused complete-inventory proofs prepare activated-literal batches",
         ),
@@ -424,7 +884,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
             ("crates/dreamvm-gc/src/heap.rs".to_owned(), 1),
             (
                 "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                13,
+                15,
             ),
         ]),
         "only ProcessHeap may call the raw RegionSet Fragment installer in production"
@@ -477,7 +937,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                     "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
                     4,
                 ),
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 3),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 8),
             ]),
             "only the scheduler and focused complete-inventory proofs prepare activated-literal batches",
         ),
@@ -567,6 +1027,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
             concat!(".activate_module_literal_", "image("),
             BTreeMap::from([
                 ("crates/dreamvm-code-server/src/registry.rs".to_owned(), 1),
+                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 1),
                 (
                     "crates/dreamvm-gc/tests/process_heap_module_literal_transaction.rs".to_owned(),
                     6,
@@ -577,15 +1038,15 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                 ),
                 (
                     "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                    12,
+                    34,
                 ),
                 (
                     "crates/dreamvm-term/src/execution_word/term_domain/module_literal.rs"
                         .to_owned(),
-                    6,
+                    11,
                 ),
             ]),
-            "module-image activation remains confined to CodeServer and focused lower proofs",
+            "module-image activation remains confined to CodeServer, ProcessHeap, and focused lower proofs",
         ),
         (
             concat!("install_selected_fragment_", "root("),
@@ -680,13 +1141,16 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         (
             concat!("install_prepared_term_", "build("),
             BTreeMap::from([
+                ("crates/dreamvm-bif-asn1/src/lib.rs".to_owned(), 1),
+                ("crates/dreamvm-bif-traits/src/selected.rs".to_owned(), 5),
+                ("crates/dreamvm-fiber/src/registry.rs".to_owned(), 1),
                 ("crates/dreamvm-gc/src/heap.rs".to_owned(), 2),
                 (
                     "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                    18,
+                    27,
                 ),
             ]),
-            "the ProcessHeap coordinator is the sole production caller, beside accepted binary and bitstring lower proofs",
+            "purpose-bound builders and focused lower proofs consume prepared term builds",
         ),
         (
             concat!("pub fn prepare_term_", "build"),
@@ -696,14 +1160,17 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         (
             concat!("prepare_same_vm_process_term_", "build"),
             BTreeMap::from([
+                ("crates/dreamvm-bif-asn1/src/lib.rs".to_owned(), 1),
+                ("crates/dreamvm-bif-traits/src/selected.rs".to_owned(), 5),
+                ("crates/dreamvm-fiber/src/registry.rs".to_owned(), 1),
                 ("crates/dreamvm-gc/src/heap.rs".to_owned(), 2),
-                ("crates/dreamvm-sched/src/root_inventory.rs".to_owned(), 4),
+                ("crates/dreamvm-sched/src/root_inventory.rs".to_owned(), 5),
                 (
                     "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                    18,
+                    28,
                 ),
             ]),
-            "semantic plans use only direct or transient-pin complete-inventory seams",
+            "semantic plans use only purpose-bound complete-inventory seams",
         ),
         (
             concat!(".prepare_term_", "build("),
@@ -717,6 +1184,10 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                     1,
                 ),
                 (
+                    "crates/dreamvm-bif-inet/src/selected_controlling_process.rs".to_owned(),
+                    1,
+                ),
+                (
                     "crates/dreamvm-gc/tests/process_heap_module_literal_transaction.rs".to_owned(),
                     5,
                 ),
@@ -726,7 +1197,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                 ),
                 (
                     "crates/dreamvm-gc/tests/process_owned_term_cohort_detach.rs".to_owned(),
-                    1,
+                    3,
                 ),
                 (
                     "crates/dreamvm-gc/tests/process_owned_term_detach.rs".to_owned(),
@@ -737,16 +1208,53 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                         .to_owned(),
                     4,
                 ),
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 3),
+                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 2),
+                (
+                    "crates/dreamvm-messaging/src/selected_delivery.rs".to_owned(),
+                    1,
+                ),
+                ("crates/dreamvm-nif/src/selected.rs".to_owned(), 2),
+                (
+                    "crates/dreamvm-node-substrate/src/native_callback.rs".to_owned(),
+                    1,
+                ),
+                ("crates/dreamvm-process/src/resident_ops.rs".to_owned(), 2),
+                (
+                    "crates/dreamvm-resources/src/socket_delivery.rs".to_owned(),
+                    1,
+                ),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 14),
+                ("crates/dreamvm-sched/src/root_inventory.rs".to_owned(), 1),
+                (
+                    "crates/dreamvm-sched/tests/selected_apply_badarg_source_guard.rs".to_owned(),
+                    1,
+                ),
+                (
+                    "crates/dreamvm-sched/tests/selected_call_fun_badarg_source_guard.rs"
+                        .to_owned(),
+                    1,
+                ),
+                (
+                    "crates/dreamvm-sched/tests/selected_exception_terminal_source_guard.rs"
+                        .to_owned(),
+                    1,
+                ),
             ]),
-            "only focused transactions and scheduler publication consume the direct builder",
+            "only purpose-bound selected transactions and focused proofs consume the direct builder",
         ),
         (
             concat!("builder.", "existing("),
             BTreeMap::from([
+                ("crates/dreamvm-bif-erlang/src/io_format.rs".to_owned(), 1),
+                ("crates/dreamvm-bif-erlang/src/process.rs".to_owned(), 4),
+                ("crates/dreamvm-bif-erlang/src/stdlib.rs".to_owned(), 1),
+                ("crates/dreamvm-bif-jiffy/src/selected.rs".to_owned(), 5),
                 ("crates/dreamvm-bif-lists/src/construction.rs".to_owned(), 3),
                 ("crates/dreamvm-bif-lists/src/search.rs".to_owned(), 1),
                 ("crates/dreamvm-bif-lists/src/sequence.rs".to_owned(), 2),
+                ("crates/dreamvm-bif-zstd/src/selected.rs".to_owned(), 1),
+                ("crates/dreamvm-error/src/lib.rs".to_owned(), 6),
+                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 1),
                 (
                     "crates/dreamvm-gc/tests/process_heap_module_literal_transaction.rs".to_owned(),
                     5,
@@ -760,19 +1268,48 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                         .to_owned(),
                     2,
                 ),
-                ("crates/dreamvm-interp/src/lib.rs".to_owned(), 3),
-                ("crates/dreamvm-sched/src/root_inventory.rs".to_owned(), 6),
+                ("crates/dreamvm-interp/src/lib.rs".to_owned(), 47),
+                ("crates/dreamvm-nif/src/selected.rs".to_owned(), 1),
+                ("crates/dreamvm-port/src/selected.rs".to_owned(), 1),
+                ("crates/dreamvm-process/src/inbox.rs".to_owned(), 8),
+                ("crates/dreamvm-process/src/process.rs".to_owned(), 5),
+                (
+                    "crates/dreamvm-resources/src/http_delivery.rs".to_owned(),
+                    3,
+                ),
+                (
+                    "crates/dreamvm-resources/src/socket_delivery.rs".to_owned(),
+                    14,
+                ),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 21),
+                ("crates/dreamvm-sched/src/root_inventory.rs".to_owned(), 8),
+                ("crates/dreamvm-sched/src/run_loop/drain.rs".to_owned(), 4),
+                (
+                    "crates/dreamvm-sched/tests/selected_runtime_debugger_send_source_guard.rs"
+                        .to_owned(),
+                    3,
+                ),
+                (
+                    "crates/dreamvm-sched/tests/selected_socket_framed_list_source_guard.rs"
+                        .to_owned(),
+                    1,
+                ),
                 (
                     "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                    15,
+                    23,
                 ),
             ]),
-            "resident builder edges originate only from typed local-root cohorts",
+            "resident builder edges originate only from typed local-root inventories",
         ),
         (
             concat!("prepare_same_vm_process_cohort_", "install"),
             BTreeMap::from([
-                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 1),
+                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 2),
+                (
+                    "crates/dreamvm-gc/tests/guarded_owned_term_import_batch_source_guard.rs"
+                        .to_owned(),
+                    1,
+                ),
                 (
                     "crates/dreamvm-term/src/execution_word/fragment_lifecycle.rs".to_owned(),
                     2,
@@ -847,11 +1384,16 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                 ),
                 (
                     "crates/dreamvm-gc/tests/process_owned_term_cohort_detach.rs".to_owned(),
+                    2,
+                ),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 1),
+                (
+                    "crates/dreamvm-sched/tests/selected_trap_resume_terminal_source_guard.rs"
+                        .to_owned(),
                     1,
                 ),
-                ("crates/dreamvm-process/src/inbox.rs".to_owned(), 1),
             ]),
-            "the owned-cohort resolver seam has the Inbox transaction plus focused proofs",
+            "the owned-cohort resolver seam has scheduler terminals plus focused proofs",
         ),
         (
             concat!("prepare_same_vm_owned_term_", "install"),
@@ -875,17 +1417,22 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         (
             concat!("prepare_same_vm_process_", "import_batch"),
             BTreeMap::from([
-                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 1),
+                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 2),
                 (
-                    "crates/dreamvm-term/src/execution_word/fragment_lifecycle.rs".to_owned(),
+                    "crates/dreamvm-gc/tests/guarded_owned_term_import_batch_source_guard.rs"
+                        .to_owned(),
                     1,
                 ),
                 (
+                    "crates/dreamvm-term/src/execution_word/fragment_lifecycle.rs".to_owned(),
+                    3,
+                ),
+                (
                     "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                    6,
+                    8,
                 ),
             ]),
-            "multi-source owned values have one preparation definition, one ProcessHeap caller, the purpose-bound persistent-map pair consumer, and focused term proofs",
+            "multi-source owned values have complete ProcessHeap and focused term proofs",
         ),
         (
             concat!("install_prepared_same_vm_owned_term_", "import_batch"),
@@ -904,7 +1451,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                 ("crates/dreamvm-gc/src/heap.rs".to_owned(), 1),
                 (
                     "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
-                    3,
+                    2,
                 ),
                 ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 1),
             ]),
@@ -918,19 +1465,30 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         (
             concat!(".install_", "import_batch()"),
             BTreeMap::from([
+                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 1),
                 (
                     "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
                     2,
                 ),
+                ("crates/dreamvm-process/src/inbox.rs".to_owned(), 3),
                 ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 1),
+                ("crates/dreamvm-sched/src/run_loop/mod.rs".to_owned(), 3),
+                (
+                    "crates/dreamvm-sched/tests/selected_fiber_eval_source_guard.rs".to_owned(),
+                    1,
+                ),
+                (
+                    "crates/dreamvm-sched/tests/selected_fiber_resolver_source_guard.rs".to_owned(),
+                    1,
+                ),
             ]),
-            "only focused proofs and the scheduler consume the multi-source terminal",
+            "only ProcessHeap, Inbox, scheduler terminals, and focused proofs consume the multi-source terminal",
         ),
         (
             concat!("prepared.into_", "import_parts()"),
             BTreeMap::from([(
                 "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                2,
+                3,
             )]),
             "the prepared multi-source role cohort has only exact lower extractors",
         ),
@@ -938,7 +1496,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
             concat!("source.into_import_heap_copy_", "transit(binding)"),
             BTreeMap::from([(
                 "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                4,
+                6,
             )]),
             "grouped term, module, and purpose-bound persistent-map pair sources enter transit only through atomic multi-source installers",
         ),
@@ -954,6 +1512,8 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                 ("crates/dreamvm-bif-password/src/nif.rs".to_owned(), 1),
                 ("crates/dreamvm-error/src/exception.rs".to_owned(), 3),
                 ("crates/dreamvm-error/src/lib.rs".to_owned(), 1),
+                ("crates/dreamvm-error/src/resume.rs".to_owned(), 1),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 1),
             ]),
             "only focused exception and trap tests construct the opaque holder",
         ),
@@ -964,8 +1524,16 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         ),
         (
             concat!(".into_resident_install_", "parts()"),
-            BTreeMap::from([("crates/dreamvm-error/src/exception.rs".to_owned(), 3)]),
-            "only focused exception proofs consume the retired resident-parts path",
+            BTreeMap::from([
+                ("crates/dreamvm-error/src/exception.rs".to_owned(), 3),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 1),
+                (
+                    "crates/dreamvm-sched/tests/selected_trap_resume_terminal_source_guard.rs"
+                        .to_owned(),
+                    1,
+                ),
+            ]),
+            "only scheduler exception terminals and focused proofs consume resident parts",
         ),
         (
             concat!("let (metadata, terms) = parts.", "into_parts()"),
@@ -993,9 +1561,9 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         (
             concat!("metadata.finish_", "installed("),
             BTreeMap::from([
-                ("crates/dreamvm-error/src/exception.rs".to_owned(), 4),
-                ("crates/dreamvm-interp/src/lib.rs".to_owned(), 1),
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 1),
+                ("crates/dreamvm-error/src/exception.rs".to_owned(), 9),
+                ("crates/dreamvm-interp/src/lib.rs".to_owned(), 3),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 7),
             ]),
             "only focused proofs and exact interpreter or scheduler commits finish resident outputs",
         ),
@@ -1003,14 +1571,32 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
             concat!("finish_owner_minted_", "value("),
             BTreeMap::from([
                 ("crates/dreamvm-error/src/exception.rs".to_owned(), 4),
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 2),
+                ("crates/dreamvm-interp/src/lib.rs".to_owned(), 3),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 3),
             ]),
             "only focused proofs and the infallible scheduler failure terminal mint a scalar exception",
         ),
         (
             concat!("install_resident_", "exception("),
-            BTreeMap::from([("crates/dreamvm-interp/src/lib.rs".to_owned(), 3)]),
-            "only the interpreter's bounded resident exception terminals install the slot",
+            BTreeMap::from([
+                ("crates/dreamvm-interp/src/lib.rs".to_owned(), 12),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 5),
+                (
+                    "crates/dreamvm-sched/tests/selected_exception_terminal_source_guard.rs"
+                        .to_owned(),
+                    2,
+                ),
+                (
+                    "crates/dreamvm-sched/tests/selected_port_upper_source_guard.rs".to_owned(),
+                    1,
+                ),
+                (
+                    "crates/dreamvm-sched/tests/selected_trap_resume_terminal_source_guard.rs"
+                        .to_owned(),
+                    3,
+                ),
+            ]),
+            "only the interpreter and scheduler bounded resident exception terminals install the slot",
         ),
         (
             concat!("interp.visit_execution_roots_", "mut"),
@@ -1019,7 +1605,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         ),
         (
             concat!("exception.visit_term_roots_", "mut(|_role, slot|"),
-            BTreeMap::from([("crates/dreamvm-interp/src/lib.rs".to_owned(), 1)]),
+            BTreeMap::from([("crates/dreamvm-interp/src/lib.rs".to_owned(), 2)]),
             "the opaque resident exception visitor feeds only the ProcessImpl root visitor",
         ),
     ] {
@@ -1139,7 +1725,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         term_lifecycle
             .matches(concat!("FragmentHeapCopyBacking::", "Shared("))
             .count(),
-        11,
+        12,
         "shared backing matches are confined to owned and module-literal transit roles and their qualified source seams"
     );
     assert_eq!(
@@ -1167,6 +1753,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                 19,
             ),
             ("crates/dreamvm-process/src/inbox.rs".to_owned(), 1),
+            ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 1),
         ]),
         "the opaque ProcessHeap preparation seam has the exact Inbox producer plus focused proofs"
     );
@@ -1202,37 +1789,56 @@ fn trap_resume_capabilities_are_pinned_before_scheduler_publication() {
             ),
             (
                 "crates/dreamvm-term/src/execution_word/term_domain.rs".to_owned(),
-                4,
+                5,
             ),
         ]),
         "the private tuple builder has only its definition and focused proofs before scheduler wiring"
     );
     assert_eq!(
-        rust_source_token_census(workspace, concat!("ResumeContext::", "new(")),
-        BTreeMap::from([
-            ("crates/dreamvm-bif-crypto/src/cacerts.rs".to_owned(), 1),
-            ("crates/dreamvm-bif-crypto/src/trap_resume.rs".to_owned(), 1,),
-            ("crates/dreamvm-bif-maps/src/snapshot.rs".to_owned(), 4),
-            ("crates/dreamvm-bif-password/src/nif.rs".to_owned(), 1),
-            ("crates/dreamvm-error/src/lib.rs".to_owned(), 6),
-        ]),
-        "only focused test probes may mint the retired synchronous resume context"
+        production_rust_identifier_census(workspace, concat!("ResumeContext::", "new(")),
+        BTreeMap::from([("crates/dreamvm-sched/src/run_loop/drain.rs".to_owned(), 1,)]),
+        "only the selected scheduler settlement item may mint a production resume context"
     );
     assert_eq!(
-        rust_source_token_census(workspace, concat!("impl ResumeDestination ", "for")),
-        BTreeMap::from([
-            ("crates/dreamvm-bif-password/src/nif.rs".to_owned(), 1),
-            ("crates/dreamvm-error/src/lib.rs".to_owned(), 1),
-        ]),
-        "only focused test probes implement the retired synchronous resume destination"
+        production_rust_identifier_census(workspace, concat!("ResumeDestination ", "for")),
+        BTreeMap::from([("crates/dreamvm-sched/src/run_loop/drain.rs".to_owned(), 1,)]),
+        "only the selected scheduler adapter may implement the production resume destination"
     );
+
+    let drain = fs::read_to_string(workspace.join("crates/dreamvm-sched/src/run_loop/drain.rs"))
+        .expect("scheduler drain source");
+    let drain_lexical = rust_lexical_code(&drain);
+    let destination_marker = "impl ResumeDestination for ParkedTrapResumeDestination<'_>";
+    assert!(lexical_item_has_cfg(
+        &drain,
+        &drain_lexical,
+        destination_marker,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]",
+    ));
+    let destination = lexical_rust_item(&drain_lexical, destination_marker);
+    assert!(
+        destination
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .starts_with("impl ResumeDestination for ParkedTrapResumeDestination<'_> {")
+    );
+    assert_eq!(destination.matches("ResumeDestination for").count(), 1);
+    assert!(!destination.contains("ResumeContext::new("));
+    let settlement_marker = "fn resolve_ready_trap_completion(";
+    assert!(lexical_item_has_cfg(
+        &drain,
+        &drain_lexical,
+        settlement_marker,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]",
+    ));
+    let settlement = lexical_rust_item(&drain_lexical, settlement_marker);
+    assert_eq!(settlement.matches("ResumeContext::new(").count(), 1);
+    assert!(!settlement.contains("impl ResumeDestination for"));
 
     let error = fs::read_to_string(workspace.join("crates/dreamvm-error/src/lib.rs"))
         .expect("error trap protocol source");
-    let error_production = error
-        .split_once("#[cfg(all(test, feature = \"term-heap-kernel-migration\"))]")
-        .map(|(production, _)| production)
-        .expect("resume test boundary");
+    let error_production = without_test_items(&rust_lexical_code(&error));
     assert!(!error_production.contains(concat!("ResumeContext::", "new(")));
     assert!(!error_production.contains(concat!("impl ResumeDestination ", "for")));
     let resume_surface = error_production
@@ -1267,6 +1873,8 @@ fn trap_resume_capabilities_are_pinned_before_scheduler_publication() {
         (
             concat!("TermBuildRootMap::from_complete_inventory_", "ordinals("),
             BTreeMap::from([
+                ("crates/dreamvm-bif-asn1/src/lib.rs".to_owned(), 1),
+                ("crates/dreamvm-bif-traits/src/selected.rs".to_owned(), 5),
                 (
                     "crates/dreamvm-bif-crypto/src/certificate_result.rs".to_owned(),
                     2,
@@ -1275,6 +1883,11 @@ fn trap_resume_capabilities_are_pinned_before_scheduler_publication() {
                     "crates/dreamvm-bif-inet/src/owned_reason_test_support.rs".to_owned(),
                     1,
                 ),
+                (
+                    "crates/dreamvm-bif-inet/src/selected_controlling_process.rs".to_owned(),
+                    1,
+                ),
+                ("crates/dreamvm-fiber/src/registry.rs".to_owned(), 1),
                 (
                     "crates/dreamvm-gc/tests/process_heap_module_literal_transaction.rs".to_owned(),
                     5,
@@ -1285,7 +1898,7 @@ fn trap_resume_capabilities_are_pinned_before_scheduler_publication() {
                 ),
                 (
                     "crates/dreamvm-gc/tests/process_owned_term_cohort_detach.rs".to_owned(),
-                    1,
+                    3,
                 ),
                 (
                     "crates/dreamvm-gc/tests/process_owned_term_detach.rs".to_owned(),
@@ -1296,42 +1909,80 @@ fn trap_resume_capabilities_are_pinned_before_scheduler_publication() {
                         .to_owned(),
                     4,
                 ),
-                ("crates/dreamvm-sched/src/root_inventory.rs".to_owned(), 3),
+                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 2),
+                (
+                    "crates/dreamvm-messaging/src/selected_delivery.rs".to_owned(),
+                    1,
+                ),
+                ("crates/dreamvm-nif/src/selected.rs".to_owned(), 2),
+                (
+                    "crates/dreamvm-node-substrate/src/native_callback.rs".to_owned(),
+                    1,
+                ),
+                ("crates/dreamvm-process/src/resident_ops.rs".to_owned(), 2),
+                (
+                    "crates/dreamvm-resources/src/socket_delivery.rs".to_owned(),
+                    1,
+                ),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 2),
+                ("crates/dreamvm-sched/src/root_inventory.rs".to_owned(), 16),
                 (
                     "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                    16,
+                    28,
                 ),
             ]),
             "only typed transaction proofs and complete-inventory composition mint local-root maps",
         ),
         (
             concat!("trap_resume_result_", "partition("),
-            BTreeMap::from([("crates/dreamvm-interp/src/lib.rs".to_owned(), 1)]),
-            "the interpreter mints the sole unpublished X0 partition after the transaction",
+            BTreeMap::from([
+                ("crates/dreamvm-interp/src/lib.rs".to_owned(), 1),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 3),
+                (
+                    "crates/dreamvm-sched/tests/selected_pg_provider_source_guard.rs".to_owned(),
+                    1,
+                ),
+                (
+                    "crates/dreamvm-sched/tests/selected_trap_resume_terminal_source_guard.rs"
+                        .to_owned(),
+                    1,
+                ),
+            ]),
+            "the interpreter and scheduler selected terminal own unpublished X0 partitions",
         ),
         (
             concat!("install_parked_trap_", "return("),
             BTreeMap::from([
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 1),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 3),
                 ("crates/dreamvm-sched/src/run_loop/drain.rs".to_owned(), 1),
             ]),
-            "the private ResumeDestination is the sole parked return transaction caller",
+            "the private ResumeDestination has exact scheduler return transaction callers",
         ),
         (
             concat!("install_parked_trap_", "exception("),
             BTreeMap::from([
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 1),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 2),
                 ("crates/dreamvm-sched/src/run_loop/drain.rs".to_owned(), 1),
+                (
+                    "crates/dreamvm-sched/tests/selected_trap_resume_terminal_source_guard.rs"
+                        .to_owned(),
+                    1,
+                ),
             ]),
-            "the private ResumeDestination is the sole parked exception transaction caller",
+            "the private ResumeDestination has exact scheduler exception transaction callers",
         ),
         (
             concat!("finish_parked_trap_", "resume("),
             BTreeMap::from([
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 1),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 7),
                 ("crates/dreamvm-sched/src/run_loop/drain.rs".to_owned(), 1),
+                (
+                    "crates/dreamvm-sched/tests/selected_trap_resume_terminal_source_guard.rs"
+                        .to_owned(),
+                    2,
+                ),
             ]),
-            "the Ready tail is the sole consumer of the parked resident terminal",
+            "the Ready tail and exact scheduler terminals consume parked resident resumes",
         ),
     ] {
         assert_eq!(
@@ -1344,11 +1995,9 @@ fn trap_resume_capabilities_are_pinned_before_scheduler_publication() {
     let term =
         fs::read_to_string(workspace.join("crates/dreamvm-term/src/execution_word/term_domain.rs"))
             .expect("term-domain source");
-    let tuple_builder = term
-        .split_once("fn build_trap_return_tuple2_atoms_inner(")
-        .and_then(|(_, suffix)| suffix.split_once("pub(super) fn seal_region_set_detach("))
-        .map(|(body, _)| body)
-        .expect("bounded trap tuple builder body");
+    let term_lexical = rust_lexical_code(&term);
+    let tuple_builder =
+        lexical_rust_item(&term_lexical, "fn build_trap_return_tuple2_atoms_inner(");
     assert_eq!(tuple_builder.matches("atom_registry::resolve(").count(), 1);
     for forbidden in ["atom_registry::intern", "AtomTable", "ExecutionWord::from"] {
         assert!(

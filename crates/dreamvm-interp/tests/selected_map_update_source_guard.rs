@@ -3,6 +3,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
+use rust_source::{item as declaration_body, ordered as assert_ordered};
+
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -15,30 +20,6 @@ fn workspace() -> PathBuf {
 fn read(relative: &str) -> String {
     fs::read_to_string(workspace().join(relative))
         .unwrap_or_else(|error| panic!("read {relative}: {error}"))
-}
-
-fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'source str {
-    let start = source
-        .find(declaration)
-        .unwrap_or_else(|| panic!("missing declaration: {declaration}"));
-    let body_start = source[start..]
-        .find('{')
-        .map(|offset| start + offset)
-        .expect("declaration body opens");
-    let mut depth = 0usize;
-    for (offset, byte) in source.as_bytes()[body_start..].iter().enumerate() {
-        match *byte {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return &source[start..body_start + offset + 1];
-                }
-            }
-            _ => {}
-        }
-    }
-    panic!("declaration body closes: {declaration}")
 }
 
 #[test]
@@ -185,22 +166,22 @@ fn ordering_is_stable_resumable_and_reads_rewritten_holder_roots() {
             "initial semantic pair lost {progress}"
         );
     }
-    let ready_equal = initial_pair
-        .find("if purpose == PreparedLexicalSemanticPurpose::ExactEquality")
-        .expect("grouping equality terminal remains purpose-bound");
-    let grouping = initial_pair[ready_equal..]
-        .find("holder.advance_grouping(equal)?")
-        .map(|offset| ready_equal + offset)
-        .expect("grouping terminal advances the holder");
-    assert!(initial_pair[ready_equal..grouping].contains("holder.candidate_semantics.clear()"));
-    let ready_order = initial_pair
-        .find("if purpose == PreparedLexicalSemanticPurpose::LoaderMapKeyOrder")
-        .expect("ordering terminal remains purpose-bound");
-    let ordering = initial_pair[ready_order..]
-        .find("holder.advance_ordering(order != core::cmp::Ordering::Greater)?")
-        .map(|offset| ready_order + offset)
-        .expect("ordering terminal advances the holder");
-    assert!(initial_pair[ready_order..ordering].contains("holder.candidate_semantics.clear()"));
+    assert_ordered(
+        initial_pair,
+        &[
+            "if purpose == PreparedLexicalSemanticPurpose::ExactEquality",
+            "holder.candidate_semantics.clear()",
+            "holder.advance_grouping(equal)?",
+        ],
+    );
+    assert_ordered(
+        initial_pair,
+        &[
+            "if purpose == PreparedLexicalSemanticPurpose::LoaderMapKeyOrder",
+            "holder.candidate_semantics.clear()",
+            "holder.advance_ordering(order != core::cmp::Ordering::Greater)?",
+        ],
+    );
 
     let settlement = declaration_body(&interp, "pub fn start_or_resume_map_update_settlement(");
     assert!(settlement.contains("ResidentMapUpdateStage::Ordering(_)"));
@@ -254,12 +235,25 @@ fn ordering_is_stable_resumable_and_reads_rewritten_holder_roots() {
 fn root_enumeration_keeps_inputs_and_result_in_one_category() {
     let interp = read("crates/dreamvm-interp/src/lib.rs");
     assert!(interp.contains("Self::ResidentMapUpdate,"));
-    assert!(interp.contains("pub const ALL: [Self; 21]"));
+    let roles = interp
+        .split_once("pub const ALL: [Self; 24] = [")
+        .expect("execution-root role inventory")
+        .1
+        .split_once("];\n\n    const COUNT")
+        .expect("bounded execution-root role inventory")
+        .0;
+    assert_eq!(roles.matches("Self::").count(), 24);
+    for role in [
+        "Self::ResidentMapUpdate,",
+        "Self::ResidentSendDetach,",
+        "Self::ResidentNifInit,",
+        "Self::ResidentEts,",
+    ] {
+        assert!(roles.contains(role), "execution-root inventory lost {role}");
+    }
     assert!(interp.contains("for root in roots"));
     assert!(interp.contains("for root in semantic_roots"));
-    assert!(interp.contains(
-        "InterpreterExecutionRootRole::ResidentMapUpdate,\n                        result"
-    ));
+    assert!(interp.contains("visit(InterpreterExecutionRootRole::ResidentMapUpdate, result);"));
     assert!(interp.contains("retain_map_update(\n                        generation.get()"));
     assert!(interp.contains(".checked_add(holder.semantic_roots.len())"));
     assert!(interp.contains(".and_then(|count| count.checked_add(1))"));
@@ -305,62 +299,127 @@ fn root_enumeration_keeps_inputs_and_result_in_one_category() {
 fn collection_refreshes_the_exact_map_update_workspace_after_root_rewrite() {
     let interp = read("crates/dreamvm-interp/src/lib.rs");
     let visit = declaration_body(&interp, "pub fn visit_execution_roots_mut<'roots>(");
-    let roots = visit
-        .find("for root in roots")
-        .expect("operand roots are visited");
-    let semantics = visit
-        .find("for root in semantic_roots")
-        .expect("semantic roots are visited");
-    let result = visit
-        .find("InterpreterExecutionRootRole::ResidentMapUpdate,\n                        result")
-        .expect("the separate result is visited");
-    let retain = visit
-        .find("retain_map_update(\n                        generation.get()")
-        .expect("the exact workspace authority is retained");
-    assert!(roots < semantics && semantics < result && result < retain);
+    let map_visit = declaration_body(
+        visit,
+        "if let Some(holder) = self.resident_map_update.as_mut() {",
+    );
+    assert_eq!(
+        map_visit
+            .matches("InterpreterExecutionRootRole::ResidentMapUpdate")
+            .count(),
+        3,
+        "operand, semantic, and result roots share one category"
+    );
+    assert_ordered(
+        map_visit,
+        &[
+            "let roots_len = roots.len();",
+            "let semantic_roots_len = semantic_roots.len();",
+            "for root in roots {",
+            "visit(InterpreterExecutionRootRole::ResidentMapUpdate, root);",
+            "for root in semantic_roots {",
+            "visit(InterpreterExecutionRootRole::ResidentMapUpdate, root);",
+            "visit(InterpreterExecutionRootRole::ResidentMapUpdate, result);",
+            "retain_map_update(",
+            "generation.get(),",
+            "roots_len,",
+            "semantic_roots_len,",
+            "candidate_semantics,",
+        ],
+    );
 
     let inventory = read("crates/dreamvm-sched/src/root_inventory.rs");
     let parts = declaration_body(
         &inventory,
         "pub(crate) fn into_process_region_collection_parts(",
     );
-    for required in [
-        "ranges.ranges[RootCategory::ResidentMapUpdate.index()]",
-        "authority.update_generation",
-        "authority.roots_len",
-        "authority.semantic_roots_len",
-        "authority.workspace",
-        "assert_eq!(\n                    range.len, 0",
-    ] {
-        assert!(parts.contains(required), "collection parts lost {required}");
-    }
+    let map_parts = declaration_body(
+        parts,
+        "let mut post_collection = match _zero_roots.map_update_post_collection.take() {",
+    );
+    let normalized_map_parts_code = rust_source::code(map_parts)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(normalized_map_parts_code.contains("assert_eq!( map_update_range.len, 0, );"));
+    assert!(map_parts.contains("a nonempty map-update category retains postcollection authority"));
+    assert_ordered(
+        parts,
+        &[
+            "let map_update_range = ranges.ranges[RootCategory::ResidentMapUpdate.index()];",
+            "let mut post_collection = match _zero_roots.map_update_post_collection.take() {",
+        ],
+    );
+    assert_ordered(
+        map_parts,
+        &[
+            "Some(authority) => ProcessRegionPostCollection::map_update(",
+            "authority.update_generation,",
+            "map_update_range.start,",
+            "map_update_range.len,",
+            "authority.roots_len,",
+            "authority.semantic_roots_len,",
+            "authority.workspace,",
+            "None => {",
+            "assert_eq!(",
+            "map_update_range.len, 0,",
+            "ProcessRegionPostCollection::none()",
+        ],
+    );
 
     let gc = read("crates/dreamvm-gc/src/heap.rs");
     let post = declaration_body(&gc, "impl<'roots> ProcessRegionPostCollection<'roots>");
-    for required in [
-        "roots_len\n            .checked_add(semantic_roots_len)",
-        ".and_then(|count| count.checked_add(1))",
-        "category.split_at(map_update.roots_len)",
-        "tail.split_at(map_update.semantic_roots_len)",
-        "result.len(),\n            1",
-        "refresh_map_update_candidate_semantics_after_collection(",
-    ] {
-        assert!(
-            post.contains(required),
-            "postcollection hook lost {required}"
-        );
-    }
+    let post_run = declaration_body(post, "fn run(");
+    let map_post = declaration_body(post_run, "if let Some(map_update) = self.map_update {");
+    assert_eq!(map_post.matches("result.len()").count(), 1);
+    assert_eq!(
+        map_post
+            .matches("refresh_map_update_candidate_semantics_after_collection(")
+            .count(),
+        1
+    );
+    let normalized_map_post_code = rust_source::code(map_post)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(normalized_map_post_code.contains("assert_eq!( result.len(), 1, );"));
+    assert!(map_post.contains("map-update collection category retains one separate result slot"));
+    assert_ordered(
+        map_post,
+        &[
+            "let category_len = map_update",
+            ".roots_len",
+            ".checked_add(map_update.semantic_roots_len)",
+            ".and_then(|count| count.checked_add(1))",
+            "let category_end = map_update",
+            ".category_start",
+            ".checked_add(category_len)",
+            "let category = rewritten",
+            ".get(map_update.category_start..category_end)",
+            "let (roots, tail) = category.split_at(map_update.roots_len);",
+            "let (semantic_roots, result) = tail.split_at(map_update.semantic_roots_len);",
+            "assert_eq!(",
+            "result.len(),",
+            "1,",
+            "refresh_map_update_candidate_semantics_after_collection(",
+            "map_update.update_generation,",
+            "map_update.workspace,",
+            "roots,",
+            "semantic_roots,",
+        ],
+    );
+
     let collect = declaration_body(&gc, "fn collect_region_set_roots(");
-    let rewrite = collect
-        .find("for (slot, word) in roots.slots_mut().zip(words.iter().copied())")
-        .expect("collector rewrites admitted slots");
-    let refresh = collect
-        .find("post_collection.run(&self.region_set, lease, &words)")
-        .expect("collector refreshes retained semantic identity");
-    let accounting = collect
-        .find("let report = commit.report")
-        .expect("collector finalizes accounting");
-    assert!(rewrite < refresh && refresh < accounting);
+    assert_ordered(
+        collect,
+        &[
+            ".compact_stopped_roots(lease, kind, &mut words)?;",
+            "roots.slots_mut().zip(words.iter().copied())",
+            "**slot = word;",
+            "post_collection.run(&self.region_set, lease, &words);",
+            "let report = commit.report;",
+        ],
+    );
 
     let run_loop = read("crates/dreamvm-sched/src/run_loop/mod.rs");
     let kernel = read("crates/dreamvm-sched/src/process_kernel.rs");
@@ -419,13 +478,17 @@ fn query_actions_preserve_retry_and_fail_closed_root_admission() {
     assert!(settle.contains("abort_map_update_settlement(request)"));
 
     let drive = declaration_body(&interp, "pub fn start_or_resume_map_update_settlement(");
-    let classify = drive
+    assert_ordered(
+        drive,
+        &[
+            "ResidentMapUpdateStage::ClassifySource",
+            "ResidentMapUpdateStage::Validated",
+        ],
+    );
+    let drive_code = rust_source::code(drive);
+    let classify = drive_code
         .find("ResidentMapUpdateStage::ClassifySource")
         .expect("source classification remains the first selected stage");
-    let validated = drive
-        .find("ResidentMapUpdateStage::Validated")
-        .expect("postquery validation remains explicit");
-    assert!(classify < validated);
     assert!(drive[classify..].contains("holder.begin_key_processing()?"));
     assert!(
         drive[classify..].contains("holder.enter_failure(ResidentMapUpdateExceptionKind::BadMap)?")
@@ -557,20 +620,13 @@ fn flat_point_promotion_retains_exact_witness_across_stopped_retries() {
     assert!(install.contains("PreparedMapUpdateFlatPromotion::new("));
     assert!(install.contains("hashes, order, pair_count"));
     assert!(install.contains("MapUpdateSettlementAction::NeedPointInstall {"));
-    let insertion = point
-        .find("let ResidentMapUpdateStage::PointFlatInsertion")
-        .expect("Flat insertion state remains explicit");
-    let reserve = point[insertion..]
-        .find("holder.reserve_flat_promotion(pair_count)")
-        .map(|offset| insertion + offset)
-        .expect("full Flat promotion reserves before ordering");
-    let compare = point[insertion..]
-        .find("PreparedLexicalSemanticPurpose::FlatMapKeyOrder")
-        .map(|offset| insertion + offset)
-        .expect("Flat insertion uses OTP key ordering");
-    assert!(
-        reserve < compare,
-        "promotion capacity must precede charged ordering"
+    assert_ordered(
+        point,
+        &[
+            "let ResidentMapUpdateStage::PointFlatInsertion",
+            "holder.reserve_flat_promotion(pair_count)",
+            "PreparedLexicalSemanticPurpose::FlatMapKeyOrder",
+        ],
     );
     assert!(
         point
@@ -733,10 +789,11 @@ fn success_and_failure_terminals_preserve_the_atomic_holder_contract() {
     assert!(install_exception.contains("retry_map_update_exception_materialization(request)"));
 
     let run_loop = read("crates/dreamvm-sched/src/run_loop/mod.rs");
-    let map_arm_start = run_loop
+    let run_loop_code = rust_source::code(&run_loop);
+    let map_arm_start = run_loop_code
         .find("Err(InterpError::MapUpdateSettlementRequested { request })")
         .expect("run loop consumes map-update settlement");
-    let map_arm_end = run_loop[map_arm_start..]
+    let map_arm_end = run_loop_code[map_arm_start..]
         .find("Err(InterpError::WritableConstructionSettlementRequested { request })")
         .map(|offset| map_arm_start + offset)
         .expect("map arm ends before writable settlement");
@@ -749,10 +806,10 @@ fn success_and_failure_terminals_preserve_the_atomic_holder_contract() {
     assert!(map_arm.contains("lexical_semantic_service_attempt()"));
     assert!(map_arm.contains("finish_slot!(RunResult::Waiting(erl_pid))"));
     assert!(map_arm.contains("install_running_resident_transaction_failure("));
-    let lexical_failure_start = run_loop
+    let lexical_failure_start = run_loop_code
         .find("Err(InterpError::LexicalSemanticFailure(_))")
         .expect("run loop consumes semantic failure");
-    let lexical_failure_end = run_loop[lexical_failure_start..]
+    let lexical_failure_end = run_loop_code[lexical_failure_start..]
         .find("Err(InterpError::ResidentReceiveService")
         .map(|offset| lexical_failure_start + offset)
         .expect("semantic failure arm ends before receive service");
@@ -844,7 +901,8 @@ fn inline_cleanup_retires_only_the_exact_callee_holder() {
     );
 
     let settlement = declaration_body(&interp, "pub fn start_or_resume_map_update_settlement(");
-    let copy = settlement
+    let settlement_code = rust_source::code(settlement);
+    let copy = settlement_code
         .find("ResidentMapUpdateOrderingAction::Copy { from_left }")
         .expect("merge copy action remains explicit");
     let copy_tail = &settlement[copy..];

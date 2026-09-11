@@ -1,7 +1,11 @@
 //! Source boundary for observation-only local-fun OldIndex metadata.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[path = "support/rust_source.rs"]
+mod rust_source;
 
 fn rust_sources(root: &Path, output: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(root).expect("source directory") {
@@ -14,17 +18,7 @@ fn rust_sources(root: &Path, output: &mut Vec<PathBuf>) {
     }
 }
 
-fn production_prefix(source: &str) -> &str {
-    for (offset, _) in source.match_indices("#[cfg(test)]") {
-        let after_attribute = &source[offset + "#[cfg(test)]".len()..];
-        if after_attribute.trim_start().starts_with("mod ") {
-            return &source[..offset];
-        }
-    }
-    source
-}
-
-fn receiver_lines(source: &str) -> Vec<&str> {
+fn receiver_lines(source: &str) -> Vec<String> {
     source
         .lines()
         .map(str::trim)
@@ -40,6 +34,14 @@ fn receiver_lines(source: &str) -> Vec<&str> {
                 !before_is_dot && !continues_identifier
             })
         })
+        .map(str::to_owned)
+        .collect()
+}
+
+fn masked_expected_receivers(expected: &[&str]) -> Vec<String> {
+    expected
+        .iter()
+        .map(|line| rust_source::code(line).trim().to_owned())
         .collect()
 }
 
@@ -47,13 +49,45 @@ fn receiver_lines(source: &str) -> Vec<&str> {
 fn old_index_stays_observational_and_out_of_dispatch_identity() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace = manifest.parent().and_then(Path::parent).expect("workspace");
+    let mut sources = Vec::new();
+    for entry in fs::read_dir(workspace.join("crates")).expect("workspace crates") {
+        let source_root = entry.expect("crate entry").path().join("src");
+        if source_root.is_dir() {
+            rust_sources(&source_root, &mut sources);
+        }
+    }
+    let source_views = sources
+        .iter()
+        .map(|path| {
+            (
+                path.clone(),
+                rust_source::ProfiledSource::new(
+                    fs::read_to_string(path).expect("workspace Rust source"),
+                ),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+
     let term_path = manifest.join("src/term.rs");
-    let term = fs::read_to_string(&term_path).expect("term source");
-    let portable =
-        fs::read_to_string(manifest.join("src/portable_hash.rs")).expect("portable hash source");
+    let term = source_views.get(&term_path).expect("term source").raw();
+    let portable_path = manifest.join("src/portable_hash.rs");
+    let portable = source_views
+        .get(&portable_path)
+        .expect("portable hash source")
+        .raw();
     let interp_path = workspace.join("crates/dreamvm-interp/src/lib.rs");
-    let interp = fs::read_to_string(&interp_path).expect("interpreter source");
-    let ir = fs::read_to_string(workspace.join("crates/dreamvm-ir/src/lib.rs")).expect("IR source");
+    let interp = source_views
+        .get(&interp_path)
+        .expect("interpreter source")
+        .raw();
+    let interp_code = rust_source::code(interp);
+    let selected_native_apply_path = workspace.join("crates/dreamvm-sched/src/run_loop/drain.rs");
+    let selected_native_apply = source_views
+        .get(&selected_native_apply_path)
+        .expect("selected native apply source")
+        .raw();
+    let ir_path = workspace.join("crates/dreamvm-ir/src/lib.rs");
+    let ir = source_views.get(&ir_path).expect("IR source").raw();
 
     let closure_equality = term
         .split("impl PartialEq for FunClosure")
@@ -99,7 +133,7 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
     let resolver = interp
         .split("pub fn resolve_wire_decoded_local_fun")
         .nth(1)
-        .and_then(|tail| tail.split("/// Validate and prepare").next())
+        .and_then(|tail| tail.split("/// Which callable generation").next())
         .expect("wire-decoded local-fun resolver");
     assert!(resolver.contains("resolve_wire_lambda(closure.index, closure.arity, *uniq)"));
     let query = resolver
@@ -115,6 +149,29 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
     );
     assert_eq!(resolver.matches("old_uniq: resolution.old_uniq").count(), 1);
 
+    let selected_resolver = rust_source::item(interp, "fn resolve_selected_wire_local_fun(");
+    assert!(
+        selected_resolver.contains("resolve_wire_lambda(metadata.index, metadata.arity, *digest)")
+    );
+    assert!(!selected_resolver.contains("metadata.old_index"));
+    assert!(!selected_resolver.contains("metadata.old_uniq"));
+
+    let selected_native_apply_resolver = rust_source::item(
+        selected_native_apply,
+        "fn continue_selected_native_apply_fun(",
+    );
+    assert_eq!(
+        selected_native_apply_resolver
+            .matches(".resolve_wire_lambda(")
+            .count(),
+        1
+    );
+    assert!(
+        selected_native_apply_resolver.contains(".resolve_wire_lambda(index, arity, new_uniq)")
+    );
+    assert!(!selected_native_apply_resolver.contains("old_index"));
+    assert!(!selected_native_apply_resolver.contains("old_uniq"));
+
     let expected_receivers: &[(&str, &[&str])] = &[
         (
             "crates/dreamvm-bif-erlang/src/stdlib.rs",
@@ -123,11 +180,24 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
                 "Term::int(i64::from(closure.old_index))",
             ],
         ),
+        (
+            "crates/dreamvm-bif-erlang/src/term_to_binary.rs",
+            &["old_index: fun.old_index,"],
+        ),
+        (
+            "crates/dreamvm-bif-traits/src/nif_load_term.rs",
+            &["old_index: header.old_index,"],
+        ),
+        (
+            "crates/dreamvm-code-server/src/activated_module.rs",
+            &["old_index: fun.old_index,"],
+        ),
         ("crates/dreamvm-etf/src/codec.rs", &[]),
         (
             "crates/dreamvm-etf/src/conv.rs",
             &[
                 "old_index: fun.old_index,",
+                "old_index: header.old_index,",
                 "old_index: self.old_index,",
                 "old_index: fun.old_index,",
                 "old_index: fun.old_index,",
@@ -142,8 +212,23 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
             &["self.write_integer_field(closure.old_index);"],
         ),
         (
+            "crates/dreamvm-etf/src/selected_decode.rs",
+            &["old_index: fun.old_index,"],
+        ),
+        (
+            "crates/dreamvm-etf/src/selected_encode.rs",
+            &[
+                ".and_then(|len| len.checked_add(integer_field_len(header.old_index)))",
+                "write_integer_field(header.old_index, &mut out);",
+            ],
+        ),
+        (
             "crates/dreamvm-interp/src/lib.rs",
-            &["old_index: resolution.old_index,", "&args.old_index,"],
+            &[
+                "answer.old_index,",
+                "old_index: resolution.old_index,",
+                "&args.old_index,",
+            ],
         ),
         (
             "crates/dreamvm-code-server/src/registry.rs",
@@ -179,6 +264,14 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
             ],
         ),
         (
+            "crates/dreamvm-nif/src/selected.rs",
+            &["header.old_index,", "old_index: header.old_index,"],
+        ),
+        (
+            "crates/dreamvm-term/src/execution_word/owned_term_visit.rs",
+            &["old_index: fun.old_index,", "old_index: fun.old_index,"],
+        ),
+        (
             "crates/dreamvm-term/src/execution_word/region_set/storage/fragment_copy.rs",
             &["old_index: projection.old_index,"],
         ),
@@ -190,9 +283,12 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
             "crates/dreamvm-term/src/execution_word/region_set/storage.rs",
             &[
                 "|| self.old_index != 0",
+                "self.old_index",
+                "old_index: descriptor.old_index,",
                 "old_index: descriptor.old_index,",
                 "old_index: source_descriptor.old_index,",
                 "old_index: fun.old_index,",
+                "u64::from(descriptor.old_index as u32),",
             ],
         ),
         (
@@ -208,17 +304,10 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
             &["write!(f, \".{}.{}>\", closure.old_index, closure.old_uniq)?;"],
         ),
     ];
-    let mut sources = Vec::new();
-    for entry in fs::read_dir(workspace.join("crates")).expect("workspace crates") {
-        let source_root = entry.expect("crate entry").path().join("src");
-        if source_root.is_dir() {
-            rust_sources(&source_root, &mut sources);
-        }
-    }
     assert_eq!(
-        resolver.matches(".resolve_wire_lambda(").count(),
-        1,
-        "wire normalization remains the sole interpreter resolver consumer"
+        interp_code.matches(".resolve_wire_lambda(").count(),
+        2,
+        "default and selected wire normalization remain the only interpreter resolver consumers"
     );
     for crate_name in [
         "dreamvm",
@@ -241,33 +330,45 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
         let mut authority_sources = Vec::new();
         rust_sources(&source_root, &mut authority_sources);
         for source_path in authority_sources {
-            let source = fs::read_to_string(&source_path).expect("authority source");
-            assert!(
-                !source.contains(".resolve_wire_lambda("),
-                "local-fun resolver escaped into {}",
+            let source = source_views
+                .get(&source_path)
+                .expect("cached authority source");
+            let expected = usize::from(source_path == selected_native_apply_path);
+            assert_eq!(
+                source
+                    .production_if_any(&[".resolve_wire_lambda("])
+                    .map_or(0, |production| production
+                        .matches(".resolve_wire_lambda(")
+                        .count()),
+                expected,
+                "unexpected local-fun resolver census in {}",
                 source_path.display()
             );
         }
     }
     for source_path in &sources {
-        let source = fs::read_to_string(source_path).expect("Rust source");
-        let production = production_prefix(&source);
-        assert!(
-            !production.contains("resolve_lambda(") && !production.contains("lambda_index"),
-            "removed MakeFun scan resolver returned at {}",
-            source_path.display()
-        );
+        let source = source_views.get(source_path).expect("cached Rust source");
+        if let Some(production) = source.production_if_any(&["resolve_lambda(", "lambda_index"]) {
+            assert!(
+                !production.contains("resolve_lambda(") && !production.contains("lambda_index"),
+                "removed MakeFun scan resolver returned at {}",
+                source_path.display()
+            );
+        }
     }
     let resolver_consumers = sources
         .iter()
         .filter_map(|source_path| {
-            let source = fs::read_to_string(source_path).expect("Rust source");
             let count = if source_path == &interp_path {
-                resolver.matches(".resolve_wire_lambda(").count()
+                interp_code.matches(".resolve_wire_lambda(").count()
             } else {
-                production_prefix(&source)
-                    .matches(".resolve_wire_lambda(")
-                    .count()
+                source_views
+                    .get(source_path)
+                    .expect("cached Rust source")
+                    .production_if_any(&[".resolve_wire_lambda("])
+                    .map_or(0, |production| {
+                        production.matches(".resolve_wire_lambda(").count()
+                    })
             };
             (count != 0).then(|| {
                 (
@@ -280,40 +381,48 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
                 )
             })
         })
-        .collect::<Vec<_>>();
+        .collect::<BTreeMap<_, _>>();
     assert_eq!(
         resolver_consumers,
-        vec![("crates/dreamvm-interp/src/lib.rs".to_owned(), 1)],
-        "wire resolver must have one production consumer"
+        BTreeMap::from([
+            ("crates/dreamvm-interp/src/lib.rs".to_owned(), 2),
+            ("crates/dreamvm-sched/src/run_loop/drain.rs".to_owned(), 1,),
+        ]),
+        "wire resolvers must remain at their exact interpreter and selected native-apply owners"
     );
     for crate_name in ["dreamvm-code-server", "dreamvm-sched"] {
         let source_root = workspace.join("crates").join(crate_name).join("src");
         let mut authority_sources = Vec::new();
         rust_sources(&source_root, &mut authority_sources);
         for source_path in authority_sources {
-            let source = fs::read_to_string(&source_path).expect("authority source");
-            assert!(
-                !production_prefix(&source).contains(".local_funs"),
-                "complete FunT metadata escaped into authority at {}",
-                source_path.display()
-            );
+            let source = source_views
+                .get(&source_path)
+                .expect("cached authority source");
+            if let Some(production) = source.production_if_any(&[".local_funs"]) {
+                assert!(
+                    !production.contains(".local_funs"),
+                    "complete FunT metadata escaped into authority at {}",
+                    source_path.display()
+                );
+            }
         }
     }
     for source_path in &sources {
-        let source = fs::read_to_string(source_path).expect("Rust source");
         let relative = source_path
             .strip_prefix(workspace)
             .expect("workspace-relative source")
             .to_string_lossy();
-        let receivers = if relative == "crates/dreamvm-interp/src/lib.rs" {
-            receiver_lines(&source)
-        } else {
-            receiver_lines(production_prefix(&source))
-        };
+        let receivers = source_views
+            .get(source_path)
+            .expect("cached Rust source")
+            .production_if_any(&[".old_index"])
+            .map(receiver_lines)
+            .unwrap_or_default();
         let expected = expected_receivers
             .iter()
             .find_map(|(path, lines)| (*path == relative).then_some(*lines))
             .unwrap_or_default();
+        let expected = masked_expected_receivers(expected);
         assert_eq!(
             receivers, expected,
             "unexpected OldIndex receiver in {relative}"
@@ -341,10 +450,27 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
         let mut authority_sources = Vec::new();
         rust_sources(&source_root, &mut authority_sources);
         for source_path in authority_sources {
-            let source = fs::read_to_string(&source_path).expect("authority source");
-            assert!(
-                receiver_lines(production_prefix(&source)).is_empty(),
-                "OldIndex escaped into production authority at {}",
+            let relative = source_path
+                .strip_prefix(workspace)
+                .expect("workspace-relative authority source")
+                .to_string_lossy();
+            let expected = if source_path == interp_path {
+                &[][..]
+            } else {
+                expected_receivers
+                    .iter()
+                    .find_map(|(path, lines)| (*path == relative).then_some(*lines))
+                    .unwrap_or_default()
+            };
+            assert_eq!(
+                source_views
+                    .get(&source_path)
+                    .expect("cached authority source")
+                    .production_if_any(&[".old_index"])
+                    .map(receiver_lines)
+                    .unwrap_or_default(),
+                masked_expected_receivers(expected),
+                "OldIndex escaped its exact observational metadata boundary at {}",
                 source_path.display()
             );
         }
