@@ -691,7 +691,8 @@ impl PendingApplyFun {
         let execution = match &self.execution {
             dreamvm_error::ApplyFunExecution::AdmissionPending { args, .. } => 1 + args.len(),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
-            dreamvm_error::ApplyFunExecution::ExternalAutoloadPending { args, .. } => {
+            dreamvm_error::ApplyFunExecution::ExternalMfaPending { args, .. }
+            | dreamvm_error::ApplyFunExecution::ExternalAutoloadPending { args, .. } => {
                 1 + args.len()
             }
             _ => 0,
@@ -10267,6 +10268,33 @@ mod tests {
         assert!(pending.omit_raise_site_frame);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn external_mfa_pending_counts_and_visits_fun_then_ordered_arguments() {
+        let mut pending = PendingApplyFun {
+            continuation: dreamvm_error::ApplyFunContinuation::MapsUpdateWith3 {
+                pairs: vec![(Term::int(1), Term::int(2))],
+                key: Term::int(3),
+                idx: 0,
+            },
+            execution: dreamvm_error::ApplyFunExecution::ExternalMfaPending {
+                module: AtomIndex::pack(erly_symbols::Atom::known("rooted_external"), 1, 0),
+                function: AtomIndex::pack(erly_symbols::Atom::known("callback"), 2, 0),
+                fun_term: Term::int(41),
+                args: vec![Term::int(42), Term::int(43)],
+            },
+            resume_ip: 7,
+            omit_raise_site_frame: true,
+        };
+        assert_eq!(pending.term_root_count(), 6);
+        let mut roots = Vec::new();
+        pending.visit_term_roots_mut(|root| {
+            roots.push(root.as_int().expect("fixture roots are small integers"));
+        });
+        assert_eq!(roots.len(), pending.term_root_count());
+        assert_eq!(&roots[roots.len() - 3..], &[41, 42, 43]);
+    }
+
     #[test]
     fn ref_registry_separates_exact_visible_external_from_local_authority() {
         let domain = VmIdentityDomain::new();
@@ -10333,6 +10361,33 @@ mod tests {
         closure
             .as_term()
             .debug_assert_off_heap("bad-arity spawn intent");
+    }
+
+    #[cfg(all(feature = "unsafe-arena", not(feature = "term-heap-kernel-migration")))]
+    #[test]
+    #[allow(unsafe_code)]
+    fn external_mfa_pending_detaches_every_owned_callback_root() {
+        let mut source_heap = ProcessHeap::new();
+        let _installed = unsafe { source_heap.install_arena() };
+        let fun_term = Term::cons(Term::int(1), Term::nil());
+        let argument = Term::cons(Term::int(2), Term::nil());
+        assert!(fun_term.first_arena_resident().is_some());
+        assert!(argument.first_arena_resident().is_some());
+        let mut execution = dreamvm_error::ApplyFunExecution::ExternalMfaPending {
+            module: AtomIndex::pack(erly_symbols::Atom::known("rooted_external"), 1, 0),
+            function: AtomIndex::pack(erly_symbols::Atom::known("callback"), 2, 0),
+            fun_term,
+            args: vec![argument],
+        };
+
+        execution.detach_off_heap();
+
+        let dreamvm_error::ApplyFunExecution::ExternalMfaPending { fun_term, args, .. } = execution
+        else {
+            unreachable!("fixture constructs the exact carrier")
+        };
+        fun_term.debug_assert_off_heap("external MFA fun root");
+        args[0].debug_assert_off_heap("external MFA argument root");
     }
 
     #[test]

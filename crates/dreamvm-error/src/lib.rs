@@ -1441,6 +1441,23 @@ pub enum ApplyFunExecution {
         /// Callback arity and live X-register argument count.
         arity: u32,
     },
+    /// Dispatch one external MFA selected by a native higher-order BIF.
+    ///
+    /// The native BIF has advanced its typed continuation, but the callback has
+    /// not entered the shared MFA dispatcher yet. The original fun and ordered
+    /// arguments remain rooted here so a wrapper-load or activation retry can
+    /// restore the exact call without replaying the BIF.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    ExternalMfaPending {
+        /// Target module extracted from the external fun.
+        module: dreamvm_term::AtomIndex,
+        /// Target function extracted from the external fun.
+        function: dreamvm_term::AtomIndex,
+        /// Original external-fun term supplied to the higher-order BIF.
+        fun_term: dreamvm_term::Term,
+        /// Exact callback arguments in call order.
+        args: Vec<dreamvm_term::Term>,
+    },
     /// The native body has been invoked; only its completion may resume.
     NativeInFlight,
     /// Old-generation callable admission is waiting for a purge terminal.
@@ -1485,7 +1502,8 @@ impl ApplyFunExecution {
                 }
             }
             #[cfg(not(feature = "term-heap-kernel-migration"))]
-            Self::ExternalAutoloadPending { fun_term, args, .. } => {
+            Self::ExternalMfaPending { fun_term, args, .. }
+            | Self::ExternalAutoloadPending { fun_term, args, .. } => {
                 visit(fun_term);
                 for arg in args {
                     visit(arg);

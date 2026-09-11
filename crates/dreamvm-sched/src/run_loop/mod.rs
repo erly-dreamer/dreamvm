@@ -9749,12 +9749,15 @@ impl Scheduler {
                     // #54 chunks 4-5, #135: a higher-order BIF returned
                     // `NativeOutcome::ApplyFunCall { cont, execution }`.
                     //
-                    // Default `setup_closure_entry` already installed the
-                    // callback sentinel and bytecode IP. Selected bytecode
+                    // Default bytecode and static-native entries already
+                    // installed their callback state. A default non-static
+                    // external MFA instead retains an unentered rooted
+                    // callback; the next interpreter slot installs its one
+                    // sentinel before shared MFA dispatch. Selected bytecode
                     // callbacks have installed only their argument roots and
                     // exact callee owner; their rootless trace-pending
                     // coordinate delays the sentinel and IP until call-event
-                    // publication. Push either continuation onto the
+                    // publication. Push every continuation onto the
                     // interpreter's LIFO stack so the next slot runs the
                     // callback through normal dispatch. Nested HO BIF calls
                     // push additional entries; each sentinel pop removes the

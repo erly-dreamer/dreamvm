@@ -289,10 +289,14 @@ typed variants and supplies the scheduler's nonmutating capacity declaration.
 
 `ApplyFunExecution` describes whether the selected callback is entered,
 awaiting callable-generation admission, or, in the default runtime, waiting
-for an absent external module. That external-autoload carrier owns the exact
-fun and ordered arguments but no sentinel, callee owner, or instruction
-pointer. Its terms participate in the same exhaustive root and arena-detach
-contracts as admission work.
+to enter the shared MFA dispatcher or an absent module's load flight. The
+default external-MFA carrier owns the exact fun and ordered arguments before
+registers, a sentinel, or a callee owner are installed. Wrapper and activation
+refusals restore that carrier without replaying the higher-order BIF. A stock
+autoload fallthrough converts it to the unentered external-autoload carrier,
+which retains the same roots but no sentinel, callee owner, or instruction
+pointer. Both carriers participate in the exhaustive root and arena-detach
+contracts.
 
 `BifFn`, `BifRegistration`, `BifVisibility`, and `BifDeclaration` are the
 shared stateless-BIF inventory vocabulary. `BifVisibility` distinguishes an

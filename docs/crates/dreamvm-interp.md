@@ -127,12 +127,14 @@ body. Other programs are rejected before publication. An emitting match
 freezes only the tracee, MFA, arity, and timestamp in a destination recipe.
 The scheduler must acknowledge tracer-mailbox publication at the same
 instruction before the interpreter pushes a return frame, changes the callee
-IP, invokes a native body, or enters BEAM code. A higher-order callback leaves
-its arguments and captures in the ordinary X-register roots and retains only a
-rootless entry coordinate while publication is pending. Native higher-order
-callbacks commit their sentinel and one-shot in-flight state inside the shared
-MFA funnel after autoload and trace preflight, so retry cannot invoke a body or
-emit an event twice.
+IP, invokes a native body, or enters BEAM code. A bytecode higher-order callback
+leaves its arguments and captures in the ordinary X-register roots and retains
+only a rootless entry coordinate while publication is pending. A default native
+higher-order external callback instead roots its original fun and ordered
+arguments in an unentered carrier. The next slot installs those arguments, one
+sentinel, and one-shot in-flight state before entering the shared `CallFunLast`
+funnel. Wrapper and activation retries restore the same carrier, so retry
+cannot invoke a body or emit an event twice.
 
 A traced function is reported however dispatch reached it. OTP has one
 breakpoint, on the callee's code entry, and a traced BIF export is re-dispatched
@@ -432,13 +434,17 @@ it shares both BEAM module and Rust crate with a Rustler declaration.
 An unloaded external call returns `ModuleNotLoaded` with the exact retry site.
 The scheduler resolves the module through the VM's code path, installs it in the
 code server and dispatch table, and retries. The default owning-term build uses
-the staged continuation protocol for native higher-order callbacks. An absent
-stock-handler external-fun module becomes an unentered rooted callback; the
-scheduler parks it on the shared module flight and slot entry re-resolves the
-same callback on each wake, consuming the exact flight terminal there when one
-is present. Bounded serverless and test-only callers without scheduler context
-retain synchronous fallback. The selected execution-word build bypasses those
-native higher-order tables and
+the staged continuation protocol for native higher-order callbacks. Every
+non-static external fun first becomes an unentered rooted MFA carrier. Slot
+entry moves it through the shared `CallFunLast` dispatch funnel without
+replaying the native BIF. Wrapper-load or activation refusal restores the exact
+carrier. Only a stock-handler absent module converts it to the
+external-autoload carrier; the scheduler parks that carrier on the shared
+module flight and slot entry re-resolves the same callback on each wake,
+consuming the exact flight terminal there when one is present. Bounded
+serverless and test-only callers without scheduler context retain synchronous
+fallback. The selected execution-word build bypasses those native higher-order
+tables and
 executes the loaded OTP module bodies through ordinary resident `CallFun`.
 It compiles no inline-import host or interpreter re-entry override; a future
 generated native statepoint must provide that execution boundary.
@@ -523,13 +529,21 @@ follow OTP's external export stub and `call_error_handler` paths in
 policy in `lib/kernel/src/error_handler.erl`.
 
 The same disposition governs external-fun callbacks entered by default native
-higher-order BIFs. A callable custom handler is installed as the callback body;
-a missing or private callback produces the target-MFA terminal; and stock
-policy parks an absent module through the rooted `PendingApplyFun` callback and
-the scheduler's shared autoload coordinator. A current target owner with a
-missing export remains synchronous and does not create another module flight.
-Ready, failed, and spurious wakes preserve the original callback, caller owner,
-and tail-frame fact until one terminal is consumed. An exact callback terminal
+higher-order BIFs. The native body first yields a rooted, unentered callback;
+the next slot installs its arguments, in-flight state, and single sentinel,
+then enters the shared `CallFunLast` funnel in an explicit existing-sentinel
+mode. That mode adds no frame, performs no Y-slot or stack-word deallocation,
+and traces the callback as non-tail; the outer higher-order tail was already
+settled before the carrier existed. A callable custom handler becomes the
+callback body; a missing or private callback produces the target-MFA terminal;
+and stock policy converts an absent module to the unentered `PendingApplyFun`
+autoload carrier before joining the scheduler's shared coordinator. A current
+target owner with a missing export remains synchronous and does not create
+another module flight. Wrapper-load, activation, ready, failed, and
+spurious-wake paths preserve the original callback, caller owner, and
+tail-frame fact until one terminal is consumed. Immediate user, handler, and
+`undef` frame omission derives from `PendingApplyFun.omit_raise_site_frame`,
+not from the internal `CallFunLast` dispatch label. An exact callback terminal
 keeps its own frame instead of being relabeled as a fault in the surrounding
 higher-order BIF. Local funs remain distinct: their load attempt and
 `{Fun, Args, []}` terminal continue through the `undefined_lambda/3` contract

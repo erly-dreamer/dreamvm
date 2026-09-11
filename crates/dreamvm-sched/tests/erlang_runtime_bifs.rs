@@ -3873,15 +3873,15 @@ fn pdict_return_shapes_match_otp_via_apply() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Interp-level intercepts via a native higher-order BIF (`apply_fun_inner`).
+/// Interp-level intercepts via a native higher-order BIF callback carrier.
 ///
 /// When an external `fun M:F/A` is handed DIRECTLY to a registered HO BIF
 /// (`lists:filtermap/2` -- one of the HO BIFs DREAM serves natively rather than
-/// via OTP's `lists.beam`), the HO BIF body invokes it through the synchronous
-/// `BifProcess::apply_fun` path, which lands in `ProcessImpl::apply_fun_inner`.
-/// That path must apply the same MFA precedence the direct `CallExt` / `apply/3`
-/// paths do (ADR 0008): pdict / runtime-state intercepts, then the
-/// ProcessBifTable, before the native-BifTable and module-dispatch arms.
+/// via OTP's `lists.beam`), the native BIF stages the exact fun and ordered
+/// arguments. The next scheduler slot invokes them through the ordinary
+/// CallFunLast MFA funnel. That path must apply the same precedence the direct
+/// `CallExt` / `apply/3` paths do: pdict and runtime-state intercepts, then the
+/// ProcessBifTable, before the native BifTable and module-dispatch arms.
 ///
 /// Two external funs, neither of which lives in the native `BifTable`:
 ///   * `fun erlang:get/1` -- a process-dictionary MFA (registered in the
@@ -3899,6 +3899,7 @@ fn pdict_return_shapes_match_otp_via_apply() {
 ///   `lists:filtermap(fun erlang:is_process_alive/1, [self()])`
 ///     -> `[Self]` (length 1: self is alive)
 #[test]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn interp_intercepts_via_higher_order_bif_apply_fun() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.5 not installed");
@@ -3957,21 +3958,21 @@ fn interp_intercepts_via_higher_order_bif_apply_fun() {
 }
 
 /// Non-runtime intercept families via a native higher-order BIF
-/// (`apply_fun_inner` external-fun arm).
+/// staged callback carrier.
 ///
 /// The sibling test `interp_intercepts_via_higher_order_bif_apply_fun` proves
 /// the pdict + ProcessBifTable intercepts reach an external `fun M:F/A`
 /// dispatched through a native HO BIF (`lists:filtermap/2`). This test extends
 /// that proof to the synchronous `code:*` intercept family
 /// (`dispatch_code_bif`), which the direct `op_call_ext` path threads but the
-/// external-fun arm previously skipped: an external `fun code:is_loaded/1`
-/// handed to `lists:filtermap/2` fell through the external-fun arm to module
+/// former callback setup path skipped: an external `fun code:is_loaded/1`
+/// handed to `lists:filtermap/2` fell through callback setup to module
 /// dispatch, autoloaded `code.beam`, and ran its `nif_error` stub (-> `undef`),
 /// where C BEAM serves the code lookup.
 ///
 /// `lists:filtermap/2` is one of the HO BIFs DREAM serves natively (not via
-/// `lists.beam`), so its callback invocation lands in `apply_fun_inner`. The
-/// fun is `fun code:is_loaded/1`: for an unknown module C BEAM's
+/// `lists.beam`), so its callback crosses the native continuation boundary.
+/// The fun is `fun code:is_loaded/1`: for an unknown module C BEAM's
 /// `code:is_loaded/1` returns `false`, which `filtermap` drops -- so the list
 /// is empty. The point is the ABSENCE of the `undef` raise: pre-fix the apply
 /// path raised; post-fix the code intercept answers `false` and `filtermap`
@@ -3980,6 +3981,7 @@ fn interp_intercepts_via_higher_order_bif_apply_fun() {
 /// OTP 29.0.5 oracle:
 ///   `lists:filtermap(fun code:is_loaded/1, [no_such_mod_xyz])` -> `[]`
 #[test]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn pdict_via_higher_order_bif_apply_fun() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.5 not installed");
@@ -3998,8 +4000,8 @@ fn pdict_via_higher_order_bif_apply_fun() {
     let value = drive_caller(&dir, "af_nonruntime");
     // [] -- code:is_loaded(no_such_mod_xyz) returned false (dropped by
     // filtermap). The load-bearing assertion is that this did NOT raise undef:
-    // the synchronous code intercept fired through apply_fun_inner's
-    // external-fun arm instead of autoloading code.beam's nif_error stub.
+    // the synchronous code intercept fired through the staged CallFunLast
+    // callback instead of autoloading code.beam's nif_error stub.
     assert!(
         matches!(value.view(), ReprView::Nil),
         "code:is_loaded(unknown) via filtermap must yield the empty list [] \

@@ -338,13 +338,20 @@ execution state carried with the task, rather than a transient dispatch-local
 retry flag, so trap and migration boundaries cannot invoke the native body
 twice.
 
-In the default runtime, a stock-handler external callback whose module is
-absent is another typed pending mode. It roots the original fun and ordered
-arguments before the scheduler publishes `Waiting`. The parallel caller-owner
-stack retains the exact higher-order caller generation, and a rootless tail
-fact preserves whether the outer call's raise-site frame was already
-discarded. GC, arena detachment, spurious wakes, and later callback iterations
-therefore cannot replay the BIF or lose callback identity.
+In the default runtime, every non-static external callback first becomes a
+typed pending MFA mode. It roots the original fun and ordered arguments before
+the following slot installs callback registers, one sentinel, and the
+in-flight state for shared `CallFunLast` dispatch. The entry reuses that
+sentinel without pushing another frame or deallocating the outer stack.
+Wrapper and activation refusals restore that exact unentered mode.
+Stock-handler fallthrough for an absent module converts it to the
+external-autoload pending mode before the scheduler publishes `Waiting`. The
+parallel caller-owner stack retains the exact higher-order caller generation,
+and a rootless tail fact preserves whether the outer call's raise-site frame
+was already discarded. Immediate user, handler, and `undef` disposition reads
+that fact rather than deriving omission from the internal dispatch label. GC,
+arena detachment, spurious wakes, and later callback iterations therefore
+cannot replay the BIF or lose callback identity.
 
 Sibling process kernels in one VM share the state that must have node-wide
 meaning:

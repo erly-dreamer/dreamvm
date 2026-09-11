@@ -272,7 +272,7 @@ fn selected_undef_branches(source: &str) -> Vec<&str> {
 #[test]
 fn selected_error_handler_reroutes_snapshot_before_mutation() {
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
-    let custom = declaration_body(interp, "fn try_dispatch_error_handler(");
+    let custom = declaration_body(interp, "fn try_dispatch_error_handler_with_entry(");
     let custom_selected = cfg_block(custom, "#[cfg(feature = \"term-heap-kernel-migration\")]");
     for required in [
         "replay_selected_error_handler_reroute_args(Register::X(2)",
@@ -288,7 +288,10 @@ fn selected_error_handler_reroutes_snapshot_before_mutation() {
         );
     }
 
-    let module = declaration_body(interp, "fn try_dispatch_module_undefined_handler(");
+    let module = declaration_body(
+        interp,
+        "fn try_dispatch_module_undefined_handler_with_entry(",
+    );
     let module_selected = cfg_block(module, "#[cfg(feature = \"term-heap-kernel-migration\")]");
     for required in [
         "replay_selected_error_handler_reroute_args(Register::X(1)",
@@ -354,7 +357,8 @@ fn selected_error_handler_reroutes_snapshot_before_mutation() {
 
 #[test]
 fn undefined_function_handler_disposition_is_exhaustive_and_stock_only() {
-    let lexical = rust_code(include_str!("../../dreamvm-interp/src/lib.rs"));
+    let raw_interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let lexical = rust_code(raw_interp);
     let interp = lexical.as_str();
     let disposition = declaration_body(interp, "enum UndefinedFunctionHandlerDisposition {");
     for variant in ["StockDefault", "CustomDispatched", "CustomMissingTerminal"] {
@@ -365,7 +369,7 @@ fn undefined_function_handler_disposition_is_exhaustive_and_stock_only() {
         );
     }
 
-    let custom = declaration_body(interp, "fn try_dispatch_error_handler(");
+    let custom = declaration_body(interp, "fn try_dispatch_error_handler_with_entry(");
     assert!(custom.contains("Result<UndefinedFunctionHandlerDisposition, InterpError>"));
     assert!(custom.contains("UndefinedFunctionHandlerDisposition::StockDefault"));
     assert!(custom.contains("UndefinedFunctionHandlerDisposition::CustomDispatched"));
@@ -398,7 +402,7 @@ fn undefined_function_handler_disposition_is_exhaustive_and_stock_only() {
         ),
         ("fn op_call_ext_only_user_module_fallback(", 2, 2),
         ("fn dispatch_selected_call_fun(", 1, 1),
-        ("fn dispatch_call_fun_term(", 1, 1),
+        ("fn dispatch_external_fun_after_mfa_fallthrough(", 0, 0),
         ("fn op_apply(", 1, 1),
         ("fn op_apply_last(", 1, 1),
     ];
@@ -451,21 +455,21 @@ fn undefined_function_handler_disposition_is_exhaustive_and_stock_only() {
         target_calls,
         "every lexical target-handler call site must be explicitly owned"
     );
+    assert_eq!(
+        interp
+            .matches(".try_dispatch_error_handler_with_entry(")
+            .count(),
+        2,
+        "the wrapper and external-MFA tail are the only explicit-entry custom-handler callers"
+    );
+    assert_eq!(
+        interp
+            .matches(".try_dispatch_module_undefined_handler_with_entry(")
+            .count(),
+        2,
+        "the wrapper and external-MFA tail are the only explicit-entry module-handler callers"
+    );
 
-    let native_ho = declaration_body(interp, "fn setup_unresolved_external_fun_handler(");
-    for required in [
-        "UndefinedFunctionHandlerDisposition::StockDefault",
-        "UndefinedFunctionHandlerDisposition::CustomDispatched",
-        "UndefinedFunctionHandlerDisposition::CustomMissingTerminal",
-        ".resolve_exported_function(undefined_function_atom_index().atom(), 3)",
-        "Exception::undef_with_mfa_no_interner(",
-        "APPLY_FUN_RETURN_SENTINEL",
-    ] {
-        assert!(
-            native_ho.contains(required),
-            "native higher-order handler disposition lost {required}"
-        );
-    }
     let setup = declaration_bodies(interp, "fn setup_closure_entry(")
         .into_iter()
         .find(|body| body.contains("resolve_wire_decoded_local_fun("))
@@ -482,17 +486,265 @@ fn undefined_function_handler_disposition_is_exhaustive_and_stock_only() {
     assert!(external_gate < local_admission);
     assert_eq!(
         setup
-            .matches("self.setup_unresolved_external_fun_handler(")
-            .count(),
-        2,
-        "the absent-generation and loaded-missing-export boundaries consume the typed disposition"
-    );
-    assert_eq!(
-        setup
-            .matches("ApplyFunExecution::ExternalAutoloadPending {")
+            .matches("ApplyFunExecution::ExternalMfaPending {")
             .count(),
         1,
-        "stock handling of an absent generation owns one explicit external-autoload continuation"
+        "one rooted external-MFA carrier owns non-static native higher-order dispatch"
+    );
+    let carrier = setup
+        .find("return Ok(Some(ApplyFunExecution::ExternalMfaPending {")
+        .expect("native higher-order setup stages the external MFA carrier");
+    let context_free = setup
+        .find("if ctx.is_none()")
+        .expect("context-free native callers retain synchronous fallback");
+    let context_free_none = setup[context_free..carrier]
+        .find("return Ok(None)")
+        .map(|offset| context_free + offset)
+        .expect("context-free native callers return the established None terminal");
+    assert!(context_free < context_free_none && context_free_none < carrier);
+    let fields = &setup[carrier..local_admission];
+    for required in [
+        "module: closure.module.clone()",
+        "function: closure.function.clone()",
+        "fun_term: fun_term.clone()",
+        "args: args.to_vec()",
+    ] {
+        assert!(
+            fields.contains(required),
+            "external MFA carrier lost {required}"
+        );
+    }
+    for forbidden in [
+        "try_dispatch_error_handler",
+        "ExternalAutoloadPending",
+        "APPLY_FUN_RETURN_SENTINEL",
+        "self.x_regs[",
+        "acquire_external_fun_generation",
+    ] {
+        assert!(
+            !fields.contains(forbidden),
+            "native higher-order setup claimed slot-entry authority: {forbidden}"
+        );
+    }
+
+    let staged = declaration_body(interp, "fn dispatch_pending_external_mfa_apply_fun(");
+    let staged_start = interp
+        .find("fn dispatch_pending_external_mfa_apply_fun(")
+        .expect("external MFA slot-entry driver");
+    assert!(
+        raw_interp[..staged_start]
+            .trim_end()
+            .ends_with("#[cfg(not(feature = \"term-heap-kernel-migration\"))]"),
+        "the owning-term carrier driver must be cfg-default"
+    );
+    let take = staged
+        .find("std::mem::replace(&mut pending.execution, ApplyFunExecution::NativeInFlight)")
+        .expect("slot entry consumes the exact carrier into NativeInFlight");
+    let install_args = staged
+        .find("for (index, arg) in args.iter().enumerate()")
+        .expect("slot entry installs ordered callback arguments");
+    let sentinel = staged
+        .find("return_ip: APPLY_FUN_RETURN_SENTINEL")
+        .expect("slot entry installs one callback sentinel");
+    let shared = staged
+        .find("DispatchSite::CallFunLast")
+        .expect("slot entry uses the shared tail CallFun funnel");
+    let retained_omission = staged
+        .find("pending.omit_raise_site_frame")
+        .expect("slot entry retains the outer tail-frame fact");
+    let fallthrough = staged
+        .find("self.dispatch_external_fun_after_mfa_fallthrough(")
+        .expect("MFA FallThrough enters the extracted user-module tail");
+    let explicit_mode = staged
+        .find("ExternalFunEntryMode::ExistingApplySentinel {")
+        .expect("native callback reuses the already-installed sentinel explicitly");
+    let omission_argument = staged[explicit_mode..]
+        .find("omit_raise_site_frame,")
+        .map(|offset| explicit_mode + offset)
+        .expect("the explicit entry mode carries the retained omission fact");
+    assert!(take < retained_omission);
+    assert!(take < install_args && install_args < sentinel && sentinel < shared);
+    assert!(shared < fallthrough);
+    assert!(fallthrough < explicit_mode && explicit_mode < omission_argument);
+    assert!(
+        !staged.contains("Some(0)"),
+        "native slot entry must not impersonate opcode deallocation"
+    );
+    assert_eq!(
+        staged
+            .matches("return_ip: APPLY_FUN_RETURN_SENTINEL")
+            .count(),
+        1,
+        "external MFA slot entry installs one sentinel"
+    );
+    assert!(staged.contains(
+        "InterpError::ModuleNotLoaded { .. } | InterpError::ModuleActivationPending { .. }"
+    ));
+    assert_eq!(
+        staged.matches("let sentinel = self").count(),
+        2,
+        "autoload and retry are the only sentinel rollback branches"
+    );
+    let autoload_pop = staged
+        .find("let sentinel = self")
+        .expect("autoload conversion removes the staged sentinel");
+    let autoload_carrier = staged
+        .find(".execution = ApplyFunExecution::ExternalAutoloadPending {")
+        .expect("autoload conversion restores an unentered rooted carrier");
+    let autoload_signal = staged
+        .find("return self.signal_stock_autoload(")
+        .expect("autoload conversion publishes through stock policy");
+    assert!(autoload_pop < autoload_carrier && autoload_carrier < autoload_signal);
+    let retry_pop = staged
+        .rfind("let sentinel = self")
+        .expect("wrapper and activation retry remove their sentinel");
+    let retry_carrier = staged
+        .rfind(".execution = ApplyFunExecution::ExternalMfaPending {")
+        .expect("wrapper and activation retry restore the exact carrier");
+    assert!(retry_pop < retry_carrier);
+
+    let fallthrough = declaration_body(interp, "fn dispatch_external_fun_after_mfa_fallthrough(");
+    assert!(!fallthrough.contains("setup_closure_entry"));
+    assert!(fallthrough.contains("resolve_exported_function(function.atom(), arity)"));
+    assert!(fallthrough.contains("ExternalFunFallthrough::Autoload"));
+    assert!(fallthrough.contains("Exception::undef_with_mfa_no_interner("));
+    assert!(fallthrough.contains("tail_call: entry_mode.is_tail()"));
+    assert!(fallthrough.contains("entry_mode.physical_dealloc()"));
+    assert!(fallthrough.contains("entry_mode.omit_raise_site_frame()"));
+    assert!(fallthrough.contains("try_dispatch_error_handler_with_entry("));
+    assert!(fallthrough.contains("try_dispatch_module_undefined_handler_with_entry("));
+    let reuse_user = fallthrough
+        .find("ExternalFunEntryMode::ExistingApplySentinel { .. } =>")
+        .expect("user export has an explicit existing-sentinel entry arm");
+    let handler_policy = fallthrough
+        .find("let handler_entry =")
+        .expect("undefined handlers receive the explicit entry policy");
+    let reuse_user = &fallthrough[reuse_user..handler_policy];
+    assert!(reuse_user.contains("drop(self.cur_module.replace(target_owner))"));
+    for forbidden in ["call_stack.push", "y_top", "shrink_stack_words"] {
+        assert!(
+            !reuse_user.contains(forbidden),
+            "existing-sentinel user entry must not mutate {forbidden}"
+        );
+    }
+
+    let entry_mode = declaration_body(interp, "enum ExternalFunEntryMode {");
+    assert!(entry_mode.contains("Opcode { dealloc: Option<u16> }"));
+    assert!(entry_mode.contains("ExistingApplySentinel { omit_raise_site_frame: bool }"));
+    let entry_methods = declaration_body(interp, "impl ExternalFunEntryMode {");
+    assert!(entry_methods.contains("Self::ExistingApplySentinel { .. } => None"));
+    let omission = declaration_body(entry_methods, "fn omit_raise_site_frame(");
+    assert!(omission.contains("Self::ExistingApplySentinel {"));
+    assert_eq!(omission.matches("omit_raise_site_frame").count(), 3);
+    assert!(entry_methods.contains("matches!(self, Self::ExistingApplySentinel { .. })"));
+
+    for handler in [
+        declaration_body(interp, "fn try_dispatch_error_handler_with_entry("),
+        declaration_body(
+            interp,
+            "fn try_dispatch_module_undefined_handler_with_entry(",
+        ),
+    ] {
+        assert!(handler.contains("else if entry_mode.reuses_apply_sentinel()"));
+        let reuse = handler
+            .find("else if entry_mode.reuses_apply_sentinel()")
+            .expect("handler reuses the installed sentinel");
+        let fresh = handler[reuse..]
+            .find("else {")
+            .map(|offset| reuse + offset)
+            .expect("ordinary non-tail handler retains fresh-frame entry");
+        let reuse = &handler[reuse..fresh];
+        assert!(reuse.contains("self.cur_module"));
+        assert!(!reuse.contains("call_stack.push"));
+    }
+
+    let selected = declaration_body(interp, "fn dispatch_selected_call_fun(");
+    assert!(!selected.contains("ExternalMfaPending"));
+    assert!(!selected.contains("ExternalAutoloadPending"));
+
+    let raw_error = include_str!("../../dreamvm-error/src/lib.rs");
+    let error = rust_code(raw_error);
+    let carrier_start = error
+        .find("ExternalMfaPending {")
+        .expect("error protocol declares the rooted default carrier");
+    assert!(
+        raw_error[..carrier_start]
+            .trim_end()
+            .ends_with("#[cfg(not(feature = \"term-heap-kernel-migration\"))]"),
+        "ExternalMfaPending must not enter the selected protocol"
+    );
+    let carrier = declaration_body(&error, "ExternalMfaPending {");
+    for required in [
+        "module: dreamvm_term::AtomIndex",
+        "function: dreamvm_term::AtomIndex",
+        "fun_term: dreamvm_term::Term",
+        "args: Vec<dreamvm_term::Term>",
+    ] {
+        assert!(carrier.contains(required), "carrier schema lost {required}");
+    }
+    let visitor = declaration_bodies(&error, "pub fn visit_term_roots_mut<'a>(")
+        .into_iter()
+        .find(|body| body.contains("Self::ExternalMfaPending"))
+        .expect("ApplyFunExecution root visitor must retain the external MFA carrier");
+    assert!(visitor.contains("Self::ExternalMfaPending { fun_term, args, .. }"));
+    let visit_fun = visitor
+        .find("visit(fun_term)")
+        .expect("the original fun is the first external MFA root");
+    let visit_args = visitor
+        .find("for arg in args")
+        .expect("the ordered callback arguments remain roots");
+    assert!(visit_fun < visit_args);
+
+    let resume = declaration_body(interp, "fn resume_pending_external_fun_autoload(");
+    assert!(resume.contains("ApplyFunExecution::ExternalAutoloadPending {"));
+    assert!(resume.contains("ApplyFunExecution::ExternalMfaPending {"));
+    assert!(!resume.contains("setup_closure_entry("));
+    for retained in ["fun_term,", "args,", "function,"] {
+        assert!(
+            resume.contains(retained),
+            "autoload completion lost the exact callback field {retained}"
+        );
+    }
+
+    let retain = declaration_body(interp, "fn retain_higher_order_caller(");
+    assert!(retain.contains("ApplyFunExecution::ExternalMfaPending { .. }"));
+    let tail = declaration_body(interp, "fn ho_tail_apply_fun_call(");
+    let pending = tail
+        .find("ApplyFunExecution::ExternalMfaPending { .. }")
+        .expect("tail dispatch classifies the unentered external MFA carrier");
+    let pop = tail
+        .find(".call_stack")
+        .expect("entered tail callbacks consume their sentinel");
+    assert!(pending < pop);
+
+    let process = rust_code(include_str!("../../dreamvm-process/src/process.rs"));
+    let root_count = declaration_body(&process, "pub fn term_root_count(&self)");
+    assert!(root_count.contains("ApplyFunExecution::ExternalMfaPending { args, .. }"));
+    assert!(root_count.contains("1 + args.len()"));
+
+    let scheduler = rust_code(include_str!("../src/run_loop/mod.rs"));
+    assert!(
+        !scheduler.contains("ExternalMfaPending"),
+        "selected-free ExternalMfaPending must ride the generic ApplyFunRequested arm"
+    );
+    let raw_autoload_oracle = include_str!("autoload_code_path.rs");
+    let autoload_oracle = rust_code(raw_autoload_oracle);
+    let selected_control = declaration_body(
+        &autoload_oracle,
+        "fn external_fun_comparator_autoload_parks_then_resumes_once(",
+    );
+    assert!(selected_control.contains("drive_observing_waits(&mut sched, &entry)"));
+    assert!(selected_control.contains("EXTERNAL_COMPARATOR_TRANSCRIPT"));
+    let selected_control_start = autoload_oracle
+        .find("fn external_fun_comparator_autoload_parks_then_resumes_once(")
+        .expect("selected real-lists external-fun control");
+    let selected_control_prefix = &autoload_oracle[..selected_control_start];
+    let selected_control_attrs = &selected_control_prefix[selected_control_prefix
+        .rfind('}')
+        .map_or(0, |prior_item| prior_item + 1)..];
+    assert!(
+        !selected_control_attrs.contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]"),
+        "the real-lists external-fun control must execute in selected mode"
     );
     let ho_frame = declaration_body(interp, "fn stamp_ho_bif_frame(");
     let preserve = ho_frame
@@ -596,10 +848,14 @@ fn every_live_undefined_call_producer_propagates_the_holder_request() {
     assert!(selected_call_fun.contains("site.is_tail(),"));
 
     let default_call_fun = declaration_body(interp, "fn dispatch_call_fun_term(");
-    assert!(default_call_fun.contains("try_dispatch_error_handler("));
-    assert!(default_call_fun.contains("try_dispatch_module_undefined_handler("));
+    assert!(default_call_fun.contains("dispatch_external_fun_after_mfa_fallthrough("));
     assert!(default_call_fun.contains("arity,"));
-    assert!(default_call_fun.contains("dealloc.is_some(),"));
+    assert!(default_call_fun.contains("ExternalFunEntryMode::Opcode { dealloc }"));
+    let default_fallthrough =
+        declaration_body(interp, "fn dispatch_external_fun_after_mfa_fallthrough(");
+    assert!(default_fallthrough.contains("try_dispatch_error_handler_with_entry("));
+    assert!(default_fallthrough.contains("try_dispatch_module_undefined_handler_with_entry("));
+    assert!(default_fallthrough.contains("entry_mode.is_tail()"));
 
     let replay = declaration_body(interp, "fn replay_selected_error_handler_reroute_args(");
     for required in [
@@ -674,16 +930,16 @@ fn selected_external_fun_export_misses_use_the_resident_exception_terminal() {
         .expect("tail deallocation follows successful selected reroute");
     assert!(reroute < deallocate);
 
-    let default = declaration_body(interp, "fn dispatch_call_fun_term(");
-    assert!(default.contains("try_dispatch_error_handler("));
-    assert!(default.contains("try_dispatch_module_undefined_handler("));
-    assert!(default.contains("dealloc.is_some(),"));
-    assert!(!default.contains("if dealloc.is_none()"));
+    let default = declaration_body(interp, "fn dispatch_external_fun_after_mfa_fallthrough(");
+    assert!(default.contains("try_dispatch_error_handler_with_entry("));
+    assert!(default.contains("try_dispatch_module_undefined_handler_with_entry("));
+    assert!(default.contains("entry_mode.is_tail()"));
+    assert!(!default.contains("Some(0)"));
     let default_reroute = default
-        .find("let dispatched_to_handler = match self.try_dispatch_error_handler(")
-        .expect("default external-fun reroute");
+        .find(".try_dispatch_error_handler_with_entry(")
+        .expect("default external-fun handler classification");
     let default_deallocate = default[default_reroute..]
-        .find("if let Some(d) = dealloc")
+        .find("if let Some(d) = entry_mode.physical_dealloc()")
         .map(|offset| default_reroute + offset)
         .expect("tail deallocation follows successful default reroute");
     assert!(default_reroute < default_deallocate);
@@ -1003,6 +1259,8 @@ fn selected_autoload_undef_uses_the_resident_exception_terminal() {
     // Name every external-MFA producer so adding a call requires a semantic
     // classification instead of changing one aggregate number. Local-fun
     // loading has its own lambda-only carrier below.
+    let lexical = rust_code(interp);
+    let code = lexical.as_str();
     let producers = [
         ("fn dispatch_synthetic_user_mfa(", 1),
         ("fn dispatch_selected_apply_mfa(", 1),
@@ -1012,13 +1270,12 @@ fn selected_autoload_undef_uses_the_resident_exception_terminal() {
         ("fn op_call_ext_user_module_fallback<const JIT: bool>(", 2),
         ("fn op_call_ext_only_user_module_fallback(", 2),
         ("fn dispatch_selected_call_fun(", 1),
-        ("fn dispatch_call_fun_term(", 1),
         ("fn op_apply(", 1),
         ("fn op_apply_last(", 1),
     ];
     let mut classified = 0usize;
     for (declaration, expected) in producers {
-        let producer_calls = declaration_bodies(interp, declaration)
+        let producer_calls = declaration_bodies(code, declaration)
             .into_iter()
             .map(|producer| producer.matches(".signal_autoload(").count())
             .sum::<usize>();
@@ -1028,7 +1285,7 @@ fn selected_autoload_undef_uses_the_resident_exception_terminal() {
         );
         classified += expected;
     }
-    let calls = call_arguments(interp, ".signal_autoload(");
+    let calls = call_arguments(code, ".signal_autoload(");
     assert_eq!(
         calls.len(),
         classified,
@@ -1047,6 +1304,24 @@ fn selected_autoload_undef_uses_the_resident_exception_terminal() {
             );
         }
     }
+    let stock_producers = [
+        "fn signal_autoload(",
+        "fn dispatch_pending_external_mfa_apply_fun(",
+        "fn dispatch_call_fun_term(",
+    ];
+    for declaration in stock_producers {
+        let body = declaration_body(code, declaration);
+        assert_eq!(
+            body.matches(".signal_stock_autoload(").count(),
+            1,
+            "stock autoload publication inventory changed for {declaration}"
+        );
+    }
+    assert_eq!(
+        call_arguments(code, ".signal_stock_autoload(").len(),
+        stock_producers.len(),
+        "every bare stock-autoload publication belongs to a classified policy owner"
+    );
     let local_calls = call_arguments(interp, ".signal_local_fun_autoload(");
     assert_eq!(
         local_calls.len(),

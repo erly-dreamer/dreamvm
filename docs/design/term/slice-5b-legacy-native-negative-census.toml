@@ -30,7 +30,7 @@ current_debt_loci = 1
 
 [[category]]
 name = "owning-term"
-current_debt_loci = 1101
+current_debt_loci = 1100
 
 [[debt]]
 profile = "legacy-native-execution"
@@ -3420,8 +3420,8 @@ construct = "Term"
 profile = "legacy-native-execution"
 category = "owning-term"
 path = "crates/dreamvm-interp/src/lib.rs"
-owner = "dreamvm_interp::impl Dispatcher < 'a , 'ctx , P >[0]::fn dispatch_call_fun_term[0]"
-ast_path = "body/owning-term[1]"
+owner = "dreamvm_interp::impl Dispatcher < 'a , 'ctx , P >[0]::fn dispatch_external_fun_after_mfa_fallthrough[0]"
+ast_path = "body/owning-term[0]"
 construct = "Term"
 
 [[debt]]
@@ -4125,14 +4125,6 @@ profile = "legacy-native-execution"
 category = "owning-term"
 path = "crates/dreamvm-interp/src/lib.rs"
 owner = "dreamvm_interp::impl ProcessBifCtx < '_ >[1]::fn flush_mailbox_matching[0]"
-ast_path = "body/owning-term[0]"
-construct = "Term"
-
-[[debt]]
-profile = "legacy-native-execution"
-category = "owning-term"
-path = "crates/dreamvm-interp/src/lib.rs"
-owner = "dreamvm_interp::impl ProcessImpl < P >[0]::fn setup_unresolved_external_fun_handler[0]"
 ast_path = "body/owning-term[0]"
 construct = "Term"
 
