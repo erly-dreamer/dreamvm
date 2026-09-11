@@ -106,22 +106,33 @@ impl Scheduler {
     ///
     /// # Errors
     ///
-    /// Returns [`dreamvm_port::PortIdentityError::Storage`] while the runtime
-    /// handle or complete port-close cohorts are unavailable. The caller must
-    /// retain and retry the prepared resident terminal in that case.
+    /// Returns [`dreamvm_port::PortIdentityError::Storage`] while a nonempty
+    /// prepared port, classic inet, or TLS cohort lacks a runtime handle, or
+    /// while complete port-close cohorts are unavailable. An owner with none
+    /// of those Tokio-gated resources never needs to enter Tokio merely to
+    /// publish its process terminal. Raw `prim_socket` cleanup is synchronous
+    /// and remains outside this gate. The caller must retain and retry the
+    /// prepared resident terminal after either refusal.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(super) fn close_owned_ports_with_reason(
         &mut self,
         pid: &DreamPid,
         reason: &SchedulerExitValue,
     ) -> Result<(), dreamvm_port::PortIdentityError> {
-        let handle = tokio::runtime::Handle::try_current()
-            .map_err(|_| dreamvm_port::PortIdentityError::Storage)?;
-        let committed = self
-            .io
-            .port_table
-            .prepare_close_ports_for_owner(pid)?
-            .commit_contained(reason);
+        let prepared_ports = self.io.port_table.prepare_close_ports_for_owner(pid)?;
+        let has_external_resources = !prepared_ports.is_empty()
+            || self.env.tcp_registry.has_resources_owned_by(pid)
+            || self.env.udp_registry.has_resources_owned_by(pid)
+            || self.env.tls_registry.has_resources_owned_by(pid);
+        let handle = if has_external_resources {
+            Some(
+                tokio::runtime::Handle::try_current()
+                    .map_err(|_| dreamvm_port::PortIdentityError::Storage)?,
+            )
+        } else {
+            None
+        };
+        let committed = prepared_ports.commit_contained(reason);
         let (closed_ports, mut incident) = committed.into_parts();
 
         // No scheduler-owned cleanup becomes visible before the fallible
@@ -155,21 +166,23 @@ impl Scheduler {
         // The port DOWNs queued above are delivered at the next run-loop
         // entry. The exiting process's relationship signals stay ahead of
         // those notifications, matching OTP arrival order.
-        dreamvm_bif_inet::close_owned_sockets_for_owner_with_owned_reason(
-            &self.env.tcp_registry,
-            &self.env.inet_monitor_registry,
-            pid,
-            &handle,
-            reason,
-        );
-        dreamvm_bif_ssl::close_owned_sockets_for_owner(&self.env.tls_registry, pid, &handle);
-        dreamvm_bif_inet::close_owned_udp_for_owner_with_owned_reason(
-            &self.env.udp_registry,
-            &self.env.inet_monitor_registry,
-            pid,
-            &handle,
-            reason,
-        );
+        if let Some(handle) = handle.as_ref() {
+            dreamvm_bif_inet::close_owned_sockets_for_owner_with_owned_reason(
+                &self.env.tcp_registry,
+                &self.env.inet_monitor_registry,
+                pid,
+                handle,
+                reason,
+            );
+            dreamvm_bif_ssl::close_owned_sockets_for_owner(&self.env.tls_registry, pid, handle);
+            dreamvm_bif_inet::close_owned_udp_for_owner_with_owned_reason(
+                &self.env.udp_registry,
+                &self.env.inet_monitor_registry,
+                pid,
+                handle,
+                reason,
+            );
+        }
         self.env.prim_socket_registry.close_owned_by(pid);
         if let Some(incident) = incident {
             std::panic::resume_unwind(incident);

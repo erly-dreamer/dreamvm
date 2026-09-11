@@ -589,6 +589,35 @@ impl ResidentExceptionInstallMetadata {
         metadata
     }
 
+    /// Prepare OTP `error:undef` with one prebuilt undefined-lambda frame.
+    ///
+    /// The atomic transaction supplies the reason and complete
+    /// `{Fun, Args, []}` frame. Unlike a missing MFA, an unavailable local fun
+    /// is reported through `error_handler:undefined_lambda/3`, whose terminal
+    /// frame names the fun value rather than a module and function pair.
+    #[must_use]
+    pub fn undef_with_prebuilt_lambda_frame() -> Self {
+        Self {
+            class: Class::Error,
+            flags: ExceptionFlags::generic_error().with_reason_code(9),
+            stack_trace: StackTrace::empty(),
+            omit_raise_site_frame: false,
+            layout: OwnedExceptionTermLayout::new(false, false, true, false, false, false)
+                .expect("an undef lambda frame cannot conflict"),
+        }
+    }
+
+    /// Prepare a tail-call variant of one undefined-lambda terminal.
+    ///
+    /// The prebuilt `{Fun, Args, []}` frame remains the top frame. Only the
+    /// discarded live tail caller is omitted from the remaining stacktrace.
+    #[must_use]
+    pub fn undef_with_prebuilt_lambda_frame_omitting_raise_site() -> Self {
+        let mut metadata = Self::undef_with_prebuilt_lambda_frame();
+        metadata.omit_raise_site_frame = true;
+        metadata
+    }
+
     /// Prepare metadata for one freshly built generic exception reason.
     ///
     /// This is the destination-resident equivalent of [`Exception::error`],
@@ -2264,6 +2293,39 @@ mod tests {
             ResidentExceptionInstallMetadata::undef_with_synthetic_frame_omitting_raise_site();
         assert_eq!(tail.term_count(), 4);
         assert!(tail.omit_raise_site_frame);
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn resident_lambda_undef_schema_keeps_one_prebuilt_frame() {
+        let metadata = ResidentExceptionInstallMetadata::undef_with_prebuilt_lambda_frame();
+        assert_eq!(metadata.term_count(), 2);
+        assert!(!metadata.omit_raise_site_frame);
+        assert_eq!(
+            metadata.roles().collect::<Vec<_>>(),
+            [
+                OwnedExceptionTermRole::Value,
+                OwnedExceptionTermRole::PrebuiltTopFrame,
+            ]
+        );
+        let nil = dreamvm_term::execution_word_proof().nil();
+        let resident = metadata.finish_installed([nil; RESIDENT_EXCEPTION_TERM_CAPACITY], nil);
+        assert_eq!(resident.class(), Class::Error);
+        assert_eq!(resident.flags().reason_code_index(), 9);
+        assert_eq!(resident.term_root_count(), 2);
+
+        let tail =
+            ResidentExceptionInstallMetadata::undef_with_prebuilt_lambda_frame_omitting_raise_site(
+            );
+        assert_eq!(tail.term_count(), 2);
+        assert!(tail.omit_raise_site_frame);
+        assert_eq!(
+            tail.roles().collect::<Vec<_>>(),
+            [
+                OwnedExceptionTermRole::Value,
+                OwnedExceptionTermRole::PrebuiltTopFrame,
+            ]
+        );
     }
 
     #[test]

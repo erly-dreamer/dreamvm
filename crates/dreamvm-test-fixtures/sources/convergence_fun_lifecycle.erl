@@ -37,7 +37,10 @@
 %%     version of the code that created them; `fun M:F/A` always calls the
 %%     latest code for M.
 -module(convergence_fun_lifecycle).
--export([run_reload/2, run_purge/2, print_reload/2, print_purge/2, holder/2]).
+-export([run_reload/2, run_purge/2, print_reload/2, print_purge/2, holder/2,
+         tail_invoke/1]).
+
+-compile({no_inline, [tail_invoke/1]}).
 
 -define(MOD, convergence_fun_gen).
 -define(TIMEOUT, 5000).
@@ -124,6 +127,7 @@ run_purge(Gen1Path, Gen2Path) ->
     },
 
     LocalHolder2 = start_holder(local),
+    TailLocal = ?MOD:make_local(),
 
     %% (5) Missing code. delete/1 makes the current generation old and removes
     %% its exports, so a fresh call and an external fun raise undef, while a
@@ -143,6 +147,7 @@ run_purge(Gen1Path, Gen2Path) ->
     AfterFinalPurge = {
         {local_fun_holder_alive, erlang:is_process_alive(LocalHolder2)},
         {stale_local_fun_call, ask(LocalHolder2)},
+        {tail_local_fun_call, tail_lambda_undef(TailLocal)},
         {external_fun_call, ask(ExternalHolder)},
         {direct_call, direct_generation()},
         {module_loaded, code:is_loaded(?MOD) =/= false}
@@ -262,6 +267,35 @@ safe(Fun) ->
     catch
         Class:Reason -> {Class, normalise_reason(Reason)}
     end.
+
+%% Exercise a real tail CallFun over the purged local fun. OTP's unloaded-fun
+%% terminal names that exact fun and the live arguments in a prebuilt
+%% three-element frame. The tail helper is absent, while this catcher remains.
+tail_lambda_undef(Fun) ->
+    try tail_invoke(Fun) of
+        Value -> {unexpected_value, Value}
+    catch
+        error:undef:Stack ->
+            case Stack of
+                [{TopFun, [], []} | Rest] when TopFun =:= Fun ->
+                    {error, undef,
+                     {tail_frame_absent, not has_frame(tail_invoke, Rest)},
+                     {catcher_frame_present, has_frame(tail_lambda_undef, Rest)}};
+                _ -> {unexpected_undef_stack, Stack}
+            end;
+        Class:Reason:Stack ->
+            {unexpected_exception, Class, normalise_reason(Reason), Stack}
+    end.
+
+tail_invoke(Fun) ->
+    Fun().
+
+has_frame(_, []) ->
+    false;
+has_frame(Name, [{?MODULE, Name, _, _} | _]) ->
+    true;
+has_frame(Name, [_ | Rest]) ->
+    has_frame(Name, Rest).
 
 %% Drop stacktraces and fun terms: neither is comparable across VMs.
 normalise_reason({undef, Stack}) when is_list(Stack) ->

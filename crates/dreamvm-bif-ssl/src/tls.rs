@@ -570,6 +570,31 @@ impl TlsRegistry {
         }
     }
 
+    /// Whether this VM retains any TLS listener or socket owned by `owner`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_resources_owned_by(&self, owner: &dreamvm_term::Pid) -> bool {
+        self.listeners
+            .lock()
+            .expect("TLS listener registry poisoned")
+            .values()
+            .any(|resource| {
+                resource
+                    .with_value(|listener| listener.owner().as_ref() == Some(owner))
+                    .unwrap_or(false)
+            })
+            || self
+                .sockets
+                .lock()
+                .expect("TLS socket registry poisoned")
+                .values()
+                .any(|resource| {
+                    resource
+                        .with_value(|socket| socket.owner().as_ref() == Some(owner))
+                        .unwrap_or(false)
+                })
+    }
+
     #[cfg(test)]
     fn register_listener(
         &self,
@@ -13438,13 +13463,18 @@ mod tests {
             "port is still bound while the listener is live"
         );
 
-        let closed = close_owned_sockets_for_owner(
-            &current_or_standalone_tls_registry(),
-            &pid_of(&worker),
-            rt.handle(),
+        let registry = current_or_standalone_tls_registry();
+        assert!(
+            registry.has_resources_owned_by(&pid_of(&worker)),
+            "the listener must make its owner cohort nonempty"
         );
+        let closed = close_owned_sockets_for_owner(&registry, &pid_of(&worker), rt.handle());
 
         assert_eq!(closed, 1, "exactly the worker's TLS listener was closed");
+        assert!(
+            !registry.has_resources_owned_by(&pid_of(&worker)),
+            "the owner cohort must be empty after exact retirement"
+        );
         assert!(
             !tls_listener_in_table(&listener),
             "table entry must be removed on owner exit"

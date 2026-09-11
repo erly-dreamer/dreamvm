@@ -170,7 +170,9 @@ fn local_fun_reload_generation_semantics_match_pinned_otp() {
 ///   from it keeps calling the deleted-but-loaded code.
 /// - `after_final_purge`: no generation of the module is current at all, so
 ///   OTP reaches `error_handler:undefined_lambda/3` and raises `undef` rather
-///   than `badfun`.
+///   than `badfun`. Its `tail_local_fun_call` component pins the exact
+///   `{Fun, Args, []}` lambda frame and proves that a real tail CallFun omits
+///   its helper frame while retaining the outer catcher.
 ///
 /// DREAM used to abort the whole VM here: `code:purge/1` with a process parked
 /// inside the old generation dropped the generation without moving the process
@@ -201,6 +203,8 @@ fn hard_purge_contract_matches_pinned_otp() {
          {external_fun_call,{error,undef}},{module_loaded,false}}",
         "final_purge_result|false",
         "after_final_purge|{{local_fun_holder_alive,true},{stale_local_fun_call,{error,undef}},\
+         {tail_local_fun_call,{error,undef,{tail_frame_absent,true},\
+         {catcher_frame_present,true}}},\
          {external_fun_call,{error,undef}},{direct_call,{error,undef}},{module_loaded,false}}",
     ];
     let expected: Vec<String> = expected.into_iter().map(strip_layout).collect();

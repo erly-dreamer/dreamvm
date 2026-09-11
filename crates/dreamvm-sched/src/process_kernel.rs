@@ -46871,6 +46871,15 @@ impl ProcessKernel {
     pub(crate) fn publish_selected_autoload_ready(&mut self, target: &DreamPid) -> bool {
         let route = match self.state.pid_directory_handle().resolve_route(target) {
             Ok(route) => route,
+            Err(dreamvm_process::PidMigrationError::RoutesDisabled) => {
+                return self
+                    .with_rescheduled_resident_mut(target, |process| {
+                        if process.wake_eligible() {
+                            process.status = ProcessStatus::Runnable;
+                        }
+                    })
+                    .is_some();
+            }
             Err(_) => return false,
         };
         let home = match route.state() {

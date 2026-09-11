@@ -120,6 +120,29 @@ fn exact_semantic_actions_mutate_under_status_derived_leases() {
     assert!(commit.contains("ResidentPostleaseReconcileCause::AutoloadReady"));
     assert!(commit.contains("ResidentPostleaseReconcileCause::ReleaseDistBusyHold { port }"));
 
+    let autoload = body(&kernel, "fn publish_selected_autoload_ready(");
+    let resolve = autoload
+        .find("resolve_route(target)")
+        .expect("autoload wake first classifies routed ownership");
+    let direct = autoload
+        .find("Err(dreamvm_process::PidMigrationError::RoutesDisabled)")
+        .expect("the route-disabled single-scheduler profile has a local wake path");
+    let local = autoload[direct..]
+        .find("with_rescheduled_resident_mut(target")
+        .map(|offset| direct + offset)
+        .expect("the route-disabled fallback derives local run-lane membership");
+    let routed = autoload
+        .find("PreparedResidentPostleaseReconcile::autoload_ready(route)")
+        .expect("route-enabled ownership keeps the exact-generation action");
+    assert!(resolve < direct && direct < local && local < routed);
+    assert_eq!(
+        autoload
+            .matches("PidMigrationError::RoutesDisabled")
+            .count(),
+        1,
+        "only the explicitly route-disabled topology may use the local fallback"
+    );
+
     let exact = body(&kernel, "fn write_exact_process_by_status");
     assert!(
         exact.contains("ResidentAccess::Current(resident) if resident.is_current_address(address)")

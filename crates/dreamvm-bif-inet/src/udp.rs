@@ -733,6 +733,21 @@ impl UdpRegistry {
         }
     }
 
+    /// Whether this VM retains any UDP socket owned by `owner`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_resources_owned_by(&self, owner: &dreamvm_term::Pid) -> bool {
+        self.sockets
+            .lock()
+            .expect("UDP registry poisoned")
+            .values()
+            .any(|resource| {
+                resource
+                    .with_value(|socket| socket.owner().as_ref() == Some(owner))
+                    .unwrap_or(false)
+            })
+    }
+
     fn insert(&self, key: usize, resource: Resource<UdpSocketState>) {
         self.sockets
             .lock()
@@ -5606,8 +5621,16 @@ mod tests {
         // Trigger the owner-EOL sweep.
         let handle = rt.handle().clone();
         let registry = current_or_standalone_udp_registry();
+        assert!(
+            registry.has_resources_owned_by(&owner_pid),
+            "the socket must make its owner cohort nonempty"
+        );
         let closed = close_owned_udp_for_owner(&registry, &owner_pid, &handle);
         assert_eq!(closed, 1, "sweep must close exactly 1 socket");
+        assert!(
+            !registry.has_resources_owned_by(&owner_pid),
+            "the owner cohort must be empty after exact retirement"
+        );
 
         // After the sweep the socket must no longer be in the table.
         assert!(

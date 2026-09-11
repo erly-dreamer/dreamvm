@@ -37284,6 +37284,56 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn request_call_fun_undef_materialization(
+        &mut self,
+        argument_count: usize,
+        fun_register: Register,
+        omit_raise_site: bool,
+    ) -> Result<InterpError, ResidentExceptionMaterializationFailure> {
+        let fun_local_root = match fun_register {
+            Register::X(index) if usize::from(index) < argument_count => usize::from(index),
+            _ => argument_count,
+        };
+        let fun_is_appended =
+            !matches!(fun_register, Register::X(index) if usize::from(index) < argument_count);
+        let root_count = argument_count
+            .checked_add(usize::from(fun_is_appended))
+            .ok_or(ResidentExceptionMaterializationFailure::BuildPlan)?;
+        let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
+            let fun = builder.existing(
+                roots
+                    .get(fun_local_root)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let mut arguments = builder.nil()?;
+            for ordinal in (0..argument_count).rev() {
+                let value = builder.existing(
+                    roots
+                        .get(ordinal)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                arguments = builder.cons(value, arguments)?;
+            }
+            let location = builder.nil()?;
+            let frame = builder.tuple(&[fun, arguments, location])?;
+            let reason = builder.atom(Atom::known("undef"))?;
+            let roles = builder.tuple(&[reason, frame])?;
+            builder.select_result(roles)
+        })
+        .map_err(|_| ResidentExceptionMaterializationFailure::BuildPlan)?;
+        let metadata = if omit_raise_site {
+            ResidentExceptionInstallMetadata::undef_with_prebuilt_lambda_frame_omitting_raise_site()
+        } else {
+            ResidentExceptionInstallMetadata::undef_with_prebuilt_lambda_frame()
+        };
+        self.request_resident_exception_materialization(
+            ResidentExceptionRootSelection::call_fun(argument_count, Some(fun_register)),
+            plan,
+            metadata,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn request_error_atom_materialization(
         &mut self,
         reason: &'static str,
@@ -38603,6 +38653,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.exception
             .take()
             .expect("a validated unwind request retains its installed exception");
+        // The caught registers below are a new execution frontier. A `live`
+        // hint recorded by the abandoned instruction stream cannot describe
+        // X0 through X3 after unwind, and retaining it can exclude the newly
+        // published stacktrace from the next slot-boundary root scan.
+        self.gc_live_hint = None;
         self.parked_resident_ets_folds.truncate(
             self.parked_resident_ets_folds
                 .len()
@@ -48314,20 +48369,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         {
-            let _ = is_tail;
             // Build Args list for undefined_function(Mod, Fun, Args) before
             // mutating the call stack / current module.
             let args_list = self.args_list_for_undef(arity);
-            let caller = self
-                .cur_module
-                .replace(ExecutionModuleOwner::activated(handler_mod));
-            self.process.call_stack.push(ReturnFrame {
-                return_ip: self.process.ip + 1,
-                return_module: Some(caller),
-                caller_y_top: self.process.y_top,
-                caller_stack_words: self.process.stack_words,
-                return_trace: None,
-            });
+            if is_tail {
+                self.enter_tail_module(ExecutionModuleOwner::activated(handler_mod));
+            } else {
+                let caller = self
+                    .cur_module
+                    .replace(ExecutionModuleOwner::activated(handler_mod));
+                self.process.call_stack.push(ReturnFrame {
+                    return_ip: self.process.ip + 1,
+                    return_module: Some(caller),
+                    caller_y_top: self.process.y_top,
+                    caller_stack_words: self.process.stack_words,
+                    return_trace: None,
+                });
+            }
             self.process.ip = ip;
             // X[0] = Module, X[1] = Function, X[2] = Args.
             self.process.x_regs[0] = Term::atom_indexed(target_module.clone());
@@ -48443,18 +48501,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         {
-            let _ = is_tail;
             let args_list = self.args_list_for_undef(arity);
-            let caller = self
-                .cur_module
-                .replace(ExecutionModuleOwner::activated(module));
-            self.process.call_stack.push(ReturnFrame {
-                return_ip: self.process.ip + 1,
-                return_module: Some(caller),
-                caller_y_top: self.process.y_top,
-                caller_stack_words: self.process.stack_words,
-                return_trace: None,
-            });
+            if is_tail {
+                self.enter_tail_module(ExecutionModuleOwner::activated(module));
+            } else {
+                let caller = self
+                    .cur_module
+                    .replace(ExecutionModuleOwner::activated(module));
+                self.process.call_stack.push(ReturnFrame {
+                    return_ip: self.process.ip + 1,
+                    return_module: Some(caller),
+                    caller_y_top: self.process.y_top,
+                    caller_stack_words: self.process.stack_words,
+                    return_trace: None,
+                });
+            }
             self.process.ip = ip;
             // X[0] = Func, X[1] = Args -- arity 2, not the 3 of
             // `undefined_function/3`. The module is implicit in the callee.
@@ -74058,6 +74119,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .as_ref()
                 .and_then(|context| context.code_server.as_deref())
                 .and_then(|server| acquire_external_fun_generation(&metadata.module, Some(server)));
+            let module_present = target_owner.is_some();
             let entry = target_owner.as_ref().and_then(|owner| {
                 owner
                     .module()
@@ -74095,7 +74157,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
 
             let already_failed = self.process.autoload_already_failed(&metadata.module);
-            if self.proc_ctx.is_some() && !already_failed {
+            if !module_present && self.proc_ctx.is_some() && !already_failed {
                 return self.signal_autoload(
                     label,
                     metadata.module,
@@ -74179,10 +74241,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 return Err(self
                     .process
-                    .request_synthetic_undef_materialization(
-                        metadata.module.atom().clone(),
-                        metadata.function.atom().clone(),
+                    .request_call_fun_undef_materialization(
                         arity_usize,
+                        fun_register,
                         site.is_tail(),
                     )
                     .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
@@ -74535,7 +74596,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         // only after a tail reroute has successfully entered its
                         // target, so a yielded argument build can replay this
                         // instruction against the original frame and registers.
-                        #[cfg(feature = "term-heap-kernel-migration")]
                         let dispatched_to_handler = self.try_dispatch_error_handler(
                             &closure.module,
                             &closure.function,
@@ -74548,22 +74608,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 arity,
                                 dealloc.is_some(),
                             )?;
-                        #[cfg(not(feature = "term-heap-kernel-migration"))]
-                        let dispatched_to_handler = if dealloc.is_none() {
-                            self.try_dispatch_error_handler(
-                                &closure.module,
-                                &closure.function,
-                                arity,
-                                false,
-                            )? || self.try_dispatch_module_undefined_handler(
-                                &closure.module,
-                                &closure.function,
-                                arity,
-                                false,
-                            )?
-                        } else {
-                            false
-                        };
                         if dispatched_to_handler {
                             if let Some(d) = dealloc {
                                 self.process.y_top = self.process.y_top.saturating_sub(d as usize);
@@ -74573,34 +74617,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             return Ok(DispatchStep::Continue);
                         }
                         trace_dispatch(label, &mod_name, &fun_name, arity, DispatchOutcome::Undef);
-                        #[cfg(feature = "term-heap-kernel-migration")]
-                        return Err(self
-                            .process
-                            .request_synthetic_undef_materialization(
-                                closure.module.atom().clone(),
-                                closure.function.atom().clone(),
-                                arity_usize,
-                                dealloc.is_some(),
-                            )
-                            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
-
-                        #[cfg(not(feature = "term-heap-kernel-migration"))]
-                        {
-                            let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
-                                Term::cons(self.process.x_regs[i].clone(), acc)
-                            });
-                            let exc = dreamvm_error::Exception::undef_with_mfa_no_interner(
-                                Term::atom_indexed(closure.module.clone()),
-                                Term::atom_indexed(closure.function.clone()),
-                                args_list,
-                            );
-                            let exc = if dealloc.is_some() {
-                                exc.with_omitted_raise_site_frame()
-                            } else {
-                                exc
-                            };
-                            return Err(InterpError::Exception(exc));
-                        }
+                        let args_list = (0..arity_usize).rev().fold(Term::nil(), |acc, i| {
+                            Term::cons(self.process.x_regs[i].clone(), acc)
+                        });
+                        let exc = dreamvm_error::Exception::undef_with_mfa_no_interner(
+                            Term::atom_indexed(closure.module.clone()),
+                            Term::atom_indexed(closure.function.clone()),
+                            args_list,
+                        );
+                        let exc = if dealloc.is_some() {
+                            exc.with_omitted_raise_site_frame()
+                        } else {
+                            exc
+                        };
+                        return Err(InterpError::Exception(exc));
                     }
                 }
             }
@@ -74682,6 +74712,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     });
                     let exc =
                         dreamvm_error::Exception::undef_with_lambda_frame(fun_term, args_list);
+                    let exc = if dealloc.is_some() {
+                        exc.with_omitted_raise_site_frame()
+                    } else {
+                        exc
+                    };
                     return Err(InterpError::Exception(exc));
                 }
             };

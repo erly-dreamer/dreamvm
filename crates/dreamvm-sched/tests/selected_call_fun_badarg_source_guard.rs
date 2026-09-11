@@ -94,6 +94,29 @@ fn call_fun_reason_plan_preserves_alias_nil_and_argument_order() {
 }
 
 #[test]
+fn call_fun_undef_plan_roots_the_exact_fun_and_prebuilds_the_lambda_frame() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let request = declaration_body(interp, "fn request_call_fun_undef_materialization(");
+    assert!(request.contains("fun_register: Register"));
+    assert!(request.contains("fun_local_root"));
+    assert!(request.contains("for ordinal in (0..argument_count).rev()"));
+    assert!(request.contains("let location = builder.nil()?"));
+    assert!(request.contains("builder.tuple(&[fun, arguments, location])"));
+    assert!(request.contains("builder.atom(Atom::known(\"undef\"))"));
+    assert!(request.contains("builder.tuple(&[reason, frame])"));
+    assert!(request.contains("undef_with_prebuilt_lambda_frame_omitting_raise_site"));
+    assert!(request.contains("undef_with_prebuilt_lambda_frame()"));
+    assert!(
+        request.contains(
+            "ResidentExceptionRootSelection::call_fun(argument_count, Some(fun_register))"
+        )
+    );
+    for forbidden in ["None => builder.nil", "Term::", "x_regs["] {
+        assert!(!request.contains(forbidden));
+    }
+}
+
+#[test]
 fn all_call_fun_opcodes_preflight_before_tail_deallocation() {
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
     for declaration in [
@@ -133,6 +156,25 @@ fn all_call_fun_opcodes_preflight_before_tail_deallocation() {
 }
 
 #[test]
+fn missing_local_fun_requests_undef_before_tail_frame_retirement() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let selected_dispatch = declaration_body(interp, "fn dispatch_selected_call_fun(");
+    let selected_missing = declaration_body(selected_dispatch, "LocalFunGeneration::NoModule => {");
+    assert!(selected_missing.contains("request_call_fun_undef_materialization("));
+    assert!(selected_missing.contains("site.is_tail()"));
+    assert!(!selected_missing.contains("shrink_stack_words"));
+    assert!(!selected_missing.contains("self.process.y_top"));
+
+    let default_dispatch = declaration_body(interp, "fn dispatch_call_fun_term(");
+    let default_missing = declaration_body(default_dispatch, "LocalFunGeneration::NoModule => {");
+    assert!(default_missing.contains("Exception::undef_with_lambda_frame("));
+    assert!(default_missing.contains("if dealloc.is_some()"));
+    assert!(default_missing.contains("with_omitted_raise_site_frame()"));
+    assert!(!default_missing.contains("shrink_stack_words"));
+    assert!(!default_missing.contains("self.process.y_top"));
+}
+
+#[test]
 fn call_fun_metadata_keeps_the_live_frame_without_a_synthetic_frame() {
     let error = include_str!("../../dreamvm-error/src/exception.rs");
     let badfun = declaration_body(error, "pub fn call_fun_badfun(");
@@ -149,6 +191,24 @@ fn call_fun_metadata_keeps_the_live_frame_without_a_synthetic_frame() {
     for forbidden in ["synthetic", "prebuilt", "omit_raise_site_frame: true"] {
         assert!(!common.contains(forbidden));
     }
+}
+
+#[test]
+fn lambda_undef_metadata_installs_only_the_reason_and_prebuilt_top_frame() {
+    let error = include_str!("../../dreamvm-error/src/exception.rs");
+    let normal = declaration_body(error, "pub fn undef_with_prebuilt_lambda_frame(");
+    let tail = declaration_body(
+        error,
+        "pub fn undef_with_prebuilt_lambda_frame_omitting_raise_site(",
+    );
+    assert!(normal.contains("class: Class::Error"));
+    assert!(normal.contains("with_reason_code(9)"));
+    assert!(normal.contains("omit_raise_site_frame: false"));
+    assert!(
+        normal.contains("OwnedExceptionTermLayout::new(false, false, true, false, false, false)")
+    );
+    assert!(tail.contains("Self::undef_with_prebuilt_lambda_frame()"));
+    assert!(tail.contains("omit_raise_site_frame = true"));
 }
 
 #[test]
@@ -170,15 +230,31 @@ fn call_fun_failures_reuse_the_existing_atomic_exception_terminal() {
         kernel,
         "pub(crate) fn install_running_resident_exception_materialization(",
     );
-    let map = terminal
-        .find("resident_exception_term_build_root_map(root_selection)")
-        .expect("the terminal derives the complete root map");
-    let install = terminal
+    let literal_split = terminal
+        .find("let built = if let Some(literals) = literals")
+        .expect("the terminal separates activated-literal and existing-root builds");
+    let no_literals = terminal[literal_split..]
+        .find("} else {\n                        let root_map = root_plan")
+        .map(|offset| &terminal[literal_split + offset..])
+        .expect("the no-literal terminal retains its complete-root branch");
+    let map = no_literals
+        .find("resident_exception_term_build_root_map(&root_selection)")
+        .expect("the no-literal terminal derives the complete root map");
+    let install = no_literals
         .find("heap_scope.prepare_term_build(")
-        .expect("the terminal prepares one destination build");
+        .expect("the no-literal terminal prepares one destination build");
+    assert!(
+        no_literals[install..].contains("plan,\n                            root_map,"),
+        "the no-literal build must consume the derived complete root map",
+    );
     let finish = terminal
         .find("finish_resident_exception_materialization(request, exception)")
         .expect("the terminal publishes once");
-    assert!(map < install && install < finish);
+    assert!(map < install);
+    assert!(terminal.find("heap_scope.prepare_term_build(").unwrap() < finish);
     assert!(terminal.contains("abort_resident_exception_materialization(request)"));
+
+    let selection = declaration_body(interp, "pub fn prepare_activated_literal_batch(");
+    assert!(!selection.contains("ResidentExceptionRootSelectionKind::CallFun"));
+    assert!(selection.contains("_ => return Ok(None)"));
 }

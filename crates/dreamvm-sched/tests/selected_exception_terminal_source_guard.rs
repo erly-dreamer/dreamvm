@@ -138,6 +138,12 @@ fn selected_unwind_moves_prearmed_marks_only_after_fallible_work() {
     assert!(!postvalidation.contains("return Err"));
     assert!(!postvalidation.contains(".ok_or("));
     assert!(!postvalidation.contains("?;"));
+    let stale_live_clear = position(finish, "self.gc_live_hint = None;");
+    let caught_outputs = position(finish, "self.x_regs[0] = non_value;");
+    assert!(
+        stale_live_clear < caught_outputs,
+        "exception unwind must retire the abandoned live hint before publishing caught registers"
+    );
 }
 
 #[test]

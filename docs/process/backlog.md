@@ -527,6 +527,24 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
+- **Route selected fixed-arity process-dictionary BIF instructions through the
+  process owner.** A selected `Bif1` instruction for `erlang:get/1` currently
+  enters stateless native dispatch instead of the interpreter's process-owned
+  dictionary path. The same audit must cover `Bif0`, `Bif2`, and every
+  process-dictionary MFA so opcode selection cannot bypass the existing
+  `gc_bif` interception. The external-fun autoload test uses a fixture-only
+  callback transcript until this is repaired. That transcript proves callback
+  identity, order, and replay behavior, but cannot emulate process-local
+  dictionary state.
+- **Implement and route selected `process_flag/2` through the process-owned BIF
+  table.** The current implementation and registration are compiled only for
+  the default term composition. Selected fixed-arity lowering therefore leaves
+  `erlang:process_flag/2` on a stateless fixture placeholder in a
+  scheduler-only composition. Add the selected lexical process body and
+  registration, then route `Bif2` through it before stateless dispatch. Tests
+  that need a custom error handler currently set `ProcessFlags::error_handler`
+  through the membership-preserving test projection rather than pretending
+  that the BIF executed.
 - **Large-map enumeration order depends on insertion history.** DREAM now
   enumerates a large map in its `imbl` trie order, which is hash-distributed
   and stable for one map value, but `imbl` places an entry inside a node at the
@@ -1225,6 +1243,19 @@ trigger.
   with disjoint atom sets, define a host admission policy and observable
   aggregate usage. Process-wide canonical indices cannot be recycled safely.
 - **TLS resumption.** Add it for a high-connection-rate deployment.
+- **Selected live-resource exit and halt outside an entered Tokio runtime.**
+  Ordinary selected owner exit still conservatively retries when its prepared
+  OS or RAM-file port, classic TCP, UDP, or TLS cohort is nonempty and the
+  scheduler is not entered on a Tokio runtime. The port values retain their
+  runtime, and TCP and UDP close operations are synchronous, so those cohorts
+  should not require a current handle. VM halt already has a no-DOWN port
+  sweep, but its fallback skips live classic TCP, UDP, and TLS resources without
+  a current handle. A
+  connected TLS socket additionally needs an executor for `close_notify`. The
+  design must use each resource's stored runtime or an explicit forced-close
+  terminal without silently leaking a cohort. Empty gated cohorts already let
+  ordinary selected exits complete outside Tokio, and raw `prim_socket`
+  cleanup is synchronous in both paths.
 - **Scheduler scaling.** Revisit the acceptor-pool mutex after load
   characterization and per-scheduler GC after scheduler policies genuinely
   differ.

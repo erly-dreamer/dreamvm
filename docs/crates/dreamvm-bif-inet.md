@@ -95,6 +95,15 @@ discarded without permitting handle-key reuse after `2^32` allocations.
 - Closing a socket stops its reader task, removes the registry entry, and
   releases the host descriptor. Process exit closes sockets owned by that
   process.
+- `TcpRegistry::has_resources_owned_by` and
+  `UdpRegistry::has_resources_owned_by` are narrow, value-only scheduler
+  integration hooks. They inspect whether a live classic listener or socket
+  is currently attributed to one pid without removing the entry, changing its
+  owner, closing it, or retaining cleanup authority. The selected scheduler
+  combines that observation with its prepared port and TLS cohorts before it
+  decides whether the current owner-exit attempt must acquire an entered Tokio
+  handle. `PrimSocketRegistry` is deliberately outside that classification:
+  its owner cleanup is synchronous and always runs after the prepared close.
 - **Closing a socket ends every wait already parked on it**, with the same
   `{error, closed}` value OTP gives. Removing the registry entry is not enough:
   every wait-bearing path clones the socket or listener out of the resource

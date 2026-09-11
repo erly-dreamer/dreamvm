@@ -86,14 +86,16 @@ only under that same single-use destination context, builds one fresh reason,
 and publishes the resident exception without retaining a term, execution
 word, or heap authority in the detached recipe.
 
-`ResidentExceptionInstallMetadata` also defines three allocation-complete
+`ResidentExceptionInstallMetadata` also defines four allocation-complete
 resident schemas used by selected interpreter terminals. BIF `badarg` joins
 the reason, synthetic MFA frame, arguments, and EEP-54 error-info map in one
 ordered transaction. `function_clause` joins its reason and the failing
 argument list while leaving the live frame walk responsible for function
 identity and source location. Re-raise joins the original reason and provided
-stacktrace without rebuilding the caught trace. The resident holder can expose
-their typed role order to the complete root inventory, but never its raw slots.
+stacktrace without rebuilding the caught trace. Local-fun `undef` joins its
+reason and prebuilt `{Fun, Args, []}` top frame; its tail variant omits only the
+discarded live raise-site frame. The resident holder can expose the schemas'
+typed role order to the complete root inventory, but never its raw slots.
 The selected stateless-BIF schema accepts every named OTP reason used by the
 lexical call boundary, including `case_clause` and the contained
 `rust_panic`. A contained Rust panic remains an ordinary catchable error;

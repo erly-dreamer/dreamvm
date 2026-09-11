@@ -13,6 +13,9 @@ const PROCESS_SOURCE: &str = include_str!("../../dreamvm-process/src/process.rs"
 const PROCESS_OPS_SOURCE: &str = include_str!("../../dreamvm-process/src/resident_ops.rs");
 const PROCESS_TABLE_SOURCE: &str = include_str!("../../dreamvm-process/src/table.rs");
 const PORT_TABLE_SOURCE: &str = include_str!("../../dreamvm-port/src/table.rs");
+const TCP_SOURCE: &str = include_str!("../../dreamvm-bif-inet/src/tcp.rs");
+const UDP_SOURCE: &str = include_str!("../../dreamvm-bif-inet/src/udp.rs");
+const TLS_SOURCE: &str = include_str!("../../dreamvm-bif-ssl/src/tls.rs");
 const CROSS_SCHED_SOURCE: &str = include_str!("../../dreamvm-resources/src/cross_sched.rs");
 
 fn declaration_body<'a>(source: &'a str, declaration: &str) -> &'a str {
@@ -431,6 +434,48 @@ fn selected_active_slot_retires_every_closed_port_owner() {
 }
 
 #[test]
+fn selected_resource_free_exit_does_not_require_a_tokio_runtime() {
+    let selected = EXIT_POLICY_SOURCE
+        .rfind("pub(super) fn close_owned_ports_with_reason(")
+        .map(|start| &EXIT_POLICY_SOURCE[start..])
+        .expect("selected owner-close terminal");
+    let close = declaration_body(selected, "pub(super) fn close_owned_ports_with_reason(");
+    let prepare = close
+        .find("prepare_close_ports_for_owner(pid)?")
+        .expect("port retirement prepares its complete cohort");
+    let classify = close
+        .find("let has_external_resources = !prepared_ports.is_empty()")
+        .expect("runtime admission follows exact resource classification");
+    let runtime = close
+        .find("tokio::runtime::Handle::try_current()")
+        .expect("a nonempty cohort still requires the current runtime");
+    let commit = close
+        .find("prepared_ports.commit_contained(reason)")
+        .expect("the empty or nonempty port cohort commits once");
+    assert!(prepare < classify && classify < runtime && runtime < commit);
+    assert!(close.contains("if has_external_resources"));
+    assert!(close.contains("if let Some(handle) = handle.as_ref()"));
+    for predicate in [
+        "tcp_registry.has_resources_owned_by(pid)",
+        "udp_registry.has_resources_owned_by(pid)",
+        "tls_registry.has_resources_owned_by(pid)",
+    ] {
+        assert!(
+            close.contains(predicate),
+            "owner resource classification lost {predicate}"
+        );
+    }
+
+    let prepared = declaration_body(PORT_TABLE_SOURCE, "impl PreparedPortOwnerClose<'_>");
+    assert!(prepared.contains("pub fn is_empty(&self) -> bool"));
+    for source in [TCP_SOURCE, UDP_SOURCE, TLS_SOURCE] {
+        let predicate = declaration_body(source, "pub fn has_resources_owned_by(");
+        assert!(predicate.contains("Some(owner)"));
+        assert!(predicate.contains(".values()"));
+    }
+}
+
+#[test]
 fn selected_owner_close_prepares_every_fallible_cohort_before_mutation() {
     let prepare = declaration_body(PORT_TABLE_SOURCE, "pub fn prepare_close_ports_for_owner(");
     assert_eq!(
@@ -493,7 +538,13 @@ fn selected_process_close_reparks_before_physical_resident_removal() {
         SCHED_KERNEL_SOURCE,
         "pub(crate) fn park_prepared_selected_owner_exit_retry(",
     );
-    assert!(park.find("prepared.take_retry()").unwrap() < park.find("lease_pid(&pid)").unwrap());
+    let take_retry = park
+        .find("prepared.take_retry()")
+        .expect("the prepared terminal retains its exact retry insertion");
+    let closing_lease = park
+        .find("lease_selected_closing(&prepared.closing, &prepared.owner_exit)")
+        .expect("the retry reacquires the exact closing resident capability");
+    assert!(take_retry < closing_lease);
     assert!(
         park.find("PendingSelectedResidentTerminal::PreparedContainment")
             .unwrap()

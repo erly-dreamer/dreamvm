@@ -132,6 +132,14 @@ to a connected socket. `ssl:controlling_process/2` follows two OTP paths:
 - a TLS listener delegates to the TCP listener, so changing the owner requires
   the current owner. Requesting the already-current owner is an `ok` no-op.
 
+`TlsRegistry::has_resources_owned_by` is a narrow, value-only scheduler
+integration hook. It observes whether a live listener or socket is currently
+attributed to one pid without removing the entry, changing its owner, closing
+it, or retaining cleanup authority. The selected scheduler uses that answer
+only to classify whether its prepared owner-exit transaction belongs to the
+cohort that still requires an entered Tokio handle. The consuming close remains
+`close_owned_sockets_for_owner`.
+
 The process-aware BIF registration enforces the listener rule. A shared
 inventory collects that entry into the scheduler's `ProcessBifTable`; there is
 no crate-specific registry wiring step.

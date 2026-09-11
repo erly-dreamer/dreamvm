@@ -10,30 +10,140 @@
 //! call instruction.
 //!
 //! The matrix covers every cross-module dispatch path so a regression on any
-//! one (the review's B1/B2) is visible to the suite: plain `CallExt`
+//! one is visible to the suite: plain `CallExt`
 //! (non-tail); `CallExtOnly` (tail call); the `apply` opcode (`erlang:apply/3`);
-//! `apply_last` (tail `erlang:apply/3`); and `apply_fun` -- a closure body
-//! driven through a HO BIF, the B1 path that runs in the non-preemptible
-//! recursive dispatch loop and must load inline, since it cannot do a scheduler
-//! round-trip. Plus a present-module/missing-export case proving a catchable
-//! `undef` rather than a VM crash (the review's S1), and an unresolvable-module
-//! undef case.
+//! `apply_last` (tail `erlang:apply/3`); and `apply_fun`, including an external
+//! comparator driven through a higher-order BIF in the selected execution-word
+//! composition. Those external-fun cases prove that the scheduler can park the
+//! caller, load the fun's module, and resume the exact callback without replay.
+//! They also cover a loaded owner with a missing export and an absent owner,
+//! proving the two catchable `undef` terminals do not enter an auto-load loop.
+//! Default native higher-order callback activation remains the next atomic
+//! autoload cut and is not claimed by this test binary yet.
 //!
 //! The fixtures are compiled at test time with the `mise`-pinned OTP `erlc`
-//! (28.3) -- real BEAM bytes from the real toolchain, not constructed IR and
+//! (29.0.5): real BEAM bytes from the real toolchain, not constructed IR and
 //! not a mocked module. Tests skip cleanly if `erlc` is unavailable.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{
+    BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall, NativeOutcome,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::BifVisibility;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerRunValue};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::BifResolver;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
 
-/// Locate the `mise`-pinned OTP `erlc` (mise.toml: erlang 28.3).
+#[cfg(feature = "term-heap-kernel-migration")]
+static EXTERNAL_COMPARATOR_TRANSCRIPT: std::sync::Mutex<Vec<(i64, i64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Default)]
+struct CapturedDispatch {
+    site: Option<String>,
+    module: Option<String>,
+    function: Option<String>,
+    arity: Option<u64>,
+    outcome: Option<String>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct DispatchVisitor {
+    captured: CapturedDispatch,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl tracing::field::Visit for DispatchVisitor {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if field.name() == "arity" {
+            self.captured.arity = Some(value);
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        let destination = match field.name() {
+            "site" => &mut self.captured.site,
+            "module" => &mut self.captured.module,
+            "function" => &mut self.captured.function,
+            "outcome" => &mut self.captured.outcome,
+            _ => return,
+        };
+        *destination = Some(value.to_owned());
+    }
+
+    fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct DispatchSubscriber {
+    events: std::sync::Arc<std::sync::Mutex<Vec<CapturedDispatch>>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl tracing::Subscriber for DispatchSubscriber {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "dreamvm_interp::dispatch"
+            && *metadata.level() == tracing::Level::TRACE
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+
+    fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut visitor = DispatchVisitor {
+            captured: CapturedDispatch::default(),
+        };
+        event.record(&mut visitor);
+        self.events
+            .lock()
+            .expect("dispatch trace lock")
+            .push(visitor.captured);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn capture_dispatches<T>(run: impl FnOnce() -> T) -> (T, Vec<CapturedDispatch>) {
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = DispatchSubscriber {
+        events: std::sync::Arc::clone(&events),
+    };
+    let result = tracing::subscriber::with_default(subscriber, || {
+        tracing::callsite::rebuild_interest_cache();
+        run()
+    });
+    let events = std::sync::Arc::try_unwrap(events)
+        .expect("the scoped subscriber releases its dispatch transcript")
+        .into_inner()
+        .expect("dispatch trace lock");
+    (result, events)
+}
+
+/// Locate the `mise`-pinned OTP `erlc` (mise.toml: erlang 29.0.5).
 fn erlc_path() -> Option<PathBuf> {
     let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -72,6 +182,154 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     p
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn fixture_bif_table() -> BifTable {
+    BifTable::new()
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn fixture_bif_table() -> BifTable {
+    fn fixture_bif<'call>(
+        call: &mut NativeCall<'call>,
+        _args: BifArgs<'call>,
+    ) -> NativeOutcome<'call> {
+        call.raise(ExceptionSpec::Badarg)
+            .expect("the fixture-only selected terminal installs")
+    }
+
+    fn fixture_add<'call>(
+        call: &mut NativeCall<'call>,
+        args: BifArgs<'call>,
+    ) -> NativeOutcome<'call> {
+        let result = args
+            .with_term_ref_pair(0, 1, |left, right| {
+                left.as_small()
+                    .zip(right.as_small())
+                    .and_then(|(left, right)| left.checked_add(right))
+            })
+            .ok()
+            .flatten();
+        let Some(result) = result else {
+            return call
+                .raise(ExceptionSpec::Badarith)
+                .expect("the fixture-only selected terminal installs");
+        };
+        call.return_small(args, result)
+            .expect("the fixture-only selected return installs")
+    }
+
+    fn fixture_multiply<'call>(
+        call: &mut NativeCall<'call>,
+        args: BifArgs<'call>,
+    ) -> NativeOutcome<'call> {
+        let result = args
+            .with_term_ref_pair(0, 1, |left, right| {
+                left.as_small()
+                    .zip(right.as_small())
+                    .and_then(|(left, right)| left.checked_mul(right))
+            })
+            .ok()
+            .flatten();
+        let Some(result) = result else {
+            return call
+                .raise(ExceptionSpec::Badarith)
+                .expect("the fixture-only selected terminal installs");
+        };
+        call.return_small(args, result)
+            .expect("the fixture-only selected return installs")
+    }
+
+    fn fixture_greater_or_equal<'call>(
+        call: &mut NativeCall<'call>,
+        args: BifArgs<'call>,
+    ) -> NativeOutcome<'call> {
+        let result = args
+            .with_term_ref_pair(0, 1, |left, right| {
+                left.as_small()
+                    .zip(right.as_small())
+                    .map(|(left, right)| left >= right)
+            })
+            .ok()
+            .flatten();
+        let Some(result) = result else {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("the fixture-only selected terminal installs");
+        };
+        call.return_bool(args, result)
+            .expect("the fixture-only selected return installs")
+    }
+
+    fn record_external_comparator<'call>(
+        call: &mut NativeCall<'call>,
+        args: BifArgs<'call>,
+    ) -> NativeOutcome<'call> {
+        let pair = args
+            .with_term_ref_pair(0, 1, |left, right| left.as_small().zip(right.as_small()))
+            .ok()
+            .flatten();
+        let Some(pair) = pair else {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("the fixture-only selected terminal installs");
+        };
+        EXTERNAL_COMPARATOR_TRANSCRIPT
+            .lock()
+            .expect("external comparator transcript lock")
+            .push(pair);
+        call.return_bool(args, true)
+            .expect("the fixture-only selected return installs")
+    }
+
+    let mut bif_table = BifTable::new();
+    bif_table.extend_process_bif_resolver();
+    bif_table.extend_entries([BifRegistration {
+        module: "d1b_autoload_probe",
+        function: "record",
+        arity: 2,
+        cost_model: BifCostModel::Constant(1),
+        func: record_external_comparator,
+        cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+        capability: None,
+        visibility: BifVisibility::Public,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: module_path!(),
+    }]);
+    let missing = dreamvm_bif_erlang::CANONICAL_BIFS
+        .iter()
+        .copied()
+        .filter(|&(module, function, arity)| {
+            let module =
+                erly_symbols::Atom::from_utf8(module.as_bytes()).expect("canonical module atom");
+            let function = erly_symbols::Atom::from_utf8(function.as_bytes())
+                .expect("canonical function atom");
+            bif_table.resolve_bif(&module, &function, arity).is_none()
+        })
+        .map(|(module, function, arity)| {
+            let func = match (module, function, arity) {
+                ("erlang", "+", 2) => fixture_add,
+                ("erlang", "*", 2) => fixture_multiply,
+                ("erlang", ">=", 2) => fixture_greater_or_equal,
+                _ => fixture_bif,
+            };
+            BifRegistration {
+                module,
+                function,
+                arity,
+                cost_model: BifCostModel::Constant(1),
+                func,
+                cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+                capability: None,
+                visibility: BifVisibility::Public,
+                native_impl: env!("CARGO_PKG_NAME"),
+                origin: module_path!(),
+            }
+        })
+        .collect::<Vec<_>>();
+    bif_table.extend_entries(missing);
+    bif_table
+}
+
 /// Build a scheduler whose code path is `dir`, register ONLY `caller_name`
 /// (lowered against the scheduler's atom table so indices match the on-demand
 /// load), and spawn `caller_name:run(arg)`. Returns the scheduler, the entry
@@ -79,66 +337,226 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 fn setup(dir: &Path, caller_name: &str, arg: i64) -> (Scheduler, dreamvm_term::Pid) {
     // Scheduler first: the caller is lowered against the SAME atom table the
     // scheduler + the auto-load lowering closure use.
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
     sched.code_path_mut().add_pathz(dir.to_path_buf());
 
-    // Preload `otp/lists` (this test exercises auto-load through
-    // `lists:map/2`, which is no longer a native intercept -- the
-    // user-module body in `lists.beam` lives in this preloaded copy).
+    // Preload `otp/lists`. The selected runtime executes its higher-order
+    // functions from this module, while the default runtime can dispatch the
+    // corresponding native higher-order implementation.
     let lists_bytes = dreamvm_test_fixtures::fixture_bytes("otp/lists");
     let lists_repr = dreamvm_loader::parse_beam(lists_bytes).expect("parse otp/lists");
-    let lists_module: DreamModule = lower(&lists_repr, &BifTable::new()).expect("lower otp/lists");
+    let lists_module: DreamModule =
+        lower(&lists_repr, &fixture_bif_table()).expect("lower otp/lists");
     sched
         .activate_portable_module(std::sync::Arc::new(lists_module))
         .expect("activate exact lists owner");
 
     let caller_bytes = std::fs::read(dir.join(format!("{caller_name}.beam"))).unwrap();
     let caller_repr = dreamvm_loader::parse_beam(&caller_bytes).expect("parse caller");
-    let caller_module: DreamModule = lower(&caller_repr, &BifTable::new()).expect("lower caller");
+    let caller_module: DreamModule =
+        lower(&caller_repr, &fixture_bif_table()).expect("lower caller");
     let caller_module = sched
         .activate_portable_module(std::sync::Arc::new(caller_module))
         .expect("activate exact caller owner");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn_activated_module(
-        caller_module,
-        EntryPoint {
-            function: run_fn,
-            args: vec![Term::from(arg)],
-        },
-        SpawnOpts::default(),
-    );
+    let entry = direct_entry(&sched, run_fn, arg);
+    let entry = sched.spawn_activated_module(caller_module, entry, SpawnOpts::default());
     (sched, entry)
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn direct_entry(_sched: &Scheduler, function: dreamvm_term::AtomIndex, arg: i64) -> EntryPoint {
+    EntryPoint {
+        function,
+        args: vec![Term::from(arg)],
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn direct_entry(sched: &Scheduler, function: dreamvm_term::AtomIndex, arg: i64) -> EntryPoint {
+    let argument = u8::try_from(arg).expect("autoload fixtures use one small integer argument");
+    sched
+        .prepare_selected_direct_entry(function, &[erly_etf::Term::SmallInteger(argument)])
+        .expect("prepare selected direct entry")
 }
 
 /// The outcome of driving the entry process to a terminal state.
 enum Outcome {
-    Exited(Term),
-    Raised,
+    Exited(SchedulerRunValue),
+    Raised(String),
+    DriveFailed(String),
+}
+
+/// Terminal result plus the number of times the entry visibly parked.
+struct DriveObservation {
+    outcome: Outcome,
+    waiting_slots: usize,
 }
 
 /// Drive the scheduler until the entry process exits, raises, or the run queue
-/// drains. Bounded so a regression that wedges (e.g. an infinite auto-load
-/// retry loop) fails the test instead of hanging.
+/// drains. Productive process slots and scheduler-owned async waits have
+/// separate bounds so host latency cannot consume the execution budget.
 fn drive(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Outcome {
-    for _ in 0..200 {
-        match sched.run_one() {
-            RunResult::Exited(pid, _, value) if &pid == entry => return Outcome::Exited(value),
-            RunResult::Exception(pid, _) if &pid == entry => return Outcome::Raised,
-            RunResult::Drained => sched.park_for_io_public(10),
-            _ => {}
+    drive_observing_waits(sched, entry).outcome
+}
+
+fn drive_observing_waits(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> DriveObservation {
+    const PRODUCTIVE_SLOT_BUDGET: usize = 200;
+    const WALL_BUDGET: Duration = Duration::from_secs(10);
+
+    let mut waiting_slots = 0;
+    let mut productive_slots = 0;
+    let mut drained_waits = 0;
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let mut resident_action_waits = 0;
+    let mut last_result = String::new();
+    let mut last_productive = String::new();
+    let deadline = Instant::now() + WALL_BUDGET;
+    while productive_slots < PRODUCTIVE_SLOT_BUDGET {
+        if Instant::now() >= deadline {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let entry_status = sched
+                .test_with_resident(entry, |process| {
+                    format!(
+                        "{:?}/owner_exit_reason={}",
+                        process.status,
+                        process.has_pending_owner_exit_reason()
+                    )
+                })
+                .unwrap_or_else(|| "not resident".to_owned());
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            let entry_status = sched
+                .test_with_resident(entry, |process| format!("{:?}", process.status))
+                .unwrap_or_else(|| "not resident".to_owned());
+            return DriveObservation {
+                outcome: Outcome::DriveFailed(format!(
+                    "entry process did not reach a terminal state before the wall deadline: \
+                     productive={productive_slots}, entry_waits={waiting_slots}, \
+                     drained={drained_waits}, resident_action_waits={}, \
+                     entry_status={entry_status}, last={last_result}, \
+                     last_productive={last_productive}",
+                    {
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        {
+                            resident_action_waits
+                        }
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        {
+                            0
+                        }
+                    }
+                )),
+                waiting_slots,
+            };
+        }
+        let result = sched.run_one();
+        last_result = format!("{result:?}");
+        match result {
+            RunResult::Exited(pid, _, value) if &pid == entry => {
+                return DriveObservation {
+                    outcome: Outcome::Exited(value),
+                    waiting_slots,
+                };
+            }
+            RunResult::Exception(pid, error) if &pid == entry => {
+                return DriveObservation {
+                    outcome: Outcome::Raised(format!("{error:?}")),
+                    waiting_slots,
+                };
+            }
+            RunResult::Waiting(pid) if &pid == entry => {
+                waiting_slots += 1;
+                productive_slots += 1;
+                last_productive = last_result.clone();
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            RunResult::ResidentActionWait(_) => {
+                resident_action_waits += 1;
+                sched.park_for_io_public(10);
+            }
+            RunResult::Drained => {
+                drained_waits += 1;
+                sched.park_for_io_public(10);
+            }
+            RunResult::ProcessCapacityWait(_) => {
+                return DriveObservation {
+                    outcome: Outcome::DriveFailed(
+                        "autoload fixture unexpectedly exhausted process capacity".to_owned(),
+                    ),
+                    waiting_slots,
+                };
+            }
+            RunResult::NodeTerminated(_) => {
+                return DriveObservation {
+                    outcome: Outcome::DriveFailed(
+                        "autoload fixture unexpectedly terminated the node".to_owned(),
+                    ),
+                    waiting_slots,
+                };
+            }
+            RunResult::HaltRequested(_) => {
+                return DriveObservation {
+                    outcome: Outcome::DriveFailed(
+                        "autoload fixture unexpectedly requested a VM halt".to_owned(),
+                    ),
+                    waiting_slots,
+                };
+            }
+            _ => {
+                productive_slots += 1;
+                last_productive = last_result.clone();
+            }
         }
     }
-    panic!("entry process did not reach a terminal state in 200 slots (wedged?)");
+    DriveObservation {
+        outcome: Outcome::DriveFailed(format!(
+            "entry process exhausted the productive process-slot budget: \
+             drained={drained_waits}, last={last_result}"
+        )),
+        waiting_slots,
+    }
 }
 
 fn expect_int(outcome: Outcome, want: i64, what: &str) {
     match outcome {
-        Outcome::Exited(v) => match v.view() {
-            ReprView::Int(n) => assert_eq!(n, want, "{what}: expected {want}, got {n}"),
-            other => panic!("{what}: expected integer {want}, got {other:?}"),
-        },
-        Outcome::Raised => panic!("{what}: process RAISED instead of auto-loading + returning"),
+        Outcome::Exited(v) => {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            match v.view() {
+                ReprView::Int(n) => assert_eq!(n, want, "{what}: expected {want}, got {n}"),
+                other => panic!("{what}: expected integer {want}, got {other:?}"),
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            assert_eq!(
+                v.as_portable_small(),
+                Some(want),
+                "{what}: expected integer {want}, got {v:?}"
+            );
+        }
+        Outcome::Raised(error) => {
+            panic!("{what}: process raised instead of auto-loading + returning: {error}")
+        }
+        Outcome::DriveFailed(detail) => panic!("{what}: {detail}"),
+    }
+}
+
+fn expect_atom(outcome: Outcome, want: &str, what: &str) {
+    match outcome {
+        Outcome::Exited(value) => {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            match value.view() {
+                ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), want, "{what}"),
+                other => panic!("{what}: expected atom {want}, got {other:?}"),
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            assert_eq!(
+                value.as_portable_atom().map(|atom| atom.as_str()),
+                Some(want),
+                "{what}: expected atom {want}, got {value:?}"
+            );
+        }
+        Outcome::Raised(error) => panic!("{what}: process raised: {error}"),
+        Outcome::DriveFailed(detail) => panic!("{what}: {detail}"),
     }
 }
 
@@ -153,10 +571,41 @@ fn write_callee(erlc: &Path, dir: &Path) {
     );
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn write_external_comparator(erlc: &Path, dir: &Path) {
+    compile(
+        erlc,
+        dir,
+        "d1b_external_order",
+        "-module(d1b_external_order).\n-export([order/2]).\n\
+         order(A, B) ->\n\
+         \x20   d1b_autoload_probe:record(A, B),\n\
+         \x20   A =< B.\n",
+    );
+}
+
+fn activate_disk_module(
+    sched: &mut Scheduler,
+    dir: &Path,
+    name: &str,
+) -> std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule> {
+    let bytes = std::fs::read(dir.join(format!("{name}.beam"))).expect("read module beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse module");
+    let module: DreamModule = lower(&repr, &fixture_bif_table()).expect("lower module");
+    sched
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate exact module owner")
+}
+
 /// CallExt (non-tail): `run(X) -> d1b_callee:double(X) + 1.` -- the `+ 1` forces
 /// a non-tail call (a return frame is pushed). 21 -> 43.
 #[test]
 fn call_ext_resolves_unloaded_callee() {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    assert!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "the selected autoload and normal-exit path is exercised without Tokio"
+    );
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
         return;
@@ -176,11 +625,12 @@ fn call_ext_resolves_unloaded_callee() {
         !sched.code_server().is_loaded(&callee),
         "callee preloaded?!"
     );
-    expect_int(drive(&mut sched, &entry), 43, "CallExt");
+    let outcome = drive(&mut sched, &entry);
     assert!(
         sched.code_server().is_loaded(&callee),
         "callee must be loaded after the auto-load hook fired"
     );
+    expect_int(outcome, 43, "CallExt");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -254,12 +704,9 @@ fn apply_last_resolves_unloaded_callee() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// apply_fun (B1): a closure whose body cross-module-calls the unloaded callee,
-/// invoked through the `lists:foreach/2` HO BIF so it runs in the
-/// non-preemptible recursive dispatch loop inside `apply_fun_inner`. This is
-/// the path that, before the fix, lost the `ModuleNotLoaded` signal and
-/// surfaced a synthetic `apply_fun_interp_fault`. The fun stores its result in
-/// the process dictionary so we can read it back. 21 -> 42.
+/// A closure whose body cross-module-calls the unloaded callee. The scheduler
+/// must preserve the callback and its arguments while the callee is loaded,
+/// then resume the same callback. 21 -> 42.
 #[test]
 fn apply_fun_closure_body_resolves_unloaded_callee() {
     let Some(erlc) = erlc_path() else {
@@ -269,9 +716,8 @@ fn apply_fun_closure_body_resolves_unloaded_callee() {
     let dir = unique_tmpdir("applyfun");
     std::fs::create_dir_all(&dir).unwrap();
     write_callee(&erlc, &dir);
-    // lists:foreach(F, [X]) runs F(X) via apply_fun; F's body first-calls the
-    // unloaded d1b_callee. The result is stashed in the process dict and read
-    // back by run/1 after foreach returns.
+    // lists:map(F, [X]) runs F(X) via apply_fun; F's body first-calls the
+    // unloaded d1b_callee and returns the result to run/1.
     compile(
         &erlc,
         &dir,
@@ -288,10 +734,519 @@ fn apply_fun_closure_body_resolves_unloaded_callee() {
         !sched.code_server().is_loaded(&callee),
         "callee preloaded?!"
     );
-    expect_int(drive(&mut sched, &entry), 42, "apply_fun closure body (B1)");
+    expect_int(drive(&mut sched, &entry), 42, "apply_fun closure body");
     assert!(
         sched.code_server().is_loaded(&callee),
-        "callee must be loaded after the inline apply_fun auto-load (B1)"
+        "callee must be loaded after the apply_fun auto-load"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An external comparator supplied to `lists:sort/2` must park while its
+/// module is loaded, then resume the exact callback once. The fixture callback
+/// transcript makes callback replay, substitution, and argument
+/// reversal observable without pretending to emulate process-local dictionary
+/// state.
+#[test]
+#[cfg(feature = "term-heap-kernel-migration")]
+fn external_fun_comparator_autoload_parks_then_resumes_once() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("external-order");
+    std::fs::create_dir_all(&dir).unwrap();
+    EXTERNAL_COMPARATOR_TRANSCRIPT
+        .lock()
+        .expect("external comparator transcript lock")
+        .clear();
+    write_external_comparator(&erlc, &dir);
+    compile(
+        &erlc,
+        &dir,
+        "d1b_external_sort",
+        "-module(d1b_external_sort).\n-export([run/1]).\n\
+         run(_) ->\n\
+         \x20   case lists:sort(fun d1b_external_order:order/2, [2, 1]) of\n\
+         \x20       [1, 2] -> 73;\n\
+         \x20       Other -> erlang:error({bad_sorted_result, Other})\n\
+         \x20   end.\n",
+    );
+    let comparator = erly_symbols::Atom::from_utf8(b"d1b_external_order").unwrap();
+    let (mut sched, entry) = setup(&dir, "d1b_external_sort", 0);
+    assert!(
+        !sched.code_server().is_loaded(&comparator),
+        "external comparator must begin unloaded"
+    );
+
+    let observed = drive_observing_waits(&mut sched, &entry);
+    expect_int(
+        observed.outcome,
+        73,
+        "external comparator auto-load transcript",
+    );
+    assert!(
+        observed.waiting_slots > 0,
+        "external comparator auto-load must visibly park the caller"
+    );
+    assert!(
+        sched.code_server().is_loaded(&comparator),
+        "external comparator must be loaded before the callback resumes"
+    );
+    assert_eq!(
+        *EXTERNAL_COMPARATOR_TRANSCRIPT
+            .lock()
+            .expect("external comparator transcript lock"),
+        [(2, 1)],
+        "the exact callback must run once with its original argument order"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A missing external comparator owner attempts auto-load, then raises the
+/// catchable external-MFA `undef` terminal with the original callback
+/// arguments. The failed load must visibly park instead of spinning inline.
+#[test]
+#[cfg(feature = "term-heap-kernel-migration")]
+fn absent_external_comparator_raises_exact_mfa_undef_after_waiting() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("absent-external-order");
+    std::fs::create_dir_all(&dir).unwrap();
+    compile(
+        &erlc,
+        &dir,
+        "d1b_absent_external_sort",
+        "-module(d1b_absent_external_sort).\n-export([run/1]).\n\
+         run(_) ->\n\
+         \x20   try lists:sort(fun d1b_absent_order:order/2, [2, 1]) of\n\
+         \x20       Value -> erlang:error({unexpected_success, Value})\n\
+         \x20   catch\n\
+         \x20       error:undef:Stack ->\n\
+         \x20           case Stack of\n\
+         \x20               [{d1b_absent_order, order, [2, 1], _} | _] -> 79;\n\
+         \x20               _ -> erlang:error({unexpected_undef, Stack})\n\
+         \x20           end\n\
+         \x20   end.\n",
+    );
+    let comparator = erly_symbols::Atom::from_utf8(b"d1b_absent_order").unwrap();
+    let (mut sched, entry) = setup(&dir, "d1b_absent_external_sort", 0);
+
+    let observed = drive_observing_waits(&mut sched, &entry);
+    expect_int(observed.outcome, 79, "absent external comparator MFA undef");
+    assert!(
+        observed.waiting_slots > 0,
+        "the failed external comparator load must visibly park the caller"
+    );
+    assert!(
+        !sched.code_server().is_loaded(&comparator),
+        "an absent comparator must remain unloaded"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A loaded external-fun owner with a missing export raises the exact MFA
+/// `undef` without replacing the already-current executable generation.
+#[test]
+#[cfg(feature = "term-heap-kernel-migration")]
+fn loaded_external_comparator_missing_export_raises_undef_without_reloading() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("missing-external-export");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_external_comparator(&erlc, &dir);
+    compile(
+        &erlc,
+        &dir,
+        "d1b_missing_external_export",
+        "-module(d1b_missing_external_export).\n-export([run/1, invoke/1]).\n\
+         -compile({no_inline, [invoke/1]}).\n\
+         run(_) ->\n\
+         \x20   try invoke(fun d1b_external_order:missing/2) of\n\
+         \x20       Value -> erlang:error({unexpected_success, Value})\n\
+         \x20   catch\n\
+         \x20       error:undef:Stack ->\n\
+         \x20           case Stack of\n\
+         \x20               [{d1b_external_order, missing, [2, 1], _} | _] -> 83;\n\
+         \x20               _ -> erlang:error({unexpected_undef, Stack})\n\
+         \x20           end\n\
+         \x20   end.\n\
+         invoke(Fun) -> Fun(2, 1).\n",
+    );
+    let comparator = erly_symbols::Atom::from_utf8(b"d1b_external_order").unwrap();
+    let missing = erly_symbols::Atom::from_utf8(b"missing").unwrap();
+    let (mut sched, entry) = setup(&dir, "d1b_missing_external_export", 0);
+    let owner = activate_disk_module(&mut sched, &dir, "d1b_external_order");
+    let current_before = sched
+        .code_server()
+        .acquire_current_for_dispatch(&comparator)
+        .expect("missing-export case requires a loaded comparator owner");
+    assert!(
+        std::sync::Arc::ptr_eq(&owner, &current_before),
+        "the installed comparator is the exact current generation"
+    );
+    assert!(
+        current_before
+            .module()
+            .resolve_exported_function(&missing, 2)
+            .is_none(),
+        "the exact current generation must lack the requested export"
+    );
+
+    let (observed, dispatches) = capture_dispatches(|| drive_observing_waits(&mut sched, &entry));
+    expect_int(
+        observed.outcome,
+        83,
+        "loaded external comparator missing-export MFA undef",
+    );
+    let current_after = sched
+        .code_server()
+        .acquire_current_for_dispatch(&comparator)
+        .expect("the loaded comparator owner remains current after exact MFA undef");
+    assert!(
+        std::sync::Arc::ptr_eq(&current_before, &current_after),
+        "a missing export must not replace or reload the current owner"
+    );
+    assert!(
+        current_after
+            .module()
+            .resolve_exported_function(&missing, 2)
+            .is_none(),
+        "the exact current owner must still lack the requested export"
+    );
+    let target_dispatches = dispatches.iter().filter(|dispatch| {
+        dispatch.module.as_deref() == Some("d1b_external_order")
+            && dispatch.function.as_deref() == Some("missing")
+            && dispatch.arity == Some(2)
+    });
+    let (undef, autoload) = target_dispatches.fold((0, 0), |(undef, autoload), dispatch| {
+        assert!(
+            dispatch
+                .site
+                .as_deref()
+                .is_some_and(|site| site.starts_with("CallFun")),
+            "the target outcome must come from selected CallFun dispatch: {dispatch:?}"
+        );
+        match dispatch.outcome.as_deref() {
+            Some("undef") => (undef + 1, autoload),
+            Some("autoload") => (undef, autoload + 1),
+            _ => (undef, autoload),
+        }
+    });
+    assert_eq!(undef, 1, "the loaded missing export emits one exact undef");
+    assert_eq!(
+        autoload, 0,
+        "the loaded missing export must not signal another auto-load"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A process configured with a custom error handler preserves the tail
+/// position of an external fun miss. The default fixture configures it through
+/// `process_flag(error_handler, Module)`. Selected evidence instead uses the
+/// pre-existing membership-preserving `ProcessFlags` test projection to set
+/// `error_handler`; it does not claim that the selected `process_flag/2` BIF
+/// executed. The handler frame is visible, while the `tail/1` helper is absent
+/// and the outer catcher remains.
+#[test]
+fn external_fun_tail_miss_preserves_custom_error_handler_tail_position() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("tail-custom-error-handler");
+    std::fs::create_dir_all(&dir).unwrap();
+    compile(
+        &erlc,
+        &dir,
+        "d1b_tail_custom_handler",
+        "-module(d1b_tail_custom_handler).\n-export([undefined_function/3]).\n\
+         undefined_function(Module, Function, Arguments) ->\n\
+         \x20   Marker = {custom_handler, Module, Function, Arguments},\n\
+         \x20   case Marker of {never, _, _, _} -> ok end.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_tail_absent",
+        "-module(d1b_tail_absent).\n-export([other/0]).\nother() -> ok.\n",
+    );
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let caller_source = "-module(d1b_tail_custom_caller).\n-export([run/1, tail/1]).\n\
+         -compile({no_inline, [tail/1]}).\n\
+         run(_) ->\n\
+         \x20   process_flag(error_handler, d1b_tail_custom_handler),\n\
+         \x20   catch_tail(fun d1b_tail_absent:missing/1).\n\
+         catch_tail(Fun) ->\n\
+         \x20   try tail(Fun) of\n\
+         \x20       Value -> erlang:error({unexpected_success, Value})\n\
+         \x20   catch\n\
+         \x20       error:{case_clause,{custom_handler, d1b_tail_absent, missing, [41]}}:Stack ->\n\
+         \x20           case {top_is_handler(Stack), has_frame(tail, Stack),\n\
+         \x20                 has_frame(catch_tail, Stack)} of\n\
+         \x20               {true, false, true} -> 97;\n\
+         \x20               Shape -> erlang:error({bad_custom_tail_stack, Shape, Stack})\n\
+         \x20           end\n\
+         \x20   end.\n\
+         tail(Fun) -> Fun(41).\n\
+         top_is_handler([{d1b_tail_custom_handler, undefined_function, _, _} | _]) -> true;\n\
+         top_is_handler(_) -> false.\n\
+         has_frame(_, []) -> false;\n\
+         has_frame(Name, [{?MODULE, Name, _, _} | _]) -> true;\n\
+         has_frame(Name, [_ | Rest]) -> has_frame(Name, Rest).\n";
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let caller_source = "-module(d1b_tail_custom_caller).\n-export([run/1, tail/1]).\n\
+         -compile({no_inline, [tail/1]}).\n\
+         run(_) -> catch_tail(fun d1b_tail_absent:missing/1).\n\
+         catch_tail(Fun) ->\n\
+         \x20   try tail(Fun) of\n\
+         \x20       Value -> erlang:error({unexpected_success, Value})\n\
+         \x20   catch\n\
+         \x20       error:{case_clause,{custom_handler, d1b_tail_absent, missing, [41]}}:Stack ->\n\
+         \x20           case {top_is_handler(Stack), has_frame(tail, Stack),\n\
+         \x20                 has_frame(catch_tail, Stack)} of\n\
+         \x20               {true, false, true} -> 97;\n\
+         \x20               Shape -> erlang:error({bad_custom_tail_stack, Shape, Stack})\n\
+         \x20           end\n\
+         \x20   end.\n\
+         tail(Fun) -> Fun(41).\n\
+         top_is_handler([{d1b_tail_custom_handler, undefined_function, _, _} | _]) -> true;\n\
+         top_is_handler(_) -> false.\n\
+         has_frame(_, []) -> false;\n\
+         has_frame(Name, [{?MODULE, Name, _, _} | _]) -> true;\n\
+         has_frame(Name, [_ | Rest]) -> has_frame(Name, Rest).\n";
+    compile(&erlc, &dir, "d1b_tail_custom_caller", caller_source);
+
+    let (mut sched, entry) = setup(&dir, "d1b_tail_custom_caller", 0);
+    let _handler = activate_disk_module(&mut sched, &dir, "d1b_tail_custom_handler");
+    let _target = activate_disk_module(&mut sched, &dir, "d1b_tail_absent");
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        let handler = sched
+            .atom_table()
+            .intern("d1b_tail_custom_handler")
+            .expect("intern custom error handler");
+        assert!(
+            sched
+                .test_with_resident_mut_preserving_membership(&entry, |process| {
+                    process.flags.error_handler = Some(handler);
+                })
+                .is_some(),
+            "the selected fixture entry remains resident"
+        );
+    }
+    expect_int(
+        drive(&mut sched, &entry),
+        97,
+        "custom external-fun error handler tail position",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A loaded target's `$handle_undefined_function/2` hook has the same tail
+/// continuation contract as a custom process error handler.
+#[test]
+fn external_fun_tail_miss_preserves_module_handler_tail_position() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("tail-module-error-handler");
+    std::fs::create_dir_all(&dir).unwrap();
+    compile(
+        &erlc,
+        &dir,
+        "d1b_tail_module_handler",
+        "-module(d1b_tail_module_handler).\n\
+         -export(['$handle_undefined_function'/2]).\n\
+         '$handle_undefined_function'(Function, Arguments) ->\n\
+         \x20   Marker = {module_handler, ?MODULE, Function, Arguments},\n\
+         \x20   case Marker of {never, _, _, _} -> ok end.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_tail_module_caller",
+        "-module(d1b_tail_module_caller).\n-export([run/1, tail/1]).\n\
+         -compile({no_inline, [tail/1]}).\n\
+         run(_) -> catch_tail(fun d1b_tail_module_handler:missing/1).\n\
+         catch_tail(Fun) ->\n\
+         \x20   try tail(Fun) of\n\
+         \x20       Value -> erlang:error({unexpected_success, Value})\n\
+         \x20   catch\n\
+         \x20       error:{case_clause,{module_handler, d1b_tail_module_handler, missing, [43]}}:Stack ->\n\
+         \x20           case {top_is_handler(Stack), has_frame(tail, Stack),\n\
+         \x20                 has_frame(catch_tail, Stack)} of\n\
+         \x20               {true, false, true} -> 101;\n\
+         \x20               Shape -> erlang:error({bad_module_tail_stack, Shape, Stack})\n\
+         \x20           end\n\
+         \x20   end.\n\
+         tail(Fun) -> Fun(43).\n\
+         top_is_handler([{d1b_tail_module_handler, '$handle_undefined_function', _, _} | _]) -> true;\n\
+         top_is_handler(_) -> false.\n\
+         has_frame(_, []) -> false;\n\
+         has_frame(Name, [{?MODULE, Name, _, _} | _]) -> true;\n\
+         has_frame(Name, [_ | Rest]) -> has_frame(Name, Rest).\n",
+    );
+
+    let (mut sched, entry) = setup(&dir, "d1b_tail_module_caller", 0);
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let handler = activate_disk_module(&mut sched, &dir, "d1b_tail_module_handler");
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let _ = activate_disk_module(&mut sched, &dir, "d1b_tail_module_handler");
+    #[cfg(feature = "term-heap-kernel-migration")]
+    assert!(
+        handler.module().instructions.iter().any(|instruction| {
+            matches!(
+                instruction,
+                dreamvm_ir::Instruction::TestHeap { live: 2, .. }
+            )
+        }),
+        "the real handler must preseed the narrow live hint that exception unwind retires"
+    );
+    expect_int(
+        drive(&mut sched, &entry),
+        101,
+        "target-module external-fun handler tail position",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A retained local fun whose defining generation has been deleted and
+/// purged must attempt auto-load, then raise `undef` over OTP's exact
+/// `{Fun, Args, []}` frame when no replacement exists. The failing invocation
+/// is a real fused tail CallFun, so its `tail/1` helper must be absent while
+/// the outer catcher remains in the stacktrace.
+#[test]
+fn purged_local_tail_fun_uses_lambda_undef_frame_after_waiting() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("purged-local-tail");
+    std::fs::create_dir_all(&dir).unwrap();
+    compile(
+        &erlc,
+        &dir,
+        "d1b_tail_local_source",
+        "-module(d1b_tail_local_source).\n-export([make/0]).\n\
+         make() -> fun local/2.\n\
+         local(_, _) -> unexpected.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_tail_local_caller",
+        "-module(d1b_tail_local_caller).\n-export([run/1, tail/1]).\n\
+         -compile({no_inline, [tail/1]}).\n\
+         run(F) -> catch_tail(F).\n\
+         catch_tail(F) ->\n\
+         \x20   try tail(F) of\n\
+         \x20       Value -> erlang:error({unexpected_success, Value})\n\
+         \x20   catch\n\
+         \x20       error:undef:Stack ->\n\
+         \x20           case Stack of\n\
+         \x20               [{TopFun, [11, 13], []} | Rest] when TopFun =:= F ->\n\
+         \x20                   case {has_frame(tail, Rest),\n\
+         \x20                         has_frame(catch_tail, Rest)} of\n\
+         \x20                       {false, true} -> 89;\n\
+         \x20                       Other -> erlang:error({bad_tail_stack, Other, Stack})\n\
+         \x20                   end;\n\
+         \x20               _ -> erlang:error({bad_lambda_undef, Stack})\n\
+         \x20           end\n\
+         \x20   end.\n\
+         tail(F) -> F(11, 13).\n\
+         has_frame(_, []) -> false;\n\
+         has_frame(Name, [{?MODULE, Name, _, _} | _]) -> true;\n\
+         has_frame(Name, [_ | Rest]) -> has_frame(Name, Rest).\n",
+    );
+
+    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    sched.code_path_mut().add_pathz(dir.to_path_buf());
+    let source_owner = activate_disk_module(&mut sched, &dir, "d1b_tail_local_source");
+    let make = sched.atom_table().intern("make").expect("intern make");
+    let maker = sched.spawn_activated_module(
+        source_owner,
+        EntryPoint {
+            function: make,
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+    let local_fun = match drive(&mut sched, &maker) {
+        Outcome::Exited(value) => value,
+        Outcome::Raised(error) => panic!("local-fun producer raised: {error}"),
+        Outcome::DriveFailed(detail) => panic!("local-fun producer did not finish: {detail}"),
+    };
+
+    let source = erly_symbols::Atom::from_utf8(b"d1b_tail_local_source").unwrap();
+    {
+        let mut code_server = sched.code_server();
+        assert!(matches!(
+            code_server.delete_current(&source),
+            dreamvm_code_server::DeleteResult::Deleted
+        ));
+        let token = match code_server.prepare_old_callable_purge(&source) {
+            dreamvm_code_server::PrepareCallablePurge::Prepared(token) => token,
+            other => panic!("prepare exact local-fun purge: {other:?}"),
+        };
+        code_server
+            .complete_old_callable_purge(token)
+            .expect("complete exact local-fun purge");
+    }
+    let source_index = sched
+        .atom_table()
+        .intern("d1b_tail_local_source")
+        .expect("intern local-fun source module");
+    sched.unregister_module(&source_index);
+    std::fs::remove_file(dir.join("d1b_tail_local_source.beam"))
+        .expect("remove the only auto-load source after activation");
+    assert!(
+        !sched.code_server().is_loaded(&source),
+        "the local fun must have no current generation before invocation"
+    );
+
+    let caller_bytes =
+        std::fs::read(dir.join("d1b_tail_local_caller.beam")).expect("read tail caller");
+    let caller_repr = dreamvm_loader::parse_beam(&caller_bytes).expect("parse tail caller");
+    let caller_module: DreamModule =
+        lower(&caller_repr, &fixture_bif_table()).expect("lower tail caller");
+    assert!(
+        caller_module
+            .instructions
+            .iter()
+            .any(|instruction| matches!(
+                instruction,
+                dreamvm_ir::Instruction::CallFunLast { .. }
+                    | dreamvm_ir::Instruction::CallFun2Last { .. }
+            )),
+        "the real fixture must retain one fused tail CallFun"
+    );
+    let caller_owner = sched
+        .activate_portable_module(std::sync::Arc::new(caller_module))
+        .expect("activate exact tail caller owner");
+    let run = sched.atom_table().intern("run").expect("intern run");
+    let entry = sched.spawn_activated_module(
+        caller_owner,
+        EntryPoint {
+            function: run,
+            args: vec![local_fun],
+        },
+        SpawnOpts::default(),
+    );
+    let observed = drive_observing_waits(&mut sched, &entry);
+    expect_int(observed.outcome, 89, "purged local tail-fun undef frame");
+    assert!(
+        observed.waiting_slots > 0,
+        "the absent local-fun module must visibly park for one failed auto-load"
+    );
+    assert!(
+        !sched.code_server().is_loaded(&source),
+        "a missing local-fun module must remain absent after failed auto-load"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -321,17 +1276,11 @@ fn present_module_missing_export_raises_catchable_undef() {
          \x20   catch error:undef -> caught end.\n",
     );
     let (mut sched, entry) = setup(&dir, "d1b_noexport", 7);
-    match drive(&mut sched, &entry) {
-        Outcome::Exited(v) => match v.view() {
-            ReprView::Atom(a) => assert_eq!(
-                a.atom().as_str(),
-                "caught",
-                "missing export must raise a CATCHABLE undef"
-            ),
-            other => panic!("expected atom `caught`, got {other:?}"),
-        },
-        Outcome::Raised => panic!("process exited abnormally; undef should be catchable"),
-    }
+    expect_atom(
+        drive(&mut sched, &entry),
+        "caught",
+        "missing export must raise a catchable undef",
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -356,18 +1305,16 @@ fn unresolvable_callee_raises_catchable_undef() {
          \x20   catch error:undef -> caught end.\n",
     );
     let (mut sched, entry) = setup(&dir, "d1b_ghost_caller", 7);
-    match drive(&mut sched, &entry) {
-        Outcome::Exited(v) => match v.view() {
-            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "caught"),
-            other => panic!("expected atom `caught`, got {other:?}"),
-        },
-        Outcome::Raised => panic!("undef should be catchable, not an abnormal exit"),
-    }
+    expect_atom(
+        drive(&mut sched, &entry),
+        "caught",
+        "unresolvable callee undef must remain catchable",
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Iter 36 regression: a closure body whose final action is a tail call to a
-/// **process BIF** (one resolved via `process_bif_table`, e.g.
+/// A closure body whose final action is a tail call to a **process BIF** (one
+/// resolved via `process_bif_table`, e.g.
 /// `erlang:self/0`, `erlang:spawn_link/1`, `erlang:put/2`) used to pop the
 /// `APPLY_FUN_RETURN_SENTINEL` and load `usize::MAX` as the next IP, surfacing
 /// as a synthetic `apply_fun_interp_fault:InstructionPointerOutOfRange { ip:
@@ -376,8 +1323,8 @@ fn unresolvable_callee_raises_catchable_undef() {
 /// `bif_table` tail arm did). The fix routes them through `tail_return!()`
 /// which honours the sentinel.
 ///
-/// This was the iter-36 wedge surface in the Phase 3 probe: code_server's
-/// `init/3` did `foreach(fun (M) -> ets:insert(...) end, erlang:pre_loaded())`.
+/// The original wedge surfaced when code_server's `init/3` did
+/// `foreach(fun (M) -> ets:insert(...) end, erlang:pre_loaded())`.
 /// `erlang:pre_loaded()` is a regular BIF and traced fine; on the very next
 /// foreach iteration the closure body's tail action -- an `ets:insert/2` BIF
 /// (resolved through the ETS BIF table) -- popped the sentinel and crashed.
@@ -408,18 +1355,10 @@ fn closure_tail_process_bif_does_not_load_sentinel_as_ip() {
          \x20   done.\n",
     );
     let (mut sched, entry) = setup(&dir, "iter36_sentinel", 0);
-    match drive(&mut sched, &entry) {
-        Outcome::Exited(v) => match v.view() {
-            ReprView::Atom(a) => assert_eq!(
-                a.atom().as_str(),
-                "done",
-                "closure-tail process-BIF must not load APPLY_FUN_RETURN_SENTINEL as IP"
-            ),
-            other => panic!("expected atom `done`, got {other:?}"),
-        },
-        Outcome::Raised => {
-            panic!("process raised -- the sentinel-pop bug would crash via apply_fun_interp_fault")
-        }
-    }
+    expect_atom(
+        drive(&mut sched, &entry),
+        "done",
+        "closure-tail process-BIF must not load APPLY_FUN_RETURN_SENTINEL as IP",
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

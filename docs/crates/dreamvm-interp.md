@@ -479,6 +479,28 @@ CodeServer mutation clears the physical slot.
 When neither current nor old owns a local fun identity, the result follows
 OTP's `beam_unloaded_fun` split. A loaded current module yields `badfun`; no
 current module tries autoload and then reaches `undefined_lambda/3` and `undef`.
+The `undef` stack starts with the exact `{Fun, Args, []}` frame built by OTP's
+undefined-lambda terminal. Tail `call_fun_last` and `call_fun2_last` forms omit
+their discarded raise-site frame while retaining that prebuilt frame and the
+outer continuation. DREAM does not yet route this local-fun terminal through a
+custom `undefined_lambda/3` error-handler implementation.
+
+An external fun admits the code server's current generation before deciding
+whether autoload is possible. A loaded owner with no matching export therefore
+settles through the process's configured `undefined_function/3`, the target
+module's `'$handle_undefined_function'/2`, or the exact MFA `undef` terminal
+without requesting another load. Tail calls enter either handler without
+pushing a return frame and deallocate their Y frame only after the handler
+reroute is fully prepared. The default composition can configure the process
+handler through `process_flag(error_handler, Module)`. The selected reroute is
+implemented once that field is set, but its lexical `process_flag/2` body and
+fixed-arity dispatch are still deferred. Selected integration evidence uses
+the pre-existing membership-preserving `ProcessFlags` test projection to set
+`error_handler`; it does not claim that `process_flag/2` executed. These rules
+follow OTP's `call_fun` and `call_error_handler` paths in
+`erts/emulator/beam/beam_common.c` and the handler order in
+`lib/kernel/src/error_handler.erl`.
+
 A dormant fun term owns no lease. A wire-decoded local fun is normalized
 against the receiver's current logical fun table before admission.
 

@@ -715,6 +715,12 @@ impl PreparedPortClose<'_> {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedPortOwnerClose<'_> {
+    /// Whether this owner-close transaction contains no OS or RAM-file ports.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.os_ports.is_empty() && self.ram_ports.is_empty()
+    }
+
     fn retain_first_incident(
         first: &mut Option<Box<dyn std::any::Any + Send>>,
         result: std::thread::Result<()>,

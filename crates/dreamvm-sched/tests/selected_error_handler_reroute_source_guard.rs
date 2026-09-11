@@ -24,6 +24,19 @@ fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'sourc
     panic!("declaration body must close: {declaration}")
 }
 
+fn declaration_bodies<'source>(source: &'source str, declaration: &str) -> Vec<&'source str> {
+    let mut bodies = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(relative) = source[search_from..].find(declaration) {
+        let start = search_from + relative;
+        let body = declaration_body(&source[start..], declaration);
+        let end = start + body.len();
+        bodies.push(&source[start..end]);
+        search_from = end;
+    }
+    bodies
+}
+
 fn cfg_block<'source>(source: &'source str, cfg: &str) -> &'source str {
     let start = source
         .find(cfg)
@@ -206,6 +219,9 @@ fn selected_error_handler_reroutes_snapshot_before_mutation() {
         assert!(reserve < atom);
         assert!(atom < publish);
         assert!(publish < module_switch);
+        assert!(selected.contains("if is_tail"));
+        assert!(selected.contains("self.enter_tail_module("));
+        assert!(selected.contains("self.process.call_stack.push(ReturnFrame"));
     }
 
     let custom_default = cfg_block(
@@ -215,6 +231,9 @@ fn selected_error_handler_reroutes_snapshot_before_mutation() {
     assert!(custom_default.contains("self.args_list_for_undef(arity)"));
     assert!(custom_default.contains("Term::atom_indexed(target_module.clone())"));
     assert!(custom_default.contains("self.process.x_regs[2] = args_list"));
+    assert!(custom_default.contains("if is_tail"));
+    assert!(custom_default.contains("self.enter_tail_module("));
+    assert!(custom_default.contains("self.process.call_stack.push(ReturnFrame"));
 
     let module_default = cfg_block(
         module,
@@ -223,6 +242,9 @@ fn selected_error_handler_reroutes_snapshot_before_mutation() {
     assert!(module_default.contains("self.args_list_for_undef(arity)"));
     assert!(module_default.contains("Term::atom_indexed(target_function.clone())"));
     assert!(module_default.contains("self.process.x_regs[1] = args_list"));
+    assert!(module_default.contains("if is_tail"));
+    assert!(module_default.contains("self.enter_tail_module("));
+    assert!(module_default.contains("self.process.call_stack.push(ReturnFrame"));
 }
 
 #[test]
@@ -247,12 +269,17 @@ fn every_live_undefined_call_producer_propagates_the_holder_request() {
     assert!(call_ext_only.contains("dest_arity,"));
     assert!(call_ext_only.contains("true,"));
 
-    let call_fun = declaration_body(interp, "fn dispatch_call_fun_term(");
-    assert!(call_fun.contains("try_dispatch_error_handler("));
-    assert!(call_fun.contains("try_dispatch_module_undefined_handler("));
-    assert!(call_fun.contains("arity,"));
-    assert!(call_fun.contains("false,"));
-    assert!(call_fun.contains("dealloc.is_some(),"));
+    let selected_call_fun = declaration_body(interp, "fn dispatch_selected_call_fun(");
+    assert!(selected_call_fun.contains("try_dispatch_error_handler("));
+    assert!(selected_call_fun.contains("try_dispatch_module_undefined_handler("));
+    assert!(selected_call_fun.contains("arity,"));
+    assert!(selected_call_fun.contains("site.is_tail(),"));
+
+    let default_call_fun = declaration_body(interp, "fn dispatch_call_fun_term(");
+    assert!(default_call_fun.contains("try_dispatch_error_handler("));
+    assert!(default_call_fun.contains("try_dispatch_module_undefined_handler("));
+    assert!(default_call_fun.contains("arity,"));
+    assert!(default_call_fun.contains("dealloc.is_some(),"));
 
     let replay = declaration_body(interp, "fn replay_selected_error_handler_reroute_args(");
     for required in [
@@ -280,23 +307,17 @@ fn every_live_undefined_call_producer_propagates_the_holder_request() {
 #[test]
 fn selected_external_fun_export_misses_use_the_resident_exception_terminal() {
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
-    let call_fun = declaration_body(interp, "fn dispatch_call_fun_term(");
-    let selected = selected_undef_branches(call_fun);
-    assert_eq!(
-        selected.len(),
-        1,
-        "the external-fun miss has one selected exception terminal"
-    );
+    let selected = declaration_body(interp, "fn dispatch_selected_call_fun(");
     for required in [
         "request_synthetic_undef_materialization(",
-        "closure.module.atom().clone()",
-        "closure.function.atom().clone()",
+        "metadata.module.atom().clone()",
+        "metadata.function.atom().clone()",
         "arity_usize",
-        "dealloc.is_some()",
+        "site.is_tail()",
         "InterpError::ResidentExceptionMaterializationFailed",
     ] {
         assert!(
-            selected[0].contains(required),
+            selected.contains(required),
             "selected external-fun miss lost {required}"
         );
     }
@@ -307,41 +328,47 @@ fn selected_external_fun_export_misses_use_the_resident_exception_terminal() {
         "InterpError::Exception",
     ] {
         assert!(
-            !selected[0].contains(old_authority),
+            !selected.contains(old_authority),
             "selected external-fun miss retains {old_authority}"
         );
     }
-
-    let selected_reroute_start = call_fun
-        .find("#[cfg(feature = \"term-heap-kernel-migration\")]\n                        let dispatched_to_handler")
-        .expect("selected external-fun reroute");
-    let selected_reroute_end = call_fun[selected_reroute_start..]
-        .find("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
-        .map(|offset| selected_reroute_start + offset)
-        .expect("cfg-default external-fun reroute follows selected reroute");
-    let selected_reroute = &call_fun[selected_reroute_start..selected_reroute_end];
     for required in [
+        "let module_present = target_owner.is_some();",
+        "let already_failed = self.process.autoload_already_failed(&metadata.module);",
+        "if !module_present && self.proc_ctx.is_some() && !already_failed",
         "try_dispatch_error_handler(",
         "try_dispatch_module_undefined_handler(",
-        "dealloc.is_some()",
+        "site.is_tail()",
     ] {
         assert!(
-            selected_reroute.contains(required),
+            selected.contains(required),
             "selected external-fun reroute lost {required}"
         );
     }
-    assert!(call_fun.contains("if dispatched_to_handler"));
-    assert!(call_fun.contains("if let Some(d) = dealloc"));
-    assert!(call_fun.contains("shrink_stack_words((d as usize).saturating_add(1))"));
+    let reroute = selected
+        .find("if self.try_dispatch_error_handler(")
+        .expect("selected external-fun reroute");
+    let deallocate = selected[reroute..]
+        .find("if let Some(words) = dealloc")
+        .map(|offset| reroute + offset)
+        .expect("tail deallocation follows successful selected reroute");
+    assert!(reroute < deallocate);
 
-    let default = cfg_block(
-        &call_fun[selected_reroute_end..],
-        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]",
-    );
-    assert!(default.contains("if dealloc.is_none()"));
-    assert!(default.contains("false"));
+    let default = declaration_body(interp, "fn dispatch_call_fun_term(");
+    assert!(default.contains("try_dispatch_error_handler("));
+    assert!(default.contains("try_dispatch_module_undefined_handler("));
+    assert!(default.contains("dealloc.is_some(),"));
+    assert!(!default.contains("if dealloc.is_none()"));
+    let default_reroute = default
+        .find("let dispatched_to_handler = self.try_dispatch_error_handler(")
+        .expect("default external-fun reroute");
+    let default_deallocate = default[default_reroute..]
+        .find("if let Some(d) = dealloc")
+        .map(|offset| default_reroute + offset)
+        .expect("tail deallocation follows successful default reroute");
+    assert!(default_reroute < default_deallocate);
     assert_eq!(
-        call_fun
+        default
             .matches("Exception::undef_with_mfa_no_interner(")
             .count(),
         1,
@@ -639,11 +666,40 @@ fn selected_autoload_undef_uses_the_resident_exception_terminal() {
     assert!(default.contains("self.args_list_for_undef(arity)"));
     assert!(default.contains("InterpError::Exception(exc)"));
 
+    // The selected ApplyMFA path and the two selected CallFun paths are the
+    // three root-free producers added beside the twelve default/shared
+    // producers. Name every owning function so adding a call requires a
+    // semantic classification instead of changing one aggregate number.
+    let producers = [
+        ("fn dispatch_synthetic_user_mfa(", 1),
+        ("fn dispatch_selected_apply_mfa(", 1),
+        ("fn try_intercept_apply3(", 1),
+        ("fn try_intercept_apply2(", 1),
+        ("fn dispatch_resolved_mfa_after_preflight(", 1),
+        ("fn op_call_ext_user_module_fallback<const JIT: bool>(", 2),
+        ("fn op_call_ext_only_user_module_fallback(", 2),
+        ("fn dispatch_selected_call_fun(", 2),
+        ("fn dispatch_call_fun_term(", 2),
+        ("fn op_apply(", 1),
+        ("fn op_apply_last(", 1),
+    ];
+    let mut classified = 0usize;
+    for (declaration, expected) in producers {
+        let producer_calls = declaration_bodies(interp, declaration)
+            .into_iter()
+            .map(|producer| producer.matches(".signal_autoload(").count())
+            .sum::<usize>();
+        assert_eq!(
+            producer_calls, expected,
+            "autoload producer inventory changed for {declaration}",
+        );
+        classified += expected;
+    }
     let calls = call_arguments(interp, ".signal_autoload(");
     assert_eq!(
         calls.len(),
-        12,
-        "every live autoload producer is inventoried"
+        classified,
+        "every live autoload producer belongs to one classified function",
     );
     for arguments in calls {
         assert_eq!(
@@ -686,6 +742,20 @@ fn real_beam_and_pinned_otp_pin_both_error_handler_consumers() {
         include_bytes!("../../dreamvm-cli/tests/fixtures/custom_error_handler/custom_eh.beam")
             .starts_with(b"FOR1")
     );
+
+    let autoload = include_str!("autoload_code_path.rs");
+    for required in [
+        "external_fun_tail_miss_preserves_custom_error_handler_tail_position",
+        "external_fun_tail_miss_preserves_module_handler_tail_position",
+        "{true, false, true}",
+        "d1b_tail_custom_handler",
+        "'$handle_undefined_function'",
+    ] {
+        assert!(
+            autoload.contains(required),
+            "tail-handler execution oracle lost {required}"
+        );
+    }
 
     let external = include_str!("../../dreamvm-cli/tests/dream_external_fun_undef_diff.rs");
     for required in [
