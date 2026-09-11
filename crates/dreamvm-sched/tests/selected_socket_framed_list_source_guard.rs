@@ -73,7 +73,8 @@ fn list_builder_is_bounded_and_retains_one_partial_root() {
         );
     }
 
-    let prepare = item(socket, "    fn prepare_slice(");
+    let builder_impl = item(socket, "impl SelectedDeferredSocketListBuilder {");
+    let prepare = item(builder_impl, "    fn prepare_slice(");
     for required in [
         "self.next_byte.min(SOCKET_CHARLIST_CELLS_PER_SLICE)",
         "PreparedTermBuildPlan::build(1",
@@ -98,10 +99,18 @@ fn selected_list_ingress_reuses_exact_fifo_restore_and_atomic_terminal() {
     assert!(install.contains("install_selected_socket_deferred_builder"));
 
     let drain = include_str!("../src/run_loop/drain.rs");
-    let ingress = item(
-        drain,
-        "if matches!(\n                &delivery.message,\n                socket_delivery::SocketMessage::FramedList(_)\n            ) {",
-    );
+    let drain = item(drain, "pub(crate) fn deliver_async_io_messages(&mut self)");
+    let list_at = drain
+        .find("socket_delivery::SocketMessage::FramedList(_)")
+        .expect("the selected list route remains explicit");
+    let start = drain[..list_at]
+        .rfind("if matches!(")
+        .expect("the selected list route has one lexical arm");
+    let end = drain[list_at..]
+        .find("// `{packet,http}` list-mode fields")
+        .map(|offset| list_at + offset)
+        .expect("the HTTP route follows the framed-list arm");
+    let ingress = &drain[start..end];
     for required in [
         "SelectedDeferredSocketListBuilder::try_from_delivery",
         "install_selected_socket_list_delivery",
@@ -113,6 +122,29 @@ fn selected_list_ingress_reuses_exact_fifo_restore_and_atomic_terminal() {
     ] {
         assert!(ingress.contains(required), "missing ingress law {required}");
     }
+    let build = ingress
+        .find("SelectedDeferredSocketListBuilder::try_from_delivery")
+        .expect("the claimed framed-list delivery prepares its builder");
+    let install = ingress
+        .find("install_selected_socket_list_delivery")
+        .expect("the prepared builder enters destination admission");
+    let retry = ingress
+        .find("SelectedSocketDataAdmission::Retry")
+        .expect("destination pressure selects retry");
+    let restore = ingress[retry..]
+        .find("restore_front(delivery)")
+        .map(|offset| retry + offset)
+        .expect("retry restores the exact FIFO head");
+    let suffix = ingress[restore..]
+        .find("pending_selected_socket_deliveries = Some(socket_deliveries)")
+        .map(|offset| restore + offset)
+        .expect("retry retains the untouched iterator suffix");
+    let stop = ingress[suffix..]
+        .find("break;")
+        .map(|offset| suffix + offset)
+        .expect("retry stops before observing the suffix");
+    assert!(build < install && install < retry);
+    assert!(retry < restore && restore < suffix && suffix < stop);
     assert!(!ingress.contains("message_term"));
     assert!(!ingress.contains("deliver_to_mailbox"));
 

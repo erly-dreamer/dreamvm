@@ -285,12 +285,15 @@ fn selected_eval_child_import_uses_fresh_zero_root_authority() {
     }
 
     let run_loop = read(root.join("crates/dreamvm-sched/src/run_loop/mod.rs"));
-    let spawn = rust_item(&run_loop, "fn spawn_selected_fiber_eval_runner(");
+    let spawn = rust_item(
+        &run_loop,
+        "fn spawn_selected_fiber_eval_runner_after_join<P>(",
+    );
     for required in [
         "with_selected_fiber_eval_term_scope",
         "with_selected_fiber_eval_argument_slots",
         "prepare_guarded_owned_term_import_batch_install",
-        "reserved.publish(&mut self.kernel)",
+        "reserved.publish_after_join(&mut self.kernel",
     ] {
         assert!(
             spawn.contains(required),
@@ -299,7 +302,9 @@ fn selected_eval_child_import_uses_fresh_zero_root_authority() {
     }
     assert!(
         spawn.find("install_import_batch()").unwrap()
-            < spawn.find("reserved.publish(&mut self.kernel)").unwrap()
+            < spawn
+                .find("reserved.publish_after_join(&mut self.kernel")
+                .unwrap()
     );
     let scope = spawn
         .find("let import = process.with_selected_fiber_eval_term_scope")

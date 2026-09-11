@@ -270,6 +270,45 @@ fn rust_source_token_census(root: &Path, token: &str) -> BTreeMap<String, usize>
     census
 }
 
+fn production_rust_source_token_census(root: &Path, token: &str) -> BTreeMap<String, usize> {
+    fn visit(root: &Path, path: &Path, token: &str, census: &mut BTreeMap<String, usize>) {
+        if path.is_dir() {
+            for entry in fs::read_dir(path).expect("Rust source directory") {
+                visit(
+                    root,
+                    &entry.expect("Rust source entry").path(),
+                    token,
+                    census,
+                );
+            }
+            return;
+        }
+        if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
+            return;
+        }
+        let source = fs::read_to_string(path).expect("Rust source");
+        let count = source.matches(token).count();
+        if count != 0 {
+            census.insert(
+                path.strip_prefix(root)
+                    .expect("source beneath workspace")
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+                count,
+            );
+        }
+    }
+
+    let mut census = BTreeMap::new();
+    for entry in fs::read_dir(root.join("crates")).expect("workspace crates directory") {
+        let source_root = entry.expect("workspace crate entry").path().join("src");
+        if source_root.is_dir() {
+            visit(root, &source_root, token, &mut census);
+        }
+    }
+    census
+}
+
 fn rust_lexical_code(source: &str) -> String {
     fn char_literal_end(source: &str, quote: usize) -> Option<usize> {
         let bytes = source.as_bytes();
@@ -877,7 +916,8 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         .and_then(Path::parent)
         .expect("dreamvm workspace");
 
-    let raw = rust_source_token_census(workspace, concat!("install_fragment_root_", "batch("));
+    let raw =
+        production_rust_source_token_census(workspace, concat!("install_fragment_root_", "batch("));
     assert_eq!(
         raw,
         BTreeMap::from([
@@ -888,6 +928,21 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
             ),
         ]),
         "only ProcessHeap may call the raw RegionSet Fragment installer in production"
+    );
+
+    assert_eq!(
+        production_rust_source_token_census(workspace, concat!("install_prepared_term_", "build("),),
+        BTreeMap::from([
+            ("crates/dreamvm-bif-asn1/src/lib.rs".to_owned(), 1),
+            ("crates/dreamvm-bif-traits/src/selected.rs".to_owned(), 5),
+            ("crates/dreamvm-fiber/src/registry.rs".to_owned(), 1),
+            ("crates/dreamvm-gc/src/heap.rs".to_owned(), 2),
+            (
+                "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
+                27,
+            ),
+        ]),
+        "purpose-bound builders and focused lower proofs consume prepared term builds",
     );
 
     for (token, expected, message) in [
@@ -1137,20 +1192,6 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                 ("crates/dreamvm-process/src/inbox.rs".to_owned(), 1),
             ]),
             "the prepared whole-cohort publisher has one Inbox caller plus focused proofs",
-        ),
-        (
-            concat!("install_prepared_term_", "build("),
-            BTreeMap::from([
-                ("crates/dreamvm-bif-asn1/src/lib.rs".to_owned(), 1),
-                ("crates/dreamvm-bif-traits/src/selected.rs".to_owned(), 5),
-                ("crates/dreamvm-fiber/src/registry.rs".to_owned(), 1),
-                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 2),
-                (
-                    "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                    27,
-                ),
-            ]),
-            "purpose-bound builders and focused lower proofs consume prepared term builds",
         ),
         (
             concat!("pub fn prepare_term_", "build"),
@@ -1609,11 +1650,15 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
             "the opaque resident exception visitor feeds only the ProcessImpl root visitor",
         ),
     ] {
-        assert_eq!(
-            rust_source_token_census(workspace, token),
-            expected,
-            "{message}"
-        );
+        let actual = if expected
+            .keys()
+            .all(|path| path.split('/').nth(2) == Some("src"))
+        {
+            production_rust_source_token_census(workspace, token)
+        } else {
+            rust_source_token_census(workspace, token)
+        };
+        assert_eq!(actual, expected, "{message}");
     }
 
     for retired in [
@@ -1804,6 +1849,51 @@ fn trap_resume_capabilities_are_pinned_before_scheduler_publication() {
         BTreeMap::from([("crates/dreamvm-sched/src/run_loop/drain.rs".to_owned(), 1,)]),
         "only the selected scheduler adapter may implement the production resume destination"
     );
+    assert_eq!(
+        production_rust_source_token_census(
+            workspace,
+            concat!("TermBuildRootMap::from_complete_inventory_", "ordinals("),
+        ),
+        BTreeMap::from([
+            ("crates/dreamvm-bif-asn1/src/lib.rs".to_owned(), 1),
+            (
+                "crates/dreamvm-bif-crypto/src/certificate_result.rs".to_owned(),
+                2,
+            ),
+            (
+                "crates/dreamvm-bif-inet/src/owned_reason_test_support.rs".to_owned(),
+                1,
+            ),
+            (
+                "crates/dreamvm-bif-inet/src/selected_controlling_process.rs".to_owned(),
+                1,
+            ),
+            ("crates/dreamvm-bif-traits/src/selected.rs".to_owned(), 5),
+            ("crates/dreamvm-fiber/src/registry.rs".to_owned(), 1),
+            ("crates/dreamvm-gc/src/heap.rs".to_owned(), 2),
+            (
+                "crates/dreamvm-messaging/src/selected_delivery.rs".to_owned(),
+                1,
+            ),
+            ("crates/dreamvm-nif/src/selected.rs".to_owned(), 2),
+            (
+                "crates/dreamvm-node-substrate/src/native_callback.rs".to_owned(),
+                1,
+            ),
+            ("crates/dreamvm-process/src/resident_ops.rs".to_owned(), 2),
+            (
+                "crates/dreamvm-resources/src/socket_delivery.rs".to_owned(),
+                1,
+            ),
+            ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 2,),
+            ("crates/dreamvm-sched/src/root_inventory.rs".to_owned(), 16,),
+            (
+                "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
+                28,
+            ),
+        ]),
+        "only typed transaction proofs and complete-inventory composition mint local-root maps",
+    );
 
     let drain = fs::read_to_string(workspace.join("crates/dreamvm-sched/src/run_loop/drain.rs"))
         .expect("scheduler drain source");
@@ -1870,69 +1960,6 @@ fn trap_resume_capabilities_are_pinned_before_scheduler_publication() {
     }
 
     for (token, expected, message) in [
-        (
-            concat!("TermBuildRootMap::from_complete_inventory_", "ordinals("),
-            BTreeMap::from([
-                ("crates/dreamvm-bif-asn1/src/lib.rs".to_owned(), 1),
-                ("crates/dreamvm-bif-traits/src/selected.rs".to_owned(), 5),
-                (
-                    "crates/dreamvm-bif-crypto/src/certificate_result.rs".to_owned(),
-                    2,
-                ),
-                (
-                    "crates/dreamvm-bif-inet/src/owned_reason_test_support.rs".to_owned(),
-                    1,
-                ),
-                (
-                    "crates/dreamvm-bif-inet/src/selected_controlling_process.rs".to_owned(),
-                    1,
-                ),
-                ("crates/dreamvm-fiber/src/registry.rs".to_owned(), 1),
-                (
-                    "crates/dreamvm-gc/tests/process_heap_module_literal_transaction.rs".to_owned(),
-                    5,
-                ),
-                (
-                    "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
-                    7,
-                ),
-                (
-                    "crates/dreamvm-gc/tests/process_owned_term_cohort_detach.rs".to_owned(),
-                    3,
-                ),
-                (
-                    "crates/dreamvm-gc/tests/process_owned_term_detach.rs".to_owned(),
-                    1,
-                ),
-                (
-                    "crates/dreamvm-gc/tests/process_owned_term_term_build_transaction.rs"
-                        .to_owned(),
-                    4,
-                ),
-                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 2),
-                (
-                    "crates/dreamvm-messaging/src/selected_delivery.rs".to_owned(),
-                    1,
-                ),
-                ("crates/dreamvm-nif/src/selected.rs".to_owned(), 2),
-                (
-                    "crates/dreamvm-node-substrate/src/native_callback.rs".to_owned(),
-                    1,
-                ),
-                ("crates/dreamvm-process/src/resident_ops.rs".to_owned(), 2),
-                (
-                    "crates/dreamvm-resources/src/socket_delivery.rs".to_owned(),
-                    1,
-                ),
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 2),
-                ("crates/dreamvm-sched/src/root_inventory.rs".to_owned(), 16),
-                (
-                    "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                    28,
-                ),
-            ]),
-            "only typed transaction proofs and complete-inventory composition mint local-root maps",
-        ),
         (
             concat!("trap_resume_result_", "partition("),
             BTreeMap::from([

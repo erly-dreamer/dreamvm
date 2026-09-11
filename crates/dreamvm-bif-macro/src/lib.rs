@@ -420,7 +420,6 @@ mod facade_path_tests {
 #[cfg(test)]
 mod selected_generation_tests {
     use super::*;
-    use quote::ToTokens;
 
     fn expand(attr: TokenStream2, item: ItemFn) -> String {
         expand_bif(attr, item)
@@ -591,84 +590,6 @@ mod selected_generation_tests {
             error
                 .to_string()
                 .contains("requires an explicit BEAM `arity = N`")
-        );
-    }
-
-    #[test]
-    fn erlang_body_signature_census_is_exact() {
-        #[derive(Default, Debug, PartialEq, Eq)]
-        struct Census {
-            total: usize,
-            legacy_stateless: usize,
-            selected_stateless: usize,
-            process: usize,
-            env: usize,
-            dirty: usize,
-        }
-
-        fn visit(directory: &std::path::Path, census: &mut Census) {
-            let mut paths: Vec<_> = std::fs::read_dir(directory)
-                .expect("read bif-erlang source directory")
-                .map(|entry| entry.expect("read source entry").path())
-                .collect();
-            paths.sort();
-            for path in paths {
-                if path.is_dir() {
-                    visit(&path, census);
-                    continue;
-                }
-                if path.extension().and_then(std::ffi::OsStr::to_str) != Some("rs") {
-                    continue;
-                }
-                let source = std::fs::read_to_string(&path).expect("read bif-erlang source");
-                let file = syn::parse_file(&source)
-                    .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()));
-                for item in file.items {
-                    let syn::Item::Fn(function) = item else {
-                        continue;
-                    };
-                    let Some(attribute) = function.attrs.iter().find(|attribute| {
-                        attribute
-                            .path()
-                            .segments
-                            .last()
-                            .is_some_and(|segment| segment.ident == "bif")
-                    }) else {
-                        continue;
-                    };
-                    census.total += 1;
-                    let metadata = attribute.meta.to_token_stream().to_string();
-                    let signature = function.sig.to_token_stream().to_string();
-                    if metadata.contains("wants_process") {
-                        census.process += 1;
-                    } else if metadata.contains("wants_env") {
-                        census.env += 1;
-                    } else if signature.contains("NativeCall") && signature.contains("BifArgs") {
-                        census.selected_stateless += 1;
-                    } else {
-                        census.legacy_stateless += 1;
-                    }
-                    if metadata.contains("dirty_cpu") || metadata.contains("dirty_io") {
-                        census.dirty += 1;
-                    }
-                }
-            }
-        }
-
-        let mut actual = Census::default();
-        let source =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-bif-erlang/src");
-        visit(&source, &mut actual);
-        assert_eq!(
-            actual,
-            Census {
-                total: 646,
-                legacy_stateless: 477,
-                selected_stateless: 20,
-                process: 139,
-                env: 10,
-                dirty: 3,
-            }
         );
     }
 

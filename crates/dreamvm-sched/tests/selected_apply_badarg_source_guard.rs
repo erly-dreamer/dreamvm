@@ -110,7 +110,7 @@ fn apply_badarg_reaches_the_existing_destination_owned_exception_terminal() {
         "pub(crate) fn install_running_resident_exception_materialization(",
     );
     let root_map = terminal
-        .find("resident_exception_term_build_root_map(root_selection)")
+        .find("resident_exception_term_build_root_map(&root_selection)")
         .expect("the terminal derives roots from the complete inventory");
     let build = terminal
         .find("heap_scope.prepare_term_build(")

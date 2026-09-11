@@ -104,8 +104,9 @@ fn selected_query_enters_one_parked_caller_transaction() {
         "task.pending_resident_materialization.is_none()",
         "source.seal()",
         "PendingResidentSend::rustler_nif",
+        "task.pending_resident_materialization =",
         "with_rescheduled_resident_mut",
-        "self.queue_wakeup(caller)",
+        "process.status = ProcessStatus::Runnable",
     ] {
         assert!(
             admit.contains(required),
@@ -118,6 +119,19 @@ fn selected_query_enters_one_parked_caller_transaction() {
             "selected query used a legacy source: {forbidden}"
         );
     }
+    let validate = admit
+        .find("let parked =")
+        .expect("the caller state is validated first");
+    let seal = admit
+        .find("let recipe = match source.seal()")
+        .expect("the selected source seals before holder mutation");
+    let install = admit
+        .find("task.pending_resident_materialization =")
+        .expect("one pending send installs on the parked caller");
+    let reschedule = admit
+        .find("with_rescheduled_resident_mut")
+        .expect("the installed caller becomes runnable");
+    assert!(validate < seal && seal < install && install < reschedule);
 
     let drain = include_str!("../src/run_loop/drain.rs");
     let consume = rust_item(

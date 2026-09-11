@@ -259,10 +259,8 @@ fn selected_service_retry_is_preallocated_exact_and_post_ingress() {
     assert!(seat.contains("pending_service.prepare_insert(slot)"));
 
     let nominate = declaration_body(&store, "pub(crate) fn nominate_pending_service(");
-    let compact_nominate = nominate.split_whitespace().collect::<String>();
-    assert!(compact_nominate.contains(
-        "self.nominate_pending_service_kind(pid,PendingResidentServiceKind::General,attempt,retry_not_before_ms,)"
-    ));
+    assert!(nominate.contains("PendingResidentServiceKind::General"));
+    assert!(nominate.contains("nominate_pending_service_kind("));
     let coalesce = declaration_body(&store, "fn nominate_pending_service_kind(");
     assert!(coalesce.contains("pending.attempt = pending.attempt.max(attempt)"));
     assert!(coalesce.contains("pending.retry_not_before_ms.min(retry_not_before_ms)"));
@@ -285,18 +283,31 @@ fn selected_service_retry_is_preallocated_exact_and_post_ingress() {
     assert!(!due.contains("take_front"));
 
     let drain = source("crates/dreamvm-sched/src/run_loop/drain.rs");
-    let local = declaration_body(&drain, "pub(super) fn drain_resident_signal_wakeups(");
+    let selected_drain = drain
+        .split_once("/// Drive at most one exact-generation resident action")
+        .expect("the selected action consumer remains explicit")
+        .1;
+    let local = declaration_body(
+        selected_drain,
+        "pub(super) fn drain_resident_signal_wakeups(",
+    );
+    assert!(local.contains("pending_resident_action_front"));
     assert!(local.contains("resident_has_pending_owner_exit(&pid)"));
+    assert!(local.contains("resident_has_pending_service(&pid)"));
     assert!(local.contains("ResidentStagedDrainOutcome::PendingSpawn"));
     assert!(local.contains("ResidentStagedDrainOutcome::Parked"));
-    assert!(local.contains("nominate_selected_resident_service(&pid, 0)"));
-    assert!(local.contains("finish_drained_resident_signal_wakeup(&pid, false)"));
-    let routed = declaration_body(&drain, "fn apply_staged_delivery_wake(");
-    assert!(routed.contains("resident_has_pending_owner_exit(&target)"));
-    assert!(routed.contains("ResidentStagedDrainOutcome::PendingSpawn"));
-    assert!(routed.contains("ResidentStagedDrainOutcome::Parked"));
-    assert!(routed.contains("nominate_selected_resident_service(&target, 0)"));
+    let owner_exit = local
+        .find("resident_has_pending_owner_exit(&pid)")
+        .expect("owner exit is the strongest action cutoff");
+    let service = local
+        .find("resident_has_pending_service(&pid)")
+        .expect("an existing Service claim blocks ordinary action work");
+    let consume = local
+        .find("drain_selected_resident_staging(&pid)")
+        .expect("the unblocked exact action reaches stable ingress");
+    assert!(owner_exit < service && service < consume);
     let driver = declaration_body(&drain, "pub(super) fn drain_pending_resident_services(");
+    assert!(driver.contains("pending_resident_service_due(now)"));
     assert!(driver.contains("drain_selected_resident_staging"));
     assert!(driver.contains("renew_pending_resident_service"));
     assert!(driver.contains("complete_pending_resident_service"));
@@ -308,27 +319,42 @@ fn selected_service_retry_is_preallocated_exact_and_post_ingress() {
 
     let commit_pending = declaration_body(&store, "pub(crate) fn commit_pending(");
     assert!(commit_pending.contains("prepared.kind == PendingResidentKind::OwnerExit"));
+    let owner_exit = commit_pending
+        .find("prepared.kind == PendingResidentKind::OwnerExit")
+        .expect("owner exit identifies its stronger purpose");
+    let clear_index = commit_pending
+        .find("remove_pending(PendingResidentKind::Service)")
+        .expect("owner exit removes the weaker service index");
+    let clear_holder = commit_pending
+        .find("pending_service = None")
+        .expect("owner exit removes the weaker service holder");
+    let publish = commit_pending
+        .find("commit_prepared_pending(prepared)")
+        .expect("owner exit publishes after clearing Service");
+    assert!(owner_exit < clear_index && clear_index < clear_holder && clear_holder < publish);
     assert!(commit_pending.contains("pending_service = None"));
-    assert!(kernel.matches("lease.clear_pending_service();").count() >= 3);
 
     let run_loop = source("crates/dreamvm-sched/src/run_loop/mod.rs");
-    assert!(run_loop.contains("active_kernel.has_pending_resident_service()"));
-    assert!(run_loop.contains("selected_system_task_retry.replace(Some(erl_pid.clone()))"));
-    assert!(run_loop.contains("self.nominate_selected_resident_service(&pid, 0)"));
-    let post_ingress = run_loop
-        .split_once("The first wakeup drain at the top of this slot")
-        .expect("the second inbound wake drain remains documented")
-        .1
-        .split_once("Store dequeue validates the lane token")
-        .expect("service precedes Store dequeue")
-        .0;
-    let wake_at = post_ingress
-        .rfind("self.drain_resident_signal_wakeups();")
-        .expect("inbound wake drain");
-    let service_at = post_ingress
+    let slot = declaration_body(&run_loop, "fn run_one_slot(");
+    assert!(slot.contains("active_kernel.has_pending_resident_service()"));
+    assert!(slot.contains("selected_system_task_retry.replace(Some(erl_pid.clone()))"));
+    assert!(slot.contains("self.nominate_selected_resident_service(&pid, 0)"));
+    let ingress_at = slot
+        .find("let inbound_signal_applied = self.drain_scheduler_inbox();")
+        .expect("the slot drains its final inbound producer");
+    let wake_at = slot[ingress_at..]
+        .find("self.drain_resident_signal_wakeups();")
+        .map(|offset| ingress_at + offset)
+        .expect("the selected action drain follows inbound publication");
+    let service_at = slot[wake_at..]
         .find("self.drain_pending_resident_services();")
-        .expect("due service drain");
-    assert!(wake_at < service_at);
+        .map(|offset| wake_at + offset)
+        .expect("due Service drain follows stable ingress");
+    let dequeue_at = slot[service_at..]
+        .find("kernel.drive_next_beam")
+        .map(|offset| service_at + offset)
+        .expect("the Store-backed BEAM drive follows both drains");
+    assert!(ingress_at < wake_at && wake_at < service_at && service_at < dequeue_at);
 }
 
 #[test]

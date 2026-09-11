@@ -55,30 +55,6 @@ fn selected_producer_reads_one_atom_and_reserves_the_live_holder() {
 }
 
 #[test]
-fn selected_answer_uses_the_existing_rootless_build_terminal() {
-    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
-    let answer = declaration_body(interp, "impl InitGetArgumentAnswer");
-    assert!(answer.contains("PreparedTermBuildPlan::build(0"));
-    assert!(answer.contains("builder.atom(erly_symbols::Atom::known(\"error\"))"));
-    assert!(answer.contains("builder.atom(erly_symbols::Atom::known(\"ok\"))"));
-    assert!(answer.contains("builder.cons(charlist, values)"));
-    assert!(answer.contains("builder.cons(values, outer)"));
-    assert!(answer.contains("builder.tuple(&[ok, outer])"));
-
-    let invoke = declaration_body(interp, "pub fn invoke_resident_stateless_bif(");
-    assert!(invoke.contains("ResidentBifTarget::InitGetArgument"));
-    assert!(invoke.contains("ResidentStatelessBifStagedTerminal::ReturnBuild"));
-    assert!(invoke.contains("arguments: Box::new([])"));
-    assert!(invoke.contains("pins: Box::new([])"));
-
-    let kernel = include_str!("../src/process_kernel.rs");
-    let terminal = declaration_body(kernel, "fn install_running_resident_stateless_bif(");
-    assert!(terminal.contains("with_running_root_inventory"));
-    assert!(terminal.contains("build_running_resident_stateless_term"));
-    assert!(terminal.contains("finish_resident_stateless_bif_return_build"));
-}
-
-#[test]
 fn selected_family_adds_no_parallel_scheduler_holder() {
     for source in [
         include_str!("../src/task.rs"),

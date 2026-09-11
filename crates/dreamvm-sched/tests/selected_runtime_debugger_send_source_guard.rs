@@ -121,13 +121,24 @@ fn debugger_send_revalidates_then_commits_trace_payload_and_result() {
     let finish = rust_item(&kernel, "fn finish_prepared_selected_send(");
 
     let holder_check = position(finish, "runtime_debugger_send_target(request)");
+    let result_prepare = position(finish, "prepare_runtime_debugger_send_completion(");
+    let containment = position(
+        finish,
+        "prepare_running_process_bif_postpublication_containment()",
+    );
     let ordinary = position(finish, "for event in ordinary");
     let payload = position(finish, "match payload");
     let result = position(finish, "complete_runtime_debugger_send(");
-    assert!(holder_check < ordinary && ordinary < payload && payload < result);
+    assert!(holder_check < result_prepare && result_prepare < containment);
+    assert!(containment < ordinary && ordinary < payload && payload < result);
 
+    let prepare = rust_item(&interp, "pub fn prepare_runtime_debugger_send_completion(");
+    assert!(prepare.contains("validate_runtime_debugger_send_request(request)?"));
+    assert!(prepare.contains("existing(if delivered { \"ok\" } else { \"noproc\" })"));
+    assert!(prepare.contains(".atom_word(&atom)"));
     let complete = rust_item(&interp, "pub fn complete_runtime_debugger_send(");
-    assert!(complete.contains("if delivered { \"ok\" } else { \"noproc\" }"));
+    assert!(complete.contains("validate_runtime_debugger_send_request(&request)"));
+    assert!(complete.contains("holder.result = result"));
     assert!(complete.contains("holder.runtime_debugger_notify = None"));
 
     let abort = rust_item(&interp, "pub fn abort_runtime_debugger_send(");

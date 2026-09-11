@@ -209,17 +209,11 @@ fn retry_claim_and_close_incidents_remain_armed_to_physical_retirement() {
     assert!(containment < lifecycle);
 
     let policy = include_str!("../src/run_loop/exit_policy.rs");
-    assert_eq!(
-        policy
-            .matches("prepared.retain_preclose_panic(cleanup)")
-            .count(),
-        2
-    );
     let ordinary = policy
         .split_once("pub(super) fn finish_prepared_selected_process_immediately(")
         .expect("the ordinary close terminal remains present")
         .1
-        .split_once("/// Finish scheduler-owned cleanup")
+        .split_once("fn finish_contained_prepared_selected_process_immediately(")
         .expect("the ordinary terminal precedes contained cleanup")
         .0;
     let contained = policy
@@ -230,6 +224,12 @@ fn retry_claim_and_close_incidents_remain_armed_to_physical_retirement() {
         .expect("the contained terminal precedes the retry drain")
         .0;
     for terminal in [ordinary, contained] {
+        let cleanup = terminal
+            .find("self.cleanup_owned_resources(&pid)")
+            .expect("external cleanup remains inside the close transaction");
+        let retain = terminal
+            .find("prepared.retain_preclose_panic(cleanup)")
+            .expect("cleanup panic remains attached to the prepared terminal");
         let close = terminal
             .find("let close = std::panic::catch_unwind")
             .expect("the kernel close remains present");
@@ -239,10 +239,28 @@ fn retry_claim_and_close_incidents_remain_armed_to_physical_retirement() {
         let replay = terminal
             .find("std::panic::resume_unwind(payload)")
             .expect("panic replay remains present");
-        assert!(close < node);
+        assert!(cleanup < retain && retain < close && close < node);
         assert!(node < replay);
     }
-    assert!(kernel.contains("let mut first = prepared.holder_drop_panic.take()"));
-    assert!(kernel.contains("first = notification.err()"));
-    assert!(kernel.contains("first = close.err()"));
+
+    let physical = kernel
+        .split_once("fn finish_prepared_resident_close(")
+        .expect("the common physical-close item remains present")
+        .1
+        .split_once("/// Test-only close harness")
+        .expect("the physical close precedes its focused harness")
+        .0;
+    let prior = physical
+        .find("let mut first = prepared.holder_drop_panic.take()")
+        .expect("the prepared incident enters physical close");
+    let attachment = physical
+        .find("detached.drop_contained()")
+        .expect("attachment retirement joins the same incident");
+    let close = physical
+        .find("close.finish_contained()")
+        .expect("resident and directory close physically");
+    let retire = physical
+        .find("retire_panic_contained(payload)")
+        .expect("the contained terminal retires the retained incident");
+    assert!(prior < attachment && attachment < close && close < retire);
 }

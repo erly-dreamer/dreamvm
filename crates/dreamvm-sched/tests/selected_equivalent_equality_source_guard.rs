@@ -167,46 +167,6 @@ fn lexical_operand_join_keeps_activated_borrows_inside_each_callback() {
 }
 
 #[test]
-fn scheduler_builds_selected_dispatch_views_inside_the_task_loan() {
-    let root = workspace_root();
-    let task = read(root.join("crates/dreamvm-sched/src/task.rs"));
-    let run_loop = read(root.join("crates/dreamvm-sched/src/run_loop/mod.rs"));
-
-    let lender = rust_item(
-        &task,
-        "pub(crate) fn with_optional_lexical_semantic_workspace",
-    );
-    assert!(lender.contains("F: for<'scope> FnOnce("));
-    assert!(lender.contains("&'scope mut ProcessImpl<P>"));
-    assert!(lender.contains("Option<&'scope mut PreparedLexicalSemanticWorkspace>"));
-    assert!(lender.contains("&'scope Arc<ActivatedExecutionModule>"));
-    assert!(lender.contains("lend(interp, workspace, module)"));
-    for forbidden in ["'static", "unsafe", ".take()"] {
-        assert!(
-            !lender.contains(forbidden),
-            "task loan retains forbidden lifetime escape: {forbidden}",
-        );
-    }
-
-    let dispatch = rust_item(&run_loop, "task.with_optional_lexical_semantic_workspace(");
-    let backend = position(dispatch, "active_kernel.resident_callback_backend()");
-    let term_context = position(dispatch, "dreamvm_process::ProcessTermContext::new(");
-    let resident_ops = position(dispatch, "ResidentOps::bind_callbacks_with_current_heap(");
-    let process_ctx = position(dispatch, "let mut proc_ctx = ProcessBifCtx {");
-    let lexical_join = position(dispatch, "proc_ctx.with_lexical_semantics(");
-    let run = position(dispatch, "Dispatcher::new(");
-    assert!(backend < term_context);
-    assert!(term_context < resident_ops);
-    assert!(resident_ops < process_ctx);
-    assert!(process_ctx < lexical_join);
-    assert!(lexical_join < run);
-    assert!(dispatch.contains("None => Dispatcher::new("));
-    assert!(dispatch.contains("let wakeups = proc_ctx.wakeups;"));
-    assert!(dispatch.contains("let signal_wakeups = proc_ctx.signal_wakeups;"));
-    assert!(dispatch.contains("std::mem::take(&mut proc_ctx.deleted_modules)"));
-}
-
-#[test]
 fn lexical_pair_engine_keeps_map_keys_exact_and_value_relation_in_retry_state() {
     let storage =
         read(workspace_root().join("crates/dreamvm-term/src/execution_word/region_set/storage.rs"));

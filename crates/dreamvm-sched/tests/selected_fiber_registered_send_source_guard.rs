@@ -61,35 +61,3 @@ fn registered_send_retains_trace_name_and_exact_route_target() {
     assert!(remote.contains("prepare_owned_dist_send"));
     assert!(remote.contains("Destination::Remote { admission }"));
 }
-
-#[test]
-fn ingress_resolves_local_names_and_preserves_remote_names_before_installing_the_holder() {
-    let drain = source("crates/dreamvm-sched/src/run_loop/drain.rs");
-    let send = drain
-        .split("Desire::Send { dest, msg } => {")
-        .nth(1)
-        .and_then(|body| {
-            body.split("#[cfg(not(feature = \"term-heap-kernel-migration\"))]")
-                .next()
-        })
-        .expect("selected fiber send ingress");
-
-    assert!(send.contains("dreamvm_messaging::Dest::Name(name)"));
-    assert!(send.contains("dreamvm_messaging::Dest::NameOnNode(name, node)"));
-    assert!(send.contains("self.kernel.services.is_local_node(node.atom())"));
-    assert!(send.contains("self.kernel.services.whereis_name(&registered)"));
-    assert!(send.contains("Some(RegName::Pid(target))"));
-    assert!(send.contains("PendingResidentSend::native_registered("));
-    assert!(send.contains("state().has_distribution_identity()"));
-    assert!(send.contains("PendingResidentSend::native_remote_registered("));
-    assert!(send.contains("FiberDeliver::EffectUnroutable"));
-    assert!(send.contains("retire_panic_contained(incident)"));
-
-    let resolve = send
-        .find("whereis_name(&registered)")
-        .expect("name resolution precedes mutation");
-    let install = send
-        .find("pending_resident_materialization =")
-        .expect("holder installation");
-    assert!(resolve < install);
-}

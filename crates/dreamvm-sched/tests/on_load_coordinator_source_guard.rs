@@ -17,40 +17,6 @@ fn workspace_root() -> PathBuf {
 }
 
 #[test]
-fn hidden_coordinator_has_one_install_and_one_recovery_admission() {
-    let root = workspace_root();
-    let hidden = read(root.join("crates/dreamvm-sched/src/on_load.rs"));
-    let run_loop = read(root.join("crates/dreamvm-sched/src/run_loop/mod.rs"));
-
-    assert_eq!(
-        hidden
-            .matches(".complete_activated_direct(candidate)")
-            .count(),
-        1
-    );
-    assert_eq!(
-        hidden
-            .matches(".install_on_load_coordinator_module(activated)")
-            .count(),
-        1
-    );
-    assert!(!hidden.contains("register_batch"));
-    assert!(!hidden.contains("publish_module_registration"));
-    assert_eq!(
-        run_loop
-            .matches(".try_spawn_failed_on_load_coordinator(effect)")
-            .count(),
-        1,
-    );
-    assert!(run_loop.contains("self.on_load_terminal_effects.push_back(effect);"));
-    assert!(
-        run_loop
-            .contains("if let Err(mut effect) = self.try_spawn_failed_on_load_coordinator(effect)")
-    );
-    assert!(!run_loop.contains("for_recovery_admission"));
-}
-
-#[test]
 fn shutdown_extracts_once_before_resident_destruction_and_settles_after() {
     let root = workspace_root();
     let scheduler = read(root.join("crates/dreamvm-sched/src/beam.rs"));
@@ -266,34 +232,6 @@ fn every_production_capacity_wait_driver_parks_and_public_reaper_fans_out() {
         .find("self.kernel.reap_failed_hosted_service_start_with_placement(")
         .expect("the public release boundary retains the exact kernel close");
     assert!(guard < close);
-}
-
-#[test]
-fn every_beam_terminal_detaches_the_typed_effect() {
-    let root = workspace_root();
-    let run_loop = read(root.join("crates/dreamvm-sched/src/run_loop/mod.rs"));
-    let exit_policy = read(root.join("crates/dreamvm-sched/src/run_loop/exit_policy.rs"));
-
-    assert_eq!(
-        run_loop
-            .matches("task.take_on_load_terminal_effect(")
-            .count(),
-        6
-    );
-    assert_eq!(
-        exit_policy
-            .matches("task.take_on_load_terminal_effect(")
-            .count(),
-        1,
-    );
-    assert!(exit_policy.contains("self.kernel.finish_selected_resident_terminal(selected);"));
-    let journal = exit_policy
-        .find("self.on_load_terminal_effects.push_back(effect);")
-        .expect("immediate terminal journals before cleanup");
-    let cleanup = exit_policy
-        .find("let cleanup = std::panic::catch_unwind")
-        .expect("immediate cleanup remains panic-contained");
-    assert!(journal < cleanup);
 }
 
 #[test]

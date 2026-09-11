@@ -87,11 +87,12 @@ fn selected_ingress_restores_the_exact_notice_before_stopping() {
     assert!(install.contains("install_selected_socket_deferred_builder"));
 
     let drain = include_str!("../src/run_loop/drain.rs");
+    let drain = item(drain, "pub(crate) fn deliver_async_io_messages(&mut self)");
     let start = drain
-        .find("socket_delivery::SocketMessage::Passive\n            ) {")
+        .find("if matches!(&delivery.message, socket_delivery::SocketMessage::Passive) {")
         .expect("selected passive delivery arm");
     let end = drain[start..]
-        .find("socket_delivery::SocketMessage::Data(_)")
+        .find("if matches!(&delivery.message, socket_delivery::SocketMessage::Data(_)) {")
         .expect("the data arm follows the standalone passive arm");
     let ingress = &drain[start..start + end];
     for required in [
@@ -102,9 +103,33 @@ fn selected_ingress_restores_the_exact_notice_before_stopping() {
         "SelectedSocketDataAdmission::Installed",
         "SelectedSocketDataAdmission::Retry",
         "break;",
+        "continue;",
     ] {
         assert!(ingress.contains(required), "missing ingress law {required}");
     }
+    let build = ingress
+        .find("SelectedDeferredSocketPassiveBuilder::try_from_delivery")
+        .expect("the exact passive notice prepares first");
+    let install = ingress
+        .find("install_selected_socket_passive_delivery")
+        .expect("the prepared notice enters destination admission");
+    let retry = ingress
+        .find("SelectedSocketDataAdmission::Retry")
+        .expect("destination pressure selects retry");
+    let restore = ingress[retry..]
+        .find("restore_front(delivery)")
+        .map(|offset| retry + offset)
+        .expect("retry restores the exact passive notice");
+    let suffix = ingress[restore..]
+        .find("pending_selected_socket_deliveries = Some(socket_deliveries)")
+        .map(|offset| restore + offset)
+        .expect("retry retains the untouched iterator suffix");
+    let stop = ingress[suffix..]
+        .find("break;")
+        .map(|offset| suffix + offset)
+        .expect("retry stops before observing the suffix");
+    assert!(build < install && install < retry);
+    assert!(retry < restore && restore < suffix && suffix < stop);
     assert!(!ingress.contains("message_term"));
     assert!(!ingress.contains("deliver_to_mailbox"));
 }

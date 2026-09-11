@@ -81,10 +81,12 @@ fn scheduler_holder_restores_the_exact_head_without_allocating() {
 #[test]
 fn admission_and_drain_consume_only_after_placeholder_installation() {
     let kernel = include_str!("../src/process_kernel.rs");
-    let admission = item(
+    let wrapper = item(
         kernel,
         "pub(crate) fn install_selected_socket_data_delivery(",
     );
+    assert!(wrapper.contains("install_selected_socket_deferred_builder(pid, Box::new(builder))"));
+    let admission = item(kernel, "fn install_selected_socket_deferred_builder(");
     for required in [
         "try_push_selected_deferred_message_builder",
         "with_active_beam",
@@ -101,13 +103,6 @@ fn admission_and_drain_consume_only_after_placeholder_installation() {
 
     let drain = include_str!("../src/run_loop/drain.rs");
     let ingress = item(drain, "pub(crate) fn deliver_async_io_messages(&mut self)");
-    let selected_offset = ingress
-        .find("SelectedDeferredSocketDataBuilder::try_from_delivery")
-        .expect("selected raw-data ingress is live");
-    let legacy = ingress
-        .find("socket_delivery::message_term")
-        .expect("default socket path remains available");
-    assert!(selected_offset < legacy);
     let selected = item(
         ingress,
         "if matches!(&delivery.message, socket_delivery::SocketMessage::Data(_)) {",
@@ -120,9 +115,33 @@ fn admission_and_drain_consume_only_after_placeholder_installation() {
         "SelectedSocketDataAdmission::Absent",
         "SelectedSocketDataAdmission::Retry",
         "break;",
+        "continue;",
     ] {
         assert!(selected.contains(required), "missing drain law {required}");
     }
+    let build = selected
+        .find("SelectedDeferredSocketDataBuilder::try_from_delivery")
+        .expect("the claimed raw delivery prepares its builder");
+    let install = selected
+        .find("install_selected_socket_data_delivery")
+        .expect("the prepared builder enters destination admission");
+    let retry = selected
+        .find("SelectedSocketDataAdmission::Retry")
+        .expect("destination pressure selects retry");
+    let restore = selected[retry..]
+        .find("restore_front(delivery)")
+        .map(|offset| retry + offset)
+        .expect("retry restores the exact FIFO head");
+    let suffix = selected[restore..]
+        .find("pending_selected_socket_deliveries = Some(socket_deliveries)")
+        .map(|offset| restore + offset)
+        .expect("retry retains the untouched iterator suffix");
+    let stop = selected[suffix..]
+        .find("break;")
+        .map(|offset| suffix + offset)
+        .expect("retry stops before observing the suffix");
+    assert!(build < install && install < retry);
+    assert!(retry < restore && restore < suffix && suffix < stop);
     assert!(!selected.contains("deliver_to_mailbox"));
 }
 

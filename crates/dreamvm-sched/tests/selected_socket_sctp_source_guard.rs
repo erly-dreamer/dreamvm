@@ -118,6 +118,7 @@ fn selected_routing_exhausts_the_typed_socket_message_universe_before_raw_defaul
 #[test]
 fn selected_sctp_retry_retains_the_exact_head_and_untouched_suffix() {
     let drain = include_str!("../src/run_loop/drain.rs");
+    let drain = item(drain, "pub(crate) fn deliver_async_io_messages(&mut self)");
     let start = drain
         .find("socket_delivery::SocketMessage::Sctp { .. }")
         .expect("selected SCTP route");
@@ -133,44 +134,64 @@ fn selected_sctp_retry_retains_the_exact_head_and_untouched_suffix() {
         "SelectedSocketDataAdmission::Absent => {}",
         "SelectedSocketDataAdmission::Retry",
         "pending_selected_socket_deliveries = Some(socket_deliveries)",
-        "queue_wakeup(owner)",
+        "nominate_pending_resident_service(",
     ] {
         assert!(
             ingress.contains(required),
             "missing SCTP ingress law {required}"
         );
     }
-    assert_eq!(
-        ingress.matches("restore_front(delivery)").count(),
-        2,
-        "builder-copy and destination refusal each restore the claimed head"
-    );
-    assert_eq!(
-        ingress
-            .matches("pending_selected_socket_deliveries = Some(socket_deliveries)")
-            .count(),
-        2,
-        "both refusal paths retain the untouched iterator suffix"
-    );
-    assert_eq!(
-        ingress.matches("break;").count(),
-        2,
-        "both refusal paths stop before observing the retained suffix"
-    );
+    let build = ingress
+        .find("SelectedDeferredSocketSctpBuilder::try_from_delivery")
+        .expect("the exact SCTP head prepares its builder");
+    let copy_refusal = ingress
+        .find("Err(()) =>")
+        .expect("builder allocation has one retry branch");
+    let copy_restore = ingress[copy_refusal..]
+        .find("restore_front(delivery)")
+        .map(|offset| copy_refusal + offset)
+        .expect("builder refusal restores the exact head");
+    let copy_suffix = ingress[copy_restore..]
+        .find("pending_selected_socket_deliveries = Some(socket_deliveries)")
+        .map(|offset| copy_restore + offset)
+        .expect("builder refusal retains the iterator suffix");
+    let copy_stop = ingress[copy_suffix..]
+        .find("break;")
+        .map(|offset| copy_suffix + offset)
+        .expect("builder refusal stops before the suffix");
     let install = ingress
         .find("install_selected_socket_sctp_delivery")
         .expect("destination admission");
     let wake = ingress
-        .find("queue_wakeup(owner)")
-        .expect("post-publication wake");
+        .find("nominate_pending_resident_service(")
+        .expect("post-publication service nomination");
     let absent = ingress
         .find("SelectedSocketDataAdmission::Absent => {}")
         .expect("dead destination consumes once");
+    let retry = ingress
+        .find("SelectedSocketDataAdmission::Retry")
+        .expect("destination pressure has one retry branch");
+    let retry_restore = ingress[retry..]
+        .find("restore_front(delivery)")
+        .map(|offset| retry + offset)
+        .expect("destination refusal restores the exact head");
+    let retry_suffix = ingress[retry_restore..]
+        .find("pending_selected_socket_deliveries = Some(socket_deliveries)")
+        .map(|offset| retry_restore + offset)
+        .expect("destination refusal retains the iterator suffix");
+    let retry_stop = ingress[retry_suffix..]
+        .find("break;")
+        .map(|offset| retry_suffix + offset)
+        .expect("destination refusal stops before the suffix");
     let continue_after_match = ingress
         .rfind("continue;")
         .expect("all non-retry terminals consume the claimed head");
+    assert!(build < copy_refusal && copy_refusal < copy_restore);
+    assert!(copy_restore < copy_suffix && copy_suffix < copy_stop && copy_stop < install);
     assert!(install < wake);
-    assert!(absent < continue_after_match);
+    assert!(install < absent && absent < retry && retry < retry_restore);
+    assert!(retry_restore < retry_suffix && retry_suffix < retry_stop);
+    assert!(retry_stop < continue_after_match);
     for forbidden in [
         "socket_term",
         "message_term",

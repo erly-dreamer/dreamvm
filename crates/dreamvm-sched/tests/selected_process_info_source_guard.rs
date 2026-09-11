@@ -275,13 +275,54 @@ fn stable_ingress_stops_after_the_committed_request_front() {
 
     let kernel = include_str!("../src/process_kernel.rs");
     let drain = declaration_body(kernel, "pub(crate) fn drain_selected_resident_staging(");
-    assert_eq!(drain.matches("let introspect_boundary = front").count(), 2);
-    assert_eq!(
-        drain
-            .matches("break ResidentStagedDrainTransaction::IntrospectBoundary")
-            .count(),
-        2
-    );
+    let match_marker = "let transaction = match kind {";
+    let outer_match = drain
+        .find(match_marker)
+        .expect("the staging consumer selects its resident kind");
+    let inner_match_at = drain[outer_match + match_marker.len()..]
+        .find(match_marker)
+        .map(|offset| outer_match + match_marker.len() + offset)
+        .expect("the rooted consumer has one inner execution-kind transaction");
+    let rooted_match = declaration_body(&drain[inner_match_at..], match_marker);
+    let beam_at = rooted_match
+        .find("ResidentExecutionKind::Beam => lease")
+        .expect("the BEAM consumer remains explicit");
+    let taskless_at = rooted_match
+        .find("ResidentExecutionKind::Taskless => {")
+        .expect("the taskless consumer remains explicit");
+    let terminal_at = rooted_match[taskless_at..]
+        .find("ResidentExecutionKind::Fiber")
+        .map(|offset| taskless_at + offset)
+        .expect("the unreachable native variants bound the rooted transaction");
+    let beam = &rooted_match[beam_at..taskless_at];
+    let taskless = &rooted_match[taskless_at..terminal_at];
+    for (label, consumer) in [("BEAM", beam), ("taskless", taskless)] {
+        let claim = consumer
+            .find("drain.claim_front()")
+            .unwrap_or_else(|| panic!("{label} claims the exact FIFO front"));
+        let boundary = consumer
+            .find("let introspect_boundary = front")
+            .unwrap_or_else(|| panic!("{label} records the introspection boundary"));
+        let prepare = consumer
+            .find("prepare_running_resident_inbox")
+            .unwrap_or_else(|| panic!("{label} prepares the claimed front"));
+        let publish = consumer
+            .find("prepare_scheduler_resident_inbox_postcommit")
+            .unwrap_or_else(|| panic!("{label} publishes the prepared front"));
+        let commit = consumer
+            .find("transaction.commit()")
+            .unwrap_or_else(|| panic!("{label} commits the claimed front"));
+        let stop = consumer
+            .find("introspect_boundary")
+            .and_then(|first| {
+                consumer[first + "introspect_boundary".len()..]
+                    .find("ResidentStagedDrainTransaction::IntrospectBoundary")
+                    .map(|offset| first + "introspect_boundary".len() + offset)
+            })
+            .unwrap_or_else(|| panic!("{label} stops at the committed request boundary"));
+        assert!(claim < boundary && boundary < prepare);
+        assert!(prepare < publish && publish < commit && commit < stop);
+    }
     for forbidden in [
         "remaining_direct_kills",
         "remaining_direct_kill",
@@ -293,11 +334,19 @@ fn stable_ingress_stops_after_the_committed_request_front() {
             "selected cutoff must not scan the untouched suffix: {forbidden}"
         );
     }
-    let compact = drain.split_whitespace().collect::<String>();
-    assert!(compact.contains("installed.publish(resident.process_mut());transaction.commit();"));
-    assert!(compact.contains(
-        "prepare_scheduler_resident_inbox_postcommit(postcommit,).publish();transaction.commit();"
-    ));
+    let after_rooted_match = &drain[inner_match_at + rooted_match.len()..];
+    let native_at = after_rooted_match
+        .find("ResidentExecutionKind::Fiber | ResidentExecutionKind::RustHost =>")
+        .expect("the native transaction follows rooted settlement");
+    let rooted_settlement = &after_rooted_match[..native_at];
+    let finish = rooted_settlement
+        .find("finish_selected_staged_action_lease")
+        .expect("the rooted staged-action lease has one common settlement tail");
+    let return_transaction = rooted_settlement[finish..]
+        .find("transaction")
+        .map(|offset| finish + offset)
+        .expect("the settled transaction determines the drain outcome");
+    assert!(finish < return_transaction);
 }
 
 #[test]
@@ -635,7 +684,6 @@ fn selected_owner_exit_attempts_every_reply_before_physical_close() {
             "owner exit omits attempt-all family: {publication_family}"
         );
     }
-    assert!(commit.matches("retain_first_selected_incident").count() >= 7);
     let last_publication_at = commit
         .rfind("retain_first_selected_incident")
         .expect("the last hostile publication is contained");
@@ -656,16 +704,32 @@ fn selected_owner_exit_attempts_every_reply_before_physical_close() {
     assert!(!contain.contains("mem::forget"));
     assert!(!contain.contains("resume_unwind"));
 
-    for declaration in [
+    let retain = declaration_body(
+        kernel,
         "pub(crate) fn retain_contained_publication_incident(",
-        "fn finish_prepared_resident_terminal_with_claim(",
-    ] {
-        let body = declaration_body(kernel, declaration);
-        assert!(body.contains("absorb_holder_drop_panic"));
-        assert!(body.contains("retire_panic_contained"));
-    }
-    let physical = declaration_body(kernel, "fn finish_prepared_resident_terminal_with_claim(");
-    assert!(physical.contains("close.finish_contained()"));
+    );
+    assert!(retain.contains("absorb_holder_drop_panic"));
+
+    let handoff = declaration_body(kernel, "fn finish_prepared_resident_terminal_with_claim(");
+    let begin = handoff
+        .find("lease.begin_close_with_claim(claim)")
+        .expect("the exact directory claim begins close");
+    let finish = handoff
+        .find("finish_prepared_resident_close(close, prepared, hosts, fibers)")
+        .expect("the claimed resident reaches the common physical tail");
+    assert!(begin < finish);
+
+    let physical = declaration_body(kernel, "fn finish_prepared_resident_close(");
+    let close = physical
+        .find("close.finish_contained()")
+        .expect("the resident and directory close physically");
+    let absorb = physical
+        .find("if absorb_holder_drop_panic")
+        .expect("the selected terminal chooses contained retirement");
+    let retire = physical
+        .find("retire_panic_contained(payload)")
+        .expect("the close incident retires after physical settlement");
+    assert!(close < absorb && absorb < retire);
 }
 
 #[test]

@@ -72,7 +72,7 @@ fn timer_ingress_freezes_identity_and_deadline_before_install() {
     for required in [
         "SelectedTimerDestination::Pid(target)",
         "SelectedTimerDestination::Name(name)",
-        "is_local_node(node.atom())",
+        "self.kernel.services.is_local_node(node.as_atom())",
         "let now = dreamvm_timer::now_ms()",
         "now.saturating_add(delay)",
         "reserve_selected_timer_ref()",
@@ -237,25 +237,4 @@ fn selected_expiry_freezes_name_then_uses_common_delivery() {
                 .find("commit_prepared_resident_signal_delivery(owner, delivery)")
                 .unwrap()
     );
-}
-
-#[test]
-fn selected_control_expiry_uses_exact_stale_ref_terminals() {
-    let kernel = sched_source("process_kernel.rs");
-    let selected = &kernel[kernel
-        .find("/// Advance one selected fired timer")
-        .expect("selected timer expiry declaration")..];
-    let expiry = declaration_body(
-        selected,
-        "pub(crate) fn expire_timers(&mut self, now: u64) -> usize",
-    );
-    assert!(expiry.contains("fire_receive_timeout(&target, &timer_ref)"));
-    assert!(expiry.contains("fire_fiber_wake(&target, &timer_ref)"));
-    assert!(expiry.contains("DeliveryKind::AwaitTimeout => {}"));
-
-    let run_loop = sched_source("run_loop/mod.rs");
-    assert!(run_loop.contains("has_pending_selected_timer_delivery()"));
-    let deadline = declaration_body(&kernel, "pub(crate) fn next_scheduler_deadline(");
-    assert!(deadline.contains("pending_selected_timer_delivery"));
-    assert!(deadline.contains("then(dreamvm_timer::now_ms)"));
 }

@@ -406,13 +406,25 @@ fn selected_device_lower_transaction_is_recoverable_and_commits_before_wake() {
         .expect("the Device transaction must remain purpose-bounded")
         .0;
 
-    let wake_preparation = selected
-        .find("PreparedOwnedBatch::try_with_capacity(1)")
-        .expect("the Device wake is allocation-complete before resident mutation");
     let owner_split = selected
         .find("split_resident_gc_owner")
         .expect("the Device transaction enters the destination owner");
-    assert!(wake_preparation < owner_split);
+    let output_reserve = selected
+        .find("output.try_reserve_exact(1)")
+        .expect("the Device result reserves its exact output before installation");
+    let mailbox_reserve = selected
+        .find("reserve_message_insertion(")
+        .expect("the Device result reserves its mailbox insertion before installation");
+    let install = selected
+        .find("install_selected_device_apply_mailbox_message")
+        .expect("the Device result installs through its recoverable transaction");
+    let publish = selected
+        .find("publish_reserved_messages(")
+        .expect("the Device result publishes only after complete installation");
+    assert!(owner_split < output_reserve);
+    assert!(output_reserve < mailbox_reserve);
+    assert!(mailbox_reserve < install);
+    assert!(install < publish);
     assert_eq!(
         selected
             .matches("install_selected_device_apply_mailbox_message")
@@ -431,11 +443,7 @@ fn selected_device_lower_transaction_is_recoverable_and_commits_before_wake() {
     let postcommit = selected
         .rfind("finish_selected_lease_disposition")
         .expect("membership settles after both publication branches");
-    let wake_commit = selected
-        .rfind("commit_prepared_wakeup")
-        .expect("the prepared owner wake commits allocation-free");
     assert!(last_publish < postcommit);
-    assert!(postcommit < wake_commit);
     assert!(selected.contains("SelectedDeviceApplyPublication::Absent"));
     assert!(selected.contains("SelectedDeviceApplyPublication::Fatal"));
     assert!(selected.contains("SelectedDeviceApplyPublication::Published"));

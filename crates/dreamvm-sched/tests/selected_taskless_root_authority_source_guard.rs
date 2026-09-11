@@ -68,16 +68,55 @@ fn taskless_store_proof_has_no_recursive_reborrow_surface() {
 fn stable_front_and_deferred_operations_finish_inside_one_scope() {
     let kernel = include_str!("../src/process_kernel.rs");
     let drain = declaration_body(kernel, "pub(crate) fn drain_selected_resident_staging(");
-    let taskless_at = drain
-        .find("ResidentExecutionKind::Taskless =>")
+    let match_marker = "let transaction = match kind {";
+    let outer_match = drain
+        .find(match_marker)
+        .expect("the staging consumer selects its resident kind");
+    let inner_match_at = drain[outer_match + match_marker.len()..]
+        .find(match_marker)
+        .map(|offset| outer_match + match_marker.len() + offset)
+        .expect("the rooted consumer has one inner execution-kind transaction");
+    let rooted_match = declaration_body(&drain[inner_match_at..], match_marker);
+    let taskless_at = rooted_match
+        .find("ResidentExecutionKind::Taskless => {")
         .expect("staging includes a taskless destination");
-    let taskless = &drain[taskless_at..];
-    assert_eq!(taskless.matches("with_taskless_gc_scope").count(), 1);
-    assert!(taskless.contains("let Some(front) = drain.claim_front()"));
-    assert!(taskless.contains("install_and_publish_running_resident_inbox"));
+    let terminal_at = rooted_match[taskless_at..]
+        .find("ResidentExecutionKind::Fiber")
+        .map(|offset| taskless_at + offset)
+        .expect("the native consumer bounds the taskless arm");
+    let taskless = &rooted_match[taskless_at..terminal_at];
+    assert!(taskless.contains("with_taskless_action_gc_scope"));
+    assert!(taskless.contains("install_running_resident_inbox_publication"));
     assert!(taskless.contains("into_postcommit_parts"));
     assert!(taskless.contains("transaction.restore_retry(entry)"));
     assert!(taskless.contains("TasklessResidentStagedDrainStep::Published"));
+    let scope = taskless
+        .find("with_taskless_action_gc_scope")
+        .expect("one exact taskless action scope owns the operation");
+    let install = taskless
+        .find("install_running_resident_inbox_publication")
+        .expect("the scope installs the prepared front");
+    let publish = taskless
+        .find("prepare_scheduler_resident_inbox_postcommit")
+        .expect("the exact process publishes its postcommit work");
+    let commit = taskless
+        .find("transaction.commit()")
+        .expect("the FIFO claim commits last");
+    assert!(scope < install && install < publish && publish < commit);
+
+    let after_rooted_match = &drain[inner_match_at + rooted_match.len()..];
+    let native_at = after_rooted_match
+        .find("ResidentExecutionKind::Fiber | ResidentExecutionKind::RustHost =>")
+        .expect("the native transaction follows taskless settlement");
+    let rooted_settlement = &after_rooted_match[..native_at];
+    let settle = rooted_settlement
+        .find("finish_selected_staged_action_lease")
+        .expect("the taskless action lease reaches the common settlement tail");
+    let outcome = rooted_settlement[settle..]
+        .find("transaction")
+        .map(|offset| settle + offset)
+        .expect("the settled taskless transaction determines the drain outcome");
+    assert!(settle < outcome);
 
     for declaration in [
         "fn drive_selected_deferred_message(",

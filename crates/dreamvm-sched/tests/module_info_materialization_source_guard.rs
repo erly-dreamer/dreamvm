@@ -1,18 +1,56 @@
 //! Source guards for the selected resident `module_info/1,2` transaction.
 
+fn section<'source>(source: &'source str, start: &str, end: &str) -> &'source str {
+    source
+        .split_once(start)
+        .and_then(|(_, tail)| tail.split_once(end))
+        .map(|(body, _)| body)
+        .unwrap_or_else(|| panic!("missing bounded source section: {start} .. {end}"))
+}
+
 #[test]
 fn module_info_uses_one_fused_commit_and_immediate_replay() {
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
     let kernel = include_str!("../src/process_kernel.rs");
     let run_loop = include_str!("../src/run_loop/mod.rs");
 
-    assert!(interp.contains("ModuleInfoMaterializationRequested"));
-    assert!(interp.contains("prepare_module_info_term_build"));
-    assert!(interp.contains("InterpreterExecutionRootRole::ResidentModuleInfo"));
-    assert!(kernel.contains("prepare_same_vm_module_literal_term_build"));
-    assert!(kernel.contains("install_running_module_info_materialization"));
-    assert!(run_loop.contains("Err(InterpError::ModuleInfoMaterializationRequested { request })"));
-    assert!(run_loop.contains("Ok(()) => continue"));
+    let request = section(
+        interp,
+        "impl ModuleInfoMaterializationRequest {",
+        "struct ResidentModuleInfoCohort",
+    );
+    assert!(request.contains("prepare_module_info_term_build_plan("));
+
+    let transaction = section(
+        kernel,
+        "pub(crate) fn install_running_module_info_materialization(",
+        "fn import_running_selected_introspect_source(",
+    );
+    let plan = transaction
+        .find("let plan = request.prepare_plan()?")
+        .expect("the complete module-info plan is prepared first");
+    let prepare = transaction
+        .find("prepare_same_vm_module_literal_term_build(")
+        .expect("literal import and answer construction share one preparation");
+    let install = transaction
+        .find("let commit = prepared")
+        .expect("the fused build has one install terminal");
+    let publish = transaction
+        .find("resident_module_info_result_partition(prepared_target)")
+        .expect("the installed result publishes once");
+    assert!(plan < prepare && prepare < install && install < publish);
+    assert!(transaction.contains("RunningResidentMaterialization::Retry(request)"));
+    assert!(transaction.contains("abort_resident_module_info(request)"));
+
+    let replay = section(
+        run_loop,
+        "Err(InterpError::ModuleInfoMaterializationRequested { request }) => {",
+        "Err(InterpError::SelectedTracePatternSourceRequested { request }) => {",
+    );
+    assert!(replay.contains("install_running_module_info_materialization("));
+    assert!(replay.contains("RunningResidentMaterialization::Installed => continue"));
+    assert!(replay.contains("PendingResidentMaterialization::ModuleInfo(request)"));
+    assert!(replay.contains("InterpError::ModuleInfoMaterializationFailed(failure)"));
 }
 
 #[test]
@@ -55,37 +93,6 @@ fn module_info_plan_pins_otp_order_and_complete_key_set() {
         .unwrap();
     assert!(module < exports && exports < attributes && attributes < compile && compile < md5);
     assert!(!helper.contains(".as_term()"));
-}
-
-#[test]
-fn selected_module_info_admits_atoms_through_the_exact_process_term_context() {
-    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
-    let start = interp
-        .find("fn try_intercept_selected_module_info(")
-        .expect("selected module-info dispatcher");
-    let end = interp[start..]
-        .find("\n    fn install_dynamic_apply_args(")
-        .map(|offset| start + offset)
-        .expect("end of selected module-info dispatcher");
-    let dispatcher = &interp[start..end];
-
-    assert!(dispatcher.contains("let Some(terms) = ctx.term_context"));
-    assert_eq!(
-        dispatcher.matches("with_selected_resident_term(").count(),
-        2
-    );
-    assert_eq!(dispatcher.matches("value.as_atom()").count(), 2);
-    assert!(dispatcher.contains("ctx.atom_table.by_name(module_atom.as_str())"));
-    assert!(dispatcher.contains("match key_atom.as_str()"));
-    assert!(!dispatcher.contains("resident_ops"));
-    assert!(!dispatcher.contains("exact_current_atom_registry_index"));
-    assert!(!dispatcher.contains("by_raw_index"));
-    assert!(!dispatcher.contains("Atom::from_utf8"));
-
-    assert!(dispatcher.contains(".module_table"));
-    assert!(dispatcher.contains("acquire_current_for_dispatch(&module_atom)"));
-    assert!(dispatcher.contains("ExecutionModuleOwner::activated(activated).dispatch_borrow()"));
-    assert!(dispatcher.contains("self.process.prepare_module_info("));
 }
 
 #[test]

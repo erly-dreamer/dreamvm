@@ -236,24 +236,42 @@ fn busy_dist_suspend_and_resume_use_one_prepared_durable_cursor() {
 
     let resume = rust_item(owner, "fn settle_selected_dist_port_resume_sender(");
     for required in [
-        "PreparedOwnedBatch::try_with_capacity(1)",
-        "dist_busy_ports.remove(dist_port)",
-        "!process.has_suspend_hold()",
+        "pid_directory_handle()",
+        "resolve_route(sender)",
+        "ResolvedPidRouteState::Moving",
+        "PreparedResidentPostleaseReconcile::release_dist_busy_hold",
+        "prepare_postlease_reconcile(request)",
         "commit_selected_dist_port_resume(sender, dist_port)",
-        "commit_prepared_local_wakeup(wake)",
+        "commit_postlease_reconcile(prepared)",
     ] {
         assert!(
             resume.contains(required),
             "missing prepared resume law: {required}"
         );
     }
-    let wake = resume
-        .find("PreparedOwnedBatch::try_with_capacity(1)")
-        .expect("the possible wake is prepared");
-    let hold = resume
-        .find("dist_busy_ports.remove(dist_port)")
-        .expect("the exact hold is removed");
-    assert!(wake < hold, "wake capacity must precede hold removal");
+    let resolve = resume
+        .find("resolve_route(sender)")
+        .expect("the exact sender route resolves first");
+    let request = resume
+        .find("PreparedResidentPostleaseReconcile::release_dist_busy_hold")
+        .expect("the exact busy hold becomes one postlease request");
+    let prepare = resume
+        .find("prepare_postlease_reconcile(request)")
+        .expect("the route-bound release prepares before mutation");
+    let commit = resume
+        .find("commit_postlease_reconcile(prepared)")
+        .expect("the prepared release commits once");
+    assert!(resolve < request && request < prepare && prepare < commit);
+    assert!(
+        resume.contains(
+            "PidRouteRelation::NotLive\n                | PidRouteRelation::StaleGeneration\n                | PidRouteRelation::StaleProducer"
+        ),
+        "a vanished exact sender retires its reverse busy-port membership"
+    );
+    assert!(
+        resume.contains("PidRouteRelation::Superseded { .. } | PidRouteRelation::UnexpectedMoving"),
+        "a transient route change preserves the durable resume cursor"
+    );
 
     let io = include_str!("../src/io.rs");
     let cursor = rust_item(io, "pub(crate) struct PendingSelectedDistPortResume");

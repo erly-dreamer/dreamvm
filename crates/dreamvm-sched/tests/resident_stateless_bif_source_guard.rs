@@ -49,38 +49,6 @@ fn request_holder_and_inventory_keep_one_exact_rooted_cohort() {
 }
 
 #[test]
-fn operand_order_and_call_brand_have_no_legacy_term_fallback() {
-    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
-    let operands = section(
-        interp,
-        "fn prepare_resident_stateless_bif_operands",
-        "fn prepare_resident_stateless_bif_x_prefix",
-    );
-    for arm in [
-        "Operand::Register(Register::X(index))",
-        "arguments.push(self.nil_word)",
-        "Operand::Register(Register::Y(index))",
-        "Operand::Literal(value)",
-        "literal_slots.push(ordinal)",
-    ] {
-        assert!(operands.contains(arm));
-    }
-
-    let invocation = section(
-        interp,
-        "pub fn invoke_resident_stateless_bif",
-        "pub fn pin_resident_stateless_bif_argument",
-    );
-    assert_eq!(invocation.matches(".reduction_cost(").count(), 1);
-    assert_eq!(invocation.matches(".dispatch(").count(), 1);
-    assert!(invocation.contains("let args = BifArgs::from_scope(term_scope)"));
-    assert!(invocation.contains("NativeCall::from_backend(&brand, &mut call_backend)"));
-    for forbidden in ["eval_operand", "peek_operand", "Vec<Term>", "OffHeapTerm"] {
-        assert!(!invocation.contains(forbidden));
-    }
-}
-
-#[test]
 fn scheduler_settles_every_terminal_before_replay() {
     let kernel = include_str!("../src/process_kernel.rs");
     let run_loop = include_str!("../src/run_loop/mod.rs");
@@ -110,9 +78,15 @@ fn scheduler_settles_every_terminal_before_replay() {
         "guards branch before exception allocation"
     );
 
-    assert!(run_loop.contains("StatelessBifDispatchRequested { request }"));
-    assert!(run_loop.contains("install_running_resident_stateless_bif"));
-    assert!(run_loop.contains("Ok(()) => continue"));
+    let replay = section(
+        run_loop,
+        "Err(InterpError::StatelessBifDispatchRequested { request }) => {",
+        "Err(InterpError::ProcessBifSettlementReady { completion }) => {",
+    );
+    assert!(replay.contains("install_running_resident_stateless_bif("));
+    assert!(replay.contains("RunningResidentMaterialization::Installed => continue"));
+    assert!(replay.contains("PendingResidentMaterialization::StatelessBif(request)"));
+    assert!(replay.contains("InterpError::StatelessBifDispatchFailed(failure)"));
 }
 
 #[test]

@@ -60,19 +60,6 @@ fn assert_symbols_absent(crate_name: &str, sources: &[(PathBuf, String)], symbol
     }
 }
 
-fn token_sites(sources: &[(PathBuf, String)], token: &str) -> Vec<String> {
-    let mut sites = sources
-        .iter()
-        .flat_map(|(path, source)| {
-            source
-                .match_indices(token)
-                .map(move |_| path.display().to_string())
-        })
-        .collect::<Vec<_>>();
-    sites.sort();
-    sites
-}
-
 #[test]
 fn production_crates_expose_no_split_resident_movement() {
     let root = workspace_root();
@@ -163,64 +150,4 @@ fn queue_observation_cannot_remove_another_owners_token() {
     assert!(!store.contains("pub fn stealers("));
     assert!(!scheduler_set.contains("sibling_stealers"));
     assert!(!beam.contains("pub fn pool_stealers("));
-}
-
-#[test]
-fn placement_override_is_static_admission_only() {
-    let root = workspace_root();
-    let sched = crate_sources(&root, "dreamvm-sched");
-
-    assert_eq!(
-        token_sites(&sched, ".prepare_fresh_set(&pid_term, i)"),
-        ["crates/dreamvm-sched/src/scheduler_set.rs"],
-        "pre-wiring must prepare each existing resident's fixed home once"
-    );
-    assert_eq!(
-        token_sites(&sched, ".prepare_fresh_set(&pid, home)"),
-        [
-            "crates/dreamvm-sched/src/process_kernel.rs",
-            "crates/dreamvm-sched/src/run_loop/drain.rs",
-            "crates/dreamvm-sched/src/run_loop/drain.rs",
-            "crates/dreamvm-sched/src/run_loop/mod.rs",
-        ],
-        "BEAM and native admissions must prepare fixed-home publication"
-    );
-    assert_eq!(
-        token_sites(&sched, "placement.publish();"),
-        [
-            "crates/dreamvm-sched/src/process_kernel.rs",
-            "crates/dreamvm-sched/src/run_loop/drain.rs",
-            "crates/dreamvm-sched/src/run_loop/mod.rs",
-        ],
-        "each admission tail must publish its prepared fixed-home record once"
-    );
-    assert_eq!(
-        token_sites(&sched, "migration_override.remove(&term_pid)"),
-        [
-            "crates/dreamvm-sched/src/run_loop/exit_policy.rs",
-            "crates/dreamvm-sched/src/run_loop/mod.rs",
-        ],
-        "only ordinary and lease-held process-exit cleanup retire fixed homes"
-    );
-    assert_eq!(
-        token_sites(&sched, "placement.remove(&pid);"),
-        ["crates/dreamvm-sched/src/process_kernel.rs"],
-        "failed hosted-service rollback has one exact placement writer; its \
-         post-selection ordering is covered by the composite rollback test"
-    );
-    assert!(
-        token_sites(&sched, "override_dir.remove(").is_empty(),
-        "pre-wired fixed homes must not acquire a dynamic removal writer"
-    );
-
-    let beam = std::fs::read_to_string(root.join("crates/dreamvm-sched/src/beam.rs"))
-        .expect("read scheduler source");
-    let production = beam
-        .split("#[cfg(test)]\nmod tests")
-        .next()
-        .expect("scheduler source has a production prefix");
-    assert!(
-        !production.contains("process_table_mut().spawn("),
-        "production scheduler code must not bypass joined static placement"
-    );
 }

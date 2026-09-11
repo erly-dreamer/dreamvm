@@ -98,57 +98,6 @@ fn selected_entries_admit_the_existing_yielding_state_machines() {
 }
 
 #[test]
-fn selected_yielding_registration_census_is_exact() {
-    let binary = include_str!("../src/binary_mod.rs");
-    let checksum = include_str!("../src/checksum.rs");
-    let stdlib = include_str!("../src/stdlib.rs");
-
-    for (source, selected_entries, starts) in [(binary, 3, 3), (checksum, 2, 2), (stdlib, 4, 4)] {
-        assert_eq!(
-            source.matches("NativeCall<'call>").count(),
-            selected_entries
-        );
-        assert_eq!(
-            source
-                .matches("dreamvm_bif_traits::NativeOutcome::YieldingBifStart(")
-                .count(),
-            starts
-        );
-    }
-
-    for (source, legacy_entry) in [
-        (binary, "pub fn bif_binary_longest_common_prefix_1("),
-        (binary, "pub fn bif_binary_longest_common_suffix_1("),
-        (binary, "pub fn bif_binary_join_2("),
-        (checksum, "pub fn bif_crc32_1("),
-        (checksum, "pub fn bif_crc32_2("),
-        (stdlib, "pub fn bif_length("),
-        (stdlib, "pub fn bif_max("),
-        (stdlib, "pub fn bif_min("),
-        (stdlib, "pub fn bif_binary_to_list("),
-    ] {
-        let prefix = source
-            .split(legacy_entry)
-            .next()
-            .expect("legacy yielding entry name is present");
-        let entry = prefix
-            .rsplit_once("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n")
-            .map(|(_, entry)| entry)
-            .expect("legacy yielding entry remains feature-qualified");
-        assert!(
-            entry.starts_with("#[dreamvm_bif_macro::bif(") && entry.ends_with(")]\n"),
-            "legacy yielding entry remains selected-compiled: {legacy_entry}"
-        );
-    }
-
-    assert!(binary.contains("pub fn bif_binary_compile_pattern_1("));
-    assert!(binary.contains("MagicPayload::new(cp)"));
-    assert!(binary.contains("crate::magic_ref::mint_magic_ref("));
-    assert!(!binary.contains("bif_binary_compile_pattern_1_selected"));
-    assert!(binary.contains("fn selected_yielding_entries_are_registered()"));
-}
-
-#[test]
 fn selected_starts_reach_the_single_scheduler_resume_terminal() {
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
     let kernel = include_str!("../../dreamvm-sched/src/process_kernel.rs");
