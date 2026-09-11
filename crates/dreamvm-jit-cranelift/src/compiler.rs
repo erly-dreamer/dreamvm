@@ -26748,18 +26748,31 @@ mod tests {
         let mut x_regs = vec![Term::nil(); X_REG_COUNT];
         let mut fcalls = 4_000;
 
-        let outcome = execute_jit(
-            observe_native_entry_abi as *const () as *const u8,
+        // This unit exercises the raw native ABI below `execute_jit`'s
+        // registered-code-pointer boundary. Give the probe a real code context
+        // and retain that context plus the exact activated owner for the whole
+        // entry.
+        let probe_binding = Arc::new(CodeBinding::inert());
+        let term_abi = LegacyOwningTermAbi::claim();
+        let outcome = execute_jit_in_epoch(
+            NativeCodeHandle {
+                code_ptr: observe_native_entry_abi as *const () as *const u8,
+                code_ctx: probe_binding.code_ctx(),
+            },
             function,
             0,
-            &owner,
+            owner.as_ref(),
+            Some(&owner),
             &mut x_regs,
             &bif_table,
+            None,
             &mut fcalls,
             false,
             true,
             Some(&resume),
             None,
+            None,
+            &term_abi,
         );
 
         match outcome {

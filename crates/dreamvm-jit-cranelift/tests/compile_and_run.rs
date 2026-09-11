@@ -2155,9 +2155,9 @@ fn consecutive_gcbif2_with_y_dst_scratch_isolation() {
 ///
 /// Expected result: 99 (fail path -- Int(1) does not =:= Float(1.0)).
 ///
-/// The float case remains image-backed after lowering, so the JIT must reject
-/// it before code publication and `run_or_interpret` must preserve the exact
-/// comparison through interpreter fallback.
+/// The float case remains image-backed after lowering, so the JIT must bind it
+/// through the exact activated generation and preserve the exact comparison
+/// during native execution.
 #[test]
 fn select_val_float_key_does_not_match_int_scrutinee() {
     let bif_table = Arc::new(BifTable::new());
@@ -2274,18 +2274,11 @@ fn select_val_float_key_does_not_match_int_scrutinee() {
     let mut cache = JitCache::new();
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
 
-    assert!(matches!(
-        compiler.compile_function(&module, func_atom.clone(), 1),
-        Err(JitError::UnsupportedOpcode {
-            name: "ModuleValue-Image"
-        })
-    ));
-
     let jit_result = run_or_interpret(
         &mut cache,
         &mut compiler,
         &module,
-        func_atom,
+        func_atom.clone(),
         1,
         &args,
         bif_table.as_ref(),
@@ -2297,6 +2290,10 @@ fn select_val_float_key_does_not_match_int_scrutinee() {
         Term::int(99),
         "JIT: Int(1) must not match Float(1.0) in select_val (=:= semantics); \
          result 42 would indicate numeric coercion bug"
+    );
+    assert!(
+        cache.get_compiled(module.module(), &func_atom, 1).is_some(),
+        "the exact activated owner must bind and cache the image-backed float case"
     );
 }
 
@@ -2831,7 +2828,7 @@ fn s3b_self_tail_loop_yields_on_a_spent_budget() {
             &bif_table,
             &mut fcalls,
             true,
-            None,
+            Some(&module),
             &epoch,
             None,
         ) {
@@ -2846,7 +2843,10 @@ fn s3b_self_tail_loop_yields_on_a_spent_budget() {
                 );
             }
             // Cold (below the hotness threshold): keep warming up.
-            LeafJitOutcome::NotCompiled | LeafJitOutcome::InterpreterOnly => {}
+            LeafJitOutcome::NotCompiled => {}
+            LeafJitOutcome::InterpreterOnly => {
+                panic!("the supported self-tail loop became permanently interpreter-only")
+            }
             LeafJitOutcome::Unwound { .. } => {
                 panic!("a self-tail loop must yield, not unwind (non-tail recursion path)")
             }
@@ -3376,9 +3376,10 @@ fn tier2_fixnum_bif2_comparison_deopts_on_float_operand() {
 /// (a leaf) but its float operands guard-miss the Tier-2 fixnum fast path on every
 /// call, so every native run deopts. Through the live hook: after the hotness warm-up
 /// compiles it and it has deopted `JIT_DEOPT_DEMOTE_THRESHOLD` times, the hook must
-/// return `InterpreterOnly`. The result stays correct (4.0) throughout -- each deopt
-/// re-runs the add in the interpreter. This also protects the shipped Tier-2 fast
-/// paths (arithmetic + comparisons) from deopt-thrash on float/bignum-heavy leaves.
+/// return `InterpreterOnly`. Each live deopt restores the exact arguments and leaves
+/// the reduction budget for the owning dispatcher to re-run the add in the
+/// interpreter. This also protects the shipped Tier-2 fast paths (arithmetic and
+/// comparisons) from deopt-thrash on float/bignum-heavy leaves.
 #[cfg(feature = "unsafe-jit")]
 #[test]
 fn deopt_backstop_demotes_a_persistently_deopting_leaf() {
@@ -3394,8 +3395,6 @@ fn deopt_backstop_demotes_a_persistently_deopting_leaf() {
         .expect("the Cranelift leaf JIT must be available in its own backend test");
     let epoch = Arc::new(dreamvm_interp::CodeLoadEpoch::new());
     let mut x_regs = vec![Term::nil(); 1024];
-    let expected = Term::float(4.0);
-
     // 64 iterations comfortably exceeds JIT_HOTNESS_THRESHOLD (compile) +
     // JIT_DEOPT_DEMOTE_THRESHOLD (demote).
     let mut demoted = false;
@@ -3411,7 +3410,7 @@ fn deopt_backstop_demotes_a_persistently_deopting_leaf() {
             &bif_table,
             &mut fcalls,
             false,
-            None,
+            Some(&module),
             &epoch,
             None,
         ) {
@@ -3419,14 +3418,20 @@ fn deopt_backstop_demotes_a_persistently_deopting_leaf() {
                 demoted = true;
                 break;
             }
-            LeafJitOutcome::Ran(r) => {
+            LeafJitOutcome::NotCompiled => {
+                assert_eq!(x_regs[0], Term::float(1.5));
+                assert_eq!(x_regs[1], Term::float(2.5));
                 assert_eq!(
-                    r.expect("add(1.5, 2.5) must succeed"),
-                    expected,
-                    "every deopt re-run must give the correct float result (4.0)"
+                    fcalls, 4000,
+                    "a live native miss leaves reductions for the caller's interpreter re-run"
                 );
             }
-            LeafJitOutcome::NotCompiled | LeafJitOutcome::Yielded => {}
+            LeafJitOutcome::Ran(_) => {
+                panic!("a live specialization miss must return to its owning dispatcher")
+            }
+            LeafJitOutcome::Yielded => {
+                panic!("a non-recursive leaf must not yield")
+            }
             LeafJitOutcome::Unwound { .. } => {
                 panic!("a non-recursive leaf must never unwind")
             }
