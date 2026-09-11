@@ -3,6 +3,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -446,24 +449,136 @@ fn selected_higher_order_callbacks_bypass_the_default_pending_stack() {
         );
     }
 
-    let run_loop = read("crates/dreamvm-sched/src/run_loop/mod.rs");
-    let park_start = run_loop
+    let run_loop_source = read("crates/dreamvm-sched/src/run_loop/mod.rs");
+    let run_loop = rust_source::code(&run_loop_source);
+    let external_start = run_loop
+        .find(
+            "Err(InterpError::ApplyFunRequested {\n                    execution:\n                        execution @ dreamvm_error::ApplyFunExecution::ExternalAutoloadPending",
+        )
+        .expect("the default scheduler retains the external-fun autoload arm");
+    assert!(has_immediate_attribute(
+        &run_loop_source,
+        external_start,
+        default_only
+    ));
+    let generic_start = run_loop
         .find("Err(InterpError::ApplyFunRequested {\n                    execution,")
         .expect("the default scheduler retains the apply-fun park arm");
-    assert!(has_immediate_attribute(&run_loop, park_start, default_only));
-    let park_end = run_loop[park_start..]
+    assert!(external_start < generic_start);
+    let external = &run_loop[external_start..generic_start];
+    let external_push = external
+        .find("task.interp.pending_apply_fun.push(PendingApplyFun {")
+        .expect("external autoload roots its exact continuation");
+    let external_balance = external
+        .find("task.interp.higher_order_continuations_are_balanced()")
+        .expect("external autoload proves caller and continuation balance");
+    let external_wait = external
+        .find("proc.status = ProcessStatus::Waiting")
+        .expect("external autoload parks only after installing roots");
+    let external_effect = external
+        .find("post_effect = PostBeamSlotEffect::Autoload")
+        .expect("external autoload exposes its effect last");
+    assert!(
+        external_push < external_balance
+            && external_balance < external_wait
+            && external_wait < external_effect
+    );
+    assert!(!external.contains("take_callable_admission_future()"));
+
+    assert!(has_immediate_attribute(
+        &run_loop_source,
+        generic_start,
+        default_only
+    ));
+    let generic_end = run_loop[generic_start..]
         .find("Err(InterpError::HaltCalled)")
-        .map(|offset| park_start + offset)
+        .map(|offset| generic_start + offset)
         .expect("the next scheduler error arm bounds apply-fun parking");
-    let park = &run_loop[park_start..park_end];
-    assert!(park.contains("task.interp.pending_apply_fun.push(PendingApplyFun {"));
-    assert!(park.contains("take_callable_admission_future()"));
-    assert_eq!(run_loop.matches("task.interp.pending_apply_fun").count(), 1);
+    let generic = &run_loop[generic_start..generic_end];
+    assert!(generic.contains("task.interp.pending_apply_fun.push(PendingApplyFun {"));
+    assert!(generic.contains("take_callable_admission_future()"));
+    assert!(!generic.contains("ExternalAutoloadPending"));
+    assert_eq!(
+        run_loop
+            .matches("task.interp.pending_apply_fun.push(PendingApplyFun {")
+            .count(),
+        2,
+        "only the two cfg-default scheduler arms may install legacy apply-fun continuations"
+    );
+
+    let settled_start = run_loop
+        .find("Err(InterpError::ExternalFunAutoloadResolved { module })")
+        .expect("the resolved external callback has an exact settlement arm");
+    assert!(has_immediate_attribute(
+        &run_loop_source,
+        settled_start,
+        default_only
+    ));
+    let settled_end = run_loop[settled_start..]
+        .find("Err(InterpError::ApplyFunRequested {")
+        .map(|offset| settled_start + offset)
+        .expect("apply-fun admission bounds resolved waiter settlement");
+    rust_source::ordered(
+        &run_loop[settled_start..settled_end],
+        &[
+            ".discard_waiter_exact(&erl_pid, &module)",
+            "proc.status = ProcessStatus::Runnable",
+            "RunResult::Yielded(erl_pid)",
+        ],
+    );
+
+    let coordinator_source = read("crates/dreamvm-sched/src/autoload.rs");
+    let coordinator_begin = rust_source::item(
+        &coordinator_source,
+        "pub(crate) fn begin(&mut self, module: &AtomIndex, caller: &DreamPid)",
+    );
+    let coordinator_begin_code = rust_source::code(coordinator_begin);
+    assert!(coordinator_begin_code.contains("self.completions.get(&caller_key)"));
+    assert!(!coordinator_begin_code.contains("self.completions.remove(&caller_key)"));
+    rust_source::ordered(
+        &coordinator_begin_code,
+        &[
+            "self.completions.get(&caller_key)",
+            "BeginFlight::CompletionPending",
+        ],
+    );
+
+    let completion_pending_start = run_loop
+        .find("AutoloadRequest::CompletionPending => {")
+        .expect("the default post-effect recognizes a retained completion");
+    assert!(has_immediate_attribute(
+        &run_loop_source,
+        completion_pending_start,
+        default_only
+    ));
+    let completion_pending_end = run_loop[completion_pending_start..]
+        .find("AutoloadRequest::Failed(")
+        .map(|offset| completion_pending_start + offset)
+        .expect("the failure arm bounds the retained-completion branch");
+    let completion_pending = &run_loop[completion_pending_start..completion_pending_end];
+    assert!(completion_pending.contains("resume_beam_after_autoload(&pid, None)"));
+    for forbidden in [
+        "take_completion",
+        "discard_waiter",
+        "failed_autoload",
+        "trace_autoload",
+    ] {
+        assert!(
+            !completion_pending.contains(forbidden),
+            "the post-effect may only make the retained-terminal caller runnable: {forbidden}",
+        );
+    }
+    let slot_completion = declaration_body(&run_loop, "fn apply_autoload_completion(");
+    assert!(slot_completion.contains(".take_completion(pid)"));
 
     let import = run_loop
         .find("use dreamvm_process::PendingApplyFun;")
         .expect("the default scheduler imports its exact continuation owner");
-    assert!(has_immediate_attribute(&run_loop, import, default_only));
+    assert!(has_immediate_attribute(
+        &run_loop_source,
+        import,
+        default_only
+    ));
 }
 
 #[test]

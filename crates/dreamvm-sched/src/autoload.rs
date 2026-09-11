@@ -41,6 +41,8 @@ impl ModuleLoadIntentId {
 pub(crate) enum BeginFlight {
     Leader(FlightId),
     Waiting,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    CompletionPending,
 }
 
 #[derive(Debug, Clone)]
@@ -116,9 +118,21 @@ impl AutoloadCoordinator {
             .expect("an autoload participant belongs to this VM")
     }
 
-    /// Start a load, join the existing load, or reject a hook waiting on itself.
+    /// Start a load, join the existing load, or observe a retained completion.
+    ///
+    /// The default higher-order retry may re-enter after a generic wake raced
+    /// its completion. `CompletionPending` never consumes that terminal; slot
+    /// entry remains its sole consumer and cannot start a duplicate flight.
     pub(crate) fn begin(&mut self, module: &AtomIndex, caller: &DreamPid) -> BeginFlight {
         let caller_key = self.pid_key(caller);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        if let Some((completed_module, _)) = self.completions.get(&caller_key) {
+            assert_eq!(
+                completed_module, module,
+                "an autoload completion belongs to the caller's exact module"
+            );
+            return BeginFlight::CompletionPending;
+        }
         if let Some(flight) = self.flights.get_mut(module) {
             let inserted = flight.waiters.insert(caller_key, caller.clone()).is_none();
             if let Some(existing) = self.waiter_flights.insert(caller_key, module.clone()) {
@@ -409,6 +423,38 @@ impl AutoloadCoordinator {
             );
         }
     }
+
+    /// Retire only one exact process/module waiter relationship.
+    ///
+    /// A higher-order callback can resolve because another owner published the
+    /// module before its own flight completed. The callback must yield and
+    /// remove that old membership before it may request another module. A
+    /// mismatched module is an ownership invariant violation, not permission
+    /// to discard an unrelated flight.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub(crate) fn discard_waiter_exact(&mut self, pid: &DreamPid, module: &AtomIndex) {
+        let key = self.pid_key(pid);
+        if let Some((completed_module, _)) = self.completions.remove(&key) {
+            assert_eq!(
+                completed_module, *module,
+                "an autoload completion belongs to the caller's exact module"
+            );
+        }
+        if let Some(indexed_module) = self.waiter_flights.remove(&key) {
+            assert_eq!(
+                indexed_module, *module,
+                "an autoload waiter belongs to the caller's exact module"
+            );
+            let flight = self
+                .flights
+                .get_mut(module)
+                .expect("indexed autoload waiter flight must exist");
+            assert!(
+                flight.waiters.remove(&key).is_some(),
+                "autoload waiter index out of sync"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -459,6 +505,25 @@ mod tests {
                 Some((_, AutoloadCompletion::Loaded))
             ));
         }
+    }
+
+    #[test]
+    fn same_waiter_rejoins_its_live_module_flight_without_duplication() {
+        let mut coordinator = coordinator();
+        let module = module("same_live_rejoin");
+        let waiter = pid(1);
+        let flight = match coordinator.begin(&module, &waiter) {
+            BeginFlight::Leader(flight) => flight,
+            other => panic!("unexpected first result: {other:?}"),
+        };
+
+        assert!(matches!(
+            coordinator.begin(&module, &waiter),
+            BeginFlight::Waiting
+        ));
+        let wake = coordinator.complete(&module, flight, AutoloadCompletion::Loaded);
+        assert_eq!(wake.processes, [waiter]);
+        assert!(coordinator.waiter_flights.is_empty());
     }
 
     #[test]
@@ -550,6 +615,57 @@ mod tests {
                 if detail == "thread submission failed"
         ));
         assert!(coordinator.waiter_flights.is_empty());
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn same_waiter_observes_pending_terminal_without_starting_a_second_flight() {
+        let mut coordinator = coordinator();
+        let module = module("completed_rejoin");
+        let waiter = pid(1);
+        let flight = match coordinator.begin(&module, &waiter) {
+            BeginFlight::Leader(flight) => flight,
+            other => panic!("unexpected first result: {other:?}"),
+        };
+        let completion = coordinator.complete(&module, flight, AutoloadCompletion::NoFile);
+        assert_eq!(completion.processes, std::slice::from_ref(&waiter));
+
+        assert!(matches!(
+            coordinator.begin(&module, &waiter),
+            BeginFlight::CompletionPending
+        ));
+        assert!(!coordinator.has_active_flights());
+        assert!(matches!(
+            coordinator.take_completion(&waiter),
+            Some((completed_module, AutoloadCompletion::NoFile))
+                if completed_module == module
+        ));
+        assert!(coordinator.take_completion(&waiter).is_none());
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn exact_waiter_settlement_allows_a_later_module_without_overtaking() {
+        let mut coordinator = coordinator();
+        let first_module = module("settled_first");
+        let second_module = module("later_second");
+        let waiter = pid(1);
+        assert!(matches!(
+            coordinator.begin(&first_module, &waiter),
+            BeginFlight::Leader(_)
+        ));
+
+        coordinator.discard_waiter_exact(&waiter, &first_module);
+
+        assert!(matches!(
+            coordinator.begin(&second_module, &waiter),
+            BeginFlight::Leader(_)
+        ));
+        assert_eq!(coordinator.waiter_flights.get(&(1, 0)), Some(&second_module));
+        assert!(coordinator
+            .flights
+            .get(&first_module)
+            .is_some_and(|flight| flight.waiters.is_empty()));
     }
 
     #[test]

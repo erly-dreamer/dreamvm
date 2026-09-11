@@ -527,17 +527,6 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
-- **Complete default native higher-order external-fun autoload through the
-  staged callback continuation.** The default `setup_closure_entry` still
-  returns unresolved `fun M:F/A` callbacks to the synchronous fallback, which
-  cannot park a higher-order BIF while the scheduler loads `M`. Extend the
-  existing `ApplyFunExecution` and `PendingApplyFun` roots so the exact fun,
-  ordered arguments, caller owner, and continuation survive the wait and a
-  spurious wake restores the same pending callback. The handler disposition is
-  already fixed: only the stock `error_handler` may create that autoload work;
-  a callable custom handler runs first and a missing custom callback raises the
-  exact target-MFA `undef`. Keep the selected composition on its ordinary
-  resident `CallFun` route.
 - **Apply the external-function handler disposition to dynamic `apply/2`
   export misses.** `prepare_apply2_dispatch` correctly keeps a local closure's
   absent generation on the `undefined_lambda/3` path, and an absent external

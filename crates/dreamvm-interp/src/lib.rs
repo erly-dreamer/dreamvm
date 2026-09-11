@@ -3743,6 +3743,22 @@ pub enum InterpError {
         resume_ip: usize,
     },
 
+    /// A parked higher-order external fun resolved without consuming the
+    /// scheduler coordinator's old waiter membership in this slot.
+    ///
+    /// The callback or exact exception is fully staged, but no callback
+    /// instruction may execute until the scheduler removes that exact
+    /// `(pid, module)` membership. This rootless control terminal prevents a
+    /// later callback from requesting a different module while the old waiter
+    /// index is still authoritative.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[doc(hidden)]
+    #[error("higher-order external autoload resolved: {module:?}")]
+    ExternalFunAutoloadResolved {
+        /// Exact module whose previous waiter membership must be retired.
+        module: AtomIndex,
+    },
+
     /// A higher-order BIF returned `NativeOutcome::ApplyFunCall { cont, execution }` (#54).
     ///
     /// Analogous to [`Self::Trapped`] for async I/O BIFs. The dispatcher
@@ -3773,6 +3789,11 @@ pub enum InterpError {
         /// Stored on `PendingApplyFun.resume_ip`; bytecode execution uses its
         /// staged entry IP instead.
         resume_ip: usize,
+        /// Whether the higher-order call consumed its outer raise-site frame.
+        /// The scheduler stores this beside the continuation so later callback
+        /// iterations preserve the original tail position.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        omit_raise_site_frame: bool,
         /// The HO BIF's typed iteration continuation, to be stored on
         /// the interpreter's `pending_apply_fun` stack by the scheduler.
         ///
@@ -14343,6 +14364,8 @@ fn contain_inline_apply_control<P: SchedulingPolicy>(
         InterpError::WaitingForMessage { .. }
         | InterpError::WaitingForTimeout { .. }
         | InterpError::ModuleNotLoaded { .. } => suspended(),
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        InterpError::ExternalFunAutoloadResolved { .. } => suspended(),
         #[cfg(feature = "term-heap-kernel-migration")]
         InterpError::ResidentExceptionUncaughtReady { terminal } => {
             contain_inline_owned_drop(terminal);
@@ -21237,6 +21260,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         target_module: &AtomIndex,
         target_function: &AtomIndex,
         args: &[Term],
+        target_owner: Option<ExecutionModuleOwner>,
         ctx: Option<&mut ProcessBifCtx<'_>>,
     ) -> Result<Option<ApplyFunExecution>, Exception> {
         let mut callable = None;
@@ -21267,8 +21291,30 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             },
         };
 
-        let (handler_owner, entry_ip) = match disposition {
-            UndefinedFunctionHandlerDisposition::StockDefault => return Ok(None),
+        let (handler_owner, entry_ip, handler_args) = match disposition {
+            UndefinedFunctionHandlerDisposition::StockDefault => {
+                let Some(target_owner) = target_owner else {
+                    return Ok(None);
+                };
+                let Some(entry_ip) = target_owner
+                    .module()
+                    .resolve_exported_function(handle_undefined_function_atom_index().atom(), 2)
+                else {
+                    return Err(Exception::undef_with_mfa_no_interner(
+                        Term::atom_indexed(target_module.clone()),
+                        Term::atom_indexed(target_function.clone()),
+                        args_list_from_slice(args),
+                    ));
+                };
+                (
+                    target_owner,
+                    entry_ip,
+                    vec![
+                        Term::atom_indexed(target_function.clone()),
+                        args_list_from_slice(args),
+                    ],
+                )
+            }
             UndefinedFunctionHandlerDisposition::CustomMissingTerminal => {
                 return Err(Exception::undef_with_mfa_no_interner(
                     Term::atom_indexed(target_module.clone()),
@@ -21277,14 +21323,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 ));
             }
             UndefinedFunctionHandlerDisposition::CustomDispatched => {
-                callable.expect("a dispatched native higher-order handler retains its exact export")
+                let (owner, entry_ip) = callable
+                    .expect("a dispatched native higher-order handler retains its exact export");
+                (
+                    ExecutionModuleOwner::activated(owner),
+                    entry_ip,
+                    vec![
+                        Term::atom_indexed(target_module.clone()),
+                        Term::atom_indexed(target_function.clone()),
+                        args_list_from_slice(args),
+                    ],
+                )
             }
         };
 
-        self.ensure_x(2);
-        self.x_regs[0] = Term::atom_indexed(target_module.clone());
-        self.x_regs[1] = Term::atom_indexed(target_function.clone());
-        self.x_regs[2] = args_list_from_slice(args);
+        self.ensure_x(handler_args.len() - 1);
+        for (index, arg) in handler_args.into_iter().enumerate() {
+            self.x_regs[index] = arg;
+        }
         self.call_stack.push(ReturnFrame {
             return_ip: APPLY_FUN_RETURN_SENTINEL,
             return_module: None,
@@ -21293,7 +21349,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return_trace: None,
         });
         self.ip = entry_ip;
-        self.dispatch_module = Some(ExecutionModuleOwner::activated(handler_owner));
+        self.dispatch_module = Some(handler_owner);
         Ok(Some(ApplyFunExecution::Bytecode { entry_ip }))
     }
 
@@ -21690,6 +21746,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.ho_caller_modules
             .push(ExecutionModuleOwner::activated(caller));
         self.pending_apply_fun.push(pending);
+    }
+
+    /// Whether every default-runtime higher-order continuation retains its
+    /// exact caller generation.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[doc(hidden)]
+    pub fn higher_order_continuations_are_balanced(&self) -> bool {
+        self.pending_apply_fun.len() == self.ho_caller_modules.len()
+    }
+
+    /// Whether this interpreter has saved an exact owner for its next slot.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[doc(hidden)]
+    pub fn has_saved_dispatch_owner(&self) -> bool {
+        self.dispatch_module.is_some()
     }
 
     /// Mint the interpreter-owned zero-root segment authorities.
@@ -43370,17 +43441,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// scheduler slot and enter through the ordinary MFA dispatcher. The
     /// uniform rule covers every native outcome, including future extensions,
     /// without maintaining a second suspension inventory.
-    /// `Ok(None)` covers unresolved external-fun targets only while the stock
-    /// error handler still owns the later autoload decision. A callable custom
+    /// `Ok(None)` covers unresolved external-fun targets only when no scheduler
+    /// context can own the later autoload continuation. A callable custom
     /// handler is staged here, while a missing custom callback returns the
     /// exact target-MFA `undef` terminal.
     ///
-    /// After `Ok(Some(execution))` returns:
-    /// - bytecode execution has `self.ip` at the closure's entry label offset;
-    ///   native execution carries a registry handle instead.
-    /// - `self.call_stack` has `APPLY_FUN_RETURN_SENTINEL` on top.
-    /// - `self.x_regs[0..arity]` hold `args`; `self.x_regs[arity..]` hold
-    ///   the closure's captured environment (env slots).
+    /// A callable `Ok(Some(execution))` installs the callback's sentinel, IP or
+    /// native handle, and X-register arguments. A stock-handler external fun
+    /// whose module is absent instead returns an unentered rooted autoload
+    /// carrier; the scheduler parks it before any callback mutation.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn setup_closure_entry(
         &mut self,
@@ -43500,59 +43569,44 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
             }
 
-            // Resolve the target user module (home or published table). On any
-            // failure, fall back to the synchronous path so its established
-            // error semantics (badfun / undef) apply unchanged.
-            let _target_module = if let Some(home) = self.module.as_ref()
-                && home
-                    .atom(home.module().name)
-                    .is_some_and(|name| name == &closure.module)
-            {
-                Arc::clone(home)
-            } else {
-                let from_table = self
-                    .module_table
-                    .as_ref()
-                    .and_then(|mt| mt.get(&closure.module))
-                    .map(Arc::clone);
-                match from_table {
-                    Some(m) => m,
-                    None => {
-                        #[cfg(feature = "term-heap-kernel-migration")]
-                        return Err(Exception::undef_with_lambda_frame(
-                            fun_term.clone(),
-                            args_list_from_slice(args),
-                        ));
-                        #[cfg(not(feature = "term-heap-kernel-migration"))]
-                        return self.setup_unresolved_external_fun_handler(
-                            &closure.module,
-                            &closure.function,
-                            args,
-                            ctx.as_deref_mut(),
-                        );
-                    }
-                }
-            };
-
             // An external fun runs the latest current generation. The loaded
-            // module check above only establishes visibility; execution is
-            // admitted through the code server's exact generation.
+            // module table is only a visibility cache; execution is admitted
+            // through the code server's exact current generation. A stock
+            // handler with no current owner stages the original callback for
+            // scheduler-owned autoload before any argument/register mutation.
             let Some(target_owner) = acquire_external_fun_generation(
                 &closure.module,
                 ctx.as_deref().and_then(|c| c.code_server.as_deref()),
             ) else {
-                #[cfg(feature = "term-heap-kernel-migration")]
-                return Err(Exception::undef_with_lambda_frame(
-                    fun_term.clone(),
-                    args_list_from_slice(args),
-                ));
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                return self.setup_unresolved_external_fun_handler(
+                let handler = self.setup_unresolved_external_fun_handler(
                     &closure.module,
                     &closure.function,
                     args,
+                    None,
                     ctx.as_deref_mut(),
-                );
+                )?;
+                if handler.is_some() {
+                    return Ok(handler);
+                }
+                if ctx
+                    .as_deref()
+                    .and_then(|ctx| ctx.code_server.as_deref())
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+                if self.autoload_already_failed(&closure.module) {
+                    return Err(Exception::undef_with_mfa_no_interner(
+                        Term::atom_indexed(closure.module.clone()),
+                        Term::atom_indexed(closure.function.clone()),
+                        args_list_from_slice(args),
+                    ));
+                }
+                return Ok(Some(ApplyFunExecution::ExternalAutoloadPending {
+                    target_module: closure.module.clone(),
+                    fun_term: fun_term.clone(),
+                    args: args.to_vec(),
+                }));
             };
             let target_module = target_owner.module();
 
@@ -43565,16 +43619,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             let Some(entry_ip) =
                 target_module.resolve_exported_function(closure.function.atom(), closure.arity)
             else {
-                #[cfg(feature = "term-heap-kernel-migration")]
-                return Err(Exception::undef_with_lambda_frame(
-                    fun_term.clone(),
-                    args_list_from_slice(args),
-                ));
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 return self.setup_unresolved_external_fun_handler(
                     &closure.module,
                     &closure.function,
                     args,
+                    Some(target_owner),
                     ctx.as_deref_mut(),
                 );
             };
@@ -46977,6 +47026,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.process.restore_direct_callable_admission();
         self.process.restore_module_activation_retry_x0();
         #[cfg(not(feature = "term-heap-kernel-migration"))]
+        self.resume_pending_external_fun_autoload()?;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.resume_pending_callable_admission()?;
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         while matches!(
@@ -47617,6 +47668,152 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         step
     }
 
+    /// Re-resolve one stock-handler external callback after a scheduler wake
+    /// for its shared module flight.
+    ///
+    /// A scheduler wake can race the flight completion. In that case the
+    /// target still has no current generation, so this restores the exact
+    /// rooted callback and restricted caller owner before rejoining the same
+    /// `(pid, module)` flight. The native higher-order BIF and its continuation
+    /// are never entered a second time.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn resume_pending_external_fun_autoload(&mut self) -> Result<(), InterpError> {
+        let Some(pending) = self.process.pending_apply_fun.last_mut() else {
+            return Ok(());
+        };
+        let execution =
+            std::mem::replace(&mut pending.execution, ApplyFunExecution::NativeInFlight);
+        let ApplyFunExecution::ExternalAutoloadPending {
+            target_module,
+            fun_term,
+            args,
+        } = execution
+        else {
+            pending.execution = execution;
+            return Ok(());
+        };
+
+        let omit_raise_site_frame = pending.omit_raise_site_frame;
+        if self.process.autoload_already_failed(&target_module) {
+            self.process.pending_apply_fun.pop();
+            let caller = self
+                .process
+                .ho_caller_modules
+                .pop()
+                .expect("pending external autoload retains its caller owner");
+            drop(self.cur_module.replace(caller));
+            let closure = match fun_term.view() {
+                ReprView::Fun(closure) => closure,
+                _ => unreachable!("pending external autoload retains its external fun"),
+            };
+            let exception = Exception::undef_with_mfa_no_interner(
+                Term::atom_indexed(target_module.clone()),
+                Term::atom_indexed(closure.function.clone()),
+                args_list_from_slice(&args),
+            );
+            self.process.exception = Some(if omit_raise_site_frame {
+                exception.with_omitted_raise_site_frame()
+            } else {
+                exception
+            });
+            self.save_dispatch_module();
+            return Err(InterpError::ExternalFunAutoloadResolved {
+                module: target_module,
+            });
+        }
+
+        assert!(
+            self.process.dispatch_module.is_none(),
+            "slot entry moved the restricted higher-order caller owner into the dispatcher"
+        );
+        self.process.dispatch_module = Some(self.cur_module.owner().shared_execution_handle());
+        let setup =
+            self.process
+                .setup_closure_entry(&fun_term, &args, self.proc_ctx.as_deref_mut());
+        match setup {
+            Ok(Some(ApplyFunExecution::ExternalAutoloadPending { .. })) => {
+                self.process
+                    .pending_apply_fun
+                    .last_mut()
+                    .expect("the autoload retry retains its continuation")
+                    .execution = ApplyFunExecution::ExternalAutoloadPending {
+                    target_module: target_module.clone(),
+                    fun_term,
+                    args,
+                };
+                self.save_dispatch_module();
+                Err(InterpError::ModuleNotLoaded {
+                    module: target_module,
+                    resume_ip: self.process.ip,
+                })
+            }
+            Ok(Some(execution)) => {
+                self.process
+                    .pending_apply_fun
+                    .last_mut()
+                    .expect("the loaded callback retains its continuation")
+                    .execution = execution;
+                let closure_owner = self
+                    .process
+                    .dispatch_module
+                    .take()
+                    .expect("the loaded callback installed its execution owner");
+                drop(self.cur_module.replace(closure_owner));
+                self.save_dispatch_module();
+                Err(InterpError::ExternalFunAutoloadResolved {
+                    module: target_module,
+                })
+            }
+            Ok(None) => {
+                self.process.pending_apply_fun.pop();
+                let caller = self
+                    .process
+                    .ho_caller_modules
+                    .pop()
+                    .expect("pending external autoload retains its caller owner");
+                drop(self.cur_module.replace(caller));
+                drop(self.process.dispatch_module.take());
+                let closure = match fun_term.view() {
+                    ReprView::Fun(closure) => closure,
+                    _ => unreachable!("pending external autoload retains its external fun"),
+                };
+                let exception = Exception::undef_with_mfa_no_interner(
+                    Term::atom_indexed(target_module.clone()),
+                    Term::atom_indexed(closure.function.clone()),
+                    args_list_from_slice(&args),
+                );
+                self.process.exception = Some(if omit_raise_site_frame {
+                    exception.with_omitted_raise_site_frame()
+                } else {
+                    exception
+                });
+                self.save_dispatch_module();
+                Err(InterpError::ExternalFunAutoloadResolved {
+                    module: target_module,
+                })
+            }
+            Err(exception) => {
+                self.process.pending_apply_fun.pop();
+                let caller = self
+                    .process
+                    .ho_caller_modules
+                    .pop()
+                    .expect("pending external autoload retains its caller owner");
+                drop(self.cur_module.replace(caller));
+                drop(self.process.dispatch_module.take());
+                self.process.exception = Some(if omit_raise_site_frame {
+                    exception.with_omitted_raise_site_frame()
+                } else {
+                    exception
+                });
+                self.save_dispatch_module();
+                Err(InterpError::ExternalFunAutoloadResolved {
+                    module: target_module,
+                })
+            }
+        }
+    }
+
     /// Re-resolve a higher-order callback whose old-generation admission was
     /// closed by an in-flight purge. The trap result in X0 is only a wakeup
     /// placeholder; the original fun and arguments live in `PendingApplyFun`.
@@ -47748,7 +47945,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn retain_higher_order_caller(&mut self, execution: &ApplyFunExecution) {
-        if matches!(execution, ApplyFunExecution::NativePending { .. }) {
+        if matches!(
+            execution,
+            ApplyFunExecution::NativePending { .. }
+                | ApplyFunExecution::ExternalAutoloadPending { .. }
+        ) {
             self.retain_native_higher_order_caller();
         } else {
             self.process.ho_caller_modules.push(self.cur_module.take());
@@ -47786,10 +47987,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         cont: ApplyFunContinuation,
         execution: ApplyFunExecution,
     ) -> Result<DispatchStep, InterpError> {
-        // A purge-pending callback has not entered the closure yet, so no new
-        // sentinel exists to pop. Settle the tail caller now and let the retry
-        // push the callback sentinel only after exact admission succeeds.
-        if matches!(&execution, ApplyFunExecution::AdmissionPending { .. }) {
+        // An admission- or autoload-pending callback has not entered the
+        // closure yet, so no new sentinel exists to pop. Settle the tail caller
+        // now and let the retry push the callback sentinel only after exact
+        // admission succeeds.
+        if matches!(
+            &execution,
+            ApplyFunExecution::AdmissionPending { .. }
+                | ApplyFunExecution::ExternalAutoloadPending { .. }
+        ) {
             let resume_ip = match self.process.call_stack.last() {
                 Some(frame) if frame.return_ip == APPLY_FUN_RETURN_SENTINEL => {
                     APPLY_FUN_TAIL_RETURN
@@ -47809,10 +48015,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 None => APPLY_FUN_TAIL_RETURN,
             };
-            self.process.ho_caller_modules.push(self.cur_module.take());
+            self.retain_higher_order_caller(&execution);
             return Err(InterpError::ApplyFunRequested {
                 execution,
                 resume_ip,
+                omit_raise_site_frame: true,
                 cont: Box::new(cont),
             });
         }
@@ -47857,6 +48064,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Err(InterpError::ApplyFunRequested {
             execution,
             resume_ip,
+            omit_raise_site_frame: true,
             cont: Box::new(cont),
         })
     }
@@ -52381,6 +52589,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .expect("pending higher-order continuation had no caller module");
 
         let resume_ip = pending.resume_ip;
+        let omit_raise_site_frame = pending.omit_raise_site_frame;
 
         // Every HO-BIF dispatch arm -- lists, maps, AND ETS fold -- pushes the
         // caller's module onto `ho_caller_modules` at the `ApplyFunCall` site
@@ -52588,6 +52797,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Ok(DispatchStep::Continue)
             }
             NativeOutcome::ApplyFunCall { cont, execution } => {
+                if matches!(
+                    &execution,
+                    ApplyFunExecution::ExternalAutoloadPending { .. }
+                ) {
+                    // This callback has no sentinel or callee owner yet. Keep
+                    // the exact full caller beside the continuation while a
+                    // restricted shared handle owns the wait slot, then let
+                    // the scheduler install the module flight.
+                    let wait_owner = caller_module.shared_execution_handle();
+                    self.process.ho_caller_modules.push(caller_module);
+                    drop(self.cur_module.replace(wait_owner));
+                    self.save_dispatch_module();
+                    return Err(InterpError::ApplyFunRequested {
+                        execution,
+                        resume_ip,
+                        omit_raise_site_frame,
+                        cont: Box::new(cont),
+                    });
+                }
                 if matches!(&execution, ApplyFunExecution::AdmissionPending { .. }) {
                     // The next callback has not entered and therefore installed
                     // neither a sentinel nor a callee owner. Retain the HO
@@ -52599,6 +52827,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         continuation: cont,
                         execution,
                         resume_ip,
+                        omit_raise_site_frame,
                     });
                     drop(self.cur_module.replace(wait_owner));
                     self.save_dispatch_module();
@@ -52619,6 +52848,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return Err(InterpError::ApplyFunRequested {
                         execution,
                         resume_ip,
+                        omit_raise_site_frame,
                         cont: Box::new(cont),
                     });
                 }
@@ -52644,6 +52874,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     continuation: cont,
                     execution,
                     resume_ip,
+                    omit_raise_site_frame,
                 });
                 // Continue dispatch: the next instruction is the closure entry.
                 Ok(DispatchStep::Continue)
@@ -63493,6 +63724,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             Some(Err(InterpError::ApplyFunRequested {
                                 execution,
                                 resume_ip: self.process.ip,
+                                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                                omit_raise_site_frame: false,
                                 cont: Box::new(cont),
                             }))
                         }
@@ -67793,9 +68026,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// continuation against `ip + 1`; tail routes through the shared
     /// `ho_tail_apply_fun_call` helper.
     ///
-    /// Any BIF reaching here has already run `setup_closure_entry` (the contract
-    /// for emitting `ApplyFunCall`): the closure entry is in `self.process.ip`
-    /// and the `APPLY_FUN_RETURN_SENTINEL` frame is on top of the call stack.
+    /// Any BIF reaching here has already run `setup_closure_entry`. A callable
+    /// execution has installed its entry and sentinel. An external-autoload
+    /// execution remains deliberately unentered and is parked by the scheduler
+    /// with its rooted callback and continuation.
     ///
     /// The tail arm previously hand-rolled the frame handling and faulted
     /// `UnsupportedInstruction` when the caller frame was a sentinel (a HO BIF
@@ -67821,6 +68055,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Err(InterpError::ApplyFunRequested {
                 execution,
                 resume_ip: self.process.ip + 1,
+                omit_raise_site_frame: false,
                 cont: Box::new(cont),
             });
         }
@@ -67992,6 +68227,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Err(InterpError::ApplyFunRequested {
                     execution,
                     resume_ip: outer_resume_ip,
+                    omit_raise_site_frame: false,
                     cont: Box::new(cont),
                 })
             }
@@ -69458,6 +69694,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(InterpError::ApplyFunRequested {
                     execution,
                     resume_ip: self.process.ip + 1,
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    omit_raise_site_frame: false,
                     cont: Box::new(cont),
                 });
             }
@@ -69541,6 +69779,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(InterpError::ApplyFunRequested {
                     execution,
                     resume_ip: self.process.ip + 1,
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    omit_raise_site_frame: false,
                     cont: Box::new(cont),
                 });
             }
@@ -69609,6 +69849,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(InterpError::ApplyFunRequested {
                     execution,
                     resume_ip: self.process.ip + 1,
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    omit_raise_site_frame: false,
                     cont: Box::new(cont),
                 });
             }
@@ -69720,6 +69962,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(InterpError::ApplyFunRequested {
                     execution,
                     resume_ip: self.process.ip + 1,
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    omit_raise_site_frame: false,
                     cont: Box::new(cont),
                 });
             }
@@ -69793,6 +70037,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(InterpError::ApplyFunRequested {
                     execution,
                     resume_ip: self.process.ip + 1,
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    omit_raise_site_frame: false,
                     cont: Box::new(cont),
                 });
             }
@@ -69849,6 +70095,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(InterpError::ApplyFunRequested {
                     execution,
                     resume_ip: self.process.ip + 1,
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    omit_raise_site_frame: false,
                     cont: Box::new(cont),
                 });
             }
@@ -70285,6 +70533,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return Err(InterpError::ApplyFunRequested {
                         execution,
                         resume_ip: self.process.ip + 1,
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        omit_raise_site_frame: false,
                         cont: Box::new(cont),
                     });
                 }
@@ -70329,6 +70579,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         return Err(InterpError::ApplyFunRequested {
                             execution,
                             resume_ip: self.process.ip + 1,
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
+                            omit_raise_site_frame: false,
                             cont: Box::new(cont),
                         });
                     }
@@ -88209,6 +88461,8 @@ mod tests {
                 },
                 execution: ApplyFunExecution::Bytecode { entry_ip: 0 },
                 resume_ip: 7,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                omit_raise_site_frame: false,
             });
 
         let caller_module = minimal_module(vec![Instruction::Return]);
@@ -88254,6 +88508,8 @@ mod tests {
                 },
                 execution: ApplyFunExecution::Bytecode { entry_ip: 0 },
                 resume_ip: 7,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                omit_raise_site_frame: false,
             });
         let caller_module = minimal_module(vec![Instruction::Return]);
         process
@@ -88329,6 +88585,162 @@ mod tests {
             kind: dreamvm_term::FunKind::External,
             creator: None,
         })
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn seed_pending_external_autoload(
+        process: &mut ProcessImpl<LatencyPolicy>,
+        caller: &Arc<ActivatedExecutionModule>,
+        target_module: AtomIndex,
+        fun_term: Term,
+        args: Vec<Term>,
+    ) {
+        process.module = Some(Arc::clone(caller));
+        process.dispatch_module = Some(ExecutionModuleOwner::activated(Arc::clone(caller)));
+        process
+            .ho_caller_modules
+            .push(ExecutionModuleOwner::activated(Arc::clone(caller)));
+        process
+            .pending_apply_fun
+            .push(dreamvm_process::PendingApplyFun {
+                continuation: ApplyFunContinuation::MapsUpdateWith3 {
+                    pairs: Vec::new(),
+                    key: Term::nil(),
+                    idx: 0,
+                },
+                execution: ApplyFunExecution::ExternalAutoloadPending {
+                    target_module,
+                    fun_term,
+                    args,
+                },
+                resume_ip: 19,
+                omit_raise_site_frame: true,
+            });
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn external_autoload_prelude_yields_settlement_before_callback_dispatch() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let module_repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("factorial"))
+            .expect("factorial fixture parses");
+        let info = module_repr.loaded_info();
+        let module = Arc::new(lower(&module_repr, &bif_table).expect("factorial fixture lowers"));
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let target_owner = activation.publish(module, info, None);
+        let target_module = atom_table.intern("factorial").expect("target atom");
+        let fun_term = external_fun(&atom_table, "factorial", "fact", 1);
+        let caller = minimal_module(vec![Instruction::Return]);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.bif_table = Some(Arc::new(bif_table.clone()));
+        seed_pending_external_autoload(
+            &mut process,
+            &caller,
+            target_module.clone(),
+            fun_term,
+            vec![Term::int(3)],
+        );
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&activation.server));
+
+        let mut dispatcher =
+            Dispatcher::<LatencyPolicy>::new(&mut process, &caller, &bif_table, Some(&mut ctx));
+        assert!(matches!(
+            dispatcher.resume_pending_external_fun_autoload(),
+            Err(InterpError::ExternalFunAutoloadResolved { module })
+                if module == target_module
+        ));
+        drop(dispatcher);
+
+        assert!(matches!(
+            process
+                .pending_apply_fun
+                .last()
+                .map(|pending| &pending.execution),
+            Some(ApplyFunExecution::Bytecode { .. })
+        ));
+        assert_eq!(process.ho_caller_modules.len(), 1);
+        assert_eq!(process.call_stack.len(), 1);
+        assert_eq!(process.x_regs[0], Term::int(3));
+        assert!(core::ptr::eq(
+            process
+                .dispatch_module
+                .as_ref()
+                .expect("resolved callback owner is saved")
+                .activated_module(),
+            target_owner.as_ref(),
+        ));
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn spurious_external_autoload_wake_restores_exact_roots_and_caller_owner() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let target_module = atom_table.intern("still_absent").expect("target atom");
+        let fun_term = external_fun(&atom_table, "still_absent", "compare", 2);
+        let caller = minimal_module(vec![Instruction::Return]);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.bif_table = Some(Arc::new(bif_table.clone()));
+        seed_pending_external_autoload(
+            &mut process,
+            &caller,
+            target_module.clone(),
+            fun_term.clone(),
+            vec![Term::int(2), Term::int(1)],
+        );
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&activation.server));
+
+        let mut dispatcher =
+            Dispatcher::<LatencyPolicy>::new(&mut process, &caller, &bif_table, Some(&mut ctx));
+        assert!(matches!(
+            dispatcher.resume_pending_external_fun_autoload(),
+            Err(InterpError::ModuleNotLoaded { module, .. }) if module == target_module
+        ));
+        drop(dispatcher);
+
+        let pending = process
+            .pending_apply_fun
+            .last()
+            .expect("spurious wake restores the continuation");
+        assert!(pending.omit_raise_site_frame);
+        assert!(matches!(
+            &pending.execution,
+            ApplyFunExecution::ExternalAutoloadPending {
+                target_module: module,
+                fun_term: restored_fun,
+                args,
+            } if module == &target_module
+                && restored_fun == &fun_term
+                && args == &[Term::int(2), Term::int(1)]
+        ));
+        assert_eq!(process.ho_caller_modules.len(), 1);
+        assert!(core::ptr::eq(
+            process.ho_caller_modules[0].activated_module(),
+            caller.as_ref(),
+        ));
+        assert!(core::ptr::eq(
+            process
+                .dispatch_module
+                .as_ref()
+                .expect("spurious wake restores the restricted caller owner")
+                .activated_module(),
+            caller.as_ref(),
+        ));
+        assert!(process.call_stack.is_empty());
     }
 
     #[test]
@@ -88484,6 +88896,8 @@ mod tests {
             },
             execution,
             resume_ip: 11,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            omit_raise_site_frame: false,
         });
         let mut future = process
             .take_callable_admission_future()
@@ -88595,6 +89009,8 @@ mod tests {
         let InterpError::ApplyFunRequested {
             execution,
             resume_ip: 77,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            omit_raise_site_frame,
             cont,
         } = error
         else {
@@ -88607,6 +89023,8 @@ mod tests {
             continuation: *cont,
             execution,
             resume_ip: 77,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            omit_raise_site_frame,
         });
         let mut future = process
             .take_callable_admission_future()
@@ -88720,6 +89138,8 @@ mod tests {
             },
             execution: ApplyFunExecution::Bytecode { entry_ip: 0 },
             resume_ip: 13,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            omit_raise_site_frame: false,
         });
         process
             .ho_caller_modules

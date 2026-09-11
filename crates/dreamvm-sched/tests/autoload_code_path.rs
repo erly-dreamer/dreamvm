@@ -13,13 +13,14 @@
 //! one is visible to the suite: plain `CallExt`
 //! (non-tail); `CallExtOnly` (tail call); the `apply` opcode (`erlang:apply/3`);
 //! `apply_last` (tail `erlang:apply/3`); and `apply_fun`, including an external
-//! comparator driven through a higher-order BIF in the selected execution-word
-//! composition. Those external-fun cases prove that the scheduler can park the
-//! caller, load the fun's module, and resume the exact callback without replay.
+//! comparator driven through a higher-order BIF in both runtime compositions.
+//! Those external-fun cases prove that the scheduler can park the caller, load
+//! the fun's module, and resume the exact callback without replay.
 //! They also cover a loaded owner with a missing export and an absent owner,
 //! proving the two catchable `undef` terminals do not enter an auto-load loop.
-//! Default native higher-order callback activation remains the next atomic
-//! autoload cut and is not claimed by this test binary yet.
+//! A later-callback tail case proves that the default native continuation does
+//! not replay an already-completed callback and preserves the discarded outer
+//! raise-site frame across the wait.
 //!
 //! The fixtures are compiled at test time with the `mise`-pinned OTP `erlc`
 //! (29.0.5): real BEAM bytes from the real toolchain, not constructed IR and
@@ -32,11 +33,13 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{
-    BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall, NativeOutcome,
-};
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifCostModel, BifRegistration, NativeOutcome};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::BifVisibility;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::{BifCostModel, BifRegistration, BifVisibility, NativeOutcome};
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerRunValue};
@@ -45,8 +48,10 @@ use dreamvm_term::BifResolver;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 static EXTERNAL_COMPARATOR_TRANSCRIPT: std::sync::Mutex<Vec<(i64, i64)>> =
+    std::sync::Mutex::new(Vec::new());
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+static LATER_ITERATION_TRANSCRIPT: std::sync::Mutex<Vec<String>> =
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -184,7 +189,64 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn fixture_bif_table() -> BifTable {
-    BifTable::new()
+    fn record_external_comparator(args: &[Term]) -> NativeOutcome {
+        let [left, right] = args else {
+            return NativeOutcome::Except(dreamvm_error::Exception::badarg_no_interner());
+        };
+        let (ReprView::Int(left), ReprView::Int(right)) = (left.view(), right.view()) else {
+            return NativeOutcome::Except(dreamvm_error::Exception::badarg_no_interner());
+        };
+        EXTERNAL_COMPARATOR_TRANSCRIPT
+            .lock()
+            .expect("external comparator transcript lock")
+            .push((left, right));
+        NativeOutcome::Return(Term::nil())
+    }
+
+    fn record_later_iteration(args: &[Term]) -> NativeOutcome {
+        let [value] = args else {
+            return NativeOutcome::Except(dreamvm_error::Exception::badarg_no_interner());
+        };
+        let ReprView::Atom(value) = value.view() else {
+            return NativeOutcome::Except(dreamvm_error::Exception::badarg_no_interner());
+        };
+        LATER_ITERATION_TRANSCRIPT
+            .lock()
+            .expect("later-iteration transcript lock")
+            .push(value.atom().as_str().to_owned());
+        NativeOutcome::Return(Term::atom(
+            erly_symbols::Atom::from_utf8(b"true").expect("true atom"),
+        ))
+    }
+
+    let mut table = BifTable::new();
+    table.extend_entries([
+        BifRegistration {
+            module: "d1b_autoload_probe",
+            function: "record",
+            arity: 2,
+            cost_model: BifCostModel::Constant(1),
+            func: record_external_comparator,
+            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+            capability: None,
+            visibility: BifVisibility::Public,
+            native_impl: env!("CARGO_PKG_NAME"),
+            origin: module_path!(),
+        },
+        BifRegistration {
+            module: "d1b_autoload_probe",
+            function: "record_later_iteration",
+            arity: 1,
+            cost_model: BifCostModel::Constant(1),
+            func: record_later_iteration,
+            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+            capability: None,
+            visibility: BifVisibility::Public,
+            native_impl: env!("CARGO_PKG_NAME"),
+            origin: module_path!(),
+        },
+    ]);
+    table
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -571,7 +633,6 @@ fn write_callee(erlc: &Path, dir: &Path) {
     );
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn write_external_comparator(erlc: &Path, dir: &Path) {
     compile(
         erlc,
@@ -1041,7 +1102,6 @@ fn native_higher_order_private_custom_handler_is_exact_undef() {
 /// reversal observable without pretending to emulate process-local dictionary
 /// state.
 #[test]
-#[cfg(feature = "term-heap-kernel-migration")]
 fn external_fun_comparator_autoload_parks_then_resumes_once() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
@@ -1067,6 +1127,15 @@ fn external_fun_comparator_autoload_parks_then_resumes_once() {
     );
     let comparator = erly_symbols::Atom::from_utf8(b"d1b_external_order").unwrap();
     let (mut sched, entry) = setup(&dir, "d1b_external_sort", 0);
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    assert!(
+        sched
+            .test_with_resident_mut_preserving_membership(&entry, |process| {
+                process.flags.trace_flags |= dreamvm_trace::flags::TRACE_CALLS;
+            })
+            .is_some(),
+        "the trace-enabled comparator caller remains resident"
+    );
     assert!(
         !sched.code_server().is_loaded(&comparator),
         "external comparator must begin unloaded"
@@ -1096,11 +1165,86 @@ fn external_fun_comparator_autoload_parks_then_resumes_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A tail higher-order call can finish one callback before a later callback
+/// needs the shared autoload flight. The completed callback must not replay,
+/// and the failed later callback must retain the original tail position.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn later_tail_callback_autoloads_without_replay_or_raise_site_frame() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("later-tail-external-autoload");
+    std::fs::create_dir_all(&dir).unwrap();
+    LATER_ITERATION_TRANSCRIPT
+        .lock()
+        .expect("later-iteration transcript lock")
+        .clear();
+    compile(
+        &erlc,
+        &dir,
+        "d1b_later_tail_caller",
+        "-module(d1b_later_tail_caller).\n-export([run/1, tail_filter/0]).\n\
+         -compile({no_inline, [tail_filter/0]}).\n\
+         run(_) -> catch_tail().\n\
+         catch_tail() ->\n\
+         \x20   try tail_filter() of\n\
+         \x20       Value -> erlang:error({unexpected_success, Value})\n\
+         \x20   catch\n\
+         \x20       error:undef:Stack ->\n\
+         \x20           case Stack of\n\
+         \x20               [{d1b_later_absent, accept, [aes_128_gcm], _} | Rest] ->\n\
+         \x20                   case has_frame(tail_filter, Rest) of\n\
+         \x20                       false -> 137;\n\
+         \x20                       Shape -> erlang:error({bad_tail_stack, Shape, Stack})\n\
+         \x20                   end;\n\
+         \x20               _ -> erlang:error({bad_later_undef, Stack})\n\
+         \x20           end\n\
+         \x20   end.\n\
+         tail_filter() ->\n\
+         \x20   First = fun(Value) ->\n\
+         \x20       d1b_autoload_probe:record_later_iteration(Value)\n\
+         \x20   end,\n\
+         \x20   Suite = #{key_exchange => dhe_rsa, cipher => aes_128_gcm,\n\
+         \x20             mac => aead, prf => sha256},\n\
+         \x20   ssl:filter_cipher_suites(\n\
+         \x20       [Suite],\n\
+         \x20       [{key_exchange, First},\n\
+         \x20        {cipher, fun d1b_later_absent:accept/1}]).\n\
+         has_frame(_, []) -> false;\n\
+         has_frame(Name, [{?MODULE, Name, _, _} | _]) -> true;\n\
+         has_frame(Name, [_ | Rest]) -> has_frame(Name, Rest).\n",
+    );
+    let absent = erly_symbols::Atom::from_utf8(b"d1b_later_absent").unwrap();
+    let (mut sched, entry) = setup(&dir, "d1b_later_tail_caller", 0);
+    assert!(!sched.code_server().is_loaded(&absent));
+
+    let observed = drive_observing_waits(&mut sched, &entry);
+    expect_int(
+        observed.outcome,
+        137,
+        "later tail callback exact autoload terminal",
+    );
+    assert!(
+        observed.waiting_slots > 0,
+        "the later absent callback must visibly join the autoload flight"
+    );
+    assert_eq!(
+        *LATER_ITERATION_TRANSCRIPT
+            .lock()
+            .expect("later-iteration transcript lock"),
+        ["dhe_rsa"],
+        "the completed first callback must not replay around the later wait"
+    );
+    assert!(!sched.code_server().is_loaded(&absent));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A missing external comparator owner attempts auto-load, then raises the
 /// catchable external-MFA `undef` terminal with the original callback
 /// arguments. The failed load must visibly park instead of spinning inline.
 #[test]
-#[cfg(feature = "term-heap-kernel-migration")]
 fn absent_external_comparator_raises_exact_mfa_undef_after_waiting() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
@@ -1143,7 +1287,6 @@ fn absent_external_comparator_raises_exact_mfa_undef_after_waiting() {
 /// A loaded external-fun owner with a missing export raises the exact MFA
 /// `undef` without replacing the already-current executable generation.
 #[test]
-#[cfg(feature = "term-heap-kernel-migration")]
 fn loaded_external_comparator_missing_export_raises_undef_without_reloading() {
     let Some(erlc) = erlc_path() else {
         eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
@@ -1190,7 +1333,10 @@ fn loaded_external_comparator_missing_export_raises_undef_without_reloading() {
         "the exact current generation must lack the requested export"
     );
 
+    #[cfg(feature = "term-heap-kernel-migration")]
     let (observed, dispatches) = capture_dispatches(|| drive_observing_waits(&mut sched, &entry));
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let observed = drive_observing_waits(&mut sched, &entry);
     expect_int(
         observed.outcome,
         83,
@@ -1211,11 +1357,13 @@ fn loaded_external_comparator_missing_export_raises_undef_without_reloading() {
             .is_none(),
         "the exact current owner must still lack the requested export"
     );
+    #[cfg(feature = "term-heap-kernel-migration")]
     let target_dispatches = dispatches.iter().filter(|dispatch| {
         dispatch.module.as_deref() == Some("d1b_external_order")
             && dispatch.function.as_deref() == Some("missing")
             && dispatch.arity == Some(2)
     });
+    #[cfg(feature = "term-heap-kernel-migration")]
     let (undef, autoload) = target_dispatches.fold((0, 0), |(undef, autoload), dispatch| {
         assert!(
             dispatch
@@ -1230,10 +1378,18 @@ fn loaded_external_comparator_missing_export_raises_undef_without_reloading() {
             _ => (undef, autoload),
         }
     });
-    assert_eq!(undef, 1, "the loaded missing export emits one exact undef");
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        assert_eq!(undef, 1, "the loaded missing export emits one exact undef");
+        assert_eq!(
+            autoload, 0,
+            "the loaded missing export must not signal another auto-load"
+        );
+    }
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     assert_eq!(
-        autoload, 0,
-        "the loaded missing export must not signal another auto-load"
+        observed.waiting_slots, 0,
+        "a current owner with a missing export must not enter autoload"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

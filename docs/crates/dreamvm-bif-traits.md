@@ -99,8 +99,9 @@ pub trait BifProcess {
     fn make_ref(&mut self, ctx: &mut Self::Ctx<'_>) -> Ref {
         unimplemented!()
     }
-    /// Async trap+resume closure entry. Default `Ok(None)` -- stub
-    /// impls fall back to the synchronous `apply_fun` path.
+    /// Async trap+resume closure entry. A returned execution may be an entered
+    /// callback or an unentered rooted autoload/admission carrier. Default
+    /// `Ok(None)` lets stub impls fall back to synchronous `apply_fun`.
     fn setup_closure_entry(
         &mut self,
         fun_term: &Term,
@@ -306,6 +307,17 @@ layer-6 higher-order BIFs (`lists:map/2`, `maps:fold/3`, ETS
 depending on `dreamvm-interp` (which would be a layer-6 -> layer-7
 inversion). `dreamvm-interp::ProcessImpl<P>` provides the concrete
 implementation.
+
+`setup_closure_entry` is the suspending counterpart. An entered execution has
+already installed the callback arguments and dispatch state. The default
+native higher-order path may instead return an unentered external-autoload
+execution that owns the exact fun and ordered arguments. The interpreter and
+scheduler retain the BIF continuation and caller generation, park on the
+shared module flight, and re-resolve it on bounded scheduler wakes. The native
+BIF and its continuation are not replayed, and the callback enters only after
+re-resolution finds a callable owner. Implementors must not treat every
+successful execution as proof that a sentinel or callee instruction pointer is
+already installed.
 
 ### The `Ctx` generic associated type
 

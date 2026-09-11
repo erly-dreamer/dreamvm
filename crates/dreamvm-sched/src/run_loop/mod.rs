@@ -448,6 +448,8 @@ fn detach_slot_escape_from_arena(result: Result<Term, InterpError>) -> Result<Te
         Err(InterpError::ApplyFunRequested {
             mut execution,
             resume_ip,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            omit_raise_site_frame,
             mut cont,
         }) => {
             // The scheduler has not installed either value in the resident
@@ -458,6 +460,8 @@ fn detach_slot_escape_from_arena(result: Result<Term, InterpError>) -> Result<Te
             Err(InterpError::ApplyFunRequested {
                 execution,
                 resume_ip,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                omit_raise_site_frame,
                 cont,
             })
         }
@@ -9665,9 +9669,81 @@ impl Scheduler {
                     RunResult::Waiting(erl_pid)
                 }
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
+                Err(InterpError::ExternalFunAutoloadResolved { module }) => {
+                    // The interpreter has staged either the exact callback or
+                    // its catchable terminal, but deliberately yielded before
+                    // executing either. Retire only this module's old waiter
+                    // membership while this exact active lease still excludes
+                    // every sibling scheduler, then publish Runnable through
+                    // ordinary lease settlement. A later callback can therefore
+                    // never join module B while still indexed on A.
+                    slot.env
+                        .autoload
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .discard_waiter_exact(&erl_pid, &module);
+                    active_kernel.with_rescheduled_process_mut(&erl_pid, |proc| {
+                        proc.status = ProcessStatus::Runnable;
+                    });
+                    RunResult::Yielded(erl_pid)
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                Err(InterpError::ApplyFunRequested {
+                    execution:
+                        execution @ dreamvm_error::ApplyFunExecution::ExternalAutoloadPending {
+                            ..
+                    },
+                    resume_ip,
+                    omit_raise_site_frame,
+                    cont,
+                }) => {
+                    // The native higher-order BIF has advanced exactly once,
+                    // but its stock-handler external callback has no callee
+                    // owner, sentinel, or instruction pointer until autoload
+                    // reaches a terminal. The interpreter already retained the
+                    // full caller generation and saved its restricted shared
+                    // dispatch handle. Install the rooted callback and Waiting
+                    // state before exposing the module-load effect.
+                    assert!(
+                        active_kernel.with_process(&erl_pid, |p| p.pending_trap.is_none())
+                            .unwrap_or(true),
+                        "pending external-fun autoload cannot overlap a trap"
+                    );
+                    let target_module = match &execution {
+                        dreamvm_error::ApplyFunExecution::ExternalAutoloadPending {
+                            target_module,
+                            ..
+                        } => target_module.clone(),
+                        _ => unreachable!("the arm matches external autoload"),
+                    };
+                    assert!(
+                        task.interp.has_saved_dispatch_owner(),
+                        "pending external autoload retains a restricted caller dispatch owner"
+                    );
+                    task.interp.pending_apply_fun.push(PendingApplyFun {
+                        continuation: *cont,
+                        execution,
+                        resume_ip,
+                        omit_raise_site_frame,
+                    });
+                    assert!(
+                        task.interp.higher_order_continuations_are_balanced(),
+                        "pending external autoload retains one exact caller owner"
+                    );
+                    active_kernel.with_rescheduled_process_mut(&erl_pid, |proc| {
+                        proc.status = ProcessStatus::Waiting;
+                    });
+                    post_effect = PostBeamSlotEffect::Autoload {
+                        pid: erl_pid.clone(),
+                        module: target_module,
+                    };
+                    RunResult::Waiting(erl_pid)
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 Err(InterpError::ApplyFunRequested {
                     execution,
                     resume_ip,
+                    omit_raise_site_frame,
                     cont,
                 }) => {
                     // #54 chunks 4-5, #135: a higher-order BIF returned
@@ -9731,6 +9807,7 @@ impl Scheduler {
                         continuation: *cont,
                         execution,
                         resume_ip,
+                        omit_raise_site_frame,
                     });
                     if admission_pending {
                         let future = task
@@ -9972,6 +10049,18 @@ impl Scheduler {
                         AutoloadRequest::Parked => {}
                         AutoloadRequest::Ready => {
                             dreamvm_interp::trace_autoload_exit(module.atom().as_str(), "ok");
+                            self.kernel
+                                .resume_beam_after_autoload(&pid, None)
+                                .expect("autoload completion retains Store identity");
+                            slot_result = RunResult::Yielded(pid);
+                        }
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        AutoloadRequest::CompletionPending => {
+                            // The exact terminal stays in the coordinator for
+                            // slot-entry consumption. Only ensure this caller
+                            // is runnable: an already-queued completion wake
+                            // may race this idempotent publication, but neither
+                            // path can consume or restamp the terminal here.
                             self.kernel
                                 .resume_beam_after_autoload(&pid, None)
                                 .expect("autoload completion retains Store identity");
@@ -11008,6 +11097,8 @@ mod apply_fun_slot_escape_tests {
                 args: vec![singleton(102)],
             },
             resume_ip: 7,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            omit_raise_site_frame: false,
             cont: Box::new(ApplyFunContinuation::MapsUpdateWith3 {
                 pairs: vec![(singleton(103), singleton(104))],
                 key: singleton(105),
@@ -11023,6 +11114,8 @@ mod apply_fun_slot_escape_tests {
             execution: ApplyFunExecution::AdmissionPending { fun_term, args },
             cont,
             resume_ip: 7,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            omit_raise_site_frame: false,
         }) = escaped
         else {
             panic!("the exact admission wait must survive the boundary");
@@ -11035,6 +11128,65 @@ mod apply_fun_slot_escape_tests {
         assert_singleton(&pairs[0].0, 103);
         assert_singleton(&pairs[0].1, 104);
         assert_singleton(&key, 105);
+        drop(arena);
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    #[allow(unsafe_code)]
+    fn external_autoload_pending_detaches_fun_then_args_before_slot_collection() {
+        let mut heap = dreamvm_gc::ProcessHeap::new();
+        // SAFETY: the heap outlives the guard, and the escaping callback roots
+        // are detached before this test performs the major collection.
+        let arena = unsafe { heap.install_arena() };
+        let module = AtomIndex::pack(
+            erly_symbols::Atom::from_utf8(b"detached_external").expect("test atom"),
+            1,
+            0,
+        );
+        let result = Err(InterpError::ApplyFunRequested {
+            execution: ApplyFunExecution::ExternalAutoloadPending {
+                target_module: module.clone(),
+                fun_term: singleton(201),
+                args: vec![singleton(202), singleton(203)],
+            },
+            resume_ip: 17,
+            omit_raise_site_frame: true,
+            cont: Box::new(ApplyFunContinuation::MapsUpdateWith3 {
+                pairs: vec![(singleton(204), singleton(205))],
+                key: singleton(206),
+                idx: 0,
+            }),
+        });
+
+        let escaped = detach_slot_escape_from_arena(result);
+        let mut no_roots = dreamvm_gc::Rootset::with_capacity(0);
+        heap.gc_major_roots(&mut no_roots, None);
+
+        let Err(InterpError::ApplyFunRequested {
+            execution:
+                ApplyFunExecution::ExternalAutoloadPending {
+                    target_module,
+                    fun_term,
+                    args,
+                },
+            resume_ip: 17,
+            omit_raise_site_frame: true,
+            cont,
+        }) = escaped
+        else {
+            panic!("the exact external callback wait survives the boundary");
+        };
+        assert_eq!(target_module, module);
+        assert_singleton(&fun_term, 201);
+        assert_singleton(&args[0], 202);
+        assert_singleton(&args[1], 203);
+        let ApplyFunContinuation::MapsUpdateWith3 { pairs, key, .. } = *cont else {
+            panic!("the higher-order continuation shape is preserved");
+        };
+        assert_singleton(&pairs[0].0, 204);
+        assert_singleton(&pairs[0].1, 205);
+        assert_singleton(&key, 206);
         drop(arena);
     }
 }

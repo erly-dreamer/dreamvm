@@ -432,9 +432,13 @@ it shares both BEAM module and Rust crate with a Rustler declaration.
 An unloaded external call returns `ModuleNotLoaded` with the exact retry site.
 The scheduler resolves the module through the VM's code path, installs it in the
 code server and dispatch table, and retries. The default owning-term build uses
-the staged continuation protocol for native higher-order callbacks and retains
-synchronous inline imports for bounded serverless and test-only callers. The
-selected execution-word build bypasses those native higher-order tables and
+the staged continuation protocol for native higher-order callbacks. An absent
+stock-handler external-fun module becomes an unentered rooted callback; the
+scheduler parks it on the shared module flight and slot entry re-resolves the
+same callback on each wake, consuming the exact flight terminal there when one
+is present. Bounded serverless and test-only callers without scheduler context
+retain synchronous fallback. The selected execution-word build bypasses those
+native higher-order tables and
 executes the loaded OTP module bodies through ordinary resident `CallFun`.
 It compiles no inline-import host or interpreter re-entry override; a future
 generated native statepoint must provide that execution boundary.
@@ -513,12 +517,15 @@ policy in `lib/kernel/src/error_handler.erl`.
 The same disposition governs external-fun callbacks entered by default native
 higher-order BIFs. A callable custom handler is installed as the callback body;
 a missing or private callback produces the target-MFA terminal; and stock
-policy stays unresolved for the separate parked native-callback autoload cut.
-An exact callback terminal keeps its own frame instead of being relabeled as a
-fault in the surrounding higher-order BIF. Local funs remain distinct: their
-load attempt and `{Fun, Args, []}` terminal continue through the
-`undefined_lambda/3` contract described above, never through
-`undefined_function/3`.
+policy parks an absent module through the rooted `PendingApplyFun` callback and
+the scheduler's shared autoload coordinator. A current target owner with a
+missing export remains synchronous and does not create another module flight.
+Ready, failed, and spurious wakes preserve the original callback, caller owner,
+and tail-frame fact until one terminal is consumed. An exact callback terminal
+keeps its own frame instead of being relabeled as a fault in the surrounding
+higher-order BIF. Local funs remain distinct: their load attempt and
+`{Fun, Args, []}` terminal continue through the `undefined_lambda/3` contract
+described above, never through `undefined_function/3`.
 
 A dormant fun term owns no lease. A wire-decoded local fun is normalized
 against the receiver's current logical fun table before admission.
@@ -659,8 +666,9 @@ inventory. Dirty CPU and dirty I/O declarations then perform their ordinary
 worker handoff, including declarations lowered from Rustler. Normal Rustler
 registrations are process-aware; as external-fun callbacks they enter through
 their loaded BEAM wrapper and the ordinary bytecode apply-fun staging path.
-The remaining synchronous fallback is limited to established unresolved-fun
-error paths; it is not a second code loader.
+The remaining synchronous fallback is limited to serverless calls, test
+doubles, and other callers without scheduler context; it is not a second code
+loader.
 
 Runtime-state intercepts follow the implementation they replace, not the
 apparent size of their result. OTP 29's C-backed atom-conversion bodies,
@@ -1174,7 +1182,8 @@ interpreter is adapting the owning subsystem to live process state.
   It raises a catchable `system_limit` when the remaining machine stack enters
   a 512 KiB red zone, or, on threads where the remaining stack cannot be
   measured, after 256 nested levels. Direct `BifProcess::apply_fun` consumers,
-  non-interpreter test doubles, and unresolved fallback paths may reach it.
+  non-interpreter test doubles, and serverless callers without scheduler
+  context may reach it.
   Resolved bytecode and static native callbacks from interpreter higher-order
   BIFs use the continuation path and are bounded by memory, as on C BEAM. A
   full continuation trampoline is needed to remove the residual native-stack

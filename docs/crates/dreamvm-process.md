@@ -338,6 +338,14 @@ execution state carried with the task, rather than a transient dispatch-local
 retry flag, so trap and migration boundaries cannot invoke the native body
 twice.
 
+In the default runtime, a stock-handler external callback whose module is
+absent is another typed pending mode. It roots the original fun and ordered
+arguments before the scheduler publishes `Waiting`. The parallel caller-owner
+stack retains the exact higher-order caller generation, and a rootless tail
+fact preserves whether the outer call's raise-site frame was already
+discarded. GC, arena detachment, spurious wakes, and later callback iterations
+therefore cannot replay the BIF or lose callback identity.
+
 Sibling process kernels in one VM share the state that must have node-wide
 meaning:
 

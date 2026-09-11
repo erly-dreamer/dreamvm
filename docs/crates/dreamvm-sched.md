@@ -1015,6 +1015,18 @@ Exact `ok` commits; every other terminal result aborts. Publication retains the
 code-server lock through dispatch registration under `code_server -> modules`.
 Preparation drops the full decoded module after lowering and carries only the
 lowered executable plus `LoadedModuleInfo` into publication.
+
+The default native higher-order path joins that coordinator with a rooted,
+unentered external callback. The scheduler stores the exact fun, ordered
+arguments, typed BIF continuation, caller generation, and outer tail fact
+before publishing `Waiting`. A spurious wake restores the same callback and
+rejoins the live flight without replay. Flight completion remains in the
+coordinator until slot entry consumes it. Once the callback or its catchable
+terminal is staged, the active process lease retires only that module's waiter
+membership before publishing Runnable, so a later callback cannot overlap a
+stale module index. The selected runtime keeps using ordinary resident
+`CallFun`; none of this default coordinator state is compiled into that path.
+
 See ADR 0034 for the loader entry points that still use the transitional
 immediate path and its explicit pending-authority conflict.
 
@@ -1543,6 +1555,13 @@ including one that returns synchronously, so future suspension-capable outcomes
 cannot fall into an incompatible synchronous fallback. Normal Rustler callbacks
 are process-aware and enter through their loaded BEAM wrapper's bytecode
 apply-fun path.
+
+An absent stock-handler external callback uses a distinct default-only pending
+entry rather than the native handle above. It owns no callee instruction
+pointer or sentinel until slot-entry re-resolution finds a callable owner or
+the exact shared-flight terminal. Ready, failed, and spurious wake paths retain
+the exact callback roots and caller owner, and slot entry is the sole
+flight-terminal consumer.
 
 ## Multiple schedulers and fixed residency
 

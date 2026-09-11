@@ -673,6 +673,10 @@ pub struct PendingApplyFun {
     /// instruction following the HO BIF call site in the outer function).
     /// Set by the scheduler from `InterpError::ApplyFunRequested::resume_ip`.
     pub resume_ip: usize,
+    /// Whether the higher-order call consumed its outer raise-site frame.
+    /// This rootless fact remains stable across every callback iteration.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub omit_raise_site_frame: bool,
 }
 
 impl PendingApplyFun {
@@ -686,6 +690,10 @@ impl PendingApplyFun {
     pub fn term_root_count(&self) -> usize {
         let execution = match &self.execution {
             dreamvm_error::ApplyFunExecution::AdmissionPending { args, .. } => 1 + args.len(),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            dreamvm_error::ApplyFunExecution::ExternalAutoloadPending { args, .. } => {
+                1 + args.len()
+            }
             _ => 0,
         };
         self.continuation
@@ -10231,6 +10239,33 @@ mod migration_tests {
 mod tests {
     use super::*;
     use crate::pid_gen::PidGenerator;
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn external_autoload_pending_counts_and_visits_fun_then_arguments() {
+        let mut pending = PendingApplyFun {
+            continuation: dreamvm_error::ApplyFunContinuation::MapsUpdateWith3 {
+                pairs: vec![(Term::int(1), Term::int(2))],
+                key: Term::int(3),
+                idx: 0,
+            },
+            execution: dreamvm_error::ApplyFunExecution::ExternalAutoloadPending {
+                target_module: AtomIndex::pack(erly_symbols::Atom::known("rooted_external"), 1, 0),
+                fun_term: Term::int(41),
+                args: vec![Term::int(42), Term::int(43)],
+            },
+            resume_ip: 7,
+            omit_raise_site_frame: true,
+        };
+        assert_eq!(pending.term_root_count(), 6);
+        let mut roots = Vec::new();
+        pending.visit_term_roots_mut(|root| {
+            roots.push(root.as_int().expect("fixture roots are small integers"));
+        });
+        assert_eq!(roots.len(), pending.term_root_count());
+        assert_eq!(&roots[roots.len() - 3..], &[41, 42, 43]);
+        assert!(pending.omit_raise_site_frame);
+    }
 
     #[test]
     fn ref_registry_separates_exact_visible_external_from_local_authority() {

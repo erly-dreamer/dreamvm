@@ -287,6 +287,13 @@ iterator allocation. The arena build also detaches the continuation before it
 survives another scheduler slot. `term_root_count` is exhaustive over the same
 typed variants and supplies the scheduler's nonmutating capacity declaration.
 
+`ApplyFunExecution` describes whether the selected callback is entered,
+awaiting callable-generation admission, or, in the default runtime, waiting
+for an absent external module. That external-autoload carrier owns the exact
+fun and ordered arguments but no sentinel, callee owner, or instruction
+pointer. Its terms participate in the same exhaustive root and arena-detach
+contracts as admission work.
+
 `BifFn`, `BifRegistration`, `BifVisibility`, and `BifDeclaration` are the
 shared stateless-BIF inventory vocabulary. `BifVisibility` distinguishes an
 ordinary externally resolvable body from an OTP-style private NIF helper that

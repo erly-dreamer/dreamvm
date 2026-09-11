@@ -1073,17 +1073,19 @@ pub trait BifProcess {
     /// and resume after the closure runs, instead of running the closure
     /// synchronously via [`Self::apply_fun`].
     ///
-    /// When `Ok(Some(execution))` is returned, the implementation has staged
-    /// the closure's arguments and captured environment and described how the
-    /// callback enters the next scheduler slot. Bytecode callbacks carry their
-    /// entry IP; resolved static native callbacks carry their registry handle
-    /// and enter through ordinary MFA dispatch.
+    /// When `Ok(Some(execution))` is returned, the implementation has described
+    /// how the callback enters a later scheduler slot. Callable bytecode and
+    /// native executions have staged their arguments and dispatch state. A
+    /// default-runtime external-autoload execution is deliberately unentered:
+    /// it roots the original fun and ordered arguments but installs no
+    /// sentinel, callee owner, or instruction pointer until slot-entry
+    /// re-resolution finds a callable owner or the exact flight terminal.
     ///
     /// `Ok(None)` asks the BIF body to use synchronous [`Self::apply_fun`].
-    /// The real interpreter uses that result for unresolved targets whose
-    /// established error behavior remains in `apply_fun`; every resolved
-    /// static native entry is staged. The default implementation returns
-    /// `Ok(None)` for non-interpreter test doubles.
+    /// The real interpreter uses that result for unresolved targets only when
+    /// no scheduler context can own their asynchronous continuation; every
+    /// resolved static native entry is staged. The default implementation
+    /// returns `Ok(None)` for non-interpreter test doubles.
     ///
     /// # Errors
     ///

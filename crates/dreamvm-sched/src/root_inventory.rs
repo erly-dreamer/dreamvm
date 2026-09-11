@@ -6001,6 +6001,8 @@ mod tests {
                 },
                 execution: ApplyFunExecution::Bytecode { entry_ip: 0 },
                 resume_ip: 0,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                omit_raise_site_frame: false,
             });
             task.interp.yielding_bif = Some(Box::new(OneRootYield(heap_term(72))));
         });
@@ -6317,6 +6319,8 @@ mod tests {
                 },
                 execution: ApplyFunExecution::Bytecode { entry_ip: 0 },
                 resume_ip: 0,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                omit_raise_site_frame: false,
             });
             task.interp.yielding_bif = Some(Box::new(ManyRootYield(
                 (0..ROOTS)
@@ -6518,6 +6522,8 @@ mod tests {
                     },
                     execution: ApplyFunExecution::Bytecode { entry_ip: 0 },
                     resume_ip: 1,
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
+                    omit_raise_site_frame: false,
                 },
             );
         });

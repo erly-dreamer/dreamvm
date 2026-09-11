@@ -1452,23 +1452,52 @@ pub enum ApplyFunExecution {
         /// Exact callback arguments supplied by that BIF iteration.
         args: Vec<dreamvm_term::Term>,
     },
+    /// A stock-handler external fun is waiting for its defining module's
+    /// autoload terminal before callback entry.
+    ///
+    /// Unlike a direct call, the native higher-order BIF that selected this
+    /// callback has already advanced its own typed continuation. Retaining the
+    /// original fun and ordered arguments here lets the interpreter re-resolve
+    /// that one callback without replaying the BIF or using a sentinel value as
+    /// an instruction pointer.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    ExternalAutoloadPending {
+        /// Module joined through the scheduler's shared autoload coordinator.
+        target_module: dreamvm_term::AtomIndex,
+        /// Original external-fun term supplied to the higher-order BIF.
+        fun_term: dreamvm_term::Term,
+        /// Exact callback arguments in call order.
+        args: Vec<dreamvm_term::Term>,
+    },
 }
 
 impl ApplyFunExecution {
-    /// Visit every collectable term retained by a pending admission retry.
+    /// Visit every collectable term retained by a pending callback retry.
     pub fn visit_term_roots_mut<'a>(
         &'a mut self,
         mut visit: impl FnMut(&'a mut dreamvm_term::Term),
     ) {
-        if let Self::AdmissionPending { fun_term, args } = self {
-            visit(fun_term);
-            for arg in args {
-                visit(arg);
+        match self {
+            Self::AdmissionPending { fun_term, args } => {
+                visit(fun_term);
+                for arg in args {
+                    visit(arg);
+                }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            Self::ExternalAutoloadPending { fun_term, args, .. } => {
+                visit(fun_term);
+                for arg in args {
+                    visit(arg);
+                }
+            }
+            Self::Bytecode { .. } | Self::NativePending { .. } | Self::NativeInFlight => {}
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::BytecodeTracePending { .. } => {}
         }
     }
 
-    /// Detach pending admission terms before a slot-boundary arena collection.
+    /// Detach pending callback terms before a slot-boundary arena collection.
     #[cfg(feature = "unsafe-arena")]
     pub fn detach_off_heap(&mut self) {
         let mut off = dreamvm_term::Arena::off_heap();
