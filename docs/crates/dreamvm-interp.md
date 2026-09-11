@@ -401,10 +401,15 @@ Rustler, clones the set while holding the code-server lock, clones the process
 table's local-node identity, and releases the lock. The resulting owned route
 is both the activation decision and the capability used by the body, avoiding
 generation skew from separate validation and resource lookups. The shared MFA
-funnel uses the target's current generation for every fully-qualified call,
-including one from old same-module code; the local `nif_start` intercept uses
-its exact module object. A named external fun likewise resolves current code
-and never uses a top-frame capability as code-selection authority. An
+funnel preserves native, intercept, and process-BIF precedence before ordinary
+`CallExt` and `CallExtOnly` user-module dispatch admits the target's exact
+CodeServer current generation. The process module table is only a compatibility
+fallback when no CodeServer is present; an old snapshot cannot execute deleted
+code, suppress autoload, or provide a target-module undefined-function hook.
+This current-generation rule also covers a fully-qualified call from old
+same-module code; the local `nif_start` intercept uses its exact module object.
+A named external fun likewise resolves current code and never uses a top-frame
+capability as code-selection authority. An
 intervening process BIF or synchronous static external-fun dispatch installs a
 mask only when an outer capability is active. The single frame stack is nested
 and unwind-safe and never appears on public `EnvOps`.

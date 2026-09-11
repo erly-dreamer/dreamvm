@@ -44556,6 +44556,79 @@ fn resolve_export_call_cached(
     (true, Some((Arc::clone(target_mod), entry_ip)))
 }
 
+/// Exact generation outcome for one ordinary direct-MFA user-module call.
+///
+/// A live code server is the sole name-based authority: its current generation
+/// either owns the export, owns the missing-export terminal, or is absent. The
+/// process module table is consulted only by registry-free compatibility paths.
+enum DirectMfaTargetResolution {
+    CurrentExport {
+        owner: ExecutionModuleOwner,
+        entry_ip: usize,
+    },
+    CurrentMissingExport {
+        owner: ExecutionModuleOwner,
+    },
+    Absent,
+}
+
+fn resolve_direct_mfa_target(
+    caller_module: &ActiveExecutionModule,
+    caller_ip: usize,
+    module_table: Option<&Arc<HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>>,
+    code_load_epoch: &CodeLoadEpoch,
+    code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
+    dest: &ExtFunc,
+) -> DirectMfaTargetResolution {
+    let target_module = caller_module.atom(dest.module);
+    let target_function = caller_module.atom(dest.function);
+    if let Some(server) = code_server {
+        let current = server
+            .lock()
+            .expect("code server lock poisoned")
+            .acquire_current_for_dispatch(target_module.atom());
+        return match current {
+            Some(module) => {
+                let owner = ExecutionModuleOwner::activated(module);
+                match owner
+                    .module()
+                    .resolve_exported_function(target_function.atom(), dest.arity)
+                {
+                    Some(entry_ip) => DirectMfaTargetResolution::CurrentExport { owner, entry_ip },
+                    None => DirectMfaTargetResolution::CurrentMissingExport { owner },
+                }
+            }
+            None => DirectMfaTargetResolution::Absent,
+        };
+    }
+
+    let Some(module_table) = module_table else {
+        return DirectMfaTargetResolution::Absent;
+    };
+    let (module_present, target) = resolve_export_call_cached(
+        caller_module,
+        caller_ip,
+        module_table,
+        code_load_epoch,
+        dest,
+    );
+    if let Some((module, entry_ip)) = target {
+        return DirectMfaTargetResolution::CurrentExport {
+            owner: ExecutionModuleOwner::activated(module),
+            entry_ip,
+        };
+    }
+    if module_present {
+        let module = module_table
+            .get(target_module)
+            .expect("a present direct-MFA module remains in its exact snapshot");
+        return DirectMfaTargetResolution::CurrentMissingExport {
+            owner: ExecutionModuleOwner::activated(Arc::clone(module)),
+        };
+    }
+    DirectMfaTargetResolution::Absent
+}
+
 /// Whether `m` is sticky in OTP's sense: `module_loaded(M) andalso flagged`.
 ///
 /// OTP's `code_server.erl::is_sticky/2` AND-s the per-module sticky flag with
@@ -48711,6 +48784,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// The hook is what Elixir protocol consolidation and several mocking
     /// libraries build on, so a module defining it saw `undef` on DREAM where
     /// OTP dispatched.
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn try_dispatch_module_undefined_handler(
         &mut self,
         target_module: &AtomIndex,
@@ -68417,24 +68491,42 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// Pushes a cross-module `ReturnFrame` and switches `cur_module` when the
     /// target module is loaded; otherwise signals autoload (ctx-present) or
-    /// raises `undef` (no-ctx unit / inner-loop path). Verbatim from the old
-    /// inlined Fallback 3 -- frame management is identical.
+    /// raises `undef` (no-ctx unit / inner-loop path). The typed target
+    /// resolution is shared with the tail fallback.
     fn op_call_ext_user_module_fallback<const JIT: bool>(
         &mut self,
         dest: &ExtFunc,
         caller_module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
+        let target_module = caller_module.atom(dest.module);
+        let target_function = caller_module.atom(dest.function);
+        let module_name: &str = target_module.atom().as_str();
+        let func_name: &str = target_function.atom().as_str();
+        let dest_arity: u32 = dest.arity;
+        let (code_server, module_table) = match self.proc_ctx.as_ref() {
+            Some(ctx) => (ctx.code_server.as_deref(), ctx.module_table.as_ref()),
+            None => (None, self.process.module_table.as_ref()),
+        };
+        let target_resolution = resolve_direct_mfa_target(
+            &self.cur_module,
+            self.process.ip,
+            module_table,
+            self.process.code_load_epoch(),
+            code_server,
+            dest,
+        );
+
         // S7: cross-module call to a JIT-compiled leaf. We are past the
         // BIF/intercept exclusion (this is the user-module FallThrough), so the
-        // target is ordinary user code. Clone the target module's `Arc` out of
-        // the module table (releasing the borrow), run the leaf as
+        // target is ordinary user code. Borrow the target from the exact typed
+        // resolution above, run the leaf as
         // `args -> result`, write `x_regs[0]`, and resume at `ip + 1` -- a
         // non-tail `call_ext` returns to the next instruction, so no frame /
         // module switch is needed. Fail-safe: `None` (not loaded, not a leaf,
         // a breakpoint set) falls through to the normal cross-module dispatch.
         // Per-callsite skip: a `call_ext` site proven `InterpreterOnly` skips the
-        // WHOLE cross-module JIT attempt (the `module_table` lookup + `Arc::clone`
-        // + the hook prelude) on every subsequent call -- the same cheap
+        // WHOLE cross-module JIT attempt (current-owner selection + Arc clone +
+        // the hook prelude) on every subsequent call -- the same cheap
         // `(module_ptr, ip)` skip the local `call` path uses (11912). WITHOUT this
         // the ext path re-ran the full prelude on EVERY `call_ext` (the arm below
         // used to `{}` on `InterpreterOnly`, never marking), which is the
@@ -68450,6 +68542,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         #[cfg(feature = "unsafe-jit")]
         let ext_callsite_ip = self.process.ip;
         #[cfg(feature = "unsafe-jit")]
+        let jit_target = match &target_resolution {
+            DirectMfaTargetResolution::CurrentExport { owner, .. } => {
+                owner.activated_arc_if_unleased().cloned()
+            }
+            DirectMfaTargetResolution::CurrentMissingExport { .. }
+            | DirectMfaTargetResolution::Absent => None,
+        };
+        #[cfg(feature = "unsafe-jit")]
         if JIT
             && self
                 .cur_module
@@ -68457,16 +68557,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .activated_arc_if_unleased()
                 .is_some()
             && !self.cur_module.jit_skip_get(ext_callsite_ip)
-            && let Some(target_mod) = self
-                .proc_ctx
-                .as_ref()
-                .and_then(|ctx| ctx.module_table.as_ref())
-                // proc_ctx-less entry (`Vm::call` / `call_function_with_modules`)
-                // seeds `process.module_table` instead -- try both, matching the
-                // fallback below.
-                .or(self.process.module_table.as_ref())
-                .and_then(|mt| mt.get(caller_module.atom(dest.module)))
-                .cloned()
+            && let Some(target_mod) = jit_target
         {
             let outcome =
                 self.try_jit_ext_leaf(&target_mod, caller_module.atom(dest.function), dest.arity);
@@ -68546,14 +68637,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
-        let target_module = caller_module.atom(dest.module);
-        let target_function = caller_module.atom(dest.function);
-        let module_name: &str = target_module.atom().as_str();
-        let func_name: &str = target_function.atom().as_str();
-        let dest_arity: u32 = dest.arity;
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            // Fallback 3: cross-module user-code dispatch via
-            // module_table (G1b).
+            // Fallback 3: cross-module user-code dispatch through the typed
+            // resolution above. A live CodeServer supplies the sole current
+            // owner; only a registry-free context consults its module-table
+            // snapshot.
             //
             // When the target module is loaded in the VM, push a
             // cross-module ReturnFrame and switch self.cur_module to
@@ -68565,20 +68653,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // the export table pointer. DREAM's IP is module-local
             // so cross-module calls need an explicit save/restore.
             //
-            let (module_present, target) = ctx
-                .module_table
-                .as_ref()
-                .map(|mt| {
-                    resolve_export_call_cached(
-                        &self.cur_module,
-                        self.process.ip,
-                        mt,
-                        self.process.code_load_epoch(),
-                        dest,
-                    )
-                })
-                .unwrap_or((false, None));
-            let dispatched = if let Some((target_mod, entry_ip)) = target {
+            let (module_present, target, current_owner_for_handler) = match target_resolution {
+                DirectMfaTargetResolution::CurrentExport { owner, entry_ip } => {
+                    (true, Some((owner, entry_ip)), None)
+                }
+                DirectMfaTargetResolution::CurrentMissingExport { owner } => {
+                    (true, None, Some(owner))
+                }
+                DirectMfaTargetResolution::Absent => (false, None, None),
+            };
+            let dispatched = if let Some((target_owner, entry_ip)) = target {
                 trace_dispatch(
                     "CallExt",
                     module_name,
@@ -68669,9 +68753,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // op_call_ext (covers BIF + user-module + intercept
                 // paths symmetrically).
                 // Push cross-module return frame.
-                let caller = self
-                    .cur_module
-                    .replace(ExecutionModuleOwner::activated(target_mod));
+                let caller = self.cur_module.replace(target_owner);
                 self.process.call_stack.push(ReturnFrame {
                     return_ip: self.process.ip + 1,
                     return_module: Some(caller),
@@ -68737,11 +68819,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     false,
                 )? {
                     UndefinedFunctionHandlerDisposition::StockDefault => self
-                        .try_dispatch_module_undefined_handler(
+                        .try_dispatch_module_undefined_handler_with_entry(
                             &target_module,
                             &target_function,
                             dest_arity,
-                            false,
+                            UndefinedFunctionEntryMode::Opcode { is_tail: false },
+                            current_owner_for_handler,
                         )?,
                     UndefinedFunctionHandlerDisposition::CustomDispatched => true,
                     UndefinedFunctionHandlerDisposition::CustomMissingTerminal => false,
@@ -68796,21 +68879,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // handles cross-module user code.
             let target_module = target_module.clone();
             let target_function = target_function.clone();
-            let (module_present, target) = self
-                .process
-                .module_table
-                .as_ref()
-                .map(|mt| {
-                    resolve_export_call_cached(
-                        &self.cur_module,
-                        self.process.ip,
-                        mt,
-                        self.process.code_load_epoch(),
-                        dest,
-                    )
-                })
-                .unwrap_or((false, None));
-            let dispatched = if let Some((target_mod, entry_ip)) = target {
+            let (module_present, target) = match target_resolution {
+                DirectMfaTargetResolution::CurrentExport { owner, entry_ip } => {
+                    (true, Some((owner, entry_ip)))
+                }
+                DirectMfaTargetResolution::CurrentMissingExport { .. } => (true, None),
+                DirectMfaTargetResolution::Absent => (false, None),
+            };
+            let dispatched = if let Some((target_owner, entry_ip)) = target {
                 trace_dispatch(
                     "CallExt",
                     module_name,
@@ -68818,9 +68894,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     dest_arity,
                     DispatchOutcome::UserModule,
                 );
-                let caller = self
-                    .cur_module
-                    .replace(ExecutionModuleOwner::activated(target_mod));
+                let caller = self.cur_module.replace(target_owner);
                 self.process.call_stack.push(ReturnFrame {
                     return_ip: self.process.ip + 1,
                     return_module: Some(caller),
@@ -68940,7 +69014,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///
     /// Tail-call frame management: NO new return frame is pushed -- the current
     /// module is stamped onto the top frame (C16) then `cur_module` is swapped.
-    /// Verbatim from the old inlined Fallback 3.
+    /// The typed target resolution is shared with the non-tail fallback.
     fn op_call_ext_only_user_module_fallback(
         &mut self,
         dest: &ExtFunc,
@@ -68951,6 +69025,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let module_name: &str = target_module.atom().as_str();
         let func_name: &str = target_function.atom().as_str();
         let dest_arity: u32 = dest.arity;
+        let (code_server, module_table) = match self.proc_ctx.as_ref() {
+            Some(ctx) => (ctx.code_server.as_deref(), ctx.module_table.as_ref()),
+            None => (None, self.process.module_table.as_ref()),
+        };
+        let target_resolution = resolve_direct_mfa_target(
+            &self.cur_module,
+            self.process.ip,
+            module_table,
+            self.process.code_load_epoch(),
+            code_server,
+            dest,
+        );
         if let Some(ctx) = self.proc_ctx.as_mut() {
             // Read up front, because this is the only thing the not-dispatched
             // path still needs `ctx` for. Reading it here ends the `ctx` borrow
@@ -68960,23 +69046,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // conflict this avoids was a borrow-checker constraint rather than a
             // real one, and the cost is one `Option::is_some()` on a field.
             let can_autoload = ctx.code_server.is_some();
-            // Fallback 3: cross-module user-code dispatch via
-            // module_table (G1b). Tail-call variant: no new
-            // return frame is pushed; just switch self.cur_module.
-            let (module_present, target) = ctx
-                .module_table
-                .as_ref()
-                .map(|mt| {
-                    resolve_export_call_cached(
-                        &self.cur_module,
-                        self.process.ip,
-                        mt,
-                        self.process.code_load_epoch(),
-                        dest,
-                    )
-                })
-                .unwrap_or((false, None));
-            let dispatched = if let Some((target_mod, entry_ip)) = target {
+            // Fallback 3: cross-module user-code dispatch through the same
+            // CodeServer-first typed resolution as CallExt. Tail-call variant:
+            // no new return frame is pushed; just switch self.cur_module.
+            let (module_present, target, current_owner_for_handler) = match target_resolution {
+                DirectMfaTargetResolution::CurrentExport { owner, entry_ip } => {
+                    (true, Some((owner, entry_ip)), None)
+                }
+                DirectMfaTargetResolution::CurrentMissingExport { owner } => {
+                    (true, None, Some(owner))
+                }
+                DirectMfaTargetResolution::Absent => (false, None, None),
+            };
+            let dispatched = if let Some((target_owner, entry_ip)) = target {
                 trace_dispatch(
                     "CallExtOnly",
                     module_name,
@@ -69072,9 +69154,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // (optional) tail-trace frame push so the stamp
                 // repairs the REAL caller frame, not the
                 // synthetic trace frame.
-                let caller = self
-                    .cur_module
-                    .replace(ExecutionModuleOwner::activated(target_mod));
+                let caller = self.cur_module.replace(target_owner);
                 if let Some(frame) = self.process.call_stack.last_mut()
                     && frame.return_module.is_none()
                 {
@@ -69107,6 +69187,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         true,
                     );
                 }
+                let dispatched_to_handler = match self.try_dispatch_error_handler(
+                    &target_module,
+                    &target_function,
+                    dest_arity,
+                    true,
+                )? {
+                    UndefinedFunctionHandlerDisposition::StockDefault => self
+                        .try_dispatch_module_undefined_handler_with_entry(
+                            &target_module,
+                            &target_function,
+                            dest_arity,
+                            UndefinedFunctionEntryMode::Opcode { is_tail: true },
+                            current_owner_for_handler,
+                        )?,
+                    UndefinedFunctionHandlerDisposition::CustomDispatched => true,
+                    UndefinedFunctionHandlerDisposition::CustomMissingTerminal => false,
+                };
+                if dispatched_to_handler {
+                    return Ok(DispatchStep::Continue);
+                }
                 trace_dispatch(
                     "CallExtOnly",
                     module_name,
@@ -69116,25 +69216,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 );
                 #[cfg(feature = "term-heap-kernel-migration")]
                 {
-                    let dispatched_to_handler = match self.try_dispatch_error_handler(
-                        &target_module,
-                        &target_function,
-                        dest_arity,
-                        true,
-                    )? {
-                        UndefinedFunctionHandlerDisposition::StockDefault => self
-                            .try_dispatch_module_undefined_handler(
-                                &target_module,
-                                &target_function,
-                                dest_arity,
-                                true,
-                            )?,
-                        UndefinedFunctionHandlerDisposition::CustomDispatched => true,
-                        UndefinedFunctionHandlerDisposition::CustomMissingTerminal => false,
-                    };
-                    if dispatched_to_handler {
-                        return Ok(DispatchStep::Continue);
-                    }
                     return Err(self
                         .process
                         .request_synthetic_undef_materialization(
@@ -69166,21 +69247,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // can tail-call user code in another module.
             let target_module = target_module.clone();
             let target_function = target_function.clone();
-            let (module_present, target) = self
-                .process
-                .module_table
-                .as_ref()
-                .map(|mt| {
-                    resolve_export_call_cached(
-                        &self.cur_module,
-                        self.process.ip,
-                        mt,
-                        self.process.code_load_epoch(),
-                        dest,
-                    )
-                })
-                .unwrap_or((false, None));
-            let dispatched = if let Some((target_mod, entry_ip)) = target {
+            let (module_present, target) = match target_resolution {
+                DirectMfaTargetResolution::CurrentExport { owner, entry_ip } => {
+                    (true, Some((owner, entry_ip)))
+                }
+                DirectMfaTargetResolution::CurrentMissingExport { .. } => (true, None),
+                DirectMfaTargetResolution::Absent => (false, None),
+            };
+            let dispatched = if let Some((target_owner, entry_ip)) = target {
                 trace_dispatch(
                     "CallExtOnly",
                     module_name,
@@ -69193,7 +69267,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // (C16) before the swap so a `None` frame
                 // pushed by a local `call` restores the
                 // right module on the eventual return.
-                self.enter_tail_module(ExecutionModuleOwner::activated(target_mod));
+                self.enter_tail_module(target_owner);
                 self.process.ip = entry_ip;
                 true
             } else {
@@ -88606,16 +88680,31 @@ mod tests {
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn exported_external_mfa_test_module(module: &str, function: &str, arity: u32) -> DreamModule {
+        exported_external_mfa_test_module_at(module, function, arity, 0)
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn exported_external_mfa_test_module_at(
+        module: &str,
+        function: &str,
+        arity: u32,
+        entry_ip: usize,
+    ) -> DreamModule {
         let module = erly_symbols::Atom::from_utf8(module.as_bytes()).expect("test module atom");
         let function =
             erly_symbols::Atom::from_utf8(function.as_bytes()).expect("test function atom");
         let mut labels = dreamvm_ir::LabelOffsets::new();
-        labels.insert(Label(1), 0);
+        labels.insert(Label(1), entry_ip);
         let mut module = portable_test_module(
             [module, function],
             0,
             &[(1, arity, Label(1))],
-            |_| vec![Instruction::Label { n: 1 }, Instruction::Return],
+            |_| {
+                let mut instructions = vec![Instruction::Return; entry_ip.saturating_add(1)];
+                instructions[entry_ip] = Instruction::Label { n: 1 };
+                instructions.push(Instruction::Return);
+                instructions
+            },
             labels,
         );
         module
@@ -88623,6 +88712,61 @@ mod tests {
             .exports
             .push((module.functions[0].name, arity));
         module
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn direct_mfa_test_caller(
+        atom_table: &Arc<AtomTable>,
+        target_module: &str,
+        target_function: &str,
+        arity: u32,
+        is_tail: bool,
+    ) -> (Arc<ActivatedExecutionModule>, ExtFunc) {
+        let caller = erly_symbols::Atom::from_utf8(b"direct_mfa_caller").expect("caller atom");
+        let run = erly_symbols::Atom::from_utf8(b"call").expect("caller function atom");
+        let target_module =
+            erly_symbols::Atom::from_utf8(target_module.as_bytes()).expect("target module atom");
+        let target_function = erly_symbols::Atom::from_utf8(target_function.as_bytes())
+            .expect("target function atom");
+        let mut labels = dreamvm_ir::LabelOffsets::new();
+        labels.insert(Label(1), 0);
+        let module = portable_test_module(
+            [caller, run, target_module, target_function],
+            0,
+            &[(1, arity, Label(1))],
+            |loci| {
+                let dest = ExtFunc {
+                    module: loci[2],
+                    function: loci[3],
+                    arity,
+                    bif_slot: None,
+                };
+                vec![
+                    Instruction::Label { n: 1 },
+                    if is_tail {
+                        Instruction::CallExtOnly {
+                            arity,
+                            dest: dest.clone(),
+                        }
+                    } else {
+                        Instruction::CallExt {
+                            arity,
+                            dest: dest.clone(),
+                        }
+                    },
+                    Instruction::Return,
+                ]
+            },
+            labels,
+        );
+        let caller = activate_test_module(module, atom_table);
+        let dest = match &caller.module().instructions[1] {
+            Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => {
+                dest.clone()
+            }
+            other => panic!("direct-MFA caller contains an unexpected instruction: {other:?}"),
+        };
+        (caller, dest)
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -88670,6 +88814,348 @@ mod tests {
                 resume_ip: 19,
                 omit_raise_site_frame,
             });
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn direct_mfa_current_export_ignores_an_empty_process_snapshot() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let target = publish_external_mfa_test_module(
+            &mut activation,
+            exported_external_mfa_test_module("direct_mfa_current", "run", 1),
+        );
+        let (caller, dest) =
+            direct_mfa_test_caller(&atom_table, "direct_mfa_current", "run", 1, false);
+        let caller_dispatch = test_dispatch_borrow(&caller);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.ip = 1;
+        process.x_regs[0] = Term::int(37);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.module_table = Some(Arc::new(HashMap::new()));
+
+        let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
+        assert!(matches!(
+            dispatcher.op_call_ext::<false>(&1, &dest, &caller_dispatch),
+            Ok(DispatchStep::Continue)
+        ));
+        assert!(core::ptr::eq(
+            dispatcher.cur_module.activated_module(),
+            target.as_ref(),
+        ));
+        assert_eq!(dispatcher.process.ip, 0);
+        assert_eq!(dispatcher.process.call_stack.len(), 1);
+        assert_eq!(dispatcher.process.call_stack[0].return_ip, 2);
+        assert!(core::ptr::eq(
+            dispatcher.process.call_stack[0]
+                .return_module
+                .as_ref()
+                .expect("non-tail direct MFA retains its caller")
+                .activated_module(),
+            caller.as_ref(),
+        ));
+        assert_eq!(dispatcher.process.x_regs[0], Term::int(37));
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn direct_mfa_tail_current_export_ignores_an_empty_process_snapshot() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let target = publish_external_mfa_test_module(
+            &mut activation,
+            exported_external_mfa_test_module("direct_mfa_tail_current", "run", 1),
+        );
+        let (caller, dest) =
+            direct_mfa_test_caller(&atom_table, "direct_mfa_tail_current", "run", 1, true);
+        let caller_dispatch = test_dispatch_borrow(&caller);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.ip = 1;
+        process.y_stack = vec![Term::int(5), Term::int(6)];
+        process.y_top = 2;
+        process.stack_words = 7;
+        process.call_stack.push(ReturnFrame {
+            return_ip: 31,
+            return_module: None,
+            caller_y_top: 0,
+            caller_stack_words: 0,
+            return_trace: None,
+        });
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.module_table = Some(Arc::new(HashMap::new()));
+
+        let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
+        assert!(matches!(
+            dispatcher.op_call_ext_only(&1, &dest, &caller_dispatch),
+            Ok(DispatchStep::Continue)
+        ));
+        assert!(core::ptr::eq(
+            dispatcher.cur_module.activated_module(),
+            target.as_ref(),
+        ));
+        assert_eq!(dispatcher.process.ip, 0);
+        assert_eq!(dispatcher.process.y_top, 2);
+        assert_eq!(dispatcher.process.stack_words, 7);
+        assert_eq!(dispatcher.process.call_stack.len(), 1);
+        assert_eq!(dispatcher.process.call_stack[0].return_ip, 31);
+        assert!(core::ptr::eq(
+            dispatcher.process.call_stack[0]
+                .return_module
+                .as_ref()
+                .expect("tail direct MFA stamps its existing caller frame")
+                .activated_module(),
+            caller.as_ref(),
+        ));
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn direct_mfa_current_replacement_wins_over_a_stale_process_snapshot() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let stale = publish_external_mfa_test_module(
+            &mut activation,
+            exported_external_mfa_test_module_at("direct_mfa_replace", "run", 1, 0),
+        );
+        let replacement_module =
+            exported_external_mfa_test_module_at("direct_mfa_replace", "run", 1, 3);
+        let replacement_info = dreamvm_loader::LoadedModuleInfo {
+            name: replacement_module.module_name().clone(),
+            md5: [2; 16],
+            on_load: None,
+        };
+        let replacement = activation.publish(Arc::new(replacement_module), replacement_info, None);
+        let target_name = stale
+            .atom(stale.module().name)
+            .expect("stale target name")
+            .clone();
+        let (caller, dest) =
+            direct_mfa_test_caller(&atom_table, "direct_mfa_replace", "run", 1, false);
+        let caller_dispatch = test_dispatch_borrow(&caller);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.ip = 1;
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.module_table = Some(Arc::new(HashMap::from([(target_name, Arc::clone(&stale))])));
+
+        let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
+        assert!(matches!(
+            dispatcher.op_call_ext::<true>(&1, &dest, &caller_dispatch),
+            Ok(DispatchStep::Continue)
+        ));
+        assert!(core::ptr::eq(
+            dispatcher.cur_module.activated_module(),
+            replacement.as_ref(),
+        ));
+        assert!(!core::ptr::eq(
+            dispatcher.cur_module.activated_module(),
+            stale.as_ref(),
+        ));
+        assert_eq!(dispatcher.process.ip, 3);
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn direct_mfa_deleted_current_does_not_execute_a_stale_process_snapshot() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_code_server::DeleteResult;
+        use dreamvm_process::ProcessTable;
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let stale = publish_external_mfa_test_module(
+            &mut activation,
+            exported_external_mfa_test_module("direct_mfa_deleted", "run", 1),
+        );
+        let target_name = stale
+            .atom(stale.module().name)
+            .expect("stale target name")
+            .clone();
+        assert!(matches!(
+            activation
+                .server
+                .lock()
+                .expect("test code server lock")
+                .delete_current(target_name.atom()),
+            DeleteResult::Deleted
+        ));
+        let (caller, dest) =
+            direct_mfa_test_caller(&atom_table, "direct_mfa_deleted", "run", 1, false);
+        let caller_dispatch = test_dispatch_borrow(&caller);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.ip = 1;
+        process.x_regs[0] = Term::int(43);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.module_table = Some(Arc::new(HashMap::from([(target_name.clone(), stale)])));
+
+        let error = {
+            let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
+            dispatcher
+                .op_call_ext::<false>(&1, &dest, &caller_dispatch)
+                .expect_err("a deleted current module must autoload rather than execute old code")
+        };
+        assert!(matches!(
+            error,
+            InterpError::ModuleNotLoaded { module, resume_ip: 1 } if module == target_name
+        ));
+        assert!(core::ptr::eq(
+            process
+                .dispatch_module
+                .as_ref()
+                .expect("autoload restores the exact caller owner")
+                .activated_module(),
+            caller.as_ref(),
+        ));
+        assert!(process.call_stack.is_empty());
+        assert_eq!(process.ip, 1);
+        assert_eq!(process.x_regs[0], Term::int(43));
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn direct_mfa_current_missing_export_uses_its_exact_owner_handler() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let target = publish_external_mfa_test_module(
+            &mut activation,
+            exported_external_mfa_test_module(
+                "direct_mfa_owner_handler",
+                "$handle_undefined_function",
+                2,
+            ),
+        );
+        let (caller, dest) =
+            direct_mfa_test_caller(&atom_table, "direct_mfa_owner_handler", "missing", 1, false);
+        let missing = caller
+            .atom(dest.function)
+            .expect("missing function atom")
+            .clone();
+        let caller_dispatch = test_dispatch_borrow(&caller);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.ip = 1;
+        process.x_regs[0] = Term::int(47);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.module_table = Some(Arc::new(HashMap::new()));
+
+        let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
+        assert!(matches!(
+            dispatcher.op_call_ext::<false>(&1, &dest, &caller_dispatch),
+            Ok(DispatchStep::Continue)
+        ));
+        assert!(core::ptr::eq(
+            dispatcher.cur_module.activated_module(),
+            target.as_ref(),
+        ));
+        assert_eq!(dispatcher.process.ip, 0);
+        assert_eq!(dispatcher.process.call_stack.len(), 1);
+        assert_eq!(dispatcher.process.x_regs[0], Term::atom_indexed(missing));
+        assert_eq!(
+            dispatcher.process.x_regs[1],
+            Term::cons(Term::int(47), Term::nil())
+        );
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn direct_mfa_current_missing_export_is_terminal_without_autoload() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let stale = publish_external_mfa_test_module(
+            &mut activation,
+            exported_external_mfa_test_module("direct_mfa_missing", "missing", 1),
+        );
+        let target_module = portable_empty_module(
+            erly_symbols::Atom::from_utf8(b"direct_mfa_missing").expect("target atom"),
+            vec![Instruction::Return],
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let target_info = dreamvm_loader::LoadedModuleInfo {
+            name: target_module.module_name().clone(),
+            md5: [2; 16],
+            on_load: None,
+        };
+        let _target = activation.publish(Arc::new(target_module), target_info, None);
+        let target_name = stale
+            .atom(stale.module().name)
+            .expect("stale target name")
+            .clone();
+        let (caller, dest) =
+            direct_mfa_test_caller(&atom_table, "direct_mfa_missing", "missing", 1, false);
+        let caller_dispatch = test_dispatch_borrow(&caller);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.ip = 1;
+        process.x_regs[0] = Term::int(53);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.module_table = Some(Arc::new(HashMap::from([(target_name, stale)])));
+
+        let error = {
+            let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
+            dispatcher
+                .op_call_ext::<false>(&1, &dest, &caller_dispatch)
+                .expect_err("a current module missing the export raises immediately")
+        };
+        let InterpError::Exception(exception) = error else {
+            panic!("current missing export returned {error:?}");
+        };
+        let (module, function, args) = exception
+            .synthetic_top_frame
+            .as_deref()
+            .expect("direct-MFA undef carries its exact target frame");
+        assert!(matches!(
+            module.view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "direct_mfa_missing"
+        ));
+        assert!(matches!(
+            function.view(),
+            ReprView::Atom(atom) if atom.atom().as_str() == "missing"
+        ));
+        assert_eq!(*args, Term::cons(Term::int(53), Term::nil()));
+        assert_eq!(process.ip, 1);
+        assert!(process.call_stack.is_empty());
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
