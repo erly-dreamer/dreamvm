@@ -485,21 +485,40 @@ their discarded raise-site frame while retaining that prebuilt frame and the
 outer continuation. DREAM does not yet route this local-fun terminal through a
 custom `undefined_lambda/3` error-handler implementation.
 
-An external fun admits the code server's current generation before deciding
-whether autoload is possible. A loaded owner with no matching export therefore
-settles through the process's configured `undefined_function/3`, the target
-module's `'$handle_undefined_function'/2`, or the exact MFA `undef` terminal
-without requesting another load. Tail calls enter either handler without
-pushing a return frame and deallocate their Y frame only after the handler
-reroute is fully prepared. The default composition can configure the process
-handler through `process_flag(error_handler, Module)`. The selected reroute is
-implemented once that field is set, but its lexical `process_flag/2` body and
-fixed-arity dispatch are still deferred. Selected integration evidence uses
-the pre-existing membership-preserving `ProcessFlags` test projection to set
+An external fun entered by the direct `CallFun` family admits the code
+server's current generation before deciding whether autoload is possible.
+Once the current export misses, the process's configured
+`undefined_function/3` handler has the first decision. A callable custom
+handler runs without loading the target. A configured custom module whose
+callback is unavailable raises the exact target-MFA `undef`; it does not fall
+through to stock policy. Only the stock `error_handler` may autoload an absent
+target and, after a loaded export miss, consult the target module's
+`'$handle_undefined_function'/2` before the exact MFA terminal. Tail calls
+enter either callable handler without pushing a return frame and deallocate
+their Y frame only after the reroute is fully prepared. Dynamic
+`erlang:apply(Fun, Args)` keeps local closures on the separate
+`undefined_lambda/3` policy, but its loaded external export-miss branch does
+not yet consume this complete disposition.
+
+The default composition can configure the process handler through
+`process_flag(error_handler, Module)`. The selected reroute is implemented
+once that field is set, but its lexical `process_flag/2` body and fixed-arity
+dispatch are still deferred. Selected integration evidence uses the
+pre-existing membership-preserving `ProcessFlags` test projection to set
 `error_handler`; it does not claim that `process_flag/2` executed. These rules
-follow OTP's `call_fun` and `call_error_handler` paths in
-`erts/emulator/beam/beam_common.c` and the handler order in
-`lib/kernel/src/error_handler.erl`.
+follow OTP's external export stub and `call_error_handler` paths in
+`erts/emulator/beam/emu/beam_emu.c` and `beam_common.c`, and the stock handler
+policy in `lib/kernel/src/error_handler.erl`.
+
+The same disposition governs external-fun callbacks entered by default native
+higher-order BIFs. A callable custom handler is installed as the callback body;
+a missing or private callback produces the target-MFA terminal; and stock
+policy stays unresolved for the separate parked native-callback autoload cut.
+An exact callback terminal keeps its own frame instead of being relabeled as a
+fault in the surrounding higher-order BIF. Local funs remain distinct: their
+load attempt and `{Fun, Args, []}` terminal continue through the
+`undefined_lambda/3` contract described above, never through
+`undefined_function/3`.
 
 A dormant fun term owns no lease. A wire-decoded local fun is normalized
 against the receiver's current logical fun table before admission.

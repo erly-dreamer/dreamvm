@@ -1,5 +1,110 @@
 //! Source laws for selected undefined-call reroutes through error handlers.
 
+fn char_literal_end(source: &str, quote: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let content = quote + 1;
+    let closing = if bytes.get(content) == Some(&b'\\') {
+        match bytes.get(content + 1) {
+            Some(b'x') => content + 4,
+            Some(b'u') if bytes.get(content + 2) == Some(&b'{') => source[content + 3..]
+                .find('}')
+                .map(|offset| content + 4 + offset)?,
+            Some(_) => content + 2,
+            None => return None,
+        }
+    } else {
+        content + source[content..].chars().next()?.len_utf8()
+    };
+    (bytes.get(closing) == Some(&b'\'')).then_some(closing + 1)
+}
+
+/// Preserve byte offsets while removing Rust comments and literal contents.
+/// Structural assertions therefore cannot be satisfied by examples, rustdoc,
+/// panic text, or deliberately adversarial raw strings.
+fn rust_code(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut code = bytes.to_vec();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let next = bytes.get(index + 1).copied();
+        if bytes[index] == b'/' && next == Some(b'/') {
+            let end = bytes[index..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(bytes.len(), |offset| index + offset);
+            code[index..end].fill(b' ');
+            index = end;
+            continue;
+        }
+        if bytes[index] == b'/' && next == Some(b'*') {
+            let start = index;
+            let mut depth = 1usize;
+            index += 2;
+            while index < bytes.len() && depth != 0 {
+                if bytes[index..].starts_with(b"/*") {
+                    depth += 1;
+                    index += 2;
+                } else if bytes[index..].starts_with(b"*/") {
+                    depth = depth.checked_sub(1).expect("balanced block comments");
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+            code[start..index].fill(b' ');
+            continue;
+        }
+
+        let raw_prefix_len = match (bytes[index], next) {
+            (b'r', _) => Some(1usize),
+            (b'b' | b'c', Some(b'r')) => Some(2usize),
+            _ => None,
+        };
+        if let Some(prefix_len) = raw_prefix_len {
+            let prefix_end = index + prefix_len;
+            let mut quote = prefix_end;
+            while bytes.get(quote) == Some(&b'#') {
+                quote += 1;
+            }
+            if bytes.get(quote) == Some(&b'"') {
+                let hashes = quote - prefix_end;
+                let terminator = format!("\"{}", "#".repeat(hashes));
+                let end = source[quote + 1..]
+                    .find(&terminator)
+                    .map_or(bytes.len(), |offset| quote + 1 + offset + terminator.len());
+                code[index..end].fill(b' ');
+                index = end;
+                continue;
+            }
+        }
+        if bytes[index] == b'"' {
+            let start = index;
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\\' {
+                    index = (index + 2).min(bytes.len());
+                } else if bytes[index] == b'"' {
+                    index += 1;
+                    break;
+                } else {
+                    index += 1;
+                }
+            }
+            code[start..index].fill(b' ');
+            continue;
+        }
+        if bytes[index] == b'\''
+            && let Some(end) = char_literal_end(source, index)
+        {
+            code[index..end].fill(b' ');
+            index = end;
+            continue;
+        }
+        index += 1;
+    }
+    String::from_utf8(code).expect("lexical Rust source remains UTF-8")
+}
+
 fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'source str {
     let start = source
         .find(declaration)
@@ -248,6 +353,214 @@ fn selected_error_handler_reroutes_snapshot_before_mutation() {
 }
 
 #[test]
+fn undefined_function_handler_disposition_is_exhaustive_and_stock_only() {
+    let lexical = rust_code(include_str!("../../dreamvm-interp/src/lib.rs"));
+    let interp = lexical.as_str();
+    let disposition = declaration_body(interp, "enum UndefinedFunctionHandlerDisposition {");
+    for variant in ["StockDefault", "CustomDispatched", "CustomMissingTerminal"] {
+        assert_eq!(
+            disposition.matches(variant).count(),
+            1,
+            "undefined-function handler disposition changed for {variant}"
+        );
+    }
+
+    let custom = declaration_body(interp, "fn try_dispatch_error_handler(");
+    assert!(custom.contains("Result<UndefinedFunctionHandlerDisposition, InterpError>"));
+    assert!(custom.contains("UndefinedFunctionHandlerDisposition::StockDefault"));
+    assert!(custom.contains("UndefinedFunctionHandlerDisposition::CustomDispatched"));
+    assert!(custom.contains("UndefinedFunctionHandlerDisposition::CustomMissingTerminal"));
+    assert!(
+        custom.contains(".resolve_exported_function(undefined_function_atom_index().atom(), 3)")
+    );
+    assert!(
+        !custom.contains(".functions"),
+        "a private undefined_function/3 definition must not be callable"
+    );
+
+    let autoload = declaration_body(interp, "fn signal_autoload(");
+    let custom_first = autoload
+        .find("match self.try_dispatch_error_handler(")
+        .expect("autoload first classifies the configured process handler");
+    let stock_autoload = autoload
+        .find("if !autoload_possible || self.process.autoload_already_failed")
+        .expect("only the stock handler reaches target autoload");
+    assert!(custom_first < stock_autoload);
+    assert!(autoload.contains("UndefinedFunctionHandlerDisposition::CustomMissingTerminal =>"));
+
+    let consumers = [
+        ("fn signal_autoload(", 1, 0),
+        ("fn dispatch_selected_apply_mfa(", 1, 1),
+        (
+            "fn op_call_ext_user_module_fallback<const JIT: bool>(",
+            1,
+            1,
+        ),
+        ("fn op_call_ext_only_user_module_fallback(", 2, 2),
+        ("fn dispatch_selected_call_fun(", 1, 1),
+        ("fn dispatch_call_fun_term(", 1, 1),
+        ("fn op_apply(", 1, 1),
+        ("fn op_apply_last(", 1, 1),
+    ];
+    let mut custom_calls = 0usize;
+    let mut target_calls = 0usize;
+    for (declaration, expected_custom, expected_target) in consumers {
+        let body = declaration_body(interp, declaration);
+        assert_eq!(
+            body.matches(".try_dispatch_error_handler(").count(),
+            expected_custom,
+            "custom-handler call-site inventory changed for {declaration}"
+        );
+        assert_eq!(
+            body.matches(".try_dispatch_module_undefined_handler(")
+                .count(),
+            expected_target,
+            "target-handler call-site inventory changed for {declaration}"
+        );
+        custom_calls += expected_custom;
+        target_calls += expected_target;
+        assert!(
+            body.contains("UndefinedFunctionHandlerDisposition::StockDefault"),
+            "handler disposition is not explicit in {declaration}"
+        );
+        assert!(
+            body.contains("UndefinedFunctionHandlerDisposition::CustomDispatched"),
+            "custom dispatch is not explicit in {declaration}"
+        );
+        assert!(
+            body.contains("UndefinedFunctionHandlerDisposition::CustomMissingTerminal"),
+            "custom missing terminal is not explicit in {declaration}"
+        );
+        if expected_target != 0 {
+            assert!(
+                body.find("UndefinedFunctionHandlerDisposition::StockDefault")
+                    < body.find(".try_dispatch_module_undefined_handler("),
+                "only stock policy may reach the target handler in {declaration}"
+            );
+        }
+    }
+    assert_eq!(
+        interp.matches(".try_dispatch_error_handler(").count(),
+        custom_calls,
+        "every lexical custom-handler call site must be explicitly owned"
+    );
+    assert_eq!(
+        interp
+            .matches(".try_dispatch_module_undefined_handler(")
+            .count(),
+        target_calls,
+        "every lexical target-handler call site must be explicitly owned"
+    );
+
+    let native_ho = declaration_body(interp, "fn setup_unresolved_external_fun_handler(");
+    for required in [
+        "UndefinedFunctionHandlerDisposition::StockDefault",
+        "UndefinedFunctionHandlerDisposition::CustomDispatched",
+        "UndefinedFunctionHandlerDisposition::CustomMissingTerminal",
+        ".resolve_exported_function(undefined_function_atom_index().atom(), 3)",
+        "Exception::undef_with_mfa_no_interner(",
+        "APPLY_FUN_RETURN_SENTINEL",
+    ] {
+        assert!(
+            native_ho.contains(required),
+            "native higher-order handler disposition lost {required}"
+        );
+    }
+    let setup = declaration_bodies(interp, "fn setup_closure_entry(")
+        .into_iter()
+        .find(|body| body.contains("resolve_wire_decoded_local_fun("))
+        .expect("inherent setup_closure_entry body");
+    let external_gate = setup
+        .find("if closure.fun_label == u32::MAX && closure.kind == dreamvm_term::FunKind::External")
+        .expect("native higher-order external dispatch is kind-gated");
+    let local_admission = setup
+        .find("let generation = acquire_local_fun_generation(")
+        .expect("a MAX-labelled local fun still reaches local-generation admission");
+    setup[local_admission..]
+        .find("Exception::undef_with_lambda_frame(")
+        .expect("an absent local generation retains the lambda undef terminal");
+    assert!(external_gate < local_admission);
+    assert_eq!(
+        setup
+            .matches("self.setup_unresolved_external_fun_handler(")
+            .count(),
+        3,
+        "every unresolved external-fun native-HO boundary consumes the typed disposition"
+    );
+    let ho_frame = declaration_body(interp, "fn stamp_ho_bif_frame(");
+    let preserve = ho_frame
+        .find("exc.synthetic_top_frame.is_some() || exc.prebuilt_top_frame.is_some()")
+        .expect("native higher-order dispatch preserves a deeper exact terminal");
+    let stamp = ho_frame
+        .find("exc.with_synthetic_top_frame(")
+        .expect("a bare higher-order BIF fault still names the BIF");
+    assert!(preserve < stamp);
+
+    let local_autoload = declaration_body(interp, "fn signal_local_fun_autoload(");
+    assert!(local_autoload.contains("DispatchOutcome::Autoload"));
+    assert!(local_autoload.contains("InterpError::ModuleNotLoaded"));
+    assert!(!local_autoload.contains("try_dispatch_error_handler"));
+    for declaration in [
+        "fn dispatch_selected_call_fun(",
+        "fn dispatch_call_fun_term(",
+    ] {
+        let body = declaration_body(interp, declaration);
+        let no_module = body
+            .find("LocalFunGeneration::NoModule =>")
+            .map(|start| &body[start..])
+            .expect("local-fun NoModule arm");
+        assert!(
+            no_module.contains("self.signal_local_fun_autoload("),
+            "local fun must preserve undefined_lambda autoload in {declaration}"
+        );
+    }
+    let default_call_fun = declaration_body(interp, "fn dispatch_call_fun_term(");
+    assert!(default_call_fun.contains(
+        "if closure.fun_label == u32::MAX && closure.kind == dreamvm_term::FunKind::External"
+    ));
+
+    let apply2 = declaration_bodies(interp, "fn try_intercept_apply2(")
+        .into_iter()
+        .find(|body| body.contains("prepare_apply2_dispatch("))
+        .expect("cfg-default apply/2 intercept body");
+    assert_eq!(
+        apply2
+            .matches("f.kind == dreamvm_term::FunKind::External")
+            .count(),
+        2,
+        "apply/2 runtime preflight and autoload consumption both reject MAX-labelled local funs"
+    );
+    let prepare_apply2 = declaration_body(interp, "fn prepare_apply2_dispatch<");
+    assert_eq!(
+        prepare_apply2
+            .matches("closure.kind == dreamvm_term::FunKind::External")
+            .count(),
+        2,
+        "apply/2 BIF priority and MFA resolution both reject MAX-labelled local funs"
+    );
+    let autoload_arm = apply2
+        .find("Ok(Apply2Setup::AutoloadNeeded {")
+        .map(|start| &apply2[start..])
+        .expect("apply/2 shared autoload arm");
+    let classify = autoload_arm
+        .find("let is_external = matches!(")
+        .expect("apply/2 classifies its rooted fun before selecting autoload policy");
+    let external = autoload_arm
+        .find("if is_external {")
+        .expect("apply/2 retains a distinct external-fun path");
+    assert!(autoload_arm[classify..external].contains("f.kind == dreamvm_term::FunKind::External"));
+    let external_autoload = autoload_arm
+        .find("Some(self.signal_autoload(")
+        .expect("only the external apply/2 fun reaches undefined_function policy");
+    let local_autoload = autoload_arm
+        .find("Some(self.signal_local_fun_autoload(")
+        .expect("the local apply/2 fun retains undefined_lambda policy");
+    assert!(
+        classify < external && external < external_autoload && external_autoload < local_autoload
+    );
+}
+
+#[test]
 fn every_live_undefined_call_producer_propagates_the_holder_request() {
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
     let autoload = declaration_body(interp, "fn signal_autoload(");
@@ -346,7 +659,7 @@ fn selected_external_fun_export_misses_use_the_resident_exception_terminal() {
         );
     }
     let reroute = selected
-        .find("if self.try_dispatch_error_handler(")
+        .find("let dispatched_to_handler = match self.try_dispatch_error_handler(")
         .expect("selected external-fun reroute");
     let deallocate = selected[reroute..]
         .find("if let Some(words) = dealloc")
@@ -360,7 +673,7 @@ fn selected_external_fun_export_misses_use_the_resident_exception_terminal() {
     assert!(default.contains("dealloc.is_some(),"));
     assert!(!default.contains("if dealloc.is_none()"));
     let default_reroute = default
-        .find("let dispatched_to_handler = self.try_dispatch_error_handler(")
+        .find("let dispatched_to_handler = match self.try_dispatch_error_handler(")
         .expect("default external-fun reroute");
     let default_deallocate = default[default_reroute..]
         .find("if let Some(d) = dealloc")
@@ -513,6 +826,17 @@ fn raw_undef_argument_builder_has_no_selected_callers() {
 
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
     assert!(interp.contains(&format!("{DEFAULT}\n    fn args_list_for_undef(")));
+    let autoload = declaration_body(interp, "fn signal_autoload(");
+    let custom_missing = autoload
+        .find("UndefinedFunctionHandlerDisposition::CustomMissingTerminal =>")
+        .expect("custom-handler terminal is explicit");
+    let custom_missing_default = autoload[custom_missing..]
+        .find(DEFAULT)
+        .expect("custom-handler raw undef arguments remain cfg-default");
+    assert!(
+        autoload[custom_missing + custom_missing_default..]
+            .contains("self.args_list_for_undef(arity)")
+    );
     let default_ranges = cfg_block_ranges(interp, DEFAULT);
     let selected_ranges = cfg_block_ranges(interp, SELECTED);
     let mut calls = 0usize;
@@ -543,7 +867,10 @@ fn raw_undef_argument_builder_has_no_selected_callers() {
         calls += 1;
         search_from = call + CALL.len();
     }
-    assert_eq!(calls, 10, "every raw undef argument caller is inventoried");
+    assert_eq!(
+        calls, 11,
+        "every raw undef argument caller, including the custom-handler terminal, is inventoried"
+    );
 }
 
 #[test]
@@ -666,10 +993,9 @@ fn selected_autoload_undef_uses_the_resident_exception_terminal() {
     assert!(default.contains("self.args_list_for_undef(arity)"));
     assert!(default.contains("InterpError::Exception(exc)"));
 
-    // The selected ApplyMFA path and the two selected CallFun paths are the
-    // three root-free producers added beside the twelve default/shared
-    // producers. Name every owning function so adding a call requires a
-    // semantic classification instead of changing one aggregate number.
+    // Name every external-MFA producer so adding a call requires a semantic
+    // classification instead of changing one aggregate number. Local-fun
+    // loading has its own lambda-only carrier below.
     let producers = [
         ("fn dispatch_synthetic_user_mfa(", 1),
         ("fn dispatch_selected_apply_mfa(", 1),
@@ -678,8 +1004,8 @@ fn selected_autoload_undef_uses_the_resident_exception_terminal() {
         ("fn dispatch_resolved_mfa_after_preflight(", 1),
         ("fn op_call_ext_user_module_fallback<const JIT: bool>(", 2),
         ("fn op_call_ext_only_user_module_fallback(", 2),
-        ("fn dispatch_selected_call_fun(", 2),
-        ("fn dispatch_call_fun_term(", 2),
+        ("fn dispatch_selected_call_fun(", 1),
+        ("fn dispatch_call_fun_term(", 1),
         ("fn op_apply(", 1),
         ("fn op_apply_last(", 1),
     ];
@@ -714,6 +1040,19 @@ fn selected_autoload_undef_uses_the_resident_exception_terminal() {
             );
         }
     }
+    let local_calls = call_arguments(interp, ".signal_local_fun_autoload(");
+    assert_eq!(
+        local_calls.len(),
+        3,
+        "selected CallFun, default CallFun, and default apply/2 own the local-fun load producers"
+    );
+    for arguments in local_calls {
+        assert_eq!(
+            top_level_argument_count(arguments),
+            4,
+            "local-fun autoload carries only its trace identity"
+        );
+    }
 
     let request = declaration_body(interp, "fn request_synthetic_undef_materialization(");
     assert!(request.contains("ResidentExceptionRootSelection::x_prefix(arity)"));
@@ -728,8 +1067,12 @@ fn real_beam_and_pinned_otp_pin_both_error_handler_consumers() {
     for required in [
         "OTP 29.0.5",
         "dream_custom_error_handler_dispatches_on_missing_targets_like_otp",
+        "R0={custom_eh_called,custom_target,available,[7]}",
+        "L0=false",
         "{custom_eh_called,really_undefined_module_xyz,foo,[1,2]}",
         "{custom_eh_called,lists,nonexistent,[1,2]}",
+        "R5=exact_target_undef",
+        "L5=true",
         "R3={error,undef}",
         "R4={error,undef}",
     ] {
@@ -740,6 +1083,14 @@ fn real_beam_and_pinned_otp_pin_both_error_handler_consumers() {
     }
     assert!(
         include_bytes!("../../dreamvm-cli/tests/fixtures/custom_error_handler/custom_eh.beam")
+            .starts_with(b"FOR1")
+    );
+    assert!(
+        include_bytes!("../../dreamvm-cli/tests/fixtures/custom_error_handler/custom_target.beam")
+            .starts_with(b"FOR1")
+    );
+    assert!(
+        include_bytes!("../../dreamvm-cli/tests/fixtures/custom_error_handler/missing_eh.beam")
             .starts_with(b"FOR1")
     );
 

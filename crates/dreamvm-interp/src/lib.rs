@@ -21223,6 +21223,80 @@ fn jit_rearm_slots() -> u16 {
 }
 
 impl<P: SchedulingPolicy> ProcessImpl<P> {
+    /// Give a configured custom `error_handler` exclusive authority over an
+    /// unresolved external-fun callback entered by a native higher-order BIF.
+    ///
+    /// The stock handler deliberately remains unresolved here: its autoload
+    /// continuation belongs to the following `PendingApplyFun` cut. A custom
+    /// handler is different. OTP calls its exported `undefined_function/3`
+    /// directly, and a missing callback is the exact target-MFA `undef`
+    /// terminal rather than permission to fall through to stock policy.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn setup_unresolved_external_fun_handler(
+        &mut self,
+        target_module: &AtomIndex,
+        target_function: &AtomIndex,
+        args: &[Term],
+        ctx: Option<&mut ProcessBifCtx<'_>>,
+    ) -> Result<Option<ApplyFunExecution>, Exception> {
+        let mut callable = None;
+        let disposition = match ctx.as_ref().and_then(|ctx| {
+            ctx.resident_ops
+                .error_handler(&self.pid)
+                .map(|handler| (ctx, handler))
+        }) {
+            None => UndefinedFunctionHandlerDisposition::StockDefault,
+            Some((_, handler)) if handler.atom() == error_handler_atom_index().atom() => {
+                UndefinedFunctionHandlerDisposition::StockDefault
+            }
+            Some((ctx, handler)) => match ctx
+                .module_table
+                .as_ref()
+                .and_then(|table| table.get(&handler).cloned())
+                .and_then(|owner| {
+                    owner
+                        .module()
+                        .resolve_exported_function(undefined_function_atom_index().atom(), 3)
+                        .map(|entry_ip| (owner, entry_ip))
+                }) {
+                Some(handler) => {
+                    callable = Some(handler);
+                    UndefinedFunctionHandlerDisposition::CustomDispatched
+                }
+                None => UndefinedFunctionHandlerDisposition::CustomMissingTerminal,
+            },
+        };
+
+        let (handler_owner, entry_ip) = match disposition {
+            UndefinedFunctionHandlerDisposition::StockDefault => return Ok(None),
+            UndefinedFunctionHandlerDisposition::CustomMissingTerminal => {
+                return Err(Exception::undef_with_mfa_no_interner(
+                    Term::atom_indexed(target_module.clone()),
+                    Term::atom_indexed(target_function.clone()),
+                    args_list_from_slice(args),
+                ));
+            }
+            UndefinedFunctionHandlerDisposition::CustomDispatched => {
+                callable.expect("a dispatched native higher-order handler retains its exact export")
+            }
+        };
+
+        self.ensure_x(2);
+        self.x_regs[0] = Term::atom_indexed(target_module.clone());
+        self.x_regs[1] = Term::atom_indexed(target_function.clone());
+        self.x_regs[2] = args_list_from_slice(args);
+        self.call_stack.push(ReturnFrame {
+            return_ip: APPLY_FUN_RETURN_SENTINEL,
+            return_module: None,
+            caller_y_top: 0,
+            caller_stack_words: 0,
+            return_trace: None,
+        });
+        self.ip = entry_ip;
+        self.dispatch_module = Some(ExecutionModuleOwner::activated(handler_owner));
+        Ok(Some(ApplyFunExecution::Bytecode { entry_ip }))
+    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     fn resident_bif_argument_count(&self, holder: &ResidentStatelessBifCohort) -> usize {
         holder.arguments.len()
@@ -43296,8 +43370,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// scheduler slot and enter through the ordinary MFA dispatcher. The
     /// uniform rule covers every native outcome, including future extensions,
     /// without maintaining a second suspension inventory.
-    /// `Ok(None)` also covers unresolved external-fun targets, where the
-    /// established synchronous path supplies the OTP-faithful badfun / undef.
+    /// `Ok(None)` covers unresolved external-fun targets only while the stock
+    /// error handler still owns the later autoload decision. A callable custom
+    /// handler is staged here, while a missing custom callback returns the
+    /// exact target-MFA `undef` terminal.
     ///
     /// After `Ok(Some(execution))` returns:
     /// - bytecode execution has `self.ip` at the closure's entry label offset;
@@ -43310,7 +43386,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         fun_term: &Term,
         args: &[Term],
-        ctx: Option<&mut ProcessBifCtx<'_>>,
+        mut ctx: Option<&mut ProcessBifCtx<'_>>,
     ) -> Result<Option<ApplyFunExecution>, Exception> {
         let closure = match fun_term.view() {
             ReprView::Fun(f) => f,
@@ -43356,7 +43432,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // BEAM-faithful precedence mirrors `apply_fun_inner`: native BIF wins
         // (so `fun lists:member/2` through a HO path dispatches the C-BIF, not
         // an autoloaded `nif_error(undef)` stub).
-        if closure.fun_label == u32::MAX {
+        if closure.fun_label == u32::MAX && closure.kind == dreamvm_term::FunKind::External {
             if closure.module.atom().as_str() == "erlang"
                 && closure.function.atom().as_str() == "call_on_load_function"
                 && closure.arity == 1
@@ -43448,7 +43524,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             args_list_from_slice(args),
                         ));
                         #[cfg(not(feature = "term-heap-kernel-migration"))]
-                        return Ok(None);
+                        return self.setup_unresolved_external_fun_handler(
+                            &closure.module,
+                            &closure.function,
+                            args,
+                            ctx.as_deref_mut(),
+                        );
                     }
                 }
             };
@@ -43466,7 +43547,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     args_list_from_slice(args),
                 ));
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
-                return Ok(None);
+                return self.setup_unresolved_external_fun_handler(
+                    &closure.module,
+                    &closure.function,
+                    args,
+                    ctx.as_deref_mut(),
+                );
             };
             let target_module = target_owner.module();
 
@@ -43485,7 +43571,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     args_list_from_slice(args),
                 ));
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
-                return Ok(None);
+                return self.setup_unresolved_external_fun_handler(
+                    &closure.module,
+                    &closure.function,
+                    args,
+                    ctx.as_deref_mut(),
+                );
             };
 
             // The `call` trace MESSAGE for the callee entry. OTP's breakpoint
@@ -43788,7 +43879,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // synchronous on this path (the async `code:soft_purge`/`purge`
         // orchestration is op_call_ext-only and cannot be reached through a
         // synchronous `apply_fun_inner`).
-        if closure.fun_label == u32::MAX {
+        if closure.fun_label == u32::MAX && closure.kind == dreamvm_term::FunKind::External {
             let bif_table = match self.bif_table.as_ref() {
                 Some(b) => Arc::clone(b),
                 None => {
@@ -45090,6 +45181,7 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     // the same priority `apply_fun_inner` already does in its external-fun
     // arm and the regular CallExt / CallExtOnly arms do at top level.
     if closure.fun_label == u32::MAX
+        && closure.kind == dreamvm_term::FunKind::External
         && let Some(bif_ref) = bif_table.lookup(
             closure.module.atom().as_str(),
             closure.function.atom().as_str(),
@@ -45126,97 +45218,98 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     // post-autoload-failure re-run -- x_regs[0] held the first argument,
     // so `apply(fun erlang:system_info/1, [process_count])` surfaced as
     // `badfun(process_count)` instead of dispatching (or raising undef).
-    let (target_owner, entry_ip) = if closure.fun_label == u32::MAX {
-        // External fun (make_fun/3 form): closure.module:closure.function/arity
-        // is the callable target -- look it up by name in the module table.
-        // (BIF priority was checked above; reaching here means the MFA is
-        // not a registered native BIF, so it must be a user-module export.)
-        let target_loaded = proc_ctx
-            .and_then(|ctx| ctx.module_table.as_ref())
-            .is_some_and(|mt| mt.contains_key(&closure.module));
-        if !target_loaded {
-            // Iter 54: target module not loaded -- signal autoload to the
-            // caller so the dispatcher's outer loop loads it and re-runs
-            // the CallExt arm.
-            return Ok(Apply2Setup::AutoloadNeeded {
-                target_module: closure.module.clone(),
-                target_function: closure.function.clone(),
-                eff_arity,
-            });
-        };
-        // The table establishes that the module is visible. The code server
-        // independently admits the external fun into its exact latest current
-        // generation.
-        let Some(owner) = acquire_external_fun_generation(
-            &closure.module,
-            proc_ctx.and_then(|ctx| ctx.code_server.as_deref()),
-        ) else {
-            return Ok(Apply2Setup::AutoloadNeeded {
-                target_module: closure.module.clone(),
-                target_function: closure.function.clone(),
-                eff_arity,
-            });
-        };
-        // Export-gated: a `fun M:F/A` external fun reaches only EXPORTED
-        // functions; a private target raises undef, exactly like a remote
-        // call (a LOCAL `fun secret/1` capture resolves via the lambda
-        // label, not here, so it stays reachable).
-        let entry = owner
-            .module()
-            .resolve_exported_function(closure.function.atom(), eff_arity)
-            .ok_or_else(|| {
-                // OTP semantics: `fun M:F/A` invoked when M.F/A doesn't exist
-                // raises `undef`, not `badfun`. The autoload check above
-                // already gave the loader a chance to fetch M; reaching here
-                // means M is loaded but the F/A export is missing.
-                dreamvm_error::Exception::undef_with_mfa_no_interner(
-                    Term::atom_indexed(closure.module.clone()),
-                    Term::atom_indexed(closure.function.clone()),
-                    args_list_from_slice(&expanded),
-                )
-            })?;
-        (owner, entry)
-    } else {
-        // Regular closure: resolve the closure's defining module via
-        // ctx.module_table (with process.module_table fallback for the
-        // non-scheduler call paths). Iter 32 surface: erlang:apply/2 in
-        // erlang.beam tail-calling a closure built in another module --
-        // `cur_module` is the wrong instruction stream.
-        let code_server = proc_ctx.and_then(|ctx| ctx.code_server.as_deref());
-        // Code-server resolution checks current logical fun identity first and
-        // old only when current does not own it. `erl_eval` applies every fun
-        // through here, so shell, `-eval`, and `erlang:apply/2` share the same
-        // rule as the `call_fun` opcodes.
-        let generation = acquire_local_fun_generation(&closure, code_server);
-        let owner = match generation {
-            LocalFunGeneration::Callable(owner) => owner,
-            LocalFunGeneration::Pending(retry) => {
-                return Ok(Apply2Setup::PurgePending { retry });
-            }
-            // A current generation exists but does not define this fun.
-            LocalFunGeneration::Unloaded => {
-                return Err(dreamvm_error::Exception::badfun_no_interner(
-                    apply_fun.clone(),
-                ));
-            }
-            // Iter 54: regular closure's module not loaded yet --
-            // signal autoload.
-            LocalFunGeneration::NoModule => {
+    let (target_owner, entry_ip) =
+        if closure.fun_label == u32::MAX && closure.kind == dreamvm_term::FunKind::External {
+            // External fun (make_fun/3 form): closure.module:closure.function/arity
+            // is the callable target -- look it up by name in the module table.
+            // (BIF priority was checked above; reaching here means the MFA is
+            // not a registered native BIF, so it must be a user-module export.)
+            let target_loaded = proc_ctx
+                .and_then(|ctx| ctx.module_table.as_ref())
+                .is_some_and(|mt| mt.contains_key(&closure.module));
+            if !target_loaded {
+                // Iter 54: target module not loaded -- signal autoload to the
+                // caller so the dispatcher's outer loop loads it and re-runs
+                // the CallExt arm.
                 return Ok(Apply2Setup::AutoloadNeeded {
                     target_module: closure.module.clone(),
                     target_function: closure.function.clone(),
                     eff_arity,
                 });
-            }
+            };
+            // The table establishes that the module is visible. The code server
+            // independently admits the external fun into its exact latest current
+            // generation.
+            let Some(owner) = acquire_external_fun_generation(
+                &closure.module,
+                proc_ctx.and_then(|ctx| ctx.code_server.as_deref()),
+            ) else {
+                return Ok(Apply2Setup::AutoloadNeeded {
+                    target_module: closure.module.clone(),
+                    target_function: closure.function.clone(),
+                    eff_arity,
+                });
+            };
+            // Export-gated: a `fun M:F/A` external fun reaches only EXPORTED
+            // functions; a private target raises undef, exactly like a remote
+            // call (a LOCAL `fun secret/1` capture resolves via the lambda
+            // label, not here, so it stays reachable).
+            let entry = owner
+                .module()
+                .resolve_exported_function(closure.function.atom(), eff_arity)
+                .ok_or_else(|| {
+                    // OTP semantics: `fun M:F/A` invoked when M.F/A doesn't exist
+                    // raises `undef`, not `badfun`. The autoload check above
+                    // already gave the loader a chance to fetch M; reaching here
+                    // means M is loaded but the F/A export is missing.
+                    dreamvm_error::Exception::undef_with_mfa_no_interner(
+                        Term::atom_indexed(closure.module.clone()),
+                        Term::atom_indexed(closure.function.clone()),
+                        args_list_from_slice(&expanded),
+                    )
+                })?;
+            (owner, entry)
+        } else {
+            // Regular closure: resolve the closure's defining module via
+            // ctx.module_table (with process.module_table fallback for the
+            // non-scheduler call paths). Iter 32 surface: erlang:apply/2 in
+            // erlang.beam tail-calling a closure built in another module --
+            // `cur_module` is the wrong instruction stream.
+            let code_server = proc_ctx.and_then(|ctx| ctx.code_server.as_deref());
+            // Code-server resolution checks current logical fun identity first and
+            // old only when current does not own it. `erl_eval` applies every fun
+            // through here, so shell, `-eval`, and `erlang:apply/2` share the same
+            // rule as the `call_fun` opcodes.
+            let generation = acquire_local_fun_generation(&closure, code_server);
+            let owner = match generation {
+                LocalFunGeneration::Callable(owner) => owner,
+                LocalFunGeneration::Pending(retry) => {
+                    return Ok(Apply2Setup::PurgePending { retry });
+                }
+                // A current generation exists but does not define this fun.
+                LocalFunGeneration::Unloaded => {
+                    return Err(dreamvm_error::Exception::badfun_no_interner(
+                        apply_fun.clone(),
+                    ));
+                }
+                // Iter 54: regular closure's module not loaded yet --
+                // signal autoload.
+                LocalFunGeneration::NoModule => {
+                    return Ok(Apply2Setup::AutoloadNeeded {
+                        target_module: closure.module.clone(),
+                        target_function: closure.function.clone(),
+                        eff_arity,
+                    });
+                }
+            };
+            let entry_ip = owner
+                .module()
+                .label_offsets
+                .get(&Label(closure.fun_label))
+                .copied()
+                .ok_or_else(|| dreamvm_error::Exception::badfun_no_interner(apply_fun.clone()))?;
+            (owner, entry_ip)
         };
-        let entry_ip = owner
-            .module()
-            .label_offsets
-            .get(&Label(closure.fun_label))
-            .copied()
-            .ok_or_else(|| dreamvm_error::Exception::badfun_no_interner(apply_fun.clone()))?;
-        (owner, entry_ip)
-    };
 
     // Lay out args + env into x_regs (the `call_fun` calling convention).
     // Safe now: every early return that needs the original registers is
@@ -48272,11 +48365,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(())
     }
 
-    /// Attempt to dispatch an undefined `target_module:target_function/arity`
-    /// call to a CUSTOM `process_flag(error_handler, Module)` handler's
-    /// `undefined_function/3`, returning `true` if the call stack now points
-    /// at the handler's entry (the caller should continue the dispatch loop
-    /// rather than raise `undef`).
+    /// Classify and, when possible, dispatch an undefined
+    /// `target_module:target_function/arity` call through the process's
+    /// configured error handler.
     ///
     /// OTP's `call_error_handler` (`beam_common.c`) ALWAYS calls
     /// `<ErrorHandlerModule>:undefined_function(M, F, Args)` first, whether
@@ -48286,23 +48377,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// that default behaviour without executing `error_handler.beam`'s
     /// bytecode, so this only needs to fire for a genuinely non-default
     /// handler (e.g. Elixir's `Kernel.ErrorHandler`, installed by
-    /// `Kernel.ParallelCompiler` on every compiler worker process).
+    /// `Kernel.ParallelCompiler` on every compiler worker process). A custom
+    /// handler whose module or `undefined_function/3` export is unavailable is
+    /// a terminal miss: OTP raises `undef` for the original target MFA and
+    /// does not fall through to the stock handler's autoload or target-module
+    /// hook.
     fn try_dispatch_error_handler(
         &mut self,
         target_module: &AtomIndex,
         target_function: &AtomIndex,
         arity: u32,
         is_tail: bool,
-    ) -> Result<bool, InterpError> {
+    ) -> Result<UndefinedFunctionHandlerDisposition, InterpError> {
         let Some(handler) = self
             .proc_ctx
             .as_ref()
             .and_then(|ctx| ctx.resident_ops.error_handler(&self.process.pid))
         else {
-            return Ok(false);
+            return Ok(UndefinedFunctionHandlerDisposition::StockDefault);
         };
         if handler.atom() == error_handler_atom_index().atom() {
-            return Ok(false);
+            return Ok(UndefinedFunctionHandlerDisposition::StockDefault);
         }
         let Some(handler_mod) = self
             .proc_ctx
@@ -48310,22 +48405,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .and_then(|c| c.module_table.as_ref())
             .and_then(|mt| mt.get(&handler).cloned())
         else {
-            return Ok(false);
+            return Ok(UndefinedFunctionHandlerDisposition::CustomMissingTerminal);
         };
-        let handler_ir = handler_mod.module();
-        let entry_ip = handler_ir
-            .functions
-            .iter()
-            .find(|f| {
-                handler_mod
-                    .atom(f.name)
-                    .is_some_and(|name| name == &undefined_function_atom_index())
-                    && f.arity == 3
-            })
-            .and_then(|f| handler_ir.label_offsets.get(&f.entry))
-            .copied();
+        let entry_ip = handler_mod
+            .module()
+            .resolve_exported_function(undefined_function_atom_index().atom(), 3);
         let Some(ip) = entry_ip else {
-            return Ok(false);
+            return Ok(UndefinedFunctionHandlerDisposition::CustomMissingTerminal);
         };
 
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -48364,7 +48450,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.ip = ip;
             self.process.x_regs[0] = target_module;
             self.process.x_regs[1] = target_function;
-            return Ok(true);
+            return Ok(UndefinedFunctionHandlerDisposition::CustomDispatched);
         }
 
         #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -48391,7 +48477,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.x_regs[0] = Term::atom_indexed(target_module.clone());
             self.process.x_regs[1] = Term::atom_indexed(target_function.clone());
             self.process.x_regs[2] = args_list;
-            Ok(true)
+            Ok(UndefinedFunctionHandlerDisposition::CustomDispatched)
         }
     }
 
@@ -48543,16 +48629,52 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         is_tail: bool,
     ) -> Result<DispatchStep, InterpError> {
         let function_name: &str = function_atom.atom().as_str();
-        if !autoload_possible || self.process.autoload_already_failed(&target_module) {
-            // Before giving up on a genuinely-unloadable module, give a
-            // CUSTOM `process_flag(error_handler, Module)` handler a chance
-            // (OTP calls it unconditionally, module-present or not -- see
-            // `try_dispatch_error_handler`). The default handler is already
-            // what this autoload dance simulates, so only a non-default
-            // handler changes the outcome here.
-            if self.try_dispatch_error_handler(&target_module, &function_atom, arity, is_tail)? {
+        // OTP enters the process's configured error handler before the stock
+        // `error_handler:undefined_function/3` body decides to load the target.
+        // Only the stock handler may reach DREAM's hoisted autoload path. A
+        // configured custom handler with no callable callback is already the
+        // terminal `undef`; it cannot fall through to stock behavior.
+        match self.try_dispatch_error_handler(&target_module, &function_atom, arity, is_tail)? {
+            UndefinedFunctionHandlerDisposition::CustomDispatched => {
                 return Ok(DispatchStep::Continue);
             }
+            UndefinedFunctionHandlerDisposition::CustomMissingTerminal => {
+                trace_dispatch(
+                    site,
+                    target_module.atom().as_str(),
+                    function_name,
+                    arity,
+                    DispatchOutcome::Undef,
+                );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                return Err(self
+                    .process
+                    .request_synthetic_undef_materialization(
+                        target_module.atom().clone(),
+                        function_atom.atom().clone(),
+                        arity as usize,
+                        is_tail,
+                    )
+                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    let exc = Exception::undef_with_mfa_no_interner(
+                        Term::atom_indexed(target_module),
+                        Term::atom_indexed(function_atom),
+                        self.args_list_for_undef(arity),
+                    );
+                    let exc = if is_tail {
+                        exc.with_omitted_raise_site_frame()
+                    } else {
+                        exc
+                    };
+                    return Err(InterpError::Exception(exc));
+                }
+            }
+            UndefinedFunctionHandlerDisposition::StockDefault => {}
+        }
+        if !autoload_possible || self.process.autoload_already_failed(&target_module) {
             trace_dispatch(
                 site,
                 target_module.atom().as_str(),
@@ -48603,6 +48725,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // This mirrors the other autoload sites that already signal
         // `Err(InterpError::ModuleNotLoaded)` directly; the dispatch_module save
         // above matches what the generic scheduler-error arm would do.
+        Err(InterpError::ModuleNotLoaded {
+            module: target_module,
+            resume_ip: self.process.ip,
+        })
+    }
+
+    /// Signal the stock `undefined_lambda/3` load attempt for a local fun whose
+    /// defining generation is absent.
+    ///
+    /// A local fun is not an external MFA call. Its terminal remains the
+    /// `{Fun, Args, []}` lambda frame, and a configured
+    /// `undefined_function/3` handler has no authority over this path. The
+    /// adjacent `undefined_lambda/3` custom-handler work remains deliberately
+    /// separate.
+    fn signal_local_fun_autoload(
+        &mut self,
+        site: &'static str,
+        target_module: AtomIndex,
+        function_atom: AtomIndex,
+        arity: u32,
+    ) -> Result<DispatchStep, InterpError> {
+        trace_dispatch(
+            site,
+            target_module.atom().as_str(),
+            function_atom.atom().as_str(),
+            arity,
+            DispatchOutcome::Autoload,
+        );
+        self.save_dispatch_module();
         Err(InterpError::ModuleNotLoaded {
             module: target_module,
             resume_ip: self.process.ip,
@@ -59790,14 +59941,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .module()
             .resolve_exported_function(function.atom(), arity)
         else {
-            if self.try_dispatch_error_handler(&module, &function, arity, site.is_tail())?
-                || self.try_dispatch_module_undefined_handler(
-                    &module,
-                    &function,
-                    arity,
-                    site.is_tail(),
-                )?
-            {
+            let dispatched_to_handler =
+                match self.try_dispatch_error_handler(&module, &function, arity, site.is_tail())? {
+                    UndefinedFunctionHandlerDisposition::StockDefault => self
+                        .try_dispatch_module_undefined_handler(
+                            &module,
+                            &function,
+                            arity,
+                            site.is_tail(),
+                        )?,
+                    UndefinedFunctionHandlerDisposition::CustomDispatched => true,
+                    UndefinedFunctionHandlerDisposition::CustomMissingTerminal => false,
+                };
+            if dispatched_to_handler {
                 return Ok(DispatchStep::Continue);
             }
             trace_dispatch(
@@ -63162,7 +63318,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // `prepare_apply2_dispatch`, which owns the badarg/badarity
         // shapes.
         let ext_closure = match self.process.x_regs[0].view() {
-            ReprView::Fun(f) if f.fun_label == u32::MAX => Some(f.clone()),
+            ReprView::Fun(f)
+                if f.fun_label == u32::MAX && f.kind == dreamvm_term::FunKind::External =>
+            {
+                Some(f.clone())
+            }
             _ => None,
         };
         if let Some(closure) = ext_closure {
@@ -63344,17 +63504,40 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 target_function,
                 eff_arity,
             }) => {
+                // `prepare_apply2_dispatch` preserves the rooted apply/2
+                // registers on every autoload return. Distinguish external
+                // `fun M:F/A` from a local closure before selecting the
+                // terminal policy: only the external form is governed by the
+                // process `undefined_function/3` handler. A local closure must
+                // retain OTP's `undefined_lambda/3` autoload and
+                // `{Fun, Args, []}` terminal even when the process configured
+                // a custom external-function handler.
+                let is_external = matches!(
+                    self.process.x_regs[0].view(),
+                    ReprView::Fun(f)
+                        if f.fun_label == u32::MAX
+                            && f.kind == dreamvm_term::FunKind::External
+                );
                 let autoload_possible = self.proc_ctx.is_some()
                     && !self.process.autoload_already_failed(&target_module);
                 if autoload_possible {
-                    Some(self.signal_autoload(
-                        trace_label,
-                        target_module,
-                        target_function,
-                        eff_arity,
-                        true,
-                        is_tail,
-                    ))
+                    if is_external {
+                        Some(self.signal_autoload(
+                            trace_label,
+                            target_module,
+                            target_function,
+                            eff_arity,
+                            true,
+                            is_tail,
+                        ))
+                    } else {
+                        Some(self.signal_local_fun_autoload(
+                            trace_label,
+                            target_module,
+                            target_function,
+                            eff_arity,
+                        ))
+                    }
                 } else {
                     // Autoload failed (or impossible), so no generation of the
                     // module will ever be current. Both arms raise undef, and
@@ -63368,10 +63551,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // reaches here: `prepare_apply2_dispatch` raises badfun for
                     // that case directly. x_regs are intact here -- prepare
                     // resolves the target before any register splat.
-                    let is_external = matches!(
-                        self.process.x_regs[0].view(),
-                        ReprView::Fun(f) if f.fun_label == u32::MAX
-                    );
                     if is_external {
                         let exc = Exception::undef_with_mfa_no_interner(
                             Term::atom_indexed(target_module),
@@ -67845,11 +68024,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
-    /// Give a higher-order BIF's exception the `{Mod, Fun, Args}` top frame the
-    /// plain-BIF path synthesises, plus the `error_info` marker when the MFA is
-    /// a genuine `bif.tab` entry.
+    /// Give a higher-order BIF's own exception the `{Mod, Fun, Args}` top frame
+    /// the plain-BIF path synthesises, plus the `error_info` marker when the MFA
+    /// is a genuine `bif.tab` entry. A callback-dispatch terminal that already
+    /// names its exact MFA or local fun remains authoritative.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn stamp_ho_bif_frame(&self, exc: Exception, mfa: (&str, &str, &[Term])) -> Exception {
+        if exc.synthetic_top_frame.is_some() || exc.prebuilt_top_frame.is_some() {
+            return exc;
+        }
         let (module_name, func_name, args) = mfa;
         let atom =
             |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"));
@@ -68272,17 +68455,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // A custom handler replaces `undefined_function/3` wholesale,
                 // so it is consulted first; only the DEFAULT handler goes on
                 // to the module's own `'$handle_undefined_function'/2`.
-                let dispatched_to_handler = self.try_dispatch_error_handler(
+                let dispatched_to_handler = match self.try_dispatch_error_handler(
                     &target_module,
                     &target_function,
                     dest_arity,
                     false,
-                )? || self.try_dispatch_module_undefined_handler(
-                    &target_module,
-                    &target_function,
-                    dest_arity,
-                    false,
-                )?;
+                )? {
+                    UndefinedFunctionHandlerDisposition::StockDefault => self
+                        .try_dispatch_module_undefined_handler(
+                            &target_module,
+                            &target_function,
+                            dest_arity,
+                            false,
+                        )?,
+                    UndefinedFunctionHandlerDisposition::CustomDispatched => true,
+                    UndefinedFunctionHandlerDisposition::CustomMissingTerminal => false,
+                };
 
                 if dispatched_to_handler {
                     // error_handler dispatch succeeded; continue the dispatch loop.
@@ -68653,17 +68841,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 );
                 #[cfg(feature = "term-heap-kernel-migration")]
                 {
-                    if self.try_dispatch_error_handler(
-                        &target_module,
-                        &target_function,
-                        dest_arity,
-                        true,
-                    )? || self.try_dispatch_module_undefined_handler(
+                    let dispatched_to_handler = match self.try_dispatch_error_handler(
                         &target_module,
                         &target_function,
                         dest_arity,
                         true,
                     )? {
+                        UndefinedFunctionHandlerDisposition::StockDefault => self
+                            .try_dispatch_module_undefined_handler(
+                                &target_module,
+                                &target_function,
+                                dest_arity,
+                                true,
+                            )?,
+                        UndefinedFunctionHandlerDisposition::CustomDispatched => true,
+                        UndefinedFunctionHandlerDisposition::CustomMissingTerminal => false,
+                    };
+                    if dispatched_to_handler {
                         return Ok(DispatchStep::Continue);
                     }
                     return Err(self
@@ -68753,17 +68947,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 );
                 #[cfg(feature = "term-heap-kernel-migration")]
                 {
-                    if self.try_dispatch_error_handler(
-                        &target_module,
-                        &target_function,
-                        dest_arity,
-                        true,
-                    )? || self.try_dispatch_module_undefined_handler(
+                    let dispatched_to_handler = match self.try_dispatch_error_handler(
                         &target_module,
                         &target_function,
                         dest_arity,
                         true,
                     )? {
+                        UndefinedFunctionHandlerDisposition::StockDefault => self
+                            .try_dispatch_module_undefined_handler(
+                                &target_module,
+                                &target_function,
+                                dest_arity,
+                                true,
+                            )?,
+                        UndefinedFunctionHandlerDisposition::CustomDispatched => true,
+                        UndefinedFunctionHandlerDisposition::CustomMissingTerminal => false,
+                    };
+                    if dispatched_to_handler {
                         return Ok(DispatchStep::Continue);
                     }
                     return Err(self
@@ -74167,17 +74367,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     site.is_tail(),
                 );
             }
-            if self.try_dispatch_error_handler(
-                &metadata.module,
-                &metadata.function,
-                arity,
-                site.is_tail(),
-            )? || self.try_dispatch_module_undefined_handler(
+            let dispatched_to_handler = match self.try_dispatch_error_handler(
                 &metadata.module,
                 &metadata.function,
                 arity,
                 site.is_tail(),
             )? {
+                UndefinedFunctionHandlerDisposition::StockDefault => self
+                    .try_dispatch_module_undefined_handler(
+                        &metadata.module,
+                        &metadata.function,
+                        arity,
+                        site.is_tail(),
+                    )?,
+                UndefinedFunctionHandlerDisposition::CustomDispatched => true,
+                UndefinedFunctionHandlerDisposition::CustomMissingTerminal => false,
+            };
+            if dispatched_to_handler {
                 if let Some(words) = dealloc {
                     self.process.y_top = self.process.y_top.saturating_sub(words as usize);
                     self.process
@@ -74230,13 +74436,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let autoload_possible = self.proc_ctx.is_some()
                     && !self.process.autoload_already_failed(&metadata.module);
                 if autoload_possible {
-                    return self.signal_autoload(
+                    return self.signal_local_fun_autoload(
                         label,
                         metadata.module,
                         metadata.function,
                         arity,
-                        true,
-                        site.is_tail(),
                     );
                 }
                 return Err(self
@@ -74367,12 +74571,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Some(_) => self.tail_return_step(),
             };
         }
-        // Sentinel fun_label = u32::MAX means external fun (from make_fun/3:
-        // `fun M:F/A`). Dispatch via BIF table first (BEAM-faithful
-        // precedence, Phase 0 task #71) so a `fun lists:member/2` resolves
-        // to the native BIF rather than the auto-loaded `nif_error` stub
-        // body; otherwise via module_table (G1b).
-        if closure.fun_label == u32::MAX {
+        // An external fun has both the sentinel label and the external kind.
+        // A wire-decoded local NEW_FUN_EXT retains the sentinel until its
+        // defining generation resolves it, so kind is the authority that
+        // keeps that value on the local `undefined_lambda/3` path.
+        if closure.fun_label == u32::MAX && closure.kind == dreamvm_term::FunKind::External {
             let mod_name = closure.module.atom().as_str().to_owned();
             let fun_name = closure.function.atom().as_str().to_owned();
             // Route the resolved MFA (external fun `fun M:F/A`) through the
@@ -74596,18 +74799,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         // only after a tail reroute has successfully entered its
                         // target, so a yielded argument build can replay this
                         // instruction against the original frame and registers.
-                        let dispatched_to_handler = self.try_dispatch_error_handler(
+                        let dispatched_to_handler = match self.try_dispatch_error_handler(
                             &closure.module,
                             &closure.function,
                             arity,
                             dealloc.is_some(),
-                        )? || self
-                            .try_dispatch_module_undefined_handler(
-                                &closure.module,
-                                &closure.function,
-                                arity,
-                                dealloc.is_some(),
-                            )?;
+                        )? {
+                            UndefinedFunctionHandlerDisposition::StockDefault => self
+                                .try_dispatch_module_undefined_handler(
+                                    &closure.module,
+                                    &closure.function,
+                                    arity,
+                                    dealloc.is_some(),
+                                )?,
+                            UndefinedFunctionHandlerDisposition::CustomDispatched => true,
+                            UndefinedFunctionHandlerDisposition::CustomMissingTerminal => false,
+                        };
                         if dispatched_to_handler {
                             if let Some(d) = dealloc {
                                 self.process.y_top = self.process.y_top.saturating_sub(d as usize);
@@ -74691,13 +74898,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     let autoload_possible = self.proc_ctx.is_some()
                         && !self.process.autoload_already_failed(&closure.module);
                     if autoload_possible {
-                        return self.signal_autoload(
+                        return self.signal_local_fun_autoload(
                             label,
                             closure.module.clone(),
                             closure.function.clone(),
                             arity,
-                            true,
-                            dealloc.is_some(),
                         );
                     }
                     // Autoload is impossible or already failed, so no
@@ -75050,12 +75255,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         None => {
                             #[cfg(feature = "term-heap-kernel-migration")]
                             {
-                                if self
+                                let dispatched_to_handler = match self
                                     .try_dispatch_error_handler(&mod_idx, &fun_idx, *arity, false)?
-                                    || self.try_dispatch_module_undefined_handler(
-                                        &mod_idx, &fun_idx, *arity, false,
-                                    )?
                                 {
+                                    UndefinedFunctionHandlerDisposition::StockDefault => self
+                                        .try_dispatch_module_undefined_handler(
+                                            &mod_idx, &fun_idx, *arity, false,
+                                        )?,
+                                    UndefinedFunctionHandlerDisposition::CustomDispatched => true,
+                                    UndefinedFunctionHandlerDisposition::CustomMissingTerminal => {
+                                        false
+                                    }
+                                };
+                                if dispatched_to_handler {
                                     return Ok(DispatchStep::Continue);
                                 }
                                 trace_dispatch(
@@ -75320,11 +75532,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     None => {
                         #[cfg(feature = "term-heap-kernel-migration")]
                         {
-                            let dispatched_to_handler = self
+                            let dispatched_to_handler = match self
                                 .try_dispatch_error_handler(&mod_idx, &fun_idx, *arity, true)?
-                                || self.try_dispatch_module_undefined_handler(
-                                    &mod_idx, &fun_idx, *arity, true,
-                                )?;
+                            {
+                                UndefinedFunctionHandlerDisposition::StockDefault => self
+                                    .try_dispatch_module_undefined_handler(
+                                        &mod_idx, &fun_idx, *arity, true,
+                                    )?,
+                                UndefinedFunctionHandlerDisposition::CustomDispatched => true,
+                                UndefinedFunctionHandlerDisposition::CustomMissingTerminal => false,
+                            };
                             if dispatched_to_handler {
                                 self.process.y_top =
                                     self.process.y_top.saturating_sub(*dealloc as usize);
@@ -79101,11 +79318,22 @@ fn resolve_label(module: &DreamModule, label: Label) -> Result<usize, InterpErro
         .ok_or_else(|| InterpError::InvalidLabel(label))
 }
 
-/// Resolve `function/arity` to its entry-IP inside `module`, or `None` if no
-/// such exported function exists (or the entry label has no offset). Shared
-/// by every external-fun dispatch path (`apply_fun_inner`,
-/// `prepare_apply2_dispatch`, `dispatch_call_fun_term`'s external-fun arm)
-/// so the by-name lookup lives in exactly one place.
+/// Result of resolving the process-level `undefined_function/3` handler.
+///
+/// OTP gives a configured custom handler exclusive authority over an
+/// unresolved target. Only the stock `error_handler` module continues into
+/// its `ensure_loaded/1` and target `'$handle_undefined_function'/2` policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UndefinedFunctionHandlerDisposition {
+    /// No override is configured, or the configured module is `error_handler`.
+    StockDefault,
+    /// The custom handler entry is installed as the next bytecode target.
+    CustomDispatched,
+    /// A custom module is configured but has no callable
+    /// `undefined_function/3`; the original target MFA must raise `undef`.
+    CustomMissingTerminal,
+}
+
 /// Cached `AtomIndex` for the `error_handler` module name (the breakpoint
 /// reroute target). `AtomIndex` equality + hashing key on the canonical atom
 /// only (the canonical atom), so a `pack(atom, 0, 0)` value is a valid module-table key.

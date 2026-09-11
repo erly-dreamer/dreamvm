@@ -597,6 +597,21 @@ fn activate_disk_module(
         .expect("activate exact module owner")
 }
 
+fn configure_error_handler(sched: &mut Scheduler, entry: &dreamvm_term::Pid, module: &str) {
+    let handler = sched
+        .atom_table()
+        .intern(module)
+        .expect("intern custom error-handler module");
+    assert!(
+        sched
+            .test_with_resident_mut_preserving_membership(entry, |process| {
+                process.flags.error_handler = Some(handler);
+            })
+            .is_some(),
+        "the custom error-handler fixture process remains resident"
+    );
+}
+
 /// CallExt (non-tail): `run(X) -> d1b_callee:double(X) + 1.` -- the `+ 1` forces
 /// a non-tail call (a return frame is pushed). 21 -> 43.
 #[test]
@@ -739,6 +754,284 @@ fn apply_fun_closure_body_resolves_unloaded_callee() {
         sched.code_server().is_loaded(&callee),
         "callee must be loaded after the apply_fun auto-load"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An unresolved external fun enters the process's custom
+/// `undefined_function/3` before the stock handler can load a target that is
+/// available on the code path. The target's absence from the CodeServer after
+/// the call is the durable no-autoload oracle.
+#[test]
+fn custom_error_handler_wins_before_target_autoload() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("custom-handler-before-autoload");
+    std::fs::create_dir_all(&dir).unwrap();
+    compile(
+        &erlc,
+        &dir,
+        "d1b_custom_before_autoload",
+        "-module(d1b_custom_before_autoload).\n-export([undefined_function/3]).\n\
+         undefined_function(d1b_handler_target, available, [_]) -> 100.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_handler_target",
+        "-module(d1b_handler_target).\n\
+         -export([available/1, '$handle_undefined_function'/2]).\n\
+         available(X) -> X * 2.\n\
+         '$handle_undefined_function'(_, _) -> 200.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_custom_before_autoload_caller",
+        "-module(d1b_custom_before_autoload_caller).\n\
+         -export([run/1, invoke/2]).\n\
+         -compile({no_inline, [invoke/2]}).\n\
+         run(X) -> invoke(fun d1b_handler_target:available/1, X) + 1.\n\
+         invoke(Fun, X) -> Fun(X).\n",
+    );
+
+    let target = erly_symbols::Atom::from_utf8(b"d1b_handler_target").unwrap();
+    let (mut sched, entry) = setup(&dir, "d1b_custom_before_autoload_caller", 7);
+    let _handler = activate_disk_module(&mut sched, &dir, "d1b_custom_before_autoload");
+    configure_error_handler(&mut sched, &entry, "d1b_custom_before_autoload");
+    assert!(
+        !sched.code_server().is_loaded(&target),
+        "the available target must begin unloaded"
+    );
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let (outcome, dispatches) = capture_dispatches(|| drive(&mut sched, &entry));
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let outcome = drive(&mut sched, &entry);
+    expect_int(outcome, 101, "custom handler before target autoload");
+    assert!(
+        !sched.code_server().is_loaded(&target),
+        "a custom handler must prevent the stock handler from loading the target"
+    );
+    #[cfg(feature = "term-heap-kernel-migration")]
+    assert!(
+        !dispatches.iter().any(|dispatch| {
+            dispatch.module.as_deref() == Some("d1b_handler_target")
+                && dispatch.outcome.as_deref() == Some("autoload")
+        }),
+        "selected dispatch must emit no target autoload after choosing a custom handler: \
+         {dispatches:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A configured custom module without an exported `undefined_function/3` is
+/// the terminal handler miss. A private callback is not callable. The miss
+/// neither autoloads the target nor falls through to the target's
+/// stock-handler-only `'$handle_undefined_function'/2` export.
+#[test]
+fn missing_custom_error_handler_export_is_exact_undef_without_autoload() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("missing-custom-handler-export");
+    std::fs::create_dir_all(&dir).unwrap();
+    compile(
+        &erlc,
+        &dir,
+        "d1b_missing_custom_handler",
+        "-module(d1b_missing_custom_handler).\n-export([marker/1]).\n\
+         marker(invoke) -> undefined_function(d1b_handler_target, missing, [0]);\n\
+         marker(_) -> ok.\n\
+         undefined_function(_, _, _) -> 201.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_handler_target",
+        "-module(d1b_handler_target).\n\
+         -export([available/1, '$handle_undefined_function'/2]).\n\
+         available(X) -> X * 2.\n\
+         '$handle_undefined_function'(_, _) -> 200.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_missing_custom_handler_caller",
+        "-module(d1b_missing_custom_handler_caller).\n\
+         -export([run/1, invoke/2]).\n\
+         -compile({no_inline, [invoke/2]}).\n\
+         run(X) ->\n\
+         \x20   try invoke(fun d1b_handler_target:missing/1, X) of\n\
+         \x20       Value -> erlang:error({unexpected_success, Value})\n\
+         \x20   catch\n\
+         \x20       error:undef:Stack ->\n\
+         \x20           case Stack of\n\
+         \x20               [{d1b_handler_target, missing, [X], _} | _] -> 109;\n\
+         \x20               _ -> erlang:error({unexpected_undef, Stack})\n\
+         \x20           end\n\
+         \x20   end.\n\
+         invoke(Fun, X) -> Fun(X).\n",
+    );
+
+    let target = erly_symbols::Atom::from_utf8(b"d1b_handler_target").unwrap();
+    let (mut sched, entry) = setup(&dir, "d1b_missing_custom_handler_caller", 7);
+    let _handler = activate_disk_module(&mut sched, &dir, "d1b_missing_custom_handler");
+    let target_owner = activate_disk_module(&mut sched, &dir, "d1b_handler_target");
+    let target_hook = erly_symbols::Atom::from_utf8(b"$handle_undefined_function").unwrap();
+    assert!(
+        target_owner
+            .module()
+            .resolve_exported_function(&target_hook, 2)
+            .is_some(),
+        "the loaded target must expose the stock-handler-only fallback"
+    );
+    configure_error_handler(&mut sched, &entry, "d1b_missing_custom_handler");
+    assert!(
+        sched.code_server().is_loaded(&target),
+        "the target-module handler fixture must begin loaded"
+    );
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let (outcome, dispatches) = capture_dispatches(|| drive(&mut sched, &entry));
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let outcome = drive(&mut sched, &entry);
+    expect_int(
+        outcome,
+        109,
+        "missing custom handler export exact MFA undef",
+    );
+    assert!(
+        sched.code_server().is_loaded(&target),
+        "a missing custom callback must retain the same loaded target"
+    );
+    #[cfg(feature = "term-heap-kernel-migration")]
+    assert!(
+        !dispatches.iter().any(|dispatch| {
+            dispatch.module.as_deref() == Some("d1b_handler_target")
+                && dispatch.outcome.as_deref() == Some("autoload")
+        }),
+        "selected dispatch must emit no target autoload after a terminal custom miss: \
+         {dispatches:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The default native `lists:sort/2` callback trampoline consumes the same
+/// custom-handler disposition as direct CallFun dispatch. A callable custom
+/// handler becomes the preemptible callback body without loading the target.
+#[test]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn native_higher_order_callback_dispatches_callable_custom_handler() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("native-ho-custom-handler");
+    std::fs::create_dir_all(&dir).unwrap();
+    compile(
+        &erlc,
+        &dir,
+        "d1b_native_ho_handler",
+        "-module(d1b_native_ho_handler).\n-export([undefined_function/3]).\n\
+         undefined_function(d1b_native_ho_target, order, [A, B]) -> A =< B.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_native_ho_target",
+        "-module(d1b_native_ho_target).\n-export([order/2]).\n\
+         order(_, _) -> erlang:error(unexpected_target_call).\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_native_ho_caller",
+        "-module(d1b_native_ho_caller).\n-export([run/1]).\n\
+         run(_) ->\n\
+         \x20   case lists:sort(fun d1b_native_ho_target:order/2, [2, 1]) of\n\
+         \x20       [1, 2] -> 113;\n\
+         \x20       Other -> erlang:error({bad_native_ho_result, Other})\n\
+         \x20   end.\n",
+    );
+
+    let target = erly_symbols::Atom::from_utf8(b"d1b_native_ho_target").unwrap();
+    let (mut sched, entry) = setup(&dir, "d1b_native_ho_caller", 0);
+    let _handler = activate_disk_module(&mut sched, &dir, "d1b_native_ho_handler");
+    configure_error_handler(&mut sched, &entry, "d1b_native_ho_handler");
+    assert!(!sched.code_server().is_loaded(&target));
+    expect_int(
+        drive(&mut sched, &entry),
+        113,
+        "native higher-order custom handler callback",
+    );
+    assert!(
+        !sched.code_server().is_loaded(&target),
+        "native higher-order custom dispatch must not load the target"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A private `undefined_function/3` cannot become a native higher-order
+/// callback. The exact target MFA raises before either stock target handling
+/// or the following external-fun autoload slice can run.
+#[test]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn native_higher_order_private_custom_handler_is_exact_undef() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("native-ho-private-handler");
+    std::fs::create_dir_all(&dir).unwrap();
+    compile(
+        &erlc,
+        &dir,
+        "d1b_native_ho_private_handler",
+        "-module(d1b_native_ho_private_handler).\n-export([marker/1]).\n\
+         marker(invoke) -> undefined_function(d1b_native_ho_target, missing, [2, 1]);\n\
+         marker(_) -> ok.\n\
+         undefined_function(_, _, _) -> false.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_native_ho_target",
+        "-module(d1b_native_ho_target).\n\
+         -export(['$handle_undefined_function'/2]).\n\
+         '$handle_undefined_function'(_, _) -> true.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_native_ho_private_caller",
+        "-module(d1b_native_ho_private_caller).\n-export([run/1]).\n\
+         run(_) ->\n\
+         \x20   try lists:sort(fun d1b_native_ho_target:missing/2, [2, 1]) of\n\
+         \x20       Value -> erlang:error({unexpected_native_ho_success, Value})\n\
+         \x20   catch\n\
+         \x20       error:undef:Stack ->\n\
+         \x20           case Stack of\n\
+         \x20               [{d1b_native_ho_target, missing, [2, 1], _} | _] -> 127;\n\
+         \x20               _ -> erlang:error({bad_native_ho_undef, Stack})\n\
+         \x20           end\n\
+         \x20   end.\n",
+    );
+
+    let target = erly_symbols::Atom::from_utf8(b"d1b_native_ho_target").unwrap();
+    let (mut sched, entry) = setup(&dir, "d1b_native_ho_private_caller", 0);
+    let _handler = activate_disk_module(&mut sched, &dir, "d1b_native_ho_private_handler");
+    let _target = activate_disk_module(&mut sched, &dir, "d1b_native_ho_target");
+    configure_error_handler(&mut sched, &entry, "d1b_native_ho_private_handler");
+    assert!(sched.code_server().is_loaded(&target));
+    expect_int(
+        drive(&mut sched, &entry),
+        127,
+        "native higher-order private custom handler",
+    );
+    assert!(sched.code_server().is_loaded(&target));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1047,6 +1340,83 @@ fn external_fun_tail_miss_preserves_custom_error_handler_tail_position() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A missing custom callback is itself terminal in tail position. The exact
+/// target MFA is the top frame, the discarded tail helper stays absent, and
+/// neither stock autoload nor the loaded target's fallback hook may run.
+#[test]
+fn external_fun_tail_custom_missing_is_exact_undef_without_raise_site() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("tail-custom-missing");
+    std::fs::create_dir_all(&dir).unwrap();
+    compile(
+        &erlc,
+        &dir,
+        "d1b_tail_missing_handler",
+        "-module(d1b_tail_missing_handler).\n-export([marker/1]).\n\
+         marker(invoke) -> undefined_function(d1b_tail_missing_target, missing, [47]);\n\
+         marker(_) -> ok.\n\
+         undefined_function(_, _, _) -> 211.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_tail_missing_target",
+        "-module(d1b_tail_missing_target).\n\
+         -export(['$handle_undefined_function'/2]).\n\
+         '$handle_undefined_function'(_, _) -> 223.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_tail_missing_caller",
+        "-module(d1b_tail_missing_caller).\n-export([run/1, tail/1]).\n\
+         -compile({no_inline, [tail/1]}).\n\
+         run(_) -> catch_tail(fun d1b_tail_missing_target:missing/1).\n\
+         catch_tail(Fun) ->\n\
+         \x20   try tail(Fun) of\n\
+         \x20       Value -> erlang:error({unexpected_success, Value})\n\
+         \x20   catch\n\
+         \x20       error:undef:Stack ->\n\
+         \x20           case Stack of\n\
+         \x20               [{d1b_tail_missing_target, missing, [47], _} | Rest] ->\n\
+         \x20                   case {has_frame(tail, Rest), has_frame(catch_tail, Rest)} of\n\
+         \x20                       {false, true} -> 131;\n\
+         \x20                       Shape -> erlang:error({bad_missing_tail_stack, Shape, Stack})\n\
+         \x20                   end;\n\
+         \x20               _ -> erlang:error({bad_missing_tail_undef, Stack})\n\
+         \x20           end\n\
+         \x20   end.\n\
+         tail(Fun) -> Fun(47).\n\
+         has_frame(_, []) -> false;\n\
+         has_frame(Name, [{?MODULE, Name, _, _} | _]) -> true;\n\
+         has_frame(Name, [_ | Rest]) -> has_frame(Name, Rest).\n",
+    );
+
+    let target = erly_symbols::Atom::from_utf8(b"d1b_tail_missing_target").unwrap();
+    let (mut sched, entry) = setup(&dir, "d1b_tail_missing_caller", 0);
+    let _handler = activate_disk_module(&mut sched, &dir, "d1b_tail_missing_handler");
+    let _target = activate_disk_module(&mut sched, &dir, "d1b_tail_missing_target");
+    configure_error_handler(&mut sched, &entry, "d1b_tail_missing_handler");
+    assert!(sched.code_server().is_loaded(&target));
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let (outcome, dispatches) = capture_dispatches(|| drive(&mut sched, &entry));
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let outcome = drive(&mut sched, &entry);
+    expect_int(outcome, 131, "tail custom-missing exact target undef");
+    #[cfg(feature = "term-heap-kernel-migration")]
+    assert!(
+        !dispatches.iter().any(|dispatch| {
+            dispatch.module.as_deref() == Some("d1b_tail_missing_target")
+                && dispatch.outcome.as_deref() == Some("autoload")
+        }),
+        "tail CustomMissing must not enter stock target autoload: {dispatches:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A loaded target's `$handle_undefined_function/2` hook has the same tail
 /// continuation contract as a custom process error handler.
 #[test]
@@ -1164,9 +1534,16 @@ fn purged_local_tail_fun_uses_lambda_undef_frame_after_waiting() {
          has_frame(Name, [{?MODULE, Name, _, _} | _]) -> true;\n\
          has_frame(Name, [_ | Rest]) -> has_frame(Name, Rest).\n",
     );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_missing_local_handler",
+        "-module(d1b_missing_local_handler).\n-export([marker/0]).\nmarker() -> ok.\n",
+    );
 
     let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
     sched.code_path_mut().add_pathz(dir.to_path_buf());
+    let _handler = activate_disk_module(&mut sched, &dir, "d1b_missing_local_handler");
     let source_owner = activate_disk_module(&mut sched, &dir, "d1b_tail_local_source");
     let make = sched.atom_table().intern("make").expect("intern make");
     let maker = sched.spawn_activated_module(
@@ -1238,6 +1615,7 @@ fn purged_local_tail_fun_uses_lambda_undef_frame_after_waiting() {
         },
         SpawnOpts::default(),
     );
+    configure_error_handler(&mut sched, &entry, "d1b_missing_local_handler");
     let observed = drive_observing_waits(&mut sched, &entry);
     expect_int(observed.outcome, 89, "purged local tail-fun undef frame");
     assert!(
@@ -1247,6 +1625,125 @@ fn purged_local_tail_fun_uses_lambda_undef_frame_after_waiting() {
     assert!(
         !sched.code_server().is_loaded(&source),
         "a missing local-fun module must remain absent after failed auto-load"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `erlang:apply(LocalFun, Args)` shares an autoload setup enum with external
+/// funs, but a configured `undefined_function/3` handler must not claim the
+/// local closure. After its defining generation disappears, the call parks for
+/// autoload and then retains OTP's exact `{Fun, Args, []}` lambda terminal.
+#[test]
+fn apply_local_fun_ignores_configured_external_handler() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("apply-local-handler");
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let source = "-module(d1b_apply_local_source).\n-export([make/0]).\n\
+         make() -> binary_to_term(term_to_binary(fun local/2)).\n\
+         local(_, _) -> unexpected.\n";
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let source = "-module(d1b_apply_local_source).\n-export([make/0]).\n\
+         make() -> fun local/2.\n\
+         local(_, _) -> unexpected.\n";
+    compile(&erlc, &dir, "d1b_apply_local_source", source);
+    compile(
+        &erlc,
+        &dir,
+        "d1b_apply_local_caller",
+        "-module(d1b_apply_local_caller).\n-export([run/1]).\n\
+         run(F) ->\n\
+         \x20   try erlang:apply(F, [11, 13]) of\n\
+         \x20       Value -> erlang:error({unexpected_success, Value})\n\
+         \x20   catch\n\
+         \x20       error:undef:Stack ->\n\
+         \x20           case Stack of\n\
+         \x20               [{TopFun, [11, 13], []} | _] when TopFun =:= F -> 137;\n\
+         \x20               _ -> erlang:error({bad_lambda_undef, Stack})\n\
+         \x20           end\n\
+         \x20   end.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_apply_local_handler",
+        "-module(d1b_apply_local_handler).\n-export([undefined_function/3]).\n\
+         undefined_function(M, F, Args) -> {wrong_external_handler, M, F, Args}.\n",
+    );
+
+    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    sched.code_path_mut().add_pathz(dir.to_path_buf());
+    let _handler = activate_disk_module(&mut sched, &dir, "d1b_apply_local_handler");
+    let source_owner = activate_disk_module(&mut sched, &dir, "d1b_apply_local_source");
+    let make = sched.atom_table().intern("make").expect("intern make");
+    let maker = sched.spawn_activated_module(
+        source_owner,
+        EntryPoint {
+            function: make,
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+    let local_fun = match drive(&mut sched, &maker) {
+        Outcome::Exited(value) => value,
+        Outcome::Raised(error) => panic!("local-fun producer raised: {error}"),
+        Outcome::DriveFailed(detail) => panic!("local-fun producer did not finish: {detail}"),
+    };
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    match local_fun.view() {
+        ReprView::Fun(fun) => {
+            assert_eq!(fun.kind, dreamvm_term::FunKind::Local);
+            assert_eq!(fun.fun_label, u32::MAX);
+        }
+        other => panic!("NEW_FUN_EXT round-trip returned {other:?}"),
+    }
+
+    let source = erly_symbols::Atom::from_utf8(b"d1b_apply_local_source").unwrap();
+    {
+        let mut code_server = sched.code_server();
+        assert!(matches!(
+            code_server.delete_current(&source),
+            dreamvm_code_server::DeleteResult::Deleted
+        ));
+        let token = match code_server.prepare_old_callable_purge(&source) {
+            dreamvm_code_server::PrepareCallablePurge::Prepared(token) => token,
+            other => panic!("prepare exact local-fun purge: {other:?}"),
+        };
+        code_server
+            .complete_old_callable_purge(token)
+            .expect("complete exact local-fun purge");
+    }
+    let source_index = sched
+        .atom_table()
+        .intern("d1b_apply_local_source")
+        .expect("intern local-fun source module");
+    sched.unregister_module(&source_index);
+    std::fs::remove_file(dir.join("d1b_apply_local_source.beam"))
+        .expect("remove the only auto-load source after activation");
+
+    let caller = activate_disk_module(&mut sched, &dir, "d1b_apply_local_caller");
+    let run = sched.atom_table().intern("run").expect("intern run");
+    let entry = sched.spawn_activated_module(
+        caller,
+        EntryPoint {
+            function: run,
+            args: vec![local_fun],
+        },
+        SpawnOpts::default(),
+    );
+    configure_error_handler(&mut sched, &entry, "d1b_apply_local_handler");
+    let observed = drive_observing_waits(&mut sched, &entry);
+    expect_int(observed.outcome, 137, "apply/2 local-fun undef frame");
+    assert!(
+        observed.waiting_slots > 0,
+        "the absent local-fun module must visibly park for failed auto-load"
+    );
+    assert!(
+        !sched.code_server().is_loaded(&source),
+        "the external-function handler must not resolve the local-fun module"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
