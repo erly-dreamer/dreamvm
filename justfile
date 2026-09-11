@@ -15,8 +15,9 @@
 #
 # `just gate`      -- fast pre-commit check: the integrity tier plus
 #                     formatting, clippy, the skewed-feature composition,
-#                     generated-surface checks, agent-pool cache relocation,
-#                     standalone Rust consumers, and native SDK lints.
+#                     generated-surface and cross-crate schema checks,
+#                     agent-pool cache relocation, standalone Rust consumers,
+#                     and native SDK lints.
 # `just check`     -- gate + fast tests (lib + integration). Catches
 #                     test regressions on the local-commit workflow
 #                     without the full preflight overhead (~10s).
@@ -189,6 +190,7 @@ gate: _guard-cargo-target
     sweep_step "process-density harness tests" 'python3 -B -m unittest scripts/test_perf_process_density.py'
     sweep_step "formatting" 'cargo fmt --check --all'
     sweep_step "clippy (workspace)" 'cargo clippy --workspace --all-targets -- -D warnings'
+    sweep_step "boot-image schema golden" 'cargo test -p dreamvm-boot-image --test envelope canonical_permutations_match_golden_and_lookup_is_bounded -- --exact'
     # Immediately after the unified clippy, because that clippy is the reason
     # this stage exists: `--workspace` UNIFIES features, so a crate and its
     # dependency always agree about a same-named feature and the skew cannot

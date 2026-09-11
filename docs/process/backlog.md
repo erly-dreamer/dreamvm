@@ -929,9 +929,6 @@ flake means the isolation is incomplete.
   nor `just gate` runs them, so the first signal is a full workspace run. Adding
   a BIF family has tripped both. Either move each pin into the crate whose
   change moves it, or add a cheap inventory-test selection to `just gate`.
-  `dreamvm-boot-image`'s envelope golden is the same shape: it embeds
-  `RELOCATABLE_IR_SCHEMA_VERSION`, so any IR schema bump moves its canonical
-  digest, and it is also outside `gate`.
 - **`build_cmd::tests::generated_*` fail under a parallel `--lib` run.** Roughly
   twenty-two of them, on unmodified code, because each shells out to a nested
   cargo build and they contend. Each passes in isolation. Either serialize them

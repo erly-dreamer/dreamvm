@@ -216,16 +216,17 @@ fn canonical_permutations_match_golden_and_lookup_is_bounded() {
     assert_eq!(forward.canonical_bytes().len(), 915);
     // This golden follows SchemaVersions::CURRENT; update it only after a
     // deliberate schema change and an independent canonical-byte reproduction.
-    // Last moved by relocatable IR schema 8 -> 9 (operand-free NeverMatches):
+    // Last moved by relocatable IR schema 9 -> 10 (portable module atom and
+    // term images):
     // reproduced by hashing both canonical input permutations after changing
     // the `ir_wire` field and its body checksum. Length is unchanged at 915.
     assert_eq!(
         digest,
         [
-            14, 79, 35, 151, 180, 198, 226, 13, 171, 99, 21, 107, 51, 38, 122, 62, 250, 126, 136,
-            227, 250, 87, 162, 253, 166, 202, 253, 203, 9, 195, 148, 194,
+            224, 146, 172, 14, 19, 209, 231, 150, 135, 129, 212, 47, 190, 185, 213, 37, 88, 59,
+            182, 214, 26, 121, 38, 21, 254, 42, 112, 217, 185, 72, 253, 208,
         ],
-        "schema-v2 canonical bytes changed"
+        "canonical boot-image bytes changed"
     );
 
     let otp = source(SourceRole::OtpRuntime, "/otp", 0x11);
