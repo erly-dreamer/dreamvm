@@ -443,7 +443,10 @@ impl Scheduler {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .cancel_caller(pid);
         #[cfg(not(feature = "term-heap-kernel-migration"))]
-        if let Some(owner) = self.kernel.resident_pid(pid) {
+        if let Some(owner) = self
+            .kernel
+            .with_resident(pid, |process| process.pid.clone())
+        {
             self.env.resource_owner_registry.fire_owner_down(&owner);
         }
     }

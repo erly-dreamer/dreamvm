@@ -252,6 +252,13 @@ fn fatal_kill_of_a_parked_fiber_revokes_its_owner_exactly_once() {
         Err(ResourceOwnerError::OwnerExited),
         "fatal trap interruption revokes retained owner clones"
     );
+    assert!(
+        process
+            .summary_blocking()
+            .expect("scheduler answers after the fatal exit")
+            .is_none(),
+        "owner-down precedes complete physical process removal"
+    );
 
     drop(vm);
 }
