@@ -749,10 +749,22 @@ pub enum NativeCallInstallRejection {
     ArgumentOutOfRange,
     /// A terminal was already installed for this call.
     TerminalAlreadyInstalled,
+    /// Private storage required to retain or install the terminal was exhausted.
+    Allocation,
     /// The implementation seam rejected a supposedly pre-reserved terminal.
     BackendInvariant,
     /// A destination-scoped semantic term recipe rejected before installation.
     Build(RegionSetTermBuildRejection),
+}
+
+/// Why a private selected-call backend rejected an allocation-bearing step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum NativeCallBackendRejection {
+    /// Private storage could not be reserved.
+    Allocation,
+    /// The backend's call-local protocol or state was invalid.
+    Invariant,
 }
 
 /// Named exception terminal available to stateless selected BIFs.
@@ -957,11 +969,18 @@ impl<'build> NativeBuild<'_, 'build> {
 /// Erased implementation seam for unpublished return and exception terminals.
 ///
 /// Implementations stage into owner-minted private holders. Publication occurs
-/// only after panic isolation and outcome validation complete.
+/// only after panic isolation and outcome validation complete. An `Err` from
+/// either allocation-bearing method must leave the holder unchanged, so the
+/// caller can install the mapped exception as the only terminal.
 #[doc(hidden)]
 pub trait NativeCallBackend {
     /// Retain one already owner-qualified transaction-local pin.
-    fn retain_pin(&mut self, value: RegionSetPinnedTerm) -> Option<usize>;
+    ///
+    /// An error leaves the private pin cohort unchanged.
+    fn retain_pin(
+        &mut self,
+        value: RegionSetPinnedTerm,
+    ) -> Result<usize, NativeCallBackendRejection>;
     /// Stage one argument value as the synchronous return.
     fn install_return_argument(&mut self, index: usize) -> bool;
     /// Stage one already owner-qualified pin as the synchronous return.
@@ -974,12 +993,14 @@ pub trait NativeCallBackend {
         false
     }
     /// Stage one destination-scoped semantic build plan.
+    ///
+    /// An error leaves the terminal slot and both root cohorts unchanged.
     fn install_return_build(
         &mut self,
         arguments: &[usize],
         pins: &[usize],
         plan: PreparedTermBuildPlan,
-    ) -> bool;
+    ) -> Result<(), NativeCallBackendRejection>;
     /// Stage one named exception, optionally carrying an owner-qualified pin.
     fn install_exception(
         &mut self,
@@ -1026,7 +1047,8 @@ impl<'call> NativeCall<'call> {
     /// # Errors
     ///
     /// Returns [`NativeCallInstallRejection`] for a foreign value, an already
-    /// installed terminal, or private backend invariant failure.
+    /// installed terminal, allocation exhaustion, or private backend invariant
+    /// failure.
     pub fn pin(
         &mut self,
         value: TermRef<'_>,
@@ -1035,14 +1057,19 @@ impl<'call> NativeCall<'call> {
         if !core::ptr::eq(self.brand, value.brand) {
             return Err(NativeCallInstallRejection::ForeignCall);
         }
-        let value = value
-            .joined
-            .pin()
-            .map_err(|_| NativeCallInstallRejection::BackendInvariant)?;
+        let value = value.joined.pin().map_err(|failure| match failure {
+            RegionSetTermProjectionRejection::Allocation => NativeCallInstallRejection::Allocation,
+            _ => NativeCallInstallRejection::BackendInvariant,
+        })?;
         let ordinal = self
             .backend
             .retain_pin(value)
-            .ok_or(NativeCallInstallRejection::BackendInvariant)?;
+            .map_err(|failure| match failure {
+                NativeCallBackendRejection::Allocation => NativeCallInstallRejection::Allocation,
+                NativeCallBackendRejection::Invariant => {
+                    NativeCallInstallRejection::BackendInvariant
+                }
+            })?;
         Ok(NativePinned {
             brand: self.brand,
             ordinal,
@@ -1083,7 +1110,7 @@ impl<'call> NativeCall<'call> {
     /// # Errors
     ///
     /// Returns [`NativeCallInstallRejection`] for a foreign value, duplicate
-    /// terminal, or private backend invariant failure.
+    /// terminal, allocation exhaustion, or private backend invariant failure.
     pub fn return_term(
         &mut self,
         value: TermRef<'_>,
@@ -1092,10 +1119,10 @@ impl<'call> NativeCall<'call> {
         if !core::ptr::eq(self.brand, value.brand) {
             return Err(NativeCallInstallRejection::ForeignCall);
         }
-        let value = value
-            .joined
-            .pin()
-            .map_err(|_| NativeCallInstallRejection::BackendInvariant)?;
+        let value = value.joined.pin().map_err(|failure| match failure {
+            RegionSetTermProjectionRejection::Allocation => NativeCallInstallRejection::Allocation,
+            _ => NativeCallInstallRejection::BackendInvariant,
+        })?;
         if !self.backend.install_return_term(value) {
             return Err(NativeCallInstallRejection::BackendInvariant);
         }
@@ -1228,8 +1255,8 @@ impl<'call> NativeCall<'call> {
     /// # Errors
     ///
     /// Returns [`NativeCallInstallRejection`] for a foreign cohort, invalid
-    /// argument ordinal, rejected semantic recipe, duplicate terminal, or
-    /// private backend invariant failure.
+    /// argument ordinal, rejected semantic recipe, duplicate terminal,
+    /// allocation exhaustion, or private backend invariant failure.
     pub fn return_built(
         &mut self,
         args: BifArgs<'call>,
@@ -1249,8 +1276,8 @@ impl<'call> NativeCall<'call> {
     /// # Errors
     ///
     /// Returns [`NativeCallInstallRejection`] for foreign inputs, invalid
-    /// ordinals, rejected semantic recipe, duplicate terminal, or private
-    /// backend invariant failure.
+    /// ordinals, rejected semantic recipe, duplicate terminal, allocation
+    /// exhaustion, or private backend invariant failure.
     pub fn return_built_with_pins(
         &mut self,
         args: BifArgs<'call>,
@@ -1285,14 +1312,16 @@ impl<'call> NativeCall<'call> {
         let mut pin_ordinals = Vec::new();
         pin_ordinals
             .try_reserve_exact(pins.len())
-            .map_err(|_| NativeCallInstallRejection::BackendInvariant)?;
+            .map_err(|_| NativeCallInstallRejection::Allocation)?;
         pin_ordinals.extend(pins.iter().map(|pin| pin.ordinal));
-        if !self
-            .backend
+        self.backend
             .install_return_build(arguments, &pin_ordinals, plan)
-        {
-            return Err(NativeCallInstallRejection::BackendInvariant);
-        }
+            .map_err(|failure| match failure {
+                NativeCallBackendRejection::Allocation => NativeCallInstallRejection::Allocation,
+                NativeCallBackendRejection::Invariant => {
+                    NativeCallInstallRejection::BackendInvariant
+                }
+            })?;
         self.terminal_installed = true;
         Ok(NativeOutcome::Return(InstalledReturn {
             _brand: PhantomData,
@@ -1336,10 +1365,10 @@ impl<'call> NativeCall<'call> {
         if !core::ptr::eq(self.brand, value.brand) {
             return Err(NativeCallInstallRejection::ForeignCall);
         }
-        let value = value
-            .joined
-            .pin()
-            .map_err(|_| NativeCallInstallRejection::BackendInvariant)?;
+        let value = value.joined.pin().map_err(|failure| match failure {
+            RegionSetTermProjectionRejection::Allocation => NativeCallInstallRejection::Allocation,
+            _ => NativeCallInstallRejection::BackendInvariant,
+        })?;
         if !self
             .backend
             .install_exception(ExceptionSpec::CaseClause, Some(value))
@@ -1366,10 +1395,10 @@ impl<'call> NativeCall<'call> {
         if !core::ptr::eq(self.brand, value.brand) {
             return Err(NativeCallInstallRejection::ForeignCall);
         }
-        let value = value
-            .joined
-            .pin()
-            .map_err(|_| NativeCallInstallRejection::BackendInvariant)?;
+        let value = value.joined.pin().map_err(|failure| match failure {
+            RegionSetTermProjectionRejection::Allocation => NativeCallInstallRejection::Allocation,
+            _ => NativeCallInstallRejection::BackendInvariant,
+        })?;
         if !self
             .backend
             .install_exception(ExceptionSpec::PgNotLocal, Some(value))
@@ -1634,7 +1663,8 @@ mod tests {
         returned_terms: Vec<RegionSetPinnedTerm>,
         retained_pins: Vec<RegionSetPinnedTerm>,
         built: bool,
-        fail_build_allocation: bool,
+        retain_failure: Option<NativeCallBackendRejection>,
+        build_failure: Option<NativeCallBackendRejection>,
         exception: Option<ExceptionSpec>,
         exception_values: Vec<RegionSetPinnedTerm>,
     }
@@ -1753,10 +1783,16 @@ mod tests {
     }
 
     impl NativeCallBackend for RecordingCall {
-        fn retain_pin(&mut self, value: RegionSetPinnedTerm) -> Option<usize> {
+        fn retain_pin(
+            &mut self,
+            value: RegionSetPinnedTerm,
+        ) -> Result<usize, NativeCallBackendRejection> {
+            if let Some(failure) = self.retain_failure {
+                return Err(failure);
+            }
             let ordinal = self.retained_pins.len();
             self.retained_pins.push(value);
-            Some(ordinal)
+            Ok(ordinal)
         }
 
         fn install_return_argument(&mut self, index: usize) -> bool {
@@ -1774,14 +1810,16 @@ mod tests {
             arguments: &[usize],
             pins: &[usize],
             _plan: PreparedTermBuildPlan,
-        ) -> bool {
-            if self.fail_build_allocation {
-                return false;
+        ) -> Result<(), NativeCallBackendRejection> {
+            if let Some(failure) = self.build_failure {
+                return Err(failure);
             }
             self.built = (arguments == [0] && pins.is_empty())
                 || (arguments.is_empty() && pins == [0])
                 || (arguments.is_empty() && pins.is_empty());
             self.built
+                .then_some(())
+                .ok_or(NativeCallBackendRejection::Invariant)
         }
 
         fn install_exception(
@@ -2348,19 +2386,83 @@ mod tests {
         let arguments = EmptyArgs;
         let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
         let mut rejected = RecordingCall {
-            fail_build_allocation: true,
+            build_failure: Some(NativeCallBackendRejection::Allocation),
             ..RecordingCall::default()
         };
         let mut call = NativeCall::from_backend(&brand, &mut rejected);
         assert!(matches!(
             call.return_binary(args, vec![1, 2, 3]),
-            Err(NativeCallInstallRejection::BackendInvariant)
+            Err(NativeCallInstallRejection::Allocation)
         ));
         assert!(matches!(
             call.raise(ExceptionSpec::SystemLimit),
             Ok(NativeOutcome::Except(_))
         ));
         assert!(!rejected.built);
+    }
+
+    #[test]
+    fn backend_allocation_and_invariant_rejections_stay_distinct() {
+        for (backend, expected) in [
+            (
+                NativeCallBackendRejection::Allocation,
+                NativeCallInstallRejection::Allocation,
+            ),
+            (
+                NativeCallBackendRejection::Invariant,
+                NativeCallInstallRejection::BackendInvariant,
+            ),
+        ] {
+            let brand = NativeCallBrand::new();
+            let empty = EmptyArgs;
+            let empty_args = BifArgs::from_scope(TermScope::from_backend(&brand, &empty));
+            let mut rejected = RecordingCall {
+                build_failure: Some(backend),
+                ..RecordingCall::default()
+            };
+            let mut call = NativeCall::from_backend(&brand, &mut rejected);
+            assert_eq!(call.return_nil(empty_args).unwrap_err(), expected);
+            assert!(matches!(
+                call.raise(ExceptionSpec::RustPanic),
+                Ok(NativeOutcome::Except(_))
+            ));
+        }
+
+        let runtime =
+            dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let resident = ResidentArgs {
+            owner: dreamvm_term::RegionSetOwner::new_empty(&lease).unwrap(),
+            lease,
+            word: dreamvm_term::execution_word_proof().nil(),
+        };
+        for (backend, expected) in [
+            (
+                NativeCallBackendRejection::Allocation,
+                NativeCallInstallRejection::Allocation,
+            ),
+            (
+                NativeCallBackendRejection::Invariant,
+                NativeCallInstallRejection::BackendInvariant,
+            ),
+        ] {
+            let brand = NativeCallBrand::new();
+            let args = BifArgs::from_scope(TermScope::from_backend(&brand, &resident));
+            let mut rejected = RecordingCall {
+                retain_failure: Some(backend),
+                ..RecordingCall::default()
+            };
+            let mut call = NativeCall::from_backend(&brand, &mut rejected);
+            let failure = match args.with_term_ref(0, |value| call.pin(value)).unwrap() {
+                Ok(_) => panic!("fault-injected pin unexpectedly succeeded"),
+                Err(failure) => failure,
+            };
+            assert_eq!(failure, expected);
+            assert!(matches!(
+                call.raise(ExceptionSpec::RustPanic),
+                Ok(NativeOutcome::Except(_))
+            ));
+        }
     }
 
     #[test]

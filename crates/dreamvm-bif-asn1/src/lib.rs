@@ -180,8 +180,11 @@ mod selected_tests {
     }
 
     impl NativeCallBackend for RecordingCall {
-        fn retain_pin(&mut self, _value: RegionSetPinnedTerm) -> Option<usize> {
-            None
+        fn retain_pin(
+            &mut self,
+            _value: RegionSetPinnedTerm,
+        ) -> Result<usize, dreamvm_bif_traits::NativeCallBackendRejection> {
+            Err(dreamvm_bif_traits::NativeCallBackendRejection::Invariant)
         }
 
         fn install_return_argument(&mut self, _index: usize) -> bool {
@@ -197,9 +200,9 @@ mod selected_tests {
             _arguments: &[usize],
             _pins: &[usize],
             plan: PreparedTermBuildPlan,
-        ) -> bool {
+        ) -> Result<(), dreamvm_bif_traits::NativeCallBackendRejection> {
             self.builds.push(plan);
-            true
+            Ok(())
         }
 
         fn install_exception(

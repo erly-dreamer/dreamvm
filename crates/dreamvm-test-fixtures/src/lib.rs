@@ -1573,6 +1573,11 @@ static HO_BIF_ORACLE_EXT_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_oracle
 // value/exception assertion. Source: sources/lists_ho_oracle.erl. OTP 29.0.5.
 static LISTS_HO_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/lists_ho_oracle.beam");
 
+// Real-bytecode selected erlang:list_to_tuple/1 result and failure oracle.
+// Source: sources/list_to_tuple_selected.erl. OTP 29.0.5.
+static LIST_TO_TUPLE_SELECTED_BEAM: &[u8] =
+    include_bytes!("../fixtures/list_to_tuple_selected.beam");
+
 // Preemption and park-survival coverage for yieldable native higher-order BIFs.
 // Source: sources/ho_bif_preempt.erl. OTP version: 29.0.5.
 static HO_BIF_PREEMPT_BEAM: &[u8] = include_bytes!("../fixtures/ho_bif_preempt.beam");
@@ -2525,6 +2530,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "ho_bif_oracle" => HO_BIF_ORACLE_BEAM,
         "ho_bif_oracle_ext" => HO_BIF_ORACLE_EXT_BEAM,
         "lists_ho_oracle" => LISTS_HO_ORACLE_BEAM,
+        "list_to_tuple_selected" => LIST_TO_TUPLE_SELECTED_BEAM,
         "ho_bif_preempt" => HO_BIF_PREEMPT_BEAM,
         "bif_reduction_cost" => BIF_REDUCTION_COST_BEAM,
         "otp/dict" => OTP_DICT_BEAM,
@@ -2860,6 +2866,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "json_encode2_decode3",
         "jump_test",
         "kill_uncatchable_in_receive",
+        "list_to_tuple_selected",
         "lists_ho_oracle",
         "lists_parity_edges",
         "logger_calls",

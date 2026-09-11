@@ -121,6 +121,17 @@ canonical PID through the ordinary destination-scoped build transaction. Cost,
 body, synchronous terminal, and panic contracts match the selected stateless
 table without merging the process capability pole into the stateless registry.
 
+Selected `erlang:list_to_tuple/1` walks the lexical resident list once. It
+retains each element as a transaction-local pin in list order, then installs
+one destination tuple build under the existing stateless root inventory.
+Improper and non-list inputs raise `badarg`; a list beyond OTP's 24-bit tuple
+arity cap is rejected before construction. Call-local pin or build-plan storage
+exhaustion raises `system_limit`, while impossible owner or backend protocol
+failures use the isolated Rust-panic terminal. Final destination settlement
+retains the scheduler's existing transaction-failure contract. The committed
+real-BEAM oracle covers empty, ordered mixed and nested values, and both invalid
+input families against OTP 29.0.5.
+
 Selected `erts_internal:request_system_task/{3,4}` parses its request through
 lexical `BifArgs`, installs `ok`, and records only a purpose-bound post-call
 effect. The scheduler then projects and detaches the request ID under the

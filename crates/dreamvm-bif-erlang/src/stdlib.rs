@@ -19,7 +19,10 @@ use std::sync::{Arc, OnceLock};
 
 use dreamvm_bif_traits::EnvOps;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
+    NativePinned, TermRefListItem, TermRefListVisit,
+};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_error::{
@@ -31,6 +34,8 @@ use dreamvm_error::{
     YieldingBifSeed, YieldingBifStart, YieldingListCell, YieldingResumeContext,
     YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
 use dreamvm_term::{ReprOwned, ReprView, Term, format_float_scientific};
 use erly_file_host_core::posix::io_error_to_posix;
 
@@ -3728,6 +3733,7 @@ pub fn bif_tuple_to_list(tuple: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/bif.c` `list_to_tuple_1`.
 /// OTP calls `erts_list_length` which returns -1 for improper lists; DREAM
 /// mirrors this by returning `badarg` on any non-Nil/Cons tail.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_tuple", arity = 1, cost = 1)]
 pub fn bif_list_to_tuple(list: Term) -> Result<Term, Exception> {
     let mut elems: Vec<Term> = Vec::new();
@@ -3748,6 +3754,113 @@ pub fn bif_list_to_tuple(list: Term) -> Result<Term, Exception> {
             _ => return Err(Exception::badarg_no_interner()),
         }
     }
+}
+
+/// Selected lexical `erlang:list_to_tuple/1` implementation.
+///
+/// One bounded list walk retains every element as a transaction-local pin in
+/// list order. The destination tuple is then staged and published through one
+/// resident return-build transaction. As in OTP 29.0.5, improper and non-list
+/// inputs raise `badarg`, and arities above `ERTS_MAX_TUPLE_SIZE` are rejected
+/// before tuple construction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_tuple", arity = 1, cost = 1)]
+pub fn bif_list_to_tuple_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let mut pins: Vec<NativePinned<'call>> = Vec::new();
+    let mut stopped_by = None;
+    let visit = args.with_term_ref(0, |list| {
+        list.visit_list(ERTS_MAX_TUPLE_SIZE as usize, |item| match item {
+            TermRefListItem::Element(element) => {
+                if pins.try_reserve(1).is_err() {
+                    stopped_by = Some(NativeCallInstallRejection::Allocation);
+                    return false;
+                }
+                match call.pin(element) {
+                    Ok(pin) => {
+                        pins.push(pin);
+                        true
+                    }
+                    Err(failure) => {
+                        stopped_by = Some(failure);
+                        false
+                    }
+                }
+            }
+            TermRefListItem::ImproperTail(_) => true,
+        })
+    });
+
+    let list_visit = match visit {
+        Ok(Ok(visit)) => visit,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_list_to_tuple_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => {
+            return selected_list_to_tuple_exception(call, ExceptionSpec::RustPanic);
+        }
+    };
+    if let Some(failure) = stopped_by {
+        return selected_list_to_tuple_install_failure(call, failure);
+    }
+    match list_visit {
+        TermRefListVisit::Proper { elements } if elements == pins.len() => {}
+        TermRefListVisit::Improper { .. } | TermRefListVisit::Limit { .. } => {
+            return selected_list_to_tuple_exception(call, ExceptionSpec::Badarg);
+        }
+        TermRefListVisit::Proper { .. }
+        | TermRefListVisit::Stopped { .. }
+        | TermRefListVisit::Cycle { .. } => {
+            return selected_list_to_tuple_exception(call, ExceptionSpec::RustPanic);
+        }
+    }
+
+    let outcome = call.return_built_with_pins(args, &[], &pins, |builder| {
+        let mut fields = Vec::new();
+        fields
+            .try_reserve_exact(pins.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        for ordinal in 0..pins.len() {
+            fields.push(builder.pinned(ordinal)?);
+        }
+        let tuple = builder.tuple(&fields)?;
+        builder.select(tuple)
+    });
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_list_to_tuple_install_failure(call, failure),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_list_to_tuple_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(RegionSetTermBuildRejection::Allocation) => {
+            ExceptionSpec::SystemLimit
+        }
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_list_to_tuple_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_list_to_tuple_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected list conversion leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------

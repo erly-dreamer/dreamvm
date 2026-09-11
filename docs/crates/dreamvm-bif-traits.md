@@ -175,6 +175,12 @@ proof for synchronous terminals and cannot carry a `TermRef`. A foreign call
 brand, invalid argument ordinal, duplicate terminal, or backend invariant
 failure is rejected before a proof is produced.
 
+The two backend steps that can grow private storage, retaining a lexical pin
+and installing a semantic return build, distinguish allocation exhaustion from
+protocol invariants. `NativeCall` preserves that distinction as an
+`Allocation` installation rejection, so a selected BIF can raise catchable
+`system_limit` without misreporting a backend invariant as a Rust panic.
+
 The selected `return_atom` first offers the backend's optional
 `install_return_atom` terminal, whose default-false implementation preserves
 the ordinary `return_built` path. Direct process BIF settlement enables that

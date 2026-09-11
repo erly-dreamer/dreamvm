@@ -110,9 +110,10 @@ use dreamvm_bif_ssl::SslHoBifTable;
 use dreamvm_bif_traits::NifLoadTermDocumentSession as OwnedTermDocumentSession;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallBackend, NativeCallBrand,
-    NativeOutcome as SelectedNativeOutcome, NifLoadTermDocument, RegionTermRefPairVisitor,
-    RegionTermRefVisitor, TermScope, TermScopeBackend,
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallBackend,
+    NativeCallBackendRejection, NativeCallBrand, NativeOutcome as SelectedNativeOutcome,
+    NifLoadTermDocument, RegionTermRefPairVisitor, RegionTermRefVisitor, TermScope,
+    TermScopeBackend,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_code_server::ActivatedModuleOperandRef;
@@ -7745,11 +7746,16 @@ impl ResidentStatelessBifCallBackend {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl NativeCallBackend for ResidentStatelessBifCallBackend {
-    fn retain_pin(&mut self, value: RegionSetPinnedTerm) -> Option<usize> {
+    fn retain_pin(
+        &mut self,
+        value: RegionSetPinnedTerm,
+    ) -> Result<usize, NativeCallBackendRejection> {
         let ordinal = self.retained_pins.len();
-        self.retained_pins.try_reserve(1).ok()?;
+        self.retained_pins
+            .try_reserve(1)
+            .map_err(|_| NativeCallBackendRejection::Allocation)?;
         self.retained_pins.push(Some(value));
-        Some(ordinal)
+        Ok(ordinal)
     }
 
     fn install_return_argument(&mut self, index: usize) -> bool {
@@ -7781,26 +7787,26 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend {
         arguments: &[usize],
         pins: &[usize],
         plan: PreparedTermBuildPlan,
-    ) -> bool {
+    ) -> Result<(), NativeCallBackendRejection> {
         if self.terminal.is_some() {
-            return false;
+            return Err(NativeCallBackendRejection::Invariant);
         }
         let mut owned_arguments = Vec::new();
-        if owned_arguments.try_reserve_exact(arguments.len()).is_err() {
-            return false;
-        }
+        owned_arguments
+            .try_reserve_exact(arguments.len())
+            .map_err(|_| NativeCallBackendRejection::Allocation)?;
         owned_arguments.extend_from_slice(arguments);
         let mut owned_pins = Vec::new();
-        if owned_pins.try_reserve_exact(pins.len()).is_err() {
-            return false;
-        }
+        owned_pins
+            .try_reserve_exact(pins.len())
+            .map_err(|_| NativeCallBackendRejection::Allocation)?;
         owned_pins.extend_from_slice(pins);
         self.terminal = Some(ResidentStatelessBifStagedTerminal::ReturnBuild {
             arguments: owned_arguments.into_boxed_slice(),
             pins: owned_pins.into_boxed_slice(),
             plan,
         });
-        true
+        Ok(())
     }
 
     fn install_exception(

@@ -119,11 +119,12 @@ pub use nif_load_term::{
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use selected::{
     BifArgAccessRejection, BifArgs, BifCostFn, BifCostModel, BifFn, BifRegistration, ExceptionSpec,
-    NativeBuild, NativeBuilt, NativeCall, NativeCallBackend, NativeCallBrand,
-    NativeCallInstallRejection, NativeOutcome, NativePinned, RegionTermRefPairVisitor,
-    RegionTermRefVisitor, ResolvedBifCost, TermNumber, TermRef, TermRefListItem, TermRefListVisit,
-    TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit, TermScope,
-    TermScopeBackend, bif_cost_arg_len, resolve_bif_cost, resolve_bif_cost_for_pole,
+    NativeBuild, NativeBuilt, NativeCall, NativeCallBackend, NativeCallBackendRejection,
+    NativeCallBrand, NativeCallInstallRejection, NativeOutcome, NativePinned,
+    RegionTermRefPairVisitor, RegionTermRefVisitor, ResolvedBifCost, TermNumber, TermRef,
+    TermRefListItem, TermRefListVisit, TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent,
+    TermRefWalkVisit, TermScope, TermScopeBackend, bif_cost_arg_len, resolve_bif_cost,
+    resolve_bif_cost_for_pole,
 };
 
 /// Emit one selected stateless BIF item when the execution-word boundary is active.

@@ -54,8 +54,11 @@ struct RecordingCall {
 }
 
 impl NativeCallBackend for RecordingCall {
-    fn retain_pin(&mut self, _value: dreamvm_term::RegionSetPinnedTerm) -> Option<usize> {
-        None
+    fn retain_pin(
+        &mut self,
+        _value: dreamvm_term::RegionSetPinnedTerm,
+    ) -> Result<usize, dreamvm_bif_traits::NativeCallBackendRejection> {
+        Err(dreamvm_bif_traits::NativeCallBackendRejection::Invariant)
     }
 
     fn install_return_argument(&mut self, _index: usize) -> bool {
@@ -76,8 +79,8 @@ impl NativeCallBackend for RecordingCall {
         _arguments: &[usize],
         _pins: &[usize],
         _plan: dreamvm_term::PreparedTermBuildPlan,
-    ) -> bool {
-        false
+    ) -> Result<(), dreamvm_bif_traits::NativeCallBackendRejection> {
+        Err(dreamvm_bif_traits::NativeCallBackendRejection::Invariant)
     }
 
     fn install_exception(

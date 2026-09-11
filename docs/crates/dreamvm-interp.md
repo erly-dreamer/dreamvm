@@ -1069,6 +1069,14 @@ consumes the holder at the same instruction position. Abort and resident
 transaction failure retire it, and both hibernate lifecycles reject an
 in-flight holder.
 
+Nested values retained by a selected stateless body stay as private
+transaction-local pins in that holder. The resident backend reports private
+pin or build-plan storage exhaustion separately from protocol invariants, and
+the scheduler installs a prepared return build against arguments followed by
+pins under the holder's existing complete-root inventory. Publication remains
+one destination transaction; no pin or execution word crosses back into the
+BIF crate.
+
 Selected process BIFs do not enter that holder or replay path. `Bif0`, direct
 and tail external calls, and a process sentinel reached through `nif_start`
 invoke the selected process table at the lexical instruction over the existing

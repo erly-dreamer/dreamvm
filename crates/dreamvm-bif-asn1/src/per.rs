@@ -171,7 +171,8 @@ fn selected_terminal_failure<'call>(
     failure: NativeCallInstallRejection,
 ) -> NativeOutcome<'call> {
     let exception = match failure {
-        NativeCallInstallRejection::Build(RegionSetTermBuildRejection::Allocation) => {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(RegionSetTermBuildRejection::Allocation) => {
             ExceptionSpec::SystemLimit
         }
         NativeCallInstallRejection::Build(_)
