@@ -484,8 +484,15 @@ fn undefined_function_handler_disposition_is_exhaustive_and_stock_only() {
         setup
             .matches("self.setup_unresolved_external_fun_handler(")
             .count(),
-        3,
-        "every unresolved external-fun native-HO boundary consumes the typed disposition"
+        2,
+        "the absent-generation and loaded-missing-export boundaries consume the typed disposition"
+    );
+    assert_eq!(
+        setup
+            .matches("ApplyFunExecution::ExternalAutoloadPending {")
+            .count(),
+        1,
+        "stock handling of an absent generation owns one explicit external-autoload continuation"
     );
     let ho_frame = declaration_body(interp, "fn stamp_ho_bif_frame(");
     let preserve = ho_frame

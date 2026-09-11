@@ -741,6 +741,7 @@ fn callable_generation_authority_and_holder_census_is_exact() {
         "return_module: Option<ExecutionModuleOwner>",
         "dispatch_module: Option<ExecutionModuleOwner>",
         "handler_owner: Option<ExecutionModuleOwner>",
+        "target_owner: Option<ExecutionModuleOwner>",
         "ho_caller_modules: Vec<ExecutionModuleOwner>",
         "module_catch_stack: Vec<ExecutionModuleCatchOwner>",
     ] {
@@ -750,7 +751,7 @@ fn callable_generation_authority_and_holder_census_is_exact() {
             "the structural holder {holder} must remain unique"
         );
     }
-    assert_eq!(interp.matches("Option<ExecutionModuleOwner>").count(), 6);
+    assert_eq!(interp.matches("Option<ExecutionModuleOwner>").count(), 7);
     assert_eq!(interp.matches("Vec<ExecutionModuleOwner>").count(), 1);
     assert_eq!(interp.matches("Vec<ExecutionModuleCatchOwner>").count(), 1);
     assert_eq!(
