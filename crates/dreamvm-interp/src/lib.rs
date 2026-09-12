@@ -54408,27 +54408,37 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 
-    /// Repair the topmost call frame's return module before a cross-module
+    /// Repair the active call frame's return module before a cross-module
     /// *tail* call reassigns `self.cur_module`.
     ///
     /// A local `call` (`op_call`) pushes `return_module: None` because its
     /// callee lives in the same module -- the cheap common case. But if that
     /// callee ends in a cross-module tail call (`call_ext_only`), the tail
     /// dispatch reassigns `cur_module` WITHOUT pushing its own frame, so the
-    /// frame that will eventually be returned through (the top one) must carry
-    /// the module to restore. This stamps the current `cur_module` onto that
-    /// frame iff it is still `None`; an already-`Some` frame (a genuine
-    /// cross-module non-tail call, or a frame already repaired) is left intact.
-    /// Runs only on the cross-module-tail path (rare), so the one `Arc::clone`
-    /// it does is off the hot same-module spine.
+    /// frame that will eventually be returned through must carry the module to
+    /// restore. A tail-trace sentinel is transparent because its return handler
+    /// immediately re-returns through the frame below. An apply-fun sentinel is
+    /// an owner boundary: its handler restores the higher-order caller through
+    /// `ho_caller_modules` (or the selected ETS sentinel's preinstalled owner),
+    /// so a tail call inside the callback must not rewrite a frame below it.
+    /// This stamps the first real frame before that boundary iff it is still
+    /// `None`; an already-`Some` frame is left intact.
     #[inline]
     fn enter_tail_module(&mut self, target: ExecutionModuleOwner) {
         let caller = self.cur_module.replace(target);
-        if let Some(frame) = self.process.call_stack.iter_mut().rev().find(|frame| {
-            frame.return_ip != TAIL_TRACE_RETURN_SENTINEL
-                && frame.return_ip != APPLY_FUN_RETURN_SENTINEL
-        }) && frame.return_module.is_none()
-        {
+        let Some(frame) = self
+            .process
+            .call_stack
+            .iter_mut()
+            .rev()
+            .find(|frame| frame.return_ip != TAIL_TRACE_RETURN_SENTINEL)
+        else {
+            return;
+        };
+        if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
+            return;
+        }
+        if frame.return_module.is_none() {
             frame.return_module = Some(caller);
         }
     }
@@ -69215,28 +69225,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let return_trace_mark = None;
-                // Tail call: swap self.cur_module without
-                // pushing a frame. The top return frame
-                // returns to THIS function's caller in the
-                // current module, so stamp the current
-                // module onto it (C16) before the swap, in
-                // case it was pushed `None` by a local
-                // `call`; the eventual return then restores
-                // the right module. Inlined (not the
-                // `stamp_caller_return_module` helper)
-                // because `ctx` holds a `&mut self.proc_ctx`
-                // borrow here; the disjoint-field rule lets
-                // the `call_stack` + `cur_module` field
-                // borrows coexist with it. Done BEFORE the
-                // (optional) tail-trace frame push so the stamp
-                // repairs the REAL caller frame, not the
-                // synthetic trace frame.
-                let caller = self.cur_module.replace(target_owner);
-                if let Some(frame) = self.process.call_stack.last_mut()
-                    && frame.return_module.is_none()
-                {
-                    frame.return_module = Some(caller);
-                }
+                // Tail call: swap modules without pushing a frame. Repair the
+                // active return boundary before the optional tail-trace frame
+                // is pushed. The existing stack may already end in a trace
+                // sentinel, so the shared helper searches past that transparent
+                // frame while still stopping at an apply-fun owner boundary.
+                self.enter_tail_module(target_owner);
                 self.push_tail_trace_return_frame(return_trace_mark);
                 self.process.ip = entry_ip;
                 true
@@ -89339,6 +89333,175 @@ mod tests {
                 .expect("tail direct MFA stamps its existing caller frame")
                 .activated_module(),
             caller.as_ref(),
+        ));
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn direct_mfa_tail_current_export_skips_tail_trace_sentinel_and_restores_caller() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let target = publish_external_mfa_test_module(
+            &mut activation,
+            exported_external_mfa_test_module("direct_mfa_tail_trace", "run", 1),
+        );
+        let (caller, dest) =
+            direct_mfa_test_caller(&atom_table, "direct_mfa_tail_trace", "run", 1, true);
+        let caller_dispatch = test_dispatch_borrow(&caller);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.ip = 1;
+        process.call_stack.push(ReturnFrame {
+            return_ip: 2,
+            return_module: None,
+            caller_y_top: 0,
+            caller_stack_words: 0,
+            return_trace: None,
+        });
+        process.call_stack.push(ReturnFrame {
+            return_ip: TAIL_TRACE_RETURN_SENTINEL,
+            return_module: None,
+            caller_y_top: 0,
+            caller_stack_words: 0,
+            return_trace: None,
+        });
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.module_table = Some(Arc::new(HashMap::new()));
+
+        let mut dispatcher = test_dispatcher(&mut process, &caller, &bif_table, Some(&mut ctx));
+        assert!(matches!(
+            dispatcher.op_call_ext_only(&1, &dest, &caller_dispatch),
+            Ok(DispatchStep::Continue)
+        ));
+        assert!(core::ptr::eq(
+            dispatcher.cur_module.activated_module(),
+            target.as_ref(),
+        ));
+        assert_eq!(dispatcher.process.ip, 0);
+        assert_eq!(dispatcher.process.call_stack.len(), 2);
+        assert!(core::ptr::eq(
+            dispatcher.process.call_stack[0]
+                .return_module
+                .as_ref()
+                .expect("tail direct MFA stamps the real caller frame below the trace sentinel")
+                .activated_module(),
+            caller.as_ref(),
+        ));
+        assert_eq!(
+            dispatcher.process.call_stack[1].return_ip,
+            TAIL_TRACE_RETURN_SENTINEL
+        );
+        assert!(dispatcher.process.call_stack[1].return_module.is_none());
+
+        assert!(matches!(dispatcher.op_return(), Ok(DispatchStep::Continue)));
+        assert_eq!(dispatcher.process.ip, 2);
+        assert!(dispatcher.process.call_stack.is_empty());
+        assert!(core::ptr::eq(
+            dispatcher.cur_module.activated_module(),
+            caller.as_ref(),
+        ));
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn direct_mfa_tail_current_export_does_not_cross_apply_fun_owner_boundary() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{PendingApplyFun, ProcessTable};
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let bif_table = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let target = publish_external_mfa_test_module(
+            &mut activation,
+            exported_external_mfa_test_module("direct_mfa_tail_apply", "run", 1),
+        );
+        let (callback, dest) =
+            direct_mfa_test_caller(&atom_table, "direct_mfa_tail_apply", "run", 1, true);
+        let callback_dispatch = test_dispatch_borrow(&callback);
+        let outer = minimal_module(vec![Instruction::Return; 3]);
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.ip = 1;
+        process.x_regs[0] = Term::int(73);
+        process.call_stack.push(ReturnFrame {
+            return_ip: 2,
+            return_module: None,
+            caller_y_top: 0,
+            caller_stack_words: 0,
+            return_trace: None,
+        });
+        process.call_stack.push(ReturnFrame {
+            return_ip: APPLY_FUN_RETURN_SENTINEL,
+            return_module: None,
+            caller_y_top: 0,
+            caller_stack_words: 0,
+            return_trace: None,
+        });
+        process.call_stack.push(ReturnFrame {
+            return_ip: TAIL_TRACE_RETURN_SENTINEL,
+            return_module: None,
+            caller_y_top: 0,
+            caller_stack_words: 0,
+            return_trace: None,
+        });
+        let key = Term::int(1);
+        process.pending_apply_fun.push(PendingApplyFun {
+            continuation: ApplyFunContinuation::MapsUpdateWith3 {
+                pairs: vec![(key.clone(), Term::int(0))],
+                key,
+                idx: 0,
+            },
+            execution: ApplyFunExecution::Bytecode { entry_ip: 0 },
+            resume_ip: 1,
+            omit_raise_site_frame: false,
+        });
+        process
+            .ho_caller_modules
+            .push(ExecutionModuleOwner::activated(Arc::clone(&outer)));
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.module_table = Some(Arc::new(HashMap::new()));
+
+        let mut dispatcher = test_dispatcher(&mut process, &callback, &bif_table, Some(&mut ctx));
+        assert!(matches!(
+            dispatcher.op_call_ext_only(&1, &dest, &callback_dispatch),
+            Ok(DispatchStep::Continue)
+        ));
+        assert!(core::ptr::eq(
+            dispatcher.cur_module.activated_module(),
+            target.as_ref(),
+        ));
+        assert_eq!(dispatcher.process.call_stack.len(), 3);
+        assert!(dispatcher.process.call_stack[0].return_module.is_none());
+        assert!(dispatcher.process.call_stack[1].return_module.is_none());
+        assert!(dispatcher.process.call_stack[2].return_module.is_none());
+
+        assert!(matches!(dispatcher.op_return(), Ok(DispatchStep::Continue)));
+        assert_eq!(dispatcher.process.ip, 1);
+        assert_eq!(dispatcher.process.call_stack.len(), 1);
+        assert!(dispatcher.process.call_stack[0].return_module.is_none());
+        assert!(dispatcher.process.pending_apply_fun.is_empty());
+        assert!(dispatcher.process.ho_caller_modules.is_empty());
+        assert!(core::ptr::eq(
+            dispatcher.cur_module.activated_module(),
+            outer.as_ref(),
+        ));
+
+        assert!(matches!(dispatcher.op_return(), Ok(DispatchStep::Continue)));
+        assert_eq!(dispatcher.process.ip, 2);
+        assert!(dispatcher.process.call_stack.is_empty());
+        assert!(core::ptr::eq(
+            dispatcher.cur_module.activated_module(),
+            outer.as_ref(),
         ));
     }
 
