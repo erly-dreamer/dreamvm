@@ -46,9 +46,10 @@
 //! epmd / peer cannot start.
 
 use dreamvm_test_toolchain::{SpawnedEpmd, free_port};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -94,9 +95,66 @@ impl Drop for PeerGuard {
     }
 }
 
-fn stdout_of(cmd: &mut Command) -> String {
-    let out = cmd.output().expect("spawn failed");
-    String::from_utf8_lossy(&out.stdout).into_owned()
+struct BoundedOutput {
+    stdout: String,
+    stderr: String,
+    status: ExitStatus,
+    timed_out: bool,
+}
+
+fn run_bounded_output(cmd: &mut Command, wall: Duration) -> BoundedOutput {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bounded probe");
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let stdout_drain = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).expect("drain probe stdout");
+        bytes
+    });
+    let stderr_drain = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).expect("drain probe stderr");
+        bytes
+    });
+
+    let deadline = Instant::now() + wall;
+    let (status, timed_out) = loop {
+        match child.try_wait().expect("poll bounded probe") {
+            Some(status) => break (status, false),
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                break (child.wait().expect("reap timed-out probe"), true);
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let stdout =
+        String::from_utf8_lossy(&stdout_drain.join().expect("join stdout drain")).into_owned();
+    let stderr =
+        String::from_utf8_lossy(&stderr_drain.join().expect("join stderr drain")).into_owned();
+    BoundedOutput {
+        stdout,
+        stderr,
+        status,
+        timed_out,
+    }
+}
+
+fn checked_output(label: &str, cmd: &mut Command, wall: Duration) -> BoundedOutput {
+    let out = run_bounded_output(cmd, wall);
+    assert!(
+        !out.timed_out && out.status.success(),
+        "{label} timed_out={} exited with {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.timed_out,
+        out.status,
+        stdout = out.stdout,
+        stderr = out.stderr,
+    );
+    out
 }
 
 fn mn_lines(out: &str) -> Vec<String> {
@@ -124,12 +182,32 @@ fn probe_eval_src(uname: &str, peer_node: &str, cookie: &str) -> String {
     format!(
         "Pr=fun(K,V) -> io:format(\"MN=~s|~p~n\",[K,V]) end, \
          Run=fun(F) -> Me=self(), R=make_ref(), \
-                       spawn(fun() -> Me ! {{R, F()}} end), \
-                       receive {{R,V}} -> V after 20000 -> timeout end end, \
+                       {{Worker,Monitor}}=spawn_monitor(fun() -> \
+                           V=try F() catch Class:Reason:Stack -> \
+                               {{probe_error,Class,Reason,Stack}} end, \
+                           Me ! {{R,V}} end), \
+                       receive \
+                           {{R,V}} -> erlang:demonitor(Monitor,[flush]), V; \
+                           {{'DOWN',Monitor,process,Worker,Reason}} -> {{probe_down,Reason}} \
+                       after 20000 -> \
+                           exit(Worker,kill), \
+                           receive \
+                               {{'DOWN',Monitor,process,Worker,_}} -> probe_timeout \
+                           after 1000 -> probe_reap_timeout end \
+                       end end, \
          Drain=fun D(N) -> receive {{nodedown,_}} -> D(N+1) after 700 -> N end end, \
          {{ok,_}}=net_kernel:start([{uname},shortnames]), \
          true=erlang:set_cookie(node(), {cookie}), \
          P='{peer_node}', \
+         WaitDisconnected=fun Wait(Deadline) -> \
+             case lists:member(P,nodes()) of \
+                 false -> ok; \
+                 true -> case erlang:monotonic_time(millisecond) >= Deadline of \
+                     true -> {{error,disconnect_predicate_timeout}}; \
+                     false -> receive after 10 -> Wait(Deadline) end \
+                 end \
+             end \
+         end, \
          pong=net_adm:ping(P), \
          Pr(\"live_quiet\", Run(fun() -> true=erlang:monitor_node(P,true), \
                                         {{Drain(0), lists:member(P,nodes())}} end)), \
@@ -150,7 +228,8 @@ fn probe_eval_src(uname: &str, peer_node: &str, cookie: &str) -> String {
          receive {{nodedown,P}} -> ok \
                  after 20000 -> erlang:error(disconnect_barrier_timeout) end, \
          true=erlang:monitor_node(P,false), \
-         Pr(\"cold_reachable\", Run(fun() -> false=lists:member(P,nodes()), \
+         Pr(\"cold_reachable\", Run(fun() -> \
+                                            ok=WaitDisconnected(erlang:monotonic_time(millisecond)+15000), \
                                             true=erlang:monitor_node(P,true), \
                                             {{Drain(0), lists:member(P,nodes())}} end)), \
          Pr(\"unreachable\", Run(fun() -> \
@@ -209,27 +288,33 @@ fn monitor_node_on_a_live_connection_matches_otp() {
         }
     };
 
-    let host_probe = stdout_of(
+    let host_probe = checked_output(
+        "OTP hostname probe",
         Command::new(otp_root.join("bin/erl"))
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .args([
                 "-noshell",
                 "-eval",
                 "io:format(\"HOST=~s~n\",[element(2,inet:gethostname())]), halt().",
-            ])
-            .stderr(Stdio::null()),
+            ]),
+        Duration::from_secs(5),
     );
     let Some(host) = host_probe
+        .stdout
         .lines()
         .find_map(|l| l.trim().strip_prefix("HOST="))
         .map(str::to_owned)
     else {
-        eprintln!("SKIP: could not resolve the short hostname; got {host_probe:?}");
+        eprintln!(
+            "SKIP: could not resolve the short hostname; stdout={:?}, stderr={:?}",
+            host_probe.stdout, host_probe.stderr
+        );
         return;
     };
     let peer_node = format!("{peer_short}@{host}");
 
-    let otp_out = stdout_of(
+    let otp_run = checked_output(
+        "OTP node-monitor probe",
         Command::new(otp_root.join("bin/erl"))
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .args([
@@ -238,17 +323,20 @@ fn monitor_node_on_a_live_connection_matches_otp() {
                 cookie,
                 "-eval",
                 &probe_eval_src("mnode_otp", &peer_node, cookie),
-            ])
-            .stderr(Stdio::null()),
+            ]),
+        Duration::from_secs(45),
     );
-    let otp = mn_lines(&otp_out);
+    let otp_out = &otp_run.stdout;
+    let otp = mn_lines(otp_out);
     assert_eq!(
         otp, EXPECTED,
         "OTP sanity: the node-monitor truth table moved (or the oracle run was \
-         cut short).\n--- OTP ---\n{otp:#?}\n(full: {otp_out:?})"
+         cut short).\n--- OTP ---\n{otp:#?}\nstatus: {}\nstderr: {:?}\n(full: {otp_out:?})",
+        otp_run.status, otp_run.stderr,
     );
 
-    let dream_out = stdout_of(
+    let dream_run = checked_output(
+        "DREAM node-monitor probe",
         Command::new(dream_bin())
             .env("ERL_EPMD_PORT", epmd_port.to_string())
             .env("DREAM_OTP_ROOT", &otp_root)
@@ -260,14 +348,16 @@ fn monitor_node_on_a_live_connection_matches_otp() {
                 cookie,
                 "-eval",
                 &probe_eval_src("mnode_drm", &peer_node, cookie),
-            ])
-            .stderr(Stdio::null()),
+            ]),
+        Duration::from_secs(45),
     );
-    let dream = mn_lines(&dream_out);
+    let dream_out = &dream_run.stdout;
+    let dream = mn_lines(dream_out);
     assert_eq!(
         dream, otp,
         "DREAM's erlang:monitor_node/{{2,3}} diverged from OTP-29 on a live \
          distributed connection.\n--- DREAM ---\n{dream:#?}\n--- OTP ---\n\
-         {otp:#?}\n(full DREAM output: {dream_out:?})"
+         {otp:#?}\nDREAM status: {}\nDREAM stderr: {:?}\n(full DREAM output: {dream_out:?})",
+        dream_run.status, dream_run.stderr,
     );
 }

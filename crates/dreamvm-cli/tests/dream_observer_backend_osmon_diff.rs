@@ -29,7 +29,7 @@ mod support;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use support::{TempFile, executable_tempfile};
 
@@ -68,68 +68,103 @@ fn run_escript_simple(bin: &Path, prefix_args: &[&str], script: &Path) -> String
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// Run a command with a hard wall-clock cap, returning stdout. Used for
-/// long-running probes (etop's data loop runs indefinitely; we kill it once
-/// we have enough output).
-fn run_capped(mut cmd: Command, cap: Duration) -> String {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn child");
-    let mut stdout = child.stdout.take().expect("piped stdout");
-
-    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let drain = {
-        let buf = buf.clone();
-        std::thread::spawn(move || {
-            let mut chunk = [0u8; 4096];
-            loop {
-                match stdout.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => buf.lock().unwrap().extend_from_slice(&chunk[..n]),
-                }
-            }
-        })
-    };
-
-    let deadline = Instant::now() + cap;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => break,
-        }
-    }
-    let _ = drain.join();
-    let out = buf.lock().unwrap().clone();
-    String::from_utf8_lossy(&out).into_owned()
+struct EtopReport<'a> {
+    header: &'a str,
+    rows: Vec<&'a str>,
 }
 
-/// Run a child whose useful output arrives on a periodic cadence and whose
-/// process never exits on its own (DREAM's `etop:start` blocks), killing it
-/// as soon as `marker` has appeared `want` times. The generous cap only
-/// matters under heavy host contention; an idle run exits at the marker, so
-/// raising the cap does not slow the ordinary case the way a flat wall-cap
-/// on a never-exiting child does.
-fn run_until_nth_marker(mut cmd: Command, marker: &str, want: usize, cap: Duration) -> String {
+fn is_rule(line: &str, rule: char) -> bool {
+    let line = line.trim();
+    line.len() >= 20 && line.chars().all(|ch| ch == rule)
+}
+
+fn etop_column_value(header: &str, row: &str, column: &str) -> Option<u64> {
+    let column_end = header.find(column)? + column.len();
+    row.get(..column_end)?
+        .split_whitespace()
+        .next_back()?
+        .parse()
+        .ok()
+}
+
+/// Find the first complete etop report, from its opening system section
+/// through its closing double rule.
+fn complete_etop_report(stdout: &str) -> Option<EtopReport<'_>> {
+    let lines = stdout.lines().collect::<Vec<_>>();
+    for (header_at, header) in lines.iter().enumerate() {
+        if !(header.contains("Pid")
+            && header.contains("Reds")
+            && header.contains("Memory")
+            && header.contains("MsgQ")
+            && header.contains("Current"))
+        {
+            continue;
+        }
+        let Some(opening_at) = lines[..header_at]
+            .iter()
+            .rposition(|line| is_rule(line, '='))
+        else {
+            continue;
+        };
+        let system = &lines[opening_at + 1..header_at];
+        if !system.iter().any(|line| line.contains('@'))
+            || !system.iter().any(|line| line.contains("Load:"))
+        {
+            continue;
+        }
+        let separator_at = header_at + 1;
+        if !lines
+            .get(separator_at)
+            .is_some_and(|line| is_rule(line, '-'))
+        {
+            continue;
+        }
+        let Some(closing_at) = lines[separator_at + 1..]
+            .iter()
+            .position(|line| is_rule(line, '='))
+            .map(|offset| separator_at + 1 + offset)
+        else {
+            continue;
+        };
+        let rows = lines[separator_at + 1..closing_at]
+            .iter()
+            .copied()
+            .filter(|line| line.trim_start().starts_with('<'))
+            .filter(|line| {
+                etop_column_value(header, line, "Reds").is_some()
+                    && etop_column_value(header, line, "Memory").is_some()
+            })
+            .collect::<Vec<_>>();
+        if rows.len() >= 2 {
+            return Some(EtopReport { header, rows });
+        }
+    }
+    None
+}
+
+struct EtopRun {
+    stdout: String,
+    stderr: String,
+    status: ExitStatus,
+    completed_report: bool,
+    timed_out: bool,
+}
+
+/// Run etop until one complete report is visible, or until it exits or reaches
+/// its existing wall-clock cap. Both pipes are drained while the child runs.
+fn run_until_complete_report(mut cmd: Command, cap: Duration) -> EtopRun {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("spawn child");
     let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
 
-    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-    let drain = {
-        let buf = buf.clone();
+    let stdout_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let stdout_drain = {
+        let buf = stdout_buf.clone();
         std::thread::spawn(move || {
             let mut chunk = [0u8; 4096];
             loop {
@@ -140,28 +175,95 @@ fn run_until_nth_marker(mut cmd: Command, marker: &str, want: usize, cap: Durati
             }
         })
     };
+    let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let stderr_drain = {
+        let buf = stderr_buf.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stderr.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.lock().unwrap().extend_from_slice(&chunk[..n]),
+                }
+            }
+        })
+    };
 
     let deadline = Instant::now() + cap;
-    loop {
-        let seen = {
-            let bytes = buf.lock().unwrap();
-            String::from_utf8_lossy(&bytes).matches(marker).count()
+    let (status, completed_report, timed_out) = loop {
+        let complete = {
+            let bytes = stdout_buf.lock().unwrap();
+            complete_etop_report(&String::from_utf8_lossy(&bytes)).is_some()
         };
-        let done = match child.try_wait() {
-            Ok(Some(_)) => true,
-            Err(_) => true,
-            Ok(None) => false,
-        };
-        if seen >= want || done || Instant::now() >= deadline {
+        if complete {
             let _ = child.kill();
-            let _ = child.wait();
-            break;
+            break (
+                child.wait().expect("reap completed etop probe"),
+                true,
+                false,
+            );
         }
-        std::thread::sleep(Duration::from_millis(50));
+        match child.try_wait().expect("poll etop probe") {
+            Some(status) => break (status, false, false),
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                break (
+                    child.wait().expect("reap timed-out etop probe"),
+                    false,
+                    true,
+                );
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    stdout_drain.join().expect("join etop stdout drain");
+    stderr_drain.join().expect("join etop stderr drain");
+    let stdout = String::from_utf8_lossy(&stdout_buf.lock().unwrap()).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_buf.lock().unwrap()).into_owned();
+    EtopRun {
+        stdout,
+        stderr,
+        status,
+        completed_report,
+        timed_out,
     }
-    let _ = drain.join();
-    let out = buf.lock().unwrap().clone();
-    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn etop_column(report: &EtopReport<'_>, column: &str) -> Vec<u64> {
+    report
+        .rows
+        .iter()
+        .map(|row| {
+            etop_column_value(report.header, row, column)
+                .unwrap_or_else(|| panic!("cannot parse {column} from etop row {row:?}"))
+        })
+        .collect()
+}
+
+fn check_etop_output(label: &str, run: &EtopRun, sort_column: &str) {
+    assert!(
+        run.completed_report,
+        "{label}: no complete etop report (timed_out={}, status={})\nstdout:\n{}\nstderr:\n{}",
+        run.timed_out, run.status, run.stdout, run.stderr,
+    );
+    let report = complete_etop_report(&run.stdout)
+        .expect("the completed-report runner and checker share one predicate");
+    for word in ["Pid", "Reds", "Memory", "MsgQ", "Current"] {
+        assert!(
+            report.header.contains(word),
+            "{label}: column header missing {word:?} in {:?}\nstdout:\n{}\nstderr:\n{}",
+            report.header,
+            run.stdout,
+            run.stderr,
+        );
+    }
+    let values = etop_column(&report, sort_column);
+    assert!(
+        values.windows(2).all(|pair| pair[0] >= pair[1]),
+        "{label}: {sort_column} rows are not nonincreasing: {values:?}\nstdout:\n{}\nstderr:\n{}",
+        run.stdout,
+        run.stderr,
+    );
 }
 
 fn line_value<'a>(stdout: &'a str, key: &str) -> Option<&'a str> {
@@ -704,8 +806,8 @@ fn dream_os_mon_application_and_apis_match_otp() {
 ///
 /// The exact column widths vary because etop adjusts them to the console
 /// width; we assert the column NAMES are present in the header line.
-/// Sort ordering is verified structurally: the first row's Reds/Memory
-/// must be >= the last row's for the corresponding sort key.
+/// Sort ordering is verified structurally: every adjacent pair of Reds/Memory
+/// values must be nonincreasing for the corresponding sort key.
 ///
 /// This extends the existing `etop_text_report_reaches_output_like_otp`
 /// test (which only checks the presence of "nonode@nohost" + "Load:") by
@@ -717,40 +819,8 @@ fn dream_etop_text_columns_and_sort_match_otp() {
         return;
     };
 
-    // Column header words that must appear in the process-table header line.
-    let required_header_words = ["Pid", "Reds", "Memory", "MsgQ", "Current"];
-
-    let check_output = |label: &str, stdout: &str| {
-        // Report header: "nonode@nohost" + "Load:" system line.
-        assert!(
-            stdout.contains("nonode@nohost"),
-            "{label}: etop report header 'nonode@nohost' not found\n{stdout}"
-        );
-        assert!(
-            stdout.contains("Load:"),
-            "{label}: etop report 'Load:' line not found\n{stdout}"
-        );
-        // Column header line must contain all required words.
-        let header_line = stdout
-            .lines()
-            .find(|l| l.contains("Pid") && l.contains("Reds"));
-        let header = header_line.unwrap_or_else(|| {
-            panic!("{label}: column header line (Pid...Reds) not found\n{stdout}")
-        });
-        for word in required_header_words {
-            assert!(
-                header.contains(word),
-                "{label}: column header missing {word:?} in {header:?}\n{stdout}"
-            );
-        }
-        // Separator line (dashes).
-        assert!(
-            stdout.contains("---"),
-            "{label}: separator line (---) not found\n{stdout}"
-        );
-    };
-
-    // sort=memory: run on OTP and DREAM, check structural invariants.
+    // sort=memory: run on OTP and DREAM, require one complete report, and
+    // verify every adjacent pair in the requested column.
     let mem_script_body = "#!/usr/bin/env escript\n\
         %%! -noshell\n\
         main(_) ->\n\
@@ -762,8 +832,8 @@ fn dream_etop_text_columns_and_sort_match_otp() {
 
     let mut otp_mem_cmd = Command::new(otp_escript(&otp_root));
     otp_mem_cmd.arg(&mem_script);
-    let otp_mem_out = run_capped(otp_mem_cmd, Duration::from_secs(10));
-    check_output("OTP sort=memory", &otp_mem_out);
+    let otp_mem = run_until_complete_report(otp_mem_cmd, Duration::from_secs(10));
+    check_etop_output("OTP sort=memory", &otp_mem, "Memory");
 
     let mut dream_mem_cmd = Command::new(dream_bin());
     dream_mem_cmd
@@ -776,14 +846,11 @@ fn dream_etop_text_columns_and_sort_match_otp() {
     // DREAM's etop:start/{1,2} currently BLOCKS (a runtime divergence from
     // OTP, which returns after spawning the periodic-output process); the
     // escript never reaches timer:sleep/halt, so the runner must kill it.
-    // Wait for the SECOND report header instead of a flat wall-cap: the
-    // first report is then fully printed, an idle run finishes in ~2 s
-    // (etop's interval is 1 s), and the generous contention cap only pays
-    // when the host is saturated — a flat 8 s cap missed the first report
-    // entirely under full parallel-agent load.
-    let dream_mem_out =
-        run_until_nth_marker(dream_mem_cmd, "nonode@nohost", 2, Duration::from_secs(60));
-    check_output("DREAM sort=memory", &dream_mem_out);
+    // Stop only after the first report's closing rule is visible. A second
+    // node-header marker was merely a cadence proxy and could wait forever
+    // after a complete first report.
+    let dream_mem = run_until_complete_report(dream_mem_cmd, Duration::from_secs(60));
+    check_etop_output("DREAM sort=memory", &dream_mem, "Memory");
 
     // sort=reductions: DREAM must produce valid output.
     let reds_script_body = "#!/usr/bin/env escript\n\
@@ -803,7 +870,6 @@ fn dream_etop_text_columns_and_sort_match_otp() {
         .env("RUST_LOG", "off")
         // K-A chunk 6: pin to one scheduler (count-sensitive etop probe).
         .env("DREAM_SCHEDULERS", "1");
-    let dream_reds_out =
-        run_until_nth_marker(dream_reds_cmd, "nonode@nohost", 2, Duration::from_secs(60));
-    check_output("DREAM sort=reductions", &dream_reds_out);
+    let dream_reds = run_until_complete_report(dream_reds_cmd, Duration::from_secs(60));
+    check_etop_output("DREAM sort=reductions", &dream_reds, "Reds");
 }

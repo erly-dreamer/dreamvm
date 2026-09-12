@@ -64,8 +64,9 @@ mod support;
 
 use support::{elixir_root, otp_root};
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn dream_bin() -> PathBuf {
@@ -109,32 +110,98 @@ struct Run {
     timed_out: bool,
 }
 
+struct ProcessGroupGuard {
+    #[cfg(unix)]
+    pid: rustix::process::Pid,
+    armed: bool,
+}
+
+impl ProcessGroupGuard {
+    fn new(child: &Child) -> Self {
+        Self {
+            #[cfg(unix)]
+            pid: rustix::process::Pid::from_raw(child.id() as i32)
+                .expect("a spawned command has a positive pid"),
+            armed: true,
+        }
+    }
+
+    fn kill_group(&self) {
+        if !self.armed {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let _ = rustix::process::kill_process_group(self.pid, rustix::process::Signal::KILL);
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_group();
+    }
+}
+
 fn run_bounded(mut cmd: Command, wall: Duration) -> Run {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let start = Instant::now();
     let mut child = cmd
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn bounded command");
+    let mut group = ProcessGroupGuard::new(&child);
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let stdout_drain = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes)?;
+        Ok::<_, std::io::Error>(bytes)
+    });
+    let stderr_drain = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes)?;
+        Ok::<_, std::io::Error>(bytes)
+    });
 
-    let mut timed_out = false;
-    loop {
+    let (status, timed_out) = loop {
         match child.try_wait().expect("poll bounded command") {
-            Some(_) => break,
+            Some(status) => {
+                group.kill_group();
+                break (status, false);
+            }
             None if start.elapsed() >= wall => {
+                group.kill_group();
                 let _ = child.kill();
-                timed_out = true;
-                break;
+                break (child.wait().expect("reap timed-out command"), true);
             }
             None => std::thread::sleep(Duration::from_millis(100)),
         }
-    }
+    };
 
-    let out = child.wait_with_output().expect("collect bounded command");
+    let stdout = stdout_drain
+        .join()
+        .expect("join stdout drain")
+        .expect("drain stdout");
+    let stderr = stderr_drain
+        .join()
+        .expect("join stderr drain")
+        .expect("drain stderr");
+    group.disarm();
     Run {
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        code: status.code().unwrap_or(-1),
         timed_out,
     }
 }
