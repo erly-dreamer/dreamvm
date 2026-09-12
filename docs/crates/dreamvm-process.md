@@ -1555,7 +1555,10 @@ receives the caller, one lexical `NativeCall` and `BifArgs` cohort, and a
 heapless `ProcessBifContext`. The context and `BifArgs` share the slot's sole
 `ProcessTermContext` lender through a private capability whose provider surface
 exposes only typed identity observation and effects; it cannot recover `Term`,
-a raw heap, or owning off-heap storage. `ProcessBifIndex` identifies the
+a raw heap, or owning off-heap storage. Its registered-name observation returns
+only an owned canonical PID or port identity, and its current-export
+observation returns one boolean without exposing the module owner, registry,
+or export table. `ProcessBifIndex` identifies the
 validated table slot and is consumed to dispatch the body at the lexical
 invocation. `ResidentProcessBifCall` retains that index only as a scalar table
 coordinate for exact settlement and exception MFA metadata. The direct call

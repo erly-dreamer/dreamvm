@@ -1582,6 +1582,11 @@ static LIST_TO_TUPLE_SELECTED_BEAM: &[u8] =
 // oracle. Source: sources/selected_self_gc_settlement.erl. OTP 29.0.5.
 static SELECTED_SELF_GC_SETTLEMENT_BEAM: &[u8] =
     include_bytes!("../fixtures/selected_self_gc_settlement.beam");
+// Selected lexical process-BIF oracle for exact name-registry identity results
+// and current-generation export visibility. Source:
+// sources/selected_name_export_observation.erl. OTP 29.0.5.
+static SELECTED_NAME_EXPORT_OBSERVATION_BEAM: &[u8] =
+    include_bytes!("../fixtures/selected_name_export_observation.beam");
 
 // Preemption and park-survival coverage for yieldable native higher-order BIFs.
 // Source: sources/ho_bif_preempt.erl. OTP version: 29.0.5.
@@ -2536,6 +2541,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "ho_bif_oracle_ext" => HO_BIF_ORACLE_EXT_BEAM,
         "lists_ho_oracle" => LISTS_HO_ORACLE_BEAM,
         "list_to_tuple_selected" => LIST_TO_TUPLE_SELECTED_BEAM,
+        "selected_name_export_observation" => SELECTED_NAME_EXPORT_OBSERVATION_BEAM,
         "selected_self_gc_settlement" => SELECTED_SELF_GC_SETTLEMENT_BEAM,
         "ho_bif_preempt" => HO_BIF_PREEMPT_BEAM,
         "bif_reduction_cost" => BIF_REDUCTION_COST_BEAM,
@@ -2997,6 +3003,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "selected_call_trace",
         "selected_call_trace_peer",
         "selected_exception_trace",
+        "selected_name_export_observation",
         "selected_process_dictionary",
         "selected_self_gc_settlement",
         "self_node_routing",

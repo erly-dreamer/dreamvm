@@ -40,9 +40,7 @@ use dreamvm_bif_traits::{BifCostModel, BifRegistration, NativeOutcome};
 use dreamvm_error::BifVisibility;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::{BifCostModel, BifRegistration, BifVisibility, NativeOutcome};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_ir::Instruction;
-use dreamvm_ir::{DreamModule, lower};
+use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerRunValue};
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -804,7 +802,6 @@ fn apply_last_resolves_unloaded_callee() {
 /// export, then tail-calls `erlang:apply/3`. The caller snapshot deliberately
 /// predates target activation, so the final dynamic dispatch must resolve the
 /// CodeServer's newly current owner rather than loop or consult the snapshot.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
 fn stock_error_handler_retry_applies_the_newly_current_target() {
     let otp = match dreamvm_test_toolchain::OtpInstallation::discover() {

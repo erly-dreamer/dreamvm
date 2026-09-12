@@ -896,6 +896,19 @@ impl<'build> NativeBuild<'_, 'build> {
         self.inner.pid(value).map(|inner| NativeBuilt { inner })
     }
 
+    /// Stage one canonical port identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when identity storage or recipe allocation
+    /// cannot be prepared for the destination transaction.
+    pub fn port(
+        &mut self,
+        value: Port,
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        self.inner.port(value).map(|inner| NativeBuilt { inner })
+    }
+
     /// Stage canonical nil.
     ///
     /// # Errors

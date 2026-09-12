@@ -121,6 +121,16 @@ canonical PID through the ordinary destination-scoped build transaction. Cost,
 body, synchronous terminal, and panic contracts match the selected stateless
 table without merging the process capability pole into the stateless registry.
 
+Selected `erlang:whereis/1` observes the VM-local name registry through the
+heapless process capability and returns the exact registered PID or port
+identity, or `undefined` when the name is absent. A non-atom raises `badarg`.
+Selected `erlang:function_exported/3` combines the public builtin inventory
+with the current module export projection and never loads an absent module.
+Module and function must be atoms, while every small arity follows the pinned
+OTP C BIF's effective signed 32-bit integer narrowing and wrapping. A
+non-small arity raises `badarg`; an absent, private, deleted, or non-current
+export returns `false`.
+
 Selected `erlang:list_to_tuple/1` walks the lexical resident list once. It
 retains each element as a transaction-local pin in list order, then installs
 one destination tuple build under the existing stateless root inventory.

@@ -207,6 +207,18 @@ require_and_run_exact_test \
     cargo test -p dreamvm-sched --no-default-features \
     --features term-heap-kernel-migration \
     --test selected_self_gc_oracle
+require_and_run_exact_test \
+    selected_name_export_oracle \
+    selected_whereis_and_function_exported_match_current_otp_authority \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_name_export_oracle
+require_and_run_exact_test \
+    selected_stock_error_handler_retry \
+    stock_error_handler_retry_applies_the_newly_current_target \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test autoload_code_path
 cargo test -p dreamvm-gc --no-default-features \
     --features term-heap-kernel-migration --lib execution_word_proof
 cargo test -p dreamvm-gc --no-default-features \

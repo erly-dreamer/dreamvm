@@ -430,6 +430,13 @@ trait SelectedProcessBifResidents {
     fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain;
     fn is_local_node(&self, node: &erly_symbols::Atom) -> bool;
     fn group_leader(&self, pid: &Pid) -> Option<Pid>;
+    fn whereis_name(&self, name: &erly_symbols::Atom) -> Option<crate::RegName>;
+    fn current_module_exports(
+        &self,
+        module: &erly_symbols::Atom,
+        function: &erly_symbols::Atom,
+        arity: u32,
+    ) -> bool;
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -452,6 +459,20 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
 
     fn group_leader(&self, pid: &Pid) -> Option<Pid> {
         ResidentOps::group_leader(self, pid)
+    }
+
+    fn whereis_name(&self, name: &erly_symbols::Atom) -> Option<crate::RegName> {
+        ResidentOps::whereis_name(self, &dreamvm_term::AtomIndex::pack(name.clone(), 0, 0))
+    }
+
+    fn current_module_exports(
+        &self,
+        module: &erly_symbols::Atom,
+        function: &erly_symbols::Atom,
+        arity: u32,
+    ) -> bool {
+        ResidentOps::export_lookup(self)
+            .is_some_and(|lookup| lookup.is_exported(module, function, arity))
     }
 }
 
@@ -510,6 +531,31 @@ impl<'resident> ProcessBifContext<'resident> {
     #[must_use]
     pub fn current_pid(&self) -> Option<&Pid> {
         self.residents.current_pid()
+    }
+
+    /// Resolve one canonical atom through the VM-local name registry.
+    ///
+    /// The result owns only the canonical PID or port identity. The selected
+    /// callback receives no registry, resident, or process-storage authority.
+    #[must_use]
+    pub fn whereis_name(&self, name: &erly_symbols::Atom) -> Option<crate::RegName> {
+        self.residents.whereis_name(name)
+    }
+
+    /// Whether the active module generation exports one exact MFA.
+    ///
+    /// This is a synchronous observation of the installed export projection.
+    /// It does not load a module and exposes neither a code owner nor the
+    /// underlying export table.
+    #[must_use]
+    pub fn current_module_exports(
+        &self,
+        module: &erly_symbols::Atom,
+        function: &erly_symbols::Atom,
+        arity: u32,
+    ) -> bool {
+        self.residents
+            .current_module_exports(module, function, arity)
     }
 
     /// Whether one PID belongs to this VM's canonical identity domain.

@@ -244,12 +244,15 @@ fn selected_provider_test_graph_does_not_enable_the_legacy_arena() {
 #[test]
 fn selected_lexical_replacement_manifest_is_exact() {
     let expected = BTreeSet::from([
+        "erlang:function_exported/3".to_owned(),
         "erlang:is_process_alive/1".to_owned(),
         "erlang:node/0".to_owned(),
         "erlang:process_info/1".to_owned(),
         "erlang:process_info/2".to_owned(),
         "erlang:self/0".to_owned(),
+        "erlang:whereis/1".to_owned(),
         "erts_internal:dist_spawn_request/4".to_owned(),
+        "erts_internal:garbage_collect/1".to_owned(),
         "erts_internal:request_system_task/3".to_owned(),
         "erts_internal:request_system_task/4".to_owned(),
     ]);

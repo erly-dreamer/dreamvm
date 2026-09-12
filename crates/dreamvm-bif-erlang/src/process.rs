@@ -60,9 +60,9 @@ use dreamvm_error::{
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{
     ExitReason, MonitorNodesOpts, MonitorRef, NameRegError, OutgoingMonitorTarget, ProcessBifFn,
-    ProcessBifRegistration, ProcessStatus, RegName, ResidentOps, SpawnIntent, SpawnLimitError,
+    ProcessBifRegistration, ProcessStatus, ResidentOps, SpawnIntent, SpawnLimitError,
 };
-use dreamvm_process::{NodeTypeOpt, ProcessPriority, SpawnOpts};
+use dreamvm_process::{NodeTypeOpt, ProcessPriority, RegName, SpawnOpts};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::{
     ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedDistSpawnTicketProducer,
@@ -6450,7 +6450,10 @@ fn terms_to_list(mut v: Vec<Term>) -> Term {
 ///      `erlang:function_exported(logger_std_h, log, 2)` after the module
 ///      loads via `code:ensure_loaded`).
 ///
-/// Raises `badarg` if M or F is not an atom, or A is not a non-negative integer.
+/// Raises `badarg` if M or F is not an atom, or A is not a small integer.
+/// OTP stores every small in the pinned platform's 32-bit C `int` arity
+/// coordinate before lookup, so DREAM preserves the same effective wrapping
+/// conversion.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "erlang",
@@ -6476,7 +6479,7 @@ fn bif_function_exported(
         _ => return Err(Exception::badarg_no_interner()),
     };
     let arity: u32 = match arity_term.view() {
-        ReprView::Int(n) if n >= 0 => n as u32,
+        ReprView::Int(n) => n as u32,
         _ => return Err(Exception::badarg_no_interner()),
     };
 
@@ -6507,8 +6510,95 @@ fn bif_function_exported(
     Ok(cached_atom!("false"))
 }
 
+/// Selected lexical `erlang:function_exported/3` implementation.
+///
+/// OTP observes the active code index and the public builtin set without
+/// loading an absent module. Every small arity is narrowed through the same
+/// 32-bit coordinate as OTP's C BIF, including its wrapping behavior.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erlang",
+    name = "function_exported",
+    arity = 3,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_function_exported_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let module = match selected_process_observation_atom(args, 0) {
+        Ok(value) => value,
+        Err(exception) => return selected_process_observation_raise(call, exception),
+    };
+    let function = match selected_process_observation_atom(args, 1) {
+        Ok(value) => value,
+        Err(exception) => return selected_process_observation_raise(call, exception),
+    };
+    let arity = match args.with_term_ref(2, |arity| arity.as_small()) {
+        Ok(Some(value)) => value as u32,
+        Ok(None) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+        Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        )) => {
+            return selected_process_observation_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+    };
+    let exported = is_builtin_atoms(&module, &function, arity)
+        || process.current_module_exports(&module, &function, arity);
+    match call.return_bool(args, exported) {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_process_observation_install_failure(call, failure),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_process_observation_atom(
+    args: BifArgs<'_>,
+    index: usize,
+) -> Result<Atom, ExceptionSpec> {
+    match args.with_term_ref(index, |value| value.as_atom()) {
+        Ok(Ok(Some(value))) => Ok(value),
+        Ok(Ok(None)) => Err(ExceptionSpec::Badarg),
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
+        | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        )) => Err(ExceptionSpec::SystemLimit),
+        Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_process_observation_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: dreamvm_bif_traits::NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let exception = match failure {
+        dreamvm_bif_traits::NativeCallInstallRejection::Allocation
+        | dreamvm_bif_traits::NativeCallInstallRejection::Build(
+            dreamvm_term::RegionSetTermBuildRejection::Allocation,
+        ) => ExceptionSpec::SystemLimit,
+        _ => ExceptionSpec::RustPanic,
+    };
+    selected_process_observation_raise(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_process_observation_raise<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected process observation leaves the exception terminal available")
+}
+
 /// Returns `true` if `(module_atom, function_atom, arity)` matches a public
-/// entry in `BIF_REGISTRY` or any entry in `PROCESS_BIF_REGISTRY`.
+/// entry in `BIF_REGISTRY` or any entry in the active profile's process-BIF
+/// registry (`PROCESS_BIF_REGISTRY` by default and
+/// `SELECTED_PROCESS_BIF_REGISTRY` under the selected term heap kernel).
 ///
 /// Compares the canonical atom strings directly with the registry entry
 /// strings. Used by both `erlang:function_exported/3` and
@@ -7495,6 +7585,39 @@ fn bif_whereis(
         Some(RegName::Pid(pid)) => Ok(Term::pid(pid)),
         Some(RegName::Port(port)) => Ok(Term::port(port)),
         None => Ok(cached_atom!("undefined")),
+    }
+}
+
+/// Selected lexical `erlang:whereis/1` implementation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erlang",
+    name = "whereis",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_whereis_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let name = match selected_process_observation_atom(args, 0) {
+        Ok(value) => value,
+        Err(exception) => return selected_process_observation_raise(call, exception),
+    };
+    let outcome = match process.whereis_name(&name) {
+        Some(RegName::Pid(pid)) => call.return_pid(args, pid),
+        Some(RegName::Port(port)) => call.return_built(args, &[], move |builder| {
+            let value = builder.port(port)?;
+            builder.select(value)
+        }),
+        None => call.return_atom(args, Atom::known("undefined")),
+    };
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_process_observation_install_failure(call, failure),
     }
 }
 
@@ -17364,6 +17487,33 @@ mod tests {
             is_atom_named(&result, "false"),
             "unknown MFA must return false (no code server at v0.3)"
         );
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn function_exported_wraps_every_small_through_otp_c_int_arity() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = make_table_with_atoms(Arc::clone(&at));
+        let caller = make_pid();
+        for (arity, expected) in [
+            (-1_i64, "false"),
+            (-4_294_967_296_i64, "true"),
+            (4_294_967_296_i64, "true"),
+            (4_294_967_297_i64, "false"),
+        ] {
+            let result = bif_function_exported_inner(
+                &caller,
+                atom_term(&at, "erlang"),
+                atom_term(&at, "self"),
+                Term::from(arity),
+                &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
+            )
+            .expect("every small arity is valid input");
+            assert!(
+                is_atom_named(&result, expected),
+                "function_exported(erlang, self, {arity}) must be {expected}"
+            );
+        }
     }
 
     #[test]

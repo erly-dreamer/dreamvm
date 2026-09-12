@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-09-12T05:02:52Z"
-git_commit       = "09f81acb17c96a8bdfe1dbf6f3b9030955c1d99e"
+generated_at     = "2026-09-12T05:39:36Z"
+git_commit       = "c7d15cca4782a7312912ea6ee97dc325a5dd8179"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -327,6 +327,7 @@ select_arity_test = "1371237069ede47193586363787e23fa190fffaa8fe6035146b2e16e664
 selected_call_trace = "1cb1723a8bb7508af36e0beac3d0763d3bc97352cdac53287d04f6dd3b62d4d0"
 selected_call_trace_peer = "5f2b6bf03cb166b7d2d32a74c7d2a38dfee64c30825eb775e95db9c8f1511442"
 selected_exception_trace = "46badf0124612f73ba511af9739abd5706c65564d5644c1c117aabbbef2eed0b"
+selected_name_export_observation = "4ca26f3b78ed61225430052ad59f54261917158d4dda1764dd3b8cf09faa9e0a"
 selected_process_dictionary = "0792983bc45eacaadc8358b80ec4b164a3dc56b4500e00e089ca90006b06edcc"
 selected_self_gc_settlement = "70ff5115f4800bd5261fbbe5529ece71cf3d9bd40f48102c61b60772275d7539"
 self_node_routing = "97e1cc35ac5665636f907d65c966d6bd1599f8dd8b90329fe48c1f0f5c1b7646"

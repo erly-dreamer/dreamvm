@@ -189,7 +189,9 @@ other backends use the ordinary build fallback. `return_bool` delegates to
 `return_atom`, while `return_pid`, `return_small`, `return_nil`, and
 `return_binary` remain thin named delegates over `return_built`. They accept
 only canonical identities, scalars, or owned host bytes and introduce no new
-root vocabulary. Aggregate construction remains on `NativeBuild`.
+root vocabulary. `NativeBuild` can stage the same canonical PID and port
+identities inside a destination recipe when no named terminal is needed.
+Aggregate construction remains on `NativeBuild`.
 
 A body may capture a nested `TermRef` as one move-only, call-branded
 `NativePinned` input. `NativeBuild::pinned` links that value into a sealed
