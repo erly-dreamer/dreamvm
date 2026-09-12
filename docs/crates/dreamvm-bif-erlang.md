@@ -100,6 +100,19 @@ violations return `StatelessDispatchFault`; selected dirty rows are rejected
 at admission. Process, environment, apply-fun, and mailbox operations retain
 their separate poles.
 
+The seven process-dictionary MFAs retain public stateless registrations for
+lowering and builtin-query compatibility, but their bodies are deliberate
+misroute terminals. Default registers the legacy `Term` signatures and raises
+the catchable `dream_pdict_misroute` invariant if one is reached. Selected
+registers lexical `NativeCall`/`BifArgs` signatures and installs its
+`RustPanic` invariant terminal on a misroute. Selected `dreamvm-interp`
+classifies their exact inventory `BifRef` before ordinary stateless dispatch
+and settles fixed opcodes, external calls, and dynamic direct-MFA calls through
+the process-owned resident holder. Structured table extensions do not acquire
+that private classification. The same canonical row supplies the sole BIF
+reduction cost. OTP implements these process-owned operations in
+`erts/emulator/beam/erl_process_dict.c`.
+
 The no-probe dynamic-tracing propagation pair is also lexical in the selected
 composition. `erlang:dt_spread_tag/1` accepts `true` or `false` and returns the
 canonical `true` token. `erlang:dt_restore_tag/1` accepts only that `true`

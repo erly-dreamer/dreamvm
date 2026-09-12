@@ -1092,6 +1092,16 @@ consumes the holder at the same instruction position. Abort and resident
 transaction failure retire it, and both hibernate lifecycles reject an
 in-flight holder.
 
+Selected process-dictionary calls are a process-owned target within this same
+holder. The interpreter recognizes the exact registered `BifRef` before
+ordinary stateless dispatch for `Bif0`, `Bif1`, and `Bif2`, and external or
+dynamic direct-MFA calls retain the same row with their exact call shape.
+Matching uses resident exact equality. The scheduler builds the old-value or
+enumeration result before any mutation, charges the retained row once, and
+then commits the allocation-free dictionary update and generic terminal.
+Only a genuinely absent `put/2` key reserves growth. Fresh holder requests
+restore the lexical opcode charge so same-IP replay bears it once.
+
 Nested values retained by a selected stateless body stay as private
 transaction-local pins in that holder. The resident backend reports private
 pin or build-plan storage exhaustion separately from protocol invariants, and
@@ -1100,7 +1110,7 @@ pins under the holder's existing complete-root inventory. Publication remains
 one destination transaction; no pin or execution word crosses back into the
 BIF crate.
 
-Selected process BIFs do not enter that holder or replay path. `Bif0`, direct
+Other selected process BIFs do not enter that holder or replay path. `Bif0`, direct
 and tail external calls, and a process sentinel reached through `nif_start`
 invoke the selected process table at the lexical instruction over the existing
 X prefix and the slot's one `ProcessTermContext`. Cost and body run once. The

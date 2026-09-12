@@ -3287,26 +3287,6 @@ pub enum InterpError {
     #[error("update_record settlement failed: {0}")]
     UpdateRecordMaterializationFailed(#[source] UpdateRecordMaterializationFailure),
 
-    /// One `erlang:{get,put,erase,get_keys}` call requires scheduler-owned
-    /// process-dictionary settlement.
-    ///
-    /// Its arguments remain in inventoried X registers and the dictionary
-    /// remains unchanged until the scheduler completes one running-root term
-    /// build and publishes the result into X0.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    #[error("process dictionary operation requires resident settlement")]
-    ProcessDictionarySettlementRequested {
-        /// Move-only rootless request consumed by the scheduler.
-        request: ProcessDictionarySettlementRequest,
-    },
-
-    /// The selected process-dictionary transaction could not settle atomically.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    #[error("process dictionary settlement failed: {0}")]
-    ProcessDictionarySettlementFailed(#[source] ProcessDictionarySettlementFailure),
-
     /// One selected `persistent_term` call requires scheduler-owned table and
     /// process-heap settlement.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -3902,13 +3882,6 @@ impl From<TupleElementProjectionFailure> for InterpError {
 impl From<UpdateRecordMaterializationFailure> for InterpError {
     fn from(failure: UpdateRecordMaterializationFailure) -> Self {
         Self::UpdateRecordMaterializationFailed(failure)
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-impl From<ProcessDictionarySettlementFailure> for InterpError {
-    fn from(failure: ProcessDictionarySettlementFailure) -> Self {
-        Self::ProcessDictionarySettlementFailed(failure)
     }
 }
 
@@ -4795,36 +4768,6 @@ pub enum UpdateRecordMaterializationFailure {
 }
 
 /// Failure to preserve one atomic selected process-dictionary operation.
-#[cfg(feature = "term-heap-kernel-migration")]
-#[doc(hidden)]
-#[derive(Debug, Error)]
-pub enum ProcessDictionarySettlementFailure {
-    /// The request no longer names the same call or execution owner.
-    #[error("stale process-dictionary request")]
-    StaleRequest,
-    /// X0 could not be reserved before any dictionary read or mutation.
-    #[error("process-dictionary destination reservation failed")]
-    DestinationReservation,
-    /// Exact match or build-coordinate storage could not be reserved.
-    #[error("process-dictionary preparation allocation failed")]
-    Allocation,
-    /// One dictionary or argument word does not belong to the process owner.
-    #[error("process-dictionary source is unavailable")]
-    Source,
-    /// One resident equality projection failed before mutation.
-    #[error("process-dictionary equality projection failed")]
-    Projection,
-    /// The semantic result build could not be prepared.
-    #[error("process-dictionary result build plan failed")]
-    BuildPlan,
-    /// The complete running root inventory could not be admitted.
-    #[error("process-dictionary root inventory admission failed")]
-    RootInventory,
-    /// The result build could not commit under the process heap owner.
-    #[error("process-dictionary result heap transaction failed")]
-    HeapInstall,
-}
-
 /// One selected `persistent_term` operation owned by the per-VM table.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -6788,6 +6731,13 @@ pub enum ResidentStatelessBifSite {
 pub enum ResidentBifTarget {
     /// Stateless lexical inventory row.
     Stateless(BifRef),
+    /// Process-owned dictionary semantics selected by one registered BIF row.
+    ProcessDictionary {
+        /// Exact table row retained for reduction accounting.
+        bif: BifRef,
+        /// Exact dictionary operation named by that row.
+        operation: ProcessDictionaryOperation,
+    },
     /// DREAM's resident `init:get_argument/1` compatibility intercept.
     InitGetArgument,
     /// DREAM's resident `erlang:system_info(sequential_tracer)` result.
@@ -6838,6 +6788,12 @@ pub enum ResidentStatelessBifFailure {
     /// Activated literals could not be installed into the ordered cohort.
     #[error("stateless BIF literal installation failed")]
     LiteralInstall,
+    /// A process-dictionary registration reached an invalid opcode route.
+    #[error("process-dictionary BIF has an invalid resident dispatch route")]
+    InvalidProcessDictionaryRoute,
+    /// Process-dictionary result planning or build storage could not be reserved.
+    #[error("process-dictionary result build allocation failed")]
+    ProcessDictionaryBuildAllocation,
     /// Cost evaluation or native body dispatch violated its contract.
     #[error("stateless BIF callback dispatch failed")]
     Dispatch,
@@ -8889,6 +8845,17 @@ pub enum ProcessDictionaryOperation {
     GetKeysForValue,
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ProcessDictionaryOperation {
+    const fn arity(self) -> usize {
+        match self {
+            Self::GetAll | Self::EraseAll | Self::GetKeys => 0,
+            Self::Get | Self::Erase | Self::GetKeysForValue => 1,
+            Self::Put => 2,
+        }
+    }
+}
+
 /// One dictionary coordinate selected as a semantic result-build root.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -8912,7 +8879,7 @@ impl ProcessDictionaryResultShape {
     fn prepare_plan(
         self,
         local_root_count: usize,
-    ) -> Result<PreparedTermBuildPlan, ProcessDictionarySettlementFailure> {
+    ) -> Result<PreparedTermBuildPlan, ResidentStatelessBifFailure> {
         PreparedTermBuildPlan::build(local_root_count, move |builder, roots| {
             let result = match self {
                 Self::Undefined => builder.atom(Atom::known("undefined"))?,
@@ -8954,46 +8921,27 @@ impl ProcessDictionaryResultShape {
             };
             builder.select_result(result)
         })
-        .map_err(|_| ProcessDictionarySettlementFailure::BuildPlan)
+        .map_err(|rejection| match rejection {
+            RegionSetTermBuildRejection::Allocation => {
+                ResidentStatelessBifFailure::ProcessDictionaryBuildAllocation
+            }
+            _ => ResidentStatelessBifFailure::TerminalInstall,
+        })
     }
 }
 
-/// Rootless request for one selected process-dictionary call.
+/// Prepared semantic result for one process-dictionary holder.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-#[must_use = "a process-dictionary request must settle or terminate the resident"]
-pub struct ProcessDictionarySettlementRequest {
-    resume_ip: usize,
-    owner: ExecutionModuleDispatchBorrow,
-    operation: ProcessDictionaryOperation,
-    destination: ResidentOperandDestination,
-    _thread_bound: core::marker::PhantomData<std::cell::Cell<()>>,
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-impl core::fmt::Debug for ProcessDictionarySettlementRequest {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter
-            .debug_struct("ProcessDictionarySettlementRequest")
-            .field("resume_ip", &self.resume_ip)
-            .field("operation", &self.operation)
-            .field("module", &self.owner.module().module_name())
-            .finish_non_exhaustive()
-    }
-}
-
-/// Fully prepared semantic result and allocation-free dictionary commit.
-#[cfg(feature = "term-heap-kernel-migration")]
-#[doc(hidden)]
-#[must_use = "a prepared process-dictionary transaction must publish exactly once"]
-pub struct PreparedProcessDictionarySettlement {
-    target: PreparedProcessDictionaryTarget,
+#[must_use = "a prepared process-dictionary result must publish exactly once"]
+pub struct PreparedResidentProcessDictionary {
+    target: PreparedResidentProcessDictionaryTarget,
     plan: PreparedTermBuildPlan,
     roots: Box<[ProcessDictionaryBuildRoot]>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl PreparedProcessDictionarySettlement {
+impl PreparedResidentProcessDictionary {
     /// Exact dictionary roots used by the semantic result build.
     #[must_use]
     pub fn roots(&self) -> &[ProcessDictionaryBuildRoot] {
@@ -9005,7 +8953,7 @@ impl PreparedProcessDictionarySettlement {
     pub fn into_parts(
         self,
     ) -> (
-        PreparedProcessDictionaryTarget,
+        PreparedResidentProcessDictionaryTarget,
         PreparedTermBuildPlan,
         Box<[ProcessDictionaryBuildRoot]>,
     ) {
@@ -9013,22 +8961,16 @@ impl PreparedProcessDictionarySettlement {
     }
 }
 
-/// Allocation-free publication credit for one process-dictionary operation.
+/// Allocation-free commit credit for one process-dictionary holder.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-#[must_use = "a prepared process-dictionary target must publish exactly once"]
-pub struct PreparedProcessDictionaryTarget {
+#[must_use = "a prepared process-dictionary target must commit exactly once"]
+pub struct PreparedResidentProcessDictionaryTarget {
+    generation: core::num::NonZeroU64,
+    bif: BifRef,
     operation: ProcessDictionaryOperation,
     matched: Option<usize>,
-    destination: ResidentOperandDestination,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-struct ResidentProcessDictionaryReady {
-    resume_ip: usize,
-    owner: ExecutionModuleDispatchBorrow,
-    operation: ProcessDictionaryOperation,
 }
 
 /// Allocation-free postcommit coordinate for the reserved operand holder.
@@ -12965,15 +12907,12 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// small (< 20 entries in gen_server internals), so the linear scan is
     /// faster than hash overhead.
     ///
-    /// OTP: `erts/emulator/beam/bif.c` -- `put_2`, `get_1`, `erase_1`,
-    /// `get_keys_0`, `get_keys_1`.
+    /// OTP: `erts/emulator/beam/erl_process_dict.c` (`put_2`, `get_1`,
+    /// `erase_1`, `get_keys_0`, and `get_keys_1`).
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub pdict: Vec<(ProcessWord, ProcessWord)>,
     #[cfg(feature = "term-heap-kernel-migration")]
     pdict: Vec<(ProcessWord, ProcessWord)>,
-    /// One scheduler-built pdict result awaiting same-IP call completion.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    resident_process_dictionary_ready: Option<ResidentProcessDictionaryReady>,
     /// One table-owned selected persistent-term transaction at the current call.
     #[cfg(feature = "term-heap-kernel-migration")]
     resident_persistent_term: Option<ResidentPersistentTermHolder>,
@@ -14273,18 +14212,6 @@ fn contain_inline_apply_control<P: SchedulingPolicy>(
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         InterpError::UpdateRecordMaterializationFailed(_) => suspended(),
-        #[cfg(feature = "term-heap-kernel-migration")]
-        InterpError::ProcessDictionarySettlementRequested { request } => {
-            if process
-                .abort_process_dictionary_settlement(request)
-                .is_err()
-            {
-                panic!("inline process-dictionary request rejected its exact abort")
-            }
-            suspended()
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
-        InterpError::ProcessDictionarySettlementFailed(_) => suspended(),
         #[cfg(feature = "term-heap-kernel-migration")]
         InterpError::SelectValMaterializationRequested { request } => {
             if process.abort_resident_select_val(request).is_err() {
@@ -21740,7 +21667,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             code_load_epoch: _code_load_epoch,
             pdict: _pdict,
             #[cfg(feature = "term-heap-kernel-migration")]
-                resident_process_dictionary_ready: _resident_process_dictionary_ready,
             #[cfg(feature = "term-heap-kernel-migration")]
                 resident_persistent_term: _resident_persistent_term,
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -22102,7 +22028,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             pending_module_activation_retry: None,
             pdict: Vec::new(),
             #[cfg(feature = "term-heap-kernel-migration")]
-            resident_process_dictionary_ready: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             resident_persistent_term: None,
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -22613,84 +22538,102 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
-    fn request_process_dictionary_settlement(
-        &mut self,
-        owner: ExecutionModuleDispatchBorrow,
-        operation: ProcessDictionaryOperation,
-    ) -> InterpError {
-        let destination = match self.reserve_operand_destination(Register::X(0)) {
-            Ok(destination) => destination,
-            Err(_) => return ProcessDictionarySettlementFailure::DestinationReservation.into(),
-        };
-        if operation == ProcessDictionaryOperation::Put && self.pdict.try_reserve(1).is_err() {
-            return ProcessDictionarySettlementFailure::Allocation.into();
-        }
-        InterpError::ProcessDictionarySettlementRequested {
-            request: ProcessDictionarySettlementRequest {
-                resume_ip: self.ip,
-                owner,
-                operation,
-                destination,
-                _thread_bound: core::marker::PhantomData,
-            },
-        }
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn process_dictionary_exact_equal(
         terms: &dreamvm_process::ProcessTermContext<'_>,
         left: ProcessWord,
         right: ProcessWord,
-    ) -> Result<bool, ProcessDictionarySettlementFailure> {
+    ) -> Result<bool, ResidentStatelessBifFailure> {
         let mut result = None;
         terms
             .with_term_ref_pair(left, right, &mut |left, right| {
                 result = Some(left.exact_equal(&right));
             })
-            .map_err(|_| ProcessDictionarySettlementFailure::Source)?;
+            .map_err(|_| ResidentStatelessBifFailure::ForeignOperand)?;
         result
-            .ok_or(ProcessDictionarySettlementFailure::Source)?
-            .map_err(|_| ProcessDictionarySettlementFailure::Projection)
+            .ok_or(ResidentStatelessBifFailure::ForeignOperand)?
+            .map_err(|_| ResidentStatelessBifFailure::ForeignOperand)
     }
 
-    /// Prepare one process-dictionary result without mutation or word escape.
+    /// Charge the exact registered row retained by one dictionary holder.
+    ///
+    /// The scheduler calls this after every retryable result-build step and
+    /// immediately before the allocation-free dictionary commit, so neither
+    /// capacity refusal nor root admission can charge the body twice.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn prepare_process_dictionary_settlement(
-        &self,
-        terms: &dreamvm_process::ProcessTermContext<'_>,
-        request: &ProcessDictionarySettlementRequest,
-    ) -> Result<PreparedProcessDictionarySettlement, ProcessDictionarySettlementFailure> {
-        let same_owner = self
-            .dispatch_module
-            .as_ref()
-            .is_some_and(|owner| request.owner.same_owner(owner));
-        if self.ip != request.resume_ip
-            || !same_owner
-            || !self.prepared_operand_destination_matches(Register::X(0), request.destination)
-        {
-            return Err(ProcessDictionarySettlementFailure::StaleRequest);
-        }
+    pub fn charge_resident_process_dictionary_bif(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        table: &dreamvm_bif_erlang::BifTable,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let raw_cost = {
+            let holder = self
+                .resident_stateless_bif
+                .as_ref()
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            let ResidentBifTarget::ProcessDictionary { bif, .. } = holder.target else {
+                return Err(ResidentStatelessBifFailure::StaleRequest);
+            };
+            if holder.generation != target.generation || holder.terminal.is_some() {
+                return Err(ResidentStatelessBifFailure::StaleRequest);
+            }
+            let term_backend = ResidentStatelessBifTermBackend {
+                arguments: &holder.arguments,
+                scope: std::cell::RefCell::new(scope),
+            };
+            let brand = NativeCallBrand::new();
+            let args = BifArgs::from_scope(TermScope::from_backend(&brand, &term_backend));
+            table
+                .reduction_cost(bif, args)
+                .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
+        };
+        self.charge_resident_stateless_bif_cost(raw_cost);
+        Ok(())
+    }
 
-        let x0 = self
-            .x_regs
-            .first()
-            .copied()
-            .ok_or(ProcessDictionarySettlementFailure::StaleRequest)?;
+    /// Prepare one process-dictionary result from the exact resident holder.
+    ///
+    /// Exact matching precedes the only capacity reservation. Replacing an
+    /// existing `put/2` key therefore cannot fail because unused dictionary
+    /// capacity was unavailable. No semantic mutation occurs here.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_resident_process_dictionary(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+    ) -> Result<PreparedResidentProcessDictionary, ResidentStatelessBifFailure> {
+        let (bif, operation, argument0) = {
+            let holder = self
+                .resident_stateless_bif
+                .as_ref()
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            let ResidentBifTarget::ProcessDictionary { bif, operation } = holder.target else {
+                return Err(ResidentStatelessBifFailure::StaleRequest);
+            };
+            if holder.generation != target.generation
+                || holder.terminal.is_some()
+                || holder.arguments.len() != operation.arity()
+            {
+                return Err(ResidentStatelessBifFailure::StaleRequest);
+            }
+            (bif, operation, holder.arguments.first().copied())
+        };
         let mut matched = None;
         let mut roots = Vec::new();
-        let shape = match request.operation {
+        let shape = match operation {
             ProcessDictionaryOperation::GetAll | ProcessDictionaryOperation::EraseAll => {
                 let root_count = self
                     .pdict
                     .len()
                     .checked_mul(2)
-                    .ok_or(ProcessDictionarySettlementFailure::Allocation)?;
+                    .ok_or(ResidentStatelessBifFailure::HolderAllocation)?;
                 roots
                     .try_reserve_exact(root_count)
-                    .map_err(|_| ProcessDictionarySettlementFailure::Allocation)?;
+                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
                 if roots.capacity() != root_count {
-                    return Err(ProcessDictionarySettlementFailure::Allocation);
+                    return Err(ResidentStatelessBifFailure::HolderAllocation);
                 }
                 for index in 0..self.pdict.len() {
                     roots.push(ProcessDictionaryBuildRoot::Key(index));
@@ -22701,8 +22644,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ProcessDictionaryOperation::Get
             | ProcessDictionaryOperation::Put
             | ProcessDictionaryOperation::Erase => {
+                let sought = argument0.ok_or(ResidentStatelessBifFailure::StaleRequest)?;
                 for (index, (key, _)) in self.pdict.iter().enumerate() {
-                    if Self::process_dictionary_exact_equal(terms, *key, x0)? {
+                    if Self::process_dictionary_exact_equal(terms, *key, sought)? {
                         matched = Some(index);
                         break;
                     }
@@ -22711,35 +22655,43 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     Some(index) => {
                         roots
                             .try_reserve_exact(1)
-                            .map_err(|_| ProcessDictionarySettlementFailure::Allocation)?;
+                            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
                         if roots.capacity() != 1 {
-                            return Err(ProcessDictionarySettlementFailure::Allocation);
+                            return Err(ResidentStatelessBifFailure::HolderAllocation);
                         }
                         roots.push(ProcessDictionaryBuildRoot::Value(index));
                         ProcessDictionaryResultShape::Existing
                     }
-                    None => ProcessDictionaryResultShape::Undefined,
+                    None => {
+                        if operation == ProcessDictionaryOperation::Put {
+                            self.pdict
+                                .try_reserve(1)
+                                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                        }
+                        ProcessDictionaryResultShape::Undefined
+                    }
                 }
             }
             ProcessDictionaryOperation::GetKeys => {
                 roots
                     .try_reserve_exact(self.pdict.len())
-                    .map_err(|_| ProcessDictionarySettlementFailure::Allocation)?;
+                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
                 if roots.capacity() != self.pdict.len() {
-                    return Err(ProcessDictionarySettlementFailure::Allocation);
+                    return Err(ResidentStatelessBifFailure::HolderAllocation);
                 }
                 roots.extend((0..self.pdict.len()).map(ProcessDictionaryBuildRoot::Key));
                 ProcessDictionaryResultShape::Keys(self.pdict.len())
             }
             ProcessDictionaryOperation::GetKeysForValue => {
+                let sought = argument0.ok_or(ResidentStatelessBifFailure::StaleRequest)?;
                 roots
                     .try_reserve_exact(self.pdict.len())
-                    .map_err(|_| ProcessDictionarySettlementFailure::Allocation)?;
+                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
                 if roots.capacity() != self.pdict.len() {
-                    return Err(ProcessDictionarySettlementFailure::Allocation);
+                    return Err(ResidentStatelessBifFailure::HolderAllocation);
                 }
                 for (index, (_, value)) in self.pdict.iter().enumerate() {
-                    if Self::process_dictionary_exact_equal(terms, *value, x0)? {
+                    if Self::process_dictionary_exact_equal(terms, *value, sought)? {
                         roots.push(ProcessDictionaryBuildRoot::Key(index));
                     }
                 }
@@ -22747,11 +22699,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
         };
         let plan = shape.prepare_plan(roots.len())?;
-        Ok(PreparedProcessDictionarySettlement {
-            target: PreparedProcessDictionaryTarget {
-                operation: request.operation,
+        Ok(PreparedResidentProcessDictionary {
+            target: PreparedResidentProcessDictionaryTarget {
+                generation: target.generation,
+                bif,
+                operation,
                 matched,
-                destination: request.destination,
                 _thread_bound: core::marker::PhantomData,
             },
             plan,
@@ -22759,84 +22712,75 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         })
     }
 
-    /// Retire one exact unpublished process-dictionary request.
+    /// Commit one prepared dictionary mutation and arm the generic terminal.
+    ///
+    /// The scheduler calls this only after building the result under the
+    /// complete running inventory and charging the retained BIF row. All
+    /// validation is complete before the first dictionary write.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn abort_process_dictionary_settlement(
-        &self,
-        request: ProcessDictionarySettlementRequest,
-    ) -> Result<(), ProcessDictionarySettlementFailure> {
-        let same_owner = self
-            .dispatch_module
-            .as_ref()
-            .is_some_and(|owner| request.owner.same_owner(owner));
-        if self.ip != request.resume_ip
-            || !same_owner
-            || !self.prepared_operand_destination_matches(Register::X(0), request.destination)
-        {
-            return Err(ProcessDictionarySettlementFailure::StaleRequest);
-        }
-        Ok(())
-    }
-
-    /// Commit dictionary mutation and publish one already built result.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    pub fn finish_process_dictionary_settlement(
+    pub fn finish_resident_process_dictionary(
         &mut self,
-        request: ProcessDictionarySettlementRequest,
-        target: PreparedProcessDictionaryTarget,
-        result: ProcessWord,
-    ) {
-        assert_eq!(request.operation, target.operation);
-        match target.operation {
+        target: PreparedResidentStatelessBifTarget,
+        prepared: PreparedResidentProcessDictionaryTarget,
+        result: dreamvm_gc::ProcessBuiltTerm,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let Self {
+            pdict,
+            resident_stateless_bif,
+            ..
+        } = self;
+        let holder = resident_stateless_bif
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.generation != target.generation
+            || prepared.generation != target.generation
+            || holder.target
+                != (ResidentBifTarget::ProcessDictionary {
+                    bif: prepared.bif,
+                    operation: prepared.operation,
+                })
+            || holder.terminal.is_some()
+            || prepared.matched.is_some_and(|index| index >= pdict.len())
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let key = holder.arguments.first().copied();
+        let value = holder.arguments.get(1).copied();
+        if prepared.operation == ProcessDictionaryOperation::Put
+            && (key.is_none() || value.is_none())
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        if prepared.operation == ProcessDictionaryOperation::Put
+            && prepared.matched.is_none()
+            && pdict.len() >= pdict.capacity()
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        match prepared.operation {
             ProcessDictionaryOperation::Put => {
-                let value = self.x_regs[1];
-                match target.matched {
-                    Some(index) => self.pdict[index].1 = value,
-                    None => {
-                        let key = self.x_regs[0];
-                        assert!(self.pdict.len() < self.pdict.capacity());
-                        self.pdict.push((key, value));
-                    }
+                let key = key.expect("validated put key");
+                let value = value.expect("validated put value");
+                match prepared.matched {
+                    Some(index) => pdict[index].1 = value,
+                    None => pdict.push((key, value)),
                 }
             }
             ProcessDictionaryOperation::Erase => {
-                if let Some(index) = target.matched {
-                    self.pdict.remove(index);
+                if let Some(index) = prepared.matched {
+                    pdict.remove(index);
                 }
             }
-            ProcessDictionaryOperation::EraseAll => self.pdict.clear(),
+            ProcessDictionaryOperation::EraseAll => pdict.clear(),
             ProcessDictionaryOperation::GetAll
             | ProcessDictionaryOperation::Get
             | ProcessDictionaryOperation::GetKeys
             | ProcessDictionaryOperation::GetKeysForValue => {}
         }
-        *self.prepared_operand_destination_slot(target.destination) = result;
-        self.resident_process_dictionary_ready = Some(ResidentProcessDictionaryReady {
-            resume_ip: request.resume_ip,
-            owner: request.owner,
-            operation: request.operation,
-        });
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn consume_process_dictionary_ready(
-        &mut self,
-        owner: &ExecutionModuleDispatchBorrow,
-        operation: ProcessDictionaryOperation,
-    ) -> Result<bool, ProcessDictionarySettlementFailure> {
-        let Some(ready) = self.resident_process_dictionary_ready.as_ref() else {
-            return Ok(false);
-        };
-        if ready.resume_ip != self.ip
-            || ready.operation != operation
-            || !ready.owner.same_dispatch_owner(owner)
-        {
-            return Err(ProcessDictionarySettlementFailure::StaleRequest);
-        }
-        self.resident_process_dictionary_ready = None;
-        Ok(true)
+        result.publish_into(&mut holder.result);
+        holder.terminal = Some(ResidentStatelessBifTerminal::Return);
+        Ok(())
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -27740,6 +27684,33 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_resident_process_dictionary_operands(
+        &mut self,
+        bif: BifRef,
+        operation: ProcessDictionaryOperation,
+        site: ResidentStatelessBifSite,
+        destination: Register,
+        fail: Label,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+        operands: &[Operand],
+    ) -> Result<(), InterpError> {
+        if operands.len() != operation.arity() {
+            return Err(ResidentStatelessBifFailure::InvalidProcessDictionaryRoute.into());
+        }
+        self.prepare_resident_stateless_operands(
+            ResidentBifTarget::ProcessDictionary { bif, operation },
+            site,
+            destination,
+            fail,
+            tail,
+            owner,
+            operands,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_resident_make_fun3(
         &mut self,
         destination: Register,
@@ -27868,9 +27839,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     #[cfg(feature = "term-heap-kernel-migration")]
     #[allow(clippy::too_many_arguments)]
-    fn prepare_resident_stateless_bif_x_prefix(
+    fn prepare_resident_bif_x_prefix(
         &mut self,
-        bif: BifRef,
+        target: ResidentBifTarget,
         site: ResidentStatelessBifSite,
         destination: Register,
         fail: Label,
@@ -27890,7 +27861,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         arguments.extend_from_slice(&self.x_regs[..argument_count]);
         self.reserve_resident_stateless_bif(
-            ResidentBifTarget::Stateless(bif),
+            target,
             site,
             destination,
             fail,
@@ -27900,6 +27871,56 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             Vec::new(),
             Vec::new(),
             None,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_resident_stateless_bif_x_prefix(
+        &mut self,
+        bif: BifRef,
+        site: ResidentStatelessBifSite,
+        destination: Register,
+        fail: Label,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+        argument_count: usize,
+    ) -> Result<(), InterpError> {
+        self.prepare_resident_bif_x_prefix(
+            ResidentBifTarget::Stateless(bif),
+            site,
+            destination,
+            fail,
+            tail,
+            owner,
+            argument_count,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_resident_process_dictionary_x_prefix(
+        &mut self,
+        bif: BifRef,
+        operation: ProcessDictionaryOperation,
+        site: ResidentStatelessBifSite,
+        destination: Register,
+        fail: Label,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+        argument_count: usize,
+    ) -> Result<(), InterpError> {
+        if argument_count != operation.arity() {
+            return Err(ResidentStatelessBifFailure::InvalidProcessDictionaryRoute.into());
+        }
+        self.prepare_resident_bif_x_prefix(
+            ResidentBifTarget::ProcessDictionary { bif, operation },
+            site,
+            destination,
+            fail,
+            tail,
+            owner,
+            argument_count,
         )
     }
 
@@ -36194,7 +36215,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     arguments.extend(0..root_count);
                     (arguments.into_boxed_slice(), plan)
                 }
-                ResidentBifTarget::Stateless(_) => {
+                ResidentBifTarget::Stateless(_) | ResidentBifTarget::ProcessDictionary { .. } => {
                     unreachable!("only resident compatibility targets enter this branch")
                 }
             };
@@ -47537,16 +47558,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return Err(e);
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
-                Err(DispatchStop::Error(
-                    e @ InterpError::ProcessDictionarySettlementRequested { .. },
-                )) => {
-                    // The call has reserved its result and semantic inputs but
-                    // has not read or mutated the dictionary. Same-IP replay
-                    // consumes the scheduler-published ready terminal and
-                    // bears the call's sole reduction and return effect.
+                Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
+                    request,
+                })) => {
+                    // The holder is prepublication: no callback, retained BIF
+                    // cost, destination, semantic effect, or IP advance has
+                    // committed. Restore the lexical opcode cost so same-IP
+                    // replay bears it exactly once after terminal settlement.
                     self.process.fcalls = fcalls_before_instruction;
                     self.save_dispatch_module();
-                    return Err(e);
+                    return Err(InterpError::StatelessBifDispatchRequested { request });
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
                 Err(DispatchStop::Error(
@@ -54578,8 +54599,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
-    fn selected_pdict_operation(func_name: &str, arity: u32) -> ProcessDictionaryOperation {
-        match (func_name, arity) {
+    fn selected_pdict_operation(func_name: &str, arity: u32) -> Option<ProcessDictionaryOperation> {
+        Some(match (func_name, arity) {
             ("get", 0) => ProcessDictionaryOperation::GetAll,
             ("get", 1) => ProcessDictionaryOperation::Get,
             ("put", 2) => ProcessDictionaryOperation::Put,
@@ -54587,8 +54608,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ("erase", 1) => ProcessDictionaryOperation::Erase,
             ("get_keys", 0) => ProcessDictionaryOperation::GetKeys,
             ("get_keys", 1) => ProcessDictionaryOperation::GetKeysForValue,
-            _ => unreachable!("selected pdict operation is guarded by is_pdict_intercept"),
+            _ => return None,
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_pdict_target(
+        &self,
+        bif: BifRef,
+    ) -> Result<Option<ProcessDictionaryOperation>, ResidentStatelessBifFailure> {
+        if !self.bif_table.is_pdict_bif(bif) {
+            return Ok(None);
         }
+        let entry = self
+            .bif_table
+            .entry_view(bif)
+            .ok_or(ResidentStatelessBifFailure::InvalidProcessDictionaryRoute)?;
+        if entry.module != "erlang" {
+            return Err(ResidentStatelessBifFailure::InvalidProcessDictionaryRoute);
+        }
+        Self::selected_pdict_operation(entry.function, entry.arity)
+            .map(Some)
+            .ok_or(ResidentStatelessBifFailure::InvalidProcessDictionaryRoute)
     }
 
     /// Dispatch one of the `erlang:{get,put,erase,get_keys}` pdict intercepts
@@ -54647,17 +54688,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         is_tail: bool,
     ) -> Result<DispatchStep, InterpError> {
-        let operation = Self::selected_pdict_operation(func_name, arity);
+        let bif = self
+            .bif_table
+            .lookup("erlang", func_name, arity)
+            .filter(|bif| self.bif_table.is_pdict_bif(*bif))
+            .ok_or(ResidentStatelessBifFailure::InvalidProcessDictionaryRoute)?;
+        let operation = Self::selected_pdict_operation(func_name, arity)
+            .ok_or(ResidentStatelessBifFailure::InvalidProcessDictionaryRoute)?;
         let owner = self.cur_module.owner().dispatch_borrow();
-        if self
-            .process
-            .consume_process_dictionary_ready(&owner, operation)?
-        {
-            return self.advance_after_intercept(is_tail);
-        }
-        Err(self
-            .process
-            .request_process_dictionary_settlement(owner, operation))
+        let site = if is_tail {
+            ResidentStatelessBifSite::CallExtOnly
+        } else {
+            ResidentStatelessBifSite::CallExt
+        };
+        self.process.prepare_resident_process_dictionary_x_prefix(
+            bif,
+            operation,
+            site,
+            Register::X(0),
+            Label::NO_FAIL,
+            is_tail,
+            owner,
+            arity as usize,
+        )?;
+        self.finish_resident_stateless_bif_replay()
     }
 
     /// Write one resident `value` to X[0] and finish a single-result intercept. Non-tail
@@ -69606,6 +69660,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         fail: Label,
         gc_aware: bool,
     ) -> Result<DispatchStep, InterpError> {
+        if let Some(operation) = self.selected_pdict_target(bif)? {
+            if gc_aware {
+                return Err(ResidentStatelessBifFailure::InvalidProcessDictionaryRoute.into());
+            }
+            self.process.prepare_resident_process_dictionary_operands(
+                bif,
+                operation,
+                ResidentStatelessBifSite::Bif,
+                destination,
+                fail,
+                false,
+                self.cur_module.owner().dispatch_borrow(),
+                operands,
+            )?;
+            return self.finish_resident_stateless_bif_replay();
+        }
         let site = if gc_aware {
             ResidentStatelessBifSite::GcBif
         } else {
@@ -87866,6 +87936,411 @@ mod tests {
 
     fn make_process() -> Process {
         Process::new(test_pid())
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    fn resident_pdict_request(error: InterpError) -> ResidentStatelessBifRequest {
+        let InterpError::StatelessBifDispatchRequested { request } = error else {
+            panic!("selected process-dictionary opcode must reserve the generic holder")
+        };
+        request
+    }
+
+    /// Every registered pdict row has one typed selected operation, including
+    /// the zero and two-argument rows that OTP may encode as fixed BIF opcodes.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[test]
+    fn selected_pdict_classifier_covers_all_registered_arities() {
+        let bifs = BifTable::new();
+        let module = minimal_module(vec![Instruction::Return]);
+        let mut process = make_process();
+        let dispatcher = test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, None);
+        for (function, arity, operation) in [
+            ("get", 0, ProcessDictionaryOperation::GetAll),
+            ("get", 1, ProcessDictionaryOperation::Get),
+            ("put", 2, ProcessDictionaryOperation::Put),
+            ("erase", 0, ProcessDictionaryOperation::EraseAll),
+            ("erase", 1, ProcessDictionaryOperation::Erase),
+            ("get_keys", 0, ProcessDictionaryOperation::GetKeys),
+            ("get_keys", 1, ProcessDictionaryOperation::GetKeysForValue),
+        ] {
+            let bif = bifs
+                .lookup("erlang", function, arity)
+                .unwrap_or_else(|| panic!("missing erlang:{function}/{arity} registration"));
+            assert!(bifs.is_pdict_bif(bif));
+            assert_eq!(
+                dispatcher
+                    .selected_pdict_target(bif)
+                    .expect("registered pdict row has one valid selected route"),
+                Some(operation)
+            );
+        }
+    }
+
+    /// Bif0/Bif1/Bif2 preserve their exact route, arbitrary destination, and
+    /// source aliases in the generic resident holder before publication.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[test]
+    fn selected_pdict_fixed_opcodes_preserve_aliases_and_literal_coordinates() {
+        let bifs = BifTable::new();
+        let proof = dreamvm_term::execution_word_proof();
+        let module = activated_portable_test_module(
+            [
+                erly_symbols::Atom::from_utf8(b"pdict_opcode_test").unwrap(),
+                erly_symbols::Atom::from_utf8(b"erlang").unwrap(),
+                erly_symbols::Atom::from_utf8(b"get").unwrap(),
+            ],
+            0,
+            &[],
+            |_| vec![Instruction::Return],
+            dreamvm_ir::LabelOffsets::new(),
+        );
+
+        let mut zero = make_process();
+        let zero_error = {
+            let mut dispatcher = test_dispatcher::<LatencyPolicy>(&mut zero, &module, &bifs, None);
+            dispatcher
+                .op_bif0(
+                    &dreamvm_ir::ExtFunc::new(
+                        module
+                            .module()
+                            .atom_image
+                            .locus_of(&erly_symbols::Atom::known("erlang"))
+                            .unwrap(),
+                        module
+                            .module()
+                            .atom_image
+                            .locus_of(&erly_symbols::Atom::known("get"))
+                            .unwrap(),
+                        0,
+                    ),
+                    &Register::X(7),
+                    &test_dispatch_borrow(&module),
+                )
+                .expect_err("Bif0 get/0 must request resident settlement")
+        };
+        let zero_request = resident_pdict_request(zero_error);
+        assert_eq!(
+            zero_request.target,
+            ResidentBifTarget::ProcessDictionary {
+                bif: bifs.lookup("erlang", "get", 0).unwrap(),
+                operation: ProcessDictionaryOperation::GetAll,
+            }
+        );
+        assert_eq!(zero_request.destination, Register::X(7));
+        assert!(
+            zero.resident_stateless_bif
+                .as_ref()
+                .unwrap()
+                .arguments
+                .is_empty()
+        );
+
+        let mut one = make_process();
+        let key = proof.small(17).unwrap();
+        one.x_regs[3] = key;
+        let one_error = {
+            let mut dispatcher = test_dispatcher::<LatencyPolicy>(&mut one, &module, &bifs, None);
+            dispatcher
+                .op_bif1(
+                    &Label::NO_FAIL,
+                    &bifs.lookup("erlang", "get", 1).unwrap(),
+                    &Operand::Register(Register::X(3)),
+                    &Register::X(3),
+                    module.as_ref(),
+                )
+                .expect_err("Bif1 get/1 must request resident settlement")
+        };
+        let one_request = resident_pdict_request(one_error);
+        assert_eq!(one_request.destination, Register::X(3));
+        assert_eq!(
+            one.resident_stateless_bif
+                .as_ref()
+                .unwrap()
+                .arguments
+                .as_ref(),
+            &[key]
+        );
+
+        let mut two = make_process();
+        let original_destination = proof.small(29).unwrap();
+        two.y_stack.push(original_destination);
+        two.y_top = 1;
+        two.stack_words = 2;
+        let two_error = {
+            let mut dispatcher = test_dispatcher::<LatencyPolicy>(&mut two, &module, &bifs, None);
+            dispatcher
+                .op_bif2(
+                    &Label::NO_FAIL,
+                    &bifs.lookup("erlang", "put", 2).unwrap(),
+                    &Operand::Literal(Box::new(ModuleValue::Small(23))),
+                    &Operand::Register(Register::Y(0)),
+                    &Register::Y(0),
+                    module.as_ref(),
+                )
+                .expect_err("Bif2 put/2 must request resident settlement")
+        };
+        let two_request = resident_pdict_request(two_error);
+        assert_eq!(two_request.destination, Register::Y(0));
+        assert_eq!(two_request.literal_slots.as_ref(), &[0]);
+        let holder = two.resident_stateless_bif.as_ref().unwrap();
+        assert_eq!(holder.arguments[0], two.nil_word);
+        assert_eq!(holder.arguments[1], original_destination);
+        assert_eq!(holder.activated.len(), 1);
+        assert_eq!(two.y_stack[0], original_destination);
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    fn arm_test_pdict_return(process: &mut Process, result: ProcessWord) {
+        let holder = process
+            .resident_stateless_bif
+            .as_mut()
+            .expect("the fresh pdict request retains its generic holder");
+        holder.result = result;
+        holder.terminal = Some(ResidentStatelessBifTerminal::Return);
+    }
+
+    /// External and dynamic pdict requests refund their first opcode charge;
+    /// the ready-holder replay and final return each charge exactly once.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[test]
+    fn selected_pdict_external_and_dynamic_replay_charge_each_opcode_once() {
+        let bifs = BifTable::new();
+        let (atom_image, [module_name, erlang, get]) = portable_test_atoms([
+            erly_symbols::Atom::known("pdict_reduction_test"),
+            erly_symbols::Atom::known("erlang"),
+            erly_symbols::Atom::known("get"),
+        ]);
+        let external = activate_test_module(
+            DreamModule::with_defaults(
+                atom_image.clone(),
+                module_name,
+                Vec::new(),
+                vec![
+                    Instruction::CallExt {
+                        arity: 1,
+                        dest: dreamvm_ir::ExtFunc::new(erlang, get, 1),
+                    },
+                    Instruction::Return,
+                ],
+                dreamvm_ir::LabelOffsets::new(),
+            ),
+            &Arc::new(make_atom_table()),
+        );
+        let key = dreamvm_term::execution_word_proof().small(41).unwrap();
+        let mut external_process = make_process();
+        external_process.x_regs[0] = key;
+        let external_budget = external_process.fcalls;
+        let external_error =
+            dispatch_loop::<LatencyPolicy>(&mut external_process, &external, &bifs, None, false)
+                .expect_err("fresh CallExt pdict route must request settlement");
+        let external_request = resident_pdict_request(external_error);
+        assert_eq!(external_request.site, ResidentStatelessBifSite::CallExt);
+        assert_eq!(external_process.fcalls, external_budget);
+        arm_test_pdict_return(&mut external_process, key);
+        assert_eq!(
+            dispatch_loop::<LatencyPolicy>(&mut external_process, &external, &bifs, None, false,)
+                .expect("ready CallExt pdict holder must replay"),
+            key
+        );
+        assert_eq!(external_budget - external_process.fcalls, 2);
+
+        let dynamic = activate_test_module(
+            DreamModule::with_defaults(
+                atom_image,
+                module_name,
+                Vec::new(),
+                vec![Instruction::Apply { arity: 1 }, Instruction::Return],
+                dreamvm_ir::LabelOffsets::new(),
+            ),
+            &Arc::new(make_atom_table()),
+        );
+        let proof = dreamvm_term::execution_word_proof();
+        let mut dynamic_process = make_process();
+        dynamic_process.x_regs[0] = key;
+        dynamic_process.x_regs[1] = proof.atom(dynamic.atom(erlang).unwrap().index()).unwrap();
+        dynamic_process.x_regs[2] = proof.atom(dynamic.atom(get).unwrap().index()).unwrap();
+        let dynamic_budget = dynamic_process.fcalls;
+        let dynamic_error =
+            dispatch_loop::<LatencyPolicy>(&mut dynamic_process, &dynamic, &bifs, None, false)
+                .expect_err("fresh Apply pdict route must request settlement");
+        let dynamic_request = resident_pdict_request(dynamic_error);
+        assert_eq!(dynamic_request.site, ResidentStatelessBifSite::CallExt);
+        assert_eq!(dynamic_process.fcalls, dynamic_budget);
+        arm_test_pdict_return(&mut dynamic_process, key);
+        assert_eq!(
+            dispatch_loop::<LatencyPolicy>(&mut dynamic_process, &dynamic, &bifs, None, false,)
+                .expect("ready Apply pdict holder must replay"),
+            key
+        );
+        assert_eq!(dynamic_budget - dynamic_process.fcalls, 2);
+    }
+
+    /// A ready CallExtOnly pdict holder consumes the existing caller frame and
+    /// resumes through that frame's exact owner without adding another frame.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[test]
+    fn selected_pdict_tail_replay_restores_the_exact_caller_owner() {
+        let bifs = BifTable::new();
+        let caller = activated_portable_test_module(
+            [
+                erly_symbols::Atom::known("pdict_tail_caller"),
+                erly_symbols::Atom::known("erlang"),
+                erly_symbols::Atom::known("get"),
+            ],
+            0,
+            &[],
+            |loci| {
+                vec![Instruction::CallExtOnly {
+                    arity: 1,
+                    dest: dreamvm_ir::ExtFunc::new(loci[1], loci[2], 1),
+                }]
+            },
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let outer = minimal_module(vec![Instruction::Return]);
+        let outer_owner = ExecutionModuleOwner::activated(Arc::clone(&outer));
+        let key = dreamvm_term::execution_word_proof().small(43).unwrap();
+        let mut process = make_process();
+        process.x_regs[0] = key;
+        process.call_stack.push(ReturnFrame {
+            return_ip: 0,
+            return_module: Some(outer_owner),
+            caller_y_top: 0,
+            caller_stack_words: 0,
+            return_trace: None,
+            resident_ets_fold: None,
+        });
+
+        let error = dispatch_loop::<LatencyPolicy>(&mut process, &caller, &bifs, None, false)
+            .expect_err("fresh CallExtOnly pdict route must request settlement");
+        let request = resident_pdict_request(error);
+        assert_eq!(request.site, ResidentStatelessBifSite::CallExtOnly);
+        assert_eq!(process.call_stack.len(), 1);
+        arm_test_pdict_return(&mut process, key);
+        assert_eq!(
+            dispatch_loop::<LatencyPolicy>(&mut process, &caller, &bifs, None, false)
+                .expect("tail pdict replay must return through the outer owner"),
+            key
+        );
+        assert!(process.call_stack.is_empty());
+    }
+
+    /// Preparation distinguishes replacement from insertion before reserving
+    /// growth, and repeating a prepublication preparation cannot mutate the
+    /// dictionary, destination, instruction position, or reductions.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[test]
+    fn selected_pdict_put_preparation_reserves_only_for_an_absent_key() {
+        fn reserve_put(
+            process: &mut Process,
+            module: &Arc<ActivatedExecutionModule>,
+            bifs: &BifTable,
+            key: ProcessWord,
+            value: ProcessWord,
+        ) -> ResidentStatelessBifRequest {
+            let mut arguments = Vec::with_capacity(2);
+            arguments.extend([key, value]);
+            resident_pdict_request(
+                process
+                    .reserve_resident_stateless_bif(
+                        ResidentBifTarget::ProcessDictionary {
+                            bif: bifs.lookup("erlang", "put", 2).unwrap(),
+                            operation: ProcessDictionaryOperation::Put,
+                        },
+                        ResidentStatelessBifSite::Bif,
+                        Register::X(4),
+                        Label::NO_FAIL,
+                        false,
+                        test_dispatch_borrow(module),
+                        arguments,
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                    )
+                    .expect_err("put/2 must reserve the generic holder"),
+            )
+        }
+
+        let bifs = BifTable::new();
+        let module = minimal_module(vec![Instruction::Return]);
+        let proof = dreamvm_term::execution_word_proof();
+        let key = proof.small(47).unwrap();
+        let old = proof.small(53).unwrap();
+        let new = proof.small(59).unwrap();
+        let destination = proof.small(61).unwrap();
+        let runtime =
+            dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+        let (_owner, lease) = runtime
+            .claim_term_domain_owner()
+            .expect("one test term-domain owner");
+        let mut heap =
+            dreamvm_gc::ProcessHeap::new_in_term_domain(&lease).expect("one test process heap");
+
+        let mut replacement = make_process();
+        replacement.pdict = Vec::with_capacity(1);
+        replacement.pdict.push((key, old));
+        replacement.pdict.shrink_to_fit();
+        replacement.x_regs[4] = destination;
+        let request = reserve_put(&mut replacement, &module, &bifs, key, new);
+        let target = replacement
+            .prepare_resident_stateless_bif(&request)
+            .expect("replacement holder validates");
+        let before = (
+            replacement.pdict.clone(),
+            replacement.pdict.capacity(),
+            replacement.x_regs[4],
+            replacement.ip,
+            replacement.fcalls,
+        );
+        heap.with_term_scope(|mut scope| {
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            for _ in 0..2 {
+                let prepared = replacement
+                    .prepare_resident_process_dictionary(target, &terms)
+                    .expect("existing-key preparation needs no dictionary growth");
+                assert_eq!(prepared.target.matched, Some(0));
+                assert_eq!(prepared.roots(), &[ProcessDictionaryBuildRoot::Value(0)]);
+            }
+        });
+        assert_eq!(
+            (
+                replacement.pdict.clone(),
+                replacement.pdict.capacity(),
+                replacement.x_regs[4],
+                replacement.ip,
+                replacement.fcalls,
+            ),
+            before,
+        );
+
+        let other_key = proof.small(67).unwrap();
+        let mut insertion = make_process();
+        insertion.pdict = Vec::with_capacity(1);
+        insertion.pdict.push((other_key, old));
+        insertion.pdict.shrink_to_fit();
+        insertion.x_regs[4] = destination;
+        let request = reserve_put(&mut insertion, &module, &bifs, key, new);
+        let target = insertion
+            .prepare_resident_stateless_bif(&request)
+            .expect("insertion holder validates");
+        let before_dictionary = insertion.pdict.clone();
+        let before_capacity = insertion.pdict.capacity();
+        let before_execution = (insertion.x_regs[4], insertion.ip, insertion.fcalls);
+        heap.with_term_scope(|mut scope| {
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            let prepared = insertion
+                .prepare_resident_process_dictionary(target, &terms)
+                .expect("absent-key preparation reserves before publication");
+            assert_eq!(prepared.target.matched, None);
+            assert!(prepared.roots().is_empty());
+        });
+        assert_eq!(insertion.pdict, before_dictionary);
+        assert!(insertion.pdict.capacity() > before_capacity);
+        assert_eq!(
+            (insertion.x_regs[4], insertion.ip, insertion.fcalls),
+            before_execution,
+        );
     }
 
     #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]

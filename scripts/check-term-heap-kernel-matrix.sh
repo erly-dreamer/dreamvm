@@ -214,6 +214,12 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration \
     --test selected_name_export_oracle
 require_and_run_exact_test \
+    selected_process_dictionary_oracle \
+    selected_process_dictionary_matches_exact_otp_semantics \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_process_dictionary_oracle
+require_and_run_exact_test \
     selected_stock_error_handler_retry \
     stock_error_handler_retry_applies_the_newly_current_target \
     cargo test -p dreamvm-sched --no-default-features \

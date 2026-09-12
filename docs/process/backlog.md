@@ -537,15 +537,6 @@ first, and then rebuild DREAM against the result.
   `'$handle_undefined_function'/2`. Carry the external call identity to the
   caller and consume the same typed disposition used by direct `CallFun`
   without changing local-fun terminals.
-- **Route selected fixed-arity process-dictionary BIF instructions through the
-  process owner.** A selected `Bif1` instruction for `erlang:get/1` currently
-  enters stateless native dispatch instead of the interpreter's process-owned
-  dictionary path. The same audit must cover `Bif0`, `Bif2`, and every
-  process-dictionary MFA so opcode selection cannot bypass the existing
-  `gc_bif` interception. The external-fun autoload test uses a fixture-only
-  callback transcript until this is repaired. That transcript proves callback
-  identity, order, and replay behavior, but cannot emulate process-local
-  dictionary state.
 - **Implement and route selected `process_flag/2` through the process-owned BIF
   table.** The current implementation and registration are compiled only for
   the default term composition. Selected fixed-arity lowering therefore leaves

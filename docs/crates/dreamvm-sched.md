@@ -970,7 +970,16 @@ A guard failure branches before that allocation. Trap and yielding starts use
 their existing scheduler paths. Any failed settlement aborts the exact request
 before the shared resident transaction-failure terminal is installed.
 
-Selected process BIFs use a distinct lexical authority. All selected `Bif0`,
+Process-dictionary calls reuse that withdrawn stateless holder while retaining
+process-owned semantics. The scheduler admits the complete running root
+inventory, builds the old-value or enumeration result from exact dictionary
+coordinates, and charges the holder's `BifRef` only after every retryable build
+step. The allocation-free tail then mutates the dictionary, publishes the
+result, and arms the generic same-IP terminal. Exact-key replacement does not
+reserve growth, and any fatal build or ownership rejection aborts before a
+dictionary write.
+
+Other selected process BIFs use a distinct lexical authority. All selected `Bif0`,
 external-call, tail-call, and `nif_start` process sites invoke the process table
 inside the active dispatcher over the existing X prefix and the slot's single
 `ProcessTermContext`; only true stateless BIFs retain the scheduler request and

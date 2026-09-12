@@ -20112,107 +20112,92 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
-    /// Settle one selected process-dictionary operation under complete roots.
+    /// Settle one process-dictionary target retained by the stateless holder.
     ///
-    /// Semantic matching and result-plan allocation finish before the running
-    /// inventory is admitted. The heap transaction builds one unpublished
-    /// result from exact dictionary coordinates. Only after that succeeds does
-    /// the allocation-free tail mutate the dictionary, publish X0, and arm the
-    /// interpreter's same-IP call completion.
+    /// Exact matching and absent-key `put/2` capacity reservation happen
+    /// before the complete inventory is admitted. The heap transaction builds
+    /// the old-value result before the exact BIF row is charged and the final
+    /// allocation-free dictionary mutation arms the generic holder terminal.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn install_running_process_dictionary_settlement(
+    fn settle_running_resident_process_dictionary(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        request: dreamvm_interp::ProcessDictionarySettlementRequest,
-    ) -> RunningResidentMaterialization<
-        dreamvm_interp::ProcessDictionarySettlementRequest,
-        dreamvm_interp::ProcessDictionarySettlementFailure,
-    > {
+        table: &dreamvm_bif_erlang::BifTable,
+        target: dreamvm_interp::PreparedResidentStatelessBifTarget,
+    ) -> Result<(), dreamvm_interp::ResidentStatelessBifFailure> {
         use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
-        use dreamvm_interp::ProcessDictionarySettlementFailure;
+        use dreamvm_interp::ResidentStatelessBifFailure;
 
-        let transaction = (|| {
-            let prepared = {
-                let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
-                task.interp
-                    .prepare_process_dictionary_settlement(&terms, &request)?
-            };
-            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
-            let root_plan =
-                RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-            let root_map = root_plan
-                .process_dictionary_term_build_root_map(prepared.roots())
-                .map_err(|_| ProcessDictionarySettlementFailure::RootInventory)?;
-            let (target, plan, _roots) = prepared.into_parts();
-            let atom_table = self.context.state.arc_atom_table();
-            let built = self
-                .with_running_root_inventory(
-                    task,
-                    x_extent,
-                    y_extent,
-                    root_plan,
-                    |term_lease, inventory| {
-                        let mut retained_zero_roots = None;
-                        let prepared = heap_scope.prepare_term_build(
-                            term_lease,
-                            plan,
-                            root_map,
-                            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-                            |admission| {
-                                let inventory = inventory.admit(admission)?;
-                                let (roots, zero_roots) =
-                                    inventory.into_process_region_install_parts();
-                                retained_zero_roots = Some(zero_roots);
-                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-                            },
-                        );
-                        let prepared = match prepared {
-                            Ok(prepared) => prepared,
-                            Err(PreparationFailure::Inventory(_))
-                            | Err(PreparationFailure::RootScratchAllocationFailure) => {
-                                return Err(ProcessDictionarySettlementFailure::RootInventory);
-                            }
-                            Err(PreparationFailure::Plan(_)) => {
-                                return Err(ProcessDictionarySettlementFailure::BuildPlan);
-                            }
-                            Err(PreparationFailure::TermDomain(_))
-                            | Err(PreparationFailure::Pins(_)) => {
-                                return Err(ProcessDictionarySettlementFailure::HeapInstall);
-                            }
-                        };
-                        let retained_zero_roots = retained_zero_roots
-                            .expect("a process-dictionary result admitted its complete inventory");
-                        let commit = prepared
-                            .build()
-                            .map_err(|_| ProcessDictionarySettlementFailure::BuildPlan)?;
-                        let (built, _objects, _words, _retirement_incident) = commit.into_parts();
-                        drop(retained_zero_roots);
-                        Ok::<_, ProcessDictionarySettlementFailure>(built)
-                    },
-                )
-                .map_err(|_| ProcessDictionarySettlementFailure::RootInventory)??;
-            Ok::<_, ProcessDictionarySettlementFailure>((target, built))
-        })();
-
-        match transaction {
-            Ok((target, built)) => {
-                let mut result = heap_scope.nil();
-                built.publish_into(&mut result);
-                task.interp
-                    .finish_process_dictionary_settlement(request, target, result);
-                RunningResidentMaterialization::Installed
-            }
-            Err(
-                ProcessDictionarySettlementFailure::Allocation
-                | ProcessDictionarySettlementFailure::BuildPlan
-                | ProcessDictionarySettlementFailure::RootInventory,
-            ) => RunningResidentMaterialization::Retry(request),
-            Err(failure) => match task.interp.abort_process_dictionary_settlement(request) {
-                Ok(()) => RunningResidentMaterialization::Fatal(failure),
-                Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
-            },
-        }
+        let prepared = {
+            let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
+            task.interp
+                .prepare_resident_process_dictionary(target, &terms)?
+        };
+        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        let root_map = root_plan
+            .process_dictionary_term_build_root_map(prepared.roots())
+            .map_err(|_| ResidentStatelessBifFailure::RootInventory)?;
+        let (prepared_target, plan, _roots) = prepared.into_parts();
+        let atom_table = self.context.state.arc_atom_table();
+        let built = self
+            .with_running_root_inventory(
+                task,
+                x_extent,
+                y_extent,
+                root_plan,
+                |term_lease, inventory| {
+                    let mut retained_zero_roots = None;
+                    let prepared = heap_scope.prepare_term_build(
+                        term_lease,
+                        plan,
+                        root_map,
+                        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                        },
+                    );
+                    let prepared = match prepared {
+                        Ok(prepared) => prepared,
+                        Err(PreparationFailure::Inventory(_))
+                        | Err(PreparationFailure::RootScratchAllocationFailure) => {
+                            return Err(ResidentStatelessBifFailure::RootInventory);
+                        }
+                        Err(PreparationFailure::Plan(
+                            dreamvm_term::TermBuildPlanPreparationRejection::Allocation,
+                        )) => {
+                            return Err(
+                                ResidentStatelessBifFailure::ProcessDictionaryBuildAllocation,
+                            );
+                        }
+                        Err(PreparationFailure::Plan(_))
+                        | Err(PreparationFailure::TermDomain(_))
+                        | Err(PreparationFailure::Pins(_)) => {
+                            return Err(ResidentStatelessBifFailure::TerminalInstall);
+                        }
+                    };
+                    let retained_zero_roots = retained_zero_roots
+                        .expect("a process-dictionary result admitted its complete inventory");
+                    let commit = prepared.build().map_err(|rejection| match rejection {
+                        dreamvm_term::RegionSetTermBuildRejection::Allocation => {
+                            ResidentStatelessBifFailure::ProcessDictionaryBuildAllocation
+                        }
+                        _ => ResidentStatelessBifFailure::TerminalInstall,
+                    })?;
+                    let (built, _objects, _words, _retirement_incident) = commit.into_parts();
+                    drop(retained_zero_roots);
+                    Ok::<_, ResidentStatelessBifFailure>(built)
+                },
+            )
+            .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+        task.interp
+            .charge_resident_process_dictionary_bif(target, heap_scope, table)?;
+        task.interp
+            .finish_resident_process_dictionary(target, prepared_target, built)
     }
 
     /// Settle one selected persistent-term call without exposing resident words.
@@ -22358,6 +22343,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ResidentStatelessBifStagedTerminal,
         };
 
+        let process_dictionary = matches!(
+            request.target(),
+            dreamvm_interp::ResidentBifTarget::ProcessDictionary { .. }
+        );
         let mut region_published = false;
         let transaction = (|| {
             let target = task.interp.prepare_resident_stateless_bif(&request)?;
@@ -22424,6 +22413,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     built,
                 )?;
                 region_published = true;
+            }
+
+            if process_dictionary {
+                self.settle_running_resident_process_dictionary(task, heap_scope, table, target)?;
+                return Ok(());
             }
 
             let invocation = task
@@ -22514,7 +22508,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                         let bif = match request.target() {
                             dreamvm_interp::ResidentBifTarget::Stateless(bif) => bif,
-                            dreamvm_interp::ResidentBifTarget::InitGetArgument
+                            dreamvm_interp::ResidentBifTarget::ProcessDictionary { .. }
+                            | dreamvm_interp::ResidentBifTarget::InitGetArgument
                             | dreamvm_interp::ResidentBifTarget::SystemInfoSequentialTracer
                             | dreamvm_interp::ResidentBifTarget::NetKernelStartStopResult
                             | dreamvm_interp::ResidentBifTarget::CompatibilityBuild
@@ -22618,7 +22613,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         match transaction {
             Ok(()) => RunningResidentMaterialization::Installed,
-            Err(ResidentStatelessBifFailure::RootInventory) if !region_published => {
+            Err(failure)
+                if !region_published
+                    && (matches!(&failure, ResidentStatelessBifFailure::RootInventory)
+                        || process_dictionary
+                            && matches!(
+                                &failure,
+                                ResidentStatelessBifFailure::HolderAllocation
+                                    | ResidentStatelessBifFailure::ProcessDictionaryBuildAllocation
+                            )) =>
+            {
                 RunningResidentMaterialization::Retry(request)
             }
             Err(failure) => match task.interp.abort_resident_stateless_bif(request) {

@@ -45,6 +45,16 @@ use crate::dirty_rustler_vm::{
 };
 use crate::int_fast::IntFastOp;
 
+const PROCESS_DICTIONARY_MFAS: &[(&str, &str, u32)] = &[
+    ("erlang", "get", 0),
+    ("erlang", "get", 1),
+    ("erlang", "put", 2),
+    ("erlang", "erase", 0),
+    ("erlang", "erase", 1),
+    ("erlang", "get_keys", 0),
+    ("erlang", "get_keys", 1),
+];
+
 // No per-shim imports needed: shims are submitted to inventory by the #[bif]
 // macro at compile time and collected at runtime via inventory::iter().
 
@@ -488,13 +498,12 @@ pub struct BifTable {
     process_symbols: Vec<(String, String, u32)>,
     /// Pre-computed set of [`BifRef`] handles for the process-dictionary BIFs.
     ///
-    /// Populated at construction time from the inventory-registered pdict
-    /// MFAs: `erlang:get/{0,1}`, `erlang:put/2`, `erlang:erase/{0,1}`,
-    /// `erlang:get_keys/{0,1}`. All seven have `#[bif]` registrations (see
-    /// the pdict section in `stdlib.rs`), so the set is complete; an MFA
-    /// missing from the registry is skipped with a `tracing::warn!` at
-    /// startup so a registration regression or a future OTP bump that adds
-    /// a pdict BIF surfaces immediately.
+    /// Populated at construction time from the known pdict MFAs:
+    /// `erlang:get/{0,1}`, `erlang:put/2`, `erlang:erase/{0,1}`,
+    /// `erlang:get_keys/{0,1}`. All seven have profile-native `#[bif]`
+    /// registrations (see the pdict section in `stdlib.rs`), so the canonical
+    /// set is complete; an MFA missing from the inventory emits a
+    /// `tracing::warn!` at startup.
     ///
     /// Used by [`BifTable::is_pdict_bif`], which the interpreter's
     /// `gc_bif{1,2,3}` paths query to assert that no pdict op ever arrives
@@ -690,18 +699,9 @@ impl BifTable {
         // stays as a guard: a registration regression or a future OTP bump
         // that adds a pdict BIF must be visible, not silently absent from
         // the is_pdict_bif set.
-        let pdict_mfas: &[(&str, &str, u32)] = &[
-            ("erlang", "get", 0),
-            ("erlang", "get", 1),
-            ("erlang", "put", 2),
-            ("erlang", "erase", 0),
-            ("erlang", "erase", 1),
-            ("erlang", "get_keys", 0),
-            ("erlang", "get_keys", 1),
-        ];
         let mut pdict_bifs = HashSet::default();
-        pdict_bifs.reserve(pdict_mfas.len());
-        for &(module, function, arity) in pdict_mfas {
+        pdict_bifs.reserve(PROCESS_DICTIONARY_MFAS.len());
+        for &(module, function, arity) in PROCESS_DICTIONARY_MFAS {
             match mfa_index_get(&by_mfa, module, function, arity) {
                 Some(bif_ref) => {
                     pdict_bifs.insert(bif_ref);
@@ -953,14 +953,15 @@ impl BifTable {
 
     /// Return `true` if `bif` is one of the process-dictionary BIFs.
     ///
-    /// The set is computed once at [`BifTable::new`] from the known pdict MFAs
-    /// (`erlang:get/{0,1}`, `erlang:put/2`, `erlang:erase/{0,1}`,
-    /// `erlang:get_keys/{0,1}`), all of which carry `#[bif]` registrations;
-    /// an MFA missing from the registry emits a startup warning.
+    /// The set is computed once at [`BifTable::new`] from the seven canonical
+    /// inventory rows. Structured extensions do not acquire process-dictionary
+    /// authority. An inventory MFA missing from the registry emits a startup
+    /// warning.
     ///
-    /// Used by the interpreter's `gc_bif{1,2,3}` paths to assert that no
-    /// pdict operation arrives via a `gc_bif` opcode (OTP's `bif.tab`
-    /// classifies none of them as `gcbif`; misrouting is a correctness bug).
+    /// Selected interpreter dispatch uses this exact registered set to route
+    /// `bif{0,1,2}`, external calls, and dynamic direct-MFA calls through the
+    /// process-owned resident holder. The `gc_bif` routes reject any member as
+    /// an invalid opcode classification because OTP marks none as `gcbif`.
     pub fn is_pdict_bif(&self, bif: BifRef) -> bool {
         self.pdict_bifs.contains(&bif)
     }
@@ -1042,7 +1043,8 @@ impl BifTable {
     /// Admitted inventory entries keep precedence. Later admitted duplicate
     /// MFAs are skipped in iterator order. Capability-disabled entries reserve
     /// a stable slot but remain absent from lookup, matching
-    /// [`Self::with_capabilities`].
+    /// [`Self::with_capabilities`]. Extensions do not join private interpreter
+    /// classifications such as the exact selected process-dictionary set.
     ///
     /// # Panics
     ///
@@ -1069,12 +1071,13 @@ impl BifTable {
                     .any(|enabled| enabled == tag)
             });
             if admitted {
+                let bif_ref = BifRef::new(idx as u32);
                 mfa_index_insert(
                     &mut self.nif_by_mfa,
                     entry.module,
                     entry.function,
                     entry.arity,
-                    BifRef::new(idx as u32),
+                    bif_ref,
                 );
                 if entry.visibility == BifVisibility::Public {
                     mfa_index_insert(
@@ -1082,7 +1085,7 @@ impl BifTable {
                         entry.module,
                         entry.function,
                         entry.arity,
-                        BifRef::new(idx as u32),
+                        bif_ref,
                     );
                 }
             }

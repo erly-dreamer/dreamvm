@@ -4454,27 +4454,6 @@ impl Scheduler {
                                 }
                             }
                         }
-                        PendingResidentMaterialization::ProcessDictionary(request) => {
-                            match active_kernel.install_running_process_dictionary_settlement(
-                                task,
-                                &mut heap_scope,
-                                request,
-                            ) {
-                                RunningResidentMaterialization::Installed => {
-                                    PendingResidentMaterializationAttempt::Installed
-                                }
-                                RunningResidentMaterialization::Retry(request) => {
-                                    PendingResidentMaterializationAttempt::Retry(
-                                        PendingResidentMaterialization::ProcessDictionary(request),
-                                    )
-                                }
-                                RunningResidentMaterialization::Fatal(failure) => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::ProcessDictionarySettlementFailed(failure),
-                                    )
-                                }
-                            }
-                        }
                         PendingResidentMaterialization::PersistentTerm(request) => {
                             match active_kernel.install_running_persistent_term_settlement(
                                 task,
@@ -6180,44 +6159,6 @@ impl Scheduler {
                             RunningResidentMaterialization::Fatal(failure) => {
                                 break (
                                     Err(InterpError::UpdateRecordMaterializationFailed(failure)),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
-                            }
-                        }
-                    }
-                    Err(InterpError::ProcessDictionarySettlementRequested { request }) => {
-                        slot.restore_default_message_wakes(iteration_wakeups);
-                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
-                        *slot.deleted_modules_scratch = iteration_deleted_modules;
-                        if let Some(elapsed) = iteration_elapsed {
-                            operand_materialization_elapsed += elapsed;
-                        }
-                        match active_kernel.install_running_process_dictionary_settlement(
-                            task,
-                            &mut heap_scope,
-                            request,
-                        ) {
-                            RunningResidentMaterialization::Installed => continue,
-                            RunningResidentMaterialization::Retry(request) => {
-                                task.pending_resident_materialization = Some(
-                                    PendingResidentMaterialization::ProcessDictionary(request),
-                                );
-                                break (
-                                    Err(InterpError::Yielded {
-                                        resume_ip: task.interp.ip,
-                                    }),
-                                    slot.take_default_message_wakes(),
-                                    slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
-                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
-                                );
-                            }
-                            RunningResidentMaterialization::Fatal(failure) => {
-                                break (
-                                    Err(InterpError::ProcessDictionarySettlementFailed(failure)),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
                                     std::mem::take(slot.deleted_modules_scratch),

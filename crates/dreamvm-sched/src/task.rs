@@ -13,10 +13,10 @@ use dreamvm_code_server::ActivatedExecutionModule;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_interp::{
     ListDeconstructionRequest, ModuleInfoMaterializationRequest, OperandMaterializationRequest,
-    ProcessDictionarySettlementRequest, PutRecordMaterializationRequest, ResidentNifInitRequest,
-    ResidentPersistentTermRequest, ResidentReceiveRemovalRequest, ResidentStatelessBifRequest,
-    RuntimeDebuggerSendRequest, SelectValMaterializationRequest, SelectedCallTraceEmissionRequest,
-    SelectedSendRequest, SelectedTracePatternSourceRequest, TupleElementProjectionRequest,
+    PutRecordMaterializationRequest, ResidentNifInitRequest, ResidentPersistentTermRequest,
+    ResidentReceiveRemovalRequest, ResidentStatelessBifRequest, RuntimeDebuggerSendRequest,
+    SelectValMaterializationRequest, SelectedCallTraceEmissionRequest, SelectedSendRequest,
+    SelectedTracePatternSourceRequest, TupleElementProjectionRequest,
     UpdateRecordMaterializationRequest, WritableConstructionSettlementRequest,
     WritableInitializationRequest,
 };
@@ -43,7 +43,6 @@ pub(crate) enum PendingResidentMaterialization {
     ListDeconstruction(ListDeconstructionRequest),
     TupleElement(TupleElementProjectionRequest),
     UpdateRecord(UpdateRecordMaterializationRequest),
-    ProcessDictionary(ProcessDictionarySettlementRequest),
     PersistentTerm(ResidentPersistentTermRequest),
     NifInit(ResidentNifInitRequest),
     Ets(dreamvm_interp::ResidentEtsRequest),

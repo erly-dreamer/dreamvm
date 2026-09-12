@@ -1,11 +1,11 @@
 %% Real-BEAM oracle for the selected process-dictionary transaction.
 %%
-%% Every dictionary call is routed through apply/3 with a runtime module so
-%% the fixture exercises the seven-MFA call intercept rather than a bif opcode.
-%% OTP 29.0.5 also pins exact dictionary equality here: integer and float keys
-%% are distinct, and get_keys/1 compares values without numeric coercion.
+%% run/1 routes every dictionary call through apply/3. run_direct/0 uses the
+%% seven lexical MFAs, including the Bif1 erlang:get/1 emitted by OTP 29.0.5.
+%% Both paths pin exact dictionary equality: integer and float keys are
+%% distinct, and get_keys/1 compares values without numeric coercion.
 -module(selected_process_dictionary).
--export([run/0, run/1]).
+-export([run/0, run/1, run_direct/0]).
 
 run() ->
     run(erlang).
@@ -21,23 +21,12 @@ run(M) ->
 
     NewAtomKey = apply(M, put, [k, v1]),
     OldAtomValue = apply(M, put, [k, v2]),
-    All = apply(M, get, []),
-    AllOk = three(All)
-        andalso contains({1, one}, All)
-        andalso contains({value_key, 1}, All)
-        andalso contains({k, v2}, All),
-    Keys = apply(M, get_keys, []),
-    KeysOk = three(Keys)
-        andalso contains(1, Keys)
-        andalso contains(value_key, Keys)
-        andalso contains(k, Keys),
+    All = sort(apply(M, get, [])),
+    Keys = sort(apply(M, get_keys, [])),
 
     Erased = apply(M, erase, [k]),
     Missing = apply(M, erase, [k]),
-    ErasedAll = apply(M, erase, []),
-    ErasedAllOk = two(ErasedAll)
-        andalso contains({1, one}, ErasedAll)
-        andalso contains({value_key, 1}, ErasedAll),
+    ErasedAll = sort(apply(M, erase, [])),
     AfterEraseAll = apply(M, get, [1]),
     EmptyGet = apply(M, get, []),
     EmptyKeys = apply(M, get_keys, []),
@@ -50,22 +39,45 @@ run(M) ->
     [value_key] = ExactValueKeys,
     undefined = NewAtomKey,
     v1 = OldAtomValue,
-    true = AllOk,
-    true = KeysOk,
+    [{1, one}, {k, v2}, {value_key, 1}] = All,
+    [1, k, value_key] = Keys,
     v2 = Erased,
     undefined = Missing,
-    true = ErasedAllOk,
+    [{1, one}, {value_key, 1}] = ErasedAll,
     undefined = AfterEraseAll,
     [] = EmptyGet,
     [] = EmptyKeys,
     ok.
 
-contains(Item, [Item | _]) -> true;
-contains(Item, [_ | Rest]) -> contains(Item, Rest);
-contains(_, []) -> false.
+run_direct() ->
+    undefined = put(1, one),
+    undefined = get(1.0),
+    one = get(1),
 
-two([_, _]) -> true;
-two(_) -> false.
+    undefined = put(value_key, 1),
+    [] = get_keys(1.0),
+    [value_key] = get_keys(1),
 
-three([_, _, _]) -> true;
-three(_) -> false.
+    undefined = put(k, v1),
+    v1 = put(k, v2),
+    [{1, one}, {k, v2}, {value_key, 1}] = sort(get()),
+    [1, k, value_key] = sort(get_keys()),
+
+    v2 = erase(k),
+    undefined = erase(k),
+    [{1, one}, {value_key, 1}] = sort(erase()),
+    undefined = get(1),
+    [] = get(),
+    [] = get_keys(),
+    ok.
+
+sort(List) ->
+    sort(List, []).
+
+sort([], Sorted) -> Sorted;
+sort([Head | Tail], Sorted) -> sort(Tail, insert(Head, Sorted)).
+
+insert(Value, [Head | Tail]) when Value > Head ->
+    [Head | insert(Value, Tail)];
+insert(Value, Tail) ->
+    [Value | Tail].
