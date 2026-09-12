@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::client::{DistClient, DistCookieResolver};
 use dreamvm_distribution::server::DistServer;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_distribution::term_conv::dream_to_etf;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_distribution::term_conv::owned_to_etf;
@@ -25,12 +26,14 @@ use dreamvm_distribution::{
     DistLocalMonitorRecipient, DistTlsConfig, NodeDownCause, PeerConnection,
 };
 use dreamvm_host_runtime::PgHostHandle;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_process::ExitReason;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::OwnedSeqTraceToken;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::signal_queue::Signal;
 use dreamvm_process::{
-    DistMonitorTarget, ExitReason, MonitorNodesOpts, NodeTypeOpt, OffVmRemoteChannelTarget,
-    ProcessTable,
+    DistMonitorTarget, MonitorNodesOpts, NodeTypeOpt, OffVmRemoteChannelTarget, ProcessTable,
 };
 use dreamvm_resources::{
     DistEvent, DistInboxNodeDownCause, DistInboxSender, DistMonitorObject, DistMonitorRecipient,
@@ -38,9 +41,11 @@ use dreamvm_resources::{
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::{
-    NodeIdentityReservation, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, Term, VmIdentityDomain,
+    NodeIdentityReservation, Pid as DreamPid, Ref as DreamRef, VmIdentityDomain,
     VmIdentityIncarnationToken, VmIdentityRuntimeOwner,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{OffHeapTerm, Term};
 use erly_erldist_tokio::MonitorTarget;
 #[cfg(feature = "term-heap-kernel-migration")]
 use erly_etf::Term as EtfTerm;
@@ -810,7 +815,6 @@ pub struct DreamNode {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum SelectedNodePreparedSendFailure {
     NoConnection {
-        peer: NodeName,
         send: erly_erldist::PreparedDistSend,
     },
     Frame(erly_erldist::PreparedDistSendFailure),
@@ -819,7 +823,6 @@ pub(crate) enum SelectedNodePreparedSendFailure {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum SelectedNodePreparedSpawnRequestFailure {
     NoConnection {
-        peer: NodeName,
         request: erly_erldist::PreparedDistSpawnRequest,
     },
     Frame(erly_erldist::PreparedDistSpawnRequestFailure),
@@ -828,7 +831,6 @@ pub(crate) enum SelectedNodePreparedSpawnRequestFailure {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum SelectedNodePreparedSpawnReplyFailure {
     NoConnection {
-        peer: NodeName,
         reply: erly_erldist::PreparedDistSpawnReply,
     },
     Frame(erly_erldist::PreparedDistSpawnReplyFailure),
@@ -837,7 +839,6 @@ pub(crate) enum SelectedNodePreparedSpawnReplyFailure {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum SelectedNodePreparedCommitFailure<PublicationError> {
     NoConnection {
-        peer: NodeName,
         frame: erly_erldist::PreparedDistFrame,
     },
     Peer(dreamvm_distribution::SelectedPreparedSendCommitFailure<PublicationError>),
@@ -846,7 +847,6 @@ pub(crate) enum SelectedNodePreparedCommitFailure<PublicationError> {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum SelectedNodePreparedSpawnReplyCommitFailure<PublicationError> {
     NoConnection {
-        peer: NodeName,
         frame: erly_erldist::PreparedDistFrame,
     },
     Peer(dreamvm_distribution::SelectedPreparedSpawnReplyCommitFailure<PublicationError>),
@@ -904,20 +904,14 @@ impl DreamNode {
         send: erly_erldist::PreparedDistSend,
     ) -> Result<erly_erldist::PreparedDistFrame, SelectedNodePreparedSendFailure> {
         let Some(connection) = self.pool.get_mut(peer) else {
-            return Err(SelectedNodePreparedSendFailure::NoConnection {
-                peer: peer.clone(),
-                send,
-            });
+            return Err(SelectedNodePreparedSendFailure::NoConnection { send });
         };
         if connection
             .conn
             .preflight_selected_preencoded_send()
             .is_err()
         {
-            return Err(SelectedNodePreparedSendFailure::NoConnection {
-                peer: peer.clone(),
-                send,
-            });
+            return Err(SelectedNodePreparedSendFailure::NoConnection { send });
         }
         connection
             .conn
@@ -933,20 +927,14 @@ impl DreamNode {
         request: erly_erldist::PreparedDistSpawnRequest,
     ) -> Result<erly_erldist::PreparedDistFrame, SelectedNodePreparedSpawnRequestFailure> {
         let Some(connection) = self.pool.get_mut(peer) else {
-            return Err(SelectedNodePreparedSpawnRequestFailure::NoConnection {
-                peer: peer.clone(),
-                request,
-            });
+            return Err(SelectedNodePreparedSpawnRequestFailure::NoConnection { request });
         };
         if connection
             .conn
             .preflight_selected_preencoded_send()
             .is_err()
         {
-            return Err(SelectedNodePreparedSpawnRequestFailure::NoConnection {
-                peer: peer.clone(),
-                request,
-            });
+            return Err(SelectedNodePreparedSpawnRequestFailure::NoConnection { request });
         }
         connection
             .conn
@@ -962,20 +950,14 @@ impl DreamNode {
         reply: erly_erldist::PreparedDistSpawnReply,
     ) -> Result<erly_erldist::PreparedDistFrame, SelectedNodePreparedSpawnReplyFailure> {
         let Some(connection) = self.pool.get_mut(peer) else {
-            return Err(SelectedNodePreparedSpawnReplyFailure::NoConnection {
-                peer: peer.clone(),
-                reply,
-            });
+            return Err(SelectedNodePreparedSpawnReplyFailure::NoConnection { reply });
         };
         if connection
             .conn
             .preflight_selected_preencoded_send()
             .is_err()
         {
-            return Err(SelectedNodePreparedSpawnReplyFailure::NoConnection {
-                peer: peer.clone(),
-                reply,
-            });
+            return Err(SelectedNodePreparedSpawnReplyFailure::NoConnection { reply });
         }
         connection
             .conn
@@ -993,10 +975,7 @@ impl DreamNode {
         publish: impl FnOnce() -> Result<(), PublicationError>,
     ) -> Result<(), SelectedNodePreparedCommitFailure<PublicationError>> {
         let Some(connection) = self.pool.get_mut(peer) else {
-            return Err(SelectedNodePreparedCommitFailure::NoConnection {
-                peer: peer.clone(),
-                frame,
-            });
+            return Err(SelectedNodePreparedCommitFailure::NoConnection { frame });
         };
         connection
             .conn
@@ -1018,10 +997,7 @@ impl DreamNode {
         publish: impl FnOnce() -> Result<(), PublicationError>,
     ) -> Result<(), SelectedNodePreparedSpawnReplyCommitFailure<PublicationError>> {
         let Some(connection) = self.pool.get_mut(peer) else {
-            return Err(SelectedNodePreparedSpawnReplyCommitFailure::NoConnection {
-                peer: peer.clone(),
-                frame,
-            });
+            return Err(SelectedNodePreparedSpawnReplyCommitFailure::NoConnection { frame });
         };
         connection
             .conn
@@ -4212,6 +4188,7 @@ impl DreamNode {
     ///
     /// The `erts_proc_sig_send_*` family enqueues onto the signal queue and
     /// calls `erts_proc_notify_new_sig`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn push_signal(
         &self,
         to: &DreamPid,
@@ -4380,6 +4357,7 @@ impl DreamNode {
     /// `DOP_MONITOR_P_EXIT` / `DOP_DEMONITOR_P` send fails. A per-peer send
     /// failure does not stop the walk: every peer is still notified, and the
     /// first error encountered is returned after the full sweep completes.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub async fn exit_local_process(
         &mut self,
         pid: &DreamPid,

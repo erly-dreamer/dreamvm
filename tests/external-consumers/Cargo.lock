@@ -1428,6 +1428,7 @@ dependencies = [
  "erly-config",
  "erly-cookie",
  "erly-crashdump",
+ "erly-dialect",
  "erly-ei-print",
  "erly-ei-term",
  "erly-erl-term",
@@ -1871,6 +1872,7 @@ dependencies = [
  "dreamvm-term",
  "erly-epmd-host-tokio",
  "erly-epmd-tokio",
+ "erly-erldist",
  "erly-erldist-tokio",
  "erly-etf",
  "erly-node-tokio",
@@ -2529,6 +2531,15 @@ dependencies = [
  "base64",
  "erly-crashdump",
  "erly-symbols",
+]
+
+[[package]]
+name = "erly-dialect"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "num-bigint",
 ]
 
 [[package]]

@@ -768,7 +768,10 @@ dependencies are `dreamvm-distribution`, `dreamvm-process`,
 `dreamvm-host-runtime`, `dreamvm-sched`, `dreamvm-node-substrate`,
 `dreamvm-bif-erlang`,
 `dreamvm-resources`, `dreamvm-term`, `dreamvm-atom-table`, and the Tokio erly
-distribution crates. The direct `dreamvm-node-substrate` edge supplies the
+distribution crates. The selected distribution publisher also depends
+directly on sans-io `erly-erldist` for prepared frame and spawn protocol
+types; Tokio remains confined to the transport adapter. The direct
+`dreamvm-node-substrate` edge supplies the
 applied `HostOp::QuiescenceFence`; it is a downward layer 9 to layer 7 edge and
 the substrate has no production dependency back to this crate. Layering is
 enforced by `cargo xtask check-layers` and `just gate`.

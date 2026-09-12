@@ -152,6 +152,7 @@ rust-version = "1.85"
 # add the runtime-tier crates per `~/projects/dreamvm-docs/erly-consumption-map/`.
 erly-symbols = { path = "../erly/crates/erly-symbols" }
 erly-etf = { path = "../erly/crates/erly-etf" }
+erly-dialect = { path = "../erly/crates/erly-dialect" }
 erly-term-hash = { path = "../erly/crates/erly-term-hash" }
 # The two halves of `erl_call`'s term surface. `erly-ei-term` parses the
 # `ei_format` text dialect OTP's `erl_call` reads on `-a 'Mod Fun Args'`;

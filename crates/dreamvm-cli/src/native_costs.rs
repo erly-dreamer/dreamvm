@@ -1,9 +1,12 @@
 //! Advisory inventory of native-cost declarations in the running executable.
 
 use dreamvm_error::{
-    BifCostMetadata, BifCostModel, BifFn, BifSchedule, DeclaredBifCostKind,
-    DeclaredBifCostProvenance, NativeAuthoringSurface, NativeOutcome, ReductionChargeOwner,
+    BifCostMetadata, BifSchedule, DeclaredBifCostKind, DeclaredBifCostProvenance,
+    NativeAuthoringSurface, ReductionChargeOwner,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::{BifFn, NativeOutcome};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -12,14 +15,42 @@ use std::fs;
 
 const SCHEMA_VERSION: u32 = 1;
 const SEMANTIC_HASH_BASIS: &str = "dreamvm.native-costs.entry-semantics.v1";
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 const SUBJECT_SCHEMA_VERSION: u32 = 1;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 const SUBJECT_BASIS: &str = "dreamvm.native-costs.measurement-subject.v1";
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 const SUBJECT_WARMUP_ITERATIONS: u64 = 64;
+
+#[derive(Debug, Clone, Copy)]
+struct RegistrationCost {
+    expression: Option<&'static str>,
+    constant: Option<u32>,
+}
+
+impl RegistrationCost {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn legacy(model: dreamvm_error::BifCostModel) -> Self {
+        Self {
+            expression: model.expression(),
+            constant: model.constant(),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected(model: dreamvm_bif_traits::BifCostModel) -> Self {
+        Self {
+            expression: model.expression(),
+            constant: model.constant(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Pole {
     Stateless,
     Process,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     Env,
 }
 
@@ -31,13 +62,15 @@ struct RegistrationSource {
     arity: u32,
     native_impl: &'static str,
     origin: &'static str,
-    cost_model: BifCostModel,
+    cost: RegistrationCost,
     metadata: BifCostMetadata,
     capability: Option<&'static str>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     stateless_func: Option<BifFn>,
 }
 
 struct InventoryEntry {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     source: RegistrationSource,
     report: Entry,
 }
@@ -143,6 +176,7 @@ pub(crate) struct RustlerCostEntry {
     pub(crate) disposition_reason: &'static str,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Serialize)]
 struct SubjectReport {
     schema_version: u32,
@@ -186,6 +220,7 @@ pub(crate) fn write_report(json: bool) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn run_subject(
     identity: &str,
     fingerprint: &str,
@@ -295,6 +330,21 @@ pub(crate) fn run_subject(
     Ok(())
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn run_subject(
+    _identity: &str,
+    _fingerprint: &str,
+    _args_etf_hex: &str,
+    _iterations: u64,
+    _mode: &str,
+) -> Result<(), String> {
+    Err(
+        "native-cost measurement subjects are unavailable in the selected lexical term composition"
+            .to_owned(),
+    )
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn validate_subject_entry(item: &InventoryEntry) -> Result<(), String> {
     let entry = &item.report;
     if item.source.pole != Pole::Stateless || item.source.stateless_func.is_none() {
@@ -311,7 +361,7 @@ fn validate_subject_entry(item: &InventoryEntry) -> Result<(), String> {
     if metadata.authoring_surface != NativeAuthoringSurface::DreamBif
         || metadata.schedule != BifSchedule::Normal
         || metadata.charge_owner != ReductionChargeOwner::DispatchDescriptor
-        || item.source.cost_model.constant().is_none()
+        || item.source.cost.constant.is_none()
         || item.source.capability.is_some()
         || entry.disposition != expected_disposition
     {
@@ -323,6 +373,7 @@ fn validate_subject_entry(item: &InventoryEntry) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn invoke_subject(
     func: BifFn,
     args: &[Term],
@@ -359,11 +410,13 @@ fn invoke_subject(
     Ok(last)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn raw_term_noop(args: &[Term]) -> NativeOutcome {
     std::hint::black_box(args);
     NativeOutcome::Return(Term::nil())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn proper_list(term: &Term) -> Result<Vec<Term>, String> {
     let mut values = Vec::new();
     let mut cursor = term;
@@ -383,6 +436,7 @@ fn proper_list(term: &Term) -> Result<Vec<Term>, String> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
     if !value.len().is_multiple_of(2) || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(
@@ -473,6 +527,7 @@ pub(crate) fn rustler_entries() -> Result<Vec<RustlerCostEntry>, String> {
 
 fn registration_sources() -> Vec<RegistrationSource> {
     let mut registrations = Vec::new();
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     registrations.extend(
         dreamvm_error::inventory::iter::<dreamvm_error::BifRegistration>
             .into_iter()
@@ -483,12 +538,29 @@ fn registration_sources() -> Vec<RegistrationSource> {
                 arity: entry.arity,
                 native_impl: entry.native_impl,
                 origin: entry.origin,
-                cost_model: entry.cost_model,
+                cost: RegistrationCost::legacy(entry.cost_model),
                 metadata: entry.cost_metadata,
                 capability: entry.capability,
                 stateless_func: Some(entry.func),
             }),
     );
+    #[cfg(feature = "term-heap-kernel-migration")]
+    registrations.extend(
+        dreamvm_error::inventory::iter::<dreamvm_bif_traits::BifRegistration>
+            .into_iter()
+            .map(|entry| RegistrationSource {
+                pole: Pole::Stateless,
+                module: entry.module,
+                function: entry.function,
+                arity: entry.arity,
+                native_impl: entry.native_impl,
+                origin: entry.origin,
+                cost: RegistrationCost::selected(entry.cost_model),
+                metadata: entry.cost_metadata,
+                capability: entry.capability,
+            }),
+    );
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     registrations.extend(
         dreamvm_error::inventory::iter::<dreamvm_process::ProcessBifRegistration>
             .into_iter()
@@ -499,12 +571,30 @@ fn registration_sources() -> Vec<RegistrationSource> {
                 arity: entry.arity,
                 native_impl: entry.native_impl,
                 origin: entry.origin,
-                cost_model: entry.cost_model,
+                cost: RegistrationCost::legacy(entry.cost_model),
                 metadata: entry.cost_metadata,
                 capability: None,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 stateless_func: None,
             }),
     );
+    #[cfg(feature = "term-heap-kernel-migration")]
+    registrations.extend(
+        dreamvm_error::inventory::iter::<dreamvm_process::SelectedProcessBifRegistration>
+            .into_iter()
+            .map(|entry| RegistrationSource {
+                pole: Pole::Process,
+                module: entry.module,
+                function: entry.function,
+                arity: entry.arity,
+                native_impl: entry.native_impl,
+                origin: entry.origin,
+                cost: RegistrationCost::selected(entry.cost_model),
+                metadata: entry.cost_metadata,
+                capability: None,
+            }),
+    );
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     registrations.extend(
         dreamvm_error::inventory::iter::<dreamvm_bif_traits::EnvBifRegistration>
             .into_iter()
@@ -515,9 +605,10 @@ fn registration_sources() -> Vec<RegistrationSource> {
                 arity: entry.arity,
                 native_impl: entry.native_impl,
                 origin: entry.origin,
-                cost_model: entry.cost_model,
+                cost: RegistrationCost::legacy(entry.cost_model),
                 metadata: entry.cost_metadata,
                 capability: None,
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 stateless_func: None,
             }),
     );
@@ -534,6 +625,7 @@ fn canonical_inventory(sources: Vec<RegistrationSource>) -> Result<Vec<Inventory
         .into_iter()
         .map(|source| InventoryEntry {
             report: entry(source),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             source,
         })
         .collect();
@@ -605,13 +697,13 @@ fn entry(source: RegistrationSource) -> Entry {
         origin: source.origin,
         authoring_surface: authoring_surface(metadata.authoring_surface),
         declared_cost_kind: declared_cost_kind(metadata.declared_cost_kind),
-        declared_cost: source.cost_model.expression().or(metadata.declared_cost),
-        evaluated_shape: if source.cost_model.expression().is_some() {
+        declared_cost: source.cost.expression.or(metadata.declared_cost),
+        evaluated_shape: if source.cost.expression.is_some() {
             "dynamic-callback"
         } else {
             "constant"
         },
-        evaluated_constant: source.cost_model.constant(),
+        evaluated_constant: source.cost.constant,
         cost_origin: cost_origin(metadata.declared_provenance),
         schedule: schedule(metadata.schedule),
         charge_owner: charge_owner(metadata.charge_owner),
@@ -719,6 +811,7 @@ fn pole(value: Pole) -> &'static str {
     match value {
         Pole::Stateless => "stateless",
         Pole::Process => "process",
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         Pole::Env => "env",
     }
 }
@@ -790,7 +883,7 @@ fn print_human(report: &Report) {
     println!("Coverage gaps: {}", report.coverage_gaps.len());
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
 
@@ -806,7 +899,7 @@ mod tests {
             arity: 0,
             native_impl: "test-native",
             origin: "test_native",
-            cost_model: BifCostModel::Constant(1),
+            cost: RegistrationCost::legacy(dreamvm_error::BifCostModel::Constant(1)),
             metadata: BifCostMetadata::declared(
                 DeclaredBifCostProvenance::Default,
                 ReductionChargeOwner::DispatchDescriptor,
@@ -841,10 +934,10 @@ mod tests {
     #[test]
     fn dynamic_expression_is_reported_from_the_executable_model() {
         let mut dynamic = source("a", "dynamic");
-        dynamic.cost_model = BifCostModel::NativeCallback {
+        dynamic.cost = RegistrationCost::legacy(dreamvm_error::BifCostModel::NativeCallback {
             callback: dynamic_test_cost,
             expression: "len(arg1) / 8",
-        };
+        });
         dynamic.metadata.declared_cost_kind = DeclaredBifCostKind::DynamicDsl;
         dynamic.metadata.declared_cost = None;
 
@@ -890,10 +983,10 @@ mod tests {
         validate_subject_entry(&explicit).unwrap();
 
         let mut dynamic = source("a", "dynamic");
-        dynamic.cost_model = BifCostModel::NativeCallback {
+        dynamic.cost = RegistrationCost::legacy(dreamvm_error::BifCostModel::NativeCallback {
             callback: dynamic_test_cost,
             expression: "len(arg1)",
-        };
+        });
         assert!(validate_subject_entry(&inventory_entry(dynamic)).is_err());
 
         let mut capable = source("a", "capable");

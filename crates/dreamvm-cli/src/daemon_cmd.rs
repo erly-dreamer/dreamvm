@@ -4994,6 +4994,8 @@ async fn run_node(
         daemon_note!("dreamvm daemon: shutdown complete");
         return Ok(exit_code);
     };
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let _ = node_name;
 
     // K-A: the distributed path stays N=1 (the shim was run single-threaded, so
     // `shim_siblings` is inert here). Wind it down explicitly so the binding is
@@ -5010,6 +5012,7 @@ async fn run_node(
     // via `inet:gethostname/0`). The daemon's `--name dnode@host` path is already
     // fully qualified, so this is a no-op there; only the erl-mode `-sname`/short
     // path needs it. A name that already contains `@` is left untouched.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let node_name = if node_name.contains('@') {
         node_name
     } else {
@@ -8791,6 +8794,7 @@ fn configure_vm_flags(
     //     persistent_term at start -- the same Rust->Erlang boot seam the loader
     //     config uses (`dreamvm_sched::ensure_prim_loader_config`).
     //     `latin1`/`unicode` atoms.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     seed_stdio_default_encoding(scheduler, stdio_unicode);
     tracing::info!(
         unicode = stdio_unicode,
@@ -8853,6 +8857,7 @@ fn host_locale_codeset_is_utf8() -> bool {
 /// io_server reads it
 /// with `persistent_term:get({dreamvm_user_io, encoding}, latin1)`, so an unset
 /// key (older boot path / unit harness) keeps the conservative `latin1` default.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn seed_stdio_default_encoding(scheduler: &mut Scheduler, unicode: bool) {
     use dreamvm_term::Term;
 
@@ -9048,6 +9053,7 @@ fn run_boot_script(
     // still passes. Assert the invariant here rather than trusting comment
     // discipline: "installed at boot" has to mean "installed before BEAM code
     // runs."
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     debug_assert!(
         scheduler.has_native_spawner(),
         "install_native_spawner must run BEFORE run_boot_script -- a supervised \
@@ -10645,7 +10651,7 @@ fn observe_serve_run_result(
             daemon_enote!("dreamvm daemon: halt requested (init exit code={code}, os={os_code})");
             ServeRunObservation::Stop(os_code)
         }
-        RunResult::Exited(pid, dreamvm_process::ExitReason::Normal, _)
+        RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, _)
             if shim_runner.as_ref() == Some(&pid) =>
         {
             *shim_runner = None;

@@ -1714,6 +1714,7 @@ dependencies = [
  "erly-config",
  "erly-cookie",
  "erly-crashdump",
+ "erly-dialect",
  "erly-ei-print",
  "erly-ei-term",
  "erly-epmd-tokio",
@@ -3073,6 +3074,15 @@ dependencies = [
  "base64",
  "erly-crashdump",
  "erly-symbols",
+]
+
+[[package]]
+name = "erly-dialect"
+version = "0.1.0"
+dependencies = [
+ "erly-etf",
+ "erly-symbols",
+ "num-bigint",
 ]
 
 [[package]]

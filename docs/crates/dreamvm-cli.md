@@ -44,12 +44,15 @@ The command parser in `src/lib.rs` is authoritative. Keep the user-facing
 [command-line guide](../reference/dreamvm-cli.md) in step when commands or exit
 behavior change.
 
-The parser also owns the hidden `__native-cost-subject` maintainer seam. It is
-not a public command: the fail-closed measurement script binds it to an exact
-census row and canonical ETF sample. The script also requires a reviewed
-repeatable, side-effect-free execution contract. Observation eligibility is
-separate from scheduler policy: a source-explicit constant may be observed
-without becoming eligible for an overlay. The boundary is described in the
+In the default composition, the parser also owns the hidden
+`__native-cost-subject` maintainer seam. It is not a public command: the
+fail-closed measurement script binds it to an exact census row and canonical
+ETF sample. The script also requires a reviewed repeatable, side-effect-free
+execution contract. Observation eligibility is separate from scheduler policy:
+a source-explicit constant may be observed without becoming eligible for an
+overlay. Selected lexical callbacks require call-owned process context, so the
+selected composition reports their declarations but rejects this standalone
+measurement entry. The boundary is described in the
 [native-cost measurement runbook](../perf/native-cost-calibration.md).
 
 The `erl` compatibility path preserves the group-leader device's formatter
@@ -118,12 +121,15 @@ This crate owns:
   `dreamvm build`; and
 - read-only, executable-specific composition of the stateless, process, and
   environment native-registration inventories for `inspect native-costs`; and
-- the hidden, stateless-only native measurement subject used by maintainer
-  instrumentation, including its observation and outcome refusal boundary.
+- the default composition's hidden, stateless-only native measurement subject
+  used by maintainer instrumentation, including its observation and outcome
+  refusal boundary.
 
 Default BEAM startup reports both native import and typed app-env registration
 status. The selected term-kernel composition reports imports only and emits no
 app-env warnings because that public accessor surface is not available there.
+Its native-cost report reads the lexical stateless and process registration
+inventories without invoking those callbacks.
 
 The following concerns belong elsewhere:
 

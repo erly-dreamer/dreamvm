@@ -97,6 +97,7 @@ erly-cookie = { workspace = true }
 # ETF term type used as ApplyEntry::args elements when building an in-memory
 # BootScript for run_start_apps (Phase 6.0). Same format crate dreamvm-code-server uses.
 erly-etf = { workspace = true }
+erly-dialect = { workspace = true }
 erly-symbols = { workspace = true }
 # The `erl_call` compatibility entry's term surface: `-a 'Mod Fun Args'` is
 # parsed with the same `ei_format` dialect scanner the C tool uses, and every

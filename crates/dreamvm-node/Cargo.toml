@@ -45,6 +45,9 @@ dreamvm-sched = { path = "../dreamvm-sched" }
 # dependency; node-substrate has no production edge back to dreamvm-node.
 dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
 erly-node-tokio = { workspace = true }
+# Selected distribution publication builds the sans-io prepared frame types
+# directly before handing them to the Tokio transport adapter.
+erly-erldist = { workspace = true }
 erly-erldist-tokio = { workspace = true }
 # Owns the optional in-process EPMD service behind `EpmdLease`; callers can
 # share one lease across multiple local nodes without managing an `epmd` binary.
@@ -90,7 +93,6 @@ dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-fiber = { path = "../dreamvm-fiber", default-features = false }
 dreamvm-messaging = { path = "../dreamvm-messaging" }
 dreamvm-nif = { path = "../dreamvm-nif" }
-erly-erldist = { workspace = true }
 erly-etf = { workspace = true }
 erly-genserver-core = { workspace = true }
 erly-node-substrate = { workspace = true }

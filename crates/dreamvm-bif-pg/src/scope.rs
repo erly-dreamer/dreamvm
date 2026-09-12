@@ -14,8 +14,8 @@
 //! ## Sharing one client
 //!
 //! `PgClient` takes `&self` on queries but the BIF dispatch layer needs to
-//! share one connection across multiple calls. An `Arc` lets
-//! [`crate::dispatch::PgBifDispatch`] hand out cloneable scope references
+//! share one connection across multiple calls. An `Arc` lets the default
+//! runtime's `PgBifDispatch` hand out cloneable scope references
 //! without serializing whole network round trips.
 //!
 //! The client is safe to share directly because its async driver task owns the

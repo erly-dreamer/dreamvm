@@ -974,7 +974,12 @@ fn publish_worker_ops(
 
     let sends = scheduler.dist_outbox().take_sends();
     if !sends.is_empty() {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         publish!(WorkerDistOp::Sends(crate::driver::detach_dist_sends(sends)));
+        #[cfg(feature = "term-heap-kernel-migration")]
+        publish!(WorkerDistOp::Sends(crate::driver::detach_owned_dist_sends(
+            sends
+        ),));
     }
 
     let demonitors = scheduler.dist_outbox().take_demonitors();

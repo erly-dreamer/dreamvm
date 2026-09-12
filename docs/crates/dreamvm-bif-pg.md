@@ -42,15 +42,15 @@ These cover Phoenix.PubSub's pg-based broadcast membership query surface.
   distribution adapter and RPC correlation state; each caller receives its
   own reply channel. Concurrent reads can therefore remain in flight on one
   connection without an outer mutex holding them behind a network round trip.
-- `PgBifDispatch`: stateful dispatch table holding `Arc<PgScope>` and
+- `PgBifDispatch` (default composition): stateful dispatch table holding `Arc<PgScope>` and
   `Arc<AtomTable>`. Exposes `lookup(module, fn, arity) -> Option<PgBifId>`
   and `dispatch(id, args) -> Result<NativeOutcome, Exception>`. Wait-bearing
   RPCs park the calling process through the shared native-trap seam.
-- `PgHostBifDispatch`: the local-host dispatch table. Its task-owned mutable
+- `PgHostBifDispatch` (default composition): the local-host dispatch table. Its task-owned mutable
   state is reached through the host command lane, so `dispatch` takes `&self`
   and one table can be shared by concurrent scheduler workers without an
   exclusive wrapper lock.
-- `term_conv`: pg BIF argument and result conversion. Group names route
+- `term_conv` (default composition): pg BIF argument and result conversion. Group names route
   through the canonical `dreamvm_etf::dream_to_etf` /
   `dreamvm_etf::etf_to_dream_in_domain` rather than a crate-local converter:
   OTP's `-type group() :: term().` is unguarded, so every term DREAM can
@@ -72,9 +72,12 @@ The `BifFn` function-pointer pattern (from `dreamvm-error`) used by
 `dreamvm-bif-erlang`, `dreamvm-bif-crypto`, and `dreamvm-bif-lists` is for
 **stateless** BIFs. The pg BIFs are backed by live async infrastructure
 (`PgScope` holds a `PgClient`; `PgHostBifDispatch` holds a `PgHostHandle`).
-`PgBifDispatch` / `PgHostBifDispatch` are struct-based dispatch tables that
-carry that state. Stateless BIFs use `BifFn` pointers; stateful / network BIFs
-use struct-dispatch.
+`PgBifDispatch` / `PgHostBifDispatch` are the default composition's
+struct-based dispatch tables that carry that state. Stateless BIFs use
+`BifFn` pointers; stateful / network BIFs use struct-dispatch. The selected
+term composition excludes those legacy `Term` tables entirely. Its lexical
+provider retains the same live host and publishes the trap through
+`NativeOutcome::TrapFuture`.
 
 This exemption from ADR 0003 is **permanent** (ADR 0003 amendment, commit
 `c4d9d4e`, 2026-06-04). Forcing pg into the free-function shim model would

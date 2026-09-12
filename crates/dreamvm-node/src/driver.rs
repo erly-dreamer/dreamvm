@@ -13,19 +13,23 @@ use std::time::Duration;
 use dreamvm_distribution::term_conv::{
     SelectedOwnedEtfEncodeProgress, SelectedOwnedEtfEncodeSession,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_process::OffVmRemoteChannelTarget;
 use dreamvm_process::{
-    OffVmRemoteAction, OffVmRemoteChannelTarget, PendingDistDemonitor, PendingDistExit,
-    PendingDistLink, PendingDistLinkExit, PendingDistLinkExitDrain, PendingDistMonitor,
-    PendingDistRelationshipNoproc, PendingDistSpawnLink, PendingDistSpawnMonitor,
-    PendingDistSpawnReply, PendingDistSpawnRequest, PendingDistUnlink,
+    OffVmRemoteAction, PendingDistDemonitor, PendingDistExit, PendingDistLink, PendingDistLinkExit,
+    PendingDistLinkExitDrain, PendingDistMonitor, PendingDistRelationshipNoproc,
+    PendingDistSpawnLink, PendingDistSpawnMonitor, PendingDistSpawnReply, PendingDistSpawnRequest,
+    PendingDistUnlink,
 };
 use dreamvm_resources::{DistEvent, DistInboxSender, DistMonitorObject, DistMonitorRecipient};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::{OwnedBatchDrain, SelectedEtfExitEnvelope, SelectedEtfExitReason};
 use dreamvm_sched::{NoprocReply, RunResult, Scheduler};
+use dreamvm_term::Pid as DreamPid;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::Term;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::{DeferredMagicReferenceSave, OwnedTerm};
-use dreamvm_term::{Pid as DreamPid, Term};
+use dreamvm_term::{DeferredMagicReferenceSave, OwnedTerm, Ref as DreamRef};
 #[cfg(feature = "term-heap-kernel-migration")]
 use erly_erldist::{
     PreencodedEtfTerm, PreparedDistFrame, PreparedDistSend, PreparedDistSendFailureKind,
@@ -1275,7 +1279,14 @@ impl SelectedDistSpawnHead {
     }
 
     fn fail_noconnection(self, scheduler: &mut Scheduler) -> SelectedDistSpawnDrive {
-        deliver_noconnection_spawn_reply(self.requester, self.request_ref, scheduler);
+        // Pids and references are canonical scalar identities. Clone them out
+        // because this durable head implements Drop to retire an unfinished
+        // owned payload, even though this terminal has already consumed it.
+        deliver_noconnection_spawn_reply(
+            self.requester.clone(),
+            self.request_ref.clone(),
+            scheduler,
+        );
         SelectedDistSpawnDrive::Complete
     }
 }
@@ -1435,7 +1446,7 @@ impl SelectedDistSpawnReplyHead {
                             }
                             Failure::Precommit(PreparedFrameCommitFailure::Publication {
                                 error,
-                                frame,
+                                ..
                             }) => match error {},
                             Failure::Routability { frame, .. } => {
                                 drop(frame);
@@ -2325,6 +2336,7 @@ pub(crate) async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler:
             // started, and that function's whole body is
             // `self() ! {nodedown, Node}` (`erlang.erl:12546`). A successful
             // dial leaves the watch armed for the real disconnect.
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             if let Ok(node_atom) = erly_symbols::Atom::from_utf8(req.node.as_str().as_bytes()) {
                 scheduler.fire_node_monitors(&node_atom);
             }

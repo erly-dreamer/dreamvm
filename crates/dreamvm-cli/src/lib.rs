@@ -1320,6 +1320,7 @@ mod daemon_cmd;
 mod doctor_cmd;
 // `dreamvm run` result pretty-printing: format the returned term through the VM's
 // real `io_lib:format` so wide results line-wrap byte-identically to `erl`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod result_format;
 // HTTP health probe server for k8s deployments (#77).
 // Shared with `daemon_cmd` via the module path `crate::health_probe`.
@@ -2646,21 +2647,38 @@ fn cmd_run(
     // run subcommand, which must support process-bearing modules.
     match vm.run_scheduled(&module, &function, &args) {
         Ok(result) => {
-            // Match `erl -noshell -eval 'io:format("~p~n",[T])'`: drive the VM's
-            // real `io_lib:format` so a wide result line-wraps (io_lib_pretty)
-            // byte-identically to C BEAM. The rendered string already carries the
-            // trailing `~n`, so it is written raw. If io_lib is unavailable (no
-            // embedded OTP) or the format call fails, fall back to the flat
-            // single-line `Display` -- the prior behaviour.
-            match result_format::pretty_format_result(
-                &mut vm,
-                &result,
-                code_sources.bundle.otp_archive(),
-            ) {
-                Some(rendered) => print!("{rendered}"),
-                None => println!("{result}"),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                // Match `erl -noshell -eval 'io:format("~p~n",[T])'`: drive the
+                // VM's real `io_lib:format` so a wide result line-wraps
+                // (io_lib_pretty) byte-identically to C BEAM. The rendered string
+                // already carries the trailing `~n`, so it is written raw. If
+                // io_lib is unavailable (no embedded OTP) or the format call
+                // fails, fall back to the flat single-line `Display`, the prior
+                // behaviour.
+                match result_format::pretty_format_result(
+                    &mut vm,
+                    &result,
+                    code_sources.bundle.otp_archive(),
+                ) {
+                    Some(rendered) => print!("{rendered}"),
+                    None => println!("{result}"),
+                }
+                ExitCode::from(EXIT_SUCCESS)
             }
-            ExitCode::from(EXIT_SUCCESS)
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                match dreamvm_etf::owned_to_etf(result) {
+                    Ok(result) => {
+                        println!("{}", erly_dialect::Dialect::Erlang.term(&result));
+                        ExitCode::from(EXIT_SUCCESS)
+                    }
+                    Err(error) => {
+                        eprintln!("error: cannot format selected result: {error}");
+                        ExitCode::from(EXIT_INTERNAL)
+                    }
+                }
+            }
         }
         Err(dreamvm::VmError::UnknownModule(name)) => {
             eprintln!("error: no module named {name:?} was loaded");
@@ -2677,7 +2695,13 @@ fn cmd_run(
         Err(dreamvm::VmError::CallError(interp_err)) => {
             use dreamvm_interp::InterpError;
             match interp_err {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 InterpError::Exception(exc) => {
+                    eprintln!("error: runtime exception: {exc:?}");
+                    ExitCode::from(EXIT_EXCEPTION)
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                InterpError::OwnedUncaughtException(exc) => {
                     eprintln!("error: runtime exception: {exc:?}");
                     ExitCode::from(EXIT_EXCEPTION)
                 }
