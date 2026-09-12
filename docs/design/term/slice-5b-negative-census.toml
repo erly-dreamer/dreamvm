@@ -30,7 +30,7 @@ current_debt_loci = 1
 
 [[category]]
 name = "owning-term"
-current_debt_loci = 5855
+current_debt_loci = 5852
 
 [[debt]]
 profile = "selected-beam"
@@ -43550,30 +43550,6 @@ category = "owning-term"
 path = "crates/dreamvm-jit-cranelift/src/compiler.rs"
 owner = "dreamvm_jit_cranelift::compiler::fn inline_module_value[0]"
 ast_path = "body/owning-term[0]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-jit-cranelift/src/compiler.rs"
-owner = "dreamvm_jit_cranelift::compiler::fn run_or_interpret[0]"
-ast_path = "body/owning-term[0]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-jit-cranelift/src/compiler.rs"
-owner = "dreamvm_jit_cranelift::compiler::fn run_or_interpret[0]"
-ast_path = "body/owning-term[1]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-jit-cranelift/src/compiler.rs"
-owner = "dreamvm_jit_cranelift::compiler::fn run_or_interpret[0]"
-ast_path = "body/owning-term[2]"
 construct = "Term"
 
 [[debt]]

@@ -336,9 +336,11 @@ valid BEAM program can overflow the scheduler thread's machine stack.
 
 The crate builds without unsafe code by default. Its `unsafe-jit` feature
 enables raw register access and transfer of control to generated machine code;
-without that feature, `run_or_interpret` remains a safe interpreter path. The
-workspace's normal CLI feature set enables JIT execution, while an
-interpreter-only CLI build remains supported and tested.
+without that feature, the default term profile's `run_or_interpret` remains a
+safe interpreter path. The selected term heap profile omits that schedulerless
+owning-term entry while retaining Cranelift IR lowering, object emission, and
+artifact inspection. The workspace's normal CLI feature set enables JIT
+execution, while an interpreter-only CLI build remains supported and tested.
 
 Every `unsafe-jit` composition also selects the term crate's temporary
 `legacy-owning-term-abi` requirement. `CraneliftLeafJit` owns that zero-sized
@@ -1496,7 +1498,8 @@ The crate exposes these groups of maintainer-facing API:
 
 - `JitCompiler`, `CompiledFunction`, `JitCache`, and `JitError` for compilation
   and cache tests;
-- `run_or_interpret` for the safe compile-or-fallback path;
+- `run_or_interpret` in the default term profile for the safe
+  compile-or-fallback path;
 - `NativeDiagnosticBatch` and observed compiler and artifact entry points for
   exact opt-in native diagnostic evidence;
 - `NativeLiveCodeRecorder`, `NativeLiveCodeCaptureClock`, and

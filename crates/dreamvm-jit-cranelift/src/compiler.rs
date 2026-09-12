@@ -122,12 +122,14 @@ use smallvec::SmallVec;
 
 use dreamvm_bif_erlang::{BifTable, IntFastOp};
 use dreamvm_code_server::ActivatedExecutionModule;
-use dreamvm_interp::{CostModel, InterpError, NativeRecursionSite, StandardCost, call_function};
+use dreamvm_interp::{CostModel, NativeRecursionSite, StandardCost};
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_interp::{
     DispatchStep, NativeRecursionYieldState, call_function_shared,
     call_function_shared_with_bif_table, call_function_shared_with_epoch_and_bif_table,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_interp::{InterpError, call_function};
 #[cfg(feature = "test-observability")]
 use dreamvm_ir::CompilerExecutionIr;
 use dreamvm_ir::{
@@ -1609,6 +1611,7 @@ pub struct JitCache {
     pub dispatch: DispatchTable,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum JitCacheLookup<'a> {
     Compiled(#[allow(dead_code)] &'a CompiledFunction),
     InterpreterOnly,
@@ -1651,6 +1654,7 @@ impl JitCache {
         self.retire_key(&cache_key(module, name, arity));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn lookup(&self, key: &CacheKey) -> JitCacheLookup<'_> {
         if let Some(compiled) = self.compiled.get(key) {
             JitCacheLookup::Compiled(compiled)
@@ -1668,6 +1672,7 @@ impl JitCache {
     }
 
     /// Mark a function as interpreter-only.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn mark_interpreter_only(&mut self, module: &DreamModule, name: &AtomIndex, arity: u32) {
         self.interpreter_only
             .insert(cache_key(module, name, arity), ());
@@ -19682,6 +19687,7 @@ fn unsupported_name(
 /// (observed as dialyzer `erl_types` `#c{}` corruption). So
 /// drain only true SCC members and keep the call-outs owned by the entry, which
 /// the cache retains for exactly as long as this SCC's code can run.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn insert_compiled_with_siblings(
     cache: &mut JitCache,
     module: &DreamModule,
@@ -19726,6 +19732,7 @@ fn insert_compiled_with_siblings(
 /// Returns the interpreter's `InterpError` when the fallback interpreter run
 /// fails. Compilation failures never surface here: they are recorded as
 /// interpreter-only in the cache and the function runs interpreted.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn run_or_interpret(
     cache: &mut JitCache,
     compiler: &mut JitCompiler,

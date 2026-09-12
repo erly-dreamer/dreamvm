@@ -1021,9 +1021,12 @@ the service may bind it.
 
 - Frontier: `OPEN`.
 - Evidence: [`run_or_interpret`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs).
-- Current authority: direct callers compile, insert into `JitCache`, and invoke
-  native text without a live scheduler, code server, VM generation, or module
-  table. This is useful for tests and benchmarks but is a publication bypass.
+- Current authority: in the default and legacy-native profiles, direct callers
+  compile, insert into `JitCache`, and invoke native text without a live
+  scheduler, code server, VM generation, or module table. This is useful for
+  tests and benchmarks but is a publication bypass. The selected term heap
+  profile omits the standalone route and retains only lowering and artifact
+  inspection.
 - Identity: product/source follow the compiler; text is per-compiler arena
   address; VM/generation explicitly absent.
 - C4/C5 destination: either construct a real isolated VM generation and consume

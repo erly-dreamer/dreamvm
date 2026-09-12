@@ -19,9 +19,11 @@
 //! dreamvm_interp::register_leaf_jit_factory(move || hook);
 //! ```
 //!
-//! For standalone compile-and-run tests, [`run_or_interpret`] drives one
-//! function through the cache and falls back to the interpreter on any
-//! failure.
+//! In the default term profile, standalone compile-and-run tests can use
+//! `run_or_interpret` to drive one function through the cache and fall back to
+//! the interpreter on any failure. The selected term heap profile omits this
+//! schedulerless owning-term route while retaining lowering and artifact
+//! inspection.
 //!
 //! ## How the JIT relates to the interpreter
 //!
@@ -51,8 +53,8 @@
 //!
 //! ## Main entry points
 //!
-//! - [`run_or_interpret`] compiles (if needed) and runs one function, falling
-//!   back to the interpreter on any failure.
+//! - In the default term profile, `run_or_interpret` compiles (if needed) and
+//!   runs one function, falling back to the interpreter on any failure.
 // `leaf_jit_factory` is re-exported only under `unsafe-jit`. Linking it
 // unconditionally makes `cargo doc` on the default feature set emit
 // "unresolved link to `leaf_jit_factory`", so the bullet carries the link in
@@ -98,11 +100,13 @@
 //!
 //! ## Runtime stance and safety
 //!
-//! The default build forbids unsafe code: [`run_or_interpret`] stays an
-//! interpreter path and no native code is generated or executed. The
-//! `unsafe-jit` feature enables raw register access and transfer of control to
-//! generated machine code. Generated code trusts validated IR and runtime-owned
-//! frame invariants; it is not a hostile-code sandbox.
+//! Without `unsafe-jit`, the default term profile forbids unsafe code and
+//! `run_or_interpret` stays an interpreter path. The selected term heap profile
+//! removes that schedulerless owning-term entry while preserving safe lowering
+//! and artifact inspection. The `unsafe-jit` feature enables raw register
+//! access and transfer of control to generated machine code. Generated code
+//! trusts validated IR and runtime-owned frame invariants; it is not a
+//! hostile-code sandbox.
 
 // Per ADR 0009 section 4: forbid unsafe_code in the default build.
 // The `unsafe-jit` feature enables the unsafe shim implementations in
@@ -329,15 +333,17 @@ pub use code_observation::{
     JitNativePublicationSite, JitNativeReturnSite, JitNativeReturnStatus,
     JitNativeSemanticExitSite,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use compiler::run_or_interpret;
 pub use compiler::{
     CompiledFunction, ExtTargetView, ExtView, JitCache, JitCompiler, JitError,
     NativeDiagnosticBatch, StaticArtifactEmissionError, StaticDefinitionProjection,
     StaticEntryRejection, StaticModuleAotProjection, StaticModuleArtifact,
     StaticSourceEntryAdmission, StaticSourceEntryProjection, emit_static_module_artifact,
     emit_static_module_artifact_with_diagnostics, ext_caller_lowerings, jit_cache_insertions,
-    lattice_activations, project_static_module_aot, recursive_scc_lowerings, run_or_interpret,
-    static_artifact_key, static_bif_callext_lowerings, static_entry_native_attempts,
-    static_entry_native_completions, static_entry_native_resumes,
+    lattice_activations, project_static_module_aot, recursive_scc_lowerings, static_artifact_key,
+    static_bif_callext_lowerings, static_entry_native_attempts, static_entry_native_completions,
+    static_entry_native_resumes,
 };
 #[cfg(feature = "unsafe-jit")]
 pub use compiler::{CraneliftLeafJit, execute_jit, leaf_jit_factory};
