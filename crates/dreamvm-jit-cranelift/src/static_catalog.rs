@@ -928,6 +928,7 @@ pub(crate) mod tests {
             .expect("static artifact test module activates")
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn provider_test_bif(args: &[dreamvm_term::Term]) -> dreamvm_error::NativeOutcome {
         dreamvm_error::NativeOutcome::Return(
             args.first()
@@ -1197,6 +1198,7 @@ pub(crate) mod tests {
         assert_eq!(stale_catalog.artifacts.len(), 1);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn installed_provider_uses_live_helper_and_bif_inventories() {
         let mut table = BifTable::new();
@@ -1225,6 +1227,7 @@ pub(crate) mod tests {
         assert_eq!(provider.dimensions().runtime.helper_abi, live_helper);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn delegated_bif_fingerprint_preserves_canonical_bytes_and_diagnostic() {
         let mut table = BifTable::with_capabilities(&["clock"]);

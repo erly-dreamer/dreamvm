@@ -22253,6 +22253,8 @@ mod tests {
         Fingerprint, ObjectFormat, RuntimeIdentity, TEXT_ARTIFACT_UNAVAILABLE_COSTS, TargetSpec,
     };
     use dreamvm_term::VmIdentityDomain;
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    use dreamvm_term::VmIdentityRuntimeOwner;
 
     #[test]
     fn every_catalog_helper_lowers_indirectly_without_an_external_declaration() {
@@ -22414,12 +22416,35 @@ mod tests {
         DreamModule::with_defaults(atom_image, module, function_irs, lowered, offsets)
     }
 
+    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
     fn activate_test_module(module: DreamModule) -> Arc<ActivatedExecutionModule> {
         let atoms = Arc::new(AtomTable::default());
         let mut code_server = CodeServer::new(VmIdentityDomain::new(), atoms);
         code_server
             .activate_default_direct(Arc::new(module))
             .expect("synthetic module activates")
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    fn activate_test_module(module: DreamModule) -> Arc<ActivatedExecutionModule> {
+        let vm = VmIdentityDomain::new();
+        let runtime_owner = VmIdentityRuntimeOwner::new(vm.clone());
+        let (_term_owner, lease) = runtime_owner
+            .claim_term_domain_owner()
+            .expect("one test VM claims one term domain");
+        let atoms = Arc::new(AtomTable::default());
+        let mut code_server = CodeServer::new(vm, atoms);
+        let module = Arc::new(module);
+        let info = module.loaded_info();
+        let mut claim = code_server
+            .reserve_module_activation(module, info, None)
+            .expect("synthetic module activation reserves");
+        claim
+            .prepare_activation(&lease)
+            .expect("synthetic module activates in the selected term domain");
+        code_server
+            .complete_activated_direct(claim.into_prepared().expect("activation is prepared"))
+            .expect("synthetic activated module completes without publication")
     }
 
     fn activated_function(
@@ -25474,7 +25499,24 @@ mod tests {
     #[test]
     fn production_static_emission_seam_returns_one_exact_product() {
         let bif_table = BifTable::new();
-        let module = lowered_fixture_module("bin_match", &bif_table);
+        let list_to_tuple = bif_table
+            .lookup("erlang", "list_to_tuple", 1)
+            .expect("the active production table registers erlang:list_to_tuple/1");
+        let module = lowered_fixture_module("list_to_tuple_selected", &bif_table);
+        assert!(module.instructions.iter().any(|instruction| {
+            let Instruction::CallExt { arity, dest } = instruction else {
+                return false;
+            };
+            *arity == 1
+                && dest.arity == 1
+                && dest.bif_ref() == Some(list_to_tuple)
+                && module
+                    .atom(dest.module)
+                    .is_some_and(|atom| atom.as_str() == "erlang")
+                && module
+                    .atom(dest.function)
+                    .is_some_and(|atom| atom.as_str() == "list_to_tuple")
+        }));
         let fixture_key = persistent_test_key(module.metadata.source_identity);
         let key = static_artifact_key(
             module.metadata.source_identity,
@@ -25489,10 +25531,10 @@ mod tests {
 
         let first = emit_static_module_artifact(&module, &key, &bif_table)
             .expect("production static emission")
-            .expect("bit-syntax fixture has admitted definitions");
+            .expect("selected-BIF fixture has admitted definitions");
         let second = emit_static_module_artifact(&module, &key, &bif_table)
             .expect("repeated production static emission")
-            .expect("bit-syntax fixture has admitted definitions");
+            .expect("selected-BIF fixture has admitted definitions");
         assert_eq!(first, second);
         first
             .manifest()
