@@ -45,8 +45,9 @@ covered by the durable holder or boundary that supplies them.
 
 The compile-time tripwires are:
 
-- [`Boxed`](../../../crates/dreamvm-term/src/tagged.rs) and
-  `MigrationTermFamily`, which exhaustively name physical term families;
+- [`Boxed`](../../../crates/dreamvm-term/src/tagged.rs), which exhaustively
+  names legacy owning-Term physical families, and `MigrationTermFamily`, which
+  exhaustively names the selected B5 admission families;
 - `RootCategory::ALL` and `RootInventory`, which classify process roots;
 - the exhaustive process, task, inbox, and timer owner splits used to build a
   `RootScope`;
@@ -359,7 +360,6 @@ spills, and side exits can carry any family.
 | Bridge | Current value | Owner | Delete or replace when |
 | --- | --- | --- | --- |
 | Private `ExecutionWord`, safe proof backend, and term-only owner core | Freezes the selected bit encoding, strict-provenance projection, stale-ticket rejection, complete-scan reuse premise, inert-word `Send + Sync`, safe-owner `Send + !Sync`, and thread-bound projection and mutation authority without a production mint. Slice 4 joins the marker, two prototype direct spaces, lazy cold directory, guarded sole-owner Fragment attachment, nonowning capability, borrowed projection, and immediate scan in one private move-only owner. Both 5a packets are complete: the category seal supplies exact ranges and retained typed zeros, and the owner-bound adapter supplies weak scan identity plus shallow exact-owner word admission while keeping `Term` holders. | `dreamvm-term`, `dreamvm-gc`, and `dreamvm-sched` | Bind the completed adapter, words, and owner through the atomic 5b `ProcessHeap` replacement, convert every holder, and keep every proof-only constructor unreachable from production. |
-| `legacy_family_bridge` | Exhaustively classifies families and their trace or manifest obligations. | `dreamvm-term` | Retain the classifier, but replace owning per-object payloads with the closed descriptor child forms and persistent-root HAMT store before V1a. Delete each family arm after its migration. |
 | `LegacyProcessTerm` and `LegacyDetachedTerm` | Move-only wrappers around current `Term` and `OffHeapTerm`. | `dreamvm-gc` | Replace, rather than embed, them with closed RegionSet or immutable-range descriptors and typed manifest leases before a production word constructor. |
 | Zero-sized migration witness in `ProcessHeap` | Proves feature composition without changing layout or production storage. | `dreamvm-gc` | C1 slice 5b replaces it, the young and old vectors, and `HeapRegions` with one real `RegionSetOwner`. No additive sidecar survives. |
 | `LegacyRootsetAdapter` | Consumes the verified representation-neutral category seal and reuses its allocation as a `Rootset<'_>` of mutable `Term` slots. It no longer classifies or counts roots. | `dreamvm-sched` | Delete the Term-only consumer when 5a's owner-bound `ExecutionWord` adapter enters the atomic 5b holder conversion. |

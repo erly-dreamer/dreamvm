@@ -1764,12 +1764,12 @@ occupied state and private handle are deleted. They never defined 5b
 receipt, and the attachment item remains unselected until fresh current-main
 evidence closes 5c.
 
-The feature-gated
-[legacy family bridge](../../perf/experiments/term-heap-family-bridge.md)
-exhaustively classifies every current physical family, rejects process HAMTs,
-and records future binary, resource, magic, identity, literal, and legacy
-manifest obligations. Its current owning wrappers are proof inputs only. V0
-replaces them with `owner-descriptor-v1` before a family constructor crosses.
+The selected B5 storage kernel retains one closed term-family admission table
+and the `owner-descriptor-v1` code mapping. The temporary owning-Term
+[family bridge](../../perf/experiments/term-heap-family-bridge.md), including
+its classifier, child-slot visitor, marker traits, and branded wrappers, is
+deleted. No current process or Fragment path can acquire authority through
+that adapter.
 
 ### V1a: atomic interpreter list and tuple kernel
 
@@ -2566,15 +2566,11 @@ smallest alternative that can satisfy it.
   builder, backing, directory, seal, manifest, RegionSet, projection, or GC
   consumer has landed. The focused evidence lives in the
   [term heap word packet](../../perf/experiments/term-heap-word-proof.md).
-- The one-way compile-time family boundary classifies ownership and scanner
-  obligations for every current physical family. Process HAMTs fail admission
-  until their detached semantic adapters close, all ordinary container slots
-  are exposed, and future external leaves retain their exact manifest kinds.
-  Fresh per-callback brands
-  prevent an admitted owner from escaping or entering a different heap's
-  scope. Its current owning wrappers must be replaced by the separated
-  resident and immutable descriptor child owners before production use. The
-  focused evidence lives in the
+- The selected B5 admission metadata exhaustively maps the closed logical term
+  family set to direct storage or exact descriptor records. The former
+  owning-Term classifier, child-slot visitor, marker traits, branded wrappers,
+  and rejection vocabulary are deleted. The closed experiment record remains
+  in the
   [legacy family bridge packet](../../perf/experiments/term-heap-family-bridge.md).
 - Feature-on VM admission rejects the shared legacy owning-term ABI required by
   every dynamic JIT and retained AOT entry. Safe lowering and AOT object

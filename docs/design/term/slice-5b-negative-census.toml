@@ -30,7 +30,7 @@ current_debt_loci = 1
 
 [[category]]
 name = "owning-term"
-current_debt_loci = 5840
+current_debt_loci = 5834
 
 [[debt]]
 profile = "selected-beam"
@@ -44947,30 +44947,6 @@ construct = "Term"
 [[debt]]
 profile = "selected-beam"
 category = "owning-term"
-path = "crates/dreamvm-term/src/legacy_family_bridge.rs"
-owner = "dreamvm_term::legacy_family_bridge::impl LegacyFamilyBridge[0]::fn classify[0]"
-ast_path = "body/owning-term[0]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-term/src/legacy_family_bridge.rs"
-owner = "dreamvm_term::legacy_family_bridge::impl LegacyFamilyBridge[0]::fn visit_process_child_slots[0]"
-ast_path = "body/owning-term[0]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-term/src/legacy_family_bridge.rs"
-owner = "dreamvm_term::legacy_family_bridge::impl LegacyFamilyBridge[0]::fn visit_process_child_slots[0]"
-ast_path = "body/owning-term[1]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
 path = "crates/dreamvm-term/src/match_context.rs"
 owner = "dreamvm_term::match_context::impl BinaryMatchContext[0]::fn get_binary[0]"
 ast_path = "body/owning-term[0]"
@@ -45469,14 +45445,6 @@ profile = "selected-beam"
 category = "owning-term"
 path = "crates/dreamvm-term/src/tagged.rs"
 owner = "dreamvm_term::tagged::fn match_context_mut_unique[0]"
-ast_path = "body/owning-term[0]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-term/src/tagged.rs"
-owner = "dreamvm_term::tagged::fn migration_family[0]"
 ast_path = "body/owning-term[0]"
 construct = "Term"
 
@@ -46381,22 +46349,6 @@ profile = "selected-beam"
 category = "owning-term"
 path = "crates/dreamvm-term/src/term.rs"
 owner = "dreamvm_term::term::impl SortedMap[0]::fn as_slice[0]"
-ast_path = "body/owning-term[1]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-term/src/term.rs"
-owner = "dreamvm_term::term::impl SortedMap[0]::fn entries_mut[0]"
-ast_path = "body/owning-term[0]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-term/src/term.rs"
-owner = "dreamvm_term::term::impl SortedMap[0]::fn entries_mut[0]"
 ast_path = "body/owning-term[1]"
 construct = "Term"
 

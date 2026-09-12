@@ -151,12 +151,12 @@ mod cons_pool;
 mod execution_word;
 mod float_fmt;
 mod identity;
-#[cfg(feature = "term-heap-kernel-migration")]
-mod legacy_family_bridge;
 #[cfg(feature = "legacy-owning-term-abi")]
 mod legacy_owning_term_abi;
 mod magic;
 pub mod match_context;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod migration_term_family;
 mod native_resource;
 #[allow(unsafe_code)]
 mod off_heap;
@@ -336,17 +336,14 @@ pub use identity::{
     LocalPidIdentityKey, LocalRefIdentityKey, NodeName, Pid, Port, Ref, magic_ref_counter_words,
     next_ref_counter, ref_counter_words, ref_counter_words_with_thread_id,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
-#[doc(hidden)]
-pub use legacy_family_bridge::{
-    LegacyExternalManifestKind, LegacyFamilyBridge, LegacyFamilyObligation, LegacyTraceFailure,
-    MigrationTermFamily, OwnerDescriptorFamilyCode,
-};
 #[cfg(feature = "legacy-owning-term-abi")]
 #[doc(hidden)]
 pub use legacy_owning_term_abi::LegacyOwningTermAbi;
 pub use magic::{MagicPayload, MagicReferenceRecovery, MagicReferenceSaveError};
 pub use match_context::{BinaryMatchContext, BitExtractError, BitPositionError, FieldFlags};
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use migration_term_family::{MigrationTermFamily, OwnerDescriptorFamilyCode};
 #[doc(hidden)]
 pub use native_resource::{
     NativeResourceAllocationLease, NativeResourceAllocationManifest, NativeResourceBinaryLease,

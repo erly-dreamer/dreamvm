@@ -550,8 +550,7 @@ impl SortedMap {
 
     /// Mutably borrow the underlying sorted pairs for a collector-controlled
     /// boxed-interior trace. The live copying collector evacuates each interior
-    /// key/value cons cell into to-space and rewrites the slot in place. The
-    /// migration bridge uses the same slots to prove future rewrite coverage.
+    /// key/value cons cell into to-space and rewrites the slot in place.
     ///
     /// # Why this does NOT break the sort invariant
     ///
@@ -564,9 +563,8 @@ impl SortedMap {
     /// traces are the only intended callers; a general public mutable accessor
     /// would invite a non-value-preserving edit, so this is scoped `pub(crate)`.
     ///
-    /// Gated to the mutually exclusive live arena or migration proof features
-    /// so it is not dead code in the default build.
-    #[cfg(any(feature = "unsafe-arena", feature = "term-heap-kernel-migration"))]
+    /// Gated to the live arena so it is not dead code in other builds.
+    #[cfg(feature = "unsafe-arena")]
     #[inline]
     pub(crate) fn entries_mut(&mut self) -> &mut [(Term, Term)] {
         &mut self.0

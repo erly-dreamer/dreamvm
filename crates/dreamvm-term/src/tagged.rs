@@ -389,44 +389,6 @@ pub(crate) fn classify(w: u64) -> Tag {
     }
 }
 
-/// Classify every current primary tag and boxed payload for the temporary
-/// one-way family migration ledger.
-///
-/// This safe facade lives in the tagged kernel so its `Boxed` match is
-/// exhaustive over the physical representation. Adding a boxed variant makes
-/// this proof fail to compile until the migration ledger classifies it.
-#[cfg(feature = "term-heap-kernel-migration")]
-pub(crate) fn migration_family(term: &Term) -> crate::legacy_family_bridge::MigrationTermFamily {
-    use crate::legacy_family_bridge::MigrationTermFamily;
-
-    let word = term.raw_word();
-    match classify(word) {
-        Tag::Small(_) | Tag::Atom(_) | Tag::Nil | Tag::NonValue => MigrationTermFamily::Immediate,
-        Tag::Cons => MigrationTermFamily::Cons,
-        Tag::Boxed => {
-            // SAFETY: `word` classified as the live boxed allocation owned by
-            // `term`; the returned borrow remains bounded by this function.
-            match unsafe { boxed_ref(word) } {
-                Boxed::BigInt(_) => MigrationTermFamily::BigInt,
-                Boxed::Float(_) => MigrationTermFamily::Float,
-                Boxed::Ref(_) => MigrationTermFamily::Ref,
-                Boxed::MagicRef(_) => MigrationTermFamily::MagicRef,
-                Boxed::Fun(_) => MigrationTermFamily::Fun,
-                Boxed::Port(_) => MigrationTermFamily::Port,
-                Boxed::Resource(_) => MigrationTermFamily::Resource,
-                Boxed::Pid(_) => MigrationTermFamily::Pid,
-                Boxed::Tuple(_) => MigrationTermFamily::Tuple,
-                Boxed::Map(_) => MigrationTermFamily::FlatMap,
-                Boxed::HamtMap(_) => MigrationTermFamily::HamtMap,
-                Boxed::Binary(_) => MigrationTermFamily::Binary,
-                Boxed::BitBinary(_) => MigrationTermFamily::BitBinary,
-                Boxed::MatchContext(_) => MigrationTermFamily::MatchContext,
-                Boxed::NativeRecord(_) => MigrationTermFamily::NativeRecord,
-            }
-        }
-    }
-}
-
 /// Fast small-integer probe: return the fixnum iff the word is a small int,
 /// WITHOUT building a full [`ReprView`].
 ///

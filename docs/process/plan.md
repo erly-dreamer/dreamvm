@@ -148,11 +148,13 @@ its production packages remain open.
 `RootInventory` is already scheduler authority. Under
 `term-heap-kernel-migration`, its selected schema counts and visits opaque
 `ExecutionWord` holders from the exact Process and interpreter owners, then
-retains that complete inventory through destination installation. The one-way
-family bridge, move-only transport, `DemandCell`, and owner-grant authority are
-production-safe lower components. Full holder conversion, the default
-collector switch, runtime consumption of every compiler and statepoint schema,
-and scheduler-shared text and code-lifetime integration remain unfinished.
+retains that complete inventory through destination installation. The
+move-only transport, `DemandCell`, and owner-grant authority are
+production-safe lower components. The obsolete owning-Term family bridge is
+deleted; B5 retains only its closed term-family admission and descriptor-code
+metadata. Full holder conversion, the default collector switch, runtime
+consumption of every compiler and statepoint schema, and scheduler-shared text
+and code-lifetime integration remain unfinished.
 
 ADR 0048 now governs production replacement across the arc. Each complete
 authority cuts over directly; repository history supplies comparison and

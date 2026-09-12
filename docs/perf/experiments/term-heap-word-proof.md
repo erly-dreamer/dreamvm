@@ -215,17 +215,17 @@ The kind decoder exhaustively tests all 256 byte values. Zero and every unused
 code are malformed.
 
 `object-header-v1` rejects every `0x80..=0x8f` code. Those codes remain only as
-the closed `OwnerDescriptorFamilyCode` metadata table in the legacy-family
-bridge, in the exact current family order: cons, bignum, float, reference,
-magic reference, fun, port, resource, pid, tuple, flat map, HAMT, binary, bit
-binary, match context, and native record. They never enter process or Fragment
-word storage and never prefix an opaque owning `Term` payload.
+the closed `OwnerDescriptorFamilyCode` metadata table used by selected B5, in
+the exact current family order: cons, bignum, float, reference, magic
+reference, fun, port, resource, pid, tuple, flat map, HAMT, binary, bit binary,
+match context, and native record. They never enter process or Fragment word
+storage and never prefix an opaque owning `Term` payload.
 
 Immediate values have no owner-descriptor code. Every non-immediate family has
 exactly one code, but that metadata carries no raw-word constructor, storage
-layout, owner capability, or projection operation. The exact family code keeps
-deletion monotonic: each migrated family removes one compatibility arm without
-leaving a legacy object kind in the word schema.
+layout, owner capability, or projection operation. The obsolete owning-Term
+classifier and compatibility arms are deleted; the code table remains only as
+the exhaustive selected B5 metadata mapping.
 
 ## Fragment-local storage and coordinates
 
