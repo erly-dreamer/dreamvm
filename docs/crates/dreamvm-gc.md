@@ -90,6 +90,10 @@ holders. It mints and recognizes the interpreter-only non-value sentinel,
 detaches one value or one shared-backing cohort, and unpacks an opaque built
 tuple into a fixed unpublished output array only after validating its complete
 shape. These helpers expose no execution word beyond caller-owned slots.
+The cohort form can remain in a move-only bounded detach session. Its exact
+root count and mutable visitor join the scheduler inventory, and its
+postcollection refresh rebinds lower publication receipts before the next
+step. Only the final step publishes the complete ordered `OwnedTermCohort`.
 
 Writable binary settlement is another purpose-bounded use of that sole scope.
 The GC facade admits the complete running inventory before preparing an active

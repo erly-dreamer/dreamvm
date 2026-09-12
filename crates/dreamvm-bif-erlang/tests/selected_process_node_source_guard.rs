@@ -96,7 +96,8 @@ fn one_direct_authority_covers_bif_call_tail_apply_and_nif_routes() {
 
     let scheduler = read("crates/dreamvm-sched/src/process_kernel.rs");
     assert!(scheduler.contains("settle_running_direct_process_bif"));
-    assert!(!scheduler.contains("ResidentBifTarget::Process"));
+    assert!(!scheduler.contains("ResidentBifTarget::Process("));
+    assert!(!scheduler.contains("ResidentBifTarget::Process {"));
     assert!(!scheduler.contains("invoke_resident_process_bif"));
 
     let direct = between(

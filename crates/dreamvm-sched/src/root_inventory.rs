@@ -21,7 +21,10 @@ use dreamvm_interp::{
     Process as InterpreterProcess, PublicCallRootAuthority,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_interp::{MapUpdateSemanticRootAdmission, PendingExceptionClassZeroRootAuthority};
+use dreamvm_interp::{
+    LexicalSemanticRootAdmission, MapUpdateSemanticRootAdmission,
+    PendingExceptionClassZeroRootAuthority,
+};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{
     DetachedProcessRootAuthority, Inbox, InboxFragmentRootAuthority, InboxRootKind,
@@ -134,6 +137,8 @@ define_root_categories! {
     ResidentGetMapElementsSource => (MutableSlots, "resident_get_map_elements_source"),
     ResidentMapUpdate => (MutableSlots, "resident_map_update"),
     ResidentSendDetach => (MutableSlots, "resident_send_detach"),
+    ResidentPersistentTermDetach => (MutableSlots, "resident_persistent_term_detach"),
+    ResidentLexicalSemantic => (MutableSlots, "resident_lexical_semantic"),
     ResidentNifInit => (MutableSlots, "resident_nif_init"),
     ResidentEts => (MutableSlots, "resident_ets"),
     ResidentWritableConstruction => (MutableSlots, "resident_writable_construction"),
@@ -515,6 +520,19 @@ struct MapQueryPostCollectionAuthority<'roots> {
     _marker: core::marker::PhantomData<&'roots mut ()>,
 }
 
+struct LexicalSemanticPostCollectionAuthority<'roots> {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    update_generation: u64,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    roots_len: usize,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    semantic_roots_len: usize,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    _marker: core::marker::PhantomData<&'roots mut ()>,
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 type YieldingMapSnapshotPostCollectionAuthority<'roots> =
     dreamvm_gc::ProcessRegionYieldingMapSnapshotPostCollection<'roots>;
@@ -532,6 +550,14 @@ struct YieldingMapSnapshotPostCollectionAuthority<'roots> {
 struct YieldingSemanticPairPostCollectionAuthority<'roots> {
     _marker: core::marker::PhantomData<&'roots mut ()>,
 }
+
+type ExecutionPostCollectionAuthorities<'roots> = (
+    Option<MapUpdatePostCollectionAuthority<'roots>>,
+    Option<MapQueryPostCollectionAuthority<'roots>>,
+    Option<LexicalSemanticPostCollectionAuthority<'roots>>,
+    Vec<YieldingMapSnapshotPostCollectionAuthority<'roots>>,
+    Option<YieldingSemanticPairPostCollectionAuthority<'roots>>,
+);
 
 /// Internal V1 subdivision of the native-statepoint root category.
 ///
@@ -699,6 +725,8 @@ pub(crate) struct RetainedZeroRoots<'roots> {
     map_update_post_collection: Option<MapUpdatePostCollectionAuthority<'roots>>,
     #[cfg(feature = "term-heap-kernel-migration")]
     map_query_post_collection: Option<MapQueryPostCollectionAuthority<'roots>>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    lexical_semantic_post_collection: Option<LexicalSemanticPostCollectionAuthority<'roots>>,
     #[cfg(feature = "term-heap-kernel-migration")]
     yielding_map_snapshot_post_collection: Vec<YieldingMapSnapshotPostCollectionAuthority<'roots>>,
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -2045,6 +2073,14 @@ impl RootCountPlan {
                 RootCategory::ResidentMapUpdate,
             ),
             (
+                InterpreterExecutionRootRole::ResidentPersistentTermDetach,
+                RootCategory::ResidentPersistentTermDetach,
+            ),
+            (
+                InterpreterExecutionRootRole::ResidentLexicalSemantic,
+                RootCategory::ResidentLexicalSemantic,
+            ),
+            (
                 InterpreterExecutionRootRole::ResidentNifInit,
                 RootCategory::ResidentNifInit,
             ),
@@ -3308,6 +3344,40 @@ pub(crate) enum RunningResidentNifInitDetachOutcome {
     DocumentReady { work_charged: usize },
 }
 
+/// Why one complete running inventory could not advance persistent-term input.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum RunningResidentPersistentTermDetachFailure {
+    Request(dreamvm_interp::ResidentPersistentTermFailure),
+    Source {
+        failure: dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+        work_charged: usize,
+        retry_safe: bool,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn persistent_term_detach_allocation_failure(
+    failure: &dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+) -> bool {
+    matches!(
+        failure,
+        dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Scratch
+            | dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Cohort(
+                dreamvm_term::OwnedTermCohortRejection::Storage,
+            )
+            | dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
+                dreamvm_term::RegionSetFragmentDetachRejection::AllocationFailure,
+            )
+    )
+}
+
+/// One bounded persistent-term input detach step under its owning interpreter.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum RunningResidentPersistentTermDetachOutcome {
+    Retry { work_charged: usize },
+    SourcesReady { work_charged: usize },
+}
+
 /// Why the complete running inventory could not qualify one native send.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct RunningResidentOwnedSendPreparationFailure {
@@ -3383,6 +3453,74 @@ impl<'roots> RunningRootInventory<'roots> {
         drop(retained);
         admission.mark_fulfilled();
         Ok(())
+    }
+
+    /// Fulfill one exact ordinary lexical descendant root.
+    pub(crate) fn fulfill_lexical_semantic_root(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        admission: &mut LexicalSemanticRootAdmission,
+    ) -> Result<
+        (),
+        dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure<RootInventoryAdmissionError>,
+    > {
+        if !admission.begin_fulfillment() {
+            return Err(dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::RootOrdinal);
+        }
+        let retained = heap_scope.fulfill_map_update_resident_semantic_root(
+            term_lease,
+            u64::try_from(admission.resume_ip())
+                .ok()
+                .and_then(|ip| ip.checked_add(1))
+                .ok_or(dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::RootOrdinal)?,
+            admission.source_role(),
+            admission.need(),
+            |owner_admission| {
+                let inventory = self.admit(owner_admission)?;
+                let source = inventory
+                    .category_global_ordinal(
+                        RootCategory::ResidentLexicalSemantic,
+                        admission.source_role(),
+                    )
+                    .ok_or(RootInventoryAdmissionError::Inventory(RootInventoryError {
+                        segment: RootCountSegment::Category(
+                            RootCategory::ResidentLexicalSemantic,
+                        ),
+                        declared: admission.source_role(),
+                        observed: inventory.ranges.ranges
+                            [RootCategory::ResidentLexicalSemantic.index()]
+                        .len,
+                    }))?;
+                let target = inventory
+                    .category_global_ordinal(
+                        RootCategory::ResidentLexicalSemantic,
+                        admission.target_role(),
+                    )
+                    .ok_or(RootInventoryAdmissionError::Inventory(RootInventoryError {
+                        segment: RootCountSegment::Category(
+                            RootCategory::ResidentLexicalSemantic,
+                        ),
+                        declared: admission.target_role(),
+                        observed: inventory.ranges.ranges
+                            [RootCategory::ResidentLexicalSemantic.index()]
+                        .len,
+                    }))?;
+                let (roots, zero) = inventory.into_process_region_install_parts();
+                Ok((roots, zero, source, target))
+            },
+        );
+        match retained {
+            Ok(retained) => {
+                drop(retained);
+                admission.mark_fulfilled();
+                Ok(())
+            }
+            Err(failure) => {
+                admission.restore_unfulfilled();
+                Err(failure)
+            }
+        }
     }
 
     /// Fulfill one GetMapElements semantic placeholder under its category.
@@ -4293,6 +4431,170 @@ impl<'roots> RunningRootInventory<'roots> {
         Ok(outcome)
     }
 
+    /// Advance one persistent-term source cohort without argument replay.
+    pub(crate) fn advance_resident_persistent_term_detach(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        request: &dreamvm_interp::ResidentPersistentTermRequest,
+    ) -> Result<
+        RunningResidentPersistentTermDetachOutcome,
+        RunningResidentPersistentTermDetachFailure,
+    > {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a persistent-term detach requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a persistent-term detach retains its complete running root plan"
+        );
+
+        if !interp
+            .persistent_term_detach_installed(request)
+            .map_err(RunningResidentPersistentTermDetachFailure::Request)?
+        {
+            interp
+                .start_persistent_term_detach(request, heap_scope, term_lease)
+                .map_err(RunningResidentPersistentTermDetachFailure::Request)?
+                .map_err(
+                    |failure| RunningResidentPersistentTermDetachFailure::Source {
+                        retry_safe: persistent_term_detach_allocation_failure(&failure),
+                        failure,
+                        work_charged: 0,
+                    },
+                )?;
+            drop((process, zero, table));
+            return Ok(RunningResidentPersistentTermDetachOutcome::Retry { work_charged: 0 });
+        }
+
+        let refresh_work = interp
+            .with_persistent_term_detach_mut(request, |detach| {
+                heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
+            })
+            .map_err(RunningResidentPersistentTermDetachFailure::Request)?
+            .map_err(
+                |failure| RunningResidentPersistentTermDetachFailure::Source {
+                    retry_safe: persistent_term_detach_allocation_failure(&failure),
+                    failure,
+                    work_charged: 0,
+                },
+            )?;
+        let progress = interp
+            .with_persistent_term_detach_mut(request, |detach| {
+                heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+            })
+            .map_err(RunningResidentPersistentTermDetachFailure::Request)?
+            .map_err(
+                |failure| RunningResidentPersistentTermDetachFailure::Source {
+                    retry_safe: persistent_term_detach_allocation_failure(&failure),
+                    failure,
+                    work_charged: refresh_work,
+                },
+            )?;
+        let charged = |work| {
+            refresh_work
+                .checked_add(work)
+                .expect("persistent-term detach charge fits usize")
+        };
+        let outcome = match progress {
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending { work_charged }
+            | dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedEntryAllocation {
+                work_charged,
+            } => RunningResidentPersistentTermDetachOutcome::Retry {
+                work_charged: charged(work_charged),
+            },
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedCapacity {
+                work_charged,
+                need,
+            } => {
+                interp
+                    .with_persistent_term_detach_mut(request, |detach| {
+                        heap_scope.reserve_owned_term_cohort_detach_capacity(detach, need)
+                    })
+                    .map_err(RunningResidentPersistentTermDetachFailure::Request)?
+                    .map_err(
+                        |failure| RunningResidentPersistentTermDetachFailure::Source {
+                            retry_safe: persistent_term_detach_allocation_failure(&failure),
+                            failure,
+                            work_charged: charged(work_charged),
+                        },
+                    )?;
+                RunningResidentPersistentTermDetachOutcome::Retry {
+                    work_charged: charged(work_charged),
+                }
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedResidentSemanticRoot {
+                work_charged,
+                need,
+                placeholder_prepared,
+            } => {
+                interp
+                    .with_persistent_term_detach_mut(request, |detach| {
+                        if placeholder_prepared {
+                            heap_scope.fulfill_owned_term_cohort_detach_semantic_root(
+                                term_lease, detach, &need,
+                            )
+                        } else {
+                            heap_scope.prepare_owned_term_cohort_detach_semantic_root(detach, &need)
+                        }
+                    })
+                    .map_err(RunningResidentPersistentTermDetachFailure::Request)?
+                    .map_err(
+                        |failure| RunningResidentPersistentTermDetachFailure::Source {
+                            retry_safe: persistent_term_detach_allocation_failure(&failure),
+                            failure,
+                            work_charged: charged(work_charged),
+                        },
+                    )?;
+                RunningResidentPersistentTermDetachOutcome::Retry {
+                    work_charged: charged(work_charged),
+                }
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready { work_charged } => {
+                let detach = interp
+                    .take_persistent_term_detach(request)
+                    .map_err(RunningResidentPersistentTermDetachFailure::Request)?;
+                let cohort = heap_scope
+                    .finish_owned_term_cohort_detach(term_lease, detach)
+                    .map_err(
+                        |failure| RunningResidentPersistentTermDetachFailure::Source {
+                            // The lower finish consumes its session. Its receipt
+                            // proves that every allocation need was already
+                            // satisfied, so any failure here is terminal.
+                            retry_safe: false,
+                            failure,
+                            work_charged: charged(work_charged),
+                        },
+                    )?;
+                if let Err((failure, cohort)) =
+                    interp.finish_persistent_term_detach(request, cohort)
+                {
+                    drop(cohort);
+                    return Err(RunningResidentPersistentTermDetachFailure::Request(failure));
+                }
+                RunningResidentPersistentTermDetachOutcome::SourcesReady {
+                    work_charged: charged(work_charged),
+                }
+            }
+        };
+        drop((process, zero, table));
+        Ok(outcome)
+    }
+
     /// Detach one runtime debugger envelope without sequential trace roles.
     ///
     /// The event remains rooted in the selected stateless-BIF holder until
@@ -4617,6 +4919,23 @@ impl<'roots> RootInventory<'roots> {
                 "a nonempty map-query category retains postcollection authority"
             ),
         }
+        let lexical_semantic_range = ranges.ranges[RootCategory::ResidentLexicalSemantic.index()];
+        match _zero_roots.lexical_semantic_post_collection.take() {
+            Some(authority) => {
+                post_collection = post_collection.with_lexical_semantic(
+                    authority.update_generation,
+                    lexical_semantic_range.start,
+                    lexical_semantic_range.len,
+                    authority.roots_len,
+                    authority.semantic_roots_len,
+                    authority.workspace,
+                );
+            }
+            None => assert_eq!(
+                lexical_semantic_range.len, 0,
+                "a nonempty lexical semantic category retains postcollection authority"
+            ),
+        }
         let yielding_bif_range = ranges.ranges[RootCategory::YieldingBif.index()];
         post_collection = post_collection.with_yielding_map_snapshots(
             yielding_bif_range.start,
@@ -4657,6 +4976,8 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
     #[cfg(feature = "term-heap-kernel-migration")]
     let mut map_query_post_collection = None;
     #[cfg(feature = "term-heap-kernel-migration")]
+    let mut lexical_semantic_post_collection = None;
+    #[cfg(feature = "term-heap-kernel-migration")]
     let mut yielding_map_snapshot_post_collection = Vec::new();
     #[cfg(feature = "term-heap-kernel-migration")]
     let mut yielding_semantic_pair_post_collection = None;
@@ -4676,15 +4997,17 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
             {
                 map_update_post_collection = retained.0;
                 map_query_post_collection = retained.1;
-                yielding_map_snapshot_post_collection = retained.2;
-                yielding_semantic_pair_post_collection = retained.3;
+                lexical_semantic_post_collection = retained.2;
+                yielding_map_snapshot_post_collection = retained.3;
+                yielding_semantic_pair_post_collection = retained.4;
             }
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             assert!(
                 retained.0.is_none()
                     && retained.1.is_none()
-                    && retained.2.is_empty()
-                    && retained.3.is_none()
+                    && retained.2.is_none()
+                    && retained.3.is_empty()
+                    && retained.4.is_none()
             );
             ExecutionZeroRoots::Interpreter(zero)
         }
@@ -4699,8 +5022,9 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
             assert!(
                 retained.0.is_none()
                     && retained.1.is_none()
-                    && retained.2.is_empty()
-                    && retained.3.is_none(),
+                    && retained.2.is_none()
+                    && retained.3.is_empty()
+                    && retained.4.is_none(),
                 "hibernate cannot retain map semantic postcollection work"
             );
             ExecutionZeroRoots::Interpreter(zero)
@@ -4720,8 +5044,9 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
             assert!(
                 retained.0.is_none()
                     && retained.1.is_none()
-                    && retained.2.is_empty()
-                    && retained.3.is_none(),
+                    && retained.2.is_none()
+                    && retained.3.is_empty()
+                    && retained.4.is_none(),
                 "hibernate/3 cannot retain map semantic postcollection work"
             );
             ExecutionZeroRoots::Interpreter(zero)
@@ -4741,6 +5066,8 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
         #[cfg(feature = "term-heap-kernel-migration")]
         map_query_post_collection,
         #[cfg(feature = "term-heap-kernel-migration")]
+        lexical_semantic_post_collection,
+        #[cfg(feature = "term-heap-kernel-migration")]
         yielding_map_snapshot_post_collection,
         #[cfg(feature = "term-heap-kernel-migration")]
         yielding_semantic_pair_post_collection,
@@ -4751,12 +5078,7 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
     interp: &'roots mut InterpreterProcess,
     lifecycle: ExecutionLifecycle,
     sink: &mut impl RootSink<'roots, RootWord>,
-) -> (
-    Option<MapUpdatePostCollectionAuthority<'roots>>,
-    Option<MapQueryPostCollectionAuthority<'roots>>,
-    Vec<YieldingMapSnapshotPostCollectionAuthority<'roots>>,
-    Option<YieldingSemanticPairPostCollectionAuthority<'roots>>,
-) {
+) -> ExecutionPostCollectionAuthorities<'roots> {
     let lifecycle = match lifecycle {
         ExecutionLifecycle::Running { x_extent, y_extent } => {
             InterpreterExecutionRootLifecycle::Running { x_extent, y_extent }
@@ -4776,6 +5098,11 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
         allow(unused_mut, unused_variables, unused_assignments)
     )]
     let mut map_query_post_collection = None;
+    #[cfg_attr(
+        not(feature = "term-heap-kernel-migration"),
+        allow(unused_mut, unused_variables, unused_assignments)
+    )]
+    let mut lexical_semantic_post_collection = None;
     #[cfg_attr(
         not(feature = "term-heap-kernel-migration"),
         allow(unused_mut, unused_variables)
@@ -4820,6 +5147,12 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 InterpreterExecutionRootRole::ResidentMapUpdate => RootCategory::ResidentMapUpdate,
                 InterpreterExecutionRootRole::ResidentSendDetach => {
                     RootCategory::ResidentSendDetach
+                }
+                InterpreterExecutionRootRole::ResidentPersistentTermDetach => {
+                    RootCategory::ResidentPersistentTermDetach
+                }
+                InterpreterExecutionRootRole::ResidentLexicalSemantic => {
+                    RootCategory::ResidentLexicalSemantic
                 }
                 InterpreterExecutionRootRole::ResidentNifInit => RootCategory::ResidentNifInit,
                 InterpreterExecutionRootRole::ResidentEts => RootCategory::ResidentEts,
@@ -4872,6 +5205,19 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
             });
         },
         #[cfg(feature = "term-heap-kernel-migration")]
+        |update_generation, roots_len, semantic_roots_len, workspace| {
+            assert!(
+                lexical_semantic_post_collection.is_none(),
+                "one interpreter owns at most one lexical semantic workspace"
+            );
+            lexical_semantic_post_collection = Some(LexicalSemanticPostCollectionAuthority {
+                update_generation,
+                roots_len,
+                semantic_roots_len,
+                workspace,
+            });
+        },
+        #[cfg(feature = "term-heap-kernel-migration")]
         |snapshot_generation,
          source_category_ordinal,
          semantic_category_start,
@@ -4912,6 +5258,7 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
     (
         map_update_post_collection,
         map_query_post_collection,
+        lexical_semantic_post_collection,
         yielding_map_snapshot_post_collection,
         yielding_semantic_pair_post_collection,
     )
@@ -5380,7 +5727,7 @@ mod tests {
 
     #[test]
     fn category_table_is_an_exact_ordinal_bijection() {
-        assert_eq!(RootCategory::COUNT, 55);
+        assert_eq!(RootCategory::COUNT, 57);
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_eq!(RootZeroCategorySet::current_contract().len(), 11);
         #[cfg(feature = "term-heap-kernel-migration")]

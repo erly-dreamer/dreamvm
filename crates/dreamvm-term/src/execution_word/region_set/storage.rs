@@ -7715,13 +7715,11 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                             | PreparedLexicalSemanticPurpose::MapMembership
                             | PreparedLexicalSemanticPurpose::GetMapElements
                             | PreparedLexicalSemanticPurpose::TotalOrder
+                            | PreparedLexicalSemanticPurpose::EquivalentEquality
+                            | PreparedLexicalSemanticPurpose::ArithmeticOrder
                             | PreparedLexicalSemanticPurpose::FlatMapKeyOrder
                             | PreparedLexicalSemanticPurpose::LoaderMapKeyOrder => {
                                 PreparedMapUpdateHybridScheduleMode::Ordered
-                            }
-                            PreparedLexicalSemanticPurpose::EquivalentEquality
-                            | PreparedLexicalSemanticPurpose::ArithmeticOrder => {
-                                return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
                             }
                         };
                         let descriptor = owner
@@ -20980,7 +20978,13 @@ impl RegionSetOwner {
         lease
             .validate_region_set_detach_open()
             .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
-        advance_detach_hybrid_materializer(self, lease, &mut session.traversal, &mut session.hybrid)
+        advance_detach_hybrid_materializer(
+            self,
+            lease,
+            &session.roots,
+            &mut session.traversal,
+            &mut session.hybrid,
+        )
     }
 
     /// Reserve the exact unchanged semantic capacity requested by progress.
@@ -24404,6 +24408,7 @@ impl RegionSetOwner {
                                 work_charged,
                             });
                         }
+                        continue;
                     }
                     Ok(PreparedRootedSemanticChildPreflight::NeedPairCapacity {
                         required_tasks,
@@ -24691,6 +24696,7 @@ impl RegionSetOwner {
                             work_charged,
                         });
                     }
+                    continue;
                 }
                 PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
                     work_charged: slice,
@@ -24939,6 +24945,7 @@ impl RegionSetOwner {
                             work_charged,
                         });
                     }
+                    continue;
                 }
                 Ok(PreparedRootedSemanticChildPreflight::NeedPairCapacity {
                     required_tasks,
@@ -25045,6 +25052,7 @@ impl RegionSetOwner {
                             work_charged,
                         });
                     }
+                    continue;
                 }
                 PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
                     work_charged: slice,
@@ -25874,6 +25882,7 @@ impl RegionSetOwner {
                             work_charged,
                         });
                     }
+                    continue;
                 }
                 Ok(PreparedRootedSemanticChildPreflight::NeedPairCapacity {
                     required_tasks,
@@ -38592,8 +38601,8 @@ struct RegionSetDetachHybridMaterializer {
 
 /// Move-only detach transaction retained between bounded Hybrid merge steps.
 ///
-/// Every execution word remains in this opaque owner until sealing consumes
-/// the session. Callers expose them to stopped collection only through
+/// Every live source execution word remains in this opaque owner until sealing
+/// consumes it. Callers expose those words to stopped collection only through
 /// [`Self::visit_roots_mut`]. No Fragment manifest is published by a progress
 /// step.
 #[doc(hidden)]
@@ -38620,6 +38629,14 @@ impl RegionSetFragmentDetachSession {
             for root in &mut current.semantic_roots {
                 visit(root);
             }
+            if let Some(entry) = &mut current.entry {
+                if entry.key.is_none() {
+                    visit(&mut entry.key_word);
+                }
+                if entry.value.is_none() {
+                    visit(&mut entry.value_word);
+                }
+            }
         }
     }
 
@@ -38628,11 +38645,12 @@ impl RegionSetFragmentDetachSession {
     pub fn root_count(&self) -> usize {
         self.roots.len()
             + self.traversal.nodes.len()
-            + self
-                .hybrid
-                .current
-                .as_ref()
-                .map_or(0, |current| current.semantic_roots.len())
+            + self.hybrid.current.as_ref().map_or(0, |current| {
+                current.semantic_roots.len()
+                    + current.entry.as_ref().map_or(0, |entry| {
+                        usize::from(entry.key.is_none()) + usize::from(entry.value.is_none())
+                    })
+            })
     }
 }
 
@@ -39087,6 +39105,15 @@ fn trace_region_set_detach_cohort(
     roots: &[ExecutionWord],
     faults: RegionSetFragmentDetachFaultSelector,
 ) -> Result<RegionSetDetachTraversal, RegionSetFragmentDetachRejection> {
+    trace_region_set_detach_cohort_with_hybrid_replacements(source, roots, faults, None)
+}
+
+fn trace_region_set_detach_cohort_with_hybrid_replacements(
+    source: &LiveB5Source<'_>,
+    roots: &[ExecutionWord],
+    faults: RegionSetFragmentDetachFaultSelector,
+    hybrid_replacements: Option<&[RegionSetDetachHybridReplacement]>,
+) -> Result<RegionSetDetachTraversal, RegionSetFragmentDetachRejection> {
     let mut work = Vec::<(ExecutionWord, RelocationWordLocation, Option<usize>)>::new();
     reserve_detach_vec(
         &mut work,
@@ -39162,13 +39189,34 @@ fn trace_region_set_detach_cohort(
                 )
                 .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?;
                 let ordinal = nodes.len();
-                let hybrid = if record_plan.kind == DescriptorRecordKind::HamtMap {
+                let (hybrid, persistent_map) = if record_plan.kind == DescriptorRecordKind::HamtMap
+                {
                     // SAFETY: the exact descriptor plan kind selects one
                     // initialized Hamt descriptor for this source borrow.
                     let descriptor = unsafe { &*record.cast::<HamtDescriptor>().as_ptr() };
-                    matches!(descriptor.semantic, HamtSemanticAuthority::Hybrid { .. })
+                    match (&descriptor.semantic, hybrid_replacements) {
+                        (HamtSemanticAuthority::Hybrid { .. }, Some(replacements)) => {
+                            let lineage =
+                                descriptor.origins.lineage.as_ref().ok_or(
+                                    RegionSetFragmentDetachRejection::OwnerStorageInvariant,
+                                )?;
+                            let replacement = replacements
+                                .iter()
+                                .find(|replacement| {
+                                    replacement.lineage.ptr_eq(&Arc::downgrade(lineage))
+                                })
+                                .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                            (false, Some(Arc::clone(&replacement.store)))
+                        }
+                        (HamtSemanticAuthority::Hybrid { .. }, None) => {
+                            (true, Some(Arc::clone(&descriptor.store)))
+                        }
+                        (HamtSemanticAuthority::Detached { .. }, _) => {
+                            (false, Some(Arc::clone(&descriptor.store)))
+                        }
+                    }
                 } else {
-                    false
+                    (false, None)
                 };
                 nodes.push(RegionSetDetachNode {
                     word,
@@ -39180,15 +39228,7 @@ fn trace_region_set_detach_cohort(
                     binary: None,
                     manifest: descriptor.manifest,
                     hybrid,
-                    persistent_map: if record_plan.kind == DescriptorRecordKind::HamtMap {
-                        // SAFETY: the exact descriptor kind selects one live
-                        // Hamt descriptor under this source borrow.
-                        Some(Arc::clone(
-                            &unsafe { &*record.cast::<HamtDescriptor>().as_ptr() }.store,
-                        ))
-                    } else {
-                        None
-                    },
+                    persistent_map,
                 });
                 edges
                     .try_reserve(1)
@@ -39521,53 +39561,6 @@ struct RegionSetDetachHybridReplacement {
     store: Arc<PersistentMapStore>,
 }
 
-fn apply_detach_hybrid_replacements(
-    owner: &RegionSetOwner,
-    traversal: &mut RegionSetDetachTraversal,
-    replacements: &[RegionSetDetachHybridReplacement],
-) -> Result<(), RegionSetFragmentDetachRejection> {
-    let source = LiveB5Source::open_region_set_detach(owner)
-        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-    for hybrid in traversal.hybrid_nodes.iter().copied() {
-        let node = traversal
-            .nodes
-            .get_mut(hybrid)
-            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        let DecodedExecutionWord::External(reference) = node
-            .word
-            .decode()
-            .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?
-        else {
-            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
-        };
-        source
-            .validate_external(reference, RelocationWordLocation::Root(0))
-            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        let slot_index = usize::try_from(reference.owner_slot() - 1)
-            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        let (_, plan, record) = source
-            .record_pointer(slot_index)
-            .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        if plan.kind != DescriptorRecordKind::HamtMap {
-            return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
-        }
-        // SAFETY: the exact descriptor kind and current root select one live
-        // Hamt descriptor for the duration of the immutable source borrow.
-        let descriptor = unsafe { &*record.cast::<HamtDescriptor>().as_ptr() };
-        let lineage = descriptor
-            .origins
-            .lineage
-            .as_ref()
-            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        let replacement = replacements
-            .iter()
-            .find(|replacement| replacement.lineage.ptr_eq(&Arc::downgrade(lineage)))
-            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-        node.persistent_map = Some(Arc::clone(&replacement.store));
-    }
-    Ok(())
-}
-
 fn refresh_detach_traversal_after_collection(
     owner: &RegionSetOwner,
     traversal: &mut RegionSetDetachTraversal,
@@ -39747,12 +39740,12 @@ fn persistent_root_from_detach_word(
                 }
                 return Ok(root);
             }
-            let mut traversal = trace_region_set_detach_cohort(
+            let traversal = trace_region_set_detach_cohort_with_hybrid_replacements(
                 &source,
                 &[word],
                 RegionSetFragmentDetachFaultSelector::default(),
+                Some(replacements),
             )?;
-            apply_detach_hybrid_replacements(owner, &mut traversal, replacements)?;
             let commit = seal_region_set_detach_traversal(
                 owner,
                 lease,
@@ -39787,9 +39780,6 @@ fn persistent_root_from_detach_word(
             }
             let root = PersistentRoot::from_fragment_group(roots, 0)
                 .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            if detached_roots.insert(node_ordinal, root.clone()).is_some() {
-                return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
-            }
             Ok(root)
         }
     }
@@ -39900,6 +39890,7 @@ fn detach_hybrid_map_failure(
 fn advance_detach_hybrid_materializer(
     owner: &RegionSetOwner,
     lease: &SchedulerTermLease,
+    roots: &[ExecutionWord],
     traversal: &mut RegionSetDetachTraversal,
     hybrid: &mut RegionSetDetachHybridMaterializer,
 ) -> Result<RegionSetFragmentDetachProgress, RegionSetFragmentDetachRejection> {
@@ -39908,7 +39899,15 @@ fn advance_detach_hybrid_materializer(
     }
     if hybrid.current.is_none() {
         if hybrid.cursor == hybrid.order.len() {
-            apply_detach_hybrid_replacements(owner, traversal, &hybrid.replacements)?;
+            let source = LiveB5Source::open_region_set_detach(owner)
+                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+            let replaced = trace_region_set_detach_cohort_with_hybrid_replacements(
+                &source,
+                roots,
+                RegionSetFragmentDetachFaultSelector::default(),
+                Some(&hybrid.replacements),
+            )?;
+            *traversal = replaced;
             hybrid.active_writable_slots.sort_unstable();
             hybrid.active_writable_slots.dedup();
             hybrid.replacements_applied = true;
@@ -39980,36 +39979,41 @@ fn advance_detach_hybrid_materializer(
             }
             return Ok(RegionSetFragmentDetachProgress::Pending { work_charged: 1 });
         }
+        let next_position = current
+            .position
+            .checked_add(1)
+            .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+        let mut entry = current
+            .entry
+            .take()
+            .expect("both ready association owners were prevalidated above");
         let key = entry
             .key
-            .as_ref()
-            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
-            .clone();
+            .take()
+            .expect("the ready association key was prevalidated above");
         let value = entry
             .value
-            .as_ref()
-            .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
-            .clone();
+            .take()
+            .expect("the ready association value was prevalidated above");
         match current.store.persistent_term_put(key, value) {
             Ok((store, true)) => current.store = store,
             Ok((_, false)) => {
                 return Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant);
             }
             Err(failure) => {
-                let (cause, _, _) = failure.into_parts();
+                let (cause, key, value) = failure.into_parts();
                 let rejection = detach_hybrid_map_failure(&cause);
                 return if rejection == RegionSetFragmentDetachRejection::AllocationFailure {
+                    entry.key = Some(key);
+                    entry.value = Some(value);
+                    current.entry = Some(entry);
                     Ok(RegionSetFragmentDetachProgress::NeedEntryAllocation { work_charged: 0 })
                 } else {
                     Err(rejection)
                 };
             }
         }
-        current.entry = None;
-        current.position = current
-            .position
-            .checked_add(1)
-            .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
+        current.position = next_position;
         return Ok(RegionSetFragmentDetachProgress::Pending { work_charged: 1 });
     }
 
@@ -71003,36 +71007,90 @@ mod tests {
             FreshB5Input {
                 young: FreshDirectInput::empty(),
                 old: FreshDirectInput::empty(),
-                resident_descriptors: vec![Some(ResidentDescriptorInput::MapOrigin(
-                    ResidentMapOriginDescriptor::new(
-                        vec![
-                            ExecutionWord::small(1).unwrap(),
-                            ExecutionWord::small(99).unwrap(),
-                        ]
-                        .into_boxed_slice(),
-                    )
-                    .unwrap(),
-                ))]
+                resident_descriptors: vec![
+                    Some(big_int(ResidentBigIntSign::Positive, &[99, 1])),
+                    Some(ResidentDescriptorInput::MapOrigin(
+                        ResidentMapOriginDescriptor::new(
+                            vec![ExecutionWord::small(1).unwrap(), external_word(1)]
+                                .into_boxed_slice(),
+                        )
+                        .unwrap(),
+                    )),
+                ]
                 .into_boxed_slice(),
                 hamt_descriptors: vec![hybrid_hamt_descriptor_for_store_origin_hash(
                     base,
-                    1,
-                    1,
+                    2,
+                    2,
                     overlay_hash,
                 )]
                 .into_boxed_slice(),
-                descriptor_capacity: 2,
+                descriptor_capacity: 3,
             },
         )
         .unwrap();
-        let root = external_word(2);
+        let root = external_word(3);
         let mut session = owner
             .start_fragment_root_batch_detach(&domain.lease, &[root])
             .unwrap();
         let mut refused_capacity = false;
         let mut collected_need = false;
+        let mut collected_entry = false;
+        let mut collected_partial_entry = false;
         let mut retried_put = false;
         for _ in 0..16_384 {
+            if !collected_entry
+                && session
+                    .hybrid
+                    .current
+                    .as_ref()
+                    .and_then(|current| current.entry.as_ref())
+                    .is_some_and(|entry| entry.key.is_none() && entry.value.is_none())
+            {
+                let roots_without_entry = session.roots.len()
+                    + session.traversal.nodes.len()
+                    + session
+                        .hybrid
+                        .current
+                        .as_ref()
+                        .unwrap()
+                        .semantic_roots
+                        .len();
+                assert_eq!(
+                    session.root_count(),
+                    roots_without_entry + 2,
+                    "the in-progress Hybrid key and value remain collection roots"
+                );
+                compact_fragment_detach_session_for_test(&mut owner, &domain.lease, &mut session);
+                collected_entry = true;
+                continue;
+            }
+            if !collected_partial_entry
+                && session
+                    .hybrid
+                    .current
+                    .as_ref()
+                    .and_then(|current| current.entry.as_ref())
+                    .is_some_and(|entry| entry.key.is_some() && entry.value.is_none())
+            {
+                let roots_without_entry = session.roots.len()
+                    + session.traversal.nodes.len()
+                    + session
+                        .hybrid
+                        .current
+                        .as_ref()
+                        .unwrap()
+                        .semantic_roots
+                        .len();
+                assert_eq!(
+                    session.root_count(),
+                    roots_without_entry + 1,
+                    "only the unresolved Hybrid value remains a collection root"
+                );
+                compact_fragment_detach_session_for_test(&mut owner, &domain.lease, &mut session);
+                collected_partial_entry = true;
+                continue;
+            }
             if !retried_put
                 && session.hybrid.current.as_ref().is_some_and(|current| {
                     current
@@ -71041,7 +71099,22 @@ mod tests {
                         .is_some_and(|entry| entry.key.is_some() && entry.value.is_some())
                 })
             {
-                let position = session.hybrid.current.as_ref().unwrap().position;
+                let current = session.hybrid.current.as_ref().unwrap();
+                let position = current.position;
+                assert_eq!(current.store.len(), 1);
+                assert_eq!(
+                    current
+                        .entry
+                        .as_ref()
+                        .and_then(|entry| entry.value.as_ref())
+                        .and_then(PersistentRoot::fragment_backing_strong_count),
+                    Some(1),
+                    "the compound overlay value owns one independently replaceable Fragment"
+                );
+                assert!(
+                    session.hybrid.detached_roots.is_empty(),
+                    "direct Fragment roots are not memoized across map entries"
+                );
                 arm_persistent_map_fault(PersistentMapFault::BeforeKernelMutation);
                 assert!(matches!(
                     owner
@@ -71053,6 +71126,17 @@ mod tests {
                     session.hybrid.current.as_ref().unwrap().position,
                     position,
                     "allocation refusal retains the completed entry without replay"
+                );
+                let restored = session.hybrid.current.as_ref().unwrap();
+                assert_eq!(restored.store.len(), 1);
+                assert_eq!(
+                    restored
+                        .entry
+                        .as_ref()
+                        .and_then(|entry| entry.value.as_ref())
+                        .and_then(PersistentRoot::fragment_backing_strong_count),
+                    Some(1),
+                    "allocation refusal restores the exact exclusive Fragment owner"
                 );
                 retried_put = true;
                 continue;
@@ -71118,6 +71202,8 @@ mod tests {
         }
         assert!(refused_capacity);
         assert!(collected_need);
+        assert!(collected_entry);
+        assert!(collected_partial_entry);
         assert!(retried_put);
         let detached = owner
             .finish_fragment_root_batch_detach(&domain.lease, session)
@@ -71446,6 +71532,64 @@ mod tests {
             schedule.entries[1].checkpoint,
             PreparedMapUpdateHybridEntryCheckpoint::Base(_)
         ));
+
+        workspace.clear();
+        roots.truncate(2);
+        assert_eq!(
+            try_finish_map_update_semantic_pair_for_test(
+                &owner,
+                &domain.lease,
+                &capability,
+                57,
+                &mut workspace,
+                &mut roots,
+                PreparedLexicalSemanticPurpose::ExactEquality,
+                1,
+                0,
+                None,
+            )
+            .unwrap(),
+            PreparedLexicalSemanticResult::Equality(true),
+            "resident Hybrid equality is symmetric"
+        );
+
+        workspace.clear();
+        roots.truncate(2);
+        assert_eq!(
+            try_finish_map_update_semantic_pair_for_test(
+                &owner,
+                &domain.lease,
+                &capability,
+                57,
+                &mut workspace,
+                &mut roots,
+                PreparedLexicalSemanticPurpose::EquivalentEquality,
+                0,
+                1,
+                None,
+            )
+            .unwrap(),
+            PreparedLexicalSemanticResult::Equality(true)
+        );
+
+        workspace.clear();
+        roots.truncate(2);
+        assert_eq!(
+            try_finish_map_update_semantic_pair_for_test(
+                &owner,
+                &domain.lease,
+                &capability,
+                57,
+                &mut workspace,
+                &mut roots,
+                PreparedLexicalSemanticPurpose::ArithmeticOrder,
+                0,
+                1,
+                None,
+            )
+            .unwrap(),
+            PreparedLexicalSemanticResult::Ordering(core::cmp::Ordering::Equal)
+        );
 
         workspace.clear();
         roots.truncate(2);

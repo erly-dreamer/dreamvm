@@ -21,6 +21,7 @@
 #[cfg(test)]
 use std::cell::Cell;
 use std::fmt;
+use std::sync::Arc;
 
 use erly_symbols::Atom;
 
@@ -30,7 +31,7 @@ use super::fragment_lifecycle::{
     JoinedFragmentLocalMagicIdentityRejection, JoinedFragmentResourceIdentity,
     RootResolutionRejection, WeakSharedFragmentRoot,
 };
-use super::persistent_map_store::PersistentNestedStoreEdge;
+use super::persistent_map_store::{PersistentMapStore, PersistentNestedStoreEdge};
 use super::structural_fragment::{FragmentBackingV1, ResolvedFragmentRoot};
 use super::{SMALL_MAX, SMALL_MIN, SharedFragmentRoot, SharedFragmentRootGroup};
 use crate::VmIdentityDomain;
@@ -343,6 +344,13 @@ impl PersistentFragmentSemanticEdge {
         resolved: ResolvedFragmentRoot,
     ) -> Result<Option<JoinedFragmentExternalIdentitySemantic<'_>>, FragmentBuildRejection> {
         self.owner.joined_external_identity_semantic(resolved)
+    }
+
+    pub(super) fn clone_joined_persistent_map_for_semantic_operation(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<Arc<PersistentMapStore>>, FragmentBuildRejection> {
+        self.owner.clone_persistent_map_for_portable(resolved)
     }
 }
 

@@ -236,18 +236,20 @@ fn root_enumeration_keeps_inputs_and_result_in_one_category() {
     let interp = read("crates/dreamvm-interp/src/lib.rs");
     assert!(interp.contains("Self::ResidentMapUpdate,"));
     let roles = interp
-        .split_once("pub const ALL: [Self; 24] = [")
+        .split_once("pub const ALL: [Self; 26] = [")
         .expect("execution-root role inventory")
         .1
         .split_once("];\n\n    const COUNT")
         .expect("bounded execution-root role inventory")
         .0;
-    assert_eq!(roles.matches("Self::").count(), 24);
+    assert_eq!(roles.matches("Self::").count(), 26);
     for role in [
         "Self::ResidentMapUpdate,",
         "Self::ResidentSendDetach,",
+        "Self::ResidentPersistentTermDetach,",
         "Self::ResidentNifInit,",
         "Self::ResidentEts,",
+        "Self::ResidentLexicalSemantic,",
     ] {
         assert!(roles.contains(role), "execution-root inventory lost {role}");
     }

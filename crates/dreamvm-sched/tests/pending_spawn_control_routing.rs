@@ -7,9 +7,11 @@ use std::sync::{Arc, Mutex};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_node_substrate::SubstrateQuery;
-use dreamvm_process::{ProcessStatus, SpawnIntent, SpawnOpts};
+use dreamvm_process::{SpawnIntent, SpawnOpts};
 use dreamvm_resources::cross_sched::{IntrospectItems, IntrospectReply};
-use dreamvm_sched::{CrossSchedSignal, Scheduler, SchedulerSet, home_index};
+use dreamvm_sched::{
+    CrossSchedSignal, RunResult, Scheduler, SchedulerExitReason, SchedulerSet, home_index,
+};
 use dreamvm_term::{OffHeapTerm, Pid, Term};
 
 fn pending_child_with_base_home(
@@ -153,10 +155,18 @@ fn pending_non_base_introspection_forwards_to_exact_owner_before_static_placemen
     );
 
     // The owner receives the forwarded request while the target is still
-    // Created/PendingSpawn. It parks the request, then activates the child at
-    // the slot tail. A wrong-home application would instead have answered
-    // `undefined` against home 1's absent local record and filled this slot.
-    let _ = owner.run_one();
+    // Created/PendingSpawn. It parks the request, activates the child, and
+    // dispatches it in the same scheduler turn. A wrong-home application
+    // would instead have answered `undefined` against home 1's absent local
+    // record and filled this slot.
+    let target_slot = owner.run_one();
+    assert!(
+        matches!(
+            target_slot,
+            RunResult::Exited(ref pid, SchedulerExitReason::Normal, _) if pid == &target
+        ),
+        "the exact owner must activate and dispatch the target: {target_slot:?}"
+    );
     assert_eq!(
         routed_slot
             .lock()
@@ -185,18 +195,10 @@ fn pending_non_base_introspection_forwards_to_exact_owner_before_static_placemen
         .expect("the live PendingSpawn child has an owner-side summary");
     assert_eq!(summary.pid, target.to_erly());
     assert!(pure_home_absent);
-    let (status, pending_introspect) = owner
-        .test_with_resident(&target, |process| {
-            (
-                process.status.clone(),
-                !process.pending_introspect_is_empty(),
-            )
-        })
-        .expect("the target remains on its admitting owner");
-    assert_eq!(status, ProcessStatus::Runnable);
-    assert!(
-        pending_introspect,
-        "the exact owner retains introspection until the new task can serve it"
+    assert!(!owner.test_contains_resident(&target));
+    assert_eq!(
+        owner.migration_override().get(&target),
+        None,
+        "target exit retires its temporary static-placement publication"
     );
-    assert_eq!(owner.migration_override().get(&target), Some(OWNER_HOME));
 }

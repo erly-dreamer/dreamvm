@@ -832,21 +832,27 @@ that immutable Store base, a semantic plan, and a resident origin overlay.
 Each overlay token is traced through a separate `ResidentMapOriginDescriptor`
 containing the shallow key and value execution words. Relocation rewrites those
 tokens, and reachability, binary-vheap census, consuming drop, and collection
-deduplicate the overlay and origin graph. No production constructor or final
-BEAM-visible publication uses Hybrid until the remaining map consumers accept
-the composite representation. Under `PersistentMapScope`, detached keys,
-values, schedules, and cursors contain only portable immediate roots, sealed
-Fragment roots, opaque direct nested Store roots, routing hashes, or stable
-positions. They never contain an owning term, execution word, or process
-borrow. Node layout, fanout, and routing-hash details remain private and
-reversible. A persistent key and its independently replaceable value use
-independently retireable Fragment backings, manifests, or nested Store edges.
-Retaining a stored key after update cannot pin the replaced value graph.
-Multi-root Fragment
-storage uses opaque `RootId` values in one move-only `RootGroup` and is allowed
-only within one semantic lifetime unit whose roots retire together. A group
-cannot span backings or split retirement. Sharing across replaceable entries
-requires a later selected partitioned-backing authority.
+deduplicate the overlay and origin graph. Selected map updates may publish this
+Hybrid representation. Ordinary lexical pair and hash operations retain their
+resident operands and any admitted Hybrid descendants in one process-owned
+holder while the shared bounded semantic schedule merges the immutable base
+and current overlay. Collection rewrites those roots and refreshes the
+schedule's publication-relative bindings without replaying completed work.
+Under `PersistentMapScope`, detached keys, values, schedules, and cursors
+contain only portable immediate roots, sealed Fragment roots, opaque direct
+nested Store roots, routing hashes, or stable positions. They never contain an
+owning term, execution word, or process borrow. Node layout, fanout, and
+routing-hash details remain private and reversible. A persistent key and its
+independently replaceable value use independently retireable Fragment
+backings, manifests, or nested Store edges. Retaining a stored key after update
+cannot pin the replaced value graph. Multi-root Fragment storage uses opaque
+`RootId` values in one move-only `RootGroup` and is allowed only within one
+semantic lifetime unit whose roots retire together. A group cannot span
+backings or split retirement. The persistent-term point boundary is the
+purpose-specific exception: its ordered key and value roles may share one
+qualified backing because the table admits and retires the pair as one cohort.
+Sharing across independently replaceable entries still requires a partitioned
+backing authority.
 
 The private store now implements that boundary for the closed admitted root
 universe. `PortableImmediate` admits only canonical i61 integers, canonical
@@ -943,6 +949,12 @@ and materialization apply size, every selected key, then every value without
 recursively calling whole-Store operations. Map routing hash folds pair digests
 independently of every representation order. Fragment physical pair order is
 never semantic authority.
+An opaque Hamt marker in a Fragment resolves through its exact manifest-backed
+same-VM Store before plan validation, hashing, comparison, lookup, removal, or
+snapshot work. The same override applies when the marker is nested beneath a
+tuple or structural flat map. A detached persistent-term cohort can therefore
+reconstruct a resident Hybrid as an immutable Fragment without flattening the
+map or treating its carrier metadata as structural fields.
 Operation-scoped Store and Fragment edge clones, ownerless schedules, and every
 workspace capacity are reported. Point operations clear all logical edges,
 schedules, tasks, and table contents on success or error while reusable vector
@@ -1065,7 +1077,11 @@ covers small and big integers without adding a view to `DetachedTerm` or
 
 The process coordinator can detach one resident value or an ordered cohort.
 Compound cohort roles enter one root-batch copy, preserve cross-role aliases,
-and share one immutable backing. It also supplies owner-minted nil, non-value,
+and share one immutable backing. The persistent-term coordinator uses the
+operation-derived role order `[key]` or `[key, value]`; it never detaches an
+unused `get/2` default. A suspended detach remains a mutable-root provider,
+including its live Hybrid entry and semantic descendants, until one complete
+`OwnedTermCohort` is sealed. It also supplies owner-minted nil, non-value,
 small, and atom words, and can unpack one opaque newly built tuple into a fixed
 unpublished output cohort before caller-visible publication.
 

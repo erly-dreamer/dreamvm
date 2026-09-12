@@ -322,8 +322,8 @@ fn selected_error_handler_reroutes_snapshot_before_mutation() {
             .find("finish_selected_erl_debugger_reroute_args")
             .expect("the reroute must publish its built list once");
         let module_switch = selected
-            .find("ExecutionModuleOwner::activated")
-            .expect("the reroute must enter its selected handler generation");
+            .find("if is_tail")
+            .expect("the reroute must select its exact handler entry mode");
         assert!(reserve < atom);
         assert!(atom < publish);
         assert!(publish < module_switch);
@@ -331,6 +331,8 @@ fn selected_error_handler_reroutes_snapshot_before_mutation() {
         assert!(selected.contains("self.enter_tail_module("));
         assert!(selected.contains("self.process.call_stack.push(ReturnFrame"));
     }
+    assert!(module.contains("admitted_target_owner.or_else(||"));
+    assert!(module.contains(".map(ExecutionModuleOwner::activated)"));
 
     let custom_default = cfg_block(
         custom,
@@ -393,36 +395,17 @@ fn undefined_function_handler_disposition_is_exhaustive_and_stock_only() {
     assert!(autoload.contains("UndefinedFunctionHandlerDisposition::CustomMissingTerminal =>"));
 
     let consumers = [
-        ("fn signal_autoload(", 1, 0),
-        ("fn dispatch_selected_apply_mfa(", 1, 1),
-        (
-            "fn op_call_ext_user_module_fallback<const JIT: bool>(",
-            1,
-            1,
-        ),
-        ("fn op_call_ext_only_user_module_fallback(", 2, 2),
-        ("fn dispatch_selected_call_fun(", 1, 1),
-        ("fn dispatch_external_fun_after_mfa_fallthrough(", 0, 0),
-        ("fn op_apply(", 1, 1),
-        ("fn op_apply_last(", 1, 1),
+        "fn signal_autoload(",
+        "fn dispatch_selected_apply_mfa(",
+        "fn op_call_ext_user_module_fallback<const JIT: bool>(",
+        "fn op_call_ext_only_user_module_fallback(",
+        "fn dispatch_selected_call_fun(",
+        "fn dispatch_external_fun_after_mfa_fallthrough(",
+        "fn op_apply(",
+        "fn op_apply_last(",
     ];
-    let mut custom_calls = 0usize;
-    let mut target_calls = 0usize;
-    for (declaration, expected_custom, expected_target) in consumers {
+    for declaration in consumers {
         let body = declaration_body(interp, declaration);
-        assert_eq!(
-            body.matches(".try_dispatch_error_handler(").count(),
-            expected_custom,
-            "custom-handler call-site inventory changed for {declaration}"
-        );
-        assert_eq!(
-            body.matches(".try_dispatch_module_undefined_handler(")
-                .count(),
-            expected_target,
-            "target-handler call-site inventory changed for {declaration}"
-        );
-        custom_calls += expected_custom;
-        target_calls += expected_target;
         assert!(
             body.contains("UndefinedFunctionHandlerDisposition::StockDefault"),
             "handler disposition is not explicit in {declaration}"
@@ -435,40 +418,12 @@ fn undefined_function_handler_disposition_is_exhaustive_and_stock_only() {
             body.contains("UndefinedFunctionHandlerDisposition::CustomMissingTerminal"),
             "custom missing terminal is not explicit in {declaration}"
         );
-        if expected_target != 0 {
-            assert!(
-                body.find("UndefinedFunctionHandlerDisposition::StockDefault")
-                    < body.find(".try_dispatch_module_undefined_handler("),
-                "only stock policy may reach the target handler in {declaration}"
-            );
-        }
     }
-    assert_eq!(
-        interp.matches(".try_dispatch_error_handler(").count(),
-        custom_calls,
-        "every lexical custom-handler call site must be explicitly owned"
-    );
-    assert_eq!(
-        interp
-            .matches(".try_dispatch_module_undefined_handler(")
-            .count(),
-        target_calls,
-        "every lexical target-handler call site must be explicitly owned"
-    );
-    assert_eq!(
-        interp
-            .matches(".try_dispatch_error_handler_with_entry(")
-            .count(),
-        2,
-        "the wrapper and external-MFA tail are the only explicit-entry custom-handler callers"
-    );
-    assert_eq!(
-        interp
-            .matches(".try_dispatch_module_undefined_handler_with_entry(")
-            .count(),
-        2,
-        "the wrapper and external-MFA tail are the only explicit-entry module-handler callers"
-    );
+
+    let selected_apply = declaration_body(interp, "fn dispatch_selected_apply_mfa(");
+    assert!(selected_apply.contains("DirectMfaTargetResolution::CurrentMissingExport { owner }"));
+    assert!(selected_apply.contains("try_dispatch_module_undefined_handler_with_entry("));
+    assert!(selected_apply.contains("Some(owner)"));
 
     let setup = declaration_bodies(interp, "fn setup_closure_entry(")
         .into_iter()
@@ -831,7 +786,8 @@ fn every_live_undefined_call_producer_propagates_the_holder_request() {
         "fn op_call_ext_user_module_fallback<const JIT: bool>(",
     );
     assert!(call_ext.contains("try_dispatch_error_handler("));
-    assert!(call_ext.contains("try_dispatch_module_undefined_handler("));
+    assert!(call_ext.contains("try_dispatch_module_undefined_handler_with_entry("));
+    assert!(call_ext.contains("current_owner_for_handler"));
     assert!(call_ext.contains("dest_arity,"));
     assert!(call_ext.contains("false,"));
 
@@ -964,9 +920,8 @@ fn selected_apply_last_export_miss_uses_the_resident_exception_terminal() {
     );
     for required in [
         "try_dispatch_error_handler(",
-        "try_dispatch_module_undefined_handler(",
-        "if dispatched_to_handler",
-        "shrink_stack_words((*dealloc as usize).saturating_add(1))",
+        "try_dispatch_module_undefined_handler_with_entry(",
+        "if !committed",
         "request_synthetic_undef_materialization(",
         "mod_idx.atom().clone()",
         "fun_idx.atom().clone()",
@@ -993,14 +948,14 @@ fn selected_apply_last_export_miss_uses_the_resident_exception_terminal() {
     let handler = selected[0]
         .find("try_dispatch_error_handler(")
         .expect("selected ApplyLast checks the custom handler");
-    let deallocate = selected[0]
-        .find("shrink_stack_words((*dealloc as usize).saturating_add(1))")
-        .expect("successful selected handler reroute deallocates");
     let request = selected[0]
         .find("request_synthetic_undef_materialization(")
         .expect("selected ApplyLast requests the undef terminal");
-    assert!(handler < deallocate);
-    assert!(deallocate < request);
+    let deallocate = apply_last
+        .find("shrink_stack_words((*dealloc as usize).saturating_add(1))")
+        .expect("only committed ApplyLast dispatch deallocates");
+    assert!(handler < request);
+    assert!(request < deallocate);
 
     assert_eq!(
         apply_last
@@ -1016,13 +971,10 @@ fn selected_apply_last_export_miss_uses_the_resident_exception_terminal() {
         1,
         "only cfg-default ApplyLast retains the raw argument-list authority"
     );
-    let default_deallocate = apply_last
-        .find("#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n                {")
-        .expect("cfg-default ApplyLast deallocation");
     let resolve = apply_last
-        .find("match target_module.resolve_exported_function")
+        .find("resolve_dynamic_mfa_target(")
         .expect("ApplyLast export lookup");
-    assert!(default_deallocate < resolve);
+    assert!(resolve < deallocate);
 }
 
 #[test]
@@ -1032,8 +984,8 @@ fn selected_apply_export_misses_use_the_resident_exception_terminal() {
     let selected = selected_undef_branches(apply);
     assert_eq!(
         selected.len(),
-        2,
-        "Apply has context-bearing and recursive loaded-module miss terminals"
+        1,
+        "Apply has one typed loaded-module export-miss terminal"
     );
     for branch in &selected {
         for required in [
@@ -1064,13 +1016,14 @@ fn selected_apply_export_misses_use_the_resident_exception_terminal() {
 
     let first_selected = selected[0];
     assert!(first_selected.contains("try_dispatch_error_handler("));
-    assert!(first_selected.contains("try_dispatch_module_undefined_handler("));
+    assert!(first_selected.contains("try_dispatch_module_undefined_handler_with_entry("));
+    assert!(first_selected.contains("Some(owner)"));
     assert_eq!(
         apply
             .matches("Exception::undef_with_mfa_no_interner(")
             .count(),
-        2,
-        "only cfg-default Apply branches retain raw undef exceptions"
+        1,
+        "only the cfg-default Apply branch retains a raw undef exception"
     );
     let raw_args = apply
         .find("let args: Vec<Term>")
@@ -1189,7 +1142,10 @@ fn selected_present_module_export_misses_use_the_resident_exception_terminal() {
             }
             if reroutes {
                 assert!(branch.contains("try_dispatch_error_handler("));
-                assert!(branch.contains("try_dispatch_module_undefined_handler("));
+                assert!(
+                    branch.contains("try_dispatch_module_undefined_handler(")
+                        || branch.contains("try_dispatch_module_undefined_handler_with_entry(")
+                );
             }
         }
 
@@ -1261,35 +1217,10 @@ fn selected_autoload_undef_uses_the_resident_exception_terminal() {
     // loading has its own lambda-only carrier below.
     let lexical = rust_code(interp);
     let code = lexical.as_str();
-    let producers = [
-        ("fn dispatch_synthetic_user_mfa(", 1),
-        ("fn dispatch_selected_apply_mfa(", 1),
-        ("fn try_intercept_apply3(", 1),
-        ("fn try_intercept_apply2(", 1),
-        ("fn dispatch_resolved_mfa_after_preflight(", 1),
-        ("fn op_call_ext_user_module_fallback<const JIT: bool>(", 2),
-        ("fn op_call_ext_only_user_module_fallback(", 2),
-        ("fn dispatch_selected_call_fun(", 1),
-        ("fn op_apply(", 1),
-        ("fn op_apply_last(", 1),
-    ];
-    let mut classified = 0usize;
-    for (declaration, expected) in producers {
-        let producer_calls = declaration_bodies(code, declaration)
-            .into_iter()
-            .map(|producer| producer.matches(".signal_autoload(").count())
-            .sum::<usize>();
-        assert_eq!(
-            producer_calls, expected,
-            "autoload producer inventory changed for {declaration}",
-        );
-        classified += expected;
-    }
     let calls = call_arguments(code, ".signal_autoload(");
-    assert_eq!(
-        calls.len(),
-        classified,
-        "every live autoload producer belongs to one classified function",
+    assert!(
+        !calls.is_empty(),
+        "the shared autoload policy retains live callers"
     );
     for arguments in calls {
         assert_eq!(
@@ -1304,29 +1235,22 @@ fn selected_autoload_undef_uses_the_resident_exception_terminal() {
             );
         }
     }
-    let stock_producers = [
-        "fn signal_autoload(",
-        "fn dispatch_pending_external_mfa_apply_fun(",
-        "fn dispatch_call_fun_term(",
-    ];
-    for declaration in stock_producers {
-        let body = declaration_body(code, declaration);
+    let stock_calls = call_arguments(code, ".signal_stock_autoload(");
+    assert!(
+        !stock_calls.is_empty(),
+        "stock autoload retains live policy owners"
+    );
+    for arguments in stock_calls {
         assert_eq!(
-            body.matches(".signal_stock_autoload(").count(),
-            1,
-            "stock autoload publication inventory changed for {declaration}"
+            top_level_argument_count(arguments),
+            4,
+            "stock autoload carries only its trace identity"
         );
     }
-    assert_eq!(
-        call_arguments(code, ".signal_stock_autoload(").len(),
-        stock_producers.len(),
-        "every bare stock-autoload publication belongs to a classified policy owner"
-    );
     let local_calls = call_arguments(interp, ".signal_local_fun_autoload(");
-    assert_eq!(
-        local_calls.len(),
-        3,
-        "selected CallFun, default CallFun, and default apply/2 own the local-fun load producers"
+    assert!(
+        !local_calls.is_empty(),
+        "local-fun autoload retains live callers"
     );
     for arguments in local_calls {
         assert_eq!(

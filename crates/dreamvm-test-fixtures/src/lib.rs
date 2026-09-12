@@ -1578,6 +1578,11 @@ static LISTS_HO_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/lists_ho_oracle
 static LIST_TO_TUPLE_SELECTED_BEAM: &[u8] =
     include_bytes!("../fixtures/list_to_tuple_selected.beam");
 
+// Selected persistent-term bounded Hybrid detach and table round-trip oracle.
+// Source: sources/selected_persistent_term_hybrid_detach.erl. OTP 29.0.5.
+static SELECTED_PERSISTENT_TERM_HYBRID_DETACH_BEAM: &[u8] =
+    include_bytes!("../fixtures/selected_persistent_term_hybrid_detach.beam");
+
 // Selected process-local garbage-collection settlement and continuation
 // oracle. Source: sources/selected_self_gc_settlement.erl. OTP 29.0.5.
 static SELECTED_SELF_GC_SETTLEMENT_BEAM: &[u8] =
@@ -2542,6 +2547,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "lists_ho_oracle" => LISTS_HO_ORACLE_BEAM,
         "list_to_tuple_selected" => LIST_TO_TUPLE_SELECTED_BEAM,
         "selected_name_export_observation" => SELECTED_NAME_EXPORT_OBSERVATION_BEAM,
+        "selected_persistent_term_hybrid_detach" => SELECTED_PERSISTENT_TERM_HYBRID_DETACH_BEAM,
         "selected_self_gc_settlement" => SELECTED_SELF_GC_SETTLEMENT_BEAM,
         "ho_bif_preempt" => HO_BIF_PREEMPT_BEAM,
         "bif_reduction_cost" => BIF_REDUCTION_COST_BEAM,
@@ -3004,6 +3010,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "selected_call_trace_peer",
         "selected_exception_trace",
         "selected_name_export_observation",
+        "selected_persistent_term_hybrid_detach",
         "selected_process_dictionary",
         "selected_self_gc_settlement",
         "self_node_routing",

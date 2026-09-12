@@ -366,10 +366,13 @@ impl Scheduler {
     /// delivered), `false` for an already-dead pid -- so the break handler can
     /// confirm the kill before advancing.
     ///
-    /// Mirrors `apply_host_op`'s `HostOp::Exit` arm (push a `Signal::Exit` +
-    /// wakeup) but pins the reason to [`ExitReason::Kill`]. Only local pids are
-    /// killable from the break menu (the process list is this node's live
-    /// table); a non-local pid is a no-op.
+    /// A BEAM resident receives the same queued `Signal::Exit` plus wake as
+    /// `apply_host_op`'s `HostOp::Exit` arm. Non-BEAM residents do not enter
+    /// the BEAM run lane, so they use the scheduler's complete immediate
+    /// teardown transaction instead. Both paths pin the reason to
+    /// [`ExitReason::Kill`]. Only local pids are killable from the break menu
+    /// (the process list is this node's live table); a non-local pid is a
+    /// no-op.
     pub(crate) fn kill_process_from_break(&mut self, pid: &dreamvm_term::Pid) -> bool {
         use dreamvm_process::ExitReason;
         use dreamvm_process::signal_queue::Signal;
@@ -382,23 +385,54 @@ impl Scheduler {
         if !self.kernel.resident_is_alive(pid) {
             return false;
         }
-        let pushed = self.kernel.with_rescheduled_resident_mut(pid, |process| {
-            process.push_signal(Signal::Exit {
-                from: pid.clone(),
-                reason: ExitReason::Kill,
-                link_exit: false,
-                normal_kills: false,
-                trace_token: None,
-                priority: false,
-            });
-            if !matches!(process.status, dreamvm_process::ProcessStatus::Exiting(_) | dreamvm_process::ProcessStatus::Exited) {
-                process.status = dreamvm_process::ProcessStatus::Runnable;
+        match self.kernel.resident_execution_kind(pid) {
+            Some(crate::resident_store::ResidentExecutionKind::Beam) => {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    let pushed = self.kernel.with_resident_mut(pid, |process| {
+                        process.push_signal(Signal::Exit {
+                            from: pid.clone(),
+                            reason: ExitReason::Kill,
+                            link_exit: false,
+                            normal_kills: false,
+                            trace_token: None,
+                            priority: false,
+                        });
+                    });
+                    if pushed.is_some() {
+                        self.kernel.queue_wakeup(pid.clone());
+                        return true;
+                    }
+                    false
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    self.kernel
+                        .with_rescheduled_resident_mut(pid, |process| {
+                            process.push_signal(Signal::Exit {
+                                from: pid.clone(),
+                                reason: ExitReason::Kill,
+                                link_exit: false,
+                                normal_kills: false,
+                                trace_token: None,
+                                priority: false,
+                            });
+                            process.status = dreamvm_process::ProcessStatus::Runnable;
+                        })
+                        .is_some()
+                }
             }
-        });
-        if pushed.is_some() {
-            return true;
+            Some(
+                crate::resident_store::ResidentExecutionKind::PendingSpawn
+                | crate::resident_store::ResidentExecutionKind::Taskless
+                | crate::resident_store::ResidentExecutionKind::RustHost
+                | crate::resident_store::ResidentExecutionKind::Fiber,
+            ) => {
+                self.terminate_process_immediately(pid, ExitReason::Kill);
+                true
+            }
+            None => false,
         }
-        false
     }
 
     /// `o` -- port info. A hidden break key (`do_break` accepts it but the menu
@@ -684,17 +718,41 @@ mod tests {
         );
     }
 
-    /// `k` sub-loop kill action. Killing a live local process reports `true` and
-    /// queues an untrappable `kill` exit signal (reason [`ExitReason::Kill`]) +
-    /// a wakeup, exactly as OTP `break.c`'s `k` case sends `am_kill` from init.
-    /// A pid not in the live table reports `false` (no signal to send).
+    /// `k` sub-loop kill action for a BEAM resident. Killing a live local
+    /// process reports `true` and queues an untrappable `kill` exit signal
+    /// (reason [`ExitReason::Kill`]) plus a wakeup, exactly as OTP `break.c`'s
+    /// `k` case sends `am_kill` from init. A pid not in the live table reports
+    /// `false` (no signal to send).
     #[test]
     fn kill_process_from_break_queues_an_untrappable_kill() {
+        use std::sync::Arc;
+
+        use dreamvm_ir::lower;
         use dreamvm_process::signal_queue::Signal;
         use dreamvm_process::{ExitReason, SpawnOpts};
+        use dreamvm_term::Term;
 
-        let mut sched = scheduler();
-        let victim = sched.test_admit_resident(SpawnOpts::default());
+        use crate::EntryPoint;
+
+        let atom_table = AtomTable::default();
+        let bif_table = BifTable::new();
+        let repr =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fairness_balanced"))
+                .expect("parse BEAM fixture");
+        let module = lower(&repr, &bif_table).expect("lower BEAM fixture");
+        let mut sched = Scheduler::new(atom_table, bif_table);
+        let module = sched
+            .activate_portable_module(Arc::new(module))
+            .expect("activate BEAM fixture");
+        let function = sched.atom_table().intern("spin").expect("test atom fits");
+        let victim = sched.spawn_activated_module(
+            module,
+            EntryPoint {
+                function,
+                args: vec![Term::int(1_000)],
+            },
+            SpawnOpts::default(),
+        );
         let victim_pid = victim.clone();
         assert!(
             sched.test_with_resident_ops(|residents| residents.is_alive(&victim)),
@@ -704,6 +762,12 @@ mod tests {
         assert!(
             sched.kill_process_from_break(&victim_pid),
             "killing a live local process must report the signal was delivered"
+        );
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        assert_eq!(
+            sched.test_pending_wakeup_nominations(),
+            vec![victim_pid.clone()],
+            "the BEAM signal path nominates the exact target for a wake"
         );
         // The queued signal is an untrappable Kill from the break menu.
         let sig = sched
@@ -730,6 +794,26 @@ mod tests {
         assert!(
             !sched.kill_process_from_break(&ghost),
             "killing a pid absent from the live table must report false"
+        );
+    }
+
+    /// Non-BEAM residents never enter the BEAM run lane. The break kill
+    /// therefore commits the scheduler's existing complete teardown
+    /// transaction instead of leaving an exit signal on a resident that cannot
+    /// consume it.
+    #[test]
+    fn kill_process_from_break_closes_a_non_run_lane_resident() {
+        use dreamvm_process::SpawnOpts;
+
+        let mut sched = scheduler();
+        let victim = sched.test_admit_resident(SpawnOpts::default());
+        assert!(
+            sched.kill_process_from_break(&victim),
+            "killing a live taskless resident reports success"
+        );
+        assert!(
+            !sched.test_contains_resident(&victim),
+            "the immediate teardown transaction removes the taskless resident"
         );
     }
 

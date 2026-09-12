@@ -2978,6 +2978,18 @@ pub enum InterpError {
         allocation_retry: bool,
     },
 
+    /// One rooted lexical semantic child requires complete-inventory
+    /// fulfillment before the unchanged opcode can continue.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("operand-local semantic root requires settlement at ip {resume_ip}")]
+    LexicalSemanticRootRequested {
+        /// Exact instruction pointer whose body has not settled yet.
+        resume_ip: usize,
+        /// Move-only root admission retained by the interpreter holder.
+        admission: LexicalSemanticRootAdmission,
+    },
+
     /// An operand-local semantic invariant rejected the active instruction.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -4639,6 +4651,8 @@ pub enum InterpreterExecutionRootRole {
     ResidentMapUpdate,
     /// Source graph retained by one bounded selected send detach.
     ResidentSendDetach,
+    /// Ordered arguments retained by one bounded persistent-term detach.
+    ResidentPersistentTermDetach,
     /// Load-info source retained until one Rustler init callback owns it.
     ResidentNifInit,
     /// Collision candidate retained by one selected ETS point operation.
@@ -4653,6 +4667,8 @@ pub enum InterpreterExecutionRootRole {
     ResidentIntrospectSource,
     /// Ordered arguments and terminal value for one selected stateless BIF.
     ResidentStatelessBif,
+    /// Operand roots retained by one bounded lexical semantic operation.
+    ResidentLexicalSemantic,
 }
 
 /// Failure to preserve the exact one-shot operand materialization contract.
@@ -4767,7 +4783,6 @@ pub enum UpdateRecordMaterializationFailure {
     HeapInstall,
 }
 
-/// Failure to preserve one atomic selected process-dictionary operation.
 /// One selected `persistent_term` operation owned by the per-VM table.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -4840,8 +4855,23 @@ impl ResidentPersistentTermRequest {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+const fn resident_persistent_term_source_count(
+    operation: ResidentPersistentTermOperation,
+) -> usize {
+    match operation {
+        ResidentPersistentTermOperation::GetAll | ResidentPersistentTermOperation::Info => 0,
+        ResidentPersistentTermOperation::Get
+        | ResidentPersistentTermOperation::GetDefault
+        | ResidentPersistentTermOperation::Erase => 1,
+        ResidentPersistentTermOperation::Put | ResidentPersistentTermOperation::PutNew => 2,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 enum ResidentPersistentTermStage {
-    Inputs,
+    AwaitingDetach,
+    Detaching(dreamvm_gc::ProcessOwnedTermCohortDetachSession),
+    SourcesReady,
     Snapshot {
         cursor: dreamvm_term::ResidentPersistentTermSnapshot,
         pairs: Vec<(dreamvm_term::OwnedTerm, dreamvm_term::OwnedTerm)>,
@@ -4869,8 +4899,14 @@ struct ResidentPersistentTermHolder {
     owner: ExecutionModuleDispatchBorrow,
     operation: ResidentPersistentTermOperation,
     destination: ResidentOperandDestination,
-    sources: [Option<dreamvm_term::OwnedTerm>; 2],
+    sources: Option<ResidentPersistentTermReadySources>,
     stage: ResidentPersistentTermStage,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentPersistentTermReadySources {
+    Key(dreamvm_term::OwnedTerm),
+    Pair(dreamvm_term::OwnedTermCohort),
 }
 
 /// Next scheduler-owned action for one selected persistent-term call.
@@ -4878,7 +4914,7 @@ struct ResidentPersistentTermHolder {
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidentPersistentTermAction {
-    Detach { argument: usize, word: ProcessWord },
+    AdvanceDetach,
     Point,
     StartSnapshot,
     AdvanceSnapshot,
@@ -4894,10 +4930,36 @@ pub enum ResidentPersistentTermAction {
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "persistent-term point sources must be restored or consumed"]
-pub struct ResidentPersistentTermPointSources {
-    pub operation: ResidentPersistentTermOperation,
-    pub key: dreamvm_term::OwnedTerm,
-    pub value: Option<dreamvm_term::OwnedTerm>,
+pub enum ResidentPersistentTermPointSources {
+    Key {
+        operation: ResidentPersistentTermOperation,
+        key: dreamvm_term::OwnedTerm,
+    },
+    Pair {
+        operation: ResidentPersistentTermOperation,
+        cohort: dreamvm_term::OwnedTermCohort,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentPersistentTermPointSources {
+    #[must_use]
+    pub const fn operation(&self) -> ResidentPersistentTermOperation {
+        match self {
+            Self::Key { operation, .. } | Self::Pair { operation, .. } => *operation,
+        }
+    }
+}
+
+/// Allocation-free post-table-mutation terminal for one selected point call.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a prepared persistent-term point target must publish exactly once"]
+pub struct PreparedResidentPersistentTermPointTarget {
+    generation: core::num::NonZeroU64,
+    operation: ResidentPersistentTermOperation,
+    destination: ResidentOperandDestination,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 /// One selected ordinary ETS operation owned by the resident table path.
@@ -8529,13 +8591,15 @@ struct ResidentOperandCohort {
 /// Rootless exact-current removal request emitted by `remove_message`.
 ///
 /// The active task keeps the opaque mailbox candidate. This request carries
-/// only its generation and exact instruction coordinate, so it cannot inspect
-/// or remove a mailbox entry outside that task.
+/// its generation, the `loop_rec` selection coordinate, and the exact
+/// `remove_message` coordinate, so it cannot inspect or remove a mailbox entry
+/// outside that task.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "a selected receive removal request must settle or terminate the resident"]
 pub struct ResidentReceiveRemovalRequest {
     generation: core::num::NonZeroU64,
+    selection_ip: usize,
     resume_ip: usize,
     destination: Register,
     _thread_bound: core::marker::PhantomData<std::cell::Cell<()>>,
@@ -8547,6 +8611,7 @@ impl core::fmt::Debug for ResidentReceiveRemovalRequest {
         formatter
             .debug_struct("ResidentReceiveRemovalRequest")
             .field("generation", &self.generation)
+            .field("selection_ip", &self.selection_ip)
             .field("resume_ip", &self.resume_ip)
             .field("destination", &self.destination)
             .finish()
@@ -8566,7 +8631,7 @@ impl ResidentReceiveRemovalRequest {
 #[cfg(feature = "term-heap-kernel-migration")]
 struct ResidentReceiveCandidateHolder {
     candidate: dreamvm_process::ResidentReceiveCandidate,
-    resume_ip: usize,
+    selection_ip: usize,
     destination: Register,
 }
 
@@ -10219,6 +10284,71 @@ pub struct MapUpdateSemanticRootAdmission {
     fulfillment: MapUpdateSemanticRootFulfillmentState,
 }
 
+/// One staged descendant root under the current lexical semantic holder.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a lexical semantic root admission must fulfill or cancel"]
+#[derive(Debug)]
+pub struct LexicalSemanticRootAdmission {
+    resume_ip: usize,
+    source_role: usize,
+    target_role: usize,
+    need: PreparedMapUpdateResidentSemanticRootNeed,
+    fulfillment: MapUpdateSemanticRootFulfillmentState,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl LexicalSemanticRootAdmission {
+    #[doc(hidden)]
+    pub const fn resume_ip(&self) -> usize {
+        self.resume_ip
+    }
+
+    #[doc(hidden)]
+    pub const fn source_role(&self) -> usize {
+        self.source_role
+    }
+
+    #[doc(hidden)]
+    pub const fn target_role(&self) -> usize {
+        self.target_role
+    }
+
+    #[doc(hidden)]
+    pub fn need(&self) -> &PreparedMapUpdateResidentSemanticRootNeed {
+        &self.need
+    }
+
+    #[doc(hidden)]
+    pub fn begin_fulfillment(&mut self) -> bool {
+        if self.fulfillment != MapUpdateSemanticRootFulfillmentState::Pending {
+            return false;
+        }
+        self.fulfillment = MapUpdateSemanticRootFulfillmentState::InFlight;
+        true
+    }
+
+    #[doc(hidden)]
+    pub fn restore_unfulfilled(&mut self) {
+        assert_eq!(
+            self.fulfillment,
+            MapUpdateSemanticRootFulfillmentState::InFlight,
+            "only an in-flight lexical root admission can be restored"
+        );
+        self.fulfillment = MapUpdateSemanticRootFulfillmentState::Pending;
+    }
+
+    #[doc(hidden)]
+    pub fn mark_fulfilled(&mut self) {
+        assert_eq!(
+            self.fulfillment,
+            MapUpdateSemanticRootFulfillmentState::InFlight,
+            "only an in-flight lexical root admission can complete"
+        );
+        self.fulfillment = MapUpdateSemanticRootFulfillmentState::Fulfilled;
+    }
+}
+
 /// One postvalidation effective activated-operand placeholder.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -11342,7 +11472,7 @@ fn assert_yielding_build_capabilities_are_move_only_and_thread_bound() {
 impl InterpreterExecutionRootRole {
     /// Every role in exact ordinal order.
     #[doc(hidden)]
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 26] = [
         Self::XRegister,
         Self::YStack,
         Self::ProcessDictionaryKey,
@@ -11360,6 +11490,7 @@ impl InterpreterExecutionRootRole {
         Self::ResidentGetMapElementsSource,
         Self::ResidentMapUpdate,
         Self::ResidentSendDetach,
+        Self::ResidentPersistentTermDetach,
         Self::ResidentNifInit,
         Self::ResidentEts,
         Self::ResidentWritableConstruction,
@@ -11367,6 +11498,7 @@ impl InterpreterExecutionRootRole {
         Self::ResidentModuleInfo,
         Self::ResidentIntrospectSource,
         Self::ResidentStatelessBif,
+        Self::ResidentLexicalSemantic,
     ];
 
     const COUNT: usize = Self::ALL.len();
@@ -12125,6 +12257,268 @@ struct ResidentYieldingSemanticPair {
     semantics: PreparedMapUpdateCandidateSemanticWorkspace,
     postcollection_left_category_ordinal: Option<usize>,
     postcollection_right_category_ordinal: Option<usize>,
+}
+
+/// Process-owned roots and source-free progress for one ordinary lexical
+/// semantic operation that includes a resident operand.
+///
+/// The exact operand words and every descendant admitted by the existing
+/// rooted Hybrid protocol remain in this holder. The lower workspace retains
+/// only role ordinals and immutable semantic receipts. Collection rewrites the
+/// words through the interpreter root inventory, then refreshes every
+/// publication-relative identity without replaying completed semantic work.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ResidentLexicalSemanticHolder {
+    identity: Option<ResidentLexicalSemanticIdentity>,
+    roots: Vec<ProcessWord>,
+    semantic_root_admission: Option<usize>,
+    semantics: PreparedMapUpdateCandidateSemanticWorkspace,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResidentLexicalSemanticIdentity {
+    Pair {
+        resume_ip: usize,
+        purpose: PreparedLexicalSemanticPurpose,
+        left_role: Option<usize>,
+        right_role: Option<usize>,
+    },
+    Hash {
+        resume_ip: usize,
+        root_role: usize,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentLexicalSemanticHolder {
+    fn new() -> Self {
+        Self {
+            identity: None,
+            roots: Vec::new(),
+            semantic_root_admission: None,
+            semantics: PreparedMapUpdateCandidateSemanticWorkspace::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.identity = None;
+        self.roots.clear();
+        self.semantic_root_admission = None;
+        self.semantics.clear();
+    }
+
+    fn root_count(&self) -> usize {
+        self.roots.len()
+    }
+
+    fn postcollection_geometry(&self) -> Option<(u64, usize, usize)> {
+        let (resume_ip, base_roots_len) = match self.identity? {
+            ResidentLexicalSemanticIdentity::Pair {
+                resume_ip,
+                left_role,
+                right_role,
+                ..
+            } => (
+                resume_ip,
+                usize::from(left_role.is_some()) + usize::from(right_role.is_some()),
+            ),
+            ResidentLexicalSemanticIdentity::Hash { resume_ip, .. } => (resume_ip, 1),
+        };
+        let generation = u64::try_from(resume_ip).ok()?.checked_add(1)?;
+        let semantic_roots_len = self.roots.len().checked_sub(base_roots_len)?;
+        Some((generation, base_roots_len, semantic_roots_len))
+    }
+
+    fn visit_roots_mut<'roots>(&'roots mut self, mut visit: impl FnMut(&'roots mut ProcessWord)) {
+        for root in &mut self.roots {
+            visit(root);
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<P: SchedulingPolicy> ProcessImpl<P> {
+    fn prepare_resident_lexical_pair(
+        &mut self,
+        resume_ip: usize,
+        purpose: PreparedLexicalSemanticPurpose,
+        left: Option<ProcessWord>,
+        right: Option<ProcessWord>,
+    ) -> Result<(Option<usize>, Option<usize>), PreparedLexicalSemanticWorkspaceRejection> {
+        let required = usize::from(left.is_some()) + usize::from(right.is_some());
+        let holder = &mut self.resident_lexical_semantic;
+        if holder.identity.is_none() {
+            if !holder.semantics.is_clear()
+                || !holder.roots.is_empty()
+                || holder.semantic_root_admission.is_some()
+            {
+                holder.clear();
+                return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+            }
+            holder
+                .roots
+                .try_reserve_exact(required)
+                .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)?;
+            let left_role = left.map(|word| {
+                let role = holder.roots.len();
+                holder.roots.push(word);
+                role
+            });
+            let right_role = right.map(|word| {
+                let role = holder.roots.len();
+                holder.roots.push(word);
+                role
+            });
+            holder.identity = Some(ResidentLexicalSemanticIdentity::Pair {
+                resume_ip,
+                purpose,
+                left_role,
+                right_role,
+            });
+            return Ok((left_role, right_role));
+        }
+        let Some(ResidentLexicalSemanticIdentity::Pair {
+            resume_ip: retained_ip,
+            purpose: retained_purpose,
+            left_role,
+            right_role,
+        }) = holder.identity
+        else {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+        };
+        if retained_ip != resume_ip
+            || retained_purpose != purpose
+            || left_role.and_then(|role| holder.roots.get(role).copied()) != left
+            || right_role.and_then(|role| holder.roots.get(role).copied()) != right
+        {
+            holder.clear();
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PublicationChanged);
+        }
+        Ok((left_role, right_role))
+    }
+
+    fn prepare_resident_lexical_hash(
+        &mut self,
+        resume_ip: usize,
+        root: ProcessWord,
+    ) -> Result<usize, PreparedLexicalSemanticWorkspaceRejection> {
+        let holder = &mut self.resident_lexical_semantic;
+        if holder.identity.is_none() {
+            if !holder.semantics.is_clear()
+                || !holder.roots.is_empty()
+                || holder.semantic_root_admission.is_some()
+            {
+                holder.clear();
+                return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+            }
+            holder
+                .roots
+                .try_reserve_exact(1)
+                .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)?;
+            holder.roots.push(root);
+            holder.identity = Some(ResidentLexicalSemanticIdentity::Hash {
+                resume_ip,
+                root_role: 0,
+            });
+            return Ok(0);
+        }
+        let Some(ResidentLexicalSemanticIdentity::Hash {
+            resume_ip: retained_ip,
+            root_role,
+        }) = holder.identity
+        else {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+        };
+        if retained_ip != resume_ip || holder.roots.get(root_role).copied() != Some(root) {
+            holder.clear();
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PublicationChanged);
+        }
+        Ok(root_role)
+    }
+
+    fn prepare_resident_lexical_semantic_root(
+        &mut self,
+        resume_ip: usize,
+        need: PreparedMapUpdateResidentSemanticRootNeed,
+    ) -> Result<LexicalSemanticRootAdmission, PreparedLexicalSemanticWorkspaceRejection> {
+        let holder = &mut self.resident_lexical_semantic;
+        let retained_ip = match holder.identity {
+            Some(ResidentLexicalSemanticIdentity::Pair { resume_ip, .. })
+            | Some(ResidentLexicalSemanticIdentity::Hash { resume_ip, .. }) => resume_ip,
+            None => return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch),
+        };
+        if retained_ip != resume_ip
+            || holder.semantic_root_admission.is_some()
+            || !holder.semantics.expects_resident_semantic_root(&need)
+        {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+        }
+        holder
+            .roots
+            .try_reserve(1)
+            .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)?;
+        let target_role = holder.roots.len();
+        holder.roots.push(self.nil_word);
+        holder.semantic_root_admission = Some(target_role);
+        Ok(LexicalSemanticRootAdmission {
+            resume_ip,
+            source_role: need.source_role(),
+            target_role,
+            need,
+            fulfillment: MapUpdateSemanticRootFulfillmentState::Pending,
+        })
+    }
+
+    /// Bind one root filled through the complete scheduler inventory.
+    #[doc(hidden)]
+    pub fn finish_resident_lexical_semantic_root(
+        &mut self,
+        admission: LexicalSemanticRootAdmission,
+    ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
+        let holder = &mut self.resident_lexical_semantic;
+        if admission.fulfillment != MapUpdateSemanticRootFulfillmentState::Fulfilled
+            || holder.semantic_root_admission != Some(admission.target_role)
+            || holder.roots.len() != admission.target_role.saturating_add(1)
+            || !holder
+                .semantics
+                .expects_resident_semantic_root(&admission.need)
+        {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+        }
+        holder
+            .semantics
+            .bind_resident_semantic_root(&admission.need, admission.target_role)
+            .map_err(map_map_update_semantic_plan_rejection_to_lexical)?;
+        holder.semantic_root_admission = None;
+        Ok(())
+    }
+
+    /// Retire one unfilled tail placeholder.
+    #[doc(hidden)]
+    pub fn cancel_resident_lexical_semantic_root(
+        &mut self,
+        admission: LexicalSemanticRootAdmission,
+    ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
+        let holder = &mut self.resident_lexical_semantic;
+        if admission.fulfillment == MapUpdateSemanticRootFulfillmentState::Fulfilled
+            || holder.semantic_root_admission != Some(admission.target_role)
+            || holder.roots.len() != admission.target_role.saturating_add(1)
+            || !holder
+                .semantics
+                .expects_resident_semantic_root(&admission.need)
+        {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+        }
+        holder.roots.pop();
+        holder.semantic_root_admission = None;
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn finish_resident_lexical_semantic(&mut self) {
+        self.resident_lexical_semantic.clear();
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -12918,6 +13312,9 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     resident_persistent_term: Option<ResidentPersistentTermHolder>,
     #[cfg(feature = "term-heap-kernel-migration")]
     next_resident_persistent_term_generation: core::num::NonZeroU64,
+    /// Rooted composite semantic state for an ordinary lexical opcode.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    resident_lexical_semantic: ResidentLexicalSemanticHolder,
     /// One table-owned selected ETS transaction at the current call.
     #[cfg(feature = "term-heap-kernel-migration")]
     resident_ets: Option<ResidentEtsHolder>,
@@ -14039,7 +14436,13 @@ fn contain_inline_apply_control<P: SchedulingPolicy>(
             suspended()
         }
         #[cfg(feature = "term-heap-kernel-migration")]
+        InterpError::LexicalSemanticRootRequested { .. } => {
+            process.finish_resident_lexical_semantic();
+            suspended()
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
         InterpError::LexicalSemanticService { resume_ip, .. } => {
+            process.finish_resident_lexical_semantic();
             if let Some(ctx) = ctx.as_deref_mut() {
                 ctx.finish_inline_lexical_semantic_instruction();
             }
@@ -14050,6 +14453,7 @@ fn contain_inline_apply_control<P: SchedulingPolicy>(
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         InterpError::LexicalSemanticFailure(_) => {
+            process.finish_resident_lexical_semantic();
             if let Some(ctx) = ctx.as_deref_mut() {
                 ctx.finish_inline_lexical_semantic_instruction();
             }
@@ -21667,10 +22071,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             code_load_epoch: _code_load_epoch,
             pdict: _pdict,
             #[cfg(feature = "term-heap-kernel-migration")]
-            #[cfg(feature = "term-heap-kernel-migration")]
                 resident_persistent_term: _resident_persistent_term,
             #[cfg(feature = "term-heap-kernel-migration")]
                 next_resident_persistent_term_generation: _next_resident_persistent_term_generation,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                resident_lexical_semantic: _resident_lexical_semantic,
             #[cfg(feature = "term-heap-kernel-migration")]
                 resident_ets: _resident_ets,
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -22028,10 +22433,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             pending_module_activation_retry: None,
             pdict: Vec::new(),
             #[cfg(feature = "term-heap-kernel-migration")]
-            #[cfg(feature = "term-heap-kernel-migration")]
             resident_persistent_term: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             next_resident_persistent_term_generation: core::num::NonZeroU64::MIN,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            resident_lexical_semantic: ResidentLexicalSemanticHolder::new(),
             #[cfg(feature = "term-heap-kernel-migration")]
             resident_ets: None,
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -22181,6 +22587,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         assert!(
             self.pending_module_activation_retry.is_none(),
             "hibernate cannot hand off while a module activation retry is parked"
+        );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert!(
+            self.resident_persistent_term.is_none(),
+            "hibernate cannot hand off while persistent-term settlement is active"
         );
         assert_eq!(
             self.apply_fun_depth, 0,
@@ -22834,8 +23245,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             owner: owner.shared_dispatch_borrow(),
             operation,
             destination,
-            sources: core::array::from_fn(|_| None),
-            stage: ResidentPersistentTermStage::Inputs,
+            sources: None,
+            stage: if resident_persistent_term_source_count(operation) == 0 {
+                ResidentPersistentTermStage::SourcesReady
+            } else {
+                ResidentPersistentTermStage::AwaitingDetach
+            },
         });
         InterpError::PersistentTermSettlementRequested {
             request: ResidentPersistentTermRequest {
@@ -22862,38 +23277,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_ref()
             .ok_or(ResidentPersistentTermFailure::StaleRequest)?;
         match &holder.stage {
-            ResidentPersistentTermStage::Inputs => {
-                let source_count = match holder.operation {
-                    ResidentPersistentTermOperation::GetAll
-                    | ResidentPersistentTermOperation::Info => 0,
-                    ResidentPersistentTermOperation::Get
-                    | ResidentPersistentTermOperation::GetDefault
-                    | ResidentPersistentTermOperation::Erase => 1,
-                    ResidentPersistentTermOperation::Put
-                    | ResidentPersistentTermOperation::PutNew => 2,
-                };
-                if let Some(argument) =
-                    (0..source_count).find(|argument| holder.sources[*argument].is_none())
-                {
-                    let word = *self
-                        .x_regs
-                        .get(argument)
-                        .ok_or(ResidentPersistentTermFailure::StaleRequest)?;
-                    Ok(ResidentPersistentTermAction::Detach { argument, word })
-                } else if source_count == 0 {
-                    Ok(match holder.operation {
-                        ResidentPersistentTermOperation::GetAll => {
-                            ResidentPersistentTermAction::StartSnapshot
-                        }
-                        ResidentPersistentTermOperation::Info => {
-                            ResidentPersistentTermAction::StartInfo
-                        }
-                        _ => unreachable!("a zero-source persistent-term operation is a scan"),
-                    })
-                } else {
-                    Ok(ResidentPersistentTermAction::Point)
-                }
+            ResidentPersistentTermStage::AwaitingDetach
+            | ResidentPersistentTermStage::Detaching(_) => {
+                Ok(ResidentPersistentTermAction::AdvanceDetach)
             }
+            ResidentPersistentTermStage::SourcesReady => Ok(match holder.operation {
+                ResidentPersistentTermOperation::GetAll => {
+                    ResidentPersistentTermAction::StartSnapshot
+                }
+                ResidentPersistentTermOperation::Info => ResidentPersistentTermAction::StartInfo,
+                ResidentPersistentTermOperation::Get
+                | ResidentPersistentTermOperation::GetDefault
+                | ResidentPersistentTermOperation::Put
+                | ResidentPersistentTermOperation::PutNew
+                | ResidentPersistentTermOperation::Erase => ResidentPersistentTermAction::Point,
+            }),
             ResidentPersistentTermStage::Snapshot { .. } => {
                 Ok(ResidentPersistentTermAction::AdvanceSnapshot)
             }
@@ -22908,29 +23306,142 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
     }
 
-    /// Retain one detached source in its exact argument slot.
+    /// Whether this request already owns its one bounded source detach.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn install_persistent_term_source(
+    pub fn persistent_term_detach_installed(
+        &self,
+        request: &ResidentPersistentTermRequest,
+    ) -> Result<bool, ResidentPersistentTermFailure> {
+        self.validate_persistent_term_request(request)?;
+        let holder = self
+            .resident_persistent_term
+            .as_ref()
+            .expect("validated holder");
+        Ok(matches!(
+            holder.stage,
+            ResidentPersistentTermStage::Detaching(_)
+        ))
+    }
+
+    /// Start one ordered source cohort under the exact process heap owner.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn start_persistent_term_detach(
         &mut self,
         request: &ResidentPersistentTermRequest,
-        argument: usize,
-        source: dreamvm_term::OwnedTerm,
-    ) -> Result<(), (ResidentPersistentTermFailure, dreamvm_term::OwnedTerm)> {
-        if let Err(failure) = self.validate_persistent_term_request(request) {
-            return Err((failure, source));
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>,
+        ResidentPersistentTermFailure,
+    > {
+        self.validate_persistent_term_request(request)?;
+        let source_count = resident_persistent_term_source_count(request.operation);
+        if source_count == 0
+            || !matches!(
+                self.resident_persistent_term
+                    .as_ref()
+                    .expect("validated holder")
+                    .stage,
+                ResidentPersistentTermStage::AwaitingDetach
+            )
+        {
+            return Err(ResidentPersistentTermFailure::StaleRequest);
         }
+        let Some(roots) = self.x_regs.get(..source_count) else {
+            return Err(ResidentPersistentTermFailure::StaleRequest);
+        };
+        let detach = match heap_scope.start_owned_term_cohort_detach(lease, roots) {
+            Ok(detach) => detach,
+            Err(failure) => return Ok(Err(failure)),
+        };
+        self.resident_persistent_term
+            .as_mut()
+            .expect("validated holder")
+            .stage = ResidentPersistentTermStage::Detaching(detach);
+        Ok(Ok(()))
+    }
+
+    /// Lend the exact bounded source detach inside its owning holder.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_persistent_term_detach_mut<R>(
+        &mut self,
+        request: &ResidentPersistentTermRequest,
+        use_detach: impl FnOnce(&mut dreamvm_gc::ProcessOwnedTermCohortDetachSession) -> R,
+    ) -> Result<R, ResidentPersistentTermFailure> {
+        self.validate_persistent_term_request(request)?;
+        let ResidentPersistentTermStage::Detaching(detach) = &mut self
+            .resident_persistent_term
+            .as_mut()
+            .expect("validated holder")
+            .stage
+        else {
+            return Err(ResidentPersistentTermFailure::StaleRequest);
+        };
+        Ok(use_detach(detach))
+    }
+
+    /// Withdraw a ready source detach for its immutable publication.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_persistent_term_detach(
+        &mut self,
+        request: &ResidentPersistentTermRequest,
+    ) -> Result<dreamvm_gc::ProcessOwnedTermCohortDetachSession, ResidentPersistentTermFailure>
+    {
+        self.validate_persistent_term_request(request)?;
         let holder = self
             .resident_persistent_term
             .as_mut()
             .expect("validated holder");
-        if !matches!(holder.stage, ResidentPersistentTermStage::Inputs)
-            || argument >= holder.sources.len()
-            || holder.sources[argument].is_some()
-        {
-            return Err((ResidentPersistentTermFailure::StaleRequest, source));
+        let stage = core::mem::replace(
+            &mut holder.stage,
+            ResidentPersistentTermStage::AwaitingDetach,
+        );
+        match stage {
+            ResidentPersistentTermStage::Detaching(detach) => Ok(detach),
+            stage => {
+                holder.stage = stage;
+                Err(ResidentPersistentTermFailure::StaleRequest)
+            }
         }
-        holder.sources[argument] = Some(source);
+    }
+
+    /// Publish one completed source cohort in exact argument order.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_persistent_term_detach(
+        &mut self,
+        request: &ResidentPersistentTermRequest,
+        cohort: dreamvm_term::OwnedTermCohort,
+    ) -> Result<(), (ResidentPersistentTermFailure, dreamvm_term::OwnedTermCohort)> {
+        if let Err(failure) = self.validate_persistent_term_request(request) {
+            return Err((failure, cohort));
+        }
+        let source_count = resident_persistent_term_source_count(request.operation);
+        let holder = self
+            .resident_persistent_term
+            .as_mut()
+            .expect("validated holder");
+        if !matches!(holder.stage, ResidentPersistentTermStage::AwaitingDetach)
+            || cohort.len() != source_count
+            || holder.sources.is_some()
+        {
+            return Err((ResidentPersistentTermFailure::StaleRequest, cohort));
+        }
+        holder.sources = Some(if source_count == 1 {
+            let mut sources = cohort.into_terms();
+            let source = sources
+                .next()
+                .expect("a one-source cohort retains its source");
+            assert!(sources.next().is_none());
+            ResidentPersistentTermReadySources::Key(source)
+        } else {
+            ResidentPersistentTermReadySources::Pair(cohort)
+        });
+        holder.stage = ResidentPersistentTermStage::SourcesReady;
         Ok(())
     }
 
@@ -22946,29 +23457,30 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .resident_persistent_term
             .as_mut()
             .expect("validated holder");
-        if !matches!(holder.stage, ResidentPersistentTermStage::Inputs) {
+        if !matches!(holder.stage, ResidentPersistentTermStage::SourcesReady) {
             return Err(ResidentPersistentTermFailure::StaleRequest);
         }
-        let key = holder.sources[0]
+        let sources = holder
+            .sources
             .take()
             .ok_or(ResidentPersistentTermFailure::StaleRequest)?;
-        let value = match holder.operation {
-            ResidentPersistentTermOperation::Put | ResidentPersistentTermOperation::PutNew => {
-                match holder.sources[1].take() {
-                    Some(value) => Some(value),
-                    None => {
-                        holder.sources[0] = Some(key);
-                        return Err(ResidentPersistentTermFailure::StaleRequest);
-                    }
-                }
+        match (holder.operation, sources) {
+            (
+                operation @ (ResidentPersistentTermOperation::Get
+                | ResidentPersistentTermOperation::GetDefault
+                | ResidentPersistentTermOperation::Erase),
+                ResidentPersistentTermReadySources::Key(key),
+            ) => Ok(ResidentPersistentTermPointSources::Key { operation, key }),
+            (
+                operation @ (ResidentPersistentTermOperation::Put
+                | ResidentPersistentTermOperation::PutNew),
+                ResidentPersistentTermReadySources::Pair(cohort),
+            ) => Ok(ResidentPersistentTermPointSources::Pair { operation, cohort }),
+            (_, sources) => {
+                holder.sources = Some(sources);
+                Err(ResidentPersistentTermFailure::StaleRequest)
             }
-            _ => None,
-        };
-        Ok(ResidentPersistentTermPointSources {
-            operation: holder.operation,
-            key,
-            value,
-        })
+        }
     }
 
     /// Restore an allocation-rejected point call without semantic replay.
@@ -22980,7 +23492,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         sources: ResidentPersistentTermPointSources,
     ) -> Result<(), ResidentPersistentTermPointSources> {
         if self.validate_persistent_term_request(request).is_err()
-            || sources.operation != request.operation
+            || sources.operation() != request.operation
         {
             return Err(sources);
         }
@@ -22988,14 +23500,100 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .resident_persistent_term
             .as_mut()
             .expect("validated holder");
-        if !matches!(holder.stage, ResidentPersistentTermStage::Inputs)
-            || holder.sources.iter().any(Option::is_some)
+        if !matches!(holder.stage, ResidentPersistentTermStage::SourcesReady)
+            || holder.sources.is_some()
         {
             return Err(sources);
         }
-        holder.sources[0] = Some(sources.key);
-        holder.sources[1] = sources.value;
+        holder.sources = Some(match sources {
+            ResidentPersistentTermPointSources::Key { key, .. } => {
+                ResidentPersistentTermReadySources::Key(key)
+            }
+            ResidentPersistentTermPointSources::Pair { cohort, .. } => {
+                ResidentPersistentTermReadySources::Pair(cohort)
+            }
+        });
         Ok(())
+    }
+
+    /// Prevalidate the allocation-free terminal before a point table mutation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_persistent_term_point_target(
+        &self,
+        request: &ResidentPersistentTermRequest,
+    ) -> Result<PreparedResidentPersistentTermPointTarget, ResidentPersistentTermFailure> {
+        self.validate_persistent_term_request(request)?;
+        let holder = self
+            .resident_persistent_term
+            .as_ref()
+            .expect("validated holder");
+        if !matches!(holder.stage, ResidentPersistentTermStage::SourcesReady)
+            || !matches!(
+                holder.operation,
+                ResidentPersistentTermOperation::Put
+                    | ResidentPersistentTermOperation::PutNew
+                    | ResidentPersistentTermOperation::Erase
+            )
+            || holder.sources.is_some()
+        {
+            return Err(ResidentPersistentTermFailure::StaleRequest);
+        }
+        Ok(PreparedResidentPersistentTermPointTarget {
+            generation: holder.generation,
+            operation: holder.operation,
+            destination: holder.destination,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Publish one prevalidated point result after the table commit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn publish_persistent_term_point_result(
+        &mut self,
+        target: PreparedResidentPersistentTermPointTarget,
+        result: ProcessWord,
+    ) {
+        let holder = self
+            .resident_persistent_term
+            .as_ref()
+            .expect("a prepared point target retains its holder");
+        assert_eq!(holder.generation, target.generation);
+        assert_eq!(holder.operation, target.operation);
+        assert_eq!(holder.destination, target.destination);
+        assert!(matches!(
+            holder.stage,
+            ResidentPersistentTermStage::SourcesReady
+        ));
+        assert!(holder.sources.is_none());
+        *self.prepared_operand_destination_slot(target.destination) = result;
+        self.resident_persistent_term
+            .as_mut()
+            .expect("a prepared point target retains its holder")
+            .stage = ResidentPersistentTermStage::Ready;
+    }
+
+    /// Publish one prevalidated `badarg` after the unchanged or committed table call.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn publish_persistent_term_point_badarg(
+        &mut self,
+        target: PreparedResidentPersistentTermPointTarget,
+    ) {
+        let holder = self
+            .resident_persistent_term
+            .as_mut()
+            .expect("a prepared point target retains its holder");
+        assert_eq!(holder.generation, target.generation);
+        assert_eq!(holder.operation, target.operation);
+        assert_eq!(holder.destination, target.destination);
+        assert!(matches!(
+            holder.stage,
+            ResidentPersistentTermStage::SourcesReady
+        ));
+        assert!(holder.sources.is_none());
+        holder.stage = ResidentPersistentTermStage::Badarg;
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -23027,7 +23625,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .resident_persistent_term
             .as_mut()
             .expect("validated holder");
-        if !matches!(holder.stage, ResidentPersistentTermStage::Inputs) {
+        if !matches!(holder.stage, ResidentPersistentTermStage::SourcesReady) {
             return Err((ResidentPersistentTermFailure::StaleRequest, result));
         }
         holder.stage = ResidentPersistentTermStage::OwnedResult(Some(result));
@@ -23055,7 +23653,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .resident_persistent_term
             .as_mut()
             .expect("validated holder");
-        if !matches!(holder.stage, ResidentPersistentTermStage::Inputs)
+        if !matches!(holder.stage, ResidentPersistentTermStage::SourcesReady)
             || holder.operation != ResidentPersistentTermOperation::GetAll
         {
             return Err((ResidentPersistentTermFailure::StaleRequest, cursor));
@@ -23161,7 +23759,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .resident_persistent_term
             .as_mut()
             .expect("validated holder");
-        if !matches!(holder.stage, ResidentPersistentTermStage::Inputs)
+        if !matches!(holder.stage, ResidentPersistentTermStage::SourcesReady)
             || holder.operation != ResidentPersistentTermOperation::Info
         {
             return Err((ResidentPersistentTermFailure::StaleRequest, cursor));
@@ -39532,6 +40130,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .as_ref()
             .ok_or(ResidentReceiveFailure::StaleCandidate)?;
         if holder.candidate.generation() != request.generation
+            || holder.selection_ip != request.selection_ip
             || request.resume_ip != self.ip
             || holder.destination != request.destination
         {
@@ -39563,7 +40162,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .resident_receive_candidate
             .take()
             .expect("a prevalidated selected receive retains its candidate barrier");
-        assert_eq!(holder.resume_ip, request.resume_ip);
+        assert_eq!(holder.selection_ip, request.selection_ip);
         self.ip = next_ip;
     }
 
@@ -41838,6 +42437,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             usize,
             &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
         ),
+        #[cfg(feature = "term-heap-kernel-migration")] retain_lexical_semantic: impl FnOnce(
+            u64,
+            usize,
+            usize,
+            &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+        ),
         #[cfg(feature = "term-heap-kernel-migration")] retain_yielding_map_snapshot: impl FnMut(
             u64,
             usize,
@@ -42010,6 +42615,37 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     });
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
+                if let Some(ResidentPersistentTermStage::Detaching(detach)) = self
+                    .resident_persistent_term
+                    .as_mut()
+                    .map(|holder| &mut holder.stage)
+                {
+                    detach.visit_roots_mut(|root| {
+                        visit(
+                            InterpreterExecutionRootRole::ResidentPersistentTermDetach,
+                            root,
+                        );
+                    });
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    let geometry = self.resident_lexical_semantic.postcollection_geometry();
+                    let ResidentLexicalSemanticHolder {
+                        roots, semantics, ..
+                    } = &mut self.resident_lexical_semantic;
+                    for root in roots {
+                        visit(InterpreterExecutionRootRole::ResidentLexicalSemantic, root);
+                    }
+                    if let Some((generation, roots_len, semantic_roots_len)) = geometry {
+                        retain_lexical_semantic(
+                            generation,
+                            roots_len,
+                            semantic_roots_len,
+                            semantics,
+                        );
+                    }
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
                 if let Some(holder) = self.resident_nif_init.as_mut() {
                     visit(
                         InterpreterExecutionRootRole::ResidentNifInit,
@@ -42128,6 +42764,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 assert!(
                     self.resident_map_update.is_none(),
                     "hibernate root scope excludes map-update settlement"
+                );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                assert!(
+                    self.resident_persistent_term.is_none(),
+                    "hibernate root scope excludes persistent-term settlement"
+                );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                assert!(
+                    self.resident_lexical_semantic.identity.is_none()
+                        && self.resident_lexical_semantic.roots.is_empty()
+                        && self.resident_lexical_semantic.semantics.is_clear(),
+                    "hibernate root scope excludes lexical semantic settlement"
                 );
                 #[cfg(feature = "term-heap-kernel-migration")]
                 assert!(
@@ -42297,6 +42945,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 .and_then(|count| count.checked_add(1))
                                 .expect("resident map-update root count fits usize")
                         });
+                    counts[InterpreterExecutionRootRole::ResidentPersistentTermDetach as usize] =
+                        self.resident_persistent_term.as_ref().map_or(0, |holder| {
+                            match &holder.stage {
+                                ResidentPersistentTermStage::Detaching(detach) => {
+                                    detach.root_count()
+                                }
+                                _ => 0,
+                            }
+                        });
+                    counts[InterpreterExecutionRootRole::ResidentLexicalSemantic as usize] =
+                        self.resident_lexical_semantic.root_count();
                     counts[InterpreterExecutionRootRole::ResidentNifInit as usize] = self
                         .resident_nif_init
                         .as_ref()
@@ -42384,6 +43043,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 assert!(
                     self.resident_map_update.is_none(),
                     "hibernate root scope excludes map-update settlement"
+                );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                assert!(
+                    self.resident_persistent_term.is_none(),
+                    "hibernate root scope excludes persistent-term settlement"
+                );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                assert!(
+                    self.resident_lexical_semantic.identity.is_none()
+                        && self.resident_lexical_semantic.roots.is_empty()
+                        && self.resident_lexical_semantic.semantics.is_clear(),
+                    "hibernate root scope excludes lexical semantic settlement"
                 );
                 #[cfg(feature = "term-heap-kernel-migration")]
                 assert!(
@@ -42522,6 +43193,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.resident_module_info = None;
         self.resident_introspect_source = None;
         self.resident_stateless_bif = None;
+        self.resident_lexical_semantic.clear();
         self.resident_ets = None;
         self.parked_resident_ets_folds.clear();
         self.exception = Some(exception);
@@ -47581,6 +48253,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
                 Err(DispatchStop::Error(
+                    e @ InterpError::PersistentTermSettlementRequested { .. },
+                )) => {
+                    // The table operation has not executed. Its same-IP
+                    // terminal replay bears the sole opcode reduction charge.
+                    self.process.fcalls = fcalls_before_instruction;
+                    self.save_dispatch_module();
+                    return Err(e);
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Err(DispatchStop::Error(
                     e @ InterpError::ResidentExceptionMaterializationRequested { .. },
                 )) => {
                     // The faulting call has executed and bears this instruction's
@@ -49591,6 +50273,235 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .unwrap_or(1)
             .min(SEMANTIC_SLICE_WORK);
         *context.read_used_this_lease = true;
+        if let LexicalSemanticOperand::Resident(word) = operand {
+            let role = match process.prepare_resident_lexical_hash(ip, word) {
+                Ok(role) => role,
+                Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => {
+                    return Err(InterpError::LexicalSemanticService {
+                        resume_ip: ip,
+                        allocation_retry: true,
+                    });
+                }
+                Err(rejection) => {
+                    process.finish_resident_lexical_semantic();
+                    context.workspace.finish_instruction_barrier();
+                    return Err(InterpError::LexicalSemanticFailure(rejection));
+                }
+            };
+            let progress = proc_ctx.resident_ops.with_term_domain_lease(|lease| {
+                start_or_resume_rooted_lexical_semantic_hash(
+                    terms,
+                    lease,
+                    &mut process.resident_lexical_semantic,
+                    ip,
+                    &capability,
+                    role,
+                    work_budget,
+                )
+            });
+            return match progress {
+                Ok(PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged }) => {
+                    charge_lexical_semantic_work(fcalls, work_charged);
+                    Err(InterpError::LexicalSemanticService {
+                        resume_ip: ip,
+                        allocation_retry: false,
+                    })
+                }
+                Ok(PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity {
+                    work_charged,
+                    ..
+                }) => {
+                    charge_lexical_semantic_work(fcalls, work_charged);
+                    let allocation_retry = match classify_resident_lexical_capacity_reservation(
+                        process
+                            .resident_lexical_semantic
+                            .semantics
+                            .try_reserve_pending_hash_capacity(),
+                        ip,
+                    ) {
+                        Ok(allocation_retry) => allocation_retry,
+                        Err(error) => {
+                            process.finish_resident_lexical_semantic();
+                            if matches!(error, InterpError::LexicalSemanticFailure(_)) {
+                                context.workspace.finish_instruction_barrier();
+                            }
+                            return Err(error);
+                        }
+                    };
+                    Err(InterpError::LexicalSemanticService {
+                        resume_ip: ip,
+                        allocation_retry,
+                    })
+                }
+                Ok(PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
+                    work_charged,
+                    ..
+                }) => {
+                    charge_lexical_semantic_work(fcalls, work_charged);
+                    let allocation_retry = match classify_resident_lexical_capacity_reservation(
+                        process
+                            .resident_lexical_semantic
+                            .semantics
+                            .try_reserve_pending_binding_capacity(),
+                        ip,
+                    ) {
+                        Ok(allocation_retry) => allocation_retry,
+                        Err(error) => {
+                            process.finish_resident_lexical_semantic();
+                            if matches!(error, InterpError::LexicalSemanticFailure(_)) {
+                                context.workspace.finish_instruction_barrier();
+                            }
+                            return Err(error);
+                        }
+                    };
+                    Err(InterpError::LexicalSemanticService {
+                        resume_ip: ip,
+                        allocation_retry,
+                    })
+                }
+                Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
+                    work_charged,
+                }) => {
+                    charge_lexical_semantic_work(fcalls, work_charged);
+                    let allocation_retry = match classify_resident_lexical_capacity_reservation(
+                        process
+                            .resident_lexical_semantic
+                            .semantics
+                            .try_reserve_pending_resident_identity_capacity(),
+                        ip,
+                    ) {
+                        Ok(allocation_retry) => allocation_retry,
+                        Err(error) => {
+                            process.finish_resident_lexical_semantic();
+                            if matches!(error, InterpError::LexicalSemanticFailure(_)) {
+                                context.workspace.finish_instruction_barrier();
+                            }
+                            return Err(error);
+                        }
+                    };
+                    Err(InterpError::LexicalSemanticService {
+                        resume_ip: ip,
+                        allocation_retry,
+                    })
+                }
+                Ok(PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+                    work_charged,
+                }) => {
+                    charge_lexical_semantic_work(fcalls, work_charged);
+                    let allocation_retry = match classify_resident_lexical_capacity_reservation(
+                        process
+                            .resident_lexical_semantic
+                            .semantics
+                            .try_reserve_pending_hybrid_schedule_capacity(),
+                        ip,
+                    ) {
+                        Ok(allocation_retry) => allocation_retry,
+                        Err(error) => {
+                            process.finish_resident_lexical_semantic();
+                            if matches!(error, InterpError::LexicalSemanticFailure(_)) {
+                                context.workspace.finish_instruction_barrier();
+                            }
+                            return Err(error);
+                        }
+                    };
+                    Err(InterpError::LexicalSemanticService {
+                        resume_ip: ip,
+                        allocation_retry,
+                    })
+                }
+                Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                    work_charged,
+                    need,
+                }) => {
+                    charge_lexical_semantic_work(fcalls, work_charged);
+                    let admission = match process.prepare_resident_lexical_semantic_root(ip, need) {
+                        Ok(admission) => admission,
+                        Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => {
+                            return Err(InterpError::LexicalSemanticService {
+                                resume_ip: ip,
+                                allocation_retry: true,
+                            });
+                        }
+                        Err(rejection) => {
+                            process.finish_resident_lexical_semantic();
+                            context.workspace.finish_instruction_barrier();
+                            return Err(InterpError::LexicalSemanticFailure(rejection));
+                        }
+                    };
+                    Err(InterpError::LexicalSemanticRootRequested {
+                        resume_ip: ip,
+                        admission,
+                    })
+                }
+                Ok(PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot {
+                    work_charged,
+                    duplicate_role,
+                    canonical_role,
+                }) => {
+                    charge_lexical_semantic_work(fcalls, work_charged);
+                    let holder = &mut process.resident_lexical_semantic;
+                    if duplicate_role.checked_add(1) != Some(holder.roots.len())
+                        || canonical_role >= duplicate_role
+                        || holder.semantic_root_admission.is_some()
+                    {
+                        holder.clear();
+                        return Err(InterpError::LexicalSemanticFailure(
+                            PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
+                        ));
+                    }
+                    holder.roots.pop();
+                    Err(InterpError::LexicalSemanticService {
+                        resume_ip: ip,
+                        allocation_retry: false,
+                    })
+                }
+                Ok(PreparedMapUpdateCandidateSemanticProgress::ReadyHash {
+                    work_charged,
+                    hash,
+                }) => {
+                    charge_lexical_semantic_work(fcalls, work_charged);
+                    process.finish_resident_lexical_semantic();
+                    context.workspace.finish_instruction_barrier();
+                    Ok(hash)
+                }
+                Ok(
+                    PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity { .. }
+                    | PreparedMapUpdateCandidateSemanticProgress::Ready { .. }
+                    | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. }
+                    | PreparedMapUpdateCandidateSemanticProgress::ReadyMembership { .. },
+                ) => {
+                    process.finish_resident_lexical_semantic();
+                    Err(InterpError::LexicalSemanticFailure(
+                        PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
+                    ))
+                }
+                Err(failure) => {
+                    charge_lexical_semantic_work(fcalls, failure.work_charged);
+                    let rejection = match failure.rejection {
+                        dreamvm_term::PreparedMapUpdateCandidateSemanticRejection::Plan(
+                            rejection,
+                        ) => map_map_update_semantic_plan_rejection_to_lexical(rejection),
+                        dreamvm_term::PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                            rejection,
+                        ) => rejection,
+                    };
+                    process.finish_resident_lexical_semantic();
+                    match rejection {
+                        PreparedLexicalSemanticWorkspaceRejection::PublicationChanged
+                        | PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged => {
+                            Err(InterpError::LexicalSemanticService {
+                                resume_ip: ip,
+                                allocation_retry: false,
+                            })
+                        }
+                        rejection => {
+                            context.workspace.finish_instruction_barrier();
+                            Err(InterpError::LexicalSemanticFailure(rejection))
+                        }
+                    }
+                }
+            };
+        }
         let attempt = match start_or_resume_lexical_semantic_hash_operand(
             terms,
             context.workspace,
@@ -49793,6 +50704,273 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .unwrap_or(1)
             .min(SEMANTIC_SLICE_WORK);
         *context.read_used_this_lease = true;
+        let resident_left = match left {
+            LexicalSemanticOperand::Resident(word) => Some(word),
+            LexicalSemanticOperand::Activated(_) => None,
+        };
+        let resident_right = match right {
+            LexicalSemanticOperand::Resident(word) => Some(word),
+            LexicalSemanticOperand::Activated(_) => None,
+        };
+        if resident_left.is_some() || resident_right.is_some() {
+            let (left_role, right_role) = match process.prepare_resident_lexical_pair(
+                ip,
+                purpose,
+                resident_left,
+                resident_right,
+            ) {
+                Ok(roles) => roles,
+                Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => {
+                    return Err(InterpError::LexicalSemanticService {
+                        resume_ip: ip,
+                        allocation_retry: true,
+                    });
+                }
+                Err(rejection) => {
+                    process.finish_resident_lexical_semantic();
+                    context.workspace.finish_instruction_barrier();
+                    return Err(InterpError::LexicalSemanticFailure(rejection));
+                }
+            };
+            let progress = proc_ctx
+                .resident_ops
+                .with_term_domain_lease(|lease| {
+                    start_or_resume_rooted_lexical_semantic_operands(
+                        terms,
+                        lease,
+                        &mut process.resident_lexical_semantic,
+                        ip,
+                        &capability,
+                        purpose,
+                        &left,
+                        left_role,
+                        &right,
+                        right_role,
+                        work_budget,
+                    )
+                })
+                .map_err(|error| {
+                    process.finish_resident_lexical_semantic();
+                    error
+                })?;
+            return match progress {
+                Ok(PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged }) => {
+                    charge_lexical_semantic_work(fcalls, work_charged);
+                    Err(InterpError::LexicalSemanticService {
+                        resume_ip: ip,
+                        allocation_retry: false,
+                    })
+                }
+                Ok(PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
+                    work_charged,
+                    ..
+                }) => {
+                    charge_lexical_semantic_work(fcalls, work_charged);
+                    let allocation_retry = match classify_resident_lexical_capacity_reservation(
+                        process
+                            .resident_lexical_semantic
+                            .semantics
+                            .try_reserve_pending_pair_capacity(),
+                        ip,
+                    ) {
+                        Ok(allocation_retry) => allocation_retry,
+                        Err(error) => {
+                            process.finish_resident_lexical_semantic();
+                            if matches!(error, InterpError::LexicalSemanticFailure(_)) {
+                                context.workspace.finish_instruction_barrier();
+                            }
+                            return Err(error);
+                        }
+                    };
+                    Err(InterpError::LexicalSemanticService {
+                        resume_ip: ip,
+                        allocation_retry,
+                    })
+                }
+                Ok(PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
+                    work_charged,
+                    ..
+                }) => {
+                    charge_lexical_semantic_work(fcalls, work_charged);
+                    let allocation_retry = match classify_resident_lexical_capacity_reservation(
+                        process
+                            .resident_lexical_semantic
+                            .semantics
+                            .try_reserve_pending_binding_capacity(),
+                        ip,
+                    ) {
+                        Ok(allocation_retry) => allocation_retry,
+                        Err(error) => {
+                            process.finish_resident_lexical_semantic();
+                            if matches!(error, InterpError::LexicalSemanticFailure(_)) {
+                                context.workspace.finish_instruction_barrier();
+                            }
+                            return Err(error);
+                        }
+                    };
+                    Err(InterpError::LexicalSemanticService {
+                        resume_ip: ip,
+                        allocation_retry,
+                    })
+                }
+                Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
+                    work_charged,
+                }) => {
+                    charge_lexical_semantic_work(fcalls, work_charged);
+                    let allocation_retry = match classify_resident_lexical_capacity_reservation(
+                        process
+                            .resident_lexical_semantic
+                            .semantics
+                            .try_reserve_pending_resident_identity_capacity(),
+                        ip,
+                    ) {
+                        Ok(allocation_retry) => allocation_retry,
+                        Err(error) => {
+                            process.finish_resident_lexical_semantic();
+                            if matches!(error, InterpError::LexicalSemanticFailure(_)) {
+                                context.workspace.finish_instruction_barrier();
+                            }
+                            return Err(error);
+                        }
+                    };
+                    Err(InterpError::LexicalSemanticService {
+                        resume_ip: ip,
+                        allocation_retry,
+                    })
+                }
+                Ok(PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+                    work_charged,
+                }) => {
+                    charge_lexical_semantic_work(fcalls, work_charged);
+                    let allocation_retry = match classify_resident_lexical_capacity_reservation(
+                        process
+                            .resident_lexical_semantic
+                            .semantics
+                            .try_reserve_pending_hybrid_schedule_capacity(),
+                        ip,
+                    ) {
+                        Ok(allocation_retry) => allocation_retry,
+                        Err(error) => {
+                            process.finish_resident_lexical_semantic();
+                            if matches!(error, InterpError::LexicalSemanticFailure(_)) {
+                                context.workspace.finish_instruction_barrier();
+                            }
+                            return Err(error);
+                        }
+                    };
+                    Err(InterpError::LexicalSemanticService {
+                        resume_ip: ip,
+                        allocation_retry,
+                    })
+                }
+                Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                    work_charged,
+                    need,
+                }) => {
+                    charge_lexical_semantic_work(fcalls, work_charged);
+                    let admission = match process.prepare_resident_lexical_semantic_root(ip, need) {
+                        Ok(admission) => admission,
+                        Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => {
+                            return Err(InterpError::LexicalSemanticService {
+                                resume_ip: ip,
+                                allocation_retry: true,
+                            });
+                        }
+                        Err(rejection) => {
+                            process.finish_resident_lexical_semantic();
+                            context.workspace.finish_instruction_barrier();
+                            return Err(InterpError::LexicalSemanticFailure(rejection));
+                        }
+                    };
+                    Err(InterpError::LexicalSemanticRootRequested {
+                        resume_ip: ip,
+                        admission,
+                    })
+                }
+                Ok(PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot {
+                    work_charged,
+                    duplicate_role,
+                    canonical_role,
+                }) => {
+                    charge_lexical_semantic_work(fcalls, work_charged);
+                    let holder = &mut process.resident_lexical_semantic;
+                    if duplicate_role.checked_add(1) != Some(holder.roots.len())
+                        || canonical_role >= duplicate_role
+                        || holder.semantic_root_admission.is_some()
+                    {
+                        holder.clear();
+                        return Err(InterpError::LexicalSemanticFailure(
+                            PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
+                        ));
+                    }
+                    holder.roots.pop();
+                    Err(InterpError::LexicalSemanticService {
+                        resume_ip: ip,
+                        allocation_retry: false,
+                    })
+                }
+                Ok(PreparedMapUpdateCandidateSemanticProgress::Ready {
+                    work_charged,
+                    equal,
+                }) => {
+                    charge_lexical_semantic_work(fcalls, work_charged);
+                    process.finish_resident_lexical_semantic();
+                    context.workspace.finish_instruction_barrier();
+                    Ok(PreparedLexicalSemanticResult::Equality(equal))
+                }
+                Ok(PreparedMapUpdateCandidateSemanticProgress::ReadyOrder {
+                    work_charged,
+                    order,
+                }) => {
+                    charge_lexical_semantic_work(fcalls, work_charged);
+                    process.finish_resident_lexical_semantic();
+                    context.workspace.finish_instruction_barrier();
+                    Ok(PreparedLexicalSemanticResult::Ordering(order))
+                }
+                Ok(PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
+                    work_charged,
+                    selected,
+                }) => {
+                    charge_lexical_semantic_work(fcalls, work_charged);
+                    process.finish_resident_lexical_semantic();
+                    Ok(PreparedLexicalSemanticResult::Membership(selected))
+                }
+                Ok(
+                    PreparedMapUpdateCandidateSemanticProgress::NeedHashCapacity { .. }
+                    | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. },
+                ) => {
+                    process.finish_resident_lexical_semantic();
+                    Err(InterpError::LexicalSemanticFailure(
+                        PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
+                    ))
+                }
+                Err(failure) => {
+                    charge_lexical_semantic_work(fcalls, failure.work_charged);
+                    let rejection = match failure.rejection {
+                        dreamvm_term::PreparedMapUpdateCandidateSemanticRejection::Plan(
+                            rejection,
+                        ) => map_map_update_semantic_plan_rejection_to_lexical(rejection),
+                        dreamvm_term::PreparedMapUpdateCandidateSemanticRejection::Semantic(
+                            rejection,
+                        ) => rejection,
+                    };
+                    process.finish_resident_lexical_semantic();
+                    match rejection {
+                        PreparedLexicalSemanticWorkspaceRejection::PublicationChanged
+                        | PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged => {
+                            Err(InterpError::LexicalSemanticService {
+                                resume_ip: ip,
+                                allocation_retry: false,
+                            })
+                        }
+                        rejection => {
+                            context.workspace.finish_instruction_barrier();
+                            Err(InterpError::LexicalSemanticFailure(rejection))
+                        }
+                    }
+                }
+            };
+        }
         let attempt = match start_or_resume_lexical_semantic_operands(
             terms,
             context.workspace,
@@ -72915,7 +74093,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if let Some(candidate) = candidate {
                 self.process.resident_receive_candidate = Some(ResidentReceiveCandidateHolder {
                     candidate,
-                    resume_ip: self.process.ip,
+                    selection_ip: self.process.ip,
                     destination: *dst,
                 });
                 self.process.ip += 1;
@@ -73091,6 +74269,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Err(InterpError::ResidentReceiveRemovalRequested {
                 request: ResidentReceiveRemovalRequest {
                     generation: holder.candidate.generation(),
+                    selection_ip: holder.selection_ip,
                     resume_ip: self.process.ip,
                     destination: holder.destination,
                     _thread_bound: core::marker::PhantomData,
@@ -79087,6 +80266,146 @@ fn start_or_resume_lexical_semantic_operands(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+#[allow(clippy::too_many_arguments)]
+fn start_or_resume_rooted_lexical_semantic_operands(
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    lease: &SchedulerTermLease,
+    holder: &mut ResidentLexicalSemanticHolder,
+    resume_ip: usize,
+    capability: &ActivatedModuleLiteralSemanticCapability<'_>,
+    purpose: PreparedLexicalSemanticPurpose,
+    left: &LexicalSemanticOperand<'_>,
+    left_role: Option<usize>,
+    right: &LexicalSemanticOperand<'_>,
+    right_role: Option<usize>,
+    work_budget: usize,
+) -> Result<
+    Result<
+        PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    >,
+    InterpError,
+> {
+    let base_len = usize::from(left_role.is_some()) + usize::from(right_role.is_some());
+    let (base_roots, semantic_roots) = holder.roots.split_at(base_len);
+    let roots = PreparedMapUpdateResidentRootSet::new(base_roots, semantic_roots);
+    let generation = u64::try_from(resume_ip)
+        .ok()
+        .and_then(|ip| ip.checked_add(1))
+        .ok_or(InterpError::LexicalSemanticFailure(
+            PreparedLexicalSemanticWorkspaceRejection::Capacity,
+        ))?;
+    match (left, right) {
+        (LexicalSemanticOperand::Resident(left), LexicalSemanticOperand::Resident(right)) => {
+            Ok(terms.start_or_resume_map_update_semantic_pair(
+                lease,
+                generation,
+                &mut holder.semantics,
+                roots,
+                capability,
+                purpose,
+                PreparedLexicalSemanticOperandRef::Resident(*left),
+                left_role,
+                None,
+                PreparedLexicalSemanticOperandRef::Resident(*right),
+                right_role,
+                None,
+                work_budget,
+            ))
+        }
+        (LexicalSemanticOperand::Resident(left), LexicalSemanticOperand::Activated(right)) => right
+            .with_term_ref(|right| {
+                terms.start_or_resume_map_update_semantic_pair(
+                    lease,
+                    generation,
+                    &mut holder.semantics,
+                    roots,
+                    capability,
+                    purpose,
+                    PreparedLexicalSemanticOperandRef::Resident(*left),
+                    left_role,
+                    None,
+                    PreparedLexicalSemanticOperandRef::Activated(&right),
+                    None,
+                    Some(1),
+                    work_budget,
+                )
+            })
+            .map_err(|_| InterpError::MalformedLexicalOperand),
+        (LexicalSemanticOperand::Activated(left), LexicalSemanticOperand::Resident(right)) => left
+            .with_term_ref(|left| {
+                terms.start_or_resume_map_update_semantic_pair(
+                    lease,
+                    generation,
+                    &mut holder.semantics,
+                    roots,
+                    capability,
+                    purpose,
+                    PreparedLexicalSemanticOperandRef::Activated(&left),
+                    None,
+                    Some(0),
+                    PreparedLexicalSemanticOperandRef::Resident(*right),
+                    right_role,
+                    None,
+                    work_budget,
+                )
+            })
+            .map_err(|_| InterpError::MalformedLexicalOperand),
+        (LexicalSemanticOperand::Activated(left), LexicalSemanticOperand::Activated(right)) => left
+            .with_term_ref(|left| {
+                right.with_term_ref(|right| {
+                    terms.start_or_resume_map_update_semantic_pair(
+                        lease,
+                        generation,
+                        &mut holder.semantics,
+                        roots,
+                        capability,
+                        purpose,
+                        PreparedLexicalSemanticOperandRef::Activated(&left),
+                        None,
+                        Some(0),
+                        PreparedLexicalSemanticOperandRef::Activated(&right),
+                        None,
+                        Some(1),
+                        work_budget,
+                    )
+                })
+            })
+            .map_err(|_| InterpError::MalformedLexicalOperand)?
+            .map_err(|_| InterpError::MalformedLexicalOperand),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn start_or_resume_rooted_lexical_semantic_hash(
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    lease: &SchedulerTermLease,
+    holder: &mut ResidentLexicalSemanticHolder,
+    resume_ip: usize,
+    capability: &ActivatedModuleLiteralSemanticCapability<'_>,
+    root_role: usize,
+    work_budget: usize,
+) -> Result<
+    PreparedMapUpdateCandidateSemanticProgress,
+    dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+> {
+    let (base_roots, semantic_roots) = holder.roots.split_at(1);
+    let generation = u64::try_from(resume_ip)
+        .ok()
+        .and_then(|ip| ip.checked_add(1))
+        .unwrap_or(u64::MAX);
+    terms.start_or_resume_map_update_rooted_hash(
+        lease,
+        generation,
+        root_role,
+        PreparedMapUpdateResidentRootSet::new(base_roots, semantic_roots),
+        &mut holder.semantics,
+        capability,
+        work_budget,
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 fn charge_lexical_semantic_work(fcalls: &mut i32, work_charged: usize) {
     let charge = i32::try_from(work_charged).unwrap_or(i32::MAX);
     *fcalls = fcalls.saturating_sub(charge);
@@ -79108,6 +80427,52 @@ fn map_map_update_semantic_plan_failure(
         | PreparedMapUpdateSemanticPlanRejection::Candidate
         | PreparedMapUpdateSemanticPlanRejection::BindingExpired => {
             MapUpdateSettlementFailure::InvalidInstruction
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn map_map_update_semantic_plan_rejection_to_lexical(
+    rejection: PreparedMapUpdateSemanticPlanRejection,
+) -> PreparedLexicalSemanticWorkspaceRejection {
+    match rejection {
+        PreparedMapUpdateSemanticPlanRejection::Allocation => {
+            PreparedLexicalSemanticWorkspaceRejection::Allocation
+        }
+        PreparedMapUpdateSemanticPlanRejection::SourceChanged => {
+            PreparedLexicalSemanticWorkspaceRejection::PublicationChanged
+        }
+        PreparedMapUpdateSemanticPlanRejection::TermDomain(_)
+        | PreparedMapUpdateSemanticPlanRejection::MapRoot
+        | PreparedMapUpdateSemanticPlanRejection::RoleMismatch
+        | PreparedMapUpdateSemanticPlanRejection::PlanIdentityMismatch
+        | PreparedMapUpdateSemanticPlanRejection::Candidate
+        | PreparedMapUpdateSemanticPlanRejection::BindingExpired => {
+            PreparedLexicalSemanticWorkspaceRejection::OwnerStorageMalformed
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn classify_resident_lexical_capacity_reservation(
+    result: Result<(), PreparedMapUpdateSemanticPlanRejection>,
+    resume_ip: usize,
+) -> Result<bool, InterpError> {
+    match result {
+        Ok(()) => Ok(false),
+        Err(PreparedMapUpdateSemanticPlanRejection::Allocation) => Ok(true),
+        Err(rejection) => {
+            let rejection = map_map_update_semantic_plan_rejection_to_lexical(rejection);
+            match rejection {
+                PreparedLexicalSemanticWorkspaceRejection::PublicationChanged
+                | PreparedLexicalSemanticWorkspaceRejection::ActivatedOwnerChanged => {
+                    Err(InterpError::LexicalSemanticService {
+                        resume_ip,
+                        allocation_retry: false,
+                    })
+                }
+                rejection => Err(InterpError::LexicalSemanticFailure(rejection)),
+            }
         }
     }
 }
@@ -82506,6 +83871,15 @@ mod tests {
         workspace
             .begin_instruction_barrier(7, PreparedLexicalSemanticPurpose::ExactEquality)
             .expect("test semantic barrier arms");
+        process
+            .prepare_resident_lexical_hash(
+                7,
+                dreamvm_term::execution_word_proof()
+                    .small(17)
+                    .expect("test scalar is immediate"),
+            )
+            .expect("inline semantic holder arms");
+        assert_eq!(process.resident_lexical_semantic.root_count(), 1);
         let mut read_used = false;
 
         ctx.with_lexical_semantics(&mut workspace, &mut read_used, |ctx| {
@@ -82546,9 +83920,60 @@ mod tests {
             !workspace.has_instruction_barrier(),
             "the swallowed Service retires its same-IP barrier",
         );
+        assert_eq!(process.resident_lexical_semantic.root_count(), 0);
+        assert!(process.resident_lexical_semantic.identity.is_none());
         workspace
             .begin_instruction_barrier(8, PreparedLexicalSemanticPurpose::EquivalentEquality)
             .expect("a later semantic instruction reuses the clean workspace");
+
+        process
+            .prepare_resident_lexical_hash(
+                8,
+                dreamvm_term::execution_word_proof()
+                    .small(19)
+                    .expect("test scalar is immediate"),
+            )
+            .expect("transaction-failure semantic holder arms");
+        let exception = inline_test_exception(&process);
+        process.finish_resident_transaction_failure(exception);
+        assert_eq!(process.resident_lexical_semantic.root_count(), 0);
+        assert!(process.resident_lexical_semantic.identity.is_none());
+        process.contain_inline_resident_exception();
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[test]
+    fn resident_lexical_capacity_classification_retries_only_allocation() {
+        assert!(matches!(
+            classify_resident_lexical_capacity_reservation(
+                Err(PreparedMapUpdateSemanticPlanRejection::Allocation),
+                7,
+            ),
+            Ok(true)
+        ));
+        assert!(matches!(
+            classify_resident_lexical_capacity_reservation(Ok(()), 7),
+            Ok(false)
+        ));
+        assert!(matches!(
+            classify_resident_lexical_capacity_reservation(
+                Err(PreparedMapUpdateSemanticPlanRejection::Candidate),
+                7,
+            ),
+            Err(InterpError::LexicalSemanticFailure(
+                PreparedLexicalSemanticWorkspaceRejection::OwnerStorageMalformed
+            ))
+        ));
+        assert!(matches!(
+            classify_resident_lexical_capacity_reservation(
+                Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged),
+                7,
+            ),
+            Err(InterpError::LexicalSemanticService {
+                resume_ip: 7,
+                allocation_retry: false,
+            })
+        ));
     }
 
     // -----------------------------------------------------------------------
@@ -88529,7 +89954,9 @@ mod tests {
                 assert!(workspace.is_clear());
                 query_receipt = Some((generation, roots, semantic));
             },
+            |_generation, _roots, _semantic, _workspace| {},
             |_generation, _source, _start, _semantic, _workspace| {},
+            |_generation, _left, _right, _start, _semantic, _workspace| {},
         );
         assert_eq!(query_receipt, Some((request.generation(), 1, 0)));
         process
@@ -88698,7 +90125,9 @@ mod tests {
             },
             |_generation, _roots, _semantic, _workspace| {},
             |_generation, _roots, _semantic, _workspace| {},
+            |_generation, _roots, _semantic, _workspace| {},
             |_generation, _source, _start, _semantic, _workspace| {},
+            |_generation, _left, _right, _start, _semantic, _workspace| {},
         );
         assert_eq!(visited, vec![found.x_regs[0], selected]);
     }

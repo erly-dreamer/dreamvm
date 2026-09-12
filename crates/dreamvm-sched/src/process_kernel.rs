@@ -2653,6 +2653,14 @@ enum ResidentDeliveryWake {
 impl ResidentCallbackContext<'_, '_> {
     const CALLBACKS: ResidentCallbacks<Self> = Self::callbacks();
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn with_term_domain_lease(
+        &mut self,
+        visit: &mut dyn for<'lease> FnMut(&'lease dreamvm_term::SchedulerTermLease),
+    ) {
+        visit(self.state.term_domain_lease());
+    }
+
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     #[allow(clippy::too_many_arguments)]
     fn admit_selected_dist_spawn_child(
@@ -2718,6 +2726,8 @@ impl ResidentCallbackContext<'_, '_> {
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             |context| context.state.native_spawner(),
             ResidentSemanticCallbacks {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                with_term_domain_lease: Self::with_term_domain_lease,
                 is_alive: Self::is_alive,
                 is_alive_observed: Self::is_alive_observed,
                 registered_name: Self::registered_name,
@@ -20232,25 +20242,50 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Err(abort_failure) => RunningResidentMaterialization::Fatal(abort_failure),
         };
         match action {
-            Action::Detach { argument, word } => {
-                let source = match self.detach_running_owned_term(task, heap_scope, word) {
-                    Ok(source) => source,
-                    Err(RunningOwnedTermDetachFailure::RootInventory) => {
-                        return RunningResidentMaterialization::Retry(request);
-                    }
-                    Err(RunningOwnedTermDetachFailure::Detach(_)) => {
-                        return abort(task, request, Failure::Detach);
-                    }
+            Action::AdvanceDetach => {
+                use crate::root_inventory::{
+                    RunningResidentPersistentTermDetachFailure as DetachFailure,
+                    RunningResidentPersistentTermDetachOutcome as DetachOutcome,
                 };
-                match task
-                    .interp
-                    .install_persistent_term_source(&request, argument, source)
-                {
-                    Ok(()) => RunningResidentMaterialization::Installed,
-                    Err((failure, source)) => {
-                        drop(source);
-                        abort(task, request, failure)
+
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let progress = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        inventory.advance_resident_persistent_term_detach(
+                            heap_scope, term_lease, &request,
+                        )
+                    },
+                );
+                match progress {
+                    Ok(Ok(DetachOutcome::Retry { work_charged })) => {
+                        task.interp.charge_persistent_term_work(work_charged);
+                        RunningResidentMaterialization::Retry(request)
                     }
+                    Ok(Ok(DetachOutcome::SourcesReady { work_charged })) => {
+                        task.interp.charge_persistent_term_work(work_charged);
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Ok(Err(DetachFailure::Request(failure))) => abort(task, request, failure),
+                    Ok(Err(DetachFailure::Source {
+                        failure,
+                        work_charged,
+                        retry_safe,
+                    })) => {
+                        task.interp.charge_persistent_term_work(work_charged);
+                        if retry_safe {
+                            RunningResidentMaterialization::Retry(request)
+                        } else {
+                            drop(failure);
+                            abort(task, request, Failure::Detach)
+                        }
+                    }
+                    Err(_) => RunningResidentMaterialization::Retry(request),
                 }
             }
             Action::Point => {
@@ -20287,57 +20322,65 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let Some(table) = self.persistent_term_table else {
                     return abort(task, request, Failure::StaleRequest);
                 };
-                match sources.operation {
-                    Operation::Get | Operation::GetDefault => match table.lookup(sources.key) {
-                        Ok(Some(result)) => match task
-                            .interp
-                            .install_persistent_term_owned_result(&request, result)
-                        {
-                            Ok(()) => RunningResidentMaterialization::Installed,
-                            Err((failure, result)) => {
-                                drop(result);
-                                abort(task, request, failure)
+                match sources {
+                    ResidentPersistentTermPointSources::Key { operation, key }
+                        if matches!(operation, Operation::Get | Operation::GetDefault) =>
+                    {
+                        match table.lookup(key) {
+                            Ok(Some(result)) => match task
+                                .interp
+                                .install_persistent_term_owned_result(&request, result)
+                            {
+                                Ok(()) => RunningResidentMaterialization::Retry(request),
+                                Err((failure, result)) => {
+                                    drop(result);
+                                    abort(task, request, failure)
+                                }
+                            },
+                            Ok(None) if operation == Operation::GetDefault => {
+                                let result =
+                                    match task.interp.persistent_term_default_word(&request) {
+                                        Ok(result) => result,
+                                        Err(failure) => return abort(task, request, failure),
+                                    };
+                                match task.interp.finish_persistent_term_result(&request, result) {
+                                    Ok(()) => RunningResidentMaterialization::Installed,
+                                    Err(failure) => abort(task, request, failure),
+                                }
                             }
-                        },
-                        Ok(None) if sources.operation == Operation::GetDefault => {
-                            let result = match task.interp.persistent_term_default_word(&request) {
-                                Ok(result) => result,
-                                Err(failure) => return abort(task, request, failure),
-                            };
-                            match task.interp.finish_persistent_term_result(&request, result) {
+                            Ok(None) => match task.interp.finish_persistent_term_badarg(&request) {
                                 Ok(()) => RunningResidentMaterialization::Installed,
                                 Err(failure) => abort(task, request, failure),
+                            },
+                            Err(failure) => {
+                                let (key, rejection) = failure.into_parts();
+                                let sources =
+                                    ResidentPersistentTermPointSources::Key { operation, key };
+                                if rejection.is_allocation()
+                                    && task
+                                        .interp
+                                        .restore_persistent_term_point_sources(&request, sources)
+                                        .is_ok()
+                                {
+                                    RunningResidentMaterialization::Retry(request)
+                                } else {
+                                    abort(task, request, Failure::Table)
+                                }
                             }
                         }
-                        Ok(None) => match task.interp.finish_persistent_term_badarg(&request) {
-                            Ok(()) => RunningResidentMaterialization::Installed,
-                            Err(failure) => abort(task, request, failure),
-                        },
-                        Err(failure) => {
-                            let (key, rejection) = failure.into_parts();
-                            let sources = ResidentPersistentTermPointSources {
-                                operation: sources.operation,
-                                key,
-                                value: None,
+                    }
+                    ResidentPersistentTermPointSources::Pair { operation, cohort }
+                        if matches!(operation, Operation::Put | Operation::PutNew) =>
+                    {
+                        let target =
+                            match task.interp.prepare_persistent_term_point_target(&request) {
+                                Ok(target) => target,
+                                Err(failure) => return abort(task, request, failure),
                             };
-                            if rejection.is_allocation()
-                                && task
-                                    .interp
-                                    .restore_persistent_term_point_sources(&request, sources)
-                                    .is_ok()
-                            {
-                                RunningResidentMaterialization::Retry(request)
-                            } else {
-                                abort(task, request, Failure::Table)
-                            }
-                        }
-                    },
-                    Operation::Put | Operation::PutNew => {
-                        let value = sources.value.expect("a put retains its value");
-                        let outcome = if sources.operation == Operation::Put {
-                            table.put(sources.key, value).map(|()| true)
+                        let outcome = if operation == Operation::Put {
+                            table.put_cohort(cohort).map(|()| true)
                         } else {
-                            table.put_new(sources.key, value).map(|outcome| {
+                            table.put_new_cohort(cohort).map(|outcome| {
                                 !matches!(
                                     outcome,
                                     dreamvm_persistent_term::ResidentPutNewOutcome::AlreadyPresentDifferent
@@ -20346,23 +20389,57 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         };
                         match outcome {
                             Ok(true) => {
-                                match task.interp.finish_persistent_term_result(&request, scalar) {
-                                    Ok(()) => RunningResidentMaterialization::Installed,
-                                    Err(failure) => abort(task, request, failure),
-                                }
+                                task.interp
+                                    .publish_persistent_term_point_result(target, scalar);
+                                RunningResidentMaterialization::Installed
                             }
                             Ok(false) => {
-                                match task.interp.finish_persistent_term_badarg(&request) {
-                                    Ok(()) => RunningResidentMaterialization::Installed,
-                                    Err(failure) => abort(task, request, failure),
-                                }
+                                task.interp.publish_persistent_term_point_badarg(target);
+                                RunningResidentMaterialization::Installed
                             }
                             Err(failure) => {
-                                let (key, value, rejection) = failure.into_parts();
-                                let sources = ResidentPersistentTermPointSources {
-                                    operation: sources.operation,
+                                let (cohort, rejection) = failure.into_parts();
+                                let sources =
+                                    ResidentPersistentTermPointSources::Pair { operation, cohort };
+                                if rejection.is_allocation()
+                                    && task
+                                        .interp
+                                        .restore_persistent_term_point_sources(&request, sources)
+                                        .is_ok()
+                                {
+                                    RunningResidentMaterialization::Retry(request)
+                                } else {
+                                    abort(task, request, Failure::Table)
+                                }
+                            }
+                        }
+                    }
+                    ResidentPersistentTermPointSources::Key {
+                        operation: Operation::Erase,
+                        key,
+                    } => {
+                        let target =
+                            match task.interp.prepare_persistent_term_point_target(&request) {
+                                Ok(target) => target,
+                                Err(failure) => return abort(task, request, failure),
+                            };
+                        match table.erase(key) {
+                            Ok(removed) => {
+                                let result = if removed {
+                                    erase_true
+                                        .expect("erase prebuilds its true result before commit")
+                                } else {
+                                    scalar
+                                };
+                                task.interp
+                                    .publish_persistent_term_point_result(target, result);
+                                RunningResidentMaterialization::Installed
+                            }
+                            Err(failure) => {
+                                let (key, rejection) = failure.into_parts();
+                                let sources = ResidentPersistentTermPointSources::Key {
+                                    operation: Operation::Erase,
                                     key,
-                                    value: Some(value),
                                 };
                                 if rejection.is_allocation()
                                     && task
@@ -20377,38 +20454,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             }
                         }
                     }
-                    Operation::Erase => match table.erase(sources.key) {
-                        Ok(removed) => {
-                            let result = if removed {
-                                erase_true.expect("erase prebuilds its true result before commit")
-                            } else {
-                                scalar
-                            };
-                            match task.interp.finish_persistent_term_result(&request, result) {
-                                Ok(()) => RunningResidentMaterialization::Installed,
-                                Err(failure) => abort(task, request, failure),
-                            }
-                        }
-                        Err(failure) => {
-                            let (key, rejection) = failure.into_parts();
-                            let sources = ResidentPersistentTermPointSources {
-                                operation: sources.operation,
-                                key,
-                                value: None,
-                            };
-                            if rejection.is_allocation()
-                                && task
-                                    .interp
-                                    .restore_persistent_term_point_sources(&request, sources)
-                                    .is_ok()
-                            {
-                                RunningResidentMaterialization::Retry(request)
-                            } else {
-                                abort(task, request, Failure::Table)
-                            }
-                        }
-                    },
-                    Operation::GetAll | Operation::Info => {
+                    ResidentPersistentTermPointSources::Key { .. }
+                    | ResidentPersistentTermPointSources::Pair { .. } => {
                         abort(task, request, Failure::StaleRequest)
                     }
                 }
@@ -20422,7 +20469,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .interp
                     .install_persistent_term_snapshot(&request, cursor)
                 {
-                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Ok(()) => RunningResidentMaterialization::Retry(request),
                     Err((Failure::Allocation, cursor)) => {
                         drop(cursor);
                         RunningResidentMaterialization::Retry(request)
@@ -20435,7 +20482,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             Action::AdvanceSnapshot => {
                 match task.interp.advance_persistent_term_snapshot(&request) {
-                    Ok(_) => RunningResidentMaterialization::Installed,
+                    Ok(_) => RunningResidentMaterialization::Retry(request),
                     Err(Failure::Allocation) => RunningResidentMaterialization::Retry(request),
                     Err(failure) => abort(task, request, failure),
                 }
@@ -20446,7 +20493,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
                 let cursor = table.begin_info();
                 match task.interp.install_persistent_term_info(&request, cursor) {
-                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Ok(()) => RunningResidentMaterialization::Retry(request),
                     Err((failure, cursor)) => {
                         drop(cursor);
                         abort(task, request, failure)
@@ -20456,7 +20503,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Action::AdvanceInfo => match task.interp.advance_persistent_term_info(&request, 64) {
                 Ok((_ready, work)) => {
                     task.interp.charge_persistent_term_work(work);
-                    RunningResidentMaterialization::Installed
+                    RunningResidentMaterialization::Retry(request)
                 }
                 Err(Failure::Allocation) => RunningResidentMaterialization::Retry(request),
                 Err(failure) => abort(task, request, failure),

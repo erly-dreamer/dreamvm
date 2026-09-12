@@ -2,7 +2,7 @@
 
 use core::mem::size_of;
 
-use super::fragment_lifecycle::{OwnedTerm, OwnedTermStorage};
+use super::fragment_lifecycle::{OwnedTerm, OwnedTermCohort, OwnedTermStorage};
 use super::owned_term_visit::{
     OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermVisitCursor,
     OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
@@ -101,6 +101,22 @@ pub struct ResidentPersistentTermMutationFailure {
     key: OwnedTerm,
     value: OwnedTerm,
     rejection: ResidentPersistentTermRejection,
+}
+
+/// Exact rejected two-role persistent-term mutation cohort.
+#[doc(hidden)]
+#[must_use = "a failed persistent-term cohort mutation retains its exact source cohort"]
+pub struct ResidentPersistentTermCohortMutationFailure {
+    cohort: OwnedTermCohort,
+    rejection: ResidentPersistentTermRejection,
+}
+
+impl ResidentPersistentTermCohortMutationFailure {
+    /// Consume the failure into the exact cohort and rejection.
+    #[must_use]
+    pub fn into_parts(self) -> (OwnedTermCohort, ResidentPersistentTermRejection) {
+        (self.cohort, self.rejection)
+    }
 }
 
 impl ResidentPersistentTermMutationFailure {
@@ -572,6 +588,34 @@ impl ResidentPersistentTermStoreVersion {
         }
     }
 
+    /// Prepare one last-wins point update from an exact key-value cohort.
+    ///
+    /// The cohort must contain exactly two ordered roles: key, then value. Its
+    /// roots may share one qualified Fragment backing because the caller
+    /// promises that both roles remain one persistent-term lifetime unit. The
+    /// returned mutation remains unpublished.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResidentPersistentTermCohortMutationFailure`] with the exact
+    /// cohort when its shape, provenance, semantics, or replacement
+    /// preparation is rejected. This Store version remains unchanged.
+    pub fn put_cohort(
+        &self,
+        cohort: OwnedTermCohort,
+    ) -> Result<ResidentPersistentTermMutation, ResidentPersistentTermCohortMutationFailure> {
+        let (key, value, storage) = persistent_term_cohort_pair(cohort)?;
+        let key = owned_into_root(key);
+        let value = owned_into_root(value);
+        match self.store.persistent_term_put_cohort(key, value) {
+            Ok((store, _changed)) => Ok(ResidentPersistentTermMutation {
+                version: Some(Self { store }),
+                outcome: ResidentPersistentTermPutNewOutcome::Inserted,
+            }),
+            Err(failure) => Err(cohort_mutation_failure(failure, storage)),
+        }
+    }
+
     /// Prepare a last-wins update only when the current value is not exactly
     /// equal to the candidate value.
     ///
@@ -652,6 +696,51 @@ impl ResidentPersistentTermStoreVersion {
         }
     }
 
+    /// Prepare one atomic insert-if-absent update from an exact pair cohort.
+    ///
+    /// The cohort must contain exactly two ordered roles: key, then value. Its
+    /// roots may share one qualified Fragment backing as one persistent-term
+    /// lifetime unit. An existing exact value prepares no replacement version;
+    /// an existing different value likewise leaves this version unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResidentPersistentTermCohortMutationFailure`] with the exact
+    /// cohort when its shape, provenance, semantics, or insertion preparation
+    /// is rejected. This Store version remains unchanged.
+    pub fn put_new_cohort(
+        &self,
+        cohort: OwnedTermCohort,
+    ) -> Result<ResidentPersistentTermMutation, ResidentPersistentTermCohortMutationFailure> {
+        let (key, value, storage) = persistent_term_cohort_pair(cohort)?;
+        let key = owned_into_root(key);
+        let value = owned_into_root(value);
+        match self.store.persistent_term_cohort_value_equals(&key, &value) {
+            Ok(Some(true)) => {
+                drop((key, value));
+                Ok(ResidentPersistentTermMutation {
+                    version: None,
+                    outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentSame,
+                })
+            }
+            Ok(Some(false)) => {
+                drop((key, value));
+                Ok(ResidentPersistentTermMutation {
+                    version: None,
+                    outcome: ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent,
+                })
+            }
+            Ok(None) => match self.store.persistent_term_put_cohort(key, value) {
+                Ok((store, _changed)) => Ok(ResidentPersistentTermMutation {
+                    version: Some(Self { store }),
+                    outcome: ResidentPersistentTermPutNewOutcome::Inserted,
+                }),
+                Err(failure) => Err(cohort_mutation_failure(failure, storage)),
+            },
+            Err(rejection) => Err(cohort_roots_failure(key, value, storage, rejection)),
+        }
+    }
+
     /// Prepare one exact-key erase without publishing it.
     pub fn erase(
         &self,
@@ -706,6 +795,38 @@ fn owned_into_root(owned: OwnedTerm) -> PersistentRoot {
     }
 }
 
+fn persistent_term_cohort_pair(
+    cohort: OwnedTermCohort,
+) -> Result<(OwnedTerm, OwnedTerm, Vec<OwnedTerm>), ResidentPersistentTermCohortMutationFailure> {
+    if cohort.len() != 2 {
+        return Err(ResidentPersistentTermCohortMutationFailure {
+            cohort,
+            rejection: ResidentPersistentTermRejection::Invariant,
+        });
+    }
+    let mut storage = cohort.into_exact_terms();
+    let value = storage.pop().expect("a pair cohort retains its value");
+    let key = storage.pop().expect("a pair cohort retains its key");
+    assert!(storage.is_empty());
+    Ok((key, value, storage))
+}
+
+fn cohort_roots_failure(
+    key: PersistentRoot,
+    value: PersistentRoot,
+    mut storage: Vec<OwnedTerm>,
+    rejection: PersistentMapRejection,
+) -> ResidentPersistentTermCohortMutationFailure {
+    storage.push(root_into_owned(key));
+    storage.push(root_into_owned(value));
+    let cohort = OwnedTermCohort::from_preallocated(storage)
+        .expect("a rejected persistent-term pair retains its exact cohort backing");
+    ResidentPersistentTermCohortMutationFailure {
+        cohort,
+        rejection: rejection.into(),
+    }
+}
+
 fn pair_into_owned(
     root: PersistentMapPairRoot,
 ) -> Result<OwnedTerm, ResidentPersistentTermRejection> {
@@ -738,6 +859,14 @@ fn mutation_failure(failure: PersistentMapMutationError) -> ResidentPersistentTe
         value: root_into_owned(value),
         rejection: rejection.into(),
     }
+}
+
+fn cohort_mutation_failure(
+    failure: PersistentMapMutationError,
+    storage: Vec<OwnedTerm>,
+) -> ResidentPersistentTermCohortMutationFailure {
+    let (rejection, key, value) = failure.into_parts();
+    cohort_roots_failure(key, value, storage, rejection)
 }
 
 #[cfg(test)]

@@ -3,7 +3,8 @@
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use dreamvm_term::{
-    OwnedTerm, ResidentPersistentTermEraseFailure, ResidentPersistentTermInfoCursor,
+    OwnedTerm, OwnedTermCohort, ResidentPersistentTermCohortMutationFailure,
+    ResidentPersistentTermEraseFailure, ResidentPersistentTermInfoCursor,
     ResidentPersistentTermLookupFailure, ResidentPersistentTermMutationFailure,
     ResidentPersistentTermPutNewOutcome, ResidentPersistentTermRejection,
     ResidentPersistentTermSnapshot, ResidentPersistentTermStoreVersion, VmIdentityDomain,
@@ -101,6 +102,35 @@ impl PersistentTermTable {
         Ok(())
     }
 
+    /// Atomically install one last-wins key-value cohort.
+    ///
+    /// The cohort must contain exactly two ordered roles: key, then value. The
+    /// roles may share one qualified Fragment backing because this
+    /// persistent-term entry retains them as one lifetime unit. This does not
+    /// relax the independent-owner contract of ordinary Store mutation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResidentPersistentTermCohortMutationFailure`] with the exact
+    /// cohort when validation, semantic work, or replacement preparation
+    /// fails. The current Store version remains unchanged.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the selected Store publication lock is poisoned.
+    pub fn put_cohort(
+        &self,
+        cohort: OwnedTermCohort,
+    ) -> Result<(), ResidentPersistentTermCohortMutationFailure> {
+        let mut current = self.write();
+        let mutation = current.put_cohort(cohort)?;
+        let replacement = mutation
+            .into_version()
+            .expect("persistent-term cohort put always prepares one Store version");
+        *current = replacement;
+        Ok(())
+    }
+
     /// Atomically publish `key -> value` only when the current value is not
     /// exactly equal to the candidate value.
     ///
@@ -157,6 +187,49 @@ impl PersistentTermTable {
                 *current = mutation
                     .into_version()
                     .expect("an inserted persistent term prepares one Store version");
+                ResidentPutNewOutcome::Inserted
+            }
+            ResidentPersistentTermPutNewOutcome::AlreadyPresentSame => {
+                debug_assert!(mutation.into_version().is_none());
+                ResidentPutNewOutcome::AlreadyPresentSame
+            }
+            ResidentPersistentTermPutNewOutcome::AlreadyPresentDifferent => {
+                debug_assert!(mutation.into_version().is_none());
+                ResidentPutNewOutcome::AlreadyPresentDifferent
+            }
+        };
+        Ok(outcome)
+    }
+
+    /// Atomically install an absent key-value cohort or compare its existing
+    /// value exactly.
+    ///
+    /// The cohort must contain exactly two ordered roles: key, then value. A
+    /// shared qualified Fragment backing is retained as one persistent-term
+    /// lifetime unit. An exactly equal existing value returns
+    /// [`ResidentPutNewOutcome::AlreadyPresentSame`]; a different value returns
+    /// [`ResidentPutNewOutcome::AlreadyPresentDifferent`] without publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResidentPersistentTermCohortMutationFailure`] with the exact
+    /// cohort when validation, semantic work, or insertion preparation fails.
+    /// The current Store version remains unchanged.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the selected Store publication lock is poisoned.
+    pub fn put_new_cohort(
+        &self,
+        cohort: OwnedTermCohort,
+    ) -> Result<ResidentPutNewOutcome, ResidentPersistentTermCohortMutationFailure> {
+        let mut current = self.write();
+        let mutation = current.put_new_cohort(cohort)?;
+        let outcome = match mutation.outcome() {
+            ResidentPersistentTermPutNewOutcome::Inserted => {
+                *current = mutation
+                    .into_version()
+                    .expect("an inserted persistent-term cohort prepares one Store version");
                 ResidentPutNewOutcome::Inserted
             }
             ResidentPersistentTermPutNewOutcome::AlreadyPresentSame => {

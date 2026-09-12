@@ -250,6 +250,10 @@ declare_resident_semantic_callbacks! {
         ) -> ();
     }
     mutable {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        fn with_term_domain_lease(
+            visit: &mut dyn for<'lease> FnMut(&'lease SchedulerTermLease)
+        ) -> ();
         fn register_name(name: AtomIndex, pid: Pid) -> Result<(), NameRegError>;
         fn set_process_fullsweep_after(pid: &Pid, value: u32) -> Option<u32>;
         fn set_process_min_bin_vheap_size(pid: &Pid, value: usize, vm_floor: usize) -> Option<usize>;
@@ -870,6 +874,14 @@ impl ResidentBackend for ProcessTable {
 }
 
 impl ResidentSemanticBackend for ProcessTable {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn with_term_domain_lease(
+        &mut self,
+        visit: &mut dyn for<'lease> FnMut(&'lease SchedulerTermLease),
+    ) {
+        visit(self.term_domain_lease());
+    }
+
     fn is_alive(&self, pid: &Pid) -> bool {
         ProcessTable::is_alive(self, pid)
     }
@@ -8137,6 +8149,22 @@ impl<'a> ResidentOps<'a> {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn has_pending_resident_actions(&self) -> bool {
         self.backend.has_pending_resident_actions()
+    }
+
+    /// Lend this scheduler's exact term-domain lease for one resident
+    /// operation without storing or returning it.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_term_domain_lease<R>(&mut self, run: impl FnOnce(&SchedulerTermLease) -> R) -> R {
+        let mut run = Some(run);
+        let mut result = None;
+        self.backend.with_term_domain_lease(&mut |lease| {
+            let run = run
+                .take()
+                .expect("term-domain lease callback runs exactly once");
+            result = Some(run(lease));
+        });
+        result.expect("resident backend lends one term-domain lease")
     }
 
     /// Consume the immediate self-GC yield obligation.

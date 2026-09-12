@@ -86,7 +86,10 @@ fn assert_default_wake_scratch_is_cfg_isolated(run_loop: &str) {
     }"#,
         r#"#[cfg(feature = "term-heap-kernel-migration")]
     fn restore_default_message_wakes(&mut self, wakes: Vec<dreamvm_interp::Wake>) {
-        assert!(wakes.is_empty(), "selected resident callbacks publish no raw message wake");
+        assert!(
+            wakes.is_empty(),
+            "selected resident callbacks publish no raw message wake"
+        );
     }"#,
         r#"#[cfg(feature = "term-heap-kernel-migration")]
     fn take_default_signal_wakes(&mut self) -> Vec<DreamPid> {
@@ -94,7 +97,10 @@ fn assert_default_wake_scratch_is_cfg_isolated(run_loop: &str) {
     }"#,
         r#"#[cfg(feature = "term-heap-kernel-migration")]
     fn restore_default_signal_wakes(&mut self, wakes: Vec<DreamPid>) {
-        assert!(wakes.is_empty(), "selected resident callbacks publish no raw signal wake");
+        assert!(
+            wakes.is_empty(),
+            "selected resident callbacks publish no raw signal wake"
+        );
     }"#,
     ] {
         assert!(

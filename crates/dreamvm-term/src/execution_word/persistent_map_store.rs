@@ -2123,6 +2123,13 @@ trait FragmentSemanticOwner {
         Ok(false)
     }
 
+    fn clone_opaque_persistent_map(
+        &self,
+        _resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<Arc<PersistentMapStore>>, PersistentMapRejection> {
+        Ok(None)
+    }
+
     fn uses_loader_flat_map_order(
         &self,
         resolved: ResolvedFragmentRoot,
@@ -2179,6 +2186,23 @@ impl FragmentSemanticOwner for PersistentFragmentSemanticEdge {
         resolved: ResolvedFragmentRoot,
     ) -> Result<Option<JoinedFragmentExternalIdentitySemantic<'_>>, PersistentMapRejection> {
         self.joined_external_identity_semantic(resolved)
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
+    }
+
+    fn is_opaque_persistent_map(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<bool, PersistentMapRejection> {
+        self.clone_joined_persistent_map_for_semantic_operation(resolved)
+            .map(|store| store.is_some())
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
+    }
+
+    fn clone_opaque_persistent_map(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<Arc<PersistentMapStore>>, PersistentMapRejection> {
+        self.clone_joined_persistent_map_for_semantic_operation(resolved)
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
     }
 
@@ -3460,6 +3484,10 @@ impl CanonicalFragmentMapScheduleReport {
 enum FragmentPlanObject {
     Object(ResolvedFragmentRoot),
     Map(usize),
+    OpaqueMap {
+        map: usize,
+        object: PreparedSemanticObject,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -3477,7 +3505,14 @@ enum FragmentMapValidationPolicy {
 struct FragmentMapSemanticSource<'owner, Owner> {
     owner: &'owner Owner,
     plan: &'owner CanonicalFragmentMapSchedule,
+    opaque_maps: &'owner [FragmentOpaquePersistentMap],
     root: FragmentPlanRoot,
+}
+
+struct FragmentOpaquePersistentMap {
+    locus: ResolvedFragmentRoot,
+    store: Arc<PersistentMapStore>,
+    semantic: PersistentSemanticForest,
 }
 
 impl<'owner, Owner> FragmentMapSemanticSource<'owner, Owner>
@@ -3487,12 +3522,31 @@ where
     fn new(
         owner: &'owner Owner,
         plan: &'owner CanonicalFragmentMapSchedule,
+        opaque_maps: &'owner [FragmentOpaquePersistentMap],
         root: FragmentPlanRoot,
     ) -> Result<Self, PersistentMapRejection> {
         if owner.fragment_identity() != plan.identity {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         }
-        Ok(Self { owner, plan, root })
+        Ok(Self {
+            owner,
+            plan,
+            opaque_maps,
+            root,
+        })
+    }
+
+    fn opaque_value<'value>(
+        &self,
+        map: usize,
+        value: SemanticValue<'value, PreparedSemanticObject>,
+    ) -> SemanticValue<'value, FragmentPlanObject> {
+        match value {
+            SemanticValue::Scalar(value) => SemanticValue::Scalar(value),
+            SemanticValue::Object(object) => {
+                SemanticValue::Object(FragmentPlanObject::OpaqueMap { map, object })
+            }
+        }
     }
 
     fn object_value(
@@ -3503,6 +3557,17 @@ where
             object.shape(),
             FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
         ) {
+            if let Some((map, opaque)) = self
+                .opaque_maps
+                .iter()
+                .enumerate()
+                .find(|(_, opaque)| opaque.locus == object)
+            {
+                return opaque
+                    .semantic
+                    .root_value_at(0)
+                    .map(|value| self.opaque_value(map, value));
+            }
             return self
                 .plan
                 .map_index(object)
@@ -3665,6 +3730,12 @@ where
                     field_count: order.field_count,
                 })
             }
+            FragmentPlanObject::OpaqueMap { map, object } => self
+                .opaque_maps
+                .get(map)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                .semantic
+                .object_header_at(0, object),
             FragmentPlanObject::Object(object) => match object.shape() {
                 FragmentObjectShape::Tuple => Ok(SemanticObjectHeader::Tuple {
                     arity: self.owner.fragment_backing()?.object_fields(object)?.len(),
@@ -3696,6 +3767,14 @@ where
         index: usize,
     ) -> Result<&str, PersistentMapRejection> {
         let FragmentPlanObject::Object(object) = object else {
+            if let FragmentPlanObject::OpaqueMap { map, object } = object {
+                return self
+                    .opaque_maps
+                    .get(map)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                    .semantic
+                    .native_record_field_name_at(0, object, index);
+            }
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         };
         self.owner
@@ -3712,6 +3791,16 @@ where
     ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
         match object {
             FragmentPlanObject::Map(map) => self.map_field_value(map, index, false),
+            FragmentPlanObject::OpaqueMap { map, object } => {
+                let opaque = self
+                    .opaque_maps
+                    .get(map)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                opaque
+                    .semantic
+                    .object_field_value_at(0, object, index)
+                    .map(|value| self.opaque_value(map, value))
+            }
             FragmentPlanObject::Object(object) => {
                 let backing = self.owner.fragment_backing()?;
                 let word = if object.shape() == FragmentObjectShape::NativeRecord {
@@ -3745,9 +3834,10 @@ where
     fn new(
         owner: &'owner Owner,
         plan: &'owner CanonicalFragmentMapSchedule,
+        opaque_maps: &'owner [FragmentOpaquePersistentMap],
         root: FragmentPlanRoot,
     ) -> Result<Self, PersistentMapRejection> {
-        FragmentMapSemanticSource::new(owner, plan, root).map(|inner| Self { inner })
+        FragmentMapSemanticSource::new(owner, plan, opaque_maps, root).map(|inner| Self { inner })
     }
 }
 
@@ -3783,7 +3873,9 @@ where
     ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
         match object {
             FragmentPlanObject::Map(map) => self.inner.map_field_value(map, index, true),
-            FragmentPlanObject::Object(_) => self.inner.object_field_value(object, index),
+            FragmentPlanObject::Object(_) | FragmentPlanObject::OpaqueMap { .. } => {
+                self.inner.object_field_value(object, index)
+            }
         }
     }
 }
@@ -7816,9 +7908,14 @@ impl PersistentSemanticWorkspace {
                 schedule_roots.unwrap_or(&one_root),
                 FragmentMapValidationPolicy::CompleteRoots,
                 budget,
+                true,
             )?;
-            let mut plan = unreported.plan;
-            plan.report = fragment_map_schedule_report(&plan, unreported.report)?;
+            let UnreportedCanonicalFragmentMapSchedule {
+                mut plan,
+                opaque_maps,
+                report,
+            } = unreported;
+            plan.report = fragment_map_schedule_report(&plan, report)?;
             let report = plan.report;
             self.fragment_schedule_builder_peak = self.fragment_schedule_builder_peak.max(
                 live_workspace_before_plan
@@ -7869,11 +7966,37 @@ impl PersistentSemanticWorkspace {
                 .checked_add(1)
                 .ok_or(PersistentMapRejection::CounterOverflow)?;
             self.fragment_edges.push(edge);
-            self.fragment_edge_indices
-                .insert(identity, self.fragment_edges.len() - 1);
+            let owner = self.fragment_edges.len() - 1;
+            self.fragment_edge_indices.insert(identity, owner);
             self.fragment_owner_schedule_indices.push(schedule);
             self.fragment_edge_peak = self.fragment_edge_peak.max(self.fragment_edges.len());
-            return Ok(Some((self.fragment_edges.len() - 1, resolved)));
+            Self::reserve_table(
+                &mut self.fragment_map_store_overrides,
+                opaque_maps.len(),
+                self.allow_growth,
+                "persistent Fragment map Store overrides",
+                budget,
+            )?;
+            for opaque in opaque_maps {
+                let edge = PersistentNestedStoreEdge::from_shared(opaque.store);
+                let simultaneous = self
+                    .nested_stores
+                    .len()
+                    .checked_add(1)
+                    .ok_or(PersistentMapRejection::CounterOverflow)?;
+                self.record_nested_edge_clone(simultaneous)?;
+                let store = self.register_nested_edge(edge, budget)?;
+                if self
+                    .fragment_map_store_overrides
+                    .insert((SemanticFragmentOwnerLocus(owner), opaque.locus), store)
+                    .is_some()
+                {
+                    return Err(PersistentMapRejection::InvalidHamtInvariant {
+                        message: "persistent Fragment map Store override was registered twice",
+                    });
+                }
+            }
+            return Ok(Some((owner, resolved)));
         };
         let edge = root
             .clone_fragment_for_semantic_operation()
@@ -9927,6 +10050,57 @@ enum PutPolicy {
     UpdateExisting,
 }
 
+#[derive(Clone, Copy)]
+enum PersistentMapPointOwnership {
+    Independent,
+    PersistentTermCohort {
+        identity: Option<UniqueFragmentIdentity>,
+        fragment_root_count: usize,
+    },
+}
+
+fn persistent_term_cohort_policy(
+    key: &PersistentRoot,
+    value: &PersistentRoot,
+) -> Result<PersistentMapPointOwnership, PersistentMapRejection> {
+    let mut identity = None;
+    let mut fragment_root_count = 0usize;
+    for root in [key, value] {
+        let Some(root_identity) = root.fragment_storage_identity() else {
+            continue;
+        };
+        if identity.is_some_and(|identity| identity != root_identity) {
+            return Err(PersistentMapRejection::AliasedIndependentCohorts);
+        }
+        identity = Some(root_identity);
+        fragment_root_count = fragment_root_count
+            .checked_add(1)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+    }
+    Ok(PersistentMapPointOwnership::PersistentTermCohort {
+        identity,
+        fragment_root_count,
+    })
+}
+
+fn ensure_persistent_term_cohort_retention(
+    key: &PersistentRoot,
+    value: &PersistentRoot,
+    identity: Option<UniqueFragmentIdentity>,
+    fragment_root_count: usize,
+) -> Result<(), PersistentMapRejection> {
+    for root in [key, value] {
+        let Some(root_identity) = root.fragment_storage_identity() else {
+            continue;
+        };
+        let strong_count = root.fragment_backing_strong_count().unwrap_or(0);
+        if Some(root_identity) != identity || strong_count != fragment_root_count {
+            return Err(PersistentMapRejection::SharedFragmentCohort { strong_count });
+        }
+    }
+    Ok(())
+}
+
 /// Semantic work and kernel path shape for one point operation.
 ///
 /// This is deliberately not an allocation-peak report. A successful Flat
@@ -10424,6 +10598,8 @@ struct FragmentMapScheduleReportInputs {
     loader_pair_index_box_replaced: bool,
     discovery_visit_capacity: usize,
     discovery_stack_capacity: usize,
+    opaque_map_capacity: usize,
+    opaque_semantic_known_payload_bytes: usize,
     postorder_capacity: usize,
     comparison_scratch_peak: u64,
     comparison_task_capacity: usize,
@@ -10434,6 +10610,7 @@ struct FragmentMapScheduleReportInputs {
 
 struct UnreportedCanonicalFragmentMapSchedule {
     plan: CanonicalFragmentMapSchedule,
+    opaque_maps: Vec<FragmentOpaquePersistentMap>,
     report: FragmentMapScheduleReportInputs,
 }
 
@@ -10471,6 +10648,16 @@ fn fragment_map_schedule_report(
         inputs.discovery_stack_capacity,
         size_of::<FragmentMapDiscoveryFrame>(),
     )?)
+    .and_then(|bytes| {
+        bytes.checked_add(
+            payload_bytes(
+                inputs.opaque_map_capacity,
+                size_of::<FragmentOpaquePersistentMap>(),
+            )
+            .ok()?,
+        )
+    })
+    .and_then(|bytes| bytes.checked_add(inputs.opaque_semantic_known_payload_bytes as u64))
     .ok_or(PersistentMapRejection::CounterOverflow)?;
     let phase_scratch_peak = inputs
         .comparison_scratch_peak
@@ -10603,7 +10790,8 @@ fn fragment_map_schedule_report(
         + size_of::<Vec<usize>>()
         + size_of::<Vec<CanonicalFragmentMapOrder>>()
         + size_of::<Vec<usize>>()
-        + size_of::<Vec<usize>>();
+        + size_of::<Vec<usize>>()
+        + size_of::<Vec<FragmentOpaquePersistentMap>>();
     let postbox_control_inline_bytes = size_of::<CanonicalFragmentMapSchedule>()
         + size_of::<SemanticTable<ResolvedFragmentRoot, NestedVisitState>>()
         + size_of::<Vec<FragmentMapDiscoveryFrame>>()
@@ -10669,6 +10857,7 @@ fn prepare_unreported_canonical_fragment_map_schedule(
     roots: &[ResolvedFragmentRoot],
     validation: FragmentMapValidationPolicy,
     budget: Option<&SemanticWorkspaceBudget>,
+    capture_opaque_maps: bool,
 ) -> Result<UnreportedCanonicalFragmentMapSchedule, PersistentMapRejection> {
     let mut planner_scratch = budget.map(SemanticWorkspaceBudget::scratch);
     let planner_budget = planner_scratch.as_ref().map(|scratch| scratch.owner);
@@ -10678,6 +10867,8 @@ fn prepare_unreported_canonical_fragment_map_schedule(
     let mut visit_states = SemanticTable::default();
     let mut dfs = Vec::<FragmentMapDiscoveryFrame>::new();
     let mut postorder = Vec::new();
+    let mut opaque_maps = Vec::new();
+    let mut opaque_semantic_known_payload_bytes = 0usize;
     for &root in roots {
         if visit_states.get(&root).copied() == Some(NestedVisitState::Done) {
             continue;
@@ -10692,9 +10883,32 @@ fn prepare_unreported_canonical_fragment_map_schedule(
         if matches!(
             root.shape(),
             FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
-        ) && !owner.is_opaque_persistent_map(root)?
-        {
-            register_fragment_map(&mut maps, &mut map_indices, root, planner_budget)?;
+        ) {
+            if owner.is_opaque_persistent_map(root)? {
+                if capture_opaque_maps {
+                    reserve_semantic_vec_with_budget(
+                        &mut opaque_maps,
+                        1,
+                        true,
+                        "Fragment opaque persistent maps",
+                        planner_budget,
+                    )?;
+                    let store = owner
+                        .clone_opaque_persistent_map(root)?
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    let semantic = PersistentSemanticForest::from_store(Arc::clone(&store))?;
+                    opaque_semantic_known_payload_bytes = opaque_semantic_known_payload_bytes
+                        .checked_add(semantic.retained_known_payload_bytes())
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    opaque_maps.push(FragmentOpaquePersistentMap {
+                        locus: root,
+                        store,
+                        semantic,
+                    });
+                }
+            } else {
+                register_fragment_map(&mut maps, &mut map_indices, root, planner_budget)?;
+            }
         }
         reserve_semantic_vec_with_budget(
             &mut dfs,
@@ -10728,14 +10942,46 @@ fn prepare_unreported_canonical_fragment_map_schedule(
                                 if matches!(
                                     child.shape(),
                                     FragmentObjectShape::FlatMap | FragmentObjectShape::HamtMap
-                                ) && !owner.is_opaque_persistent_map(child)?
-                                {
-                                    register_fragment_map(
-                                        &mut maps,
-                                        &mut map_indices,
-                                        child,
-                                        planner_budget,
-                                    )?;
+                                ) {
+                                    if owner.is_opaque_persistent_map(child)? {
+                                        if capture_opaque_maps {
+                                            reserve_semantic_vec_with_budget(
+                                                &mut opaque_maps,
+                                                1,
+                                                true,
+                                                "Fragment opaque persistent maps",
+                                                planner_budget,
+                                            )?;
+                                            let store = owner
+                                                .clone_opaque_persistent_map(child)?
+                                                .ok_or(
+                                                PersistentMapRejection::InvalidFragmentProjection,
+                                            )?;
+                                            let semantic = PersistentSemanticForest::from_store(
+                                                Arc::clone(&store),
+                                            )?;
+                                            opaque_semantic_known_payload_bytes =
+                                                opaque_semantic_known_payload_bytes
+                                                    .checked_add(
+                                                        semantic.retained_known_payload_bytes(),
+                                                    )
+                                                    .ok_or(
+                                                        PersistentMapRejection::CounterOverflow,
+                                                    )?;
+                                            opaque_maps.push(FragmentOpaquePersistentMap {
+                                                locus: child,
+                                                store,
+                                                semantic,
+                                            });
+                                        }
+                                    } else {
+                                        register_fragment_map(
+                                            &mut maps,
+                                            &mut map_indices,
+                                            child,
+                                            planner_budget,
+                                        )?;
+                                    }
                                 }
                                 reserve_semantic_vec_with_budget(
                                     &mut dfs,
@@ -10899,10 +11145,18 @@ fn prepare_unreported_canonical_fragment_map_schedule(
                     .pair(right)
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
                     .0;
-                let left =
-                    FragmentMapSemanticSource::new(owner, &plan, FragmentPlanRoot::Word(left))?;
-                let right =
-                    FragmentMapSemanticSource::new(owner, &plan, FragmentPlanRoot::Word(right))?;
+                let left = FragmentMapSemanticSource::new(
+                    owner,
+                    &plan,
+                    &opaque_maps,
+                    FragmentPlanRoot::Word(left),
+                )?;
+                let right = FragmentMapSemanticSource::new(
+                    owner,
+                    &plan,
+                    &opaque_maps,
+                    FragmentPlanRoot::Word(right),
+                )?;
                 let (ordering, work) =
                     exact_semantic_compare_using_budget(&left, &right, planner_budget)?;
                 semantic_work = semantic_work.checked_add(work)?;
@@ -10920,6 +11174,7 @@ fn prepare_unreported_canonical_fragment_map_schedule(
             let left = FragmentMapSemanticSource::new(
                 owner,
                 &plan,
+                &opaque_maps,
                 FragmentPlanRoot::Word(
                     projection
                         .pair(pair[0])
@@ -10930,6 +11185,7 @@ fn prepare_unreported_canonical_fragment_map_schedule(
             let right = FragmentMapSemanticSource::new(
                 owner,
                 &plan,
+                &opaque_maps,
                 FragmentPlanRoot::Word(
                     projection
                         .pair(pair[1])
@@ -11003,11 +11259,13 @@ fn prepare_unreported_canonical_fragment_map_schedule(
                         let left = FragmentLoaderMapSemanticSource::new(
                             owner,
                             &plan,
+                            &opaque_maps,
                             FragmentPlanRoot::Word(left),
                         )?;
                         let right = FragmentLoaderMapSemanticSource::new(
                             owner,
                             &plan,
+                            &opaque_maps,
                             FragmentPlanRoot::Word(right),
                         )?;
                         exact_semantic_compare_using_budget(&left, &right, planner_budget)?
@@ -11030,8 +11288,12 @@ fn prepare_unreported_canonical_fragment_map_schedule(
     let validation_work = match validation {
         FragmentMapValidationPolicy::CompleteRoots => {
             if let Some(&root) = roots.first() {
-                let source =
-                    FragmentMapSemanticSource::new(owner, &plan, FragmentPlanRoot::Object(root))?;
+                let source = FragmentMapSemanticSource::new(
+                    owner,
+                    &plan,
+                    &opaque_maps,
+                    FragmentPlanRoot::Object(root),
+                )?;
                 validate_fragment_semantic_roots(&source, roots, planner_budget)?
             } else {
                 SemanticWork::default()
@@ -11047,8 +11309,12 @@ fn prepare_unreported_canonical_fragment_map_schedule(
                         .pair(index)
                         .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
                         .0;
-                    let source =
-                        FragmentMapSemanticSource::new(owner, &plan, FragmentPlanRoot::Word(key))?;
+                    let source = FragmentMapSemanticSource::new(
+                        owner,
+                        &plan,
+                        &opaque_maps,
+                        FragmentPlanRoot::Word(key),
+                    )?;
                     let (_, key_work) = match planner_budget {
                         Some(budget) => {
                             exact_semantic_hash_using_budget(&FixedMapKeyState, &source, budget)?
@@ -11078,6 +11344,8 @@ fn prepare_unreported_canonical_fragment_map_schedule(
         loader_pair_index_box_replaced,
         discovery_visit_capacity: visit_states.capacity(),
         discovery_stack_capacity: dfs.capacity(),
+        opaque_map_capacity: opaque_maps.capacity(),
+        opaque_semantic_known_payload_bytes,
         postorder_capacity,
         comparison_scratch_peak,
         comparison_task_capacity,
@@ -11091,7 +11359,11 @@ fn prepare_unreported_canonical_fragment_map_schedule(
             usize::try_from(retained).map_err(|_| PersistentMapRejection::CounterOverflow)?,
         )?;
     }
-    Ok(UnreportedCanonicalFragmentMapSchedule { plan, report })
+    Ok(UnreportedCanonicalFragmentMapSchedule {
+        plan,
+        opaque_maps,
+        report,
+    })
 }
 
 fn prepare_canonical_fragment_map_schedule(
@@ -11100,7 +11372,7 @@ fn prepare_canonical_fragment_map_schedule(
     validation: FragmentMapValidationPolicy,
 ) -> Result<CanonicalFragmentMapSchedule, PersistentMapRejection> {
     let unreported =
-        prepare_unreported_canonical_fragment_map_schedule(owner, roots, validation, None)?;
+        prepare_unreported_canonical_fragment_map_schedule(owner, roots, validation, None, false)?;
     let mut plan = unreported.plan;
     plan.report = fragment_map_schedule_report(&plan, unreported.report)?;
     Ok(plan)
@@ -11704,6 +11976,15 @@ impl PersistentMapStore {
             .transpose()
     }
 
+    pub(super) fn persistent_term_cohort_value_equals(
+        &self,
+        key: &PersistentRoot,
+        value: &PersistentRoot,
+    ) -> Result<Option<bool>, PersistentMapRejection> {
+        persistent_term_cohort_policy(key, value)?;
+        self.persistent_term_value_equals(key, value)
+    }
+
     pub(super) fn persistent_term_put(
         &self,
         key: PersistentRoot,
@@ -11712,6 +11993,24 @@ impl PersistentMapStore {
         self.scope(&self.vm)
             .expect("a Store accepts its own VM domain")
             .put(key, value)
+            .map(|mutation| {
+                let changed = mutation.report.inserted || mutation.report.replaced;
+                (mutation.store, changed)
+            })
+    }
+
+    pub(super) fn persistent_term_put_cohort(
+        &self,
+        key: PersistentRoot,
+        value: PersistentRoot,
+    ) -> Result<(Self, bool), PersistentMapMutationError> {
+        let ownership = match persistent_term_cohort_policy(&key, &value) {
+            Ok(ownership) => ownership,
+            Err(cause) => return Err(PersistentMapMutationError { cause, key, value }),
+        };
+        self.scope(&self.vm)
+            .expect("a Store accepts its own VM domain")
+            .put_with_policy(key, value, PutPolicy::LastWins, ownership)
             .map(|mutation| {
                 let changed = mutation.report.inserted || mutation.report.replaced;
                 (mutation.store, changed)
@@ -13170,7 +13469,12 @@ impl PersistentMapScope<'_, '_> {
         key: PersistentRoot,
         value: PersistentRoot,
     ) -> Result<PersistentMapMutation, PersistentMapMutationError> {
-        self.put_with_policy(key, value, PutPolicy::LastWins)
+        self.put_with_policy(
+            key,
+            value,
+            PutPolicy::LastWins,
+            PersistentMapPointOwnership::Independent,
+        )
     }
 
     #[allow(
@@ -13182,7 +13486,12 @@ impl PersistentMapScope<'_, '_> {
         key: PersistentRoot,
         value: PersistentRoot,
     ) -> Result<PersistentMapMutation, PersistentMapMutationError> {
-        self.put_with_policy(key, value, PutPolicy::RejectDuplicate)
+        self.put_with_policy(
+            key,
+            value,
+            PutPolicy::RejectDuplicate,
+            PersistentMapPointOwnership::Independent,
+        )
     }
 
     #[allow(
@@ -13194,7 +13503,12 @@ impl PersistentMapScope<'_, '_> {
         key: PersistentRoot,
         value: PersistentRoot,
     ) -> Result<PersistentMapMutation, PersistentMapMutationError> {
-        self.put_with_policy(key, value, PutPolicy::UpdateExisting)
+        self.put_with_policy(
+            key,
+            value,
+            PutPolicy::UpdateExisting,
+            PersistentMapPointOwnership::Independent,
+        )
     }
 
     #[allow(
@@ -13206,6 +13520,7 @@ impl PersistentMapScope<'_, '_> {
         key: PersistentRoot,
         value: PersistentRoot,
         policy: PutPolicy,
+        ownership: PersistentMapPointOwnership,
     ) -> Result<PersistentMapMutation, PersistentMapMutationError> {
         let mut workspace = PersistentSemanticWorkspace::default();
         let preflight = (|| {
@@ -13249,30 +13564,52 @@ impl PersistentMapScope<'_, '_> {
                     None,
                 ));
             }
-            if key.shares_fragment_backing_with(&value) {
+            if matches!(ownership, PersistentMapPointOwnership::Independent)
+                && key.shares_fragment_backing_with(&value)
+            {
                 return Err(PersistentMapRejection::AliasedIndependentCohorts);
             }
             let retained_flat_key = match lookup.entry.as_ref() {
                 Some(stored) => {
                     if matches!(self.store.order_lineage, PersistentMapOrderLineage::Flat(_)) {
-                        ensure_exclusive(&value)?;
+                        if matches!(ownership, PersistentMapPointOwnership::Independent) {
+                            ensure_exclusive(&value)?;
+                        }
                         Some(stored.key().clone())
                     } else {
-                        if !stored.key().same_storage(&key) {
+                        if matches!(ownership, PersistentMapPointOwnership::Independent)
+                            && !stored.key().same_storage(&key)
+                        {
                             ensure_exclusive(&key)?;
                         }
-                        ensure_exclusive(&value)?;
+                        if matches!(ownership, PersistentMapPointOwnership::Independent) {
+                            ensure_exclusive(&value)?;
+                        }
                         None
                     }
                 }
                 None => {
-                    ensure_exclusive(&key)?;
-                    ensure_exclusive(&value)?;
+                    if matches!(ownership, PersistentMapPointOwnership::Independent) {
+                        ensure_exclusive(&key)?;
+                        ensure_exclusive(&value)?;
+                    }
                     None
                 }
             };
             workspace.hash_root(&FixedMapKeyState, &value)?;
             let lineage = self.prepare_put_lineage(lookup.entry.as_ref(), &key, &mut workspace)?;
+            if let PersistentMapPointOwnership::PersistentTermCohort {
+                identity,
+                fragment_root_count,
+            } = ownership
+            {
+                ensure_persistent_term_cohort_retention(
+                    &key,
+                    &value,
+                    identity,
+                    fragment_root_count,
+                )?;
+            }
             Ok((
                 hash,
                 workspace.work(),

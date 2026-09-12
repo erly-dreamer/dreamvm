@@ -1509,6 +1509,11 @@ is:
   backoff. Once ingress drains, the ordinary holder and status policy decides
   whether to service a taskless or parked owner immediately, retain suspension
   or trap state, or publish an ordinary runnable token.
+- A selected resident `Action` drain that exposes an ordinary `SystemTask`
+  signal nominates `Service` even when the target was already runnable. The
+  service fold accepts and completes that task before the scheduler dequeues
+  another BEAM slot. A pending resident materialization holder therefore
+  cannot publish user work ahead of an older requested GC.
 - Process introspection adds a stricter request-position boundary. Stable
   ingress commits only the prefix through the request and restores the
   untouched suffix at the producer front. The target fold pre-reserves both
@@ -2327,6 +2332,15 @@ payload and label slots, active sequence-trace label, and selected rare process
 holders. Immediate words remain examined metadata but do not enter the moving
 root set.
 
+`ResidentPersistentTermDetach` is the mutable category for the live words in
+one bounded persistent-term cohort detach. `ResidentLexicalSemantic` covers
+the operands and admitted descendants retained by an ordinary Hybrid pair or
+hash operation. Running collection rewrites both categories. The
+postcollection authority then refreshes their publication-relative semantic
+receipts before either bounded operation resumes, preserving its established
+schedule and progress. Hibernate schemas reject both holders rather than
+inventing a stopped continuation for them.
+
 The same complete inventory is retained through the selected destination
 transactions. `ProcessTermScope` consumes it for direct
 `PreparedTermBuildPlan` output, one-backing owned cohorts, Fragment imports,
@@ -2433,6 +2447,24 @@ signal roots. Detached staged inputs and owned cohorts are not process-heap
 roots until the destination transaction installs them. They therefore do not
 create a parallel off-heap mailbox arm or inflate the resident root count
 before publication.
+
+Selected persistent-term calls use one interpreter-owned resident holder and
+one exact request across every nonterminal stage. The scheduler advances the
+operation-derived key or key-value detach through the complete running
+inventory, immediately retries after installing a root-bearing session, and
+recounts on the next slot. Snapshot, `info/0`, and result-import stages retain
+the same request and charge only the bounded work they complete. A collection
+refreshes a suspended detach before its next step.
+
+Point mutations have one ordered publication boundary. The scheduler first
+withdraws the ready source, builds any scalar result, and consumes a move-only
+target that validates the holder generation, call instruction, destination,
+operation, and empty source slots. Table `put`, `put_new`, or `erase` then
+publishes its immutable Store version. The remaining process-result tail is
+infallible: it installs the prepared value or `badarg` state and leaves final
+same-instruction replay to consume the holder once. A table allocation failure
+restores the exact source cohort before retry, and no table mutation precedes
+completed detachment.
 
 A portable module operand that cannot be represented inline stops its exact
 `Move` before any instruction effect. The interpreter reserves a private

@@ -1068,6 +1068,15 @@ impl Scheduler {
                             "staged delivery committed after contained owner retirement panic"
                         );
                     }
+                    if self
+                        .kernel
+                        .with_resident(&pid, |process| {
+                            process.has_pending_system_task_signal()
+                        })
+                        .unwrap_or(false)
+                    {
+                        self.nominate_selected_resident_service(&pid, 0);
+                    }
                 }
                 crate::process_kernel::ResidentStagedDrainOutcome::IntrospectBoundary {
                     retirement_incident,
@@ -1149,6 +1158,7 @@ impl Scheduler {
                 .kernel
                 .with_resident(pid, |process| {
                     process.has_pending_selected_introspect_signal()
+                        || process.has_pending_system_task_signal()
                 })
                 .unwrap_or(false)
         {
@@ -1159,7 +1169,10 @@ impl Scheduler {
             }
             if self
                 .kernel
-                .with_resident(pid, |process| !process.pending_introspect_is_empty())
+                .with_resident(
+                    pid,
+                    dreamvm_process::Process::has_pending_selected_system_tasks,
+                )
                 .unwrap_or(false)
             {
                 return self.service_selected_parked_system_tasks(pid);
@@ -1169,7 +1182,10 @@ impl Scheduler {
         if may_service_selected_tasks
             && self
                 .kernel
-                .with_resident(pid, |process| !process.pending_introspect_is_empty())
+                .with_resident(
+                    pid,
+                    dreamvm_process::Process::has_pending_selected_system_tasks,
+                )
                 .unwrap_or(false)
         {
             return self.service_selected_parked_system_tasks(pid);

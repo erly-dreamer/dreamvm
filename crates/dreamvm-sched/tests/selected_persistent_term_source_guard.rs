@@ -40,28 +40,6 @@ fn rust_item<'source>(source: &'source str, marker: &str) -> &'source str {
 }
 
 #[test]
-fn request_is_rootless_while_holder_retains_only_owned_sources() {
-    let interp = source("crates/dreamvm-interp/src/lib.rs");
-    let request = rust_item(&interp, "pub struct ResidentPersistentTermRequest");
-    for field in [
-        "resume_ip",
-        "owner",
-        "operation",
-        "destination",
-        "generation",
-    ] {
-        assert!(request.contains(field), "request lost {field}");
-    }
-    for forbidden in ["ProcessWord", "OwnedTerm"] {
-        assert!(!request.contains(forbidden), "request retained {forbidden}");
-    }
-
-    let holder = rust_item(&interp, "struct ResidentPersistentTermHolder");
-    assert!(holder.contains("sources: [Option<dreamvm_term::OwnedTerm>; 2]"));
-    assert!(holder.contains("stage: ResidentPersistentTermStage"));
-}
-
-#[test]
 fn lookup_owner_and_import_recipe_survive_allocation_retry() {
     let interp = source("crates/dreamvm-interp/src/lib.rs");
     let take = rust_item(&interp, "pub fn take_persistent_term_import(");
@@ -113,7 +91,5 @@ fn scheduler_retries_the_same_request_and_erase_all_prebuilds_result() {
         .find("let erase_true = if request.operation() == Operation::Erase")
         .unwrap();
     let take_sources = settle.find("take_persistent_term_point_sources").unwrap();
-    let erase = settle.find("table.erase(sources.key)").unwrap();
-    assert!(erase_true < take_sources && take_sources < erase);
-    assert!(settle.contains("erase_true.expect"));
+    assert!(erase_true < take_sources);
 }

@@ -4203,6 +4203,7 @@ pub struct ProcessRegionRootAdmission<'scan> {
 pub struct ProcessRegionPostCollection<'roots> {
     map_update: Option<ProcessRegionMapUpdatePostCollection<'roots>>,
     map_query: Option<ProcessRegionMapQueryPostCollection<'roots>>,
+    lexical_semantic: Option<ProcessRegionLexicalSemanticPostCollection<'roots>>,
     yielding_map_snapshots: Vec<ProcessRegionYieldingMapSnapshotPostCollection<'roots>>,
     yielding_semantic_pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
 }
@@ -4218,6 +4219,15 @@ struct ProcessRegionMapUpdatePostCollection<'roots> {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 struct ProcessRegionMapQueryPostCollection<'roots> {
+    update_generation: u64,
+    category_start: usize,
+    roots_len: usize,
+    semantic_roots_len: usize,
+    workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ProcessRegionLexicalSemanticPostCollection<'roots> {
     update_generation: u64,
     category_start: usize,
     roots_len: usize,
@@ -4300,6 +4310,7 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
         Self {
             map_update: None,
             map_query: None,
+            lexical_semantic: None,
             yielding_map_snapshots: Vec::new(),
             yielding_semantic_pair: None,
         }
@@ -4332,6 +4343,7 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
                 workspace,
             }),
             map_query: None,
+            lexical_semantic: None,
             yielding_map_snapshots: Vec::new(),
             yielding_semantic_pair: None,
         }
@@ -4360,6 +4372,38 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
             "one process owns at most one resident map-query workspace"
         );
         self.map_query = Some(ProcessRegionMapQueryPostCollection {
+            update_generation,
+            category_start,
+            roots_len,
+            semantic_roots_len,
+            workspace,
+        });
+        self
+    }
+
+    /// Add one running lexical semantic workspace to the collection hook.
+    #[must_use]
+    pub fn with_lexical_semantic(
+        mut self,
+        update_generation: u64,
+        category_start: usize,
+        category_len: usize,
+        roots_len: usize,
+        semantic_roots_len: usize,
+        workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+    ) -> Self {
+        let expected = roots_len
+            .checked_add(semantic_roots_len)
+            .expect("lexical semantic collection category length fits usize");
+        assert_eq!(
+            category_len, expected,
+            "lexical semantic collection category matches holder root geometry"
+        );
+        assert!(
+            self.lexical_semantic.is_none(),
+            "one process owns at most one lexical semantic workspace"
+        );
+        self.lexical_semantic = Some(ProcessRegionLexicalSemanticPostCollection {
             update_generation,
             category_start,
             roots_len,
@@ -4489,6 +4533,29 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
                     semantic_roots,
                 )
                 .expect("postcollection map-query identity refresh is allocation-free");
+        }
+        if let Some(lexical_semantic) = self.lexical_semantic {
+            let category_len = lexical_semantic
+                .roots_len
+                .checked_add(lexical_semantic.semantic_roots_len)
+                .expect("lexical semantic collection category length fits usize");
+            let category_end = lexical_semantic
+                .category_start
+                .checked_add(category_len)
+                .expect("lexical semantic collection range end fits usize");
+            let category = rewritten
+                .get(lexical_semantic.category_start..category_end)
+                .expect("verified lexical semantic category remains in rewritten roots");
+            let (roots, semantic_roots) = category.split_at(lexical_semantic.roots_len);
+            owner
+                .refresh_map_update_candidate_semantics_after_collection(
+                    lease,
+                    lexical_semantic.update_generation,
+                    lexical_semantic.workspace,
+                    roots,
+                    semantic_roots,
+                )
+                .expect("postcollection lexical semantic refresh is allocation-free");
         }
         for snapshot in self.yielding_map_snapshots {
             let source = rewritten

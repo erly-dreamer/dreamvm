@@ -5664,6 +5664,7 @@ impl Scheduler {
                     &iteration_result,
                     Err(InterpError::LexicalSemanticWorkspaceRequested { .. })
                         | Err(InterpError::LexicalSemanticService { .. })
+                        | Err(InterpError::LexicalSemanticRootRequested { .. })
                         | Err(InterpError::MapUpdateSettlementRequested { .. })
                         | Err(InterpError::SelectedTraceSemanticService { .. })
                 ) && !task.has_active_lexical_semantic_workspace()
@@ -5678,6 +5679,7 @@ impl Scheduler {
                             | Err(InterpError::ResidentReceiveFailed(_))
                             | Err(InterpError::LexicalSemanticWorkspaceRequested { .. })
                             | Err(InterpError::LexicalSemanticService { .. })
+                            | Err(InterpError::LexicalSemanticRootRequested { .. })
                             | Err(InterpError::MapUpdateSettlementRequested { .. })
                             | Err(InterpError::SelectedTraceSemanticService { .. })
                     )
@@ -5714,6 +5716,91 @@ impl Scheduler {
                                 let _ = rejection;
                                 continue;
                             }
+                        };
+                        active_kernel.process_mut().status = ProcessStatus::Waiting;
+                        selected_lexical_semantic_retry
+                            .replace(Some((erl_pid.clone(), attempt)));
+                        finish_slot!(RunResult::Waiting(erl_pid));
+                    }
+                    Err(InterpError::LexicalSemanticRootRequested {
+                        resume_ip: _,
+                        mut admission,
+                    }) => {
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                        let root_plan = RootCountPlan::running(
+                            active_kernel.process(),
+                            &task.interp,
+                            x_extent,
+                            y_extent,
+                        );
+                        let fulfilled = active_kernel.with_running_root_inventory(
+                            task,
+                            x_extent,
+                            y_extent,
+                            root_plan,
+                            |term_lease, inventory| {
+                                inventory.fulfill_lexical_semantic_root(
+                                    &mut heap_scope,
+                                    term_lease,
+                                    &mut admission,
+                                )
+                            },
+                        );
+                        let allocation_retry = match fulfilled {
+                            Ok(Ok(())) => match task
+                                .interp
+                                .finish_resident_lexical_semantic_root(admission)
+                            {
+                                Ok(()) => false,
+                                Err(_) => {
+                                    task.interp.finish_resident_lexical_semantic();
+                                    task.finish_lexical_semantic_instruction();
+                                    let _ = active_kernel.complete_lexical_semantic_service();
+                                    active_kernel.install_running_resident_transaction_failure(
+                                        task,
+                                        &mut heap_scope,
+                                    );
+                                    continue;
+                                }
+                            },
+                            Ok(Err(
+                                dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
+                                    dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
+                                ),
+                            )) => {
+                                let _ = task
+                                    .interp
+                                    .cancel_resident_lexical_semantic_root(admission);
+                                true
+                            }
+                            Ok(Err(_)) | Err(_) => {
+                                let _ = task
+                                    .interp
+                                    .cancel_resident_lexical_semantic_root(admission);
+                                task.interp.finish_resident_lexical_semantic();
+                                task.finish_lexical_semantic_instruction();
+                                let _ = active_kernel.complete_lexical_semantic_service();
+                                active_kernel.install_running_resident_transaction_failure(
+                                    task,
+                                    &mut heap_scope,
+                                );
+                                continue;
+                            }
+                        };
+                        let attempt = if allocation_retry {
+                            active_kernel
+                                .lexical_semantic_service_attempt()
+                                .unwrap_or(0)
+                                .saturating_add(1)
+                                .max(1)
+                        } else {
+                            0
                         };
                         active_kernel.process_mut().status = ProcessStatus::Waiting;
                         selected_lexical_semantic_retry
@@ -5758,6 +5845,7 @@ impl Scheduler {
                             operand_materialization_elapsed += elapsed;
                         }
                         let _ = task.interp.abort_active_map_update_semantic_failure();
+                        task.interp.finish_resident_lexical_semantic();
                         task.finish_lexical_semantic_instruction();
                         let _ = active_kernel.complete_lexical_semantic_service();
                         active_kernel.install_running_resident_transaction_failure(

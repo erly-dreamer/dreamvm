@@ -6609,14 +6609,7 @@ mod tests {
         );
 
         // An idle drive consumes the indexed intent. The joined activation
-        // installs the Task before publishing Runnable and its queue token.
-        assert!(matches!(sched.run_one(), RunResult::Drained));
-        assert_eq!(
-            sched.test_with_resident(&child, |process| process.status.clone()),
-            Some(ProcessStatus::Runnable)
-        );
-        assert!(reply.take().is_none());
-
+        // installs the Task and makes this same scheduler turn dispatchable.
         let result = sched.run_one();
         assert!(
             matches!(result, RunResult::Exited(ref pid, ExitReason::Normal, _) if pid == &child),

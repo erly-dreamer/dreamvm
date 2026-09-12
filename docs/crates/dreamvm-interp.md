@@ -68,6 +68,26 @@ It performs no allocation or lexical term read while mutating the frame.
 Selected `swap` likewise exchanges exact resident X/Y words inside the process
 holder after validating both coordinates and admitting any X-bank growth.
 
+Selected persistent-term calls retain one generation-stamped resident holder
+at the original call instruction. Its operation fixes the source roles:
+`get/1`, `get/2`, and `erase/1` retain only the key, while `put/2` and
+`put_new/2` retain key then value in one cohort detach session. Snapshot,
+measurement, imported result, and `badarg` states remain in that holder until
+one same-instruction terminal consumes it. Every nonterminal stage returns the
+same request to the scheduler; allocation retry and collection therefore
+preserve the arguments, completed detachment, and other completed pre-table
+stages. A selected table allocation failure restores the exact cohort and
+retries `Action::Point`; work inside that failed table attempt may repeat.
+
+Ordinary selected lexical pair and hash operations use a separate rooted
+semantic holder when an operand graph reaches a resident Hybrid map. It owns
+the exact operand words and each descendant admitted by the shared Hybrid
+schedule. The lower workspace retains only role coordinates and semantic
+progress. Collection rewrites the holder roots through `RootInventory`, then
+refreshes the workspace's publication-relative identities while preserving
+its schedule and cursor. Success, guard branching, exception, cancellation,
+and fatal containment each retire the holder once.
+
 `Process` is the ordinary `LatencyPolicy` specialization. The scheduler keeps
 process ownership outside this crate and lends the interpreter the tables and
 services required for the current slot.
@@ -773,6 +793,12 @@ complete scan.
 BIFs. Their call transition costs one reduction through the normal CallExt
 baseline; the target BIF, when there is one, adds its own registered cost.
 
+The selected persistent-term intercept restores the pre-instruction reduction
+budget when it first requests scheduler settlement. Bounded detach, snapshot,
+and measurement work carries its own explicit charge. Every nonterminal stage
+retains the request and retries at the same instruction; only a ready value or
+`badarg` replay consumes the holder and applies the ordinary call cost.
+
 `DispatchStep` is the internal control channel between opcode handlers and the
 loop. Its terminal variants become typed `InterpError` handoffs at the public
 boundary. Do not smuggle scheduler state through sentinel terms or string
@@ -848,6 +874,8 @@ exceptions settle through the same resident transaction authority.
 It also admits any unpublished or ready resident operand and module-info
 result, plus the stable source and ordered case cohort for a retried
 `select_val`. Hibernate asserts that all one-shot holders are absent.
+Persistent-term settlement and rooted lexical semantic work must likewise
+reach a terminal or abort before either hibernate root scope can be minted.
 Fresh native-record construction adds its supplied resident fields and final
 result to the same running inventory. Defaults remain qualified through the
 exact defining `ActivatedExecutionModule`, including a foreign active

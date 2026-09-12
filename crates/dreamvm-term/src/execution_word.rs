@@ -144,12 +144,13 @@ pub use persistent_map::{
     PortableImmediateRejection,
 };
 pub use persistent_term_store::{
-    ResidentPersistentTermErase, ResidentPersistentTermEraseFailure,
-    ResidentPersistentTermInfoCursor, ResidentPersistentTermInfoProgress,
-    ResidentPersistentTermLookupFailure, ResidentPersistentTermMutation,
-    ResidentPersistentTermMutationFailure, ResidentPersistentTermPutNewOutcome,
-    ResidentPersistentTermRejection, ResidentPersistentTermSnapshot,
-    ResidentPersistentTermSnapshotStep, ResidentPersistentTermStoreVersion,
+    ResidentPersistentTermCohortMutationFailure, ResidentPersistentTermErase,
+    ResidentPersistentTermEraseFailure, ResidentPersistentTermInfoCursor,
+    ResidentPersistentTermInfoProgress, ResidentPersistentTermLookupFailure,
+    ResidentPersistentTermMutation, ResidentPersistentTermMutationFailure,
+    ResidentPersistentTermPutNewOutcome, ResidentPersistentTermRejection,
+    ResidentPersistentTermSnapshot, ResidentPersistentTermSnapshotStep,
+    ResidentPersistentTermStoreVersion,
 };
 pub use region_set::{
     BuiltTerm, CanonicalMapBuildBudget, ModuleLiteralTermBuildPreparationRejection,
