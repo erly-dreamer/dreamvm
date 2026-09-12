@@ -4,15 +4,17 @@
 //!
 //! ## What this asserts
 //!
-//! `dreamvm erl -noshell -eval 'io:format("OK~n"),halt(0).'` prints `OK` when:
+//! `dreamvm erl -noshell -eval ...` observes the embedded `erlang` wrapper as
+//! preloaded and executes it when:
 //!   - `DREAM_OTP_ROOT` is UNSET, and
 //!   - no working `erl` is on PATH (so the legacy mise/system discovery has
 //!     nothing to find), and
 //!   - no `--otp-root` is passed.
 //!
 //! With those three conditions the only OTP source is the embedded blob; a
-//! clean `OK` means kernel/stdlib/etc. loaded from memory and the interpreted
-//! boot sequence ran end to end. If the binary had silently fallen back to a
+//! clean preloaded-wrapper transcript means kernel/stdlib/etc. loaded from
+//! memory and the interpreted boot sequence ran end to end. If the binary had
+//! silently fallen back to a
 //! disk install, hiding `erl` from PATH would not change the outcome -- the
 //! point is that here there is nothing on disk to fall back to.
 //!
@@ -36,7 +38,11 @@ fn run_embedded_boot(bin: &std::path::Path) -> (String, std::process::ExitStatus
         .arg("erl")
         .arg("-noshell")
         .arg("-eval")
-        .arg("io:format(\"OK~n\"),halt(0).")
+        .arg(
+            "io:format(\"PRELOADED|~p~n\", \
+             [{code:which(erlang),code:ensure_loaded(erlang),\
+               erlang:garbage_collect(self())}]),halt(0).",
+        )
         // A clean env: keep only HOME/TERM, force a PATH with no `erl`, and make
         // sure DREAM_OTP_ROOT / DREAM_EMBED_OTP_ROOT cannot leak in.
         .env_clear()
@@ -86,9 +92,10 @@ fn embedded_otp_boots_with_no_disk_otp() {
         "embedded boot exited non-zero ({status:?}); output:\n{combined}"
     );
     assert!(
-        combined.contains("OK"),
-        "embedded `dreamvm erl -noshell -eval` must print OK using the embedded \
-         OTP set (no disk OTP reachable); output:\n{combined}"
+        combined.contains("PRELOADED|{preloaded,{module,erlang},true}"),
+        "embedded `dreamvm erl -noshell -eval` must report and execute the \
+         preloaded erlang wrapper using the embedded OTP set (no disk OTP \
+         reachable); output:\n{combined}"
     );
 }
 

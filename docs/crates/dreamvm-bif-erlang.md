@@ -132,6 +132,15 @@ retains the scheduler's existing transaction-failure contract. The committed
 real-BEAM oracle covers empty, ordered mixed and nested values, and both invalid
 input families against OTP 29.0.5.
 
+Selected `erts_internal:garbage_collect/1` accepts only the OTP `major` and
+`minor` atoms and installs the canonical `true` result. A successful return
+selects one rootless self-GC effect carrying only that mode. Invalid user input
+raises `badarg`; call-local storage exhaustion raises `system_limit`; malformed
+resident or backend state raises the isolated `rust_panic` terminal. The
+scheduler commits the result before the collection becomes visible and ends
+the slot immediately, preserving the caller's frame through the synchronous
+collection required by OTP's preloaded `erlang:garbage_collect/{0,2}` wrappers.
+
 Selected `erts_internal:request_system_task/{3,4}` parses its request through
 lexical `BifArgs`, installs `ok`, and records only a purpose-bound post-call
 effect. The scheduler then projects and detaches the request ID under the

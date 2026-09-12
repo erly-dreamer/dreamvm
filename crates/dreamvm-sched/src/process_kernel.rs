@@ -1708,6 +1708,9 @@ pub(crate) enum RunningSelectedProcessBifSettlement {
     Yield {
         resume_ip: usize,
     },
+    SelfGcYield {
+        resume_ip: usize,
+    },
 }
 
 /// Scheduler disposition of one selected lexical port call.
@@ -22666,6 +22669,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             pair => pair,
         };
 
+        // Self-GC has no carrier to prepare or publish. Retain only its scalar
+        // mode until the synchronous return terminal has committed below.
+        let (effect, self_gc) = match effect {
+            Some(dreamvm_process::SelectedProcessBifEffect::SelfGc { mode }) => (None, Some(mode)),
+            effect => (effect, None),
+        };
+        if self_gc.is_some()
+            && !matches!(
+                &invocation,
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnArgument(_)
+                        | ResidentStatelessBifStagedTerminal::ReturnAtom(_)
+                        | ResidentStatelessBifStagedTerminal::ReturnTerm(_)
+                        | ResidentStatelessBifStagedTerminal::ReturnBuild { .. },
+                    ..
+                }
+            )
+        {
+            return Err(ResidentStatelessBifFailure::Dispatch);
+        }
+
         let prepared_publication = match effect {
             Some(effect) => {
                 let effect = self
@@ -22883,6 +22907,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     PreparedDirectTerminal::Exception(exception) => task
                         .interp
                         .finish_direct_process_bif_exception(call, exception)?,
+                }
+                if let Some(mode) = self_gc {
+                    let resume_ip = task.interp.ip;
+                    self.process_mut().request_gc(mode);
+                    return Ok(RunningSelectedProcessBifSettlement::SelfGcYield { resume_ip });
                 }
                 match self.commit_running_selected_process_bif_effect(prepared_publication) {
                     RunningSelectedProcessBifEffectCommit::Committed => {
@@ -25039,6 +25068,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::ResidentStatelessBifFailure;
 
         match effect {
+            dreamvm_process::SelectedProcessBifEffect::SelfGc { .. } => {
+                // The direct settlement path extracts this rootless effect
+                // before any publication preparation.
+                Err(ResidentStatelessBifFailure::Dispatch)
+            }
             dreamvm_process::SelectedProcessBifEffect::PgHost {
                 group_argument,
                 producer,

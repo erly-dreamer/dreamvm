@@ -337,13 +337,18 @@ impl SelectedDistSpawnTicket {
 
 /// One purpose-bound post-call effect selected by a lexical process BIF.
 ///
-/// After panic and terminal validation, the scheduler prepares every
+/// After panic and terminal validation, the scheduler prepares every required
 /// destination carrier before publication. A root-bearing effect also records
 /// the lexical argument whose role must be detached under the exact running
-/// inventory.
+/// inventory. Rootless scalar effects require no carrier preparation.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub enum SelectedProcessBifEffect {
+    /// Collect the exact caller before its next BEAM instruction executes.
+    SelfGc {
+        /// Requested generational mode. A major request forces a full sweep.
+        mode: crate::GcRequest,
+    },
     /// Detach one arbitrary `pg` group argument and admit the host request only
     /// after the caller's trap is durably installed.
     PgHost {
@@ -608,6 +613,20 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(())
     }
 
+    /// Stage one synchronous self-collection after the return terminal commits.
+    ///
+    /// The scheduler consumes this rootless effect by arming the caller's
+    /// process-owned GC request and ending the current slot. That slot's
+    /// boundary therefore collects before the following BEAM instruction.
+    #[doc(hidden)]
+    pub fn select_self_gc(&mut self, mode: crate::GcRequest) -> Result<(), ()> {
+        if self.effect.is_some() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::SelfGc { mode });
+        Ok(())
+    }
+
     /// Arm one distributed-spawn ticket before the yielding option traversal.
     #[doc(hidden)]
     pub fn select_dist_spawn_request(
@@ -670,7 +689,10 @@ impl<'resident> ProcessBifContext<'resident> {
         match (&self.effect, outcome) {
             (None, _) => true,
             (
-                Some(SelectedProcessBifEffect::SystemTask { .. }),
+                Some(
+                    SelectedProcessBifEffect::SelfGc { .. }
+                    | SelectedProcessBifEffect::SystemTask { .. },
+                ),
                 SelectedNativeOutcome::Return(_),
             ) => true,
             (

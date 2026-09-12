@@ -270,6 +270,9 @@ order it:
   and configures its logging backend;
 - collects `.app`, `sys.config`, and `-Application Key Value` command-line
   environment values, then assembles and installs the code path;
+- resolves the selected installed or embedded OTP runtime independently from
+  ordinary code-path population and publishes its complete ERTS preloaded
+  wrapper cohort as executable current before any BEAM admission;
 - ensures the VM-local `erl_prim_loader` persistent config through the shared
   scheduler authority at that post-code-path point, before init or boot
   preparation;

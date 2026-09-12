@@ -266,6 +266,16 @@ owners from the committed snapshot. A second scheduler built from the same
 seed receives fresh activated identities rather than reusing the first
 scheduler's owners.
 
+ERTS preloaded wrappers use that same joined publication before the CLI admits
+any BEAM process. The CLI supplies the sorted decoded cohort from the selected
+installed or embedded OTP runtime. The scheduler lowers the entire cohort with
+its own frozen BIF table before recording any preloaded name, then registers
+every name as preloaded and sticky and publishes one batch. The CodeServer
+current owner and ModuleRegistry dispatch owner are pointer-identical for every
+member, while the absent source path deliberately reports the atom
+`preloaded`. Ordinary kernel and stdlib modules outside the ERTS cohort remain
+lazy and become resident only through normal code loading.
+
 The two nonresident boundaries, the file-device bridge and the NIF resource
 callback environment, name an owner rather than a table. Each genuinely needs
 both halves (spawn defaults, VM identity, the atom table, registered names and
@@ -974,6 +984,14 @@ BEAM catch. Tail completions retain only a scalar return continuation that the
 next immediate dispatcher prologue consumes through canonical return, including
 trace sentinels and call-time and call-memory accounting. No callback receives
 the run lease, process heap, or a legacy term slice.
+
+The selected synchronous self-GC effect is a rootless exception to external
+effect preparation. Settlement first installs the `true` return and advances
+the non-tail continuation or arms the canonical tail-return marker. It then
+records the exact `major` or `minor` request on the running Process and returns
+the existing yielded disposition. That ends the physical slot, so its boundary
+collector consumes the request before the next opcode or deferred tail return;
+any terminal-install failure occurs before the request is visible.
 
 Selected yielding BIFs resume before ordinary dispatcher replay while the same
 process remains withdrawn under its active resident lease. The scheduler binds

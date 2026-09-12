@@ -260,14 +260,14 @@ result shapes. Scheduler-sensitive file reads use
 `async_loader::load_beam_file`.
 
 ERTS preloaded modules are current before OTP starts the code server. DREAM
-registers their loaded-state and decoded export metadata during runtime setup,
-so `code:is_loaded/1`, `code:all_loaded/0`, and `function_exported/3` see them
-immediately. Registration also marks them sticky, matching OTP's code-server
-startup table. Executable Erlang wrapper bodies remain lazily lowered on first
-dispatch; native BIFs do not need those bodies. That first internal wrapper
-activation is not a code replacement and may populate the empty current slot
-without clearing stickiness when the scheduler code service performs it. Once
-the current slot is populated, replacing
+reads the installed or embedded ERTS ebin during runtime setup and gives the
+complete decoded cohort to the scheduler. The scheduler lowers every member
+with its frozen BIF table before classifying any name, registers every name as
+preloaded and sticky, then publishes the complete executable cohort through
+one joined callable-current and dispatch transaction. BEAM execution therefore
+cannot observe a reporting-only preloaded name or enter a configured error
+handler merely because an Erlang wrapper has not run before. Native BIF and
+intercept precedence is unchanged. Replacing
 preloaded code through the ordinary loading surface requires explicitly
 unsticking the module. An installed wrapper without a more specific loaded
 filename retains the module's `preloaded` identity for `code:is_loaded/1` and

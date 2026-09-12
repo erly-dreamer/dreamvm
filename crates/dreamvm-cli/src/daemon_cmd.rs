@@ -5880,14 +5880,13 @@ fn configure_code_path(
     // this, `-noshell -eval 'io:format(...)'` resolved no `io` module and
     // printed nothing.) A bare `dreamvm daemon` with no erl_flags keeps the
     // old config-only behaviour.
-    // When OTP lib dirs need to be on the code path (shell / boot / erl_flags),
-    // discover them once and hold the list so we can also initialise stickiness
-    // and register preloaded modules below.
-    // The embedded OTP set to register on the code path (when the resolved
-    // source is the in-memory blob). Set so virtual `<EMBEDDED_OTP_ROOT>/lib/...`
-    // code-path entries resolve their bytes from the blob.
+    // Resolve the runtime's OTP source independently from whether its ordinary
+    // library dirs need appending to this invocation's code path. ERTS
+    // preloaded modules are current before any BEAM admission even for a
+    // headless daemon, and a caller-provided kernel ebin must not suppress that
+    // boot publication.
     let mut embedded_otp: Option<dreamvm_code_server::EmbeddedArchive> = None;
-    let mut discovered_otp_lib_ebins: Option<Vec<PathBuf>> = None;
+    let mut otp_lib_ebins: Option<Vec<PathBuf>> = None;
     // An assembled application needs the selected OTP archive even when the
     // daemon has no shell, explicit boot script, or forwarded Erlang flags.
     // Its application metadata can name kernel/stdlib dependencies, and the
@@ -5897,13 +5896,30 @@ fn configure_code_path(
         || args.boot.is_some()
         || !args.erl_flags.is_empty()
         || (bundle.has_otp() && !bundle.applications().is_empty());
-    if needs_otp_libs && !entries.iter().any(|p| is_app_ebin(p, "kernel")) {
-        // Reached via the `needs_otp_libs` gate (shell, an explicit -boot,
-        // forwarded erl_flags, or assembled applications). Resolve the OTP
-        // source per the `--otp-root` / env /
-        // embedded precedence; a hard error here (no embedded OTP and no root)
-        // is correct -- such a run cannot find kernel/stdlib and would wedge.
-        let ebins = match resolve_otp_source(args, bundle)? {
+    let configured_otp_source =
+        args.otp_root.is_some() || std::env::var_os("DREAM_OTP_ROOT").is_some() || bundle.has_otp();
+    let otp_source = if configured_otp_source {
+        Some(resolve_otp_source(args, bundle)?)
+    } else if let Some(root) = entries
+        .iter()
+        .find(|path| is_app_ebin(path, "kernel"))
+        .and_then(|path| path.parent())
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+    {
+        Some(OtpSource::OnDisk(root))
+    } else if needs_otp_libs {
+        // A shell, boot script, forwarded Erlang flags, or assembled
+        // application needs a runtime source when this executable carries no
+        // OTP archive and no existing kernel ebin identifies one. Reuse the
+        // resolver's actionable missing-source diagnostic.
+        Some(resolve_otp_source(args, bundle)?)
+    } else {
+        None
+    };
+    if let Some(otp_source) = otp_source {
+        let ebins = match otp_source {
             OtpSource::OnDisk(root) => {
                 let ebins = otp_lib_ebins_on_disk(&root).ok_or_else(|| {
                     DaemonError::usage(format!(
@@ -5927,12 +5943,18 @@ fn configure_code_path(
                 ebins
             }
         };
-        for ebin in &ebins {
+        otp_lib_ebins = Some(ebins);
+    }
+
+    if needs_otp_libs && !entries.iter().any(|p| is_app_ebin(p, "kernel")) {
+        let ebins = otp_lib_ebins
+            .as_ref()
+            .ok_or_else(|| DaemonError::usage("the selected OTP source has no lib/*/ebin dirs"))?;
+        for ebin in ebins {
             if !entries.contains(ebin) {
                 entries.push(ebin.clone());
             }
         }
-        discovered_otp_lib_ebins = Some(ebins);
     }
 
     // An Elixir runtime profile makes the language's applications available to
@@ -5971,6 +5993,17 @@ fn configure_code_path(
         }
     }
 
+    let initial_otp_code_path_ebins = otp_lib_ebins
+        .as_ref()
+        .map(|ebins| {
+            ebins
+                .iter()
+                .filter(|ebin| entries.contains(ebin))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
     if !entries.is_empty() {
         scheduler.code_path_mut().set_path(entries);
         daemon_note!(
@@ -5985,23 +6018,27 @@ fn configure_code_path(
 
     // Sticky-dir and preloaded-module initialisation for OTP lib dirs.
     //
-    // OTP's `code_server` sticks all OTP lib dirs at startup
-    // (`code_server.erl::init/3` calls `stick_dir` for every entry in the
-    // initial code path). Without this, `code:is_sticky(lists)` returns
-    // `false` in DREAM even after `lists` is loaded from the sticky stdlib
-    // dir -- a BEAM-compat divergence (OTP: `code:is_sticky(lists)` => `true`).
+    // Retain DREAM's existing startup policy that flags ordinary modules in
+    // the selected initial OTP source dirs. This keeps `code:is_sticky(lists)`
+    // true after `lists` loads from that source. OTP 29 applies a narrower
+    // interactive policy in `code.erl::maybe_stick_dirs/1`; changing DREAM's
+    // established ordinary-module policy is outside this preload cut.
     //
     // The erts ebin (`erts-*/ebin`) is the source for ERTS preloaded modules
-    // (`erlang`, `init`, `prim_file`, `prim_inet`, ...). OTP reports them via
-    // `code:is_loaded/1` as `{file, preloaded}` and makes their export tables
-    // visible before the code server starts. DREAM serves BIFs natively and
-    // lowers Erlang wrapper bodies lazily, but it still registers the decoded
-    // export metadata here so `function_exported/3` sees the same current code.
+    // (`erlang`, `init`, `prim_file`, `prim_inet`, ...). OTP makes their
+    // executable wrapper bodies current before the code server starts. DREAM
+    // lowers and publishes the same complete cohort here, before any BEAM
+    // admission, while native BIF and intercept precedence remains unchanged.
     //
-    // OTP source: `lib/kernel/src/code_server.erl::init/3` (stick loop) +
-    // `erts/preloaded/src/` (the 22 preloaded modules as of OTP 29).
-    if let Some(otp_lib_ebins) = discovered_otp_lib_ebins {
-        init_otp_sticky_and_preloaded(scheduler, &otp_lib_ebins, embedded_otp.as_ref())?;
+    // OTP source: `lib/kernel/src/code_server.erl::init/3` (preloaded sticky
+    // classification) + `erts/preloaded/src/` (the installed cohort).
+    if let Some(otp_lib_ebins) = otp_lib_ebins {
+        init_otp_sticky_and_preloaded(
+            scheduler,
+            &otp_lib_ebins,
+            &initial_otp_code_path_ebins,
+            embedded_otp.as_ref(),
+        )?;
     }
 
     Ok(())
@@ -6021,21 +6058,29 @@ fn append_embedded_elixir_paths(
     }
 }
 
-/// Mark all modules in `otp_lib_ebins` as sticky in the code-server, and
-/// register modules in the `erts-*` ebin as ERTS preloaded.
+/// Mark initial-path OTP modules sticky and activate the `erts-*` ERTS
+/// preloaded cohort before BEAM admission.
 ///
-/// Called from `configure_code_path` when OTP lib dirs are discovered and
-/// added to the code path. Mirrors `code_server.erl::init/3`'s stick loop
-/// and the preloaded-module registration that OTP's `primLoad` performs at
-/// boot.
+/// Called from `configure_code_path` whenever the runtime selects an OTP
+/// source. `otp_lib_ebins` identifies that source independently of code-path
+/// population, so the ERTS cohort is also activated for headless invocations.
+/// `initial_otp_code_path_ebins` is the subset actually installed on this
+/// invocation's initial path; only its ordinary modules retain DREAM's
+/// existing startup sticky policy. OTP's `primLoad` establishes the executable
+/// preloaded cohort at boot and `code_server.erl::init/3` records those names
+/// sticky.
 ///
-/// OTP source: `lib/kernel/src/code_server.erl::init/3` (sticky loop) +
-/// `erts/preloaded/src/` (preloaded module sources, OTP 29).
+/// OTP source: `lib/kernel/src/code_server.erl::init/3` (preloaded sticky
+/// classification) + `erts/preloaded/src/` (preloaded module sources, OTP 29).
 fn init_otp_sticky_and_preloaded(
     scheduler: &mut dreamvm_sched::Scheduler,
     otp_lib_ebins: &[PathBuf],
+    initial_otp_code_path_ebins: &[PathBuf],
     embedded: Option<&dreamvm_code_server::EmbeddedArchive>,
 ) -> Result<(), DaemonError> {
+    let mut preloaded = Vec::new();
+    let mut ordinary_sticky = Vec::new();
+    let mut saw_erts_ebin = false;
     for ebin_dir in otp_lib_ebins {
         // Identify the erts ebin by its parent directory name (`erts-<vsn>`).
         let is_erts = ebin_dir
@@ -6044,40 +6089,67 @@ fn init_otp_sticky_and_preloaded(
             .and_then(|n| n.to_str())
             .map(|n| n.starts_with("erts-"))
             .unwrap_or(false);
+        saw_erts_ebin |= is_erts;
+        if !is_erts && !initial_otp_code_path_ebins.contains(ebin_dir) {
+            continue;
+        }
 
         // Enumerate module stems from the embedded blob for a virtual embedded
         // dir, else from the on-disk directory.
-        let stems: Vec<String> = match embedded {
+        let mut stems: Vec<String> = match embedded {
             Some(e) if e.owns(ebin_dir) => e.module_stems_in_dir(ebin_dir),
             _ => match std::fs::read_dir(ebin_dir) {
-                Ok(dir_entries) => dir_entries
-                    .filter_map(|e| e.ok())
-                    .filter_map(|entry| {
+                Ok(dir_entries) => {
+                    let mut stems = Vec::new();
+                    for entry in dir_entries {
+                        let entry = match entry {
+                            Ok(entry) => entry,
+                            Err(error) if is_erts => {
+                                return Err(DaemonError::load(format!(
+                                    "failed to enumerate ERTS preloaded directory {}: {error}",
+                                    ebin_dir.display()
+                                )));
+                            }
+                            Err(_) => continue,
+                        };
                         let path = entry.path();
                         if path.extension().and_then(|s| s.to_str()) != Some("beam") {
-                            return None;
+                            continue;
                         }
-                        path.file_stem()
-                            .and_then(|s| s.to_str())
-                            .map(|s| s.to_string())
-                    })
-                    .collect(),
+                        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                            if is_erts {
+                                return Err(DaemonError::load(format!(
+                                    "ERTS preloaded path {} has no UTF-8 module stem",
+                                    path.display()
+                                )));
+                            }
+                            continue;
+                        };
+                        stems.push(stem.to_owned());
+                    }
+                    stems
+                }
+                Err(error) if is_erts => {
+                    return Err(DaemonError::load(format!(
+                        "failed to read ERTS preloaded directory {}: {error}",
+                        ebin_dir.display()
+                    )));
+                }
                 Err(_) => continue,
             },
         };
+        stems.sort_unstable();
 
         for stem in stems {
-            let Ok(atom) = erly_symbols::Atom::from_utf8(stem.as_bytes()) else {
-                continue;
+            let atom = match erly_symbols::Atom::from_utf8(stem.as_bytes()) {
+                Ok(atom) => atom,
+                Err(_) if is_erts => {
+                    return Err(DaemonError::load(format!(
+                        "ERTS preloaded file {stem}.beam has an invalid module atom"
+                    )));
+                }
+                Err(_) => continue,
             };
-            // Every module in an OTP lib dir is sticky (OTP sticks all lib
-            // dirs at code_server init).
-            if let Err(retry) = scheduler.code_server().stick_module(atom.clone()) {
-                return Err(DaemonError::preloaded_activation(atom, retry));
-            }
-            // ERTS preloaded modules also publish their decoded export table.
-            // This changes metadata visibility only; executable wrappers still
-            // lower on first dispatch.
             if is_erts {
                 let bytes = match embedded {
                     Some(archive) if archive.owns(ebin_dir) => {
@@ -6108,12 +6180,54 @@ fn init_otp_sticky_and_preloaded(
                         module.name.as_str()
                     )));
                 }
-                scheduler
-                    .register_preloaded_module_metadata(&module)
-                    .map_err(|retry| {
-                        DaemonError::preloaded_activation(module.name.clone(), retry)
-                    })?;
+                if module.loaded_info().on_load.is_some() {
+                    return Err(DaemonError::load(format!(
+                        "ERTS preloaded module {stem} unexpectedly declares on_load"
+                    )));
+                }
+                preloaded.push(module);
+            } else if initial_otp_code_path_ebins.contains(ebin_dir) {
+                // Every ordinary module in an OTP lib dir is sticky. ERTS
+                // modules receive the same flag from preloaded registration
+                // after the complete source cohort has lowered successfully.
+                ordinary_sticky.push(atom);
             }
+        }
+    }
+
+    if !saw_erts_ebin {
+        return Err(DaemonError::load(
+            "OTP library path has no erts-*/ebin preloaded-module source",
+        ));
+    }
+    if preloaded.is_empty() {
+        return Err(DaemonError::load(
+            "OTP erts ebin contains no preloaded .beam modules",
+        ));
+    }
+    preloaded.sort_by(|left, right| left.name.as_str().cmp(right.name.as_str()));
+    if let Some(duplicate) = preloaded
+        .windows(2)
+        .find(|pair| pair[0].name == pair[1].name)
+        .map(|pair| pair[0].name.clone())
+    {
+        return Err(DaemonError::load(format!(
+            "ERTS preloaded cohort repeats module {duplicate}"
+        )));
+    }
+    scheduler
+        .activate_preloaded_module_batch(preloaded)
+        .map_err(|error| match error {
+            dreamvm_sched::PreloadedModuleBatchActivationError::Registration { module, retry } => {
+                DaemonError::preloaded_activation(module, retry)
+            }
+            error => {
+                DaemonError::load(format!("failed to activate ERTS preloaded cohort: {error}"))
+            }
+        })?;
+    for module in ordinary_sticky {
+        if let Err(retry) = scheduler.code_server().stick_module(module.clone()) {
+            return Err(DaemonError::preloaded_activation(module, retry));
         }
     }
     Ok(())
@@ -16392,6 +16506,202 @@ mod tests {
             dreamvm_atom_table::AtomTable::default(),
             crate::build_bif_table(),
         )
+    }
+
+    #[test]
+    fn disk_erts_preloaded_cohort_is_exact_current_dispatch_before_admission() {
+        let Some(root) = discover_otp_root_auto() else {
+            eprintln!("skip: pinned OTP installation is unavailable");
+            return;
+        };
+        let ebins = otp_lib_ebins_on_disk(&root).expect("pinned OTP has library ebins");
+        let erts_ebin = ebins
+            .iter()
+            .find(|path| {
+                path.parent()
+                    .and_then(Path::file_name)
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|name| name.starts_with("erts-"))
+            })
+            .expect("pinned OTP has one ERTS preloaded ebin");
+        let mut names = std::fs::read_dir(erts_ebin)
+            .expect("read pinned ERTS ebin")
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let path = entry.path();
+                (path.extension().and_then(std::ffi::OsStr::to_str) == Some("beam"))
+                    .then(|| {
+                        erly_symbols::Atom::from_utf8(path.file_stem()?.to_str()?.as_bytes()).ok()
+                    })
+                    .flatten()
+            })
+            .collect::<Vec<_>>();
+        names.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        assert!(!names.is_empty(), "pinned ERTS preload cohort is nonempty");
+
+        let mut scheduler = test_scheduler();
+        init_otp_sticky_and_preloaded(&mut scheduler, &ebins, &ebins, None)
+            .expect("the pinned ERTS preload cohort activates before admission");
+
+        for name in &names {
+            let index = scheduler
+                .atom_table()
+                .existing(name.as_str())
+                .expect("preloaded activation admits the module atom");
+            let server = scheduler.code_server();
+            assert!(server.is_preloaded(name), "{name} is reporting-preloaded");
+            assert!(server.is_flagged_sticky(name), "{name} is flagged sticky");
+            assert!(server.is_sticky(name), "{name} is loaded and sticky");
+            assert!(server.is_curr_loaded(name), "{name} is physically current");
+            assert!(matches!(
+                server.source_path(name),
+                Some(dreamvm_code_server::LoadedFilename::Atom(source)) if source == "preloaded"
+            ));
+            let callable = server
+                .acquire_current_for_dispatch(name)
+                .expect("every preloaded wrapper is callable current");
+            drop(server);
+            let dispatch = scheduler
+                .acquire_current_dispatch_module(&index)
+                .expect("every preloaded wrapper is scheduler dispatch current");
+            assert!(std::sync::Arc::ptr_eq(&callable, &dispatch));
+        }
+
+        let lists = erly_symbols::Atom::from_utf8(b"lists").expect("static atom");
+        let lists_index = scheduler
+            .atom_table()
+            .existing("lists")
+            .expect("sticky-dir enumeration admits the lists atom");
+        let server = scheduler.code_server();
+        assert!(server.is_flagged_sticky(&lists));
+        assert!(!server.is_preloaded(&lists));
+        assert!(!server.is_curr_loaded(&lists));
+        drop(server);
+        assert!(
+            scheduler
+                .acquire_current_dispatch_module(&lists_index)
+                .is_none()
+        );
+    }
+
+    #[cfg(feature = "embedded-otp")]
+    #[test]
+    fn headless_otp_bundle_preloads_erts_without_installing_stdlib_paths() {
+        let otp = crate::embedded_otp::embedded_otp_zip()
+            .expect("the embedded-otp feature supplies the pinned archive");
+        let bundle = dreamvm_code_server::RuntimeBundle::otp(
+            otp,
+            dreamvm_code_server::ApplicationBundle::empty(),
+        )
+        .expect("the build-validated embedded OTP archive remains valid");
+        let mut scheduler = test_scheduler();
+
+        configure_code_path(
+            &mut scheduler,
+            &bare_daemon_args(),
+            &VmConfig::default(),
+            None,
+            &bundle,
+        )
+        .expect("a headless OTP bundle eagerly activates its ERTS cohort");
+
+        assert!(
+            !scheduler
+                .code_path()
+                .get_path()
+                .iter()
+                .any(|path| is_app_ebin(path, "kernel") || is_app_ebin(path, "stdlib")),
+            "headless preload selection must not install ordinary OTP library paths"
+        );
+        let erlang = erly_symbols::Atom::from_utf8(b"erlang").expect("static atom");
+        let erlang_index = scheduler
+            .atom_table()
+            .existing("erlang")
+            .expect("headless preload activation admits erlang");
+        let lists = erly_symbols::Atom::from_utf8(b"lists").expect("static atom");
+        let server = scheduler.code_server();
+        assert!(server.is_preloaded(&erlang));
+        assert!(server.is_curr_loaded(&erlang));
+        assert!(server.is_sticky(&erlang));
+        assert!(!server.is_flagged_sticky(&lists));
+        let callable = server
+            .acquire_current_for_dispatch(&erlang)
+            .expect("headless erlang wrapper is callable current");
+        drop(server);
+        let dispatch = scheduler
+            .acquire_current_dispatch_module(&erlang_index)
+            .expect("headless erlang wrapper is dispatch current");
+        assert!(std::sync::Arc::ptr_eq(&callable, &dispatch));
+    }
+
+    #[test]
+    fn preseeded_kernel_path_does_not_suppress_erts_preload_or_expand_stdlib() {
+        if std::env::var_os("DREAM_OTP_ROOT").is_some() {
+            eprintln!("skip: DREAM_OTP_ROOT explicitly selects an OTP runtime");
+            return;
+        }
+        let Some(root) = discover_otp_root_auto() else {
+            eprintln!("skip: pinned OTP installation is unavailable");
+            return;
+        };
+        let ebins = otp_lib_ebins_on_disk(&root).expect("pinned OTP has library ebins");
+        let kernel = ebins
+            .iter()
+            .find(|path| is_app_ebin(path, "kernel"))
+            .expect("pinned OTP has a kernel ebin")
+            .clone();
+        let config = VmConfig {
+            code_paths: vec![kernel.clone()],
+            ..VmConfig::default()
+        };
+        let bundle = dreamvm_code_server::RuntimeBundle::minimal(
+            dreamvm_code_server::ApplicationBundle::empty(),
+        );
+        let mut scheduler = test_scheduler();
+
+        configure_code_path(&mut scheduler, &bare_daemon_args(), &config, None, &bundle)
+            .expect("the preseeded kernel path identifies its sibling ERTS preload source");
+
+        let path = scheduler.code_path();
+        assert!(path.get_path().contains(&kernel));
+        assert!(
+            !path
+                .get_path()
+                .iter()
+                .any(|entry| is_app_ebin(entry, "stdlib")),
+            "preload source selection must not expand a headless configured code path"
+        );
+        drop(path);
+        let erlang = erly_symbols::Atom::from_utf8(b"erlang").expect("static atom");
+        let server = scheduler.code_server();
+        assert!(server.is_preloaded(&erlang));
+        assert!(server.is_curr_loaded(&erlang));
+    }
+
+    #[test]
+    fn headless_minimal_bundle_does_not_fabricate_erts_preloaded_code() {
+        if std::env::var_os("DREAM_OTP_ROOT").is_some() {
+            eprintln!("skip: DREAM_OTP_ROOT explicitly selects an OTP runtime");
+            return;
+        }
+        let bundle = dreamvm_code_server::RuntimeBundle::minimal(
+            dreamvm_code_server::ApplicationBundle::empty(),
+        );
+        let mut scheduler = test_scheduler();
+
+        configure_code_path(
+            &mut scheduler,
+            &bare_daemon_args(),
+            &VmConfig::default(),
+            None,
+            &bundle,
+        )
+        .expect("a native-only headless runtime needs no OTP source");
+
+        let erlang = erly_symbols::Atom::from_utf8(b"erlang").expect("static atom");
+        let server = scheduler.code_server();
+        assert!(!server.is_preloaded(&erlang));
+        assert!(!server.is_curr_loaded(&erlang));
     }
 
     /// `configure_init_args` always seeds `progname` when no `-progname` flag

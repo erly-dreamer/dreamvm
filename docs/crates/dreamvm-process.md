@@ -1568,6 +1568,14 @@ These are internal runtime capabilities. Application and ordinary BIF
 authoring APIs should hide them behind later scoped projection and completion
 adapters.
 
+One selected process-BIF effect may request synchronous self-GC. It owns only
+the `major` or `minor` scalar mode and can pair only with a synchronous return;
+it carries no resident word, root, process handle, or default-runtime
+`pending_self_gc` flag. The scheduler consumes it only after installing the
+return terminal, then writes the mode into the running Process's ordinary
+`gc_request` field and ends the slot. A failed terminal therefore leaves no GC
+request behind.
+
 The same live `ProcessTermContext` has doc-hidden constructors for rootless
 small integers and canonical atoms. Each delegates to the exact
 `ProcessTermScope` already withdrawn for the run slice. The result is an

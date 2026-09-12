@@ -2771,15 +2771,13 @@ pub struct CodeServer {
     /// embedded in the VM, not loaded from disk).
     ///
     /// OTP's `code:is_loaded/1` returns `{file, preloaded}` for these modules.
-    /// In DREAM, their BIFs are dispatched natively and their Erlang wrapper
-    /// bytecode is lowered lazily, so they are not initially registered via
-    /// `load_module/2`. The `preloaded_set` lets `is_loaded/1` and
-    /// `all_loaded/0` report them correctly; the scheduler separately seeds
-    /// their decoded exports for `function_exported/3`.
+    /// DREAM's boot owner lowers the complete installed ERTS cohort, records
+    /// this classification, and publishes executable current plus scheduler
+    /// dispatch before admitting BEAM execution. The set remains the reporting
+    /// authority for the `preloaded` filename and `all_loaded/0` identity.
     ///
-    /// Populated at startup by the scheduler when the OTP root is discovered
-    /// (the ERTS preloaded module list is fixed at compile time per OTP
-    /// version).
+    /// Populated at startup by the scheduler from the installed or embedded
+    /// ERTS preload cohort selected for this runtime.
     preloaded_set: HashSet<Atom>,
 
     /// The native NIF-package interceptions observed at load, keyed by package
@@ -5285,17 +5283,10 @@ impl CodeServer {
     /// OTP's `code:is_loaded/1` returns `{file, Filename}` or `false`. DREAM
     /// returns a bool; callers reconstruct the OTP tuple above this layer.
     ///
-    /// The preloaded check covers the ERTS preloaded modules (`erlang`,
-    /// `init`, `prim_file`, and the rest) that DREAM intercepts natively: they
-    /// are never registered via `load_module/2`, so without the preloaded check
-    /// `code:is_loaded(erlang)` returns `false` where OTP returns
-    /// `{file, preloaded}`.
-    ///
-    /// This is for reporting only (`code:is_loaded/1`, `code:all_loaded/0`,
-    /// `code:is_sticky/1`). Scheduler code-service admission uses
-    /// `is_curr_loaded` (the physical `curr` slot only) so that `preloaded_set`
-    /// entries do not prevent the module from being loaded from disk when first
-    /// called.
+    /// The preloaded check preserves reporting identity independently of the
+    /// physical current slot. Normal runtime setup publishes current code for
+    /// every preloaded name before BEAM execution, but failed boot assembly and
+    /// focused registry tests may observe the classification by itself.
     pub fn is_loaded(&self, name: &Atom) -> bool {
         let in_curr = self
             .modules
@@ -5308,9 +5299,9 @@ impl CodeServer {
     /// Whether `name` has a `curr` entry in the registry. Does not count
     /// `preloaded_set` entries.
     ///
-    /// The scheduler code-service path uses this as its physical-load
-    /// short-circuit. A preloaded name without a current generation still needs
-    /// its wrapper or resolved BEAM image activated before dispatch.
+    /// Runtime boot uses this physical observation to verify that every
+    /// classified preloaded module joined the initial callable publication.
+    /// It deliberately remains distinct from reporting-only `is_loaded`.
     pub fn is_curr_loaded(&self, name: &Atom) -> bool {
         self.modules
             .get(name)
@@ -5429,10 +5420,11 @@ impl CodeServer {
     ///
     /// OTP loads the modules in `erts/preloaded/src/` before `code_server`
     /// starts and reports them via `code:all_loaded/0` with `{M, preloaded}`.
-    /// DREAM intercepts their BIFs natively without loading a `.beam`, so they
-    /// are never passed through `load_module/2`. Registering them here makes
-    /// `code:is_loaded/1` and `code:all_loaded/0` report them correctly. OTP
-    /// marks every preloaded module sticky as part of the same startup insert.
+    /// DREAM's boot owner calls this after lowering the complete ERTS cohort
+    /// and immediately before its one joined callable-and-dispatch publication.
+    /// The classification makes `code:is_loaded/1` and `code:all_loaded/0`
+    /// report correctly and supplies the `preloaded` source filename. OTP marks
+    /// every preloaded module sticky as part of the same startup insert.
     ///
     /// # Errors
     ///
@@ -5449,19 +5441,17 @@ impl CodeServer {
 
     /// Iterator over all module names registered as ERTS preloaded.
     ///
-    /// Used by `code:all_loaded/0` to include preloaded modules in the result
-    /// even when they have no `curr` code-server entry.
+    /// Used by `code:all_loaded/0` to preserve the ERTS preload classification
+    /// independently of ordinary source-path metadata.
     pub fn preloaded_names(&self) -> impl Iterator<Item = &Atom> {
         self.preloaded_set.iter()
     }
 
     /// Whether `name` is registered as an ERTS preloaded module.
     ///
-    /// Used by `erlang:get_module_info/{1,2}` to answer correctly for a
-    /// natively-dispatched preloaded module (`erlang`, `init`, ...) that has no
-    /// `DreamModule` in the module table or `curr` slot: OTP reports
-    /// `module_loaded(erlang)` as `true` and `get_module_info(erlang, _)` as a
-    /// real answer, so DREAM must not raise `badarg` for the same query.
+    /// Used by `erlang:get_module_info/{1,2}` and code queries to preserve the
+    /// ERTS-preloaded identity. Normal runtime setup also installs the exact
+    /// executable owner in current and scheduler dispatch before BEAM runs.
     pub fn is_preloaded(&self, name: &Atom) -> bool {
         self.preloaded_set.contains(name)
     }

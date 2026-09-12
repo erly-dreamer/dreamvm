@@ -1,26 +1,20 @@
-//! Per-Scheduler loaded-module export registry for `erlang:function_exported/3`.
+//! Standalone loaded-module export registry for `erlang:function_exported/3`.
 //!
 //! `erlang:function_exported(Module, Function, Arity)` must return `true`
-//! for any function that is currently exported by a loaded module. The
-//! `dreamvm-bif-erlang` crate cannot directly access the scheduler's module
-//! table (it is a lower layer), so the scheduler populates this registry
-//! whenever a module is loaded. `function_exported/3` then checks here as
-//! the fallback after the BIF-table check.
+//! for any function that is currently exported by a loaded module. This
+//! standalone in-memory [`ExportLookup`] implementation serves focused hosts
+//! and lower-layer consumers that do not own the production scheduler's joined
+//! code registry.
 //!
 //! Keys are `erly_symbols::Atom` (already-interned, Arc-shared) rather than
 //! `String` so neither register nor lookup allocates per call. The Atom hash
 //! is a cheap pointer-derived value.
 //!
 //! `ExportRegistry` implements the [`ExportLookup`] trait
-//! (`dreamvm-bif-traits`) so scheduler-owned process state can hold it as
-//! `Arc<dyn ExportLookup>` without forcing `dreamvm-process` to depend on this
-//! crate (both are at the same layer; a direct dep would create a same-layer
-//! cycle). Each `Scheduler` constructs one and shares it with its
-//! resident-independent process state, so two `Scheduler` instances in the
-//! same process no longer share export state (the prior
-//! process-wide `static` made `function_exported/3` on Scheduler B return
-//! `true` for modules only Scheduler A had loaded; surfaced only in multi-Vm
-//! test runs because production has one Scheduler per process).
+//! (`dreamvm-bif-traits`) so hosts can share it as `Arc<dyn ExportLookup>`
+//! without forcing `dreamvm-process` to depend on this crate. Production
+//! schedulers instead use their joined `ModuleRegistry`, which keeps current
+//! generation and export publication under one owner.
 //!
 //! Module removal: [`ExportRegistry::unregister_module`] drops a module's
 //! entries from both sets when `code:delete/1` removes its current code
@@ -37,16 +31,16 @@ use std::sync::RwLock;
 use dreamvm_bif_traits::ExportLookup;
 use erly_symbols::Atom;
 
-/// One Scheduler's view of the loaded-module export table.
+/// Standalone in-memory loaded-module export table.
 ///
-/// Constructed once per `Scheduler`; populated by `register_module_exports`
-/// from `Scheduler::register_module` (and the scheduler-internal preload
-/// path). Queried via the `ExportLookup` trait from `bif_function_exported`.
+/// Focused hosts populate it through `register_module_exports` and expose it
+/// through the `ExportLookup` trait to `bif_function_exported`. Production
+/// schedulers use their joined `ModuleRegistry` instead.
 ///
 /// The interior `RwLock` is shared writer / reader: registration writes;
-/// `is_exported` reads. Independent VMs own distinct registries, while sibling
-/// schedulers in one VM share this exact registry. The lock permits concurrent
-/// lookups and serializes code publication and removal across those threads.
+/// `is_exported` reads. Hosts choose the sharing boundary for each instance.
+/// The lock permits concurrent lookups and serializes registration and removal
+/// across those threads.
 ///
 /// Beyond `function_exported/3`, this also serves `trace_pattern/3`'s
 /// match-count enumeration: `entries` (exported) answers the `global` scope
@@ -121,48 +115,9 @@ impl ExportRegistry {
         }
     }
 
-    /// Register exports and local functions from decoded BEAM metadata.
-    ///
-    /// DREAM uses this for ERTS preloaded modules. Those modules are current
-    /// before the code server starts, so `erlang:function_exported/3` must see
-    /// their export tables immediately even though DREAM defers lowering an
-    /// Erlang wrapper body until its first call. This method updates only the
-    /// export and tracing views; it does not make the module dispatchable.
-    pub fn register_module_metadata(&self, module: &dreamvm_loader::ModuleRepr) {
-        let module_name = module.name.as_str();
-        let exports: Vec<(&str, u32)> = module
-            .exports
-            .iter()
-            .map(|export| (export.name.as_str(), export.arity))
-            .collect();
-        self.register_module_exports(module_name, &exports);
-
-        let mut etf_entries = Vec::with_capacity(module.exports.len() + module.imports.len());
-        etf_entries.extend(
-            module
-                .exports
-                .iter()
-                .map(|export| (module.name.clone(), export.name.clone(), export.arity)),
-        );
-        etf_entries.extend(
-            module
-                .imports
-                .iter()
-                .map(|import| (import.module.clone(), import.name.clone(), import.arity)),
-        );
-        self.commit_etf_entries(&etf_entries);
-
-        let functions: Vec<(&str, u32)> = module
-            .functions
-            .iter()
-            .map(|function| (function.name.as_str(), function.arity))
-            .collect();
-        self.register_module_functions_str(module_name, &functions);
-    }
-
     /// Register the COMPLETE function set (exported + local) for a loaded
-    /// module, the `&str` analogue of the trait method below. Called from the
-    /// scheduler's preload path, which works in `&str`s.
+    /// module, the `&str` analogue of the trait method below. This form is for
+    /// hosts that have not admitted the module names into a VM atom table.
     ///
     /// # Panics
     ///
@@ -380,20 +335,6 @@ mod tests {
         assert!(!reg.is_exported(&atom("a"), &atom("helper"), 1));
         reg.register_module_exports("a", &[("helper", 1)]);
         assert!(reg.is_exported(&atom("a"), &atom("helper"), 1));
-    }
-
-    #[test]
-    fn decoded_metadata_registers_only_the_modules_real_exports() {
-        let module = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("factorial"))
-            .expect("factorial fixture must parse");
-        let registry = ExportRegistry::new();
-
-        registry.register_module_metadata(&module);
-
-        assert!(registry.is_exported(&atom("factorial"), &atom("fact"), 1));
-        assert!(!registry.is_exported(&atom("factorial"), &atom("fact"), 2));
-        assert!(!registry.is_exported(&atom("factorial"), &atom("missing"), 0));
-        assert!(!registry.is_exported(&atom("missing_module"), &atom("fact"), 1));
     }
 
     #[test]

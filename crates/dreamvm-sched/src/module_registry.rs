@@ -14,7 +14,6 @@ use arc_swap::ArcSwap;
 use dreamvm_bif_traits::ExportLookup;
 use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_ir::DreamModule;
-use dreamvm_loader::ModuleRepr;
 use dreamvm_term::{AtomIndex, VmIdentityDomain};
 use erly_symbols::Atom;
 
@@ -296,48 +295,6 @@ impl ModuleRegistry {
                 instruction_count: activated.module().instructions.len(),
             })
             .collect()
-    }
-
-    /// Add one preloaded module's non-dispatch metadata in one snapshot.
-    pub(crate) fn register_preloaded_metadata(&self, module: &ModuleRepr) {
-        let _writer = self
-            .owner
-            .writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = self.owner.load();
-        let mut next = (*current).clone();
-        let module_name = module.name.clone();
-        next.exports.retain(|(owner, _, _)| owner != &module_name);
-        next.exports.extend(
-            module
-                .exports
-                .iter()
-                .map(|export| (module_name.clone(), export.name.clone(), export.arity)),
-        );
-        next.all_functions
-            .retain(|(owner, _, _)| owner != &module_name);
-        next.all_functions.extend(
-            module
-                .functions
-                .iter()
-                .map(|function| (module_name.clone(), function.name.clone(), function.arity)),
-        );
-        next.etf_active.extend(next.etf_staged.drain());
-        next.etf_active.extend(
-            module
-                .exports
-                .iter()
-                .map(|export| (module_name.clone(), export.name.clone(), export.arity)),
-        );
-        next.etf_active.extend(
-            module
-                .imports
-                .iter()
-                .map(|import| (import.module.clone(), import.name.clone(), import.arity)),
-        );
-        dreamvm_bif_erlang::trace::forget_module_breakpoints(module.name.as_str());
-        self.owner.publish_code(next);
     }
 
     /// `true` if the named module is currently dispatchable.

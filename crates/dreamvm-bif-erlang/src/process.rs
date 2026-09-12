@@ -7954,6 +7954,78 @@ fn bif_erts_internal_garbage_collect_1(
     Ok(cached_atom!("true"))
 }
 
+/// Selected lexical `erts_internal:garbage_collect/1` implementation.
+///
+/// The body selects only a rootless post-call effect. The scheduler first
+/// commits the `true` terminal, then arms the requested collection and ends
+/// the slot so GC runs before the caller executes its next instruction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erts_internal",
+    name = "garbage_collect",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_erts_internal_garbage_collect_1_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let mode = match args.with_term_ref(0, |mode| mode.as_atom()) {
+        Ok(Ok(Some(mode))) => match mode.as_str() {
+            "major" => dreamvm_process::GcRequest::Major,
+            "minor" => dreamvm_process::GcRequest::Minor,
+            _ => {
+                return call
+                    .raise(ExceptionSpec::Badarg)
+                    .expect("an invalid GC mode leaves the exception terminal available");
+            }
+        },
+        Ok(Ok(None)) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("a non-atom GC mode leaves the exception terminal available");
+        }
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
+        | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        )) => {
+            return call
+                .raise(ExceptionSpec::SystemLimit)
+                .expect("a rejected GC-mode projection leaves the exception terminal available");
+        }
+        Ok(Err(_)) | Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("an invalid GC-mode projection leaves the exception terminal available");
+        }
+    };
+    let outcome = match call.return_atom(args, Atom::known("true")) {
+        Ok(outcome) => outcome,
+        Err(
+            dreamvm_bif_traits::NativeCallInstallRejection::Allocation
+            | dreamvm_bif_traits::NativeCallInstallRejection::Build(
+                dreamvm_term::RegionSetTermBuildRejection::Allocation,
+            ),
+        ) => {
+            return call
+                .raise(ExceptionSpec::SystemLimit)
+                .expect("a rejected true build leaves the exception terminal available");
+        }
+        Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("an invalid true terminal leaves the exception terminal available");
+        }
+    };
+    process
+        .select_self_gc(mode)
+        .expect("one selected process BIF installs at most one effect");
+    outcome
+}
+
 // ---------------------------------------------------------------------------
 // erts_internal:group_leader/2
 // ---------------------------------------------------------------------------

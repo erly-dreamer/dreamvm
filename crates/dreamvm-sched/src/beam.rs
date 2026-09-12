@@ -802,6 +802,36 @@ pub enum PortableModuleBatchActivationError {
     Registration(#[from] SchedulerModuleRegistrationError),
 }
 
+/// Failure to lower and publish the boot-time ERTS preloaded cohort.
+///
+/// The portable source cohort is lowered completely before any name is marked
+/// preloaded. Once lowering succeeds, every name is registered as preloaded
+/// and sticky before the existing joined callable-and-dispatch publication.
+#[doc(hidden)]
+#[derive(Debug, thiserror::Error)]
+pub enum PreloadedModuleBatchActivationError {
+    /// One source module could not be lowered with this VM's frozen BIF table.
+    #[error("preloaded module {module} could not be lowered: {source}")]
+    Lower {
+        /// Canonical module identity.
+        module: erly_symbols::Atom,
+        /// Exact IR-lowering failure.
+        #[source]
+        source: dreamvm_ir::IrError,
+    },
+    /// A concurrent code mutation already owns one preloaded module name.
+    #[error("preloaded module {module} collided with an activation in progress")]
+    Registration {
+        /// Canonical module identity.
+        module: erly_symbols::Atom,
+        /// Exact activation retry retained for diagnosis.
+        retry: dreamvm_code_server::ModuleActivationRetry,
+    },
+    /// Joined callable-and-dispatch publication rejected the complete cohort.
+    #[error(transparent)]
+    Activation(#[from] PortableModuleBatchActivationError),
+}
+
 impl From<crate::module_registry::ForeignDispatchModule> for SchedulerModuleRegistrationError {
     fn from(error: crate::module_registry::ForeignDispatchModule) -> Self {
         Self::ForeignVm {
@@ -2894,32 +2924,6 @@ impl Scheduler {
         }
     }
 
-    /// Register one ERTS preloaded module's loaded-state and export metadata.
-    ///
-    /// OTP makes preloaded modules current before the code server starts, so
-    /// `code:is_loaded/1`, `code:all_loaded/0`, and
-    /// `erlang:function_exported/3` must observe them before their first call.
-    /// DREAM still lowers executable Erlang wrapper bytecode lazily; this
-    /// startup method does not add the module to the dispatch table.
-    ///
-    /// # Errors
-    ///
-    /// Returns the exact activation retry if an invisible code-server
-    /// candidate already owns this module name. Export metadata remains
-    /// unpublished in that disposition.
-    pub fn register_preloaded_module_metadata(
-        &mut self,
-        module: &dreamvm_loader::ModuleRepr,
-    ) -> Result<(), dreamvm_code_server::ModuleActivationRetry> {
-        self.env
-            .code_server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .register_preloaded(module.name.clone())?;
-        self.env.modules.register_preloaded_metadata(module);
-        Ok(())
-    }
-
     /// This scheduler's one-based identity.
     ///
     /// This is the source of truth for
@@ -3266,6 +3270,64 @@ impl Scheduler {
         let snapshot = prepared_registration.commit();
         drop(server);
         Ok(snapshot.dispatch)
+    }
+
+    /// Lower and publish the complete boot-time ERTS preloaded cohort.
+    ///
+    /// This method is intentionally narrower than an eager `ensure_loaded`
+    /// surface. The CLI supplies the validated, sorted ERTS source cohort
+    /// before any BEAM process exists. The scheduler lowers every member with
+    /// its exact frozen BIF table before mutating the code server, marks every
+    /// name preloaded and sticky, then delegates to the ordinary joined batch
+    /// transaction so callable current and dispatch retain identical owners.
+    /// No loaded filename is supplied, so code queries retain the atom
+    /// `preloaded` rather than exposing the host or archive source path.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact lowering, preloaded-registration, or joined batch
+    /// activation failure. Runtime setup treats every failure as fatal before
+    /// admitting BEAM execution.
+    #[doc(hidden)]
+    pub fn activate_preloaded_module_batch(
+        &mut self,
+        modules: Vec<dreamvm_loader::ModuleRepr>,
+    ) -> Result<ModuleDispatchSnapshot, PreloadedModuleBatchActivationError> {
+        let mut portable = Vec::new();
+        portable
+            .try_reserve_exact(modules.len())
+            .map_err(|_| PortableModuleBatchActivationError::Storage)?;
+        for module in modules {
+            let module_name = module.name.clone();
+            let module =
+                dreamvm_ir::lower(&module, self.env.bifs.bif_table.as_ref()).map_err(|source| {
+                    PreloadedModuleBatchActivationError::Lower {
+                        module: module_name,
+                        source,
+                    }
+                })?;
+            portable.push(Arc::new(module));
+        }
+
+        {
+            let mut server = self
+                .env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for module in &portable {
+                let module_name = module.module_name().clone();
+                server
+                    .register_preloaded(module_name.clone())
+                    .map_err(|retry| PreloadedModuleBatchActivationError::Registration {
+                        module: module_name,
+                        retry,
+                    })?;
+            }
+        }
+
+        self.activate_portable_module_batch(portable)
+            .map_err(PreloadedModuleBatchActivationError::from)
     }
 
     /// Activate and publish one portable module, returning its registry owner.
@@ -8050,6 +8112,56 @@ mod tests {
                 .expect("the exact batch member is current");
             assert!(Arc::ptr_eq(from_batch, &from_registry));
             assert!(std::ptr::eq(from_batch.module(), source.as_ref()));
+        }
+    }
+
+    #[test]
+    fn preloaded_batch_installs_every_exact_callable_and_dispatch_owner() {
+        let modules = ["compare", "factorial"]
+            .into_iter()
+            .map(|fixture| {
+                dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
+                    .unwrap_or_else(|error| panic!("parse {fixture} fixture: {error}"))
+            })
+            .collect::<Vec<_>>();
+        let names = modules
+            .iter()
+            .map(|module| module.name.clone())
+            .collect::<Vec<_>>();
+        let mut scheduler = make_scheduler_with_atom_table(AtomTable::default());
+
+        let snapshot = scheduler
+            .activate_preloaded_module_batch(modules)
+            .expect("the complete preloaded cohort lowers and publishes");
+
+        for name in names {
+            let index = scheduler
+                .atom_table()
+                .existing(name.as_str())
+                .expect("preloaded activation admits the canonical module atom");
+            let server = scheduler.code_server();
+            assert!(server.is_preloaded(&name));
+            assert!(server.is_sticky(&name));
+            assert!(server.is_curr_loaded(&name));
+            assert_eq!(
+                server.source_path(&name),
+                Some(&dreamvm_code_server::LoadedFilename::Atom(
+                    "preloaded".to_owned()
+                ))
+            );
+            let callable = server
+                .acquire_current_for_dispatch(&name)
+                .expect("every preloaded module is callable current");
+            drop(server);
+
+            let dispatch = scheduler
+                .acquire_current_dispatch_module(&index)
+                .expect("every preloaded module is dispatch current");
+            let returned = snapshot
+                .get(&index)
+                .expect("the returned batch snapshot contains every preloaded module");
+            assert!(Arc::ptr_eq(&callable, &dispatch));
+            assert!(Arc::ptr_eq(&dispatch, returned));
         }
     }
 

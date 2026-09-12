@@ -48,6 +48,8 @@ const PROBE_SRC: &str = "#!/usr/bin/env escript\n\
     \x20   {module, custom_eh} = code:ensure_loaded(custom_eh),\n\
     \x20   false = code:is_loaded(custom_target),\n\
     \x20   process_flag(error_handler, custom_eh),\n\
+    \x20   GC = erlang:garbage_collect(self()),\n\
+    \x20   io:format(\"GC=~p~n\", [GC]),\n\
     \x20   R0 = invoke(fun custom_target:available/1, 7),\n\
     \x20   io:format(\"R0=~p~n\", [R0]),\n\
     \x20   io:format(\"L0=~p~n\", [code:is_loaded(custom_target)]),\n\
@@ -108,8 +110,15 @@ fn dream_custom_error_handler_dispatches_on_missing_targets_like_otp() {
 
     // Oracle sanity: a CUSTOM error_handler intercepts both an absent module
     // and a loaded module's absent export, and its return value becomes the
-    // call's result. Resetting to the default handler restores the ordinary
-    // `undef` raise.
+    // call's result. The ERTS-preloaded `erlang:garbage_collect/1` wrapper is
+    // already current before the custom handler is installed, so that handler
+    // must not observe its first invocation. Resetting to the default handler
+    // restores the ordinary `undef` raise.
+    assert!(
+        otp_norm.contains("GC=true"),
+        "OTP oracle drifted: a preloaded wrapper must bypass the custom error_handler\n\
+         OTP output:\n{otp}"
+    );
     assert!(
         otp_norm.contains("R0={custom_eh_called,custom_target,available,[7]}")
             && otp_norm.contains("L0=false"),

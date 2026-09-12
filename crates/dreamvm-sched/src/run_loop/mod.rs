@@ -851,7 +851,10 @@ impl BeamSlotDriver<'_> {
 
     #[cfg(feature = "term-heap-kernel-migration")]
     fn restore_default_message_wakes(&mut self, wakes: Vec<dreamvm_interp::Wake>) {
-        assert!(wakes.is_empty(), "selected resident callbacks publish no raw message wake");
+        assert!(
+            wakes.is_empty(),
+            "selected resident callbacks publish no raw message wake"
+        );
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -871,7 +874,10 @@ impl BeamSlotDriver<'_> {
 
     #[cfg(feature = "term-heap-kernel-migration")]
     fn restore_default_signal_wakes(&mut self, wakes: Vec<DreamPid>) {
-        assert!(wakes.is_empty(), "selected resident callbacks publish no raw signal wake");
+        assert!(
+            wakes.is_empty(),
+            "selected resident callbacks publish no raw signal wake"
+        );
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -6909,6 +6915,17 @@ impl Scheduler {
                             }) => {
                                 finish_slot!(RunResult::Yielded(erl_pid));
                             }
+                            Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::SelfGcYield {
+                                resume_ip,
+                            }) => {
+                                break (
+                                    Err(InterpError::Yielded { resume_ip }),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
                             Err(_) => {
                                 active_kernel.install_running_resident_transaction_failure(
                                     task,
@@ -8542,6 +8559,7 @@ impl Scheduler {
                                 if commit.retirement_incident {
                                     panic!("running collection retired a contained destructor panic");
                                 }
+                                slot.env.vm_registries.gc_accounting.record(&commit.stats);
                                 gc_reds_cell.set(commit.stats.reduction_cost());
                                 did_gc_cell.set(true);
                                 true
@@ -11127,7 +11145,7 @@ mod apply_fun_slot_escape_tests {
             cont,
             resume_ip: 7,
             #[cfg(not(feature = "term-heap-kernel-migration"))]
-            omit_raise_site_frame: false,
+                omit_raise_site_frame: false,
         }) = escaped
         else {
             panic!("the exact admission wait must survive the boundary");
