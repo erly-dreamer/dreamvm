@@ -2193,6 +2193,9 @@ impl FragmentSemanticOwner for PersistentFragmentSemanticEdge {
         &self,
         resolved: ResolvedFragmentRoot,
     ) -> Result<bool, PersistentMapRejection> {
+        if resolved.shape() != FragmentObjectShape::HamtMap {
+            return Ok(false);
+        }
         self.clone_joined_persistent_map_for_semantic_operation(resolved)
             .map(|store| store.is_some())
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
@@ -2202,6 +2205,9 @@ impl FragmentSemanticOwner for PersistentFragmentSemanticEdge {
         &self,
         resolved: ResolvedFragmentRoot,
     ) -> Result<Option<Arc<PersistentMapStore>>, PersistentMapRejection> {
+        if resolved.shape() != FragmentObjectShape::HamtMap {
+            return Ok(None);
+        }
         self.clone_joined_persistent_map_for_semantic_operation(resolved)
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
     }

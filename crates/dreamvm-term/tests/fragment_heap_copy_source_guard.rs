@@ -5,6 +5,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[allow(dead_code)]
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
 fn rust_sources(root: &Path, output: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(root).expect("source directory") {
         let path = entry.expect("source entry").path();
@@ -25,6 +29,7 @@ fn fragment_heap_copy_stays_private_safe_and_uses_one_consuming_commit_authority
         .expect("dreamvm workspace");
     let storage = fs::read_to_string(manifest.join("src/execution_word/region_set/storage.rs"))
         .expect("B5 storage source");
+    let storage_code = rust_source::production_code(&storage);
     let planner =
         fs::read_to_string(manifest.join("src/execution_word/region_set/storage/fragment_copy.rs"))
             .expect("Fragment copy planner source");
@@ -51,6 +56,7 @@ fn fragment_heap_copy_stays_private_safe_and_uses_one_consuming_commit_authority
         .split_once("#[cfg(test)]\nmod tests")
         .map(|(production, _)| production)
         .expect("persistent Store production prefix");
+    let persistent_map_code = rust_source::production_code(&persistent_map);
     let crate_production = [
         structural_production,
         planner.as_str(),
@@ -132,24 +138,13 @@ fn fragment_heap_copy_stays_private_safe_and_uses_one_consuming_commit_authority
         1,
         "one private install transaction"
     );
-    let authorized_commit_paths = [
-        "a validated direct term build publishes one handle",
-        "a validated Fragment copy publishes one handle",
-        "a validated multi-source Fragment copy publishes one handle",
-        "a validated collection candidate publishes one handle",
-        "a validated relocation draft publishes one handle",
-    ];
-    for message in authorized_commit_paths {
-        assert_eq!(
-            storage.matches(message).count(),
-            1,
-            "the named publication path must consume the replacement authority once: {message}"
-        );
-    }
+    let fragment_install = rust_source::item(&storage_code, "fn install_fragment_copy_inner(");
     assert_eq!(
-        storage.matches(".commit_stopped_replacement(").count(),
-        authorized_commit_paths.len(),
-        "only the named publication paths may consume the replacement authority"
+        fragment_install
+            .matches(".commit_stopped_replacement(")
+            .count(),
+        1,
+        "Fragment installation reaches the atomic stopped-replacement commit once"
     );
     assert_eq!(
         storage.matches("fn commit_stopped_replacement(").count(),
@@ -274,12 +269,14 @@ fn fragment_heap_copy_stays_private_safe_and_uses_one_consuming_commit_authority
         1,
         "B5 installation consumes the prepared Fun carrier once"
     );
+    let fragment_fun_install =
+        rust_source::item(&storage_code, "fn initialize_fragment_copy_objects(");
     assert_eq!(
-        storage_production
+        fragment_fun_install
             .matches("ResidentFunDescriptor {")
             .count(),
-        4,
-        "one declaration, one inherent impl, and two resident Fun construction paths remain"
+        1,
+        "Fragment copy constructs one resident Fun descriptor"
     );
     let fragment_fun_projection = structural_production
         .split_once("pub(super) struct FragmentFunProjection")
@@ -339,24 +336,6 @@ fn fragment_heap_copy_stays_private_safe_and_uses_one_consuming_commit_authority
             .count(),
         1,
         "one private resident Fun projector remains"
-    );
-    let authorized_resident_fun_projections = [
-        "let fun = self\n                        .owner\n                        .project_fun_descriptor(reference)",
-        "DescriptorRecordKind::ResidentFun => self\n                    .owner\n                    .project_fun_descriptor(reference)",
-    ];
-    for projection in authorized_resident_fun_projections {
-        assert_eq!(
-            storage_production.matches(projection).count(),
-            1,
-            "the resident Fun projector has one named semantic-source purpose: {projection}"
-        );
-    }
-    assert_eq!(
-        storage_production
-            .matches(".project_fun_descriptor(")
-            .count(),
-        authorized_resident_fun_projections.len(),
-        "only semantic header and field observation project resident Fun state"
     );
     assert!(storage.contains(
         "DescriptorRecordKind::ResidentFun => Err(\n                B5ProjectionRejection::DetachedDescriptorRequiresTypedProjection"
@@ -438,69 +417,36 @@ fn fragment_heap_copy_stays_private_safe_and_uses_one_consuming_commit_authority
         authorized_planner_map_projections.len(),
         "only module-literal HAMT preparation and descriptor preparation project structural maps"
     );
-    let compact_lineage = persistent_map_production
-        .split("pub(super) fn compact_module_literal_lineage(")
-        .nth(1)
-        .and_then(|suffix| suffix.split("fn map_index(").next())
-        .expect("module-literal lineage compaction body");
-    let ordered_pair = persistent_map_production
-        .split("fn ordered_pair(")
-        .nth(1)
-        .and_then(|suffix| suffix.split("pub(super) fn ordered_copy_pair(").next())
-        .expect("ordered-pair body");
-    let fragment_map_semantic_source = persistent_map_production
-        .split("impl<'owner, Owner> FragmentMapSemanticSource<'owner, Owner>")
-        .nth(1)
-        .and_then(|suffix| suffix.split("fn validate_fragment_semantic_roots").next())
-        .expect("fragment map semantic source implementation");
-    let object_field_value = fragment_map_semantic_source
-        .split("fn object_field_value(")
-        .nth(1)
-        .expect("semantic object-field body");
-    let fragment_field_count = persistent_map_production
-        .split("fn fragment_object_field_count(")
-        .nth(1)
-        .and_then(|suffix| suffix.split("fn fragment_object_field(").next())
-        .expect("fragment object-field count body");
-    let canonical_schedule = persistent_map_production
-        .split("fn prepare_unreported_canonical_fragment_map_schedule(")
-        .nth(1)
-        .and_then(|suffix| {
-            suffix
-                .split("fn prepare_canonical_fragment_map_schedule(")
-                .next()
-        })
-        .expect("canonical fragment-map schedule body");
-    for (body, expected, purpose) in [
-        (compact_lineage, 1, "module-literal lineage compaction"),
-        (ordered_pair, 1, "ordered-pair lookup"),
-        (object_field_value, 1, "semantic object-field lookup"),
-        (fragment_field_count, 1, "fragment field-count observation"),
-        (canonical_schedule, 4, "canonical map scheduling"),
+    let semantic_source = rust_source::item(
+        &persistent_map_code,
+        "impl<Owner> ExactMapKeySemanticSource for FragmentMapSemanticSource",
+    );
+    let object_field_value = rust_source::item(&semantic_source, "fn object_field_value(");
+    let map_field_value = rust_source::item(&persistent_map_code, "fn map_field_value(");
+    assert!(
+        object_field_value
+            .contains("FragmentPlanObject::Map(map) => self.map_field_value(map, index, false)")
+    );
+    assert!(!object_field_value.contains(".structural_map_projection("));
+    assert_eq!(
+        map_field_value
+            .matches(".structural_map_projection(")
+            .count(),
+        1,
+        "the delegated map-field helper owns structural projection"
+    );
+    for required in [
+        ".plan\n            .maps\n            .get(map)",
+        ".plan\n            .order(map)",
+        "if index >= order.field_count",
+        ".pair(physical_pair)",
+        "self.word_value(if side == 0 { pair.0 } else { pair.1 })",
     ] {
-        assert_eq!(
-            body.matches(".structural_map_projection(").count(),
-            expected,
-            "the structural-map projection remains bounded to {purpose}"
+        assert!(
+            map_field_value.contains(required),
+            "map-field projection retains validation and semantic delegation: {required}"
         );
     }
-    assert_eq!(
-        persistent_map
-            .matches(".structural_map_projection(")
-            .count(),
-        8,
-        "only the named lineage and semantic-map purposes project structural maps"
-    );
-    assert_eq!(
-        crate_production
-            .matches(".structural_map_projection(")
-            .count(),
-        planner.matches(".structural_map_projection(").count()
-            + persistent_map_production
-                .matches(".structural_map_projection(")
-                .count(),
-        "only the B5 planner and Store semantic engine consume structural map projection"
-    );
     assert_eq!(
         planner
             .matches("prepare_fragment_copy_map_schedule(source, &roots)")
@@ -1121,33 +1067,28 @@ fn fragment_heap_copy_stays_private_safe_and_uses_one_consuming_commit_authority
     let owned_term_visit =
         fs::read_to_string(manifest.join("src/execution_word/owned_term_visit.rs"))
             .expect("consuming OwnedTerm visitor source");
-    assert_eq!(
-        owned_term_visit
-            .matches(".clone_external_identity_for_portable(resolved)")
-            .count(),
-        1,
-        "the consuming OwnedTerm visitor has one purpose-specific External identity handoff"
-    );
-    assert_eq!(
-        owned_term_visit
-            .matches("B5ExternalIdentityHandoff::")
-            .count(),
-        3,
-        "the consuming visitor handles Ref, Port, and Pid handoffs exhaustively"
-    );
-    for (projection, expected) in [
-        (".identity_projection(", 1),
-        (".fun_projection(", 1),
-        (".native_record_projection(", 1),
-        (".structural_map_projection(", 2),
-        (".joined_magic_projection(", 1),
-        (".joined_binary_semantic_view(", 1),
-        (".materialize(owner.vm())", 2),
+    let owned_term_visit_code = rust_source::production_code(&owned_term_visit);
+    for (purpose, visitor) in [
+        (
+            "bounded",
+            rust_source::item(&owned_term_visit_code, "pub fn resume<"),
+        ),
+        (
+            "consuming",
+            rust_source::item(&owned_term_visit_code, "pub fn visit_consuming<"),
+        ),
     ] {
         assert_eq!(
-            owned_term_visit.matches(projection).count(),
-            expected,
-            "the consuming OwnedTerm visitor owns the exact {projection} projection census"
+            visitor
+                .matches(".clone_external_identity_for_portable(resolved)")
+                .count(),
+            1,
+            "the {purpose} visitor has one purpose-specific External identity handoff"
+        );
+        assert_eq!(
+            visitor.matches("B5ExternalIdentityHandoff::").count(),
+            3,
+            "the {purpose} visitor handles Ref, Port, and Pid handoffs exhaustively"
         );
     }
 

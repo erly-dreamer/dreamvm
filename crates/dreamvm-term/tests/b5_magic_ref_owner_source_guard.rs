@@ -5,6 +5,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[allow(dead_code)]
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
 fn rust_sources(root: &Path, output: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(root).expect("source directory") {
         let path = entry.expect("source entry").path();
@@ -25,10 +29,7 @@ fn b5_magic_ref_owner_stays_private_and_narrowly_consumed() {
         .expect("dreamvm workspace");
     let storage_path = manifest.join("src/execution_word/region_set/storage.rs");
     let storage = fs::read_to_string(&storage_path).expect("B5 storage source");
-    let production = storage
-        .split("#[cfg(test)]\nmod tests")
-        .next()
-        .expect("B5 production prefix");
+    let production = rust_source::production_code(&storage);
     let library = fs::read_to_string(manifest.join("src/lib.rs")).expect("term crate surface");
     let lifecycle = fs::read_to_string(manifest.join("src/execution_word/fragment_lifecycle.rs"))
         .expect("Fragment lifecycle source");
@@ -66,13 +67,21 @@ fn b5_magic_ref_owner_stays_private_and_narrowly_consumed() {
             "B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentMagicRef)"
         )
     );
-    assert_eq!(
-        production
-            .matches("ContainedMagicRefDescriptor::new(")
-            .count(),
-        1,
-        "stopped relocation has the sole production preparation constructor"
-    );
+    for (purpose, marker) in [
+        ("term build", "pub fn magic_reference("),
+        (
+            "recoverable term build",
+            "fn try_duplicate_for_recoverable_preparation(",
+        ),
+        ("stopped relocation", "fn initialize_relocated_descriptors("),
+    ] {
+        let owner = rust_source::item(&production, marker);
+        assert_eq!(
+            owner.matches("ContainedMagicRefDescriptor::new(").count(),
+            1,
+            "{purpose} owns one contained MagicRef preparation"
+        );
+    }
     assert_eq!(
         production
             .matches(

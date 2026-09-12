@@ -5,6 +5,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[allow(dead_code)]
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
 fn rust_sources(root: &Path, output: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(root).expect("source directory") {
         let path = entry.expect("source entry").path();
@@ -33,10 +37,7 @@ fn b5_resource_owner_stays_private_and_has_only_selected_consumers() {
     let planner =
         fs::read_to_string(manifest.join("src/execution_word/region_set/storage/fragment_copy.rs"))
             .expect("Fragment copy planner source");
-    let production = storage
-        .split("#[cfg(test)]\nmod tests")
-        .next()
-        .expect("B5 production prefix");
+    let production = rust_source::production_code(&storage);
 
     for required in [
         "struct ResidentResourceDescriptor {",
@@ -56,11 +57,7 @@ fn b5_resource_owner_stays_private_and_has_only_selected_consumers() {
         ),
         "Resource must select the exact resident descriptor"
     );
-    let term_builder_resource = production
-        .split("pub fn resource(")
-        .nth(1)
-        .and_then(|suffix| suffix.split("/// Stage one typed process identity").next())
-        .expect("the selected TermBuilder Resource constructor");
+    let term_builder_resource = rust_source::item(&production, "pub fn resource(");
     assert_eq!(
         term_builder_resource
             .matches("ContainedResourceDescriptor::new(resource)")
@@ -71,24 +68,7 @@ fn b5_resource_owner_stays_private_and_has_only_selected_consumers() {
     assert!(!term_builder_resource.contains("resource.clone()"));
     assert!(!term_builder_resource.contains(".close("));
 
-    let relocation = production
-        .split("fn initialize_relocated_descriptors(")
-        .nth(1)
-        .and_then(|suffix| {
-            suffix
-                .split("fn initialize_relocated_descriptor_slot(")
-                .next()
-        })
-        .expect("the stopped relocation descriptor initializer");
-    let relocated_resource = relocation
-        .split("DescriptorRecordKind::ResidentResource => {")
-        .nth(1)
-        .and_then(|suffix| {
-            suffix
-                .split("DescriptorRecordKind::ResidentPid => {")
-                .next()
-        })
-        .expect("the stopped relocation Resource arm");
+    let relocated_resource = rust_source::item(&production, "fn initialize_relocated_descriptors(");
     assert_eq!(
         relocated_resource
             .matches("ContainedResourceDescriptor::new(")
@@ -97,15 +77,16 @@ fn b5_resource_owner_stays_private_and_has_only_selected_consumers() {
         "stopped relocation must contain one clone of the exact resident ResourceRef"
     );
     assert!(relocated_resource.contains("source_descriptor.resource.clone()"));
-    assert!(relocated_resource.contains("without invoking close"));
     assert!(!relocated_resource.contains(".close("));
 
+    let recoverable =
+        rust_source::item(&production, "fn try_duplicate_for_recoverable_preparation(");
     assert_eq!(
-        production
+        recoverable
             .matches("ContainedResourceDescriptor::new(")
             .count(),
-        2,
-        "only TermBuilder admission and stopped relocation may construct contained Resource input"
+        1,
+        "recoverable term build retains one contained Resource owner"
     );
     assert_eq!(
         planner

@@ -5,6 +5,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[allow(dead_code)]
+#[path = "support/rust_source.rs"]
+mod rust_source;
+
 fn rust_sources(root: &Path, output: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(root).expect("source directory") {
         let path = entry.expect("source entry").path();
@@ -17,7 +21,7 @@ fn rust_sources(root: &Path, output: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn b5_binary_owner_stays_private_feature_only_and_unconsumed() {
+fn b5_binary_owner_stays_private_feature_only_and_narrowly_consumed() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace = manifest
         .parent()
@@ -27,6 +31,7 @@ fn b5_binary_owner_stays_private_feature_only_and_unconsumed() {
         fs::read_to_string(manifest.join("src/binary_storage.rs")).expect("binary storage source");
     let storage = fs::read_to_string(manifest.join("src/execution_word/region_set/storage.rs"))
         .expect("B5 storage source");
+    let storage_production = rust_source::production_code(&storage);
     let planner =
         fs::read_to_string(manifest.join("src/execution_word/region_set/storage/fragment_copy.rs"))
             .expect("Fragment copy planner source");
@@ -116,11 +121,22 @@ fn b5_binary_owner_stays_private_feature_only_and_unconsumed() {
         1,
         "proof capture can recover storage only on generation failure"
     );
-    assert_eq!(
-        storage.matches(".owner.clone_exact()").count(),
-        2,
-        "stopped B5 relocation and typed detachment binary-manifest construction clone captured owners"
-    );
+    for (purpose, marker) in [
+        ("binary-match source", "pub fn prepare_binary_match_source("),
+        ("binary-match result", "fn stage_binary_match_range("),
+        (
+            "recoverable term build",
+            "fn try_duplicate_for_recoverable_preparation(",
+        ),
+        ("stopped relocation", "fn initialize_relocated_descriptors("),
+    ] {
+        let owner = rust_source::item(&storage_production, marker);
+        assert_eq!(
+            owner.matches(".owner.clone_exact()").count(),
+            1,
+            "{purpose} owns one exact binary-owner clone"
+        );
+    }
     assert_eq!(
         planner.matches("owner.clone_exact()").count(),
         1,
@@ -137,11 +153,6 @@ fn b5_binary_owner_stays_private_feature_only_and_unconsumed() {
         planner.matches(".clone_exact()").count(),
         1,
         "the Fragment planner has one validated owner clone caller"
-    );
-    assert_eq!(
-        storage.matches(".clone_exact()").count(),
-        2,
-        "stopped B5 relocation and typed detachment manifest construction are the owner clone callers"
     );
     let binary_storage_production = binary_storage
         .split("#[cfg(all(test, feature = \"term-heap-kernel-migration\"))]")
