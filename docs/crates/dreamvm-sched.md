@@ -2347,11 +2347,22 @@ root set.
 `ResidentPersistentTermDetach` is the mutable category for the live words in
 one bounded persistent-term cohort detach. `ResidentLexicalSemantic` covers
 the operands and admitted descendants retained by an ordinary Hybrid pair or
-hash operation. Running collection rewrites both categories. The
-postcollection authority then refreshes their publication-relative semantic
-receipts before either bounded operation resumes, preserving its established
-schedule and progress. Hibernate schemas reject both holders rather than
-inventing a stopped continuation for them.
+hash operation. `ResidentTracePatternDetach` covers the one source role held
+while a nonempty selected trace pattern is detached for compilation. Running
+collection rewrites all three categories. The postcollection authority then
+refreshes each bounded session or publication-relative semantic receipt before
+work resumes, preserving its established schedule and progress. Hibernate
+schemas reject all three holders rather than inventing stopped continuations
+for them.
+
+The trace-pattern materialization boundary installs its one-role cohort under
+the complete running inventory, immediately retries so the following slot
+recounts that new root, and advances the same generation-stamped request until
+the cohort is complete. Only then does the interpreter-owned compiler consume
+the detached source. Once the session is installed, allocation or collection
+retry never re-reads X1. A preinstallation allocation retry may re-read the
+unchanged register root. No registry mutation precedes successful compilation
+and final generation revalidation.
 
 The same complete inventory is retained through the selected destination
 transactions. `ProcessTermScope` consumes it for direct

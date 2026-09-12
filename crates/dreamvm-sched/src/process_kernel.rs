@@ -11908,12 +11908,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         .map_err(|_| RunningOwnedTermDetachFailure::RootInventory)?
     }
 
-    /// Detach and install one exact selected `trace_pattern` source.
+    /// Advance and install one exact selected `trace_pattern` source.
     ///
-    /// The request retains only its generation and X1 role. Every retry
-    /// re-resolves X1 from the still-uncommitted call before withdrawing the
-    /// complete running root inventory. A root-inventory refusal returns the
-    /// request intact; every terminal path clears the interpreter holder.
+    /// The first pass installs a one-role cohort session, then yields so the
+    /// next inventory recounts its live roots. Every later pass refreshes and
+    /// advances that same session. Only the completed immutable source enters
+    /// the compiler; every terminal path clears the interpreter holder.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn install_running_selected_trace_pattern_source(
         &mut self,
@@ -11924,35 +11924,58 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         dreamvm_interp::SelectedTracePatternSourceRequest,
         dreamvm_interp::SelectedTracePatternSourceFailure,
     > {
+        use crate::root_inventory::{
+            RunningSelectedTracePatternDetachFailure as DetachFailure,
+            RunningSelectedTracePatternDetachOutcome as DetachOutcome,
+        };
         use dreamvm_interp::SelectedTracePatternSourceFailure as Failure;
 
-        let source_word = match task.interp.selected_trace_pattern_source_word(&request) {
-            Ok(word) => word,
-            Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        let progress = self.with_running_root_inventory(
+            task,
+            x_extent,
+            y_extent,
+            root_plan,
+            |term_lease, inventory| {
+                inventory.advance_selected_trace_pattern_detach(heap_scope, term_lease, &request)
+            },
+        );
+        let abort = |task: &mut crate::Task<crate::LatencyPolicy>, failure| {
+            let failure = task
+                .interp
+                .abort_selected_trace_pattern_source(&request)
+                .err()
+                .unwrap_or(failure);
+            RunningResidentMaterialization::Fatal(failure)
         };
-        let source = match self.detach_running_owned_term(task, heap_scope, source_word) {
-            Ok(source) => source,
-            Err(RunningOwnedTermDetachFailure::RootInventory) => {
-                return RunningResidentMaterialization::Retry(request);
+        match progress {
+            Ok(Ok(DetachOutcome::Retry { work_charged })) => {
+                task.interp
+                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                RunningResidentMaterialization::Retry(request)
             }
-            Err(RunningOwnedTermDetachFailure::Detach(_)) => {
-                let failure = task
-                    .interp
-                    .abort_selected_trace_pattern_source(&request)
-                    .err()
-                    .unwrap_or(Failure::Detach);
-                return RunningResidentMaterialization::Fatal(failure);
+            Ok(Ok(DetachOutcome::SourceReady { work_charged })) => {
+                task.interp
+                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                RunningResidentMaterialization::Installed
             }
-        };
-        match task
-            .interp
-            .install_selected_trace_pattern_source(request, source)
-        {
-            Ok(()) => RunningResidentMaterialization::Installed,
-            Err((failure, source)) => {
-                drop(source);
-                RunningResidentMaterialization::Fatal(failure)
+            Ok(Err(DetachFailure::Request(failure))) => abort(task, failure),
+            Ok(Err(DetachFailure::Source {
+                failure,
+                work_charged,
+                retry_safe,
+            })) => {
+                task.interp
+                    .charge_reductions(u32::try_from(work_charged).unwrap_or(u32::MAX));
+                if retry_safe {
+                    RunningResidentMaterialization::Retry(request)
+                } else {
+                    drop(failure);
+                    abort(task, Failure::Detach)
+                }
             }
+            Err(_) => RunningResidentMaterialization::Retry(request),
         }
     }
 

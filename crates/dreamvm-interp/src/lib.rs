@@ -2647,9 +2647,6 @@ pub enum SelectedTracePatternSourceFailure {
     /// The source argument is absent from the retained call frame.
     #[error("selected trace-pattern source argument is unavailable")]
     SourceUnavailable,
-    /// The complete running root inventory could not be withdrawn.
-    #[error("selected trace-pattern source root inventory unavailable")]
-    RootInventory,
     /// The source could not be detached into its exact owned carrier.
     #[error("selected trace-pattern source detach failed")]
     Detach,
@@ -4653,6 +4650,8 @@ pub enum InterpreterExecutionRootRole {
     ResidentSendDetach,
     /// Ordered arguments retained by one bounded persistent-term detach.
     ResidentPersistentTermDetach,
+    /// Source retained by one bounded selected trace-pattern detach.
+    ResidentTracePatternDetach,
     /// Load-info source retained until one Rustler init callback owns it.
     ResidentNifInit,
     /// Collision candidate retained by one selected ETS point operation.
@@ -6525,22 +6524,66 @@ struct SelectedTracePatternPlan {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedTracePatternCompileState {
-    AwaitingSource,
+    AwaitingDetach,
+    Detaching(dreamvm_gc::ProcessOwnedTermCohortDetachSession),
     Compiling(SelectedTraceMatchCompileWorkspace),
     Ready(Arc<SelectedTraceMatchProgram>),
 }
 
-/// Process-owned, root-free compile continuation for one selected pattern.
+/// Process-owned compile continuation for one selected pattern.
 ///
-/// Before detachment the source remains solely in X1. Afterwards the compile
-/// workspace or completed program is its sole owner. No resident word or heap
-/// coordinate is copied into this holder.
+/// Before detachment the source remains solely in X1. A bounded detach session
+/// then owns every live source word under the selected root inventory. After
+/// detachment the compiler workspace or completed program is the sole owner.
 #[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedTracePatternCompileHolder {
     generation: core::num::NonZeroU64,
     resume_ip: usize,
     plan: SelectedTracePatternPlan,
+    /// Whether one dispatch attempt has already borne the call opcode cost.
+    call_cost_paid: bool,
     state: SelectedTracePatternCompileState,
+}
+
+/// Record whether a retained trace call has already borne its opcode cost.
+///
+/// The holder invokes this only after detachment reaches Compiling or Ready.
+/// Returning `false` identifies the one dispatch attempt that pays the call;
+/// every later compiler, capacity, or publication retry returns `true`.
+#[cfg(any(feature = "term-heap-kernel-migration", test))]
+fn selected_trace_pattern_call_cost_already_paid(call_cost_paid: &mut bool) -> bool {
+    let already_paid = *call_cost_paid;
+    *call_cost_paid = true;
+    already_paid
+}
+
+#[cfg(test)]
+mod selected_trace_pattern_call_cost_tests {
+    use super::selected_trace_pattern_call_cost_already_paid;
+
+    #[test]
+    fn one_call_cost_survives_pending_capacity_and_publication_retry_work() {
+        let mut call_cost_paid = false;
+        let mut remaining = 100_i32;
+        let mut opcode_cost = 0_i32;
+        let mut bounded_work = 0_i32;
+
+        // AwaitingDetach and Detaching do not invoke the charge gate. The
+        // first compiler attempt does, then Pending, NeedCapacity, and a Ready
+        // generation-conflict retry preserve only their explicit work.
+        for work in [3_i32, 5, 0] {
+            if !selected_trace_pattern_call_cost_already_paid(&mut call_cost_paid) {
+                remaining -= 1;
+                opcode_cost += 1;
+            }
+            remaining -= work;
+            bounded_work += work;
+        }
+
+        assert!(call_cost_paid);
+        assert_eq!(opcode_cost, 1);
+        assert_eq!(100 - remaining, opcode_cost + bounded_work);
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -11472,7 +11515,7 @@ fn assert_yielding_build_capabilities_are_move_only_and_thread_bound() {
 impl InterpreterExecutionRootRole {
     /// Every role in exact ordinal order.
     #[doc(hidden)]
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::XRegister,
         Self::YStack,
         Self::ProcessDictionaryKey,
@@ -11491,6 +11534,7 @@ impl InterpreterExecutionRootRole {
         Self::ResidentMapUpdate,
         Self::ResidentSendDetach,
         Self::ResidentPersistentTermDetach,
+        Self::ResidentTracePatternDetach,
         Self::ResidentNifInit,
         Self::ResidentEts,
         Self::ResidentWritableConstruction,
@@ -13556,7 +13600,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     #[cfg(feature = "term-heap-kernel-migration")]
     next_resident_module_info_generation: Option<core::num::NonZeroU64>,
 
-    /// Root-free selected trace-pattern compiler continuation.
+    /// Selected trace-pattern source detach and compiler continuation.
     #[cfg(feature = "term-heap-kernel-migration")]
     selected_trace_pattern_compile: Option<SelectedTracePatternCompileHolder>,
 
@@ -36030,7 +36074,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             generation,
             resume_ip: self.ip,
             plan,
-            state: SelectedTracePatternCompileState::AwaitingSource,
+            call_cost_paid: false,
+            state: SelectedTracePatternCompileState::AwaitingDetach,
         });
         Err(InterpError::SelectedTracePatternSourceRequested {
             request: SelectedTracePatternSourceRequest {
@@ -36041,52 +36086,180 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         })
     }
 
-    /// Re-resolve the retained X1 source at one exact source request.
     #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    pub fn selected_trace_pattern_source_word(
+    fn validate_selected_trace_pattern_source_request(
         &self,
         request: &SelectedTracePatternSourceRequest,
-    ) -> Result<ExecutionWord, SelectedTracePatternSourceFailure> {
+    ) -> Result<(), SelectedTracePatternSourceFailure> {
         let holder = self
             .selected_trace_pattern_compile
             .as_ref()
             .ok_or(SelectedTracePatternSourceFailure::StaleRequest)?;
-        if holder.generation != request.generation
-            || holder.resume_ip != request.resume_ip
-            || !matches!(
-                holder.state,
-                SelectedTracePatternCompileState::AwaitingSource
-            )
-        {
+        if holder.generation != request.generation || holder.resume_ip != request.resume_ip {
             return Err(SelectedTracePatternSourceFailure::StaleRequest);
         }
-        self.x_regs
+        Ok(())
+    }
+
+    /// Mark the first post-detach dispatch that bears the trace call cost.
+    ///
+    /// The initial source handoff refunds its speculative opcode cost. Once the
+    /// owned source reaches the compiler, the first same-IP dispatch attempt
+    /// pays that cost, including when the budget boundary yields before the
+    /// handler runs. Later compiler, capacity, and publication-conflict retries
+    /// preserve only their explicit bounded work charges.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_trace_pattern_call_cost_already_paid(&mut self, resume_ip: usize) -> bool {
+        let Some(holder) = self.selected_trace_pattern_compile.as_mut() else {
+            return false;
+        };
+        if holder.resume_ip != resume_ip
+            || matches!(
+                holder.state,
+                SelectedTracePatternCompileState::AwaitingDetach
+                    | SelectedTracePatternCompileState::Detaching(_)
+            )
+        {
+            return false;
+        }
+        selected_trace_pattern_call_cost_already_paid(&mut holder.call_cost_paid)
+    }
+
+    /// Whether this request already owns its bounded source detach.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_trace_pattern_detach_installed(
+        &self,
+        request: &SelectedTracePatternSourceRequest,
+    ) -> Result<bool, SelectedTracePatternSourceFailure> {
+        self.validate_selected_trace_pattern_source_request(request)?;
+        let holder = self
+            .selected_trace_pattern_compile
+            .as_ref()
+            .expect("validated selected trace-pattern holder");
+        Ok(matches!(
+            holder.state,
+            SelectedTracePatternCompileState::Detaching(_)
+        ))
+    }
+
+    /// Start one trace-pattern source detach under the exact process owner.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn start_selected_trace_pattern_detach(
+        &mut self,
+        request: &SelectedTracePatternSourceRequest,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        Result<(), dreamvm_gc::ProcessOwnedTermCohortDetachFailure>,
+        SelectedTracePatternSourceFailure,
+    > {
+        self.validate_selected_trace_pattern_source_request(request)?;
+        if !matches!(
+            self.selected_trace_pattern_compile
+                .as_ref()
+                .expect("validated selected trace-pattern holder")
+                .state,
+            SelectedTracePatternCompileState::AwaitingDetach
+        ) {
+            return Err(SelectedTracePatternSourceFailure::StaleRequest);
+        }
+        let source = self
+            .x_regs
             .get(1)
             .copied()
-            .ok_or(SelectedTracePatternSourceFailure::SourceUnavailable)
+            .ok_or(SelectedTracePatternSourceFailure::SourceUnavailable)?;
+        let detach = match heap_scope.start_owned_term_cohort_detach(lease, &[source]) {
+            Ok(detach) => detach,
+            Err(failure) => return Ok(Err(failure)),
+        };
+        self.selected_trace_pattern_compile
+            .as_mut()
+            .expect("validated selected trace-pattern holder")
+            .state = SelectedTracePatternCompileState::Detaching(detach);
+        Ok(Ok(()))
+    }
+
+    /// Lend the exact bounded source detach inside its compile holder.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn with_selected_trace_pattern_detach_mut<R>(
+        &mut self,
+        request: &SelectedTracePatternSourceRequest,
+        use_detach: impl FnOnce(&mut dreamvm_gc::ProcessOwnedTermCohortDetachSession) -> R,
+    ) -> Result<R, SelectedTracePatternSourceFailure> {
+        self.validate_selected_trace_pattern_source_request(request)?;
+        let SelectedTracePatternCompileState::Detaching(detach) = &mut self
+            .selected_trace_pattern_compile
+            .as_mut()
+            .expect("validated selected trace-pattern holder")
+            .state
+        else {
+            return Err(SelectedTracePatternSourceFailure::StaleRequest);
+        };
+        Ok(use_detach(detach))
+    }
+
+    /// Withdraw a ready source detach for immutable publication.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_selected_trace_pattern_detach(
+        &mut self,
+        request: &SelectedTracePatternSourceRequest,
+    ) -> Result<dreamvm_gc::ProcessOwnedTermCohortDetachSession, SelectedTracePatternSourceFailure>
+    {
+        self.validate_selected_trace_pattern_source_request(request)?;
+        let holder = self
+            .selected_trace_pattern_compile
+            .as_mut()
+            .expect("validated selected trace-pattern holder");
+        let state = core::mem::replace(
+            &mut holder.state,
+            SelectedTracePatternCompileState::AwaitingDetach,
+        );
+        match state {
+            SelectedTracePatternCompileState::Detaching(detach) => Ok(detach),
+            state => {
+                holder.state = state;
+                Err(SelectedTracePatternSourceFailure::StaleRequest)
+            }
+        }
     }
 
     /// Install the exact detached source into its process-owned compiler.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn install_selected_trace_pattern_source(
+    pub fn finish_selected_trace_pattern_detach(
         &mut self,
-        request: SelectedTracePatternSourceRequest,
-        source: OwnedTerm,
-    ) -> Result<(), (SelectedTracePatternSourceFailure, OwnedTerm)> {
-        let Some(holder) = self.selected_trace_pattern_compile.as_mut() else {
-            return Err((SelectedTracePatternSourceFailure::StaleRequest, source));
-        };
-        if holder.generation != request.generation
-            || holder.resume_ip != request.resume_ip
-            || !matches!(
-                holder.state,
-                SelectedTracePatternCompileState::AwaitingSource
-            )
-        {
-            return Err((SelectedTracePatternSourceFailure::StaleRequest, source));
+        request: &SelectedTracePatternSourceRequest,
+        cohort: dreamvm_term::OwnedTermCohort,
+    ) -> Result<
+        (),
+        (
+            SelectedTracePatternSourceFailure,
+            dreamvm_term::OwnedTermCohort,
+        ),
+    > {
+        if let Err(failure) = self.validate_selected_trace_pattern_source_request(request) {
+            return Err((failure, cohort));
         }
+        let holder = self
+            .selected_trace_pattern_compile
+            .as_mut()
+            .expect("validated selected trace-pattern holder");
+        if !matches!(
+            holder.state,
+            SelectedTracePatternCompileState::AwaitingDetach
+        ) || cohort.len() != 1
+        {
+            return Err((SelectedTracePatternSourceFailure::StaleRequest, cohort));
+        }
+        let mut sources = cohort.into_terms();
+        let source = sources
+            .next()
+            .expect("a one-source trace-pattern cohort retains its source");
+        assert!(sources.next().is_none());
         holder.state =
             SelectedTracePatternCompileState::Compiling(SelectedTraceMatchCompileWorkspace::new(
                 source,
@@ -36106,13 +36279,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .selected_trace_pattern_compile
             .as_ref()
             .ok_or(SelectedTracePatternSourceFailure::StaleRequest)?;
-        if holder.generation != request.generation
-            || holder.resume_ip != request.resume_ip
-            || !matches!(
-                holder.state,
-                SelectedTracePatternCompileState::AwaitingSource
-            )
-        {
+        if holder.generation != request.generation || holder.resume_ip != request.resume_ip {
             return Err(SelectedTracePatternSourceFailure::StaleRequest);
         }
         self.selected_trace_pattern_compile = None;
@@ -42631,6 +42798,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     });
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
+                if let Some(SelectedTracePatternCompileState::Detaching(detach)) = self
+                    .selected_trace_pattern_compile
+                    .as_mut()
+                    .map(|holder| &mut holder.state)
+                {
+                    detach.visit_roots_mut(|root| {
+                        visit(
+                            InterpreterExecutionRootRole::ResidentTracePatternDetach,
+                            root,
+                        );
+                    });
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
                 {
                     let geometry = self.resident_lexical_semantic.postcollection_geometry();
                     let ResidentLexicalSemanticHolder {
@@ -42772,6 +42952,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 assert!(
                     self.resident_persistent_term.is_none(),
                     "hibernate root scope excludes persistent-term settlement"
+                );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                assert!(
+                    self.selected_trace_pattern_compile.is_none(),
+                    "hibernate root scope excludes trace-pattern source settlement"
                 );
                 #[cfg(feature = "term-heap-kernel-migration")]
                 assert!(
@@ -42957,6 +43142,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 _ => 0,
                             }
                         });
+                    counts[InterpreterExecutionRootRole::ResidentTracePatternDetach as usize] =
+                        self.selected_trace_pattern_compile
+                            .as_ref()
+                            .map_or(0, |holder| match &holder.state {
+                                SelectedTracePatternCompileState::Detaching(detach) => {
+                                    detach.root_count()
+                                }
+                                _ => 0,
+                            });
                     counts[InterpreterExecutionRootRole::ResidentLexicalSemantic as usize] =
                         self.resident_lexical_semantic.root_count();
                     counts[InterpreterExecutionRootRole::ResidentNifInit as usize] = self
@@ -43051,6 +43245,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 assert!(
                     self.resident_persistent_term.is_none(),
                     "hibernate root scope excludes persistent-term settlement"
+                );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                assert!(
+                    self.selected_trace_pattern_compile.is_none(),
+                    "hibernate root scope excludes trace-pattern source settlement"
                 );
                 #[cfg(feature = "term-heap-kernel-migration")]
                 assert!(
@@ -43199,6 +43398,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.resident_lexical_semantic.clear();
         self.resident_ets = None;
         self.parked_resident_ets_folds.clear();
+        self.selected_trace_pattern_compile = None;
         self.exception = Some(exception);
     }
 
@@ -47988,7 +48188,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         ip,
                         PreparedLexicalSemanticPurpose::ExactEquality,
                     )
-                });
+                })
+                || self
+                    .process
+                    .selected_trace_pattern_call_cost_already_paid(ip);
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             let semantic_continuation = false;
             let cost = if semantic_continuation {
@@ -48260,6 +48463,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 )) => {
                     // The table operation has not executed. Its same-IP
                     // terminal replay bears the sole opcode reduction charge.
+                    self.process.fcalls = fcalls_before_instruction;
+                    self.save_dispatch_module();
+                    return Err(e);
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Err(DispatchStop::Error(
+                    e @ InterpError::SelectedTracePatternSourceRequested { .. },
+                )) => {
+                    // Source detachment is preparation for this exact trace
+                    // call. Same-IP replay bears the sole opcode reduction.
                     self.process.fcalls = fcalls_before_instruction;
                     self.save_dispatch_module();
                     return Err(e);
@@ -61220,7 +61433,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .as_mut()
                     .expect("selected trace-pattern holder remains installed");
                 match &mut holder.state {
-                    SelectedTracePatternCompileState::AwaitingSource => {
+                    SelectedTracePatternCompileState::AwaitingDetach
+                    | SelectedTracePatternCompileState::Detaching(_) => {
                         return Err(SelectedTracePatternSourceFailure::StaleRequest.into());
                     }
                     SelectedTracePatternCompileState::Ready(_) => None,
@@ -61301,7 +61515,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 SelectedTracePatternCompileState::Ready(program) => {
                     Some(program.supports_rootless_call_v1())
                 }
-                SelectedTracePatternCompileState::AwaitingSource
+                SelectedTracePatternCompileState::AwaitingDetach
+                | SelectedTracePatternCompileState::Detaching(_)
                 | SelectedTracePatternCompileState::Compiling(_) => None,
             })
             == Some(false)
@@ -61365,6 +61580,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             expected_vm_generation: conflict.current_generation,
                             ..holder.plan
                         },
+                        call_cost_paid: holder.call_cost_paid,
                         state: SelectedTracePatternCompileState::Ready(program),
                     });
                 Err(InterpError::SelectedTraceSemanticService {

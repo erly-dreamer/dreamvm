@@ -14,7 +14,8 @@
     higher_order_target/1,
     apply_entry/2,
     apply_target/1,
-    tracer/1
+    tracer/1,
+    install_one/0
 ]).
 
 local_call_target(Tracer) ->
@@ -112,6 +113,14 @@ install_patterns() ->
     ],
     [1 = erlang:trace_pattern(Target, [{'_', [], []}], [local]) || Target <- Targets],
     ok.
+
+install_one() ->
+    erts_internal:garbage_collect(major),
+    erlang:trace_pattern(
+        {?MODULE, local_call_target, 1},
+        [{'_', [], []}],
+        [local]
+    ).
 
 run() ->
     Parent = self(),

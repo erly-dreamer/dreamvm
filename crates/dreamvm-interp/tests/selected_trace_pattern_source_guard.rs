@@ -85,34 +85,6 @@ fn has_immediate_attribute(source: &str, item_start: usize, attribute: &str) -> 
 }
 
 #[test]
-fn trace_pattern_source_is_role_only_until_exact_detachment() {
-    let interp = read("crates/dreamvm-interp/src/lib.rs");
-    let request = declaration_body(&interp, "pub struct SelectedTracePatternSourceRequest");
-    let holder = declaration_body(&interp, "struct SelectedTracePatternCompileHolder");
-
-    for source_owner in ["ExecutionWord", "Term", "OffHeapTerm", "OwnedTerm"] {
-        assert!(
-            !request.contains(source_owner),
-            "source request must not retain {source_owner}"
-        );
-    }
-    for raw_owner in ["ExecutionWord", "Term", "OffHeapTerm"] {
-        assert!(
-            !holder.contains(raw_owner),
-            "compile holder must not retain {raw_owner}"
-        );
-    }
-    assert!(holder.contains("state: SelectedTracePatternCompileState"));
-
-    let source_word = declaration_body(&interp, "pub fn selected_trace_pattern_source_word");
-    assert!(source_word.contains("self.x_regs"));
-    assert!(source_word.contains(".get(1)"));
-    assert!(source_word.contains(".copied()"));
-    assert!(!source_word.contains("clone"));
-    assert!(!source_word.contains("OwnedTerm"));
-}
-
-#[test]
 fn trace_pattern_publication_is_vm_and_generation_qualified() {
     let provider = read("crates/dreamvm-bif-erlang/src/trace.rs");
     let publish = declaration_body(
@@ -129,9 +101,14 @@ fn trace_pattern_publication_is_vm_and_generation_qualified() {
 
     let interp = read("crates/dreamvm-interp/src/lib.rs");
     let intercept = declaration_body(&interp, "fn try_intercept_selected_trace_pattern");
+    let holder = declaration_body(&interp, "struct SelectedTracePatternCompileHolder");
     assert!(intercept.contains("let (Some(vm), Some(terms))"));
     assert!(intercept.contains("publish_selected_call_pattern_if_generation"));
     assert!(intercept.contains("downcast_arc::<SelectedTraceMatchProgram>()"));
+    assert!(holder.contains("call_cost_paid: bool"));
+    assert!(interp.contains("selected_trace_pattern_call_cost_already_paid(ip)"));
+    assert!(intercept.contains("call_cost_paid: holder.call_cost_paid"));
+    assert!(intercept.contains("charge_reductions(u32::try_from(work_charged)"));
     assert!(!intercept.contains("trace_vm()"));
     assert!(!intercept.contains("current_vm"));
 }
@@ -144,7 +121,7 @@ fn result_immediate_uses_only_the_exact_process_term_context() {
     assert!(!context_small.contains("execution_word_proof"));
 
     let interp = read("crates/dreamvm-interp/src/lib.rs");
-    let finish = declaration_body(&interp, "fn finish_selected_trace_pattern");
+    let finish = declaration_body(&interp, "fn finish_selected_trace_pattern(");
     assert!(finish.contains("ctx.term_context"));
     assert!(finish.contains(".small_word(count)"));
     assert!(!finish.contains("ExecutionWord::small"));

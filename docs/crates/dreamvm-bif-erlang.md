@@ -871,8 +871,10 @@ ambient compatibility registry. Its current `erlang:trace/3` contract accepts
 an exact pid, a boolean, and only `call`, `arity`, and one pid tracer option.
 Enabling requires both `call` and `arity`; every unsupported flag or option is
 rejected before process or registry mutation. Selected `trace_pattern` compiles
-nonempty source through the owned ETS compiler and publishes it only when the
-program is the live rootless local-call subset. Generation conflicts return the
+nonempty source through one process-owned cohort detach and the owned ETS
+compiler, then publishes it only when the program is the live rootless
+local-call subset. The source remains in the complete scheduler root inventory
+through allocation retry and collection. Generation conflicts return the
 unpublished program intact for a same-instruction retry. The resulting
 breakpoint applies uniformly to labelled BEAM entry, local and external fun,
 higher-order callback, dynamic apply, native BIF, process BIF, and interpreter

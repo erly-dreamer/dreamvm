@@ -138,6 +138,7 @@ define_root_categories! {
     ResidentMapUpdate => (MutableSlots, "resident_map_update"),
     ResidentSendDetach => (MutableSlots, "resident_send_detach"),
     ResidentPersistentTermDetach => (MutableSlots, "resident_persistent_term_detach"),
+    ResidentTracePatternDetach => (MutableSlots, "resident_trace_pattern_detach"),
     ResidentLexicalSemantic => (MutableSlots, "resident_lexical_semantic"),
     ResidentNifInit => (MutableSlots, "resident_nif_init"),
     ResidentEts => (MutableSlots, "resident_ets"),
@@ -2077,6 +2078,10 @@ impl RootCountPlan {
                 RootCategory::ResidentPersistentTermDetach,
             ),
             (
+                InterpreterExecutionRootRole::ResidentTracePatternDetach,
+                RootCategory::ResidentTracePatternDetach,
+            ),
+            (
                 InterpreterExecutionRootRole::ResidentLexicalSemantic,
                 RootCategory::ResidentLexicalSemantic,
             ),
@@ -3356,7 +3361,7 @@ pub(crate) enum RunningResidentPersistentTermDetachFailure {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn persistent_term_detach_allocation_failure(
+fn cohort_detach_allocation_failure(
     failure: &dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
 ) -> bool {
     matches!(
@@ -3376,6 +3381,24 @@ fn persistent_term_detach_allocation_failure(
 pub(crate) enum RunningResidentPersistentTermDetachOutcome {
     Retry { work_charged: usize },
     SourcesReady { work_charged: usize },
+}
+
+/// Why the complete running inventory could not advance a trace-pattern source.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum RunningSelectedTracePatternDetachFailure {
+    Request(dreamvm_interp::SelectedTracePatternSourceFailure),
+    Source {
+        failure: dreamvm_gc::ProcessOwnedTermCohortDetachFailure,
+        work_charged: usize,
+        retry_safe: bool,
+    },
+}
+
+/// One bounded selected trace-pattern source detach step.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum RunningSelectedTracePatternDetachOutcome {
+    Retry { work_charged: usize },
+    SourceReady { work_charged: usize },
 }
 
 /// Why the complete running inventory could not qualify one native send.
@@ -4472,7 +4495,7 @@ impl<'roots> RunningRootInventory<'roots> {
                 .map_err(RunningResidentPersistentTermDetachFailure::Request)?
                 .map_err(
                     |failure| RunningResidentPersistentTermDetachFailure::Source {
-                        retry_safe: persistent_term_detach_allocation_failure(&failure),
+                        retry_safe: cohort_detach_allocation_failure(&failure),
                         failure,
                         work_charged: 0,
                     },
@@ -4488,7 +4511,7 @@ impl<'roots> RunningRootInventory<'roots> {
             .map_err(RunningResidentPersistentTermDetachFailure::Request)?
             .map_err(
                 |failure| RunningResidentPersistentTermDetachFailure::Source {
-                    retry_safe: persistent_term_detach_allocation_failure(&failure),
+                    retry_safe: cohort_detach_allocation_failure(&failure),
                     failure,
                     work_charged: 0,
                 },
@@ -4500,7 +4523,7 @@ impl<'roots> RunningRootInventory<'roots> {
             .map_err(RunningResidentPersistentTermDetachFailure::Request)?
             .map_err(
                 |failure| RunningResidentPersistentTermDetachFailure::Source {
-                    retry_safe: persistent_term_detach_allocation_failure(&failure),
+                    retry_safe: cohort_detach_allocation_failure(&failure),
                     failure,
                     work_charged: refresh_work,
                 },
@@ -4528,7 +4551,7 @@ impl<'roots> RunningRootInventory<'roots> {
                     .map_err(RunningResidentPersistentTermDetachFailure::Request)?
                     .map_err(
                         |failure| RunningResidentPersistentTermDetachFailure::Source {
-                            retry_safe: persistent_term_detach_allocation_failure(&failure),
+                            retry_safe: cohort_detach_allocation_failure(&failure),
                             failure,
                             work_charged: charged(work_charged),
                         },
@@ -4555,7 +4578,7 @@ impl<'roots> RunningRootInventory<'roots> {
                     .map_err(RunningResidentPersistentTermDetachFailure::Request)?
                     .map_err(
                         |failure| RunningResidentPersistentTermDetachFailure::Source {
-                            retry_safe: persistent_term_detach_allocation_failure(&failure),
+                            retry_safe: cohort_detach_allocation_failure(&failure),
                             failure,
                             work_charged: charged(work_charged),
                         },
@@ -4587,6 +4610,155 @@ impl<'roots> RunningRootInventory<'roots> {
                     return Err(RunningResidentPersistentTermDetachFailure::Request(failure));
                 }
                 RunningResidentPersistentTermDetachOutcome::SourcesReady {
+                    work_charged: charged(work_charged),
+                }
+            }
+        };
+        drop((process, zero, table));
+        Ok(outcome)
+    }
+
+    /// Advance one selected trace-pattern source without argument replay.
+    pub(crate) fn advance_selected_trace_pattern_detach(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        request: &dreamvm_interp::SelectedTracePatternSourceRequest,
+    ) -> Result<
+        RunningSelectedTracePatternDetachOutcome,
+        RunningSelectedTracePatternDetachFailure,
+    > {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a trace-pattern detach requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a trace-pattern detach retains its complete running root plan"
+        );
+
+        if !interp
+            .selected_trace_pattern_detach_installed(request)
+            .map_err(RunningSelectedTracePatternDetachFailure::Request)?
+        {
+            interp
+                .start_selected_trace_pattern_detach(request, heap_scope, term_lease)
+                .map_err(RunningSelectedTracePatternDetachFailure::Request)?
+                .map_err(|failure| RunningSelectedTracePatternDetachFailure::Source {
+                    retry_safe: cohort_detach_allocation_failure(&failure),
+                    failure,
+                    work_charged: 0,
+                })?;
+            drop((process, zero, table));
+            return Ok(RunningSelectedTracePatternDetachOutcome::Retry { work_charged: 0 });
+        }
+
+        let refresh_work = interp
+            .with_selected_trace_pattern_detach_mut(request, |detach| {
+                heap_scope.refresh_owned_term_cohort_detach_after_collection(term_lease, detach)
+            })
+            .map_err(RunningSelectedTracePatternDetachFailure::Request)?
+            .map_err(|failure| RunningSelectedTracePatternDetachFailure::Source {
+                retry_safe: cohort_detach_allocation_failure(&failure),
+                failure,
+                work_charged: 0,
+            })?;
+        let progress = interp
+            .with_selected_trace_pattern_detach_mut(request, |detach| {
+                heap_scope.advance_owned_term_cohort_detach(term_lease, detach)
+            })
+            .map_err(RunningSelectedTracePatternDetachFailure::Request)?
+            .map_err(|failure| RunningSelectedTracePatternDetachFailure::Source {
+                retry_safe: cohort_detach_allocation_failure(&failure),
+                failure,
+                work_charged: refresh_work,
+            })?;
+        let charged = |work| {
+            refresh_work
+                .checked_add(work)
+                .expect("trace-pattern detach charge fits usize")
+        };
+        let outcome = match progress {
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Pending { work_charged }
+            | dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedEntryAllocation {
+                work_charged,
+            } => RunningSelectedTracePatternDetachOutcome::Retry {
+                work_charged: charged(work_charged),
+            },
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedCapacity {
+                work_charged,
+                need,
+            } => {
+                interp
+                    .with_selected_trace_pattern_detach_mut(request, |detach| {
+                        heap_scope.reserve_owned_term_cohort_detach_capacity(detach, need)
+                    })
+                    .map_err(RunningSelectedTracePatternDetachFailure::Request)?
+                    .map_err(|failure| RunningSelectedTracePatternDetachFailure::Source {
+                        retry_safe: cohort_detach_allocation_failure(&failure),
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
+                RunningSelectedTracePatternDetachOutcome::Retry {
+                    work_charged: charged(work_charged),
+                }
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::NeedResidentSemanticRoot {
+                work_charged,
+                need,
+                placeholder_prepared,
+            } => {
+                interp
+                    .with_selected_trace_pattern_detach_mut(request, |detach| {
+                        if placeholder_prepared {
+                            heap_scope.fulfill_owned_term_cohort_detach_semantic_root(
+                                term_lease, detach, &need,
+                            )
+                        } else {
+                            heap_scope.prepare_owned_term_cohort_detach_semantic_root(detach, &need)
+                        }
+                    })
+                    .map_err(RunningSelectedTracePatternDetachFailure::Request)?
+                    .map_err(|failure| RunningSelectedTracePatternDetachFailure::Source {
+                        retry_safe: cohort_detach_allocation_failure(&failure),
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
+                RunningSelectedTracePatternDetachOutcome::Retry {
+                    work_charged: charged(work_charged),
+                }
+            }
+            dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready { work_charged } => {
+                let detach = interp
+                    .take_selected_trace_pattern_detach(request)
+                    .map_err(RunningSelectedTracePatternDetachFailure::Request)?;
+                let cohort = heap_scope
+                    .finish_owned_term_cohort_detach(term_lease, detach)
+                    .map_err(|failure| RunningSelectedTracePatternDetachFailure::Source {
+                        retry_safe: false,
+                        failure,
+                        work_charged: charged(work_charged),
+                    })?;
+                if let Err((failure, cohort)) =
+                    interp.finish_selected_trace_pattern_detach(request, cohort)
+                {
+                    drop(cohort);
+                    return Err(RunningSelectedTracePatternDetachFailure::Request(failure));
+                }
+                RunningSelectedTracePatternDetachOutcome::SourceReady {
                     work_charged: charged(work_charged),
                 }
             }
@@ -5150,6 +5322,9 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 }
                 InterpreterExecutionRootRole::ResidentPersistentTermDetach => {
                     RootCategory::ResidentPersistentTermDetach
+                }
+                InterpreterExecutionRootRole::ResidentTracePatternDetach => {
+                    RootCategory::ResidentTracePatternDetach
                 }
                 InterpreterExecutionRootRole::ResidentLexicalSemantic => {
                     RootCategory::ResidentLexicalSemantic
@@ -5727,7 +5902,7 @@ mod tests {
 
     #[test]
     fn category_table_is_an_exact_ordinal_bijection() {
-        assert_eq!(RootCategory::COUNT, 57);
+        assert_eq!(RootCategory::COUNT, 58);
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_eq!(RootZeroCategorySet::current_contract().len(), 11);
         #[cfg(feature = "term-heap-kernel-migration")]

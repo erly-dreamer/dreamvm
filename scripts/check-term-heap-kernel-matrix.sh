@@ -219,6 +219,12 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration \
     --test selected_persistent_term_hybrid_detach
 require_and_run_exact_test \
+    selected_trace_pattern_source_detach \
+    trace_pattern_source_survives_major_gc_before_publication \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_call_trace_oracle
+require_and_run_exact_test \
     selected_stock_error_handler_retry \
     stock_error_handler_retry_applies_the_newly_current_target \
     cargo test -p dreamvm-sched --no-default-features \

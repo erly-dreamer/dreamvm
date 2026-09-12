@@ -88,6 +88,16 @@ refreshes the workspace's publication-relative identities while preserving
 its schedule and cursor. Success, guard branching, exception, cancellation,
 and fatal containment each retire the holder once.
 
+Selected nonempty `trace_pattern` source compilation follows the same resident
+ownership law without sharing the lexical semantic holder. The call first
+installs one bounded source-detach session for X1 and yields so the next slot
+recounts that new root. Collection rewrites and refreshes the session before
+detachment resumes. Only the completed one-role owned cohort enters the match
+compiler, and publication, rejection, cancellation, and fatal containment each
+consume the trace holder once. The initial scheduler handoff restores the
+pre-instruction reduction budget; bounded detachment and compilation retain
+their own work charges, while same-instruction replay pays the call cost once.
+
 `Process` is the ordinary `LatencyPolicy` specialization. The scheduler keeps
 process ownership outside this crate and lends the interpreter the tables and
 services required for the current slot.
@@ -874,8 +884,9 @@ exceptions settle through the same resident transaction authority.
 It also admits any unpublished or ready resident operand and module-info
 result, plus the stable source and ordered case cohort for a retried
 `select_val`. Hibernate asserts that all one-shot holders are absent.
-Persistent-term settlement and rooted lexical semantic work must likewise
-reach a terminal or abort before either hibernate root scope can be minted.
+Persistent-term settlement, trace-pattern source compilation, and rooted
+lexical semantic work must likewise reach a terminal or abort before either
+hibernate root scope can be minted.
 Fresh native-record construction adds its supplied resident fields and final
 result to the same running inventory. Defaults remain qualified through the
 exact defining `ActivatedExecutionModule`, including a foreign active
