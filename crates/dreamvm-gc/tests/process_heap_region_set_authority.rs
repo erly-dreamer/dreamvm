@@ -12,9 +12,9 @@ use dreamvm_gc::{INITIAL_HEAP_SIZE, ProcessHeap, ProcessRegionPostCollection, Ro
 use dreamvm_term::external_manifest::ExternalManifestVmOwner;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
-    ActivatedModuleLiteralCohort, ActivatedModuleLiteralSelection, AtomIndex, FragmentObjectShape,
-    FragmentReferenceKind, FragmentRootShape, FragmentVmDomain, FragmentVmOwner,
-    ModuleLiteralActivationIdentity, ModuleLiteralInput,
+    ActivatedModuleLiteralCohort, ActivatedModuleLiteralSelection, AtomIndex, ExecutionWord,
+    FragmentObjectShape, FragmentReferenceKind, FragmentRootShape, FragmentVmDomain,
+    FragmentVmOwner, ModuleLiteralActivationIdentity, ModuleLiteralInput,
     ModuleLiteralValueBatchPreparationRejection, ObjectKind, OwnedBinaryBytes, OwnedBitstringBytes,
     OwnedTerm, OwnedTermCohort, OwnedTermCohortRejection, OwnedTermImportBatchPreparationRejection,
     OwnedTermInstallPreparationRejection, PreparedModuleLiteralValueBatch, PreparedTermBuildPlan,
@@ -209,6 +209,42 @@ fn sealed_inline_io_reply_fragment(
         .unwrap()
         .seal()
         .unwrap()
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn binary_term_build_plan(bytes: Vec<u8>) -> PreparedTermBuildPlan {
+    PreparedTermBuildPlan::build(0, |builder, roots| {
+        assert!(roots.is_empty());
+        let binary = builder.binary(OwnedBinaryBytes::from_vec(bytes))?;
+        builder.select_result(binary)
+    })
+    .unwrap()
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn install_resident_binary(
+    heap: &mut ProcessHeap,
+    lease: &SchedulerTermLease,
+    bytes: Vec<u8>,
+) -> ExecutionWord {
+    let plan = binary_term_build_plan(bytes);
+    let commit = heap
+        .with_term_scope(|mut scope| {
+            scope
+                .prepare_term_build(
+                    lease,
+                    plan,
+                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                    |_admission| Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+        })
+        .unwrap();
+    let mut output = heap.with_term_scope(|scope| scope.nil());
+    commit.into_parts().0.publish_into(&mut output);
+    output
 }
 
 #[test]
@@ -2172,6 +2208,59 @@ fn process_heap_region_set_is_joined_to_its_scheduler_term_domain() {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 #[test]
+fn selected_collections_settle_all_five_binary_vheap_words_from_physical_totals() {
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    for kind in [
+        RegionSetCollectionKind::Minor,
+        RegionSetCollectionKind::Full,
+        RegionSetCollectionKind::Hibernate,
+    ] {
+        let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        assert_eq!(
+            heap.with_term_scope(|mut scope| scope.set_min_bin_vheap_size(75_113)),
+            dreamvm_gc::BIN_VH_MIN_SIZE
+        );
+        let mut root = install_resident_binary(&mut heap, &lease, vec![0x5a; 65]);
+        let before = heap.observation();
+        assert_eq!(before.bin_vheap, 65 / core::mem::size_of::<usize>());
+        assert_eq!(before.bin_old_vheap, 0);
+        assert_eq!(before.min_bin_vheap_size, 75_113);
+
+        heap.collect_with_region_root_inventory(&lease, kind, |admission| {
+            admission.admit(root).unwrap();
+            let mut roots = Rootset::with_capacity(1);
+            roots.push(&mut root);
+            Ok::<_, core::convert::Infallible>((roots, ProcessRegionPostCollection::none()))
+        })
+        .unwrap();
+        let after = heap.observation();
+        assert_eq!(after.min_bin_vheap_size, 75_113);
+        assert_eq!(after.bin_vheap_size, 75_113);
+        match kind {
+            RegionSetCollectionKind::Minor => {
+                assert_eq!(after.bin_vheap, 0);
+                assert_eq!(after.bin_old_vheap, 65 / core::mem::size_of::<usize>());
+                assert_eq!(after.bin_old_vheap_size, dreamvm_gc::BIN_VH_MIN_SIZE);
+            }
+            RegionSetCollectionKind::Full | RegionSetCollectionKind::Hibernate => {
+                assert_eq!(after.bin_vheap, 65 / core::mem::size_of::<usize>());
+                assert_eq!(after.bin_old_vheap, 0);
+                assert_eq!(after.bin_old_vheap_size, 75_113);
+            }
+        }
+        heap.with_term_scope(|mut scope| {
+            scope
+                .with_term_ref(root, |term| {
+                    assert_eq!(term.as_binary_bytes().unwrap().unwrap().len(), 65)
+                })
+                .unwrap()
+        });
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
 fn process_term_ref_is_lexical_owner_joined_and_read_only() {
     let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
@@ -2411,28 +2500,7 @@ fn direct_binary_builder_settles_all_five_vheap_policy_words_once() {
     let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
     heap.with_term_scope(|mut scope| scope.set_min_bin_vheap_size(50_000));
     let policy_before = heap.observation();
-    let mut output = heap.with_term_scope(|scope| scope.nil());
-    let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
-        assert!(roots.is_empty());
-        let binary = builder.binary(OwnedBinaryBytes::from_vec(vec![0x5a; 65]))?;
-        builder.select_result(binary)
-    })
-    .unwrap();
-    let commit = heap
-        .with_term_scope(|mut scope| {
-            scope
-                .prepare_term_build(
-                    &lease,
-                    plan,
-                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
-                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-                    |_admission| Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0)),
-                )
-                .unwrap()
-                .build()
-        })
-        .unwrap();
-    commit.into_parts().0.publish_into(&mut output);
+    let output = install_resident_binary(&mut heap, &lease, vec![0x5a; 65]);
 
     let policy_after = heap.observation();
     assert_eq!(policy_after.bin_vheap, policy_before.bin_vheap + 65 / 8);

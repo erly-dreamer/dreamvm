@@ -1256,6 +1256,8 @@ pub struct ProcessHeapObservation {
     pub heap_bytes: usize,
     pub minor_gcs: u16,
     pub fullsweep_after: u16,
+    /// Process-owned floor for both binary virtual-heap limits.
+    pub min_bin_vheap_size: usize,
     pub gc_info: GcInfoSnapshot,
 }
 
@@ -1372,6 +1374,7 @@ impl ProcessHeapObservation {
             heap_bytes: total_heap_size * WORD_BYTES,
             minor_gcs: heap.minor_gcs,
             fullsweep_after: heap.max_minor_gcs,
+            min_bin_vheap_size: heap.min_bin_vheap_size,
             gc_info: GcInfoSnapshot {
                 old_heap_block_size: heap.old_limit,
                 heap_block_size: heap.young_limit,
@@ -1893,22 +1896,6 @@ pub struct ProcessFlags {
     /// OTP: the `process_flag_2` `am_fullsweep_after` arm and `MAX_GEN_GCS` /
     /// `erts_set_gc_state`.
     pub fullsweep_after: Option<u32>,
-
-    /// `process_flag(min_bin_vheap_size, N)`: minimum binary virtual heap size.
-    ///
-    /// In BEAM, binaries larger than 64 bytes live off the process heap and are
-    /// reference-counted; the virtual heap size tracks how much binary payload
-    /// the process references. DREAM models the same split (`Arc<[u8]>`-backed
-    /// payload, charged at `orig_size / sizeof(Eterm)`), so this flag is the
-    /// FLOOR under both of [`ProcessHeap`]'s virtual-heap limits: it is applied
-    /// to the heap at spawn and whenever `process_flag/2` changes it, and a
-    /// collection never resizes a limit below it.
-    ///
-    /// Stored already rounded through `erts_next_heap_size`, matching what OTP
-    /// reports back from `process_info(min_bin_vheap_size)`.
-    ///
-    /// OTP: `min_vheap_size`.
-    pub min_bin_vheap_size: usize,
 
     /// `process_flag(message_queue_data, Mode)` -- mailbox storage policy.
     ///
@@ -2590,12 +2577,6 @@ impl Default for ProcessFlags {
             max_heap_size_kill: true,
             max_heap_size_error_logger: true,
             fullsweep_after: None,
-            // OTP default: BIN_VH_MIN_SIZE = erts_next_heap_size(VH_DEFAULT_SIZE=32768, 0) = 46422.
-            // `erl_init.c:809` sets this at startup; a fresh process inherits the
-            // VM-wide default (see `SpawnDefaults::min_bin_vheap_size`). The prior
-            // `INITIAL_HEAP_SIZE` (233) value was wrong and only survived because the
-            // production spawn path explicitly overwrites this field from `SpawnDefaults`.
-            min_bin_vheap_size: dreamvm_gc::BIN_VH_MIN_SIZE,
             message_queue_data_off_heap: false,
             gc_request: None,
             save_calls_depth: None,
@@ -2630,7 +2611,6 @@ impl ProcessFlags {
             max_heap_size_kill,
             max_heap_size_error_logger,
             fullsweep_after,
-            min_bin_vheap_size,
             message_queue_data_off_heap,
             gc_request,
             save_calls_depth,
@@ -2654,7 +2634,6 @@ impl ProcessFlags {
         let _: &bool = max_heap_size_kill;
         let _: &bool = max_heap_size_error_logger;
         let _: &Option<u32> = fullsweep_after;
-        let _: &usize = min_bin_vheap_size;
         let _: &bool = message_queue_data_off_heap;
         let _: &Option<GcRequest> = gc_request;
         let _: &Option<usize> = save_calls_depth;
@@ -5729,7 +5708,7 @@ impl Process {
             minor_gcs: heap.minor_gcs,
             fullsweep_after: heap.max_minor_gcs,
             min_heap_size: self.flags.min_heap_size,
-            min_bin_vheap_size: self.flags.min_bin_vheap_size,
+            min_bin_vheap_size: heap.min_bin_vheap_size,
             max_heap_size: self.flags.max_heap_size,
             max_heap_size_kill: self.flags.max_heap_size_kill,
             max_heap_size_error_logger: self.flags.max_heap_size_error_logger,
@@ -7599,10 +7578,6 @@ impl Process {
         let requested_min_bin_vheap_size = opts
             .min_bin_vheap_size
             .unwrap_or(defaults.min_bin_vheap_size);
-        let min_bin_vheap_size = dreamvm_gc::next_bin_vheap_size_with_floor(
-            requested_min_bin_vheap_size,
-            defaults.min_bin_vheap_size,
-        );
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let mut heap = ProcessHeap::with_capacity_and_min_bin_vheap_size(
             initial_heap,
@@ -7644,7 +7619,6 @@ impl Process {
             unlink_id_counter: AtomicU64::new(1),
             flags: ProcessFlags {
                 min_heap_size: initial_heap,
-                min_bin_vheap_size,
                 fullsweep_after: effective_fsa,
                 priority: opts.priority.unwrap_or(ProcessPriority::Normal),
                 // Per-spawn max_heap_size takes precedence; otherwise fall back
@@ -10551,7 +10525,7 @@ mod tests {
             ..Default::default()
         };
         let p = make_process(opts);
-        assert_eq!(p.flags.min_bin_vheap_size, 75_113);
+        assert_eq!(p.heap.observation().min_bin_vheap_size, 75_113);
         assert_eq!(p.heap.bin_vheap_size(), 75_113);
         assert_eq!(p.heap.bin_old_vheap_size(), 75_113);
     }
@@ -10564,7 +10538,7 @@ mod tests {
         };
 
         let inherited = make_process_with_defaults(SpawnOpts::default(), &defaults);
-        assert_eq!(inherited.flags.min_bin_vheap_size, 376);
+        assert_eq!(inherited.heap.observation().min_bin_vheap_size, 376);
         assert_eq!(inherited.heap.bin_vheap_size(), 376);
         assert_eq!(inherited.heap.bin_old_vheap_size(), 376);
 
@@ -10575,7 +10549,7 @@ mod tests {
             },
             &defaults,
         );
-        assert_eq!(clamped.flags.min_bin_vheap_size, 376);
+        assert_eq!(clamped.heap.observation().min_bin_vheap_size, 376);
     }
 
     #[test]
@@ -10843,19 +10817,21 @@ mod tests {
         // them on every yield, exactly as OTP reads `off_heap.overhead` and
         // `bin_vheap_sz` in `ERTS_IS_GC_DESIRED`. Structural residency then
         // removed the movement-only pin and receive-deadline bookkeeping,
-        // leaving 808 / 816 bytes. Pin the measured footprints exactly:
+        // leaving 808 / 816 bytes. Keeping the binary virtual-heap floor only
+        // in ProcessHeap rather than shadowing it in ProcessFlags leaves
+        // 800 / 808 bytes. Pin the measured footprints exactly:
         // additive hot fields need an intentional update to this guard, while
         // cold fields should land behind `rare`.
         #[cfg(not(feature = "unsafe-arena"))]
         assert_eq!(
-            size, 808,
+            size, 800,
             "a field changed the default Process hot-record footprint; land \
              cold state on ProcessRareState (via Process::rare_mut) rather than \
              taxing every spawn, every Process::drop, and the hot cache lines"
         );
         #[cfg(feature = "unsafe-arena")]
         assert_eq!(
-            size, 816,
+            size, 808,
             "a field changed the unsafe-arena Process hot-record footprint; \
              land cold state on ProcessRareState (via Process::rare_mut) rather \
              than taxing every spawn, every Process::drop, and the hot cache lines"

@@ -928,11 +928,10 @@ impl ResidentBody {
 
     fn set_min_bin_vheap_size(&mut self, value: usize, vm_floor: usize) -> usize {
         let rounded = dreamvm_gc::next_bin_vheap_size_with_floor(value, vm_floor);
-        let prior = std::mem::replace(&mut self.process.flags.min_bin_vheap_size, rounded);
         #[cfg(feature = "term-heap-kernel-migration")]
-        self.heap.set_min_bin_vheap_size(rounded);
+        let prior = self.heap.set_min_bin_vheap_size(rounded);
         #[cfg(not(feature = "term-heap-kernel-migration"))]
-        self.process.heap.set_min_bin_vheap_size(rounded);
+        let prior = self.process.heap.set_min_bin_vheap_size(rounded);
         prior
     }
 
@@ -6922,8 +6921,7 @@ impl ActiveBeamResidentScope<'_> {
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             {
                 let rounded = dreamvm_gc::next_bin_vheap_size_with_floor(value, vm_floor);
-                let prior = std::mem::replace(&mut self.process.flags.min_bin_vheap_size, rounded);
-                self.process.heap.set_min_bin_vheap_size(rounded);
+                let prior = self.process.heap.set_min_bin_vheap_size(rounded);
                 return Ok(Some(prior));
             }
             #[cfg(feature = "term-heap-kernel-migration")]

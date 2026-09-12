@@ -9,8 +9,8 @@ use dreamvm_term::{
     ActivatedModuleLiteralCohort, ActivatedModuleLiteralSelection, AtomIndex,
     ModuleLiteralActivationIdentity, ModuleLiteralInput,
     ModuleLiteralValueBatchPreparationRejection, OwnedBinaryBytes, PreparedModuleLiteralValueBatch,
-    PreparedTermBuildPlan, RegionSetFragmentInstallRejection, RegionSetTermRefRejection,
-    SchedulerTermLease, TermBuildRootMap, VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry,
+    PreparedTermBuildPlan, RegionSetTermRefRejection, SchedulerTermLease, TermBuildRootMap,
+    VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry,
 };
 use erly_etf::Term as EtfTerm;
 
@@ -620,84 +620,51 @@ fn fused_module_literal_build_rewrites_complete_roots_and_publishes_once() {
 }
 
 #[test]
-fn fused_module_literal_build_overflow_rolls_back_roots_and_all_vheap_words() {
+fn fused_module_literal_inventory_rejection_preserves_roots_and_all_vheap_words() {
     let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
-    let literal = EtfTerm::Binary(vec![0x5a; 65]);
     let cohort = lease
         .activate_module_literal_image(
-            &[ModuleLiteralInput::etf(&literal)],
+            &[ModuleLiteralInput::etf(&EtfTerm::Binary(vec![0x5a; 65]))],
             activation(5),
             |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
         )
         .unwrap();
     let imported = prepare_roles(&cohort, &[0], &lease);
     let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
-        let literal = builder.existing(roots.get(0).unwrap())?;
-        let result = builder.tuple(&[literal])?;
+        let left = builder.existing(roots.get(0).unwrap())?;
+        let right = builder.existing(roots.get(0).unwrap())?;
+        let result = builder.tuple(&[left, right])?;
         builder.select_result(result)
     })
     .unwrap();
 
     let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
-    let mut existing = install_resident_tuple(&mut heap, &lease);
-    heap.with_term_scope(|mut scope| scope.set_min_bin_vheap_size(50_000));
-    heap.credit_binary_overhead(usize::MAX);
+    assert_eq!(
+        heap.with_term_scope(|mut scope| scope.set_min_bin_vheap_size(50_000)),
+        dreamvm_gc::BIN_VH_MIN_SIZE
+    );
+    let existing = install_resident_tuple(&mut heap, &lease);
     let root_before = existing;
     let policy_before = heap.observation();
-    let failure = heap
-        .with_term_scope(|mut scope| {
-            scope
-                .prepare_same_vm_module_literal_term_build(
-                    &lease,
-                    imported,
-                    plan,
-                    |_| -> Result<AtomIndex, Infallible> { unreachable!() },
-                    |_admission| {
-                        let mut roots = Rootset::with_capacity(1);
-                        roots.push(&mut existing);
-                        Ok::<_, Infallible>(roots)
-                    },
-                )
-                .unwrap()
-                .install()
-        })
-        .unwrap_err();
-    assert_eq!(
-        failure.rejection,
-        RegionSetFragmentInstallRejection::YoungBinaryVHeapAccountingOverflow
-    );
-    assert!(!failure.retirement_incident);
+    let failure = heap.with_term_scope(|mut scope| {
+        match scope.prepare_same_vm_module_literal_term_build(
+            &lease,
+            imported,
+            plan,
+            |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+            |_admission| Err::<Rootset<'_>, _>("reject exact inventory"),
+        ) {
+            Ok(_) => panic!("the injected root-inventory rejection must fail preparation"),
+            Err(failure) => failure,
+        }
+    });
+    assert!(matches!(
+        failure,
+        dreamvm_gc::ProcessRegionModuleLiteralTermBuildPreparationFailure::Inventory(
+            "reject exact inventory"
+        )
+    ));
     assert_eq!(existing, root_before);
     assert_eq!(heap.observation(), policy_before);
-    heap.with_term_scope(|mut scope| {
-        scope
-            .with_term_ref(existing, |term| {
-                assert_eq!(term.tuple_arity().unwrap(), Some(1));
-            })
-            .unwrap();
-    });
-
-    let mut recovery = ProcessHeap::new_in_term_domain(&lease).unwrap();
-    let survivor = prepare_roles(&cohort, &[0], &lease);
-    let recovery_plan = PreparedTermBuildPlan::build(1, |builder, roots| {
-        let literal = builder.existing(roots.get(0).unwrap())?;
-        let result = builder.tuple(&[literal])?;
-        builder.select_result(result)
-    })
-    .unwrap();
-    recovery
-        .with_term_scope(|mut scope| {
-            scope
-                .prepare_same_vm_module_literal_term_build(
-                    &lease,
-                    survivor,
-                    recovery_plan,
-                    |_| -> Result<AtomIndex, Infallible> { unreachable!() },
-                    |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
-                )
-                .unwrap()
-                .install()
-        })
-        .unwrap();
 }

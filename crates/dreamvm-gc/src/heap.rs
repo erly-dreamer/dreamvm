@@ -283,7 +283,10 @@ mod active_writable_process_facade_tests {
                 .unwrap();
             commit.into_parts().0.publish_into(&mut source);
         });
-        assert_eq!(heap.bin_vheap, 64 / core::mem::size_of::<usize>());
+        assert_eq!(
+            heap.binary_vheap_policy.bin_vheap,
+            64 / core::mem::size_of::<usize>()
+        );
 
         let mut tail = Some(OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap());
         let preparation = heap.with_term_scope(|mut scope| {
@@ -313,7 +316,8 @@ mod active_writable_process_facade_tests {
         );
 
         let source_before = source;
-        heap.bin_vheap = 0;
+        heap.binary_vheap_policy = heap.binary_vheap_policy.with_imported_usage(0, 0);
+        let policy_before_failure = heap.binary_vheap_policy;
         let failure = heap.with_term_scope(|mut scope| {
             scope
                 .prepare_active_writable_append(
@@ -333,13 +337,16 @@ mod active_writable_process_facade_tests {
                 .unwrap_err()
         });
         assert_eq!(source, source_before);
+        assert_eq!(heap.binary_vheap_policy, policy_before_failure);
         assert!(matches!(
             failure.rejection,
             RegionSetWritableAppendRejection::Build(RegionSetTermBuildRejection::Capacity)
         ));
         tail = Some(failure.tail);
 
-        heap.bin_vheap = 64 / core::mem::size_of::<usize>();
+        heap.binary_vheap_policy = heap
+            .binary_vheap_policy
+            .with_imported_usage(64 / core::mem::size_of::<usize>(), 0);
         let commit = heap.with_term_scope(|mut scope| {
             scope
                 .prepare_active_writable_append(
@@ -440,7 +447,7 @@ mod get_map_elements_selection_tests {
                     workspace.try_reserve_pending_pair_capacity().unwrap();
                 }
                 PreparedLexicalSemanticWorkspaceProgress::Ready {
-                    result: PreparedLexicalSemanticResult::Membership(true),
+                    result: PreparedLexicalSemanticResult::Membership(Some(0)),
                     ..
                 } => break,
                 other => panic!("GetMapElements selection returned {other:?}"),
@@ -1978,38 +1985,24 @@ impl ProcessTermScope<'_> {
                 promotion,
             )
             .map_err(ProcessRegionMapUpdatePointFailure::Install)?;
-        let (rewritten_existing_roots, result_root_ordinal, changed, totals, retirement_incident) =
-            match commit {
-                dreamvm_term::RegionSetMapUpdatePointCommit::NoOp {
-                    rewritten_existing_roots,
-                    result_root_ordinal,
-                } => (
-                    rewritten_existing_roots,
-                    result_root_ordinal,
-                    false,
-                    None,
-                    false,
-                ),
-                dreamvm_term::RegionSetMapUpdatePointCommit::Changed {
-                    rewritten_existing_roots,
-                    result_root_ordinal,
-                    replacement_young_binary_words,
-                    replacement_old_binary_words,
-                    retirement_incident,
-                } => (
-                    rewritten_existing_roots,
-                    result_root_ordinal,
-                    true,
-                    Some((replacement_young_binary_words, replacement_old_binary_words)),
-                    retirement_incident,
-                ),
-            };
-        let returned_root_count = rewritten_existing_roots.len();
-        let admitted_root_count = roots.len();
-        if result_root_ordinal != current_map_ordinal || returned_root_count != admitted_root_count
-        {
-            return Err(ProcessRegionMapUpdatePointFailure::CommitInvariant { promotion: None });
-        }
+        let (rewritten_existing_roots, changed, totals, retirement_incident) = match commit {
+            dreamvm_term::RegionSetMapUpdatePointCommit::NoOp {
+                rewritten_existing_roots,
+                ..
+            } => (rewritten_existing_roots, false, None, false),
+            dreamvm_term::RegionSetMapUpdatePointCommit::Changed {
+                rewritten_existing_roots,
+                replacement_young_binary_words,
+                replacement_old_binary_words,
+                retirement_incident,
+                ..
+            } => (
+                rewritten_existing_roots,
+                true,
+                Some((replacement_young_binary_words, replacement_old_binary_words)),
+                retirement_incident,
+            ),
+        };
         for (slot, word) in roots
             .slots_mut()
             .zip(rewritten_existing_roots.iter().copied())
@@ -2017,8 +2010,7 @@ impl ProcessTermScope<'_> {
             **slot = word;
         }
         if let Some((young, old)) = totals {
-            self.heap.bin_vheap = young;
-            self.heap.bin_old_vheap = old;
+            self.heap.settle_region_set_binary_usage(young, old);
         }
         drop(roots);
         Ok((
@@ -2262,8 +2254,10 @@ impl ProcessTermScope<'_> {
     }
 
     /// Replace the binary virtual-heap floor on this exact heap.
-    pub fn set_min_bin_vheap_size(&mut self, value: usize) {
-        self.heap.set_min_bin_vheap_size(value);
+    ///
+    /// Returns the prior process-owned floor.
+    pub fn set_min_bin_vheap_size(&mut self, value: usize) -> usize {
+        self.heap.set_min_bin_vheap_size(value)
     }
 
     /// Detach one mailbox payload and its optional live trace label together.
@@ -3477,9 +3471,10 @@ impl ProcessTermScope<'_> {
     /// process root inventory.
     ///
     /// The RegionSet replacement and role-specific result cons commit together.
-    /// All five binary-vheap policy fields are captured before the term kernel
-    /// can mutate and are assigned without allocation after the swap. The
-    /// returned value is opaque and must publish into a reserved holder.
+    /// Only the two physical binary usage totals are projected into the term
+    /// transaction. After its swap, the complete private binary-vheap policy is
+    /// settled from the commit report without allocation. The returned value is
+    /// opaque and must publish into a reserved holder.
     ///
     /// # Errors
     ///
@@ -3527,13 +3522,7 @@ impl ProcessTermScope<'_> {
             return Err(ProcessRegionPersistentMapPairFailure::RootScratchAllocationFailure);
         }
 
-        let prior_bin_vheap_size = self.heap.bin_vheap_sz;
-        let prior_bin_old_vheap_size = self.heap.bin_old_vheap_sz;
-        let prior_min_bin_vheap_size = self.heap.min_bin_vheap_size;
-        let base = RegionSetFragmentInstallVHeapBase {
-            young_binary_words: self.heap.bin_vheap,
-            old_binary_words: self.heap.bin_old_vheap,
-        };
+        let base = self.heap.region_set_binary_vheap_base();
         let step = self
             .heap
             .region_set
@@ -3565,11 +3554,10 @@ impl ProcessTermScope<'_> {
                 **slot = word;
             }
         }
-        self.heap.bin_vheap = commit.replacement_young_binary_words;
-        self.heap.bin_vheap_sz = prior_bin_vheap_size;
-        self.heap.bin_old_vheap = commit.replacement_old_binary_words;
-        self.heap.bin_old_vheap_sz = prior_bin_old_vheap_size;
-        self.heap.min_bin_vheap_size = prior_min_bin_vheap_size;
+        self.heap.settle_region_set_binary_usage(
+            commit.replacement_young_binary_words,
+            commit.replacement_old_binary_words,
+        );
         *roots
             .slot_mut(accumulator_root_ordinal)
             .expect("a successful snapshot install validated its accumulator root") =
@@ -3629,13 +3617,7 @@ impl ProcessTermScope<'_> {
         drop(admission);
         let complete_root_count = roots.len();
 
-        let prior_bin_vheap_size = self.heap.bin_vheap_sz;
-        let prior_bin_old_vheap_size = self.heap.bin_old_vheap_sz;
-        let prior_min_bin_vheap_size = self.heap.min_bin_vheap_size;
-        let base = RegionSetFragmentInstallVHeapBase {
-            young_binary_words: self.heap.bin_vheap,
-            old_binary_words: self.heap.bin_old_vheap,
-        };
+        let base = self.heap.region_set_binary_vheap_base();
         let commit = self
             .heap
             .region_set
@@ -3657,11 +3639,7 @@ impl ProcessTermScope<'_> {
                 **slot = word;
             }
         }
-        self.heap.bin_vheap = commit.report.replacement_young_binary_words;
-        self.heap.bin_vheap_sz = prior_bin_vheap_size;
-        self.heap.bin_old_vheap = commit.report.replacement_old_binary_words;
-        self.heap.bin_old_vheap_sz = prior_bin_old_vheap_size;
-        self.heap.min_bin_vheap_size = prior_min_bin_vheap_size;
+        self.heap.settle_region_set_install_report(&commit.report);
         Ok(ProcessBuiltTermCohort {
             words: commit.exported_roots,
             _thread_bound: core::marker::PhantomData,
@@ -5233,13 +5211,7 @@ impl ProcessRegionWritableAppendInstaller<'_, '_> {
             mode,
             _thread_bound: _,
         } = self;
-        let base = RegionSetFragmentInstallVHeapBase {
-            young_binary_words: heap.bin_vheap,
-            old_binary_words: heap.bin_old_vheap,
-        };
-        let prior_bin_vheap_size = heap.bin_vheap_sz;
-        let prior_bin_old_vheap_size = heap.bin_old_vheap_sz;
-        let prior_min_bin_vheap_size = heap.min_bin_vheap_size;
+        let base = heap.region_set_binary_vheap_base();
         let commit = heap
             .region_set
             .install_active_writable_append(
@@ -5260,11 +5232,10 @@ impl ProcessRegionWritableAppendInstaller<'_, '_> {
                 **slot = word;
             }
         }
-        heap.bin_vheap = commit.replacement_young_binary_words;
-        heap.bin_vheap_sz = prior_bin_vheap_size;
-        heap.bin_old_vheap = commit.replacement_old_binary_words;
-        heap.bin_old_vheap_sz = prior_bin_old_vheap_size;
-        heap.min_bin_vheap_size = prior_min_bin_vheap_size;
+        heap.settle_region_set_binary_usage(
+            commit.replacement_young_binary_words,
+            commit.replacement_old_binary_words,
+        );
         Ok(ProcessRegionWritableAppendCommit {
             built_result: ProcessBuiltTerm {
                 word: commit.exported_root,
@@ -5359,13 +5330,7 @@ impl ProcessRegionTermBuilder<'_, '_> {
             prepared,
             _thread_bound: _,
         } = self;
-        let base = RegionSetFragmentInstallVHeapBase {
-            young_binary_words: heap.bin_vheap,
-            old_binary_words: heap.bin_old_vheap,
-        };
-        let prior_bin_vheap_size = heap.bin_vheap_sz;
-        let prior_bin_old_vheap_size = heap.bin_old_vheap_sz;
-        let prior_min_bin_vheap_size = heap.min_bin_vheap_size;
+        let base = heap.region_set_binary_vheap_base();
         let commit = heap
             .region_set
             .install_prepared_term_build(lease, root_words, base, prepared)?;
@@ -5379,11 +5344,10 @@ impl ProcessRegionTermBuilder<'_, '_> {
                 **slot = word;
             }
         }
-        heap.bin_vheap = commit.replacement_young_binary_words;
-        heap.bin_vheap_sz = prior_bin_vheap_size;
-        heap.bin_old_vheap = commit.replacement_old_binary_words;
-        heap.bin_old_vheap_sz = prior_bin_old_vheap_size;
-        heap.min_bin_vheap_size = prior_min_bin_vheap_size;
+        heap.settle_region_set_binary_usage(
+            commit.replacement_young_binary_words,
+            commit.replacement_old_binary_words,
+        );
         Ok(ProcessRegionTermBuildCommit {
             built_result: ProcessBuiltTerm {
                 word: commit.exported_root,
@@ -5418,13 +5382,7 @@ impl ProcessRegionTermBuilder<'_, '_> {
             prepared,
             _thread_bound: _,
         } = self;
-        let base = RegionSetFragmentInstallVHeapBase {
-            young_binary_words: heap.bin_vheap,
-            old_binary_words: heap.bin_old_vheap,
-        };
-        let prior_bin_vheap_size = heap.bin_vheap_sz;
-        let prior_bin_old_vheap_size = heap.bin_old_vheap_sz;
-        let prior_min_bin_vheap_size = heap.min_bin_vheap_size;
+        let base = heap.region_set_binary_vheap_base();
         let commit = heap
             .region_set
             .install_prepared_term_build(lease, root_words, base, prepared)
@@ -5439,11 +5397,10 @@ impl ProcessRegionTermBuilder<'_, '_> {
                 **slot = word;
             }
         }
-        heap.bin_vheap = commit.replacement_young_binary_words;
-        heap.bin_vheap_sz = prior_bin_vheap_size;
-        heap.bin_old_vheap = commit.replacement_old_binary_words;
-        heap.bin_old_vheap_sz = prior_bin_old_vheap_size;
-        heap.min_bin_vheap_size = prior_min_bin_vheap_size;
+        heap.settle_region_set_binary_usage(
+            commit.replacement_young_binary_words,
+            commit.replacement_old_binary_words,
+        );
         let detached = heap
             .region_set
             .detach_term(lease, commit.exported_root)
@@ -5480,13 +5437,7 @@ impl ProcessRegionModuleLiteralTermBuildInstaller<'_, '_> {
             prepared,
             _thread_bound: _,
         } = self;
-        let prior_bin_vheap_size = heap.bin_vheap_sz;
-        let prior_bin_old_vheap_size = heap.bin_old_vheap_sz;
-        let prior_min_bin_vheap_size = heap.min_bin_vheap_size;
-        let base = RegionSetFragmentInstallVHeapBase {
-            young_binary_words: heap.bin_vheap,
-            old_binary_words: heap.bin_old_vheap,
-        };
+        let base = heap.region_set_binary_vheap_base();
         let RegionSetModuleLiteralTermBuildCommit {
             rewritten_existing_roots,
             exported_root,
@@ -5505,11 +5456,7 @@ impl ProcessRegionModuleLiteralTermBuildInstaller<'_, '_> {
         {
             **slot = word;
         }
-        heap.bin_vheap = report.replacement_young_binary_words;
-        heap.bin_vheap_sz = prior_bin_vheap_size;
-        heap.bin_old_vheap = report.replacement_old_binary_words;
-        heap.bin_old_vheap_sz = prior_bin_old_vheap_size;
-        heap.min_bin_vheap_size = prior_min_bin_vheap_size;
+        heap.settle_region_set_install_report(&report);
         Ok(ProcessRegionModuleLiteralTermBuildCommit {
             built_result: ProcessBuiltTerm {
                 word: exported_root,
@@ -5544,13 +5491,7 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
             prepared,
             _thread_bound: _,
         } = self;
-        let prior_bin_vheap_size = heap.bin_vheap_sz;
-        let prior_bin_old_vheap_size = heap.bin_old_vheap_sz;
-        let prior_min_bin_vheap_size = heap.min_bin_vheap_size;
-        let base = RegionSetFragmentInstallVHeapBase {
-            young_binary_words: heap.bin_vheap,
-            old_binary_words: heap.bin_old_vheap,
-        };
+        let base = heap.region_set_binary_vheap_base();
         let RegionSetOwnedTermTermBuildCommit {
             rewritten_existing_roots,
             exported_root,
@@ -5567,11 +5508,7 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
         {
             **slot = word;
         }
-        heap.bin_vheap = report.replacement_young_binary_words;
-        heap.bin_vheap_sz = prior_bin_vheap_size;
-        heap.bin_old_vheap = report.replacement_old_binary_words;
-        heap.bin_old_vheap_sz = prior_bin_old_vheap_size;
-        heap.min_bin_vheap_size = prior_min_bin_vheap_size;
+        heap.settle_region_set_install_report(&report);
         Ok(ProcessRegionTermBuildCommit {
             built_result: ProcessBuiltTerm {
                 word: exported_root,
@@ -5604,13 +5541,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
             retry_plan,
             _thread_bound: _,
         } = self;
-        let prior_bin_vheap_size = heap.bin_vheap_sz;
-        let prior_bin_old_vheap_size = heap.bin_old_vheap_sz;
-        let prior_min_bin_vheap_size = heap.min_bin_vheap_size;
-        let base = RegionSetFragmentInstallVHeapBase {
-            young_binary_words: heap.bin_vheap,
-            old_binary_words: heap.bin_old_vheap,
-        };
+        let base = heap.region_set_binary_vheap_base();
         let RegionSetOwnedTermTermBuildCommit {
             rewritten_existing_roots,
             exported_root,
@@ -5637,11 +5568,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
         {
             **slot = word;
         }
-        heap.bin_vheap = report.replacement_young_binary_words;
-        heap.bin_vheap_sz = prior_bin_vheap_size;
-        heap.bin_old_vheap = report.replacement_old_binary_words;
-        heap.bin_old_vheap_sz = prior_bin_old_vheap_size;
-        heap.min_bin_vheap_size = prior_min_bin_vheap_size;
+        heap.settle_region_set_install_report(&report);
         let retry_retirement_incident =
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop((retry_owned, retry_plan))
@@ -5689,13 +5616,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
             retry_plan,
             _thread_bound: _,
         } = self;
-        let prior_bin_vheap_size = heap.bin_vheap_sz;
-        let prior_bin_old_vheap_size = heap.bin_old_vheap_sz;
-        let prior_min_bin_vheap_size = heap.min_bin_vheap_size;
-        let base = RegionSetFragmentInstallVHeapBase {
-            young_binary_words: heap.bin_vheap,
-            old_binary_words: heap.bin_old_vheap,
-        };
+        let base = heap.region_set_binary_vheap_base();
         let RegionSetOwnedTermTermBuildCommit {
             rewritten_existing_roots,
             exported_root,
@@ -5722,11 +5643,7 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
         {
             **slot = word;
         }
-        heap.bin_vheap = report.replacement_young_binary_words;
-        heap.bin_vheap_sz = prior_bin_vheap_size;
-        heap.bin_old_vheap = report.replacement_old_binary_words;
-        heap.bin_old_vheap_sz = prior_bin_old_vheap_size;
-        heap.min_bin_vheap_size = prior_min_bin_vheap_size;
+        heap.settle_region_set_install_report(&report);
         drop((retry_owned, retry_plan));
         let detached = heap
             .region_set
@@ -5794,10 +5711,7 @@ impl ProcessRegionOwnedTermInstaller<'_, '_> {
             mut inner,
             prepared,
         } = self;
-        let base = RegionSetFragmentInstallVHeapBase {
-            young_binary_words: inner.heap.bin_vheap,
-            old_binary_words: inner.heap.bin_old_vheap,
-        };
+        let base = inner.heap.region_set_binary_vheap_base();
         let commit = inner.heap.region_set.install_prepared_same_vm_owned_term(
             inner.lease,
             inner.root_words,
@@ -5809,8 +5723,7 @@ impl ProcessRegionOwnedTermInstaller<'_, '_> {
                 **slot = word;
             }
         }
-        inner.heap.bin_vheap = commit.report.replacement_young_binary_words;
-        inner.heap.bin_old_vheap = commit.report.replacement_old_binary_words;
+        inner.heap.settle_region_set_install_report(&commit.report);
         *exported_slot = commit.exported_root;
         Ok(ProcessRegionFragmentInstallCommit {
             report: commit.report,
@@ -5838,13 +5751,7 @@ impl ProcessRegionModuleLiteralBatchInstaller<'_, '_> {
             mut inner,
             prepared,
         } = self;
-        let prior_bin_vheap_size = inner.heap.bin_vheap_sz;
-        let prior_bin_old_vheap_size = inner.heap.bin_old_vheap_sz;
-        let prior_min_bin_vheap_size = inner.heap.min_bin_vheap_size;
-        let base = RegionSetFragmentInstallVHeapBase {
-            young_binary_words: inner.heap.bin_vheap,
-            old_binary_words: inner.heap.bin_old_vheap,
-        };
+        let base = inner.heap.region_set_binary_vheap_base();
         let commit = inner
             .heap
             .region_set
@@ -5859,11 +5766,7 @@ impl ProcessRegionModuleLiteralBatchInstaller<'_, '_> {
                 **slot = word;
             }
         }
-        inner.heap.bin_vheap = commit.report.replacement_young_binary_words;
-        inner.heap.bin_vheap_sz = prior_bin_vheap_size;
-        inner.heap.bin_old_vheap = commit.report.replacement_old_binary_words;
-        inner.heap.bin_old_vheap_sz = prior_bin_old_vheap_size;
-        inner.heap.min_bin_vheap_size = prior_min_bin_vheap_size;
+        inner.heap.settle_region_set_install_report(&commit.report);
         Ok(ProcessRegionModuleLiteralBatchInstallCommit {
             built_results: ProcessBuiltTermCohort {
                 words: commit.exported_roots,
@@ -5891,10 +5794,7 @@ impl ProcessRegionOwnedTermCohortInstaller<'_, '_, '_> {
             prepared,
             output_slots,
         } = self;
-        let base = RegionSetFragmentInstallVHeapBase {
-            young_binary_words: inner.heap.bin_vheap,
-            old_binary_words: inner.heap.bin_old_vheap,
-        };
+        let base = inner.heap.region_set_binary_vheap_base();
         let commit = inner
             .heap
             .region_set
@@ -5909,8 +5809,7 @@ impl ProcessRegionOwnedTermCohortInstaller<'_, '_, '_> {
                 **slot = word;
             }
         }
-        inner.heap.bin_vheap = commit.report.replacement_young_binary_words;
-        inner.heap.bin_old_vheap = commit.report.replacement_old_binary_words;
+        inner.heap.settle_region_set_install_report(&commit.report);
         debug_assert_eq!(output_slots.len(), commit.exported_roots.len());
         output_slots.copy_from_slice(&commit.exported_roots);
         Ok(ProcessRegionOwnedTermCohortInstallCommit {
@@ -5937,10 +5836,7 @@ impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
             prepared,
             output_slots,
         } = self;
-        let base = RegionSetFragmentInstallVHeapBase {
-            young_binary_words: inner.heap.bin_vheap,
-            old_binary_words: inner.heap.bin_old_vheap,
-        };
+        let base = inner.heap.region_set_binary_vheap_base();
         let commit = inner
             .heap
             .region_set
@@ -5955,8 +5851,7 @@ impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
                 **slot = word;
             }
         }
-        inner.heap.bin_vheap = commit.report.replacement_young_binary_words;
-        inner.heap.bin_old_vheap = commit.report.replacement_old_binary_words;
+        inner.heap.settle_region_set_install_report(&commit.report);
         debug_assert_eq!(output_slots.len(), commit.exported_roots.len());
         output_slots.copy_from_slice(&commit.exported_roots);
         Ok(ProcessRegionOwnedTermCohortInstallCommit {
@@ -5996,10 +5891,7 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
             live_label_slot.is_some(),
             "a prepared mailbox publication reserves the exact typed role slots"
         );
-        let base = RegionSetFragmentInstallVHeapBase {
-            young_binary_words: self.heap.bin_vheap,
-            old_binary_words: self.heap.bin_old_vheap,
-        };
+        let base = self.heap.region_set_binary_vheap_base();
         let commit = self.heap.region_set.install_detached_mailbox_cohort(
             self.lease,
             self.root_words,
@@ -6011,8 +5903,7 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
                 **slot = word;
             }
         }
-        self.heap.bin_vheap = commit.report.replacement_young_binary_words;
-        self.heap.bin_old_vheap = commit.report.replacement_old_binary_words;
+        self.heap.settle_region_set_install_report(&commit.report);
         *payload_slot = commit.payload_root;
         if let Some(slot) = live_label_slot.as_mut() {
             **slot = commit
@@ -6041,10 +5932,7 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
         detached: DetachedTerm,
         exported_slot: &mut ExecutionWord,
     ) -> Result<ProcessRegionFragmentInstallCommit, RegionSetFragmentInstallFailure> {
-        let base = RegionSetFragmentInstallVHeapBase {
-            young_binary_words: self.heap.bin_vheap,
-            old_binary_words: self.heap.bin_old_vheap,
-        };
+        let base = self.heap.region_set_binary_vheap_base();
         let commit = self.heap.region_set.install_detached_term(
             self.lease,
             self.root_words,
@@ -6056,8 +5944,7 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
                 **slot = word;
             }
         }
-        self.heap.bin_vheap = commit.report.replacement_young_binary_words;
-        self.heap.bin_old_vheap = commit.report.replacement_old_binary_words;
+        self.heap.settle_region_set_install_report(&commit.report);
         *exported_slot = commit.exported_root;
         Ok(ProcessRegionFragmentInstallCommit {
             report: commit.report,
@@ -6077,10 +5964,7 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
         (ProcessBuiltTerm, ProcessRegionFragmentInstallCommit),
         RegionSetFragmentInstallFailure,
     > {
-        let base = RegionSetFragmentInstallVHeapBase {
-            young_binary_words: self.heap.bin_vheap,
-            old_binary_words: self.heap.bin_old_vheap,
-        };
+        let base = self.heap.region_set_binary_vheap_base();
         let commit = self.heap.region_set.install_detached_term(
             self.lease,
             self.root_words,
@@ -6092,8 +5976,7 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
                 **slot = word;
             }
         }
-        self.heap.bin_vheap = commit.report.replacement_young_binary_words;
-        self.heap.bin_old_vheap = commit.report.replacement_old_binary_words;
+        self.heap.settle_region_set_install_report(&commit.report);
         Ok((
             ProcessBuiltTerm {
                 word: commit.exported_root,
@@ -6128,10 +6011,7 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
         fragment: SealedUniqueFragment,
         exported_slots: &mut [ExecutionWord],
     ) -> Result<ProcessRegionFragmentInstallCommit, RegionSetFragmentInstallFailure> {
-        let base = RegionSetFragmentInstallVHeapBase {
-            young_binary_words: self.heap.bin_vheap,
-            old_binary_words: self.heap.bin_old_vheap,
-        };
+        let base = self.heap.region_set_binary_vheap_base();
         let commit = self.heap.region_set.install_fragment_root_batch(
             self.lease,
             self.root_words,
@@ -6151,8 +6031,7 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
         {
             **slot = word;
         }
-        self.heap.bin_vheap = commit.report.replacement_young_binary_words;
-        self.heap.bin_old_vheap = commit.report.replacement_old_binary_words;
+        self.heap.settle_region_set_install_report(&commit.report);
         exported_slots.copy_from_slice(&commit.exported_roots);
         Ok(ProcessRegionFragmentInstallCommit {
             report: commit.report,
@@ -6396,6 +6275,97 @@ pub fn next_bin_vheap_size_with_floor(requested: usize, floor: usize) -> usize {
 // ProcessHeap
 // ---------------------------------------------------------------------------
 
+/// Complete per-process binary virtual-heap policy.
+///
+/// OTP stores these five words on `Process`. DREAM keeps them behind one
+/// private value so a heap transaction can publish usage, limits, and floor
+/// with one assignment. Physical RegionSet reports remain the two usage
+/// totals; they are inputs to this process-owned policy, not partial policy
+/// authorities.
+///
+/// OTP 29.0.5 source: `erts/emulator/beam/erl_process.h` (`Process` and
+/// `ErtsMessage` off-heap state), `erts/emulator/beam/erl_gc.h`
+/// (`ERTS_IS_GC_DESIRED_INTERNAL`), and `erts/emulator/beam/erl_gc.c`
+/// (`sweep_off_heap` and `do_next_vheap_size`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcessBinaryVHeapPolicy {
+    /// Young off-heap binary payload, in BEAM words (`MSO(p).overhead`).
+    bin_vheap: usize,
+    /// Young virtual-heap limit (`bin_vheap_sz`).
+    bin_vheap_sz: usize,
+    /// Promoted off-heap binary payload, in BEAM words (`bin_old_vheap`).
+    bin_old_vheap: usize,
+    /// Promoted virtual-heap limit (`bin_old_vheap_sz`).
+    bin_old_vheap_sz: usize,
+    /// Process-local floor for both virtual-heap limits (`min_vheap_size`).
+    min_bin_vheap_size: usize,
+}
+
+impl ProcessBinaryVHeapPolicy {
+    fn new(min_bin_vheap_size: usize) -> Self {
+        Self {
+            bin_vheap: 0,
+            bin_vheap_sz: min_bin_vheap_size,
+            bin_old_vheap: 0,
+            bin_old_vheap_sz: min_bin_vheap_size,
+            min_bin_vheap_size,
+        }
+    }
+
+    /// Replace physical young and old usage while preserving policy limits.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn with_imported_usage(self, bin_vheap: usize, bin_old_vheap: usize) -> Self {
+        Self {
+            bin_vheap,
+            bin_old_vheap,
+            ..self
+        }
+    }
+
+    /// Settle one minor collection from its complete physical usage report.
+    fn after_minor(self, bin_vheap: usize, bin_old_vheap: usize) -> Self {
+        Self {
+            bin_vheap,
+            bin_vheap_sz: do_next_bin_vheap_size(bin_vheap, self.bin_vheap_sz)
+                .max(self.min_bin_vheap_size),
+            bin_old_vheap,
+            ..self
+        }
+    }
+
+    /// Settle one full or hibernate collection.
+    ///
+    /// OTP resizes the old limit from the young usage observed before the
+    /// sweep, resets old usage, and resizes the young limit from survivors.
+    fn after_full_sweep(self, young_before: usize, surviving_young: usize) -> Self {
+        Self {
+            bin_vheap: surviving_young,
+            bin_vheap_sz: do_next_bin_vheap_size(surviving_young, self.bin_vheap_sz)
+                .max(self.min_bin_vheap_size),
+            bin_old_vheap: 0,
+            bin_old_vheap_sz: do_next_bin_vheap_size(young_before, self.bin_old_vheap_sz)
+                .max(self.min_bin_vheap_size),
+            min_bin_vheap_size: self.min_bin_vheap_size,
+        }
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    fn with_young_credit(self, words: usize) -> Self {
+        Self {
+            bin_vheap: self.bin_vheap.saturating_add(words),
+            ..self
+        }
+    }
+
+    /// Replace only the floor, matching OTP `process_flag/2`.
+    fn with_minimum(self, min_bin_vheap_size: usize) -> Self {
+        Self {
+            min_bin_vheap_size,
+            ..self
+        }
+    }
+}
+
 /// Per-process heap with a young and an old generation.
 ///
 /// Each DREAM process owns exactly one `ProcessHeap`. Allocation always
@@ -6442,40 +6412,8 @@ pub struct ProcessHeap {
     young_limit: usize,
     /// Capacity limit for the old generation before triggering a major GC.
     old_limit: usize,
-    /// Accumulated off-heap binary payload owned by the young generation, in
-    /// BEAM words (OTP's `MSO(p).overhead`).
-    ///
-    /// # Why this exists separately from `young_limit`
-    ///
-    /// A refc binary occupies a fixed, tiny amount of *heap*: the box that
-    /// names it, charged as `REFC_BITS_SIZE` words regardless of payload. Ten
-    /// megabytes of binary therefore costs eight words of `young_limit`
-    /// budget. Without a second budget measured in payload bytes, a process
-    /// that receives or builds off-heap binaries while allocating little
-    /// on-heap never reaches its young limit, never collects, and holds every
-    /// `Arc` payload it has ever touched. Nothing else reclaims them: the
-    /// payload is released only when the owning box drops, and a box drops
-    /// only in collection.
-    ///
-    /// OTP solves this with a virtual heap: `off_heap.overhead` accumulates
-    /// `orig_size / sizeof(Eterm)` per refc binary and a collection is desired
-    /// once it passes `bin_vheap_sz` (`erl_gc.h` `ERTS_IS_GC_DESIRED_INTERNAL`).
-    bin_vheap: usize,
-    /// Limit for [`Self::bin_vheap`] (OTP's `bin_vheap_sz`), reset after each
-    /// collection to `next_bin_vheap_size` of the surviving overhead and
-    /// floored at the process's `min_bin_vheap_size`.
-    bin_vheap_sz: usize,
-    /// Off-heap binary payload promoted to the old generation, in BEAM words
-    /// (OTP's `p->bin_old_vheap`).
-    bin_old_vheap: usize,
-    /// Limit for [`Self::bin_old_vheap`] (OTP's `bin_old_vheap_sz`). When the
-    /// promoted overhead reaches it, the next collection escalates from minor
-    /// to major, which is how OTP reclaims promoted binary payload
-    /// (`erl_gc.c`, the `bin_old_vheap_sz > bin_old_vheap` term of the
-    /// minor-collection condition).
-    bin_old_vheap_sz: usize,
-    /// Floor for both virtual-heap limits, from `min_bin_vheap_size`.
-    min_bin_vheap_size: usize,
+    /// Atomic owner of young/old binary usage, their limits, and their floor.
+    binary_vheap_policy: ProcessBinaryVHeapPolicy,
     /// Number of minor GCs performed since the last major GC.
     minor_gc_count: u16,
     /// Maximum minor GCs before a major GC is forced.
@@ -6678,11 +6616,38 @@ impl ProcessHeap {
             bin_vheap_size: self.bin_vheap_size(),
             bin_old_vheap: self.bin_old_vheap(),
             bin_old_vheap_size: self.bin_old_vheap_size(),
-            min_bin_vheap_size: self.min_bin_vheap_size,
+            min_bin_vheap_size: self.binary_vheap_policy.min_bin_vheap_size,
             minor_gcs: self.minor_gc_count(),
             max_minor_gcs: self.max_minor_gcs(),
         }
     }
+
+    /// Project the two physical RegionSet usage totals from the whole process
+    /// policy. The term layer neither owns nor reconstructs the three limit
+    /// words.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn region_set_binary_vheap_base(&self) -> RegionSetFragmentInstallVHeapBase {
+        RegionSetFragmentInstallVHeapBase {
+            young_binary_words: self.binary_vheap_policy.bin_vheap,
+            old_binary_words: self.binary_vheap_policy.bin_old_vheap,
+        }
+    }
+
+    /// Publish one RegionSet replacement's physical usage into the complete
+    /// process policy while preserving its limits and floor.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_region_set_binary_usage(&mut self, young: usize, old: usize) {
+        self.binary_vheap_policy = self.binary_vheap_policy.with_imported_usage(young, old);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_region_set_install_report(&mut self, report: &RegionSetFragmentInstallReport) {
+        self.settle_region_set_binary_usage(
+            report.replacement_young_binary_words,
+            report.replacement_old_binary_words,
+        );
+    }
+
     /// Create a new `ProcessHeap` with BEAM-default initial limits.
     ///
     /// Young-generation limit: `INITIAL_HEAP_SIZE` (233 slots). The young
@@ -6772,11 +6737,7 @@ impl ProcessHeap {
             old_limit: 0,
             // Both virtual heaps start empty at the OTP floor. A process that
             // never touches an off-heap binary never moves these.
-            bin_vheap: 0,
-            bin_vheap_sz: min_bin_vheap_size,
-            bin_old_vheap: 0,
-            bin_old_vheap_sz: min_bin_vheap_size,
-            min_bin_vheap_size,
+            binary_vheap_policy: ProcessBinaryVHeapPolicy::new(min_bin_vheap_size),
             minor_gc_count: 0,
             max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
             // Fresh regions share one box so their scheduler-visible addresses
@@ -6805,11 +6766,7 @@ impl ProcessHeap {
             region_set: RegionSetOwner::new_empty(lease)?,
             young_limit: initial_young,
             old_limit: 0,
-            bin_vheap: 0,
-            bin_vheap_sz: min_bin_vheap_size,
-            bin_old_vheap: 0,
-            bin_old_vheap_sz: min_bin_vheap_size,
-            min_bin_vheap_size,
+            binary_vheap_policy: ProcessBinaryVHeapPolicy::new(min_bin_vheap_size),
             minor_gc_count: 0,
             max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
         })
@@ -6854,7 +6811,7 @@ impl ProcessHeap {
         let started = Instant::now();
         let young_before = self.region_set.young_word_len();
         let old_before = self.region_set.old_word_len();
-        let binary_young_before = self.bin_vheap;
+        let binary_young_before = self.binary_vheap_policy.bin_vheap;
         let mut words = Vec::<ExecutionWord>::new();
         words
             .try_reserve_exact(roots.len())
@@ -6879,11 +6836,9 @@ impl ProcessHeap {
                     old_before,
                     old_after,
                 );
-                self.bin_vheap = report.young_binary_words;
-                self.bin_old_vheap = report.old_binary_words;
-                self.bin_vheap_sz =
-                    do_next_bin_vheap_size(report.young_binary_words, self.bin_vheap_sz)
-                        .max(self.min_bin_vheap_size);
+                self.binary_vheap_policy = self
+                    .binary_vheap_policy
+                    .after_minor(report.young_binary_words, report.old_binary_words);
                 self.minor_gc_count = self.minor_gc_count.saturating_add(1);
             }
             RegionSetCollectionKind::Full | RegionSetCollectionKind::Hibernate => {
@@ -6893,14 +6848,9 @@ impl ProcessHeap {
                 } else {
                     adjust_after_fullsweep(self.young_limit, self.region_set.young_word_len())
                 };
-                self.bin_old_vheap_sz =
-                    do_next_bin_vheap_size(binary_young_before, self.bin_old_vheap_sz)
-                        .max(self.min_bin_vheap_size);
-                self.bin_old_vheap = report.old_binary_words;
-                self.bin_vheap = report.young_binary_words;
-                self.bin_vheap_sz =
-                    do_next_bin_vheap_size(report.young_binary_words, self.bin_vheap_sz)
-                        .max(self.min_bin_vheap_size);
+                self.binary_vheap_policy = self
+                    .binary_vheap_policy
+                    .after_full_sweep(binary_young_before, report.young_binary_words);
                 self.minor_gc_count = 0;
             }
         }
@@ -7161,8 +7111,9 @@ impl ProcessHeap {
     /// [`alloc`][Self::alloc]. The arena build charges per box at its own
     /// allocation point (`boxed_alloc` -> the young `Region`'s ledger) and
     /// reads the region back through [`bin_vheap`][Self::bin_vheap].
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn credit_binary_overhead(&mut self, words: usize) {
-        self.bin_vheap = self.bin_vheap.saturating_add(words);
+        self.binary_vheap_policy = self.binary_vheap_policy.with_young_credit(words);
     }
 
     /// Whether accumulated off-heap binary payload has passed its limit.
@@ -7171,7 +7122,7 @@ impl ProcessHeap {
     /// `off_heap.overhead > bin_vheap_sz` into `ERTS_IS_GC_DESIRED_INTERNAL`.
     /// Strict comparison matches OTP.
     pub fn binary_vheap_full(&self) -> bool {
-        young_binary_vheap_is_full(self.bin_vheap(), self.bin_vheap_sz)
+        young_binary_vheap_is_full(self.bin_vheap(), self.binary_vheap_policy.bin_vheap_sz)
     }
 
     /// Whether promoted binary payload has reached its limit, forcing the next
@@ -7181,7 +7132,10 @@ impl ProcessHeap {
     /// minor-collection condition; a minor cannot reclaim promoted payload, so
     /// once the old virtual heap is full only a fullsweep frees it.
     pub fn binary_old_vheap_full(&self) -> bool {
-        old_binary_vheap_is_full(self.bin_old_vheap(), self.bin_old_vheap_sz)
+        old_binary_vheap_is_full(
+            self.bin_old_vheap(),
+            self.binary_vheap_policy.bin_old_vheap_sz,
+        )
     }
 
     /// Accumulated young off-heap binary payload, in words (`bin_vheap_size`).
@@ -7199,13 +7153,13 @@ impl ProcessHeap {
         }
         #[cfg(not(feature = "unsafe-arena"))]
         {
-            self.bin_vheap
+            self.binary_vheap_policy.bin_vheap
         }
     }
 
     /// Young binary virtual-heap limit, in words (`bin_vheap_block_size`).
     pub fn bin_vheap_size(&self) -> usize {
-        self.bin_vheap_sz
+        self.binary_vheap_policy.bin_vheap_sz
     }
 
     /// Promoted off-heap binary payload, in words (`bin_old_vheap_size`).
@@ -7219,14 +7173,14 @@ impl ProcessHeap {
         }
         #[cfg(not(feature = "unsafe-arena"))]
         {
-            self.bin_old_vheap
+            self.binary_vheap_policy.bin_old_vheap
         }
     }
 
     /// Promoted binary virtual-heap limit, in words
     /// (`bin_old_vheap_block_size`).
     pub fn bin_old_vheap_size(&self) -> usize {
-        self.bin_old_vheap_sz
+        self.binary_vheap_policy.bin_old_vheap_sz
     }
 
     /// Apply the process's `min_bin_vheap_size` floor.
@@ -7235,12 +7189,14 @@ impl ProcessHeap {
     /// `process_flag(min_bin_vheap_size, N)` has already rounded `N` through
     /// [`next_bin_vheap_size`]. OTP does not rewrite either live limit in the
     /// flag BIF; the next minor or full sweep applies the new floor while
-    /// resizing the corresponding limit.
+    /// resizing the corresponding limit. Returns the prior process-owned floor.
     ///
     /// OTP 29.0.5 source: `erts/emulator/beam/bif.c`, the
     /// `am_min_bin_vheap_size` arm of `process_flag_2`.
-    pub fn set_min_bin_vheap_size(&mut self, words: usize) {
-        self.min_bin_vheap_size = words;
+    pub fn set_min_bin_vheap_size(&mut self, words: usize) -> usize {
+        let prior = self.binary_vheap_policy.min_bin_vheap_size;
+        self.binary_vheap_policy = self.binary_vheap_policy.with_minimum(words);
+        prior
     }
 
     /// Apply the binary-vheap transition after a minor collection.
@@ -7254,10 +7210,7 @@ impl ProcessHeap {
     /// `minor_collection` and `sweep_off_heap`.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn binary_vheaps_after_minor(&mut self, promoted: usize) {
-        self.bin_vheap = 0;
-        self.bin_old_vheap = promoted;
-        self.bin_vheap_sz =
-            do_next_bin_vheap_size(0, self.bin_vheap_sz).max(self.min_bin_vheap_size);
+        self.binary_vheap_policy = self.binary_vheap_policy.after_minor(0, promoted);
     }
 
     /// Apply the binary-vheap transition after a full sweep.
@@ -7272,12 +7225,9 @@ impl ProcessHeap {
     /// `sweep_off_heap`.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn binary_vheaps_after_full_sweep(&mut self, young_before: usize, surviving_young: usize) {
-        self.bin_old_vheap_sz = do_next_bin_vheap_size(young_before, self.bin_old_vheap_sz)
-            .max(self.min_bin_vheap_size);
-        self.bin_old_vheap = 0;
-        self.bin_vheap = surviving_young;
-        self.bin_vheap_sz =
-            do_next_bin_vheap_size(surviving_young, self.bin_vheap_sz).max(self.min_bin_vheap_size);
+        self.binary_vheap_policy = self
+            .binary_vheap_policy
+            .after_full_sweep(young_before, surviving_young);
     }
 
     /// Whether the old generation has reached its current size limit.
@@ -7555,7 +7505,10 @@ impl ProcessHeap {
         // promoted one -- the same accounting the snapshot path does over its
         // survivor terms. The box records carry the figure with them, so no
         // term re-walk is needed.
-        let promoted_total = self.bin_old_vheap.saturating_add(boxed.kept_binary);
+        let promoted_total = self
+            .binary_vheap_policy
+            .bin_old_vheap
+            .saturating_add(boxed.kept_binary);
 
         // Reset the young region to a fresh, empty value (bulk-discard
         // from-space). The installed arena points at the move-stable field in
@@ -7578,12 +7531,12 @@ impl ProcessHeap {
         );
         self.binary_vheaps_after_minor(promoted_total);
         debug_assert_eq!(
-            self.bin_vheap,
+            self.binary_vheap_policy.bin_vheap,
             self.regions.young.boxed_binary_words(),
             "the fresh young region and the young virtual heap must agree"
         );
         debug_assert_eq!(
-            self.bin_old_vheap,
+            self.binary_vheap_policy.bin_old_vheap,
             self.regions.old.boxed_binary_words(),
             "the promoted box records and the old virtual heap must agree"
         );
@@ -7660,7 +7613,10 @@ impl ProcessHeap {
 
         // `self.old` only grows across minors, so accumulating is exact and
         // costs one pass over the survivors rather than a rescan of old space.
-        let promoted_total = self.bin_old_vheap.saturating_add(promoted_binary_words);
+        let promoted_total = self
+            .binary_vheap_policy
+            .bin_old_vheap
+            .saturating_add(promoted_binary_words);
         self.binary_vheaps_after_minor(promoted_total);
 
         size_limits_after_minor(
@@ -7820,12 +7776,12 @@ impl ProcessHeap {
         self.young_limit = adjust_after_fullsweep(self.young_limit, self.regions.young.word_len());
         self.binary_vheaps_after_full_sweep(binary_young_before, surviving_binary);
         debug_assert_eq!(
-            self.bin_vheap,
+            self.binary_vheap_policy.bin_vheap,
             self.regions.young.boxed_binary_words(),
             "post-fullsweep survivors and the young virtual heap must agree"
         );
         debug_assert_eq!(
-            self.bin_old_vheap,
+            self.binary_vheap_policy.bin_old_vheap,
             self.regions.old.boxed_binary_words(),
             "the discarded old region must leave no promoted payload charged"
         );
@@ -9640,25 +9596,41 @@ mod tests {
     fn runtime_minimum_waits_for_the_owning_collection_transitions() {
         let mut heap = ProcessHeap::new();
         let raised = next_bin_vheap_size(200_000);
-        heap.set_min_bin_vheap_size(raised);
-        assert_eq!(heap.min_bin_vheap_size, raised);
-        assert_eq!(heap.bin_vheap_size(), BIN_VH_MIN_SIZE);
-        assert_eq!(heap.bin_old_vheap_size(), BIN_VH_MIN_SIZE);
+        assert_eq!(heap.set_min_bin_vheap_size(raised), BIN_VH_MIN_SIZE);
+        assert_eq!(
+            heap.binary_vheap_policy,
+            ProcessBinaryVHeapPolicy {
+                bin_vheap: 0,
+                bin_vheap_sz: BIN_VH_MIN_SIZE,
+                bin_old_vheap: 0,
+                bin_old_vheap_sz: BIN_VH_MIN_SIZE,
+                min_bin_vheap_size: raised,
+            }
+        );
 
         heap.binary_vheaps_after_minor(17);
-        assert_eq!(heap.bin_vheap_size(), raised);
-        assert_eq!(heap.bin_old_vheap_size(), BIN_VH_MIN_SIZE);
-        // The transition kernel publishes to the five policy words. Arena
-        // accessors read the live Region ledgers instead, which agree after an
-        // actual collection and deliberately remain empty in this direct
-        // kernel test.
-        assert_eq!(heap.bin_old_vheap, 17);
+        assert_eq!(
+            heap.binary_vheap_policy,
+            ProcessBinaryVHeapPolicy {
+                bin_vheap: 0,
+                bin_vheap_sz: raised,
+                bin_old_vheap: 17,
+                bin_old_vheap_sz: BIN_VH_MIN_SIZE,
+                min_bin_vheap_size: raised,
+            }
+        );
 
         heap.binary_vheaps_after_full_sweep(0, 0);
-        assert_eq!(heap.bin_vheap_size(), raised);
-        assert_eq!(heap.bin_old_vheap_size(), raised);
-        assert_eq!(heap.bin_vheap(), 0);
-        assert_eq!(heap.bin_old_vheap(), 0);
+        assert_eq!(
+            heap.binary_vheap_policy,
+            ProcessBinaryVHeapPolicy {
+                bin_vheap: 0,
+                bin_vheap_sz: raised,
+                bin_old_vheap: 0,
+                bin_old_vheap_sz: raised,
+                min_bin_vheap_size: raised,
+            }
+        );
     }
 
     /// Spawn-time configuration initializes the floor and both live limits as
@@ -9666,11 +9638,16 @@ mod tests {
     #[test]
     fn fresh_minimum_initializes_both_live_limits() {
         let heap = ProcessHeap::with_capacity_and_min_bin_vheap_size(233, 50_000, BIN_VH_MIN_SIZE);
-        assert_eq!(heap.min_bin_vheap_size, 75_113);
-        assert_eq!(heap.bin_vheap_size(), 75_113);
-        assert_eq!(heap.bin_old_vheap_size(), 75_113);
-        assert_eq!(heap.bin_vheap(), 0);
-        assert_eq!(heap.bin_old_vheap(), 0);
+        assert_eq!(
+            heap.binary_vheap_policy,
+            ProcessBinaryVHeapPolicy {
+                bin_vheap: 0,
+                bin_vheap_sz: 75_113,
+                bin_old_vheap: 0,
+                bin_old_vheap_sz: 75_113,
+                min_bin_vheap_size: 75_113,
+            }
+        );
     }
 
     /// A minor replaces young usage with zero, publishes the caller's exact
@@ -9678,17 +9655,26 @@ mod tests {
     #[test]
     fn minor_binary_vheap_transition_keeps_the_old_limit() {
         let mut heap = ProcessHeap::new();
-        heap.bin_vheap = 50_000;
-        heap.bin_vheap_sz = 100_000;
-        heap.bin_old_vheap = 7_000;
-        heap.bin_old_vheap_sz = 121_527;
+        heap.binary_vheap_policy = ProcessBinaryVHeapPolicy {
+            bin_vheap: 50_000,
+            bin_vheap_sz: 100_000,
+            bin_old_vheap: 7_000,
+            bin_old_vheap_sz: 121_527,
+            min_bin_vheap_size: BIN_VH_MIN_SIZE,
+        };
 
         heap.binary_vheaps_after_minor(19_000);
 
-        assert_eq!(heap.bin_vheap(), 0);
-        assert_eq!(heap.bin_vheap_size(), 50_000);
-        assert_eq!(heap.bin_old_vheap, 19_000);
-        assert_eq!(heap.bin_old_vheap_size(), 121_527);
+        assert_eq!(
+            heap.binary_vheap_policy,
+            ProcessBinaryVHeapPolicy {
+                bin_vheap: 0,
+                bin_vheap_sz: 50_000,
+                bin_old_vheap: 19_000,
+                bin_old_vheap_sz: 121_527,
+                min_bin_vheap_size: BIN_VH_MIN_SIZE,
+            }
+        );
     }
 
     /// A full sweep resizes the old limit from pre-sweep young overhead, not
@@ -9697,15 +9683,24 @@ mod tests {
     #[test]
     fn full_sweep_binary_vheap_transition_uses_pre_sweep_young_overhead() {
         let mut heap = ProcessHeap::new();
-        heap.bin_vheap = 50_000;
-        heap.bin_old_vheap = 11_000;
+        heap.binary_vheap_policy = ProcessBinaryVHeapPolicy {
+            bin_vheap: 50_000,
+            bin_old_vheap: 11_000,
+            ..heap.binary_vheap_policy
+        };
 
         heap.binary_vheaps_after_full_sweep(50_000, 1_000);
 
-        assert_eq!(heap.bin_old_vheap_size(), 75_110);
-        assert_eq!(heap.bin_old_vheap, 0);
-        assert_eq!(heap.bin_vheap, 1_000);
-        assert_eq!(heap.bin_vheap_size(), BIN_VH_MIN_SIZE);
+        assert_eq!(
+            heap.binary_vheap_policy,
+            ProcessBinaryVHeapPolicy {
+                bin_vheap: 1_000,
+                bin_vheap_sz: BIN_VH_MIN_SIZE,
+                bin_old_vheap: 0,
+                bin_old_vheap_sz: 75_110,
+                min_bin_vheap_size: BIN_VH_MIN_SIZE,
+            }
+        );
     }
 
     /// Young collection pressure is strict while old-generation pressure

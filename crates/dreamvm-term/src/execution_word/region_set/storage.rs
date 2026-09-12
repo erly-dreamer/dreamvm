@@ -1953,7 +1953,11 @@ pub enum RegionSetCollectionRejection {
     OwnerStorageInvariant,
 }
 
-/// Process-owned binary virtual-heap totals before one Fragment import.
+/// Physical binary payload totals before one Fragment import.
+///
+/// This lower report contains no process policy limit or floor. The GC owner
+/// projects these two totals from its complete five-word policy and preserves
+/// the other words when it settles the returned physical usage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct RegionSetFragmentInstallVHeapBase {
@@ -1963,7 +1967,10 @@ pub struct RegionSetFragmentInstallVHeapBase {
     pub old_binary_words: usize,
 }
 
-/// Exact graph and binary-accounting result of one Fragment root-batch import.
+/// Exact graph and physical binary-accounting result of one Fragment import.
+///
+/// The replacement values are usage totals only. The process heap remains the
+/// sole owner of virtual-heap limits and the minimum floor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct RegionSetFragmentInstallReport {
@@ -14977,9 +14984,10 @@ struct B5CollectionReport {
     binary_vheap: B5BinaryVHeapScan,
 }
 
-/// Exact reachable BinRef-equivalent totals produced by the private B5
-/// scanner. This is a reusable input to the later ProcessHeap holder cut; it
-/// is not wired to the legacy production counters in this precursor packet.
+/// Exact reachable BinRef-equivalent totals produced by the live private B5
+/// scanner. Its physical usage feeds [`RegionSetCollectionReport`], whose
+/// `ProcessHeap` consumer settles the complete process-owned binary-vheap
+/// policy after the RegionSet swap.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct B5BinaryVHeapScan {
     young_words: usize,

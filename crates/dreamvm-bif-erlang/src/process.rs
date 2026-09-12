@@ -4911,9 +4911,9 @@ fn bif_process_flag(
         // In BEAM the binary vheap is separate from the process heap, and so it
         // is in DREAM: binaries above OTP's on-heap threshold are
         // `Arc<[u8]>`-backed off-heap payload charged to `ProcessHeap`'s binary
-        // virtual heap. This flag is that heap's floor, so it is stored in both
-        // process policy views. OTP leaves the current young and old limits
-        // unchanged; their next collection transitions apply the new floor.
+        // virtual heap. This flag replaces that heap's sole process-owned
+        // floor. OTP leaves the current young and old limits unchanged; their
+        // next collection transitions apply the new floor.
         //
         // OTP clamps any requested value below `BIN_VH_MIN_SIZE` to that floor
         // and rounds values >= the floor up via `erts_next_heap_size`.
@@ -5775,8 +5775,8 @@ fn bif_process_info(
     } else if is_atom_named(&key, "min_bin_vheap_size") {
         // OTP: `{min_bin_vheap_size, N}` -- minimum binary virtual heap size.
         // OTP source: `erl_bif_info.c:2006` `ERTS_PI_IX_MIN_BIN_VHEAP_SIZE`.
-        // Real-impl: `flags.min_bin_vheap_size` is the configured floor under
-        // the process heap's binary virtual-heap limits (see `process_flag/2`).
+        // Real-impl: the ProcessHeap observation carries the configured floor
+        // under its binary virtual-heap limits (see `process_flag/2`).
         // OTP reports the configured minimum here, NOT the current block size.
         let n = info.min_bin_vheap_size as i64;
         Ok(Term::tuple(vec![key, Term::int(n)]))

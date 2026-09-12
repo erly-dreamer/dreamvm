@@ -19078,13 +19078,12 @@ impl ProcessTable {
         let rounded = dreamvm_gc::next_bin_vheap_size_with_floor(value, vm_floor);
         let key = self.packed_local_pid_key(pid)?;
         let stored = self.processes.inner.get_mut(&key.0)?;
-        let process = stored_process_mut(stored);
-        let prior = process.flags.min_bin_vheap_size;
-        process.flags.min_bin_vheap_size = rounded;
         #[cfg(feature = "term-heap-kernel-migration")]
-        stored.heap.set_min_bin_vheap_size(rounded);
+        let prior = stored.heap.set_min_bin_vheap_size(rounded);
         #[cfg(not(feature = "term-heap-kernel-migration"))]
-        process.heap.set_min_bin_vheap_size(rounded);
+        let prior = stored_process_mut(stored)
+            .heap
+            .set_min_bin_vheap_size(rounded);
         Some(prior)
     }
 
@@ -26992,12 +26991,13 @@ mod tests {
             panic!("every option in this list is inside the accepted set");
         };
 
-        let flags = &t.get(&child).expect("child is resident").flags;
+        let child_process = t.get(&child).expect("child is resident");
+        let flags = &child_process.flags;
         assert_eq!(flags.priority, ProcessPriority::High);
         assert!(flags.async_dist, "{{async_dist, true}} reaches the child");
         assert!(flags.message_queue_data_off_heap);
         assert_eq!(flags.fullsweep_after, Some(5));
-        assert_eq!(flags.min_bin_vheap_size, 75_113);
+        assert_eq!(child_process.heap.observation().min_bin_vheap_size, 75_113);
         assert_eq!(flags.max_heap_size, Some(100_000));
     }
 

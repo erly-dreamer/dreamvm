@@ -353,6 +353,16 @@ OTP 29.0.5 `bif.c::process_flag_2`, `bif.c::system_flag_2`,
 `erl_process.c` process initialization, and `erl_gc.c::sweep_off_heap` plus
 `do_next_vheap_size`.
 
+`ProcessHeap` owns those five binary virtual-heap words as one private Copy
+policy value. Spawn, import, map update, direct build, mailbox publication,
+minor collection, full collection, hibernate, young credit, and
+`process_flag/2` replace that complete value at their commit point. A rejected
+RegionSet transaction leaves all five words byte-for-byte unchanged. The term
+kernel reports only physical young and old usage; it never owns or
+reconstructs the process limits or floor. `ProcessFlags` therefore carries no
+second `min_bin_vheap_size` field, and process-info reads the floor from the
+same heap observation used for the four live binary-vheap values.
+
 The snapshot collector charges whole values as they are allocated; the arena
 classifies each box at its allocation point and carries the figure in the
 region's allocation ledger, so promotion and reclamation move it for free.

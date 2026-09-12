@@ -116,8 +116,8 @@ amend the term design and governing ADRs before a constructor crosses.
   a shadow owner, runtime selector, or compatibility backend may not.
 - A migrated or durable boundary accepts every valid BEAM graph. Descriptor
   coverage, complete root and interior rewriting, DAG sharing, map and HAMT
-  semantics, and all five binary-vheap policy words are cutover prerequisites,
-  not follow-up compatibility work.
+  semantics are cutover prerequisites, not follow-up compatibility work. The
+  five binary-vheap policy words now settle atomically inside ProcessHeap.
 - Slice 5b converts the complete reachable durable-holder inventory, including
   public and host boundaries, spawn, distribution, ETF, timers, scheduler I/O,
   ETS, persistent terms, ports, sockets, native inboxes, resources,
@@ -502,15 +502,14 @@ RegionSet convergence uses these review boundaries:
   remaining map semantic adapters. NativeRecord's private semantic shell is
   complete and structurally sealed Fragment flat-map and raw-HAMT pair carriers
   are admitted, but the production `HamtMapStorage` adapter, production map
-  holders, and the other deferred descendants still block valid-graph closure. Close
-  the binary family with cross-owner destination-lease
-  minting, Fragment and message transfer, alias-sensitive introspection, and
-  authoritative B5-to-`ProcessHeap` usage accounting for all five policy
-  words. The maintained
-  112-byte `ProcessHeap`, 824-byte `Process`, and 64-byte heap-policy model are
-  current layout baselines, not a claim that production implements those laws.
-  Rerun allocator, 10K, and 100K density after the laws and production owner
-  are complete.
+  holders, and the other deferred descendants still block valid-graph closure.
+  Close the remaining binary family with cross-owner destination-lease
+  minting, Fragment and message transfer, and alias-sensitive introspection.
+  B5-to-`ProcessHeap` accounting already settles all five policy words as one
+  value. The maintained
+  112-byte `ProcessHeap`, 800-byte `Process`, and 64-byte heap-policy model are
+  current layout baselines. Rerun allocator, 10K, and 100K density after valid
+  graph closure and production owner work are complete.
 - [x] Delete the rejected B4 source, feature, selector, reports, sessions, and
   all tournament-only scaffolding. Repository history retains its evidence;
   selected B5, Fragment, PersistentRoot, and safe placement proofs remain.

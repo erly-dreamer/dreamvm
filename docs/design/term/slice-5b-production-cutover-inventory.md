@@ -484,7 +484,7 @@ On the supported 64-bit target, the current safe build reports:
 | Type | Bytes |
 | --- | ---: |
 | `ProcessHeap` | 112 |
-| `Process` | 824 |
+| `Process` | 800 |
 | Private prototype `RegionSetOwner` | 128 |
 | `InboxEntry` | 32 |
 | `StagedEntry` | 32 |
@@ -498,9 +498,10 @@ On the supported 64-bit target, the current safe build reports:
 | `FiberDeliver` | 40 |
 
 The five binary virtual-heap policy words account for the 40-byte increase
-from the historical pre-vheap heap and process controls. They remain required
-policy in the eventual replacement; the current B5 precursor does not yet
-implement them. The owner values are reproduced by the
+from the historical pre-vheap heap. The selected `ProcessHeap` owns them as
+one private value and publishes every usage transition by replacing that
+complete value. `ProcessFlags` carries no shadow floor. The owner values are
+reproduced by the
 [RegionSet layout packet](../../perf/experiments/term-region-set-layout.md).
 The current process carrier values can be inspected with:
 

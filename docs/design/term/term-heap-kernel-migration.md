@@ -2168,17 +2168,15 @@ The selected kernel removes several fixed or per-object costs at once:
 - a process with one cons does not reserve a 64 KiB slab.
 
 The focused 64-bit layout probe asserts the exact current default
-`ProcessHeap` and `Process` sizes as 112 and 824 bytes. With `unsafe-arena`
-they are 120 and 832 bytes. Replacement arithmetic retains 64 bytes of current
+`ProcessHeap` and `Process` sizes as 112 and 800 bytes. With `unsafe-arena`
+they are 120 and 808 bytes. Replacement arithmetic retains 64 bytes of current
 heap policy, including all five binary virtual-heap words: one lazy owner
-handle gives a 72-byte heap and 784-byte process in both controls; model
-48-byte and 64-byte inline owners give 112-byte and 128-byte heaps and 824-byte
-and 840-byte processes. These figures prove replacement cost, not additive
-sidecar cost. They do not freeze the final owner layout or claim that the
-current B5 precursor already implements production use of the five binary-
-vheap words. The reusable GC transition kernel and private B5 qualified-lease
-scan now prove the separate policy and identity prerequisites. Exact production
-usage remains open until the 5b holder makes the B5 scan authoritative.
+handle gives a 72-byte heap and 760-byte process in both controls; model
+48-byte and 64-byte inline owners give 112-byte and 128-byte heaps and 800-byte
+and 816-byte processes. These figures prove replacement cost, not additive
+sidecar cost, and do not freeze the final owner layout. The selected
+ProcessHeap now owns the five binary-vheap words as one private value and
+settles them with each authoritative B5 publication and collection.
 
 Before the independent Slice 5c mailbox integration, measure an empty owner, a
 single-root backing, a tiny cons and tuple backing, the first attachment and
@@ -2436,7 +2434,7 @@ work.
   MagicRef cohort into a complete replacement B5 and
   rewrites an explicitly supplied root cohort. It has no production consumer
   or exhaustive `RootInventory` join. Unrestricted valid-graph and deferred
-  family coverage, all five binary-vheap policy laws, final density,
+  family coverage, final density,
   and allocator evidence remain before the durable-owner proof can close. The
   maintained
   64-byte heap-policy model is a layout obligation only. The atomic heap-only

@@ -328,8 +328,11 @@ admitted runtime call route.
 
 The next C1 train closes unrestricted valid graphs, production Fun and
 Resource holders and root integration, the production `HamtMapStorage` adapter,
-cross-owner binary transfer, production collection, five binary-vheap policy
-words, and current-main density before the direct 5b switch.
+cross-owner binary transfer, and current-main density before the direct 5b
+switch. ProcessHeap already owns the five binary-vheap policy words as one
+private value: every selected RegionSet publication and collection replaces
+the complete policy, faults preserve all five words, and process-info has no
+parallel ProcessFlags floor.
 Slice 5b is heap-only and carries no dormant attachment arm. Slice 5c may
 separately open a heap-or-attached schema only after tracing,
 quiescence, cleanup, retirement, reuse, current-main layout, and density pass.

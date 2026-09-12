@@ -790,9 +790,13 @@ surface does not establish unrestricted graph closure, so collection success
 proves only the already admitted physical universe. The remaining deferred
 families, upper cross-owner publishers, complete holder inventory, and final
 density, allocator, and workload evidence also remain open. The selected
-`ProcessHeap` preserves the five binary virtual-heap policy words and settles
-the typed lower install reports. Default-runtime policy and every upper
-producer terminal remain part of the integrated cutover.
+`ProcessHeap` owns the five binary virtual-heap policy words as one private
+value and settles each typed lower install report by replacing that whole
+value. RegionSet's `RegionSetFragmentInstallVHeapBase` and
+`RegionSetFragmentInstallReport` carry only the two physical young and old
+usage totals. They do not own, preserve, or reconstruct the process's two
+limits or floor. Every upper producer terminal remains part of the integrated
+cutover.
 
 The policy result rejects an ADR 0009 representation fork because no safe
 physical fallback satisfies the production structural bounds. ADR 0049

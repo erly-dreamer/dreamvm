@@ -1887,7 +1887,7 @@ trait CurrentProcessHeapBackend {
     >;
     fn observation(&self) -> ProcessHeapObservation;
     fn set_max_minor_gcs(&mut self, value: u16);
-    fn set_min_bin_vheap_size(&mut self, value: usize);
+    fn set_min_bin_vheap_size(&mut self, value: usize) -> usize;
     fn with_atom_word(&mut self, atom: &AtomIndex, install: &mut dyn FnMut(ExecutionWord));
     fn with_term_ref(
         &mut self,
@@ -2276,8 +2276,8 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         self.set_max_minor_gcs(value);
     }
 
-    fn set_min_bin_vheap_size(&mut self, value: usize) {
-        self.set_min_bin_vheap_size(value);
+    fn set_min_bin_vheap_size(&mut self, value: usize) -> usize {
+        self.set_min_bin_vheap_size(value)
     }
 
     fn with_atom_word(&mut self, atom: &AtomIndex, install: &mut dyn FnMut(ExecutionWord)) {
@@ -3127,8 +3127,8 @@ impl<'scope> ProcessTermContext<'scope> {
         self.heap.borrow_mut().set_max_minor_gcs(value);
     }
 
-    fn set_min_bin_vheap_size(&self, value: usize) {
-        self.heap.borrow_mut().set_min_bin_vheap_size(value);
+    fn set_min_bin_vheap_size(&self, value: usize) -> usize {
+        self.heap.borrow_mut().set_min_bin_vheap_size(value)
     }
 
     fn with_atom_word(&self, atom: &AtomIndex, install: &mut dyn FnMut(ExecutionWord)) {
@@ -3861,7 +3861,7 @@ trait ProcessTermLender {
     fn nil(&self) -> ExecutionWord;
     fn observation(&self) -> ProcessHeapObservation;
     fn set_max_minor_gcs(&self, value: u16);
-    fn set_min_bin_vheap_size(&self, value: usize);
+    fn set_min_bin_vheap_size(&self, value: usize) -> usize;
     fn with_atom_word(&self, atom: &AtomIndex, install: &mut dyn FnMut(ExecutionWord));
     fn with_term_ref(
         &self,
@@ -3941,8 +3941,8 @@ impl ProcessTermLender for ProcessTermContext<'_> {
         ProcessTermContext::set_max_minor_gcs(self, value);
     }
 
-    fn set_min_bin_vheap_size(&self, value: usize) {
-        ProcessTermContext::set_min_bin_vheap_size(self, value);
+    fn set_min_bin_vheap_size(&self, value: usize) -> usize {
+        ProcessTermContext::set_min_bin_vheap_size(self, value)
     }
 
     fn with_atom_word(&self, atom: &AtomIndex, install: &mut dyn FnMut(ExecutionWord)) {
@@ -8220,7 +8220,7 @@ impl<'a> ResidentOps<'a> {
                 minor_gcs: heap.minor_gcs,
                 fullsweep_after: heap.fullsweep_after,
                 min_heap_size: process.flags.min_heap_size,
-                min_bin_vheap_size: process.flags.min_bin_vheap_size,
+                min_bin_vheap_size: heap.min_bin_vheap_size,
                 max_heap_size: process.flags.max_heap_size,
                 max_heap_size_kill: process.flags.max_heap_size_kill,
                 max_heap_size_error_logger: process.flags.max_heap_size_error_logger,
@@ -8794,14 +8794,8 @@ impl<'a> ResidentOps<'a> {
         #[cfg(feature = "term-heap-kernel-migration")]
         if self.addresses_current(pid) && self.current_heap.is_some() {
             let rounded = dreamvm_gc::next_bin_vheap_size_with_floor(value, vm_floor);
-            let prior = self.write_process(pid, |process| {
-                let process = process?;
-                Some(std::mem::replace(
-                    &mut process.flags.min_bin_vheap_size,
-                    rounded,
-                ))
-            })?;
-            self.current_heap
+            let prior = self
+                .current_heap
                 .expect("the current heap was checked above")
                 .set_min_bin_vheap_size(rounded);
             return Some(prior);

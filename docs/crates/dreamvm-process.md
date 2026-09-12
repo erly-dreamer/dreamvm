@@ -217,6 +217,12 @@ publication, and the physical resident owner keeps them as one disjoint
 cohort. This lets one active slice lend the exact current heap without giving
 term allocation or collection authority to the lifecycle record.
 
+The binary virtual-heap floor belongs to that exact `ProcessHeap` in both
+profiles. `ProcessFlags` carries no duplicate `min_bin_vheap_size`. Spawn
+defaults and spawn options are inputs to heap construction, while
+`process_flag/2` replaces the heap-owned floor and process-info projects the
+same heap observation.
+
 The interpreter's `ProcessImpl` owns execution registers, control flow,
 higher-order-call continuations, and bounded CPU BIF continuations that resume
 while the process stays runnable.

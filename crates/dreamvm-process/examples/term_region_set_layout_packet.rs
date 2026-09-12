@@ -19,9 +19,9 @@ const OTP_MAX_TUPLE_ARITY: u64 = (1 << 24) - 1;
 
 /// Layout-only model of the policy fields already held by `ProcessHeap`.
 ///
-/// The five binary virtual-heap words are part of the policy retained across
-/// the future RegionSet replacement. Modelling them here does not claim that
-/// the current B5 precursor already implements those laws.
+/// The five binary virtual-heap words are one process-owned policy value in
+/// the selected RegionSet heap. This layout model keeps the two generation
+/// limits beside that value for replacement-footprint arithmetic.
 #[repr(C)]
 pub struct HeapPolicyModel {
     young_limit: usize,
@@ -95,9 +95,9 @@ fn main() {
         112
     };
     let expected_process_bytes = if cfg!(feature = "unsafe-arena") {
-        832
+        808
     } else {
-        824
+        800
     };
     assert_eq!(size_of::<ProcessHeap>(), expected_heap_bytes);
     assert_eq!(size_of::<Process>(), expected_process_bytes);
@@ -110,9 +110,9 @@ fn main() {
     assert_eq!(size_of::<InlineRegionSetOwner64Model>(), 64);
     assert_eq!(size_of::<InlineReplacementHeap64Model>(), 128);
 
-    assert_eq!(replacement_process_bytes(72), 784);
-    assert_eq!(replacement_process_bytes(112), 824);
-    assert_eq!(replacement_process_bytes(128), 840);
+    assert_eq!(replacement_process_bytes(72), 760);
+    assert_eq!(replacement_process_bytes(112), 800);
+    assert_eq!(replacement_process_bytes(128), 816);
 
     assert_eq!(COMPACT_BACKING_WORDS, 1 << 33);
     assert_eq!(COMPACT_BACKING_WORDS * WORD_BYTES as u64, 64 << 30);
@@ -137,8 +137,8 @@ fn main() {
 
     println!(
         "term-region-set-layout-v1 feature={} current_heap={} current_process={} \
-         lazy_heap=72 lazy_process=784 inline48_heap=112 inline48_process=824 \
-         inline64_heap=128 inline64_process=840 stride_words={} max_segments={} \
+         lazy_heap=72 lazy_process=760 inline48_heap=112 inline48_process=800 \
+         inline64_heap=128 inline64_process=816 stride_words={} max_segments={} \
          backing_words={} max_segment_index={} max_local_word_offset={} \
          max_packed_coordinate={} otp_max_tuple_arity={}",
         if cfg!(feature = "unsafe-arena") {
