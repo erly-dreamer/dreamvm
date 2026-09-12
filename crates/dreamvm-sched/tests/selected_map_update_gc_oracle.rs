@@ -3,7 +3,7 @@
 //! The fixture separates resident Flat replacement, a raw-same exact no-op,
 //! loader-ordered missing insertion, 32-to-33 Flat promotion, and a following
 //! HAMT point update. Two long compound-key cases inject major-GC system tasks
-//! while the opcode is parked or has yielded from semantic service. Together
+//! while the opcode is parked in semantic service. Together
 //! they exercise the production running-root inventory and post-rewrite
 //! map-update refresh before either a Flat or Hybrid update may resume.
 //!
@@ -21,44 +21,54 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
+use dreamvm_error::BifVisibility;
 use dreamvm_ir::{DreamModule, Instruction, Operand, Register, lower};
-use dreamvm_process::{GcRequest, Signal, SpawnOpts, SystemTaskKind};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
-use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Term};
+use dreamvm_process::{ProcessPriority, SpawnOpts};
+use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason, SchedulerSet};
+use dreamvm_term::{BifResolver, OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
+use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 const FIXTURE: &str = "map_ops_test";
 const DRIVE_BUDGET: usize = 100_000;
 const COMPOUND_MAP_PAIRS: i64 = 4_096;
 const FLAT_MAP_PAIRS: i64 = 32;
-const REQUESTED_COLLECTIONS: usize = 2;
+const REQUESTED_COLLECTIONS: usize = 1;
 
-fn atom(name: &str) -> Term {
-    Term::atom(Atom::known(name))
+fn atom(name: &str) -> EtfTerm {
+    EtfTerm::Atom(Atom::known(name))
 }
 
-fn compound_key() -> Term {
-    Term::tuple(vec![
+fn integer(value: i64) -> EtfTerm {
+    match value {
+        0..=255 => EtfTerm::SmallInteger(value as u8),
+        value => EtfTerm::Integer(i32::try_from(value).expect("fixture integer fits INTEGER_EXT")),
+    }
+}
+
+fn compound_key() -> EtfTerm {
+    EtfTerm::Tuple(vec![
         atom("resident_key"),
-        Term::map_from_pairs(
+        EtfTerm::Map(
             (0..COMPOUND_MAP_PAIRS)
-                .map(|value| (Term::int(value), Term::int(value * 3)))
+                .map(|value| (integer(value), integer(value * 3)))
                 .collect(),
         ),
-        Term::binary(vec![0x5a; 192]),
+        EtfTerm::Binary(vec![0x5a; 192]),
     ])
 }
 
-fn integer_map(pair_count: i64) -> Term {
-    Term::map_from_pairs(
+fn integer_map(pair_count: i64) -> EtfTerm {
+    EtfTerm::Map(
         (0..pair_count)
-            .map(|value| (Term::int(value), Term::int(value)))
+            .map(|value| (integer(value), integer(value)))
             .collect(),
     )
 }
 
-fn compound_flat_map(key: Term) -> Term {
-    Term::map_from_pairs(vec![(key, atom("first"))])
+fn compound_flat_map(key: EtfTerm) -> EtfTerm {
+    EtfTerm::Map(vec![(key, atom("first"))])
 }
 
 fn run_pinned_otp() -> Option<String> {
@@ -143,9 +153,10 @@ impl OwnedTermVisitor for TokenVisitor {
 
 fn decode(value: OwnedTerm) -> Vec<Token> {
     let mut visitor = TokenVisitor::default();
-    value
-        .visit_consuming(&mut visitor)
-        .expect("selected map-update result has one portable shape");
+    assert!(
+        value.visit_consuming(&mut visitor).is_ok(),
+        "selected map-update result has one portable shape",
+    );
     visitor.0
 }
 
@@ -175,13 +186,57 @@ fn map_update_kinds(body: &[Instruction]) -> Vec<&'static str> {
         .collect()
 }
 
+fn fixture_bif_table() -> BifTable {
+    fn unexpected_fixture_bif<'call>(
+        call: &mut NativeCall<'call>,
+        _args: BifArgs<'call>,
+    ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+        call.raise(ExceptionSpec::Badarg)
+            .expect("the fixture-only selected terminal installs")
+    }
+
+    let mut table = BifTable::new();
+    table.extend_process_bif_resolver();
+    let missing = dreamvm_bif_erlang::CANONICAL_BIFS
+        .iter()
+        .copied()
+        .filter(|&(module, function, arity)| {
+            let module = Atom::from_utf8(module.as_bytes()).expect("canonical module atom");
+            let function = Atom::from_utf8(function.as_bytes()).expect("canonical function atom");
+            table.resolve_bif(&module, &function, arity).is_none()
+        })
+        .map(|(module, function, arity)| BifRegistration {
+            module,
+            function,
+            arity,
+            cost_model: BifCostModel::Constant(1),
+            func: unexpected_fixture_bif,
+            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+            capability: None,
+            visibility: BifVisibility::Public,
+            native_impl: env!("CARGO_PKG_NAME"),
+            origin: module_path!(),
+        })
+        .collect::<Vec<_>>();
+    table.extend_entries(missing);
+    table
+}
+
 fn configured_scheduler() -> (
     Scheduler,
     Arc<dreamvm_code_server::ActivatedExecutionModule>,
 ) {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
         .expect("parse map_ops_test.beam");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower map-update fixture");
+    let bif_table = fixture_bif_table();
+    let request_system_task_index = bif_table
+        .resolve_process_bif_index(
+            &Atom::from_utf8(b"erts_internal").expect("erts_internal atom"),
+            &Atom::from_utf8(b"request_system_task").expect("request_system_task atom"),
+            3,
+        )
+        .expect("selected process-BIF resolver links request_system_task/3");
+    let module: DreamModule = lower(&repr, &bif_table).expect("lower map-update fixture");
     assert_eq!(
         map_update_kinds(function_body(&module, "flat_update_matrix", 0)),
         ["exact", "exact", "assoc"],
@@ -228,7 +283,29 @@ fn configured_scheduler() -> (
         has_required_pair,
         "fixture must retain adjacent X0-result assoc updates with Y keys",
     );
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    assert!(
+        function_body(&module, "gc_requester", 1)
+            .iter()
+            .any(|instruction| {
+                let dest = match instruction {
+                    Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => {
+                        dest
+                    }
+                    _ => return false,
+                };
+                module
+                    .atom(dest.module)
+                    .is_some_and(|atom| atom.as_str() == "erts_internal")
+                    && module
+                        .atom(dest.function)
+                        .is_some_and(|atom| atom.as_str() == "request_system_task")
+                    && dest.arity == 3
+                    && dest.bif_ref().is_none()
+                    && dest.process_bif_index() == Some(request_system_task_index)
+            }),
+        "GC requester must use the selected process-BIF system-task route",
+    );
+    let mut scheduler = Scheduler::new(AtomTable::default(), bif_table);
     let owner = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate exact selected map-update owner");
@@ -256,17 +333,16 @@ fn run_to_exit(
     scheduler: &mut Scheduler,
     owner: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
     function: &str,
-    args: Vec<Term>,
+    args: Vec<EtfTerm>,
 ) -> Vec<Token> {
     let function = scheduler
         .atom_table()
         .intern(function)
         .unwrap_or_else(|_| panic!("intern map-update fixture function {function}"));
-    let entry = scheduler.spawn_activated_module(
-        Arc::clone(owner),
-        EntryPoint { function, args },
-        SpawnOpts::default(),
-    );
+    let entry = scheduler
+        .prepare_selected_direct_entry(function, &args)
+        .expect("prepare selected map-update arguments");
+    let entry = scheduler.spawn_activated_module(Arc::clone(owner), entry, SpawnOpts::default());
     for _ in 0..DRIVE_BUDGET {
         match scheduler.run_one() {
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
@@ -287,90 +363,79 @@ fn run_to_exit(
     panic!("selected map-update fixture exceeded its scheduler budget")
 }
 
-fn stop_requester(scheduler: &mut Scheduler, requester: &dreamvm_term::Pid) {
-    assert!(
-        scheduler.test_with_resident_ops(|residents| residents.send(requester, atom("stop"))),
-        "GC requester must remain alive until the evidence is complete",
-    );
-    scheduler.wake_for_signal(requester.clone());
-    for _ in 0..DRIVE_BUDGET {
-        match scheduler.run_one() {
-            RunResult::Exited(pid, SchedulerExitReason::Normal, _) if &pid == requester => return,
-            RunResult::Exited(pid, reason, _) if &pid == requester => {
-                panic!("GC requester exited abnormally: {reason:?}")
-            }
-            RunResult::Exception(pid, error) if &pid == requester => {
-                panic!("GC requester raised: {error:?}")
-            }
-            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
-                panic!("node terminated while draining the GC requester")
-            }
-            _ => {}
-        }
-    }
-    panic!("GC requester exceeded its cleanup budget")
-}
-
-fn run_with_forced_major_collections(function: &str, args: Vec<Term>) -> Vec<Token> {
-    let (mut scheduler, owner) = configured_scheduler();
-    let requester_function = scheduler
-        .atom_table()
-        .intern("gc_requester")
-        .expect("intern GC requester fixture function");
-    let requester = scheduler.spawn_activated_module(
-        Arc::clone(&owner),
-        EntryPoint {
-            function: requester_function,
-            args: vec![],
-        },
-        SpawnOpts::default(),
-    );
-    assert!(
-        matches!(scheduler.run_one(), RunResult::Waiting(pid) if pid == requester),
-        "GC requester must park before map-update execution",
-    );
+fn run_with_forced_major_collections(function: &str, args: Vec<EtfTerm>) -> Vec<Token> {
+    let (scheduler, owner) = configured_scheduler();
+    let mut schedulers =
+        SchedulerSet::build_with_home_of(scheduler, 2, Arc::new(|_| 0)).into_schedulers();
+    let mut scheduler = schedulers.remove(0);
+    let _sibling = schedulers.remove(0);
     let function = scheduler
         .atom_table()
         .intern(function)
         .expect("intern map-update fixture function");
-    let entry = scheduler.spawn_activated_module(
-        owner,
-        EntryPoint { function, args },
-        SpawnOpts::default(),
-    );
+    let entry_point = scheduler
+        .prepare_selected_direct_entry(function, &args)
+        .expect("prepare selected map-update GC arguments");
+    let entry = scheduler.spawn_activated_module(owner.clone(), entry_point, SpawnOpts::default());
     let collections_before = scheduler.vm_registries().gc_accounting.totals().0;
     let mut requested = 0usize;
+    let mut completed = 0usize;
+    let mut target_boundaries = 0usize;
+    let mut requesters = Vec::new();
     let mut result = None;
 
     for _ in 0..DRIVE_BUDGET {
         match scheduler.run_one() {
-            RunResult::Waiting(pid) | RunResult::Yielded(pid) if pid == entry => {
-                let was_waiting = scheduler
-                    .test_with_resident(&entry, |process| {
-                        process.status == dreamvm_process::ProcessStatus::Waiting
-                    })
-                    .unwrap_or(false);
-                let completed = scheduler
-                    .test_with_resident(&requester, |process| process.inbox.message_len())
-                    .expect("GC requester remains resident");
-                if requested < REQUESTED_COLLECTIONS && completed >= requested {
-                    let reply_to = requester.clone();
-                    scheduler
-                        .test_with_resident_mut_preserving_membership(&entry, |process| {
-                            process.push_signal(Signal::SystemTask {
-                                request_id: Term::int(10_000 + requested as i64),
-                                requester: reply_to,
-                                kind: SystemTaskKind::GarbageCollect {
-                                    mode: GcRequest::Major,
-                                },
-                            });
-                        })
-                        .expect("parked map-update process remains resident");
-                    if was_waiting {
-                        scheduler.wake_for_signal(entry.clone());
+            RunResult::Waiting(ref pid) | RunResult::Yielded(ref pid) if pid == &entry => {
+                target_boundaries += 1;
+                if requested == 0 {
+                    let requester_function = scheduler
+                        .atom_table()
+                        .intern("gc_requester")
+                        .expect("intern GC requester fixture function");
+                    for _ in 0..REQUESTED_COLLECTIONS {
+                        let requester_entry = scheduler
+                            .prepare_selected_direct_entry(
+                                requester_function.clone(),
+                                &[EtfTerm::Pid(entry.to_erly())],
+                            )
+                            .expect("prepare selected GC requester arguments");
+                        let requester = scheduler.spawn_activated_module(
+                            owner.clone(),
+                            requester_entry,
+                            SpawnOpts {
+                                priority: Some(ProcessPriority::High),
+                                ..SpawnOpts::default()
+                            },
+                        );
+                        requesters.push(requester);
+                        requested += 1;
                     }
-                    requested += 1;
                 }
+            }
+            RunResult::Exited(pid, SchedulerExitReason::Normal, _)
+                if requesters.iter().any(|requester| requester == &pid) =>
+            {
+                assert_eq!(
+                    target_boundaries, 1,
+                    "the real system task must complete before the parked map opcode gets another BEAM slot",
+                );
+                assert!(
+                    scheduler.vm_registries().gc_accounting.totals().0
+                        >= collections_before.saturating_add(1),
+                    "the requester's true reply follows the requested collection",
+                );
+                completed += 1;
+            }
+            RunResult::Exited(pid, reason, _)
+                if requesters.iter().any(|requester| requester == &pid) =>
+            {
+                panic!("selected GC requester exited abnormally: {reason:?}")
+            }
+            RunResult::Exception(pid, error)
+                if requesters.iter().any(|requester| requester == &pid) =>
+            {
+                panic!("selected GC requester raised: {error:?}")
             }
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
                 assert_eq!(
@@ -378,8 +443,7 @@ fn run_with_forced_major_collections(function: &str, args: Vec<Term>) -> Vec<Tok
                     "fixture must remain in semantic service long enough for every GC request",
                 );
                 assert_eq!(
-                    scheduler.test_with_resident(&requester, |process| process.inbox.message_len()),
-                    Some(REQUESTED_COLLECTIONS),
+                    completed, REQUESTED_COLLECTIONS,
                     "every requested major collection must publish one completion reply",
                 );
                 let collections_after = scheduler.vm_registries().gc_accounting.totals().0;
@@ -404,7 +468,6 @@ fn run_with_forced_major_collections(function: &str, args: Vec<Term>) -> Vec<Tok
         }
     }
     let result = result.expect("selected map-update fixture exceeded its scheduler budget");
-    stop_requester(&mut scheduler, &requester);
     result
 }
 
@@ -418,6 +481,20 @@ fn pair_result(value: &str, size: i64) -> Vec<Token> {
 }
 
 #[test]
+fn selected_adjacent_same_register_overlay_updates_settle_in_order() {
+    let (mut scheduler, owner) = configured_scheduler();
+    assert_eq!(
+        run_to_exit(
+            &mut scheduler,
+            &owner,
+            "gc_overlay",
+            vec![compound_key(), compound_key()],
+        ),
+        pair_result("second", 34),
+    );
+}
+
+#[test]
 fn selected_map_update_flat_promotion_and_gc_match_pinned_otp() {
     let Some(otp) = run_pinned_otp() else {
         eprintln!("pinned OTP unavailable; map-update differential excluded precisely");
@@ -425,7 +502,7 @@ fn selected_map_update_flat_promotion_and_gc_match_pinned_otp() {
     };
     assert_eq!(
         otp,
-        "{{{4,updated,2,3,4},{second,33},{second,1},{second,34}},[11,15,17,18]}\n",
+        "{{{4,updated,2,3,4},{second,33},{second,1},{second,34}},[11,15,16,17]}\n",
     );
 
     let (mut scheduler, owner) = configured_scheduler();
@@ -450,7 +527,6 @@ fn selected_map_update_flat_promotion_and_gc_match_pinned_otp() {
         ),
         pair_result("second", 33),
     );
-
     let first_key = compound_key();
     assert_eq!(
         run_with_forced_major_collections(

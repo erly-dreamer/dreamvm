@@ -10,16 +10,25 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_erlang::BifTable;
 #[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{
+    BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall, NativeOutcome,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::BifVisibility;
+#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_ir::{DreamModule, lower};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::SpawnOpts;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
+use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
+use dreamvm_term::{BifResolver, OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_test_harness::Harness;
+#[cfg(feature = "term-heap-kernel-migration")]
+use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 const FIXTURE: &str = "map_ops_test";
@@ -27,31 +36,111 @@ const SEQUENTIAL_FIXTURE: &str = "get_map_elements_sequential";
 #[cfg(feature = "term-heap-kernel-migration")]
 const DRIVE_BUDGET: usize = 100_000;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn fixture_bif_table() -> BifTable {
+    fn unexpected_fixture_bif<'call>(
+        call: &mut NativeCall<'call>,
+        _args: BifArgs<'call>,
+    ) -> NativeOutcome<'call> {
+        call.raise(ExceptionSpec::Badarg)
+            .expect("the fixture-only selected terminal installs")
+    }
+
+    let mut table = BifTable::new();
+    let missing = dreamvm_bif_erlang::CANONICAL_BIFS
+        .iter()
+        .copied()
+        .filter(|&(module, function, arity)| {
+            let module = Atom::from_utf8(module.as_bytes()).expect("canonical module atom");
+            let function = Atom::from_utf8(function.as_bytes()).expect("canonical function atom");
+            table.resolve_bif(&module, &function, arity).is_none()
+        })
+        .map(|(module, function, arity)| BifRegistration {
+            module,
+            function,
+            arity,
+            cost_model: BifCostModel::Constant(1),
+            func: unexpected_fixture_bif,
+            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+            capability: None,
+            visibility: BifVisibility::Public,
+            native_impl: env!("CARGO_PKG_NAME"),
+            origin: module_path!(),
+        })
+        .collect::<Vec<_>>();
+    table.extend_entries(missing);
+    table
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn atom(name: &str) -> Term {
     Term::atom(Atom::known(name))
 }
 
-fn flat_map() -> Term {
-    Term::map_from_pairs(vec![
-        (Term::int(1), Term::int(10)),
-        (Term::int(2), Term::int(20)),
-    ])
+#[cfg(feature = "term-heap-kernel-migration")]
+fn atom(name: &str) -> EtfTerm {
+    EtfTerm::Atom(Atom::known(name))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn integer(value: i64) -> Term {
+    Term::int(value)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn integer(value: i64) -> EtfTerm {
+    match value {
+        0..=255 => EtfTerm::SmallInteger(value as u8),
+        value => EtfTerm::Integer(i32::try_from(value).expect("fixture integer fits INTEGER_EXT")),
+    }
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn flat_map() -> Term {
+    Term::map_from_pairs(vec![(integer(1), integer(10)), (integer(2), integer(20))])
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn flat_map() -> EtfTerm {
+    EtfTerm::Map(vec![(integer(1), integer(10)), (integer(2), integer(20))])
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn hamt_map() -> Term {
     Term::map_from_pairs(
         (0..40)
-            .map(|value| (Term::int(value), Term::int(value * 10)))
+            .map(|value| (integer(value), integer(value * 10)))
             .collect(),
     )
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn hamt_map() -> EtfTerm {
+    EtfTerm::Map(
+        (0..40)
+            .map(|value| (integer(value), integer(value * 10)))
+            .collect(),
+    )
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn mixed_map() -> Term {
     Term::map_from_pairs(vec![
-        (Term::int(1), Term::int(10)),
+        (integer(1), integer(10)),
         (
             atom("activated_key"),
             Term::tuple2(atom("literal"), atom("value")),
+        ),
+    ])
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn mixed_map() -> EtfTerm {
+    EtfTerm::Map(vec![
+        (integer(1), integer(10)),
+        (
+            atom("activated_key"),
+            EtfTerm::Tuple(vec![atom("literal"), atom("value")]),
         ),
     ])
 }
@@ -294,9 +383,9 @@ impl OwnedTermVisitor for TokenVisitor {
 #[cfg(feature = "term-heap-kernel-migration")]
 fn decode(value: OwnedTerm) -> Vec<Token> {
     let mut visitor = TokenVisitor::default();
-    value
-        .visit_consuming(&mut visitor)
-        .expect("selected get_map_elements result has one portable shape");
+    if value.visit_consuming(&mut visitor).is_err() {
+        panic!("selected get_map_elements result has one portable shape");
+    }
     visitor.0
 }
 
@@ -311,23 +400,28 @@ impl Scenario {
     fn new(fixture: &str) -> Self {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
             .unwrap_or_else(|error| panic!("parse {fixture}.beam: {error}"));
-        let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower map fixture");
-        let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+        let bif_table = fixture_bif_table();
+        let module: DreamModule = lower(&repr, &bif_table).expect("lower map fixture");
+        let mut scheduler = Scheduler::new(AtomTable::default(), bif_table);
         let owner = scheduler
             .activate_portable_module(Arc::new(module))
             .expect("activate exact selected map owner");
         Self { scheduler, owner }
     }
 
-    fn run(&mut self, function: &str, args: Vec<Term>) -> Vec<Token> {
+    fn run(&mut self, function: &str, args: Vec<EtfTerm>) -> Vec<Token> {
         let function = self
             .scheduler
             .atom_table()
             .intern(function)
             .expect("intern map fixture function");
+        let entry = self
+            .scheduler
+            .prepare_selected_direct_entry(function, &args)
+            .expect("prepare selected get_map_elements arguments");
         let entry = self.scheduler.spawn_activated_module(
             Arc::clone(&self.owner),
-            EntryPoint { function, args },
+            entry,
             SpawnOpts::default(),
         );
         for _ in 0..DRIVE_BUDGET {
@@ -356,7 +450,7 @@ impl Scenario {
 fn selected_get_map_elements_matches_pinned_otp() {
     let mut scenario = Scenario::new(FIXTURE);
     assert_eq!(
-        scenario.run("get_pair", vec![flat_map(), Term::int(1), Term::int(2)]),
+        scenario.run("get_pair", vec![flat_map(), integer(1), integer(2)]),
         vec![
             Token::BeginTuple(2),
             Token::Small(10),
@@ -365,8 +459,7 @@ fn selected_get_map_elements_matches_pinned_otp() {
         ],
     );
     let mut sequential_scenario = Scenario::new(SEQUENTIAL_FIXTURE);
-    let sequential =
-        Term::map_from_pairs(vec![(atom("a"), Term::int(10)), (atom("b"), Term::int(20))]);
+    let sequential = EtfTerm::Map(vec![(atom("a"), integer(10)), (atom("b"), integer(20))]);
     assert_eq!(
         sequential_scenario.run("success", vec![sequential.clone()]),
         vec![
@@ -390,7 +483,7 @@ fn selected_get_map_elements_matches_pinned_otp() {
         ],
     );
     assert_eq!(
-        scenario.run("get_pair", vec![hamt_map(), Term::int(0), Term::int(39)]),
+        scenario.run("get_pair", vec![hamt_map(), integer(0), integer(39)]),
         vec![
             Token::BeginTuple(2),
             Token::Small(0),
@@ -399,7 +492,7 @@ fn selected_get_map_elements_matches_pinned_otp() {
         ],
     );
     assert_eq!(
-        scenario.run("get_dynamic_literal", vec![mixed_map(), Term::int(1)],),
+        scenario.run("get_dynamic_literal", vec![mixed_map(), integer(1)],),
         vec![
             Token::BeginTuple(2),
             Token::Small(10),
@@ -411,7 +504,7 @@ fn selected_get_map_elements_matches_pinned_otp() {
         ],
     );
     assert_eq!(
-        scenario.run("get_from_literal", vec![Term::int(1)]),
+        scenario.run("get_from_literal", vec![integer(1)]),
         vec![
             Token::BeginTuple(2),
             Token::Atom("literal".to_owned()),
@@ -422,7 +515,7 @@ fn selected_get_map_elements_matches_pinned_otp() {
     assert_eq!(
         scenario.run(
             "get_pair_guarded",
-            vec![hamt_map(), Term::int(0), Term::int(99), atom("sentinel")],
+            vec![hamt_map(), integer(0), integer(99), atom("sentinel")],
         ),
         vec![
             Token::BeginTuple(2),

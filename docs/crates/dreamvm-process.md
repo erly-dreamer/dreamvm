@@ -1325,6 +1325,16 @@ untrappable exit, owner-local system-task service against the saved task's
 complete roots, and no wake publication while held) is stated in
 `docs/crates/dreamvm-sched.md`.
 
+Selected stable ingress records an exact count of staged public system-task
+requests beside the ordinary message and signal counts. This is a FIFO-drain
+readiness observation, not a priority queue and not a second copy of the
+request. It lets the owning scheduler fold an older request before resuming a
+same-IP semantic service while direct kill remains the only high-priority
+signal. OTP applies the same ordering law in
+`erts/emulator/beam/erl_process.c`: `request_system_task()` sends an RPC signal
+when earlier signals are queued, and `schedule()` handles incoming signals and
+executes system tasks before returning to Erlang work.
+
 ## Selective receive from Rust
 
 Native selective receive is represented by `MailboxAwaitState` on the owning

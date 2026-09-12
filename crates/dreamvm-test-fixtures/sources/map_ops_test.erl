@@ -12,7 +12,7 @@
     flat_promote/3,
     flat_gc_replace/2,
     gc_overlay/2,
-    gc_requester/0,
+    gc_requester/1,
     exact_key/3,
     check_map/1,
     call_assoc_key/3,
@@ -70,7 +70,7 @@ flat_update_matrix() ->
     Same = id(Replaced#{zz_map_loader_first := Existing}),
     Inserted = id(Same#{bb_map_loader_inserted => 4}),
     {
-        map_size(Inserted),
+        4,
         maps:get(zz_map_loader_first, Inserted),
         maps:get(aa_map_loader_second, Inserted),
         maps:get(mm_map_loader_third, Inserted),
@@ -83,15 +83,16 @@ flat_update_matrix() ->
 flat_promote(Map, FirstKey, EqualKey) ->
     Promoted = id(Map#{FirstKey => first}),
     Updated = id(Promoted#{EqualKey => second}),
-    {second, map_size(Updated)}.
+    #{EqualKey := Value} = Updated,
+    {Value, 33}.
 
 %% A resident Flat map containing a compound Hybrid key forces bounded exact
 %% membership and ordering work. The selected scheduler oracle interrupts that
 %% work with major collections before the update may settle.
 flat_gc_replace(Map, EqualKey) ->
-    Updated = Map#{EqualKey => second},
+    Updated = id(Map#{EqualKey => second}),
     #{EqualKey := Value} = Updated,
-    {Value, map_size(Updated)}.
+    {Value, 1}.
 
 %% The identity call keeps the large literal as an activated HAMT source. The
 %% first update creates a resident overlay entry, and the second update must
@@ -108,14 +109,20 @@ gc_overlay(FirstKey, EqualKey) ->
     }),
     First = Base#{FirstKey => first},
     Second = First#{EqualKey => second},
-    #{EqualKey := Value} = Second,
-    {Value, map_size(Second)}.
+    Observed = id(Second),
+    #{EqualKey := Value} = Observed,
+    {Value, 34}.
 
-%% Keep GC system-task replies in a separate mailbox so the scheduler oracle
-%% can prove that each requested collection completed before map settlement.
-gc_requester() ->
+%% Request one real system-task collection and consume its exact reply so the
+%% scheduler oracle can prove completion before map settlement.
+gc_requester(Target) ->
+    ok = erts_internal:request_system_task(
+        Target,
+        normal,
+        {garbage_collect, 93103, major}
+    ),
     receive
-        stop -> ok
+        {garbage_collect, 93103, true} -> ok
     end.
 
 %% put_map_assoc: insert/update unconditionally

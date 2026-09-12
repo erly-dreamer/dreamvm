@@ -546,6 +546,17 @@ first, and then rebuild DREAM against the result.
   that need a custom error handler currently set `ProcessFlags::error_handler`
   through the membership-preserving test projection rather than pretending
   that the BIF executed.
+- **Detach selected process-BIF request-tuple children sourced from direct-entry
+  arguments.** A real `erts_internal:request_system_task/3` call reaches the
+  selected process-BIF provider when its target is a direct-entry argument and
+  its request identifier is a BEAM literal. Making the request identifier a
+  second direct-entry argument instead fails effect preparation with
+  `system_limit`: the request tuple child still belongs to the entry-point
+  source when the resident signal recipe needs an owned role. Close that C1
+  producer-to-effect ownership boundary without reconstructing `Term` or
+  weakening signal admission. The system-task scheduling oracle deliberately
+  keeps an OTP-shaped literal identifier so it tests scheduling precedence,
+  not this separate detachment defect.
 - **Large-map enumeration order depends on insertion history.** DREAM now
   enumerates a large map in its `imbl` trie order, which is hash-distributed
   and stable for one map value, but `imbl` places an entry inside a node at the

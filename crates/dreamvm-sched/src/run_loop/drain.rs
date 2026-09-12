@@ -1046,7 +1046,8 @@ impl Scheduler {
                 break;
             }
             if self.kernel.resident_has_pending_service(&pid)
-                && !self.kernel.resident_has_staged_high_priority_signal(&pid)
+                && !(self.kernel.resident_has_staged_high_priority_signal(&pid)
+                    || self.kernel.resident_has_staged_system_task_request(&pid))
             {
                 break;
             }
@@ -1070,9 +1071,7 @@ impl Scheduler {
                     }
                     if self
                         .kernel
-                        .with_resident(&pid, |process| {
-                            process.has_pending_system_task_signal()
-                        })
+                        .with_resident(&pid, |process| process.has_pending_system_task_signal())
                         .unwrap_or(false)
                     {
                         self.nominate_selected_resident_service(&pid, 0);
@@ -1578,7 +1577,8 @@ impl Scheduler {
                 observed.retry.kind,
                 crate::resident_store::PendingResidentServiceKind::LexicalSemantic
                     | crate::resident_store::PendingResidentServiceKind::ReceiveRemoval
-            ) && !self.kernel.resident_has_staged_high_priority_signal(&pid)
+            ) && !(self.kernel.resident_has_staged_high_priority_signal(&pid)
+                || self.kernel.resident_has_staged_system_task_request(&pid))
             {
                 if self.wake_lexical_semantic_service(&pid) {
                     continue;

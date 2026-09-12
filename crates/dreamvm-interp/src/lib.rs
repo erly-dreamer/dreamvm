@@ -33919,6 +33919,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     return Err(MapUpdateSettlementFailure::StaleRequest);
                 };
                 if equal {
+                    holder.candidate_semantics.clear();
+                    holder.semantic_roots.truncate(holder.semantic_root_prefix);
+                    holder.resident_candidate_root = None;
                     holder.stage = ResidentMapUpdateStage::Selected {
                         pair_position,
                         next_position,

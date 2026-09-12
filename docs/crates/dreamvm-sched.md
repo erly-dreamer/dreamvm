@@ -1490,8 +1490,10 @@ is:
   service index to the live-resident bound, so accepting work never depends on
   a later index allocation. The scheduler observes this marker without
   withdrawing it, then renews or completes the exact address, pid, attempt,
-  and deadline token. Fresh nominations preserve the highest attempt and
-  earliest deadline. Owner exit removes the weaker service purpose.
+  and deadline token. General ingress work dominates a lexical-semantic or
+  receive-removal purpose while preserving the highest attempt and earliest
+  deadline. An immediate General nomination resets both backoff fields. Owner
+  exit removes the weaker service purpose.
 - The retained marker is the sole retry authority. An unrelated local or
   routed wake may fold newly admitted ingress and fatal signals, but it cannot
   consume accepted system-task roots before the Service deadline. A running
@@ -1514,6 +1516,16 @@ is:
   service fold accepts and completes that task before the scheduler dequeues
   another BEAM slot. A pending resident materialization holder therefore
   cannot publish user work ahead of an older requested GC.
+- A still-staged public `ResidentSystemTaskRequest` opens the exact FIFO
+  `Action` drain even when a lexical-semantic or receive-removal Service is
+  pending. It does not join the high-priority signal lane. Once folded, its
+  General Service purpose dominates the specialized continuation and runs the
+  accepted task before the same-IP Erlang work resumes. Direct kill remains
+  fatal-first. This follows OTP 29
+  `erts/emulator/beam/erl_process.c::request_system_task`, which uses an RPC
+  signal when direct scheduling would violate signal order, and `schedule`,
+  which handles incoming signals and executes queued system tasks before
+  normal Erlang execution.
 - Process introspection adds a stricter request-position boundary. Stable
   ingress commits only the prefix through the request and restores the
   untouched suffix at the producer front. The target fold pre-reserves both

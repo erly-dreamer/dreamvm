@@ -7147,6 +7147,14 @@ pub struct InboxProducer {
     staged_messages: AtomicUsize,
     /// Staged signals awaiting the owning scheduler's next fold.
     staged_signals: AtomicUsize,
+    /// Staged public system-task requests awaiting the owning scheduler's next
+    /// fold.
+    ///
+    /// This exact scalar lets the owner admit the FIFO drain ahead of an
+    /// operand-local semantic continuation without treating the request as a
+    /// high-priority signal. Direct kill remains the only high-priority lane.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    staged_system_task_requests: AtomicUsize,
     /// Set when the owner begins exit. Relationship admission checks this under
     /// the staging lock, serializing admission with exit cleanup.
     closed: AtomicBool,
@@ -7471,6 +7479,13 @@ impl PreparedResidentSystemTaskReplyBatch {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentSignalBatch {
+    fn is_system_task_request(&self) -> bool {
+        matches!(
+            self.entry.as_ref(),
+            Some(StagedEntry::ResidentSystemTaskRequest { .. })
+        )
+    }
+
     /// Recover the unpublished signal entry for an outer abort transaction.
     ///
     /// No destination lock has adopted this batch. Returning the entry lets
@@ -7708,6 +7723,7 @@ pub(crate) struct PreparedResidentSignalCommit<'producer> {
     producer: &'producer InboxProducer,
     staged: Option<std::sync::MutexGuard<'producer, OwnedBatchQueue<StagedEntry>>>,
     batch: Option<PreparedOwnedBatch<StagedEntry>>,
+    system_task_request: bool,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -7734,6 +7750,11 @@ impl PreparedResidentSignalCommit<'_> {
         };
         staged.commit_prepared(batch);
         self.producer.staged_signals.fetch_add(1, Ordering::Release);
+        if self.system_task_request {
+            self.producer
+                .staged_system_task_requests
+                .fetch_add(1, Ordering::Release);
+        }
         self.producer.staged_len.fetch_add(1, Ordering::Release);
     }
 }
@@ -7811,6 +7832,7 @@ pub struct GuardedResidentStagedDrain<'producer> {
     drain: Option<OwnedBatchDrain<StagedEntry>>,
     remaining_messages: usize,
     remaining_signals: usize,
+    remaining_system_task_requests: usize,
 }
 
 /// One unwind-safe staged front claim.
@@ -7820,6 +7842,7 @@ pub struct GuardedResidentStagedFront<'drain, 'producer> {
     drain: &'drain mut GuardedResidentStagedDrain<'producer>,
     entry: Option<StagedEntry>,
     is_message: bool,
+    is_system_task_request: bool,
 }
 
 /// Prepared rootless publication which restores its claimed source on unwind.
@@ -7974,6 +7997,13 @@ impl GuardedResidentStagedFront<'_, '_> {
                 .remaining_signals
                 .checked_sub(1)
                 .expect("one committed signal was counted in the guarded drain");
+            if self.is_system_task_request {
+                self.drain.remaining_system_task_requests = self
+                    .drain
+                    .remaining_system_task_requests
+                    .checked_sub(1)
+                    .expect("one committed system-task request was counted in the guarded drain");
+            }
         }
     }
 
@@ -8182,10 +8212,12 @@ impl<'producer> GuardedResidentStagedDrain<'producer> {
                 | StagedEntry::ResidentExitTrace(_)
                 | StagedEntry::ResidentSeqTraceReceive(_)
         );
+        let is_system_task_request = matches!(entry, StagedEntry::ResidentSystemTaskRequest { .. });
         Some(GuardedResidentStagedFront {
             drain: self,
             entry: Some(entry),
             is_message,
+            is_system_task_request,
         })
     }
 
@@ -8206,6 +8238,7 @@ impl<'producer> GuardedResidentStagedDrain<'producer> {
         }
         self.remaining_messages = 0;
         self.remaining_signals = 0;
+        self.remaining_system_task_requests = 0;
         retired
     }
 
@@ -8214,6 +8247,7 @@ impl<'producer> GuardedResidentStagedDrain<'producer> {
         let retired = self.drain.take().map_or_else(Vec::new, Iterator::collect);
         self.remaining_messages = 0;
         self.remaining_signals = 0;
+        self.remaining_system_task_requests = 0;
         retired
     }
 }
@@ -8236,6 +8270,9 @@ impl Drop for GuardedResidentStagedDrain<'_> {
         self.producer
             .staged_signals
             .store(self.remaining_signals, Ordering::Release);
+        self.producer
+            .staged_system_task_requests
+            .store(self.remaining_system_task_requests, Ordering::Release);
         self.producer.staged_len.store(
             self.remaining_messages
                 .checked_add(self.remaining_signals)
@@ -8271,6 +8308,18 @@ impl InboxProducer {
             .any(StagedEntry::is_high_priority_signal)
     }
 
+    /// Whether one public system-task request awaits the owner-side FIFO fold.
+    ///
+    /// The scalar does not grant priority or project the request. It only lets
+    /// the owner run the ordinary guarded drain before resuming a same-IP
+    /// semantic service, matching OTP's signal-order-preserving system-task
+    /// scheduling boundary.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn has_staged_resident_system_task_request(&self) -> bool {
+        self.staged_system_task_requests.load(Ordering::Acquire) != 0
+    }
+
     /// Compile-time ownership contract for the cross-scheduler staging owner.
     pub(crate) fn assert_detached_root_contract(&self) {
         let Self {
@@ -8278,6 +8327,8 @@ impl InboxProducer {
             staged_len,
             staged_messages,
             staged_signals,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            staged_system_task_requests,
             closed,
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             nif_send_reservations,
@@ -8291,6 +8342,8 @@ impl InboxProducer {
         let _: &AtomicUsize = staged_len;
         let _: &AtomicUsize = staged_messages;
         let _: &AtomicUsize = staged_signals;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &AtomicUsize = staged_system_task_requests;
         let _: &AtomicBool = closed;
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &AtomicUsize = nif_send_reservations;
@@ -8309,6 +8362,8 @@ impl InboxProducer {
             staged_len: AtomicUsize::new(0),
             staged_messages: AtomicUsize::new(0),
             staged_signals: AtomicUsize::new(0),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            staged_system_task_requests: AtomicUsize::new(0),
             closed: AtomicBool::new(closed),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             nif_send_reservations: AtomicUsize::new(0),
@@ -8456,6 +8511,7 @@ impl InboxProducer {
             drop(guard);
             return Err(prepared);
         }
+        let system_task_request = prepared.is_system_task_request();
         let batch = match prepared.try_into_batch() {
             Ok(batch) => batch,
             Err(prepared) => {
@@ -8467,6 +8523,7 @@ impl InboxProducer {
             producer: self,
             staged: Some(guard),
             batch: Some(batch),
+            system_task_request,
         })
     }
 
@@ -8773,6 +8830,8 @@ impl InboxProducer {
         self.staged_len.store(0, Ordering::Release);
         self.staged_messages.store(0, Ordering::Release);
         self.staged_signals.store(0, Ordering::Release);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.staged_system_task_requests.store(0, Ordering::Release);
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let staged = std::mem::take(&mut *guard);
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -8795,6 +8854,8 @@ impl InboxProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let remaining_messages = self.staged_messages.swap(0, Ordering::Release);
         let remaining_signals = self.staged_signals.swap(0, Ordering::Release);
+        let remaining_system_task_requests =
+            self.staged_system_task_requests.swap(0, Ordering::Release);
         self.staged_len.store(0, Ordering::Release);
         let drain = staged.drain();
         GuardedResidentStagedDrain {
@@ -8803,6 +8864,7 @@ impl InboxProducer {
             drain: Some(drain),
             remaining_messages,
             remaining_signals,
+            remaining_system_task_requests,
         }
     }
 
@@ -8848,6 +8910,8 @@ impl InboxProducer {
         self.staged_len.store(0, Ordering::Release);
         self.staged_messages.store(0, Ordering::Release);
         self.staged_signals.store(0, Ordering::Release);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.staged_system_task_requests.store(0, Ordering::Release);
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let staged = std::mem::take(&mut *guard);
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -14729,6 +14793,59 @@ mod migration_tests {
             .unwrap_or_else(|_: Vec<StagedEntry>| panic!("commit publishes one exact source"));
         assert_eq!(staged_identity_pid(entry), source);
         assert!(inbox.take_staged().is_empty());
+    }
+
+    #[test]
+    fn staged_system_task_scalar_tracks_install_retry_and_consume_without_priority() {
+        let inbox = Inbox::new();
+        let producer = inbox.producer();
+        let requester = dreamvm_term::VmIdentityDomain::new()
+            .mint_pid(93, 0)
+            .expect("system-task requester pid");
+        let recipe = ResidentSignalPublicationRecipe::system_task(
+            owned_cohort(vec![OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                "request_id",
+            ))]),
+            requester,
+            SystemTaskKind::GarbageCollect {
+                mode: crate::GcRequest::Major,
+            },
+        )
+        .expect("one request identifier forms a system-task recipe");
+        let prepared = PreparedResidentSignalBatch::try_system_task_request(recipe, None)
+            .expect("one system-task batch preallocates");
+
+        assert!(!producer.has_staged_resident_system_task_request());
+        let Ok(commit) = producer.begin_prepared_resident_signal_commit(prepared) else {
+            panic!("the live producer admits one prepared system task")
+        };
+        commit.commit();
+        assert!(producer.has_staged_resident_system_task_request());
+        assert!(producer.has_staged());
+        assert!(
+            !producer.has_staged_high_priority_signal(),
+            "a system task opens the owner drain without entering the kill lane",
+        );
+
+        let mut drain = producer.begin_guarded_resident_drain();
+        assert!(!producer.has_staged_resident_system_task_request());
+        let front = drain
+            .claim_front()
+            .expect("the exact request remains first");
+        drop(front);
+        drop(drain);
+        assert!(producer.has_staged_resident_system_task_request());
+
+        let [entry] = inbox
+            .take_staged()
+            .try_into()
+            .unwrap_or_else(|_: Vec<StagedEntry>| panic!("one exact request remains staged"));
+        assert!(matches!(
+            entry,
+            StagedEntry::ResidentSystemTaskRequest { .. }
+        ));
+        assert!(!producer.has_staged_resident_system_task_request());
+        assert!(!producer.has_staged());
     }
 
     #[test]

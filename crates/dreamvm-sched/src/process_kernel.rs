@@ -46535,6 +46535,19 @@ impl ProcessKernel {
         .unwrap_or(false)
     }
 
+    /// Whether one public system-task request awaits the resident's exact FIFO
+    /// ingress fold.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn resident_has_staged_system_task_request(&self, pid: &DreamPid) -> bool {
+        self.with_resident(pid, |process| {
+            process
+                .inbox
+                .producer()
+                .has_staged_resident_system_task_request()
+        })
+        .unwrap_or(false)
+    }
+
     /// Whether `pid` already has the sole durable resident-service retry.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn resident_has_pending_service(&self, pid: &DreamPid) -> bool {

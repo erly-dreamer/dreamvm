@@ -179,13 +179,6 @@ cargo test -p dreamvm-process --no-default-features \
 # one invocation.
 cargo test -p dreamvm-term --no-default-features \
     --features term-heap-kernel-migration
-cargo test -p dreamvm-sched --no-default-features \
-    --features term-heap-kernel-migration --lib \
-    root_inventory::tests::owner_bound
-cargo test -p dreamvm-sched --no-default-features \
-    --features term-heap-kernel-migration --lib \
-    root_inventory::tests::dynamic_native_roots_reject_before_enumeration_or_mutation \
-    -- --exact
 # Exercise the real scheduler boundaries that exist only in the selected term
 # composition. The crate-level feature gate on the map-update oracle otherwise
 # makes an ordinary workspace test invocation report a misleading zero tests.

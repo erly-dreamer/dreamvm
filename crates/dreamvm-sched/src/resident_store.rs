@@ -3705,18 +3705,17 @@ impl ResidentStore {
                     lease.restore_origin()?;
                     return Err(ResidentSeatError::StaleDirectory);
                 }
-                if matches!(
-                    kind,
-                    PendingResidentServiceKind::LexicalSemantic
-                        | PendingResidentServiceKind::ReceiveRemoval
-                ) {
-                    pending.kind = kind;
-                    pending.attempt = attempt;
-                    pending.retry_not_before_ms = retry_not_before_ms;
-                } else if pending.kind == PendingResidentServiceKind::General {
+                if pending.kind == PendingResidentServiceKind::General
+                    || kind == PendingResidentServiceKind::General
+                {
+                    pending.kind = PendingResidentServiceKind::General;
                     pending.attempt = pending.attempt.max(attempt);
                     pending.retry_not_before_ms =
                         pending.retry_not_before_ms.min(retry_not_before_ms);
+                } else {
+                    pending.kind = kind;
+                    pending.attempt = attempt;
+                    pending.retry_not_before_ms = retry_not_before_ms;
                 }
             }
             None => {
@@ -5176,10 +5175,9 @@ impl<'store> RunLease<'store> {
         match self.body_mut().pending_service.as_mut() {
             Some(pending) => {
                 assert!(!insert, "an attached Service retains index membership");
-                if pending.kind == PendingResidentServiceKind::General {
-                    pending.attempt = 0;
-                    pending.retry_not_before_ms = 0;
-                }
+                pending.kind = PendingResidentServiceKind::General;
+                pending.attempt = 0;
+                pending.retry_not_before_ms = 0;
             }
             None => {
                 assert!(insert, "a new Service attachment owns a new index entry");
@@ -10341,6 +10339,49 @@ mod tests {
         assert_eq!(current_second.pid(), &second);
         assert_eq!(current_second.retry.attempt, 7);
         assert_eq!(current_second.retry.retry_not_before_ms, 5);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn general_service_dominates_specialized_work_and_immediate_resets_backoff() {
+        let mut fixture = Fixture::new();
+        let (pid, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+        fixture
+            .store
+            .nominate_pending_lexical_semantic_service(&pid, 3, 30)
+            .expect("lexical service nomination");
+        fixture
+            .store
+            .nominate_pending_service(&pid, 7, 5)
+            .expect("general service nomination");
+        fixture
+            .store
+            .nominate_pending_receive_removal_service(&pid, 9, 40)
+            .expect("later receive-removal nomination");
+
+        let general = fixture
+            .store
+            .pending_service_front()
+            .expect("the coalesced service remains indexed");
+        assert_eq!(general.pid(), &pid);
+        assert_eq!(general.retry.kind, PendingResidentServiceKind::General);
+        assert_eq!(general.retry.attempt, 9);
+        assert_eq!(general.retry.retry_not_before_ms, 5);
+
+        let mut lease = fixture
+            .store
+            .lease_pid(&pid)
+            .expect("coherent resident")
+            .expect("resident remains live");
+        lease.retain_immediate_general_service();
+        lease.restore_origin().expect("restore parked origin");
+        let immediate = fixture
+            .store
+            .pending_service_front()
+            .expect("the immediate service remains indexed");
+        assert_eq!(immediate.retry.kind, PendingResidentServiceKind::General);
+        assert_eq!(immediate.retry.attempt, 0);
+        assert_eq!(immediate.retry.retry_not_before_ms, 0);
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
