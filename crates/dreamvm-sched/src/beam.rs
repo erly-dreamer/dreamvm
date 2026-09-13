@@ -4451,6 +4451,15 @@ impl Scheduler {
         dreamvm_gc::test_arm_process_region_term_build_retirement_incident();
     }
 
+    /// Refuse the next valid direct-port call before it arms continuation
+    /// credit.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_arm_direct_port_call_refusal(&mut self) {
+        self.claim_test_resident_home();
+        dreamvm_interp::test_arm_direct_port_call_refusal();
+    }
+
     /// Take selected resident-build retirement reports on this test thread.
     #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
     #[doc(hidden)]

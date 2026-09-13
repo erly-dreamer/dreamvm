@@ -22169,7 +22169,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         source: dreamvm_term::OwnedTerm,
-    ) -> Result<dreamvm_gc::ProcessBuiltTerm, dreamvm_interp::ResidentStatelessBifFailure> {
+    ) -> Result<RunningResidentStatelessBuild, dreamvm_interp::ResidentStatelessBifFailure> {
         use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
         use dreamvm_interp::ResidentStatelessBifFailure;
 
@@ -22232,11 +22232,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .install()
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 let (built, _objects, _words, retirement_incident) = commit.into_parts();
-                if retirement_incident {
-                    return Err(ResidentStatelessBifFailure::TerminalInstall);
-                }
                 drop(retained_zero_roots);
-                Ok(built)
+                Ok(RunningResidentStatelessBuild {
+                    built,
+                    retirement_incident,
+                })
             },
         )
         .map_err(|_| ResidentStatelessBifFailure::RootInventory)?
@@ -22254,7 +22254,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         port: dreamvm_term::Port,
         operation: u32,
         data_argument: usize,
-    ) -> Result<dreamvm_gc::ProcessBuiltTerm, dreamvm_interp::ResidentStatelessBifFailure> {
+    ) -> Result<RunningResidentStatelessBuild, dreamvm_interp::ResidentStatelessBifFailure> {
         use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
         use dreamvm_interp::ResidentStatelessBifFailure;
         use dreamvm_port::{ResidentPortCallError, ResidentPortControlError};
@@ -22338,11 +22338,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .build()
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 let (built, _objects, _words, retirement_incident) = commit.into_parts();
-                if retirement_incident {
-                    return Err(ResidentStatelessBifFailure::TerminalInstall);
-                }
                 drop(retained_zero_roots);
-                Ok(built)
+                Ok(RunningResidentStatelessBuild {
+                    built,
+                    retirement_incident,
+                })
             },
         )
         .map_err(|_| ResidentStatelessBifFailure::RootInventory)?
@@ -23737,26 +23737,28 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     })?;
                                     let (built, _objects, _words, retirement_incident) =
                                         commit.into_parts();
-                                    if retirement_incident {
-                                        return Err(
-                                            ResidentStatelessBifFailure::TerminalInstall,
-                                        );
-                                    }
                                     drop(retained_zero_roots);
                                     let owner_nil = heap_scope.nil();
                                     let mut installed =
                                         [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
                                     let mut roles = [owner_nil; 5];
-                                    heap_scope
+                                    if heap_scope
                                         .unpack_built_tuple_into(built, &mut roles)
-                                        .map_err(|_| {
-                                            ResidentStatelessBifFailure::TerminalInstall
-                                        })?;
+                                        .is_err()
+                                    {
+                                        report_running_resident_stateless_build_retirement(
+                                            retirement_incident,
+                                            "direct-port-open-exception-failure",
+                                        );
+                                        return Err(
+                                            ResidentStatelessBifFailure::TerminalInstall,
+                                        );
+                                    }
                                     installed[..5].copy_from_slice(&roles);
                                     let exception = ResidentExceptionInstallMetadata::
                                         bif_error_with_synthetic_frame(17)
                                         .finish_installed(installed, owner_nil);
-                                    return Ok(Err(exception));
+                                    return Ok(Err((exception, retirement_incident)));
                                 }
                                 Ok(Err(ResidentPortCallError::SystemLimit)) => {
                                     return Err(ResidentStatelessBifFailure::TerminalInstall);
@@ -23822,17 +23824,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                             let (built, _objects, _words, retirement_incident) =
                                 commit.into_parts();
-                            if retirement_incident {
-                                return Err(ResidentStatelessBifFailure::TerminalInstall);
-                            }
                             drop(retained_zero_roots);
-                            Ok(Ok((prepared_open, built)))
+                            Ok(Ok((
+                                prepared_open,
+                                RunningResidentStatelessBuild {
+                                    built,
+                                    retirement_incident,
+                                },
+                            )))
                         },
                     )
                     .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
                 let (prepared_open, built) = match terminal {
                     Ok(open) => open,
-                    Err(exception) => {
+                    Err((exception, retirement_incident)) => {
                         let request = pending_request.take();
                         let armed = match task.interp.arm_direct_port_call(request) {
                             Ok(armed) => armed,
@@ -23840,13 +23845,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 if let Err(payload) = request.retire() {
                                     crate::host_attachment::retire_panic_contained(payload);
                                 }
+                                report_running_resident_stateless_build_retirement(
+                                    retirement_incident,
+                                    "direct-port-open-exception-failure",
+                                );
                                 return Err(failure);
                             }
                         };
                         task.interp.finish_direct_port_exception(armed, exception);
+                        report_running_resident_stateless_build_retirement(
+                            retirement_incident,
+                            "direct-port-open-exception",
+                        );
                         return Ok(RunningSelectedPortSettlement::Continue);
                     }
                 };
+                let RunningResidentStatelessBuild {
+                    built,
+                    retirement_incident,
+                } = built;
                 let request = pending_request.take();
                 let armed = match task.interp.arm_direct_port_call(request) {
                     Ok(armed) => armed,
@@ -23854,6 +23871,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         if let Err(payload) = request.retire() {
                             crate::host_attachment::retire_panic_contained(payload);
                         }
+                        report_running_resident_stateless_build_retirement(
+                            retirement_incident,
+                            "direct-port-open-failure",
+                        );
                         return Err(failure);
                     }
                 };
@@ -23863,6 +23884,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         if let Err(payload) = task.interp.abort_direct_port_call(armed) {
                             crate::host_attachment::retire_panic_contained(payload);
                         }
+                        report_running_resident_stateless_build_retirement(
+                            retirement_incident,
+                            "direct-port-open-failure",
+                        );
                         return Err(match error {
                             dreamvm_port::ResidentPortOpenError::Badarg => {
                                 ResidentStatelessBifFailure::Dispatch
@@ -23875,6 +23900,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
                 task.interp.finish_direct_port_return_build(armed, built);
                 prepared_open.commit();
+                report_running_resident_stateless_build_retirement(
+                    retirement_incident,
+                    "direct-port-open",
+                );
                 return Ok(RunningSelectedPortSettlement::Continue);
             }
             ResidentPortCallRecipe::CommandOwned {
@@ -24500,7 +24529,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         port
                     }
                 };
-                let built = self.build_running_selected_port_control(
+                let RunningResidentStatelessBuild {
+                    built,
+                    retirement_incident,
+                } = self.build_running_selected_port_control(
                     task,
                     heap_scope,
                     pending_request.as_ref(),
@@ -24516,10 +24548,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         if let Err(payload) = request.retire() {
                             crate::host_attachment::retire_panic_contained(payload);
                         }
+                        report_running_resident_stateless_build_retirement(
+                            retirement_incident,
+                            "direct-port-control-failure",
+                        );
                         return Err(failure);
                     }
                 };
                 task.interp.finish_direct_port_return_build(armed, built);
+                report_running_resident_stateless_build_retirement(
+                    retirement_incident,
+                    "direct-port-control",
+                );
                 return Ok(RunningSelectedPortSettlement::Continue);
             }
             ResidentPortCallRecipe::Info { target, item } => {
@@ -24950,101 +24990,108 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 let RunningResidentStatelessBuild {
                     built,
-                    retirement_incident: _,
+                    retirement_incident,
                 } = self.build_running_resident_stateless_term(
                     task,
                     heap_scope,
                     terminal_plan,
                     Vec::new(),
                 )?;
-                let (port, registered_name, object) = match target {
-                    dreamvm_interp::ResidentPortTarget::Port(port) => (
-                        Some(port.clone()),
-                        None,
-                        dreamvm_port::PortDownObject::Handle(port),
-                    ),
-                    dreamvm_interp::ResidentPortTarget::Registered(name) => {
-                        let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
-                        let port = match self.services.whereis_name(&name) {
-                            Some(RegName::Port(port)) => Some(port),
-                            _ => None,
+                let settlement = (|| {
+                    let (port, registered_name, object) = match target {
+                        dreamvm_interp::ResidentPortTarget::Port(port) => (
+                            Some(port.clone()),
+                            None,
+                            dreamvm_port::PortDownObject::Handle(port),
+                        ),
+                        dreamvm_interp::ResidentPortTarget::Registered(name) => {
+                            let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
+                            let port = match self.services.whereis_name(&name) {
+                                Some(RegName::Port(port)) => Some(port),
+                                _ => None,
+                            };
+                            (
+                                port,
+                                Some(name.clone()),
+                                dreamvm_port::PortDownObject::Name(name),
+                            )
+                        }
+                    };
+                    let target = match port {
+                        Some(port) => port_table
+                            .prepare_port_monitor(&port, &caller, &monitor_ref)
+                            .map_err(|error| match error {
+                                dreamvm_port::PortIdentityError::Storage => {
+                                    ResidentStatelessBifFailure::TerminalInstall
+                                }
+                                dreamvm_port::PortIdentityError::NonLocalPid
+                                | dreamvm_port::PortIdentityError::NonLocalPort
+                                | dreamvm_port::PortIdentityError::NonLocalRef => {
+                                    ResidentStatelessBifFailure::Dispatch
+                                }
+                            })?
+                            .map(|prepared| (port, prepared)),
+                        None => None,
+                    };
+                    if let Some((port, target)) = target {
+                        let origin = self
+                            .process_mut()
+                            .prepare_port_monitor_origin(monitor_ref.clone())
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                            .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                        let request = pending_request.take();
+                        let armed = match task.interp.arm_direct_port_call(request) {
+                            Ok(armed) => armed,
+                            Err((failure, request)) => {
+                                if let Err(payload) = request.retire() {
+                                    crate::host_attachment::retire_panic_contained(payload);
+                                }
+                                return Err(failure);
+                            }
                         };
-                        (
+                        task.interp.finish_direct_port_return_build(armed, built);
+                        target.commit(dreamvm_port::PortMonitor {
+                            mref: monitor_ref,
+                            observer: caller,
+                            name: registered_name.clone(),
+                        });
+                        origin.commit(dreamvm_process::PortMonitorOut {
                             port,
-                            Some(name.clone()),
-                            dreamvm_port::PortDownObject::Name(name),
-                        )
+                            name: registered_name,
+                        });
+                    } else {
+                        let pending = port_table
+                            .prepare_port_monitor_noproc(caller, monitor_ref, object)
+                            .map_err(|error| match error {
+                                dreamvm_port::PortIdentityError::Storage => {
+                                    ResidentStatelessBifFailure::TerminalInstall
+                                }
+                                dreamvm_port::PortIdentityError::NonLocalPid
+                                | dreamvm_port::PortIdentityError::NonLocalPort
+                                | dreamvm_port::PortIdentityError::NonLocalRef => {
+                                    ResidentStatelessBifFailure::Dispatch
+                                }
+                            })?;
+                        let request = pending_request.take();
+                        let armed = match task.interp.arm_direct_port_call(request) {
+                            Ok(armed) => armed,
+                            Err((failure, request)) => {
+                                if let Err(payload) = request.retire() {
+                                    crate::host_attachment::retire_panic_contained(payload);
+                                }
+                                return Err(failure);
+                            }
+                        };
+                        task.interp.finish_direct_port_return_build(armed, built);
+                        pending.commit();
                     }
-                };
-                let target = match port {
-                    Some(port) => port_table
-                        .prepare_port_monitor(&port, &caller, &monitor_ref)
-                        .map_err(|error| match error {
-                            dreamvm_port::PortIdentityError::Storage => {
-                                ResidentStatelessBifFailure::TerminalInstall
-                            }
-                            dreamvm_port::PortIdentityError::NonLocalPid
-                            | dreamvm_port::PortIdentityError::NonLocalPort
-                            | dreamvm_port::PortIdentityError::NonLocalRef => {
-                                ResidentStatelessBifFailure::Dispatch
-                            }
-                        })?
-                        .map(|prepared| (port, prepared)),
-                    None => None,
-                };
-                if let Some((port, target)) = target {
-                    let origin = self
-                        .process_mut()
-                        .prepare_port_monitor_origin(monitor_ref.clone())
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-                        .ok_or(ResidentStatelessBifFailure::Dispatch)?;
-                    let request = pending_request.take();
-                    let armed = match task.interp.arm_direct_port_call(request) {
-                        Ok(armed) => armed,
-                        Err((failure, request)) => {
-                            if let Err(payload) = request.retire() {
-                                crate::host_attachment::retire_panic_contained(payload);
-                            }
-                            return Err(failure);
-                        }
-                    };
-                    task.interp.finish_direct_port_return_build(armed, built);
-                    target.commit(dreamvm_port::PortMonitor {
-                        mref: monitor_ref,
-                        observer: caller,
-                        name: registered_name.clone(),
-                    });
-                    origin.commit(dreamvm_process::PortMonitorOut {
-                        port,
-                        name: registered_name,
-                    });
-                } else {
-                    let pending = port_table
-                        .prepare_port_monitor_noproc(caller, monitor_ref, object)
-                        .map_err(|error| match error {
-                            dreamvm_port::PortIdentityError::Storage => {
-                                ResidentStatelessBifFailure::TerminalInstall
-                            }
-                            dreamvm_port::PortIdentityError::NonLocalPid
-                            | dreamvm_port::PortIdentityError::NonLocalPort
-                            | dreamvm_port::PortIdentityError::NonLocalRef => {
-                                ResidentStatelessBifFailure::Dispatch
-                            }
-                        })?;
-                    let request = pending_request.take();
-                    let armed = match task.interp.arm_direct_port_call(request) {
-                        Ok(armed) => armed,
-                        Err((failure, request)) => {
-                            if let Err(payload) = request.retire() {
-                                crate::host_attachment::retire_panic_contained(payload);
-                            }
-                            return Err(failure);
-                        }
-                    };
-                    task.interp.finish_direct_port_return_build(armed, built);
-                    pending.commit();
-                }
-                return Ok(RunningSelectedPortSettlement::Continue);
+                    Ok(RunningSelectedPortSettlement::Continue)
+                })();
+                report_running_resident_stateless_build_retirement(
+                    retirement_incident,
+                    "direct-port-monitor",
+                );
+                return settlement;
             }
             ResidentPortCallRecipe::Demonitor { reference, options } => {
                 let origin = self.process().selected_port_monitor_origin(&reference);
@@ -25165,7 +25212,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         enum PreparedPortTerminal {
             Word(dreamvm_term::ExecutionWord),
-            Build(dreamvm_gc::ProcessBuiltTerm),
+            Build(RunningResidentStatelessBuild),
         }
 
         let prepared_terminal = match settlement {
@@ -25202,12 +25249,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     builder.select_result(value)
                 })
                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                let RunningResidentStatelessBuild {
-                    built,
-                    retirement_incident: _,
-                } =
-                    self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
-                PreparedPortTerminal::Build(built)
+                PreparedPortTerminal::Build(self.build_running_resident_stateless_term(
+                    task,
+                    heap_scope,
+                    plan,
+                    Vec::new(),
+                )?)
             }
             ResidentPortSettlementPlan::Ref(reference) => {
                 let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
@@ -25218,12 +25265,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     builder.select_result(value)
                 })
                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                let RunningResidentStatelessBuild {
-                    built,
-                    retirement_incident: _,
-                } =
-                    self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
-                PreparedPortTerminal::Build(built)
+                PreparedPortTerminal::Build(self.build_running_resident_stateless_term(
+                    task,
+                    heap_scope,
+                    plan,
+                    Vec::new(),
+                )?)
             }
             ResidentPortSettlementPlan::Argument(index) => {
                 PreparedPortTerminal::Word(task.interp.prepare_direct_port_argument_return(
@@ -25244,12 +25291,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     builder.select_result(list)
                 })
                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                let RunningResidentStatelessBuild {
-                    built,
-                    retirement_incident: _,
-                } =
-                    self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
-                PreparedPortTerminal::Build(built)
+                PreparedPortTerminal::Build(self.build_running_resident_stateless_term(
+                    task,
+                    heap_scope,
+                    plan,
+                    Vec::new(),
+                )?)
             }
             ResidentPortSettlementPlan::Build(ResidentPortBuildPlan::Info {
                 snapshot,
@@ -25259,12 +25306,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }) => {
                 let plan =
                     selected_port_info_term_plan(snapshot, item, registered_name, monitored_by)?;
-                let RunningResidentStatelessBuild {
-                    built,
-                    retirement_incident: _,
-                } =
-                    self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
-                PreparedPortTerminal::Build(built)
+                PreparedPortTerminal::Build(self.build_running_resident_stateless_term(
+                    task,
+                    heap_scope,
+                    plan,
+                    Vec::new(),
+                )?)
             }
             ResidentPortSettlementPlan::Build(ResidentPortBuildPlan::Data(
                 dreamvm_port::SelectedPortDataSnapshot::Undefined,
@@ -25374,6 +25421,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         };
 
+        let retirement_incident = match &prepared_terminal {
+            PreparedPortTerminal::Word(_) => false,
+            PreparedPortTerminal::Build(build) => build.retirement_incident,
+        };
         let request = pending_request.take();
         let armed = match task.interp.arm_direct_port_call(request) {
             Ok(armed) => armed,
@@ -25381,6 +25432,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 if let Err(payload) = request.retire() {
                     crate::host_attachment::retire_panic_contained(payload);
                 }
+                report_running_resident_stateless_build_retirement(
+                    retirement_incident,
+                    "direct-port-terminal-failure",
+                );
                 return Err(failure);
             }
         };
@@ -25388,10 +25443,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PreparedPortTerminal::Word(word) => {
                 task.interp.finish_direct_port_return_word(armed, word);
             }
-            PreparedPortTerminal::Build(built) => {
+            PreparedPortTerminal::Build(RunningResidentStatelessBuild { built, .. }) => {
                 task.interp.finish_direct_port_return_build(armed, built);
             }
         }
+        report_running_resident_stateless_build_retirement(
+            retirement_incident,
+            "direct-port-terminal",
+        );
         Ok(RunningSelectedPortSettlement::Continue)
     }
 

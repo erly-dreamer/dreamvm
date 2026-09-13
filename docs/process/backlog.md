@@ -528,6 +528,13 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
+- **Make selected `erlang:yield/0` force a scheduler boundary.** The default
+  term-dispatch path recognizes this exact MFA after it returns `true` and
+  zeroes the interpreter's `fcalls`, but selected stateless settlement only
+  publishes the scalar terminal. Carry the same MFA-specific scheduling
+  transition through the selected holder, then differentially prove that a
+  real `yield/0` caller surrenders its slot before its following instruction
+  while preserving one callback and one reduction charge.
 - **Apply the external-function handler disposition to dynamic `apply/2`
   export misses.** `prepare_apply2_dispatch` correctly keeps a local closure's
   absent generation on the `undefined_lambda/3` path, and an absent external
@@ -547,19 +554,6 @@ first, and then rebuild DREAM against the result.
   that need a custom error handler currently set `ProcessFlags::error_handler`
   through the membership-preserving test projection rather than pretending
   that the BIF executed.
-- **Carry ProcessRegion retirement incidents through direct-port
-  settlement.** A selected direct-port term build can replace the process owner
-  before the request arm, host preparation, visible effect, or lexical terminal
-  commits. Carry the incident through `OpenOwned`, control, owned-data,
-  monitor, and generic Port, Ref, Ports, Info, and Data sinks, including
-  `open_port` host-preparation and armed-request refusal exits. A successful
-  path publishes its terminal and every prepared port or monitor effect before
-  reporting the incident. A failed path preserves its exact defined outcome
-  and still reports the committed retirement. Neither path retries or
-  reinvokes the callback. Exercise the success and post-build failure orders
-  with real port operations and one injected committed retirement outcome;
-  retain the lower hostile-Resource retirement tests as the destructor-panic
-  containment evidence.
 - **Give counters references their OTP ETF identity.** OTP encodes a
   counters reference as `NEWER_REFERENCE_EXT`, and decoding it in the same VM
   recovers equal identity and the same mutable counter state while the saved

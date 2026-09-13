@@ -2240,27 +2240,11 @@ fn term_to_non_neg_integer(t: &Term) -> Result<i64, Exception> {
 /// = 0`) so the scheduler picks the next runnable process at the next reduction
 /// boundary. The BIF itself always returns `true`.
 ///
-/// DREAM at v0.4 returns `true` without forcing a reschedule. Making yield
-/// preempt is a `dreamvm-interp` change, NOT a `dreamvm-bif-erlang` one, for two
-/// reasons that the next engineer needs to know:
-///
-///   1. `fcalls` lives on `dreamvm_interp::ProcessImpl<P>` (the interpreter's
-///      execution state, layer 7). A process BIF here reaches `&mut dreamvm_process::ResidentOps<'_>`
-///      via `wants_process`, but NOT the interpreter's reduction counter.
-///   2. Even if `fcalls` could be zeroed, the dispatch loop's yield check is a
-///      no-op stub at v0.4: `dreamvm-interp/src/lib.rs` runs
-///      `if P::ALLOW_PREEMPTION && P::YieldStrategy::should_yield(fcalls) { /* no
-///      return */ }` -- it does not return control to the scheduler. The slot
-///      runs to completion regardless of `fcalls`. True preemption lands when
-///      that arm returns a `Yielded` outcome (tracked as the JIT yield-safe
-///      suspension-point work).
-///
-/// Until both land, a tight `yield/0` loop does not actually surrender the slot;
-/// a process that never blocks on `receive` runs to completion in one slot. This
-/// is benign for the current OTP-behaviour fixtures (the supervisor restart
-/// driver `g1d_sup_driver:wait_for_restart/3` interleaves `yield/0` with
-/// `gen_server`/`receive` calls, and those receive points are the real yield
-/// boundaries the scheduler observes), but it is a documented BEAM divergence.
+/// DREAM's default term path recognizes this exact MFA after dispatch, sets the
+/// interpreter's reduction budget to zero, and yields at the next boundary.
+/// The selected lexical stateless path currently returns `true` without that
+/// MFA-specific transition, so selected `yield/0` does not by itself surrender
+/// the scheduler slot. This remains a BEAM-compatibility gap.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `yield_0` -- sets `c_p->fcalls = 0`
 /// and returns `am_true`.

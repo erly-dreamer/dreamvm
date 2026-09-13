@@ -201,6 +201,12 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration,test-observability \
     --test selected_list_to_tuple_oracle
 require_and_run_exact_test \
+    selected_direct_port_build_retirement_incident \
+    direct_port_reports_injected_term_build_retirement_after_success_and_arm_failure \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_port_build_retirement_oracle
+require_and_run_exact_test \
     selected_internal_self_gc_oracle \
     selected_self_gc_rejects_bad_modes_and_collects_before_continuations \
     cargo test -p dreamvm-sched --no-default-features \

@@ -283,6 +283,33 @@ pub fn pinned_erts_version() -> &'static str {
     dispatch::runtime_system_info::PINNED_ERTS_VERSION
 }
 
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+std::thread_local! {
+    static TEST_NEXT_DIRECT_PORT_CALL_ARM_REFUSAL: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+fn take_test_direct_port_call_arm_refusal() -> bool {
+    TEST_NEXT_DIRECT_PORT_CALL_ARM_REFUSAL.with(|armed| armed.replace(false))
+}
+
+/// Refuse the next valid direct-port call immediately before its continuation
+/// credit would be armed.
+///
+/// This test-only seam leaves invalid requests unable to consume the one-shot
+/// and changes no terminal, tail latch, or request ownership before refusal.
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[doc(hidden)]
+pub fn test_arm_direct_port_call_refusal() {
+    TEST_NEXT_DIRECT_PORT_CALL_ARM_REFUSAL.with(|armed| {
+        assert!(
+            !armed.replace(true),
+            "a direct-port call arm refusal is already armed"
+        );
+    });
+}
+
 /// The full OTP release DREAM's compatibility surface targets.
 pub fn pinned_otp_version() -> &'static str {
     dispatch::runtime_system_info::PINNED_OTP_VERSION
@@ -37522,9 +37549,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             {
                 return Err((ResidentStatelessBifFailure::StaleRequest, request));
             }
-            self.direct_tail_return_pending = true;
         } else if request.continuation_ip.is_none() {
             return Err((ResidentStatelessBifFailure::StaleRequest, request));
+        }
+        #[cfg(feature = "test-observability")]
+        if take_test_direct_port_call_arm_refusal() {
+            return Err((ResidentStatelessBifFailure::TerminalInstall, request));
+        }
+        if request.tail {
+            self.direct_tail_return_pending = true;
         }
         Ok(ArmedResidentPortSettlementRequest { request })
     }

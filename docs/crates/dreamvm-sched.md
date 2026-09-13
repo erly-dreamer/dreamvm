@@ -975,9 +975,15 @@ a post-build settlement failure preserves that exact failure and reports the
 already-committed retirement without retrying or invoking the BIF again. The
 same carrier covers synchronous direct ProcessBIF term builds. That path first
 publishes its destination or exception, then commits an already-prepared
-effect or self-GC request, and only then reports the incident. Direct-port term
-builds still need a separate transaction closure because some of their owner
-replacements precede request arming or host preparation.
+effect or self-GC request, and only then reports the incident. Selected
+direct-port builds carry the incident through request arming and every
+post-build preparation. Open publishes its terminal and commits the prepared
+port before reporting. Monitor publishes its terminal and commits both origin
+and target state, or the prepared `noproc` state, before reporting. Control,
+owned data, and generic Port, Ref, Ports, Info, and Data results publish their
+lexical terminal first. A post-build refusal reports the committed retirement
+before returning the same defined failure, so no port call is retried or
+replayed.
 
 The six selected `counters` rows add one purpose-bounded once-terminal inside
 that existing resident holder. `new/2`, `get/2`, and `info/1` retain a rootless

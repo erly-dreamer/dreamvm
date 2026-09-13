@@ -1145,6 +1145,12 @@ static PROCESS_INFO_BLOCKED_STATES_BEAM: &[u8] =
 static PROCESS_INFO_SELECTED_TRANSPORT_BEAM: &[u8] =
     include_bytes!("../fixtures/process_info_selected_transport.beam");
 
+/// A receive-parked real-BEAM `ports/0` caller for selected direct-port
+/// term-build success and post-build arm-refusal settlement. See
+/// `sources/selected_port_build_retirement.erl`.
+static SELECTED_PORT_BUILD_RETIREMENT_BEAM: &[u8] =
+    include_bytes!("../fixtures/selected_port_build_retirement.beam");
+
 /// Complete selected lexical counters Resource fixture. It covers every public
 /// counters MFA, exact error metadata, a forced once-terminal retry, and a
 /// Resource descriptor crossing scheduler homes. `add/3` and `sub/3` wrap at
@@ -2333,6 +2339,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "process_info_self_list_dict" => PROCESS_INFO_SELF_LIST_DICT_BEAM,
         "process_info_blocked_states" => PROCESS_INFO_BLOCKED_STATES_BEAM,
         "process_info_selected_transport" => PROCESS_INFO_SELECTED_TRANSPORT_BEAM,
+        "selected_port_build_retirement" => SELECTED_PORT_BUILD_RETIREMENT_BEAM,
         "selected_counters_resource" => SELECTED_COUNTERS_RESOURCE_BEAM,
         "purge_live_frame" => PURGE_LIVE_FRAME_BEAM,
         "raise_reraise_test" => RAISE_RERAISE_TEST_BEAM,
@@ -3030,6 +3037,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "selected_exception_trace",
         "selected_name_export_observation",
         "selected_persistent_term_hybrid_detach",
+        "selected_port_build_retirement",
         "selected_process_dictionary",
         "selected_receive_candidate_source_stability",
         "selected_self_gc_settlement",

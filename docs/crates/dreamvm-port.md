@@ -260,6 +260,14 @@ Destination import and build terminals similarly report whether they contained
 a retirement panic after durable mailbox publication. The scheduler records
 that incident, commits and retires the exact guarded source once, and never
 replays a visible port message or monitor notification.
+Selected direct-port BIF result builds carry that same contained retirement
+fact through scheduler settlement. Successful open and monitor calls publish
+their lexical terminal and commit every prepared table and process effect
+before the report; control, owned data, and the generic identity, enumeration,
+information, and data sinks publish their terminal first. If request arming,
+open host preparation, or monitor preparation fails after the process owner was
+replaced, the scheduler reports the committed retirement and preserves the
+same failure rather than retrying the port operation.
 Busy-port system-monitor events use the same borrowing-front law. Their pid and
 port identities remain installed until the monitor destination is prepared,
 rather than being withdrawn as a whole batch before message construction.
