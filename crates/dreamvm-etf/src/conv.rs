@@ -841,7 +841,7 @@ pub fn owned_to_etf(term: OwnedTerm) -> Result<EtfTerm, EtfError> {
         Ok(()) => visitor.finish(),
         Err(OwnedTermVisitFailure::Visitor(error)) => Err(error),
         Err(OwnedTermVisitFailure::Resource) => Err(EtfError::UnsupportedTermShape {
-            reason: "Resource terms are not ETF-serialisable (OTP: not distributable)",
+            reason: "DREAM Resource terms are not ETF-serialisable",
         }),
         Err(OwnedTermVisitFailure::PrivateTerm) => Err(EtfError::UnsupportedTermShape {
             reason: "private VM term cannot be encoded in ETF",
@@ -1059,7 +1059,7 @@ fn dream_to_etf_leaf(term: &Term, policy: DreamToEtfPolicy) -> Result<Option<Etf
         ReprView::Resource(resource) => match policy {
             DreamToEtfPolicy::Strict => {
                 return Err(EtfError::UnsupportedTermShape {
-                    reason: "Resource terms are not ETF-serialisable (OTP: not distributable)",
+                    reason: "DREAM Resource terms are not ETF-serialisable",
                 });
             }
             DreamToEtfPolicy::Display => display_port(resource.as_ptr() as usize as u64),

@@ -253,6 +253,11 @@ referenced allocation and lease.
   callback. The owned whole-binary and caller-buffer window operations now
   reuse this scoped projection, so a rejected copy still changes no caller
   storage;
+- `RegionSetTermRef` classifies an integer as borrowed sign and magnitude, or
+  as a float or nonnumber, without allocating a host bigint. Its resource
+  projection lends one type-erased payload only for a higher-ranked callback;
+  neither the cloneable `ResourceRef` owner nor explicit-close authority can
+  escape that callback;
 - `with_owner_pinned_term_ref_pair` joins one retained build pin and one
   sibling word to the same exact RegionSet publication stamp before lending
   either view through a higher-ranked callback. The pin remains available for
@@ -293,7 +298,9 @@ before allocation; external identities retain their node-incarnation leases.
 Integers stay inline when they fit i61 and otherwise become normalized
 resident big integers. Floats retain their exact IEEE-754 bits, including the
 distinction between negative and positive zero, and reject nonfinite host
-values before publication.
+values before publication. Resource construction contains the descriptor
+owner before the first fallible reservation, so reserve failure and rollback
+cannot unwind through a hostile resource destructor.
 
 Flat maps may use `ordered_atom_map` when the caller already owns a strictly
 ordered atom-key sequence, or `canonical_map` for arbitrary keys constructed
@@ -1012,9 +1019,10 @@ order and direct-Store versus Fragment-map semantics. Ordinary External provenan
 manifest and is never reconstructed by Store semantics. External MagicRef provenance rejects
 during complete semantic validation before hashing, comparison, or
 publication, and foreign-VM roots reject before semantic work. Legacy Resource
-and MagicRef Fragment
-construction remains test-only and inactive; production Resource and MagicRef
-holders and root integration remain open. The production `HamtMapStorage`
+and MagicRef Fragment construction remains test-only and inactive. Selected
+counters now construct and project the first local production B5 Resource
+vertical; generic Resource, MagicRef, and the remaining holder and root
+integrations remain open. The production `HamtMapStorage`
 source-node adapter and holder cutover, production current-`Term` and
 scoped-execution adapters, public and production observable ordering,
 production retained-map input adapters, public hashes, and cross-VM rebuilding
@@ -1470,7 +1478,7 @@ Fragment cohort hides an exact carrier manifest behind
 Resource, MagicRef, and ordinary External `Pid`, `Port`, and `Ref` identity.
 The selected Fragment and owned-value coordinators carry those owners into B5
 without exposing the manifest or calling a carrier trait object, vtable, boxed
-callback, or type-erased release operation. Resource and MagicRef production
+callback, or type-erased release operation. Resource and MagicRef Fragment
 producers remain outside the current private lower cut. Portable module
 activation uses its separate Binary and ordinary External identity manifest;
 its literal-specific map importer and CodeServer publication remain open.

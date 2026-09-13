@@ -30,7 +30,7 @@ current_debt_loci = 4
 
 [[category]]
 name = "owning-term"
-current_debt_loci = 7967
+current_debt_loci = 7968
 
 [[debt]]
 profile = "default-live"
@@ -10860,7 +10860,7 @@ construct = "Term"
 profile = "default-live"
 category = "owning-term"
 path = "crates/dreamvm-bif-erlang/src/counters.rs"
-owner = "dreamvm_bif_erlang::counters::fn incr_arg[0]"
+owner = "dreamvm_bif_erlang::counters::fn default_integer[0]"
 ast_path = "body/owning-term[0]"
 construct = "Term"
 
@@ -10868,7 +10868,15 @@ construct = "Term"
 profile = "default-live"
 category = "owning-term"
 path = "crates/dreamvm-bif-erlang/src/counters.rs"
-owner = "dreamvm_bif_erlang::counters::fn int_bigint[0]"
+owner = "dreamvm_bif_erlang::counters::fn default_options[0]"
+ast_path = "body/owning-term[0]"
+construct = "Term"
+
+[[debt]]
+profile = "default-live"
+category = "owning-term"
+path = "crates/dreamvm-bif-erlang/src/counters.rs"
+owner = "dreamvm_bif_erlang::counters::fn incr_arg[0]"
 ast_path = "body/owning-term[0]"
 construct = "Term"
 

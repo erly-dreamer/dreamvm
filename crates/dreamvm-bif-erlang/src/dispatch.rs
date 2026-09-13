@@ -1272,6 +1272,40 @@ impl BifTable {
         }
     }
 
+    /// Return the exact fixed atom whose destination must be prepared before
+    /// invoking one nonreplayable selected stateless body.
+    ///
+    /// Only counters mutations use this authority. Their validation is pure,
+    /// but the atomic update after an installed `ok` terminal cannot be
+    /// replayed if ordinary result construction later requests a retry.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_nonreplayable_fixed_return_atom(&self, bif: BifRef) -> Option<Atom> {
+        let entry = self.entry_view(bif)?;
+        (entry.module == "counters"
+            && entry.arity == 3
+            && matches!(entry.function, "add" | "sub" | "put"))
+        .then(|| Atom::known("ok"))
+    }
+
+    /// Whether one counters callback result must survive destination retry.
+    ///
+    /// Every public counters row charges and executes once. The nonmutating
+    /// term-building rows retain a rootless build plan, invalid arguments
+    /// retain a value-free exception, and mutations use the separately
+    /// prepared fixed-`ok` word.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_once_only_counters(&self, bif: BifRef) -> bool {
+        self.entry_view(bif).is_some_and(|entry| {
+            entry.module == "counters"
+                && matches!(
+                    (entry.function, entry.arity),
+                    ("new" | "get", 2) | ("add" | "sub" | "put", 3) | ("info", 1)
+                )
+        })
+    }
+
     /// Return the process-table slot encoded by a resolver sentinel.
     ///
     /// Process-aware MFAs use [`BifRef`] only as a lowering-time carrier; the
@@ -1567,6 +1601,8 @@ impl BifTable {
         args: BifArgs<'_>,
     ) -> Result<u32, StatelessDispatchFault> {
         let entry = self.selected_entry(bif)?;
+        #[cfg(feature = "test-observability")]
+        crate::counters::record_selected_counters_cost(entry.module, entry.function, entry.arity);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             entry.cost_model.evaluate(args)
         }))

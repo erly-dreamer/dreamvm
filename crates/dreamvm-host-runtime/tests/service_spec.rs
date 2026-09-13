@@ -237,7 +237,7 @@ fn raw_unrepresentable_call_request_exits_instead_of_reaching_handle_info() {
     assert_eq!(tag.as_str(), "raw_call_conversion_error");
     assert!(
         String::from_utf8_lossy(detail.as_ref())
-            .contains("Resource terms are not ETF-serialisable")
+            .contains("DREAM Resource terms are not ETF-serialisable")
     );
 }
 

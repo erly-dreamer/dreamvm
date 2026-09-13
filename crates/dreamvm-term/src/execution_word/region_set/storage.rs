@@ -32,6 +32,7 @@ mod fragment_copy;
 
 pub(in crate::execution_word) use fragment_copy::prepare_activated_module_literal_hamt_cohort;
 
+use core::any::Any;
 use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
@@ -9474,6 +9475,24 @@ pub enum RegionSetBinarySizeInteger {
     NotInteger,
 }
 
+/// Allocation-free sign and magnitude classification of one resident integer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RegionSetIntegerSignMagnitude {
+    /// Zero or a positive integer representable by one machine word.
+    Nonnegative(u64),
+    /// A negative integer whose absolute magnitude fits one machine word.
+    Negative(u64),
+    /// A positive integer wider than one machine word.
+    PositiveOverflow,
+    /// A negative integer wider than one machine word.
+    NegativeOverflow,
+    /// A floating-point number.
+    Float,
+    /// Any nonnumeric term family.
+    NotInteger,
+}
+
 impl RegionSetNumber {
     /// Classify one numeric projection for `bs_create_bin` sizing.
     #[must_use]
@@ -10286,6 +10305,58 @@ impl RegionSetTermRef<'_> {
         }
     }
 
+    /// Classify one integer without allocating an owned bignum.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when a resident descriptor is malformed.
+    pub fn integer_sign_magnitude(
+        &self,
+    ) -> Result<RegionSetIntegerSignMagnitude, RegionSetTermProjectionRejection> {
+        if let Some(value) = self.as_small() {
+            return Ok(if value.is_negative() {
+                RegionSetIntegerSignMagnitude::Negative(value.unsigned_abs())
+            } else {
+                RegionSetIntegerSignMagnitude::Nonnegative(value as u64)
+            });
+        }
+        Ok(match self.external_descriptor()? {
+            Some(ResidentDescriptorView::BigInt(value)) => {
+                let Some(magnitude) = (value.limbs.len() == 1).then(|| value.limbs[0]) else {
+                    return Ok(match value.sign {
+                        ResidentBigIntSign::Positive => {
+                            RegionSetIntegerSignMagnitude::PositiveOverflow
+                        }
+                        ResidentBigIntSign::Negative => {
+                            RegionSetIntegerSignMagnitude::NegativeOverflow
+                        }
+                    });
+                };
+                match value.sign {
+                    ResidentBigIntSign::Positive => {
+                        RegionSetIntegerSignMagnitude::Nonnegative(magnitude)
+                    }
+                    ResidentBigIntSign::Negative => {
+                        RegionSetIntegerSignMagnitude::Negative(magnitude)
+                    }
+                }
+            }
+            Some(ResidentDescriptorView::Float(_)) => RegionSetIntegerSignMagnitude::Float,
+            Some(
+                ResidentDescriptorView::Ref(_)
+                | ResidentDescriptorView::MagicRef(_)
+                | ResidentDescriptorView::Port(_)
+                | ResidentDescriptorView::Resource(_)
+                | ResidentDescriptorView::Pid(_)
+                | ResidentDescriptorView::FlatMap(_)
+                | ResidentDescriptorView::BinaryLease(_)
+                | ResidentDescriptorView::MatchContext(_)
+                | ResidentDescriptorView::NativeRecord(_),
+            )
+            | None => RegionSetIntegerSignMagnitude::NotInteger,
+        })
+    }
+
     fn is_positive_integer(&self) -> Result<bool, RegionSetTermProjectionRejection> {
         if let Some(value) = self.as_small() {
             return Ok(value > 0);
@@ -10376,6 +10447,41 @@ impl RegionSetTermRef<'_> {
     pub fn as_resource_ref(&self) -> Result<Option<ResourceRef>, RegionSetTermProjectionRejection> {
         Ok(match self.external_descriptor()? {
             Some(ResidentDescriptorView::Resource(descriptor)) => Some(descriptor.resource.clone()),
+            Some(
+                ResidentDescriptorView::BigInt(_)
+                | ResidentDescriptorView::Float(_)
+                | ResidentDescriptorView::Ref(_)
+                | ResidentDescriptorView::MagicRef(_)
+                | ResidentDescriptorView::Port(_)
+                | ResidentDescriptorView::Pid(_)
+                | ResidentDescriptorView::FlatMap(_)
+                | ResidentDescriptorView::BinaryLease(_)
+                | ResidentDescriptorView::MatchContext(_)
+                | ResidentDescriptorView::NativeRecord(_),
+            )
+            | None => None,
+        })
+    }
+
+    /// Lend one opaque resource payload without cloning its owner handle.
+    ///
+    /// The callback sees only the diagnostic type name and the erased payload
+    /// borrow. It receives no `ResourceRef`, descriptor coordinate, or close
+    /// authority, and its higher-ranked borrow cannot escape.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when an external resident descriptor is
+    /// malformed for this owner.
+    pub fn with_resource_view<R>(
+        &self,
+        read: impl for<'resource> FnOnce(&'static str, &'resource dyn Any) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        Ok(match self.external_descriptor()? {
+            Some(ResidentDescriptorView::Resource(descriptor)) => Some(read(
+                descriptor.resource.type_name(),
+                descriptor.resource.as_erased_any(),
+            )),
             Some(
                 ResidentDescriptorView::BigInt(_)
                 | ResidentDescriptorView::Float(_)
@@ -12215,12 +12321,17 @@ impl<'build> TermBuilder<'build> {
         &mut self,
         resource: ResourceRef,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let descriptor = ContainedResourceDescriptor::new(resource);
+        #[cfg(test)]
+        if take_term_builder_resource_reserve_fault() {
+            return Err(RegionSetTermBuildRejection::Allocation);
+        }
         self.nodes
             .try_reserve(1)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         let node = self.nodes.len();
         self.nodes.push(TermBuildNode::Resource {
-            descriptor: Some(ContainedResourceDescriptor::new(resource)),
+            descriptor: Some(descriptor),
         });
         self.push_value(TermBuildValue::Node(node))
     }
@@ -17526,6 +17637,24 @@ thread_local! {
     static DRAFT_RECORD_DROP_PANIC: std::cell::RefCell<
         Option<(DescriptorRecordKind, Arc<AtomicUsize>)>
     > = const { std::cell::RefCell::new(None) };
+    static TERM_BUILDER_RESOURCE_RESERVE_FAULT: std::cell::Cell<bool> = const {
+        std::cell::Cell::new(false)
+    };
+}
+
+#[cfg(test)]
+fn arm_term_builder_resource_reserve_fault() {
+    TERM_BUILDER_RESOURCE_RESERVE_FAULT.with(|fault| {
+        assert!(
+            !fault.replace(true),
+            "the resource reserve fault is one-shot"
+        );
+    });
+}
+
+#[cfg(test)]
+fn take_term_builder_resource_reserve_fault() -> bool {
+    TERM_BUILDER_RESOURCE_RESERVE_FAULT.with(|fault| fault.replace(false))
 }
 
 #[cfg(test)]
@@ -42968,6 +43097,36 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn resource_builder_reserve_failure_contains_panicking_final_owner() {
+        reset_test_lifecycle();
+        let resource_drops = Arc::new(AtomicUsize::new(0));
+        let panic_payload_drops = Arc::new(AtomicUsize::new(0));
+        let payload: Arc<dyn crate::ErasedResource> = Arc::new(TestResourcePayload {
+            closed: AtomicBool::new(false),
+            close_calls: Arc::new(AtomicUsize::new(0)),
+            drops: Arc::clone(&resource_drops),
+            panic_payload_drops: Some(Arc::clone(&panic_payload_drops)),
+        });
+        let resource = ResourceRef::from_erased(payload, "panicking-builder-resource");
+        arm_term_builder_resource_reserve_fault();
+
+        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            PreparedTermBuildPlan::build(0, move |builder, roots| {
+                assert!(roots.is_empty());
+                let value = builder.resource(resource)?;
+                builder.select_result(value)
+            })
+        }));
+        assert!(matches!(
+            attempt,
+            Ok(Err(RegionSetTermBuildRejection::Allocation))
+        ));
+        assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(test_lifecycle().contained_resource_retirement_incidents, 1);
     }
 
     impl Drop for PanickingRetirementPayload {

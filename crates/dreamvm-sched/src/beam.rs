@@ -4430,6 +4430,27 @@ impl Scheduler {
         self.kernel.test_has_parked_direct_process_bif_trap(pid)
     }
 
+    /// Observe the root count, remaining reductions, and parked materializer
+    /// of one callback-complete counters terminal.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_selected_once_terminal_observation(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Option<(usize, i32, bool)> {
+        self.claim_test_resident_home();
+        self.kernel.test_selected_once_terminal_observation(pid)
+    }
+
+    /// Force one callback-complete counters terminal to repark before
+    /// destination settlement.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_force_selected_once_terminal_settlement_retry_after(&mut self, skips: u8) {
+        self.claim_test_resident_home();
+        ProcessKernel::test_force_selected_once_terminal_settlement_retry_after(skips);
+    }
+
     /// Exercise the lower recovering trap-seat transaction without arming an
     /// interpreter continuation. Real fixture tests cover the paired lane.
     #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]

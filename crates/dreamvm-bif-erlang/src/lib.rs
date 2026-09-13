@@ -111,6 +111,12 @@ pub use canonical_bifs::CANONICAL_BIFS;
 mod checksum;
 mod cmp;
 mod counters;
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[doc(hidden)]
+pub use counters::test_selected_fixed_ok_mutation_admission;
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub use counters::test_take_selected_counters_observation;
 pub mod debugger;
 mod decode_packet;
 #[doc(hidden)]
@@ -186,6 +192,7 @@ mod zlib_deflate_ffi;
 mod zlib_mod;
 
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use counters::counters_add_checked;
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use dispatch::StatelessDispatchFault;

@@ -387,8 +387,9 @@ RegionSet convergence uses these review boundaries:
   floats, and a deferred record descendant before equality or publication.
   External MagicRef provenance rejects during complete semantic validation before
   hashing, comparison, or publication. The Resource and MagicRef Fragment
-  sources remain test-only and inactive; production Resource and MagicRef
-  holders and root integration remain open.
+  sources remain test-only and inactive. Selected counters are the first local
+  production Resource holder vertical; generic Resource, MagicRef, and the
+  remaining holder and root integrations remain open.
   A root-only consuming constructor admits an opaque direct same-VM Store as a
   nested map. One iterative operation-scoped engine discovers each immutable
   Store DAG, prepares each transient key schedule once, and supplies
@@ -496,9 +497,18 @@ RegionSet convergence uses these review boundaries:
   strict-provenance evidence are closed. No callable-generation lease, loaded
   code module owner, native binding, artifact, cache, or ambient lookup enters
   the carrier.
+- [x] Join the first production Resource BIF vertical through selected
+  `counters:new/2`, `get/2`, `add/3`, `sub/3`, `put/3`, and `info/1`. The B5
+  `0x87` descriptor is projected only through a lexical borrowed payload view.
+  Term-building results and exact exception decisions retain one zero-root
+  once-terminal across inventory retry, while mutators install prepared `ok`
+  before one atomic update. Real-BEAM OTP differentials cover the complete
+  surface, error metadata, same-owner and cross-owner use, forced collection,
+  retry without replay, and teardown of an unpublished Resource plan. The ETF
+  identity round trip remains open.
 - [ ] Complete unrestricted valid-graph and DAG admission and production
-  collector integration, production Fun and Resource holders and exhaustive
-  root integration, and the full
+  collector integration, production Fun and the remaining Resource holders,
+  exhaustive root integration, and the full
   remaining map semantic adapters. NativeRecord's private semantic shell is
   complete and structurally sealed Fragment flat-map and raw-HAMT pair carriers
   are admitted, but the production `HamtMapStorage` adapter, production map

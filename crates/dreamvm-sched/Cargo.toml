@@ -54,6 +54,7 @@ fault-inject = [
 # and snapshot APIs are absent from ordinary builds.
 test-observability = [
     "beam",
+    "dreamvm-bif-erlang/test-observability",
     "dreamvm-bif-inet/test-observability",
     "dreamvm-gc/test-observability",
     "dreamvm-interp/test-observability",

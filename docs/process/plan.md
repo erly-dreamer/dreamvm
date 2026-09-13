@@ -29,9 +29,11 @@ Production still routes native apply through fresh transient processes, and
 async and thread homes still use `TaskBridge` as a second message owner. The
 high-priority convergence program consumes C1 through C5 of the runtime
 architecture plan rather than creating temporary term, mailbox, root, or code
-lifetime authority. It begins with semantic fixtures and counters, then joins
-the resident mailbox, exact-pid apply, parent publication, fun generation, and
-every native home. Public guides continue to describe current helper behavior
+lifetime authority. The semantic fixture spine and complete local and
+cross-owner selected counters BIF vertical are now in place. Its OTP ETF
+identity remains open with the broader C1 Resource family. The remaining work
+joins the resident mailbox, exact-pid apply, parent publication, fun generation,
+and every native home. Public guides continue to describe current helper behavior
 until the activation and bridge-deletion gates pass. See the
 [process-convergence plan](../plans/rust-beam-process-convergence.md) and its
 [normative design](../design/process/rust-beam-process-convergence.md).
@@ -288,8 +290,9 @@ owner, storage, lease, recovery, or materialization authority. The MagicRef
 projection
 copies only its normalized local reference shell, retains its opaque payload
 through the existing Fragment manifest, and invokes no save or recovery. Both
-Fragment sources remain test-only, and production Resource and MagicRef holder
-integration remains open.
+Fragment sources remain test-only. Selected counters are the first complete
+local production Resource holder vertical; generic Resource, MagicRef, and the
+remaining holder integrations stay open.
 Local identity semantics retain only lifecycle-stable numeric fields. Ordinary
 External identities join an exact Fragment-manifest node-incarnation owner;
 equality, hash, and order observe only their canonical metadata while the
@@ -355,10 +358,11 @@ code module owner, native binding, artifact, cache, or ambient lookup.
 Invocation continues to acquire its separate CodeServer authority only at the
 admitted runtime call route.
 
-The next C1 train closes unrestricted valid graphs, production Fun and
-Resource holders and root integration, the production `HamtMapStorage` adapter,
-cross-owner binary transfer, and current-main density before the direct 5b
-switch. ProcessHeap already owns the five binary-vheap policy words as one
+The next C1 train closes unrestricted valid graphs, production Fun and the
+remaining Resource holders and root integration, the production
+`HamtMapStorage` adapter, cross-owner binary transfer, and current-main density
+before the direct 5b switch. ProcessHeap already owns the five binary-vheap
+policy words as one
 private value: every selected RegionSet publication and collection replaces
 the complete policy, faults preserve all five words, and process-info has no
 parallel ProcessFlags floor.

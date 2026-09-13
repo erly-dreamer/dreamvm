@@ -272,7 +272,10 @@ fn direct_fixed_atoms_and_tail_returns_use_their_narrow_terminals() {
     );
     assert!(backend.contains("direct_fixed_atoms"));
     assert!(backend.contains("ResidentStatelessBifStagedTerminal::ReturnAtom(value)"));
-    assert!(interp.contains("ResidentStatelessBifCallBackend::new(false)"));
+    assert!(interp.contains(
+        "ResidentStatelessBifCallBackend::with_prepared_fixed_atom(prepared_fixed_atom)"
+    ));
+    assert!(!interp.contains("ResidentStatelessBifCallBackend::new(false)"));
     assert!(interp.contains("ResidentStatelessBifCallBackend::new(true)"));
 
     let advance = between(

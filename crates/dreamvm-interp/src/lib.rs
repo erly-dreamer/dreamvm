@@ -6994,6 +6994,7 @@ struct ResidentStatelessBifCohort {
     tail: bool,
     owner: ExecutionModuleDispatchBorrow,
     arguments: Box<[ProcessWord]>,
+    literals_ready: bool,
     init_get_argument: Option<InitGetArgumentAnswer>,
     system_info_sequential_tracer: Option<SystemInfoSequentialTracerAnswer>,
     net_kernel_result: Option<NetKernelResultAnswer>,
@@ -7006,6 +7007,42 @@ struct ResidentStatelessBifCohort {
     result: ProcessWord,
     exception: Option<ResidentException>,
     terminal: Option<ResidentStatelessBifTerminal>,
+    once_terminal: Option<ResidentStatelessBifOnceTerminal>,
+}
+
+/// One callback-complete terminal retained across destination inventory retry.
+///
+/// The exact counters rows are the sole producer. Every variant is either a
+/// portable semantic plan or a scalar decision and therefore contributes no
+/// process execution roots. In particular, transaction-local
+/// [`RegionSetPinnedTerm`] values are forbidden here because they cannot
+/// survive a collection boundary.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum ResidentStatelessBifOnceTerminal {
+    RootlessBuild(PreparedTermBuildPlan),
+    Exception(ExceptionSpec),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentStatelessBifOnceTerminal {
+    const fn execution_root_count(&self) -> usize {
+        match self {
+            Self::RootlessBuild(_) | Self::Exception(_) => 0,
+        }
+    }
+
+    fn visit_execution_roots_mut(&mut self) {
+        match self {
+            Self::RootlessBuild(_) | Self::Exception(_) => {}
+        }
+    }
+
+    #[cfg(feature = "test-observability")]
+    fn test_zero_root_contract(&mut self) -> usize {
+        self.visit_execution_roots_mut();
+        self.execution_root_count()
+    }
 }
 
 /// Allocation-free coordinate for a validated selected stateless-BIF holder.
@@ -7792,6 +7829,7 @@ struct ResidentStatelessBifCallBackend {
     retained_pins: Vec<Option<RegionSetPinnedTerm>>,
     terminal: Option<ResidentStatelessBifStagedTerminal>,
     direct_fixed_atoms: bool,
+    prepared_fixed_atom: Option<erly_symbols::Atom>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -7801,6 +7839,16 @@ impl ResidentStatelessBifCallBackend {
             retained_pins: Vec::new(),
             terminal: None,
             direct_fixed_atoms,
+            prepared_fixed_atom: None,
+        }
+    }
+
+    fn with_prepared_fixed_atom(prepared_fixed_atom: Option<erly_symbols::Atom>) -> Self {
+        Self {
+            retained_pins: Vec::new(),
+            terminal: None,
+            direct_fixed_atoms: false,
+            prepared_fixed_atom,
         }
     }
 }
@@ -7837,6 +7885,14 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend {
 
     fn install_return_atom(&mut self, value: erly_symbols::Atom) -> bool {
         if !self.direct_fixed_atoms || self.terminal.is_some() {
+            return false;
+        }
+        self.terminal = Some(ResidentStatelessBifStagedTerminal::ReturnAtom(value));
+        true
+    }
+
+    fn install_prepared_return_atom(&mut self, value: erly_symbols::Atom) -> bool {
+        if self.prepared_fixed_atom.as_ref() != Some(&value) || self.terminal.is_some() {
             return false;
         }
         self.terminal = Some(ResidentStatelessBifStagedTerminal::ReturnAtom(value));
@@ -28170,6 +28226,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             tail,
             owner: owner.shared(),
             arguments: arguments.into_boxed_slice(),
+            literals_ready: literal_slots.is_empty(),
             init_get_argument,
             system_info_sequential_tracer: None,
             net_kernel_result: None,
@@ -28182,6 +28239,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             result: self.nil_word,
             exception: None,
             terminal: None,
+            once_terminal: None,
         });
         Err(InterpError::StatelessBifDispatchRequested {
             request: ResidentStatelessBifRequest {
@@ -36775,6 +36833,23 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         })
     }
 
+    /// Whether this exact holder already owns its activated-literal prefix.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_stateless_bif_literals_ready(
+        &self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<bool, ResidentStatelessBifFailure> {
+        let holder = self
+            .resident_stateless_bif
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.generation != target.generation || holder.terminal.is_some() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        Ok(holder.literals_ready)
+    }
+
     /// Publish the ordered activated literal cohort into its reserved slots.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -36790,6 +36865,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.generation != target.generation
             || holder.terminal.is_some()
+            || holder.literals_ready
             || results.len() != literal_slots.len()
             || literal_slots
                 .iter()
@@ -36800,6 +36876,107 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         for (result, index) in results.into_values().zip(literal_slots.iter().copied()) {
             result.publish_into(&mut holder.arguments[index]);
         }
+        holder.literals_ready = true;
+        Ok(())
+    }
+
+    /// Retain one callback-complete counters terminal before settlement.
+    ///
+    /// Only zero-pin rootless builds and value-free exceptions can cross this
+    /// boundary. Fixed-atom effects publish their already prepared execution
+    /// word immediately and never park an atom identity here.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn install_resident_stateless_bif_once_terminal(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        terminal: ResidentStatelessBifStagedTerminal,
+        retained_pins: Vec<Option<RegionSetPinnedTerm>>,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let holder = self
+            .resident_stateless_bif
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.generation != target.generation
+            || holder.terminal.is_some()
+            || holder.once_terminal.is_some()
+            || !holder.literals_ready
+            || !retained_pins.is_empty()
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let terminal = match terminal {
+            ResidentStatelessBifStagedTerminal::ReturnBuild {
+                arguments,
+                pins,
+                plan,
+            } if arguments.is_empty() && pins.is_empty() => {
+                ResidentStatelessBifOnceTerminal::RootlessBuild(plan)
+            }
+            ResidentStatelessBifStagedTerminal::Exception { spec, value: None } => {
+                ResidentStatelessBifOnceTerminal::Exception(spec)
+            }
+            ResidentStatelessBifStagedTerminal::GuardFailed
+            | ResidentStatelessBifStagedTerminal::ReturnArgument(_)
+            | ResidentStatelessBifStagedTerminal::ReturnAtom(_)
+            | ResidentStatelessBifStagedTerminal::ReturnTerm(_)
+            | ResidentStatelessBifStagedTerminal::ReturnBuild { .. }
+            | ResidentStatelessBifStagedTerminal::Exception { value: Some(_), .. } => {
+                return Err(ResidentStatelessBifFailure::Dispatch);
+            }
+        };
+        holder.once_terminal = Some(terminal);
+        Ok(())
+    }
+
+    /// Withdraw one callback-complete terminal for an exact settlement try.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_resident_stateless_bif_once_terminal(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+    ) -> Result<Option<ResidentStatelessBifOnceTerminal>, ResidentStatelessBifFailure> {
+        let holder = self
+            .resident_stateless_bif
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.generation != target.generation || holder.terminal.is_some() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        Ok(holder.once_terminal.take())
+    }
+
+    /// Exercise the exact zero-root contract of one retained once-only
+    /// terminal without exposing its plan or exception authority.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_resident_stateless_bif_once_terminal_root_count(&mut self) -> Option<usize> {
+        self.resident_stateless_bif
+            .as_mut()?
+            .once_terminal
+            .as_mut()
+            .map(ResidentStatelessBifOnceTerminal::test_zero_root_contract)
+    }
+
+    /// Restore an unchanged portable terminal after prepublication refusal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn restore_resident_stateless_bif_once_terminal(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        terminal: ResidentStatelessBifOnceTerminal,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let holder = self
+            .resident_stateless_bif
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.generation != target.generation
+            || holder.terminal.is_some()
+            || holder.once_terminal.is_some()
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        holder.once_terminal = Some(terminal);
         Ok(())
     }
 
@@ -36837,6 +37014,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         target: PreparedResidentStatelessBifTarget,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         table: &dreamvm_bif_erlang::BifTable,
+        prepared_fixed_atom: Option<erly_symbols::Atom>,
     ) -> Result<ResidentStatelessBifInvocation, ResidentStatelessBifFailure> {
         let Self {
             resident_stateless_bif,
@@ -36846,7 +37024,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let holder = resident_stateless_bif
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        if holder.generation != target.generation || holder.terminal.is_some() {
+        if holder.generation != target.generation
+            || holder.terminal.is_some()
+            || holder.once_terminal.is_some()
+        {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
 
@@ -37046,7 +37227,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .min(i32::MAX as u32) as i32;
         *fcalls = fcalls.saturating_sub(scaled);
 
-        let mut call_backend = ResidentStatelessBifCallBackend::new(false);
+        let mut call_backend =
+            ResidentStatelessBifCallBackend::with_prepared_fixed_atom(prepared_fixed_atom);
         let mut call = NativeCall::from_backend(&brand, &mut call_backend);
         let dispatch = table.dispatch(bif, &mut call, args);
         let asynchronous = match dispatch {
@@ -37973,6 +38155,26 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    /// Publish one fixed atom word prepared before a nonreplayable body ran.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_resident_stateless_bif_return_fixed_atom(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        value: dreamvm_term::ExecutionWord,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let holder = self
+            .resident_stateless_bif
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.generation != target.generation || holder.terminal.is_some() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        holder.result = value;
+        holder.terminal = Some(ResidentStatelessBifTerminal::Return);
+        Ok(())
+    }
+
     /// Publish one atomically built synchronous return.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -38066,6 +38268,32 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         holder.exception = Some(exception);
         holder.terminal = Some(ResidentStatelessBifTerminal::Exception);
+        Ok(())
+    }
+
+    /// Publish a value-free once-only exception and consume its saved decision.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_resident_stateless_bif_once_exception(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        spec: ExceptionSpec,
+        exception: ResidentException,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let holder = self
+            .resident_stateless_bif
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.generation != target.generation
+            || holder.terminal.is_some()
+            || holder.exception.is_some()
+            || !matches!(holder.once_terminal, Some(ResidentStatelessBifOnceTerminal::Exception(saved)) if saved == spec)
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        holder.exception = Some(exception);
+        holder.terminal = Some(ResidentStatelessBifTerminal::Exception);
+        holder.once_terminal = None;
         Ok(())
     }
 
@@ -43105,6 +43333,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             visit(InterpreterExecutionRootRole::ResidentStatelessBif, slot);
                         });
                     }
+                    if let Some(terminal) = holder.once_terminal.as_mut() {
+                        terminal.visit_execution_roots_mut();
+                    }
                 }
             }
             InterpreterExecutionRootLifecycle::Hibernate0
@@ -43405,6 +43636,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                             .as_ref()
                                             .map_or(0, ResidentException::term_root_count),
                                     )
+                                })
+                                .and_then(|count| {
+                                    count.checked_add(holder.once_terminal.as_ref().map_or(
+                                        0,
+                                        ResidentStatelessBifOnceTerminal::execution_root_count,
+                                    ))
                                 })
                                 .expect("stateless BIF root count overflowed")
                         });

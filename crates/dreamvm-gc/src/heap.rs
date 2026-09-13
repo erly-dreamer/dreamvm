@@ -3181,6 +3181,79 @@ impl ProcessTermScope<'_> {
         })
     }
 
+    /// Prepare one rootless build while preserving its portable plan when the
+    /// complete process inventory refuses admission.
+    ///
+    /// This is the retry boundary for callback-complete selected native
+    /// terminals. The plan is returned only for the inventory refusal that is
+    /// safe to retry. Exact-domain, plan-resolution, scratch, pin, and later
+    /// build failures remain terminal and retire the plan normally.
+    #[doc(hidden)]
+    pub fn prepare_rootless_term_build_recovering_inventory<
+        'heap,
+        'roots,
+        InventoryError,
+        ResolveError,
+    >(
+        &'heap mut self,
+        lease: &'heap SchedulerTermLease,
+        plan: PreparedTermBuildPlan,
+        resolve_atom: impl TermBuildAtomResolver<Error = ResolveError>,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<
+        ProcessRegionTermBuilder<'heap, 'roots>,
+        ProcessRegionRootlessTermBuildPreparationFailure<InventoryError, ResolveError>,
+    > {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionRootlessTermBuildPreparationFailure::TermDomain)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity: identity.clone(),
+            _thread_bound: core::marker::PhantomData,
+        };
+        let roots = match build(&mut admission) {
+            Ok(roots) => roots,
+            Err(rejection) => {
+                return Err(
+                    ProcessRegionRootlessTermBuildPreparationFailure::Inventory { rejection, plan },
+                );
+            }
+        };
+        drop(admission);
+
+        let complete_root_count = roots.len();
+        let prepared = plan
+            .prepare_same_vm_process_term_build_with_transient_pins(
+                resolve_atom,
+                complete_root_count,
+                0,
+            )
+            .map_err(ProcessRegionRootlessTermBuildPreparationFailure::Plan)?;
+        let root_words = self
+            .heap
+            .region_set
+            .combine_complete_roots_and_pins(
+                &identity,
+                complete_root_count,
+                roots.iter().copied(),
+                Vec::new(),
+            )
+            .map_err(ProcessRegionRootlessTermBuildPreparationFailure::Roots)?;
+        Ok(ProcessRegionTermBuilder {
+            heap: self.heap,
+            lease,
+            roots,
+            root_words,
+            prepared,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
     /// Prepare one fused activated-literal import and enclosing term build.
     ///
     /// Zero, one, or two ordered literal roles become the builder's exact
@@ -4763,6 +4836,25 @@ pub enum ProcessRegionTermBuildPreparationFailure<InventoryError, ResolveError> 
     Inventory(InventoryError),
     /// Root-value scratch allocation failed before builder construction.
     RootScratchAllocationFailure,
+}
+
+/// Preparation failure for a callback-complete rootless term build.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum ProcessRegionRootlessTermBuildPreparationFailure<InventoryError, ResolveError> {
+    /// The term lease no longer names the exact destination owner.
+    TermDomain(TermDomainClockRejection),
+    /// The complete process inventory refused before consuming the plan.
+    Inventory {
+        /// Exact inventory rejection.
+        rejection: InventoryError,
+        /// Unchanged portable plan retained for the next attempt.
+        plan: PreparedTermBuildPlan,
+    },
+    /// Atom resolution or portable-plan validation failed terminally.
+    Plan(TermBuildPlanPreparationRejection<ResolveError>),
+    /// Complete-root scratch construction failed terminally.
+    Roots(RegionSetPinnedTermBatchRejection),
 }
 
 /// Preparation failure before a fused module-literal build may mutate B5.

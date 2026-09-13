@@ -362,10 +362,7 @@ fn strict_and_display_conversion_are_stack_safe_for_alternating_mixed_depth() {
 fn strict_errors_after_a_completed_deep_sibling_preserve_reason_and_cleanup() {
     run_on_small_stack(|| {
         for (invalid, expected_reason) in [
-            (
-                resource(),
-                "Resource terms are not ETF-serialisable (OTP: not distributable)",
-            ),
+            (resource(), "DREAM Resource terms are not ETF-serialisable"),
             (
                 Term::NON_VALUE,
                 "NonValue sentinel must never be serialised",
@@ -409,7 +406,7 @@ fn strict_native_record_error_after_a_completed_compound_preserves_reason_and_cl
         assert!(matches!(
             error,
             EtfError::UnsupportedTermShape {
-                reason: "Resource terms are not ETF-serialisable (OTP: not distributable)"
+                reason: "DREAM Resource terms are not ETF-serialisable"
             }
         ));
         drop(dream);
@@ -543,7 +540,7 @@ fn display_conversion_substitutes_nested_resource_and_invalid_leaves_locally() {
     assert!(matches!(
         dream_to_etf(&term),
         Err(EtfError::UnsupportedTermShape {
-            reason: "Resource terms are not ETF-serialisable (OTP: not distributable)"
+            reason: "DREAM Resource terms are not ETF-serialisable"
         })
     ));
 }

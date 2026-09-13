@@ -151,6 +151,12 @@ that same boundary. These kernel facades do not activate the selected typed
 SDK `DecodeRef` path; the public authoring adapter remains a separate complete
 consumer cut.
 
+`TermRef::with_resource` lends a type-erased resource payload only through a
+higher-ranked callback. The body may downcast that borrowed payload, but it
+cannot clone the `ResourceRef` owner or acquire close authority. The borrowed
+integer classifier reports sign and an exact `u64` magnitude, float, overflow,
+or nonnumber without allocating a call-local bigint.
+
 `TermRef::visit_list` lends one list spine through a higher-ranked callback.
 Each head and an optional improper tail are valid only for their callback
 invocation, while the hidden backend retains the exact owner borrow. The walk
@@ -191,7 +197,10 @@ other backends use the ordinary build fallback. `return_bool` delegates to
 only canonical identities, scalars, or owned host bytes and introduce no new
 root vocabulary. `NativeBuild` can stage the same canonical PID and port
 identities inside a destination recipe when no named terminal is needed.
-Aggregate construction remains on `NativeBuild`.
+Aggregate construction remains on `NativeBuild`. The purpose-bounded
+`return_prepared_atom` has no builder fallback: it succeeds only when the
+backend already owns the exact prepared atom word. Selected counters mutators
+use it to install `ok` before their allocation-free atomic update.
 
 A body may capture a nested `TermRef` as one move-only, call-branded
 `NativePinned` input. `NativeBuild::pinned` links that value into a sealed

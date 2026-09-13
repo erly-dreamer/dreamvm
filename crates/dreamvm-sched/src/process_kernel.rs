@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 ))]
 thread_local! {
     static TEST_SELECTED_RESIDENT_ACTION_INSTALL_RETRY: Cell<u8> = const { Cell::new(0) };
+    static TEST_SELECTED_ONCE_TERMINAL_SETTLEMENT_RETRY: Cell<Option<u8>> = const { Cell::new(None) };
 }
 
 #[cfg(all(
@@ -34,6 +35,25 @@ fn take_test_selected_resident_action_install_retry() -> bool {
         }
         remaining.set(attempts - 1);
         true
+    })
+}
+
+#[cfg(all(
+    feature = "beam",
+    feature = "term-heap-kernel-migration",
+    feature = "test-observability"
+))]
+fn take_test_selected_once_terminal_settlement_retry() -> bool {
+    TEST_SELECTED_ONCE_TERMINAL_SETTLEMENT_RETRY.with(|remaining| match remaining.get() {
+        None => false,
+        Some(0) => {
+            remaining.set(None);
+            true
+        }
+        Some(skips) => {
+            remaining.set(Some(skips - 1));
+            false
+        }
     })
 }
 
@@ -308,6 +328,16 @@ pub(crate) enum RunningResidentMaterialization<Request, Failure> {
     Installed,
     Retry(Request),
     Fatal(Failure),
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum RunningResidentOnceBuild {
+    Built {
+        built: dreamvm_gc::ProcessBuiltTerm,
+        retirement_incident: bool,
+    },
+    Retry(dreamvm_term::PreparedTermBuildPlan),
+    Fatal(dreamvm_interp::ResidentStatelessBifFailure),
 }
 
 /// Result of one stopped selected child activation attempt.
@@ -22026,6 +22056,84 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         .map_err(|_| ResidentStatelessBifFailure::RootInventory)?
     }
 
+    /// Build one callback-complete zero-pin terminal without losing its plan
+    /// when the complete execution-root inventory requests a retry.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn build_running_resident_once_rootless_term(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        plan: PreparedTermBuildPlan,
+    ) -> RunningResidentOnceBuild {
+        use dreamvm_gc::ProcessRegionRootlessTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_interp::ResidentStatelessBifFailure;
+
+        let atom_table = self.context.state.arc_atom_table();
+        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        let mut retained_plan = Some(plan);
+        let attempt = self.with_running_root_inventory(
+            task,
+            x_extent,
+            y_extent,
+            root_plan,
+            |term_lease, inventory| {
+                let plan = retained_plan
+                    .take()
+                    .expect("one once-only build attempt owns its portable plan");
+                let mut retained_zero_roots = None;
+                let prepared = heap_scope.prepare_rootless_term_build_recovering_inventory(
+                    term_lease,
+                    plan,
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                    |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                        retained_zero_roots = Some(zero_roots);
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                    },
+                );
+                let prepared = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(PreparationFailure::Inventory { plan, .. }) => {
+                        return RunningResidentOnceBuild::Retry(plan);
+                    }
+                    Err(
+                        PreparationFailure::TermDomain(_)
+                        | PreparationFailure::Plan(_)
+                        | PreparationFailure::Roots(_),
+                    ) => {
+                        return RunningResidentOnceBuild::Fatal(
+                            ResidentStatelessBifFailure::TerminalInstall,
+                        );
+                    }
+                };
+                let retained_zero_roots =
+                    retained_zero_roots.expect("a once-only build admitted its complete inventory");
+                let commit = match prepared.build() {
+                    Ok(commit) => commit,
+                    Err(_) => {
+                        return RunningResidentOnceBuild::Fatal(
+                            ResidentStatelessBifFailure::TerminalInstall,
+                        );
+                    }
+                };
+                let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                drop(retained_zero_roots);
+                RunningResidentOnceBuild::Built {
+                    built,
+                    retirement_incident,
+                }
+            },
+        );
+        match attempt {
+            Ok(outcome) => outcome,
+            Err(_) => RunningResidentOnceBuild::Retry(
+                retained_plan.expect("inventory refusal preserves the once-only plan"),
+            ),
+        }
+    }
+
     /// Import one immutable selected port-data source and publish it only as
     /// the direct call's private destination build.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -22539,18 +22647,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_gc::ProcessRegionModuleLiteralBatchInstallPreparationFailure as LiteralPreparationFailure;
         use dreamvm_interp::{
             ResidentStatelessBifFailure, ResidentStatelessBifInvocation,
-            ResidentStatelessBifStagedTerminal,
+            ResidentStatelessBifOnceTerminal, ResidentStatelessBifStagedTerminal,
         };
 
         let process_dictionary = matches!(
             request.target(),
             dreamvm_interp::ResidentBifTarget::ProcessDictionary { .. }
         );
+        let once_only_counters = match request.target() {
+            dreamvm_interp::ResidentBifTarget::Stateless(bif) => {
+                table.selected_once_only_counters(bif)
+            }
+            _ => false,
+        };
         let mut region_published = false;
+        let mut once_terminal_retry = false;
         let transaction = (|| {
             let target = task.interp.prepare_resident_stateless_bif(&request)?;
             let literal_slots = request.literal_slots();
-            if !literal_slots.is_empty() {
+            if !literal_slots.is_empty()
+                && !task.interp.resident_stateless_bif_literals_ready(target)?
+            {
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan =
                     RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
@@ -22619,9 +22736,122 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return Ok(());
             }
 
-            let invocation = task
+            let saved_once_terminal = task
                 .interp
-                .invoke_resident_stateless_bif(target, heap_scope, table)?;
+                .take_resident_stateless_bif_once_terminal(target)?;
+            let prepared_fixed_atom = if saved_once_terminal.is_none() {
+                match request.target() {
+                    dreamvm_interp::ResidentBifTarget::Stateless(bif) => table
+                        .selected_nonreplayable_fixed_return_atom(bif)
+                        .map(|atom| {
+                            let index =
+                                self.context
+                                    .state
+                                    .arc_atom_table()
+                                    .intern(atom.as_str())
+                                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                            let word = heap_scope
+                                .atom(&index)
+                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                            Ok::<_, ResidentStatelessBifFailure>((atom, word))
+                        })
+                        .transpose()?,
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let invocation = match saved_once_terminal {
+                Some(ResidentStatelessBifOnceTerminal::RootlessBuild(plan)) => {
+                    once_terminal_retry = true;
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::ReturnBuild {
+                            arguments: Box::new([]),
+                            pins: Box::new([]),
+                            plan,
+                        },
+                        retained_pins: Vec::new(),
+                    }
+                }
+                Some(ResidentStatelessBifOnceTerminal::Exception(spec)) => {
+                    once_terminal_retry = true;
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::Exception {
+                            spec,
+                            value: None,
+                        },
+                        retained_pins: Vec::new(),
+                    }
+                }
+                None => {
+                    let invocation = task.interp.invoke_resident_stateless_bif(
+                        target,
+                        heap_scope,
+                        table,
+                        prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
+                    )?;
+                    if once_only_counters
+                        && let ResidentStatelessBifInvocation::Synchronous {
+                            terminal,
+                            retained_pins,
+                        } = invocation
+                    {
+                        match terminal {
+                            ResidentStatelessBifStagedTerminal::ReturnAtom(atom) => {
+                                ResidentStatelessBifInvocation::Synchronous {
+                                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                                    retained_pins,
+                                }
+                            }
+                            terminal => {
+                                task.interp.install_resident_stateless_bif_once_terminal(
+                                    target,
+                                    terminal,
+                                    retained_pins,
+                                )?;
+                                once_terminal_retry = true;
+                                let saved = task
+                                    .interp
+                                    .take_resident_stateless_bif_once_terminal(target)?
+                                    .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+                                #[cfg(feature = "test-observability")]
+                                if take_test_selected_once_terminal_settlement_retry() {
+                                    task.interp.restore_resident_stateless_bif_once_terminal(
+                                        target, saved,
+                                    )?;
+                                    once_terminal_retry = true;
+                                    return Err(ResidentStatelessBifFailure::RootInventory);
+                                }
+                                match saved {
+                                    ResidentStatelessBifOnceTerminal::RootlessBuild(plan) => {
+                                        ResidentStatelessBifInvocation::Synchronous {
+                                            terminal:
+                                                ResidentStatelessBifStagedTerminal::ReturnBuild {
+                                                    arguments: Box::new([]),
+                                                    pins: Box::new([]),
+                                                    plan,
+                                                },
+                                            retained_pins: Vec::new(),
+                                        }
+                                    }
+                                    ResidentStatelessBifOnceTerminal::Exception(spec) => {
+                                        ResidentStatelessBifInvocation::Synchronous {
+                                            terminal:
+                                                ResidentStatelessBifStagedTerminal::Exception {
+                                                    spec,
+                                                    value: None,
+                                                },
+                                            retained_pins: Vec::new(),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        invocation
+                    }
+                }
+            };
             match invocation {
                 ResidentStatelessBifInvocation::NotHandled => {
                     Err(ResidentStatelessBifFailure::Dispatch)
@@ -22642,8 +22872,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     ResidentStatelessBifStagedTerminal::ReturnArgument(index) => task
                         .interp
                         .finish_resident_stateless_bif_return_argument(target, index),
-                    ResidentStatelessBifStagedTerminal::ReturnAtom(_) => {
-                        Err(ResidentStatelessBifFailure::Dispatch)
+                    ResidentStatelessBifStagedTerminal::ReturnAtom(atom) => {
+                        let (prepared, word) =
+                            prepared_fixed_atom.ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                        if prepared != atom {
+                            return Err(ResidentStatelessBifFailure::Dispatch);
+                        }
+                        task.interp
+                            .finish_resident_stateless_bif_return_fixed_atom(target, word)
                     }
                     ResidentStatelessBifStagedTerminal::ReturnTerm(pin) => {
                         let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
@@ -22669,6 +22905,42 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         pins,
                         plan,
                     } => {
+                        if once_only_counters {
+                            if !arguments.is_empty()
+                                || !pins.is_empty()
+                                || !retained_pins.is_empty()
+                            {
+                                return Err(ResidentStatelessBifFailure::Dispatch);
+                            }
+                            return match self
+                                .build_running_resident_once_rootless_term(task, heap_scope, plan)
+                            {
+                                RunningResidentOnceBuild::Built {
+                                    built,
+                                    retirement_incident,
+                                } => {
+                                    task.interp.finish_resident_stateless_bif_return_build(
+                                        target, built,
+                                    )?;
+                                    if retirement_incident {
+                                        tracing::error!(
+                                            target: "dreamvm_sched::stateless_bif",
+                                            "once-only stateless BIF result committed after contained owner retirement panic"
+                                        );
+                                    }
+                                    Ok(())
+                                }
+                                RunningResidentOnceBuild::Retry(plan) => {
+                                    task.interp.restore_resident_stateless_bif_once_terminal(
+                                        target,
+                                        ResidentStatelessBifOnceTerminal::RootlessBuild(plan),
+                                    )?;
+                                    once_terminal_retry = true;
+                                    Err(ResidentStatelessBifFailure::RootInventory)
+                                }
+                                RunningResidentOnceBuild::Fatal(failure) => Err(failure),
+                            };
+                        }
                         let mut selected = Vec::new();
                         selected
                             .try_reserve_exact(arguments.len().saturating_add(pins.len()))
@@ -22700,6 +22972,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                     }
                     ResidentStatelessBifStagedTerminal::Exception { spec, value } => {
+                        if once_only_counters {
+                            if value.is_some() || !retained_pins.is_empty() {
+                                return Err(ResidentStatelessBifFailure::Dispatch);
+                            }
+                            task.interp.restore_resident_stateless_bif_once_terminal(
+                                target,
+                                ResidentStatelessBifOnceTerminal::Exception(spec),
+                            )?;
+                            once_terminal_retry = true;
+                        }
                         if request.has_failure_branch() {
                             return task
                                 .interp
@@ -22728,15 +23010,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let (entry_module, entry_function, entry_arity) =
                             (entry.module, entry.function, entry.arity);
                         let reason = match spec {
-                            dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3),
-                            dreamvm_bif_traits::ExceptionSpec::Badarith => ("badarith", 4),
+                            dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
+                            dreamvm_bif_traits::ExceptionSpec::BadOption => ("badarg", 3, true),
+                            dreamvm_bif_traits::ExceptionSpec::Badarith => ("badarith", 4, false),
                             dreamvm_bif_traits::ExceptionSpec::FunctionClause => {
-                                ("function_clause", 6)
+                                ("function_clause", 6, false)
                             }
-                            dreamvm_bif_traits::ExceptionSpec::SystemLimit => ("system_limit", 15),
-                            dreamvm_bif_traits::ExceptionSpec::RustPanic => ("rust_panic", 0),
-                            dreamvm_bif_traits::ExceptionSpec::CaseClause => ("case_clause", 7),
-                            dreamvm_bif_traits::ExceptionSpec::PgNotLocal => ("nolocal", 3),
+                            dreamvm_bif_traits::ExceptionSpec::SystemLimit => {
+                                ("system_limit", 15, false)
+                            }
+                            dreamvm_bif_traits::ExceptionSpec::RustPanic => {
+                                ("rust_panic", 0, false)
+                            }
+                            dreamvm_bif_traits::ExceptionSpec::CaseClause => {
+                                ("case_clause", 7, false)
+                            }
+                            dreamvm_bif_traits::ExceptionSpec::PgNotLocal => ("nolocal", 3, false),
                         };
                         let mut selected = Vec::new();
                         selected
@@ -22768,7 +23057,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     args = builder.cons(argument, args)?;
                                 }
                                 let tag = builder.atom(erly_symbols::Atom::known(reason.0))?;
-                                let reason = match case_role {
+                                let built_reason = match case_role {
                                     Some(role) => {
                                         let value =
                                             selected_existing_build_root(builder, roots, role)?;
@@ -22778,12 +23067,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 };
                                 let module = builder.atom(module.clone())?;
                                 let function = builder.atom(function.clone())?;
-                                let key = builder.atom(erly_symbols::Atom::known("module"))?;
                                 let error_module =
                                     builder.atom(erly_symbols::Atom::known("erl_erts_errors"))?;
-                                let error_info = builder.singleton_map(key, error_module)?;
-                                let roles =
-                                    builder.tuple(&[reason, module, function, args, error_info])?;
+                                let error_info = if reason.2 {
+                                    let cause =
+                                        builder.atom(erly_symbols::Atom::known("badopt"))?;
+                                    builder.ordered_atom_map(&[
+                                        (erly_symbols::Atom::known("cause"), cause),
+                                        (erly_symbols::Atom::known("module"), error_module),
+                                    ])?
+                                } else {
+                                    let key = builder.atom(erly_symbols::Atom::known("module"))?;
+                                    builder.singleton_map(key, error_module)?
+                                };
+                                let roles = builder.tuple(&[
+                                    built_reason,
+                                    module,
+                                    function,
+                                    args,
+                                    error_info,
+                                ])?;
                                 builder.select_result(roles)
                             })
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
@@ -22802,8 +23105,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 reason.1,
                             );
                         let exception = metadata.finish_installed(installed, owner_nil);
-                        task.interp
-                            .finish_resident_stateless_bif_exception(target, exception)
+                        if once_only_counters {
+                            task.interp.finish_resident_stateless_bif_once_exception(
+                                target, spec, exception,
+                            )
+                        } else {
+                            task.interp
+                                .finish_resident_stateless_bif_exception(target, exception)
+                        }
                     }
                 },
             }?;
@@ -22813,14 +23122,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         match transaction {
             Ok(()) => RunningResidentMaterialization::Installed,
             Err(failure)
-                if !region_published
-                    && (matches!(&failure, ResidentStatelessBifFailure::RootInventory)
-                        || process_dictionary
-                            && matches!(
+                if (once_terminal_retry
+                    && matches!(&failure, ResidentStatelessBifFailure::RootInventory))
+                    || (!region_published
+                        && (matches!(&failure, ResidentStatelessBifFailure::RootInventory)
+                            || process_dictionary
+                                && matches!(
                                 &failure,
                                 ResidentStatelessBifFailure::HolderAllocation
                                     | ResidentStatelessBifFailure::ProcessDictionaryBuildAllocation
-                            )) =>
+                            ))) =>
             {
                 RunningResidentMaterialization::Retry(request)
             }
@@ -23008,17 +23319,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .entry_view(call.bif().slot())
                                 .ok_or(ResidentStatelessBifFailure::Dispatch)?;
                             let reason = match spec {
-                                dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3),
-                                dreamvm_bif_traits::ExceptionSpec::Badarith => ("badarith", 4),
+                                dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
+                                dreamvm_bif_traits::ExceptionSpec::BadOption => ("badarg", 3, true),
+                                dreamvm_bif_traits::ExceptionSpec::Badarith => {
+                                    ("badarith", 4, false)
+                                }
                                 dreamvm_bif_traits::ExceptionSpec::FunctionClause => {
-                                    ("function_clause", 6)
+                                    ("function_clause", 6, false)
                                 }
                                 dreamvm_bif_traits::ExceptionSpec::SystemLimit => {
-                                    ("system_limit", 15)
+                                    ("system_limit", 15, false)
                                 }
-                                dreamvm_bif_traits::ExceptionSpec::RustPanic => ("rust_panic", 0),
-                                dreamvm_bif_traits::ExceptionSpec::CaseClause => ("case_clause", 7),
-                                dreamvm_bif_traits::ExceptionSpec::PgNotLocal => ("nolocal", 3),
+                                dreamvm_bif_traits::ExceptionSpec::RustPanic => {
+                                    ("rust_panic", 0, false)
+                                }
+                                dreamvm_bif_traits::ExceptionSpec::CaseClause => {
+                                    ("case_clause", 7, false)
+                                }
+                                dreamvm_bif_traits::ExceptionSpec::PgNotLocal => {
+                                    ("nolocal", 3, false)
+                                }
                             };
                             let mut selected = Vec::new();
                             selected
@@ -23053,7 +23373,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         args = builder.cons(argument, args)?;
                                     }
                                     let tag = builder.atom(erly_symbols::Atom::known(reason.0))?;
-                                    let reason = match case_role {
+                                    let built_reason = match case_role {
                                         Some(role) => {
                                             let value =
                                                 selected_existing_build_root(builder, roots, role)?;
@@ -23063,12 +23383,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     };
                                     let module = builder.atom(module.clone())?;
                                     let function = builder.atom(function.clone())?;
-                                    let key = builder.atom(erly_symbols::Atom::known("module"))?;
                                     let error_module = builder
                                         .atom(erly_symbols::Atom::known("erl_erts_errors"))?;
-                                    let error_info = builder.singleton_map(key, error_module)?;
-                                    let roles = builder
-                                        .tuple(&[reason, module, function, args, error_info])?;
+                                    let error_info = if reason.2 {
+                                        let cause =
+                                            builder.atom(erly_symbols::Atom::known("badopt"))?;
+                                        builder.ordered_atom_map(&[
+                                            (erly_symbols::Atom::known("cause"), cause),
+                                            (erly_symbols::Atom::known("module"), error_module),
+                                        ])?
+                                    } else {
+                                        let key =
+                                            builder.atom(erly_symbols::Atom::known("module"))?;
+                                        builder.singleton_map(key, error_module)?
+                                    };
+                                    let roles = builder.tuple(&[
+                                        built_reason,
+                                        module,
+                                        function,
+                                        args,
+                                        error_info,
+                                    ])?;
                                     builder.select_result(roles)
                                 },
                             )
@@ -28532,6 +28867,23 @@ impl Drop for ProcessKernel {
 }
 
 impl ProcessKernel {
+    /// Force the next callback-complete counters build to retain its exact
+    /// portable terminal for one inventory retry.
+    #[cfg(all(
+        feature = "beam",
+        feature = "term-heap-kernel-migration",
+        feature = "test-observability"
+    ))]
+    #[doc(hidden)]
+    pub fn test_force_selected_once_terminal_settlement_retry_after(skips: u8) {
+        assert!(
+            TEST_SELECTED_ONCE_TERMINAL_SETTLEMENT_RETRY
+                .replace(Some(skips))
+                .is_none(),
+            "the once-terminal settlement retry seam is armed once"
+        );
+    }
+
     /// Force the next selected resident Action installation on this thread to
     /// retain its exact staged front for one scheduler retry.
     #[cfg(all(
@@ -45221,6 +45573,25 @@ impl ProcessKernel {
     pub(crate) fn test_has_parked_direct_process_bif_trap(&self, pid: &DreamPid) -> bool {
         self.with_beam_task(pid, |task| task.interp.has_parked_direct_process_bif_trap())
             .unwrap_or(false)
+    }
+
+    /// Observe a callback-complete counters terminal without exporting it.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    pub(crate) fn test_selected_once_terminal_observation(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Option<(usize, i32, bool)> {
+        self.with_beam_task_mut(pid, |task| {
+            let roots = task
+                .interp
+                .test_resident_stateless_bif_once_terminal_root_count()?;
+            Some((
+                roots,
+                task.interp.fcalls,
+                task.pending_resident_materialization.is_some(),
+            ))
+        })
+        .flatten()
     }
 
     /// Exercise only the recovering pending-seat transaction for selected

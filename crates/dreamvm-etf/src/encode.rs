@@ -390,7 +390,7 @@ impl Encoder<'_> {
             // the old `dream_to_etf_inner` path produced.
             ReprView::Resource(_) => {
                 return Err(EtfError::UnsupportedTermShape {
-                    reason: "Resource terms are not ETF-serialisable (OTP: not distributable)",
+                    reason: "DREAM Resource terms are not ETF-serialisable",
                 });
             }
             ReprView::NonValue => {
@@ -1015,7 +1015,7 @@ mod tests {
         ));
         assert_eq!(
             unsupported_reason(&resource),
-            "Resource terms are not ETF-serialisable (OTP: not distributable)"
+            "DREAM Resource terms are not ETF-serialisable"
         );
         assert_eq!(
             unsupported_reason(&Term::NON_VALUE),

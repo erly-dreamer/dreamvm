@@ -22,9 +22,10 @@
 #   mutates it, and projects a deterministic scalar (a cell value via get/2,
 #   or a field of info/1), so the entry is fully isolated.
 # - Cells start at 0 and are 1-based.
-# - add/3, sub/3, put/3 are two's-complement 64-bit: counters wrap silently
-#   at the signed boundary (counters.erl moduledoc: "wraps around" at over-
-#   /under-flow). MAX+1 -> MIN, MIN-1 -> MAX. Verified live.
+# - add/3 and sub/3 use two's-complement 64-bit arithmetic and wrap silently
+#   at the signed boundary (counters.erl moduledoc: "wraps around" at overflow
+#   or underflow). MAX+1 -> MIN, MIN-1 -> MAX. put/3 accepts only a signed
+#   64-bit integer and stores it exactly. Verified live.
 # - info/1 shape is backend-specific: atomics exposes `max`/`min`/`memory`/
 #   `size` (maps:size = 4); write_concurrency exposes only `memory`/`size`
 #   (maps:size = 2). Verified via `lists:sort(maps:keys(...))`.

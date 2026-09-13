@@ -968,6 +968,17 @@ A guard failure branches before that allocation. Trap and yielding starts use
 their existing scheduler paths. Any failed settlement aborts the exact request
 before the shared resident transaction-failure terminal is installed.
 
+The six selected `counters` rows add one purpose-bounded once-terminal inside
+that existing resident holder. `new/2`, `get/2`, and `info/1` retain a rootless
+portable result plan; a decided error retains only its exception spec. On
+inventory refusal the scheduler restores the exact terminal and same-IP
+request, then resumes settlement without charging or invoking native code
+again. Mutators instead receive an exact prebuilt `ok` word and publish it
+without fallible construction after the callback's allocation-free atomic
+operation. The callback cannot perform that operation until it has installed
+the matching terminal proof. Abort, fatal exit, and resident teardown retire
+an unpublished Resource plan exactly once.
+
 Process-dictionary calls reuse that withdrawn stateless holder while retaining
 process-owned semantics. The scheduler admits the complete running root
 inventory, builds the old-value or enumeration result from exact dictionary

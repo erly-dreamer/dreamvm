@@ -155,6 +155,17 @@ retains the scheduler's existing transaction-failure contract. The committed
 real-BEAM oracle covers empty, ordered mixed and nested values, and both invalid
 input families against OTP 29.0.5.
 
+The complete selected local `counters` BIF surface uses that lexical boundary
+for `new/2`, `get/2`, `add/3`, `sub/3`, `put/3`, and `info/1`. Resource
+arguments are borrowed without cloning their descriptor owner. Mutators
+validate every argument and install the prebuilt `ok` terminal before one
+infallible atomic update. Term-building and exception rows retain one
+callback-complete, zero-execution-root plan or exception decision across
+inventory retry, so cost, resource construction, snapshots, and validation
+run once. The real-BEAM differential covers every MFA, exact OTP error frames,
+cross-owner sharing, moving collection, retry, and unpublished-resource
+teardown.
+
 Selected `erts_internal:garbage_collect/1` accepts only the OTP `major` and
 `minor` atoms and installs the canonical `true` result. A successful return
 selects one rootless self-GC effect carrying only that mode. Invalid user input

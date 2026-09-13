@@ -81,8 +81,10 @@ storage, or reconstructs the legacy owning `Term`. Conversion retires the
 owner on success and failure. It covers the complete public BEAM value graph,
 including canonical flat and HAMT maps, local and external identities, funs,
 native records, binaries, and partial bitstrings. Resource values are rejected
-as non-distributable, while MagicRef saves its weak recovery association before
-the generic ETF tree exposes the reference.
+because DREAM's Resource representations have no canonical ETF identity.
+Unlike OTP's counters reference, they therefore do not round-trip through ETF;
+the parity register owns that open gap. MagicRef saves its weak recovery
+association before the generic ETF tree exposes the reference.
 
 Inbound selected distribution compiles each structurally validated generic
 ETF tree into a Send-safe semantic recipe before it crosses into the

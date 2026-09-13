@@ -1145,6 +1145,14 @@ static PROCESS_INFO_BLOCKED_STATES_BEAM: &[u8] =
 static PROCESS_INFO_SELECTED_TRANSPORT_BEAM: &[u8] =
     include_bytes!("../fixtures/process_info_selected_transport.beam");
 
+/// Complete selected lexical counters Resource fixture. It covers every public
+/// counters MFA, exact error metadata, a forced once-terminal retry, and a
+/// Resource descriptor crossing scheduler homes. `add/3` and `sub/3` wrap at
+/// 64 bits, while `put/3` accepts only signed 64-bit values. See
+/// `sources/selected_counters_resource.erl`.
+static SELECTED_COUNTERS_RESOURCE_BEAM: &[u8] =
+    include_bytes!("../fixtures/selected_counters_resource.beam");
+
 /// `soft_purge` / `check_process_code` live-frame correctness oracle
 /// (ADR 0016): a worker parked with a live frame in the old
 /// instance of a module across a hot reload must keep `code:soft_purge/1` from
@@ -2325,6 +2333,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "process_info_self_list_dict" => PROCESS_INFO_SELF_LIST_DICT_BEAM,
         "process_info_blocked_states" => PROCESS_INFO_BLOCKED_STATES_BEAM,
         "process_info_selected_transport" => PROCESS_INFO_SELECTED_TRANSPORT_BEAM,
+        "selected_counters_resource" => SELECTED_COUNTERS_RESOURCE_BEAM,
         "purge_live_frame" => PURGE_LIVE_FRAME_BEAM,
         "raise_reraise_test" => RAISE_RERAISE_TEST_BEAM,
         "try_after_reraise_class" => TRY_AFTER_RERAISE_CLASS_BEAM,
@@ -3017,6 +3026,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "select_arity_test",
         "selected_call_trace",
         "selected_call_trace_peer",
+        "selected_counters_resource",
         "selected_exception_trace",
         "selected_name_export_observation",
         "selected_persistent_term_hybrid_detach",

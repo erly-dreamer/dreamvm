@@ -95,6 +95,13 @@ root count and mutable visitor join the scheduler inventory, and its
 postcollection refresh rebinds lower publication receipts before the next
 step. Only the final step publishes the complete ordered `OwnedTermCohort`.
 
+A callback-complete selected counters result uses the rootless recovering
+builder. Complete-inventory refusal returns the unchanged portable plan for
+same-IP settlement retry. Exact-domain, plan, root-scratch, and later build
+failures remain terminal. The builder admits no transaction-local pin, so the
+retained plan adds no mutable process roots and can survive collection without
+reinvoking native code.
+
 Writable binary settlement is another purpose-bounded use of that sole scope.
 The GC facade admits the complete running inventory before preparing an active
 append or fresh writer. Preparation returns the exact source and reserved tail

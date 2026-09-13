@@ -703,6 +703,18 @@ fatal exit retires the future before teardown drops the holder, and other
 teardown retires both authorities exactly once. The initial call charges and
 dispatches once; resumption never invokes its BIF row.
 
+The selected local counters Resource vertical uses the resident stateless
+holder, not the direct ProcessBIF trap holder. Each of its six rows charges and
+invokes once. A term-building result or decided exception becomes one portable,
+zero-execution-root once-terminal before destination settlement. Inventory
+retry restores that exact terminal and skips callback, cost, literal install,
+snapshot, and resource construction. A mutator instead installs the exact
+prebuilt `ok` terminal proof before its infallible private atomic operation;
+the scheduler then publishes that word without fallible construction. Fatal
+exit or teardown retires an unpublished Resource-bearing plan once;
+cross-owner copy and collection keep the selected `0x87` descriptor's exact
+resource identity.
+
 The cases are semantic, not a frozen Rust enum layout. Opaque or thread-affine
 Rust-host and fiber payloads may stay in specialized attachment stores keyed by
 exact VM, PID, directory, and attachment generation. Such an attachment can pin

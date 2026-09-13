@@ -970,7 +970,8 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         production_rust_source_token_census(workspace, concat!("install_prepared_term_", "build("),),
         BTreeMap::from([
             ("crates/dreamvm-bif-asn1/src/lib.rs".to_owned(), 1),
-            ("crates/dreamvm-bif-traits/src/selected.rs".to_owned(), 5),
+            ("crates/dreamvm-bif-erlang/src/counters.rs".to_owned(), 1),
+            ("crates/dreamvm-bif-traits/src/selected.rs".to_owned(), 6),
             ("crates/dreamvm-fiber/src/registry.rs".to_owned(), 1),
             ("crates/dreamvm-gc/src/heap.rs".to_owned(), 2),
             (
@@ -1238,9 +1239,10 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
             concat!("prepare_same_vm_process_term_", "build"),
             BTreeMap::from([
                 ("crates/dreamvm-bif-asn1/src/lib.rs".to_owned(), 1),
-                ("crates/dreamvm-bif-traits/src/selected.rs".to_owned(), 5),
+                ("crates/dreamvm-bif-erlang/src/counters.rs".to_owned(), 1),
+                ("crates/dreamvm-bif-traits/src/selected.rs".to_owned(), 6),
                 ("crates/dreamvm-fiber/src/registry.rs".to_owned(), 1),
-                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 2),
+                ("crates/dreamvm-gc/src/heap.rs".to_owned(), 3),
                 ("crates/dreamvm-sched/src/root_inventory.rs".to_owned(), 5),
                 (
                     "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
@@ -1899,7 +1901,8 @@ fn trap_resume_capabilities_are_pinned_before_scheduler_publication() {
                 "crates/dreamvm-bif-inet/src/selected_controlling_process.rs".to_owned(),
                 1,
             ),
-            ("crates/dreamvm-bif-traits/src/selected.rs".to_owned(), 5),
+            ("crates/dreamvm-bif-erlang/src/counters.rs".to_owned(), 1),
+            ("crates/dreamvm-bif-traits/src/selected.rs".to_owned(), 6),
             ("crates/dreamvm-fiber/src/registry.rs".to_owned(), 1),
             ("crates/dreamvm-gc/src/heap.rs".to_owned(), 2),
             (

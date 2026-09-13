@@ -1,6 +1,6 @@
 //! Selected lexical stateless-BIF call boundary.
 
-use core::{cmp::Ordering, marker::PhantomData};
+use core::{any::Any, cmp::Ordering, marker::PhantomData};
 
 use dreamvm_error::{
     BifCostMetadata, BifCostPole, BifVisibility, DeclaredBifCostProvenance, EmbeddedBifCostOverlay,
@@ -8,11 +8,11 @@ use dreamvm_error::{
     YieldingBifStart,
 };
 use dreamvm_term::{
-    BuiltTerm, OwnedBinaryBytes, Pid, Port, PreparedTermBuildPlan, Ref, RegionSetListItem,
-    RegionSetListVisit, RegionSetNumber, RegionSetPinnedTerm, RegionSetTermBuildRejection,
-    RegionSetTermProjectionRejection, RegionSetTermRef, RegionSetTermRefRejection,
-    RegionSetTermWalkControl, RegionSetTermWalkEdge, RegionSetTermWalkEvent,
-    RegionSetTermWalkVisit, TermBuildRootCohort, TermBuilder,
+    BuiltTerm, OwnedBinaryBytes, Pid, Port, PreparedTermBuildPlan, Ref,
+    RegionSetIntegerSignMagnitude, RegionSetListItem, RegionSetListVisit, RegionSetNumber,
+    RegionSetPinnedTerm, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
+    RegionSetTermRef, RegionSetTermRefRejection, RegionSetTermWalkControl, RegionSetTermWalkEdge,
+    RegionSetTermWalkEvent, RegionSetTermWalkVisit, ResourceRef, TermBuildRootCohort, TermBuilder,
 };
 use erly_symbols::Atom;
 use num_bigint::BigInt as NumBigInt;
@@ -141,6 +141,50 @@ pub struct TermRef<'view> {
     brand: &'view NativeCallBrand,
     joined: &'view RegionSetTermRef<'view>,
     _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+
+/// One callback-scoped view of an opaque resident resource payload.
+///
+/// This view exposes neither the cloneable resource owner nor close authority.
+/// Typed payload access remains inside a higher-ranked callback.
+#[derive(Clone, Copy)]
+pub struct LexicalResourceRef<'view> {
+    type_name: &'static str,
+    erased: &'view dyn Any,
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+
+/// Allocation-free sign and magnitude classification of one BEAM integer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TermIntegerSignMagnitude {
+    /// Zero or a positive integer representable by one machine word.
+    Nonnegative(u64),
+    /// A negative integer whose absolute magnitude fits one machine word.
+    Negative(u64),
+    /// A positive integer wider than one machine word.
+    PositiveOverflow,
+    /// A negative integer wider than one machine word.
+    NegativeOverflow,
+    /// A floating-point number.
+    Float,
+    /// Any nonnumeric term family.
+    NotInteger,
+}
+
+impl LexicalResourceRef<'_> {
+    /// Rust type name retained by the opaque resource descriptor.
+    #[must_use]
+    pub fn type_name(self) -> &'static str {
+        self.type_name
+    }
+
+    /// Lend the payload when its concrete Rust type matches `T`.
+    pub fn with_downcast<T: Any, R>(
+        self,
+        read: impl for<'resource> FnOnce(&'resource T) -> R,
+    ) -> Option<R> {
+        self.erased.downcast_ref::<T>().map(read)
+    }
 }
 
 /// One lexical item lent by a bounded selected list walk.
@@ -281,6 +325,34 @@ impl TermRef<'_> {
         })
     }
 
+    /// Classify one integer without allocating an owned bignum.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed resident storage.
+    pub fn integer_sign_magnitude(
+        self,
+    ) -> Result<TermIntegerSignMagnitude, RegionSetTermProjectionRejection> {
+        self.joined
+            .integer_sign_magnitude()
+            .map(|value| match value {
+                RegionSetIntegerSignMagnitude::Nonnegative(value) => {
+                    TermIntegerSignMagnitude::Nonnegative(value)
+                }
+                RegionSetIntegerSignMagnitude::Negative(value) => {
+                    TermIntegerSignMagnitude::Negative(value)
+                }
+                RegionSetIntegerSignMagnitude::PositiveOverflow => {
+                    TermIntegerSignMagnitude::PositiveOverflow
+                }
+                RegionSetIntegerSignMagnitude::NegativeOverflow => {
+                    TermIntegerSignMagnitude::NegativeOverflow
+                }
+                RegionSetIntegerSignMagnitude::Float => TermIntegerSignMagnitude::Float,
+                RegionSetIntegerSignMagnitude::NotInteger => TermIntegerSignMagnitude::NotInteger,
+            })
+    }
+
     /// Lend one canonical PID identity for this callback invocation.
     ///
     /// Ports, references (including aliases), and non-PID values return
@@ -304,6 +376,24 @@ impl TermRef<'_> {
     /// Returns a projection rejection for malformed resident storage.
     pub fn as_port(self) -> Result<Option<Port>, RegionSetTermProjectionRejection> {
         self.joined.as_port()
+    }
+
+    /// Lend one opaque resource payload from this exact resident owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed resident storage.
+    pub fn with_resource<R>(
+        self,
+        read: impl for<'resource> FnOnce(LexicalResourceRef<'resource>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        self.joined.with_resource_view(|type_name, erased| {
+            read(LexicalResourceRef {
+                type_name,
+                erased,
+                _thread_bound: PhantomData,
+            })
+        })
     }
 
     /// Lend one ordinary reference identity for this callback invocation.
@@ -772,6 +862,8 @@ pub enum NativeCallBackendRejection {
 pub enum ExceptionSpec {
     /// `badarg` with the current call arguments.
     Badarg,
+    /// `badarg` with the `counters:new/2` bad-option error-info cause.
+    BadOption,
     /// `badarith` with the current call arguments.
     Badarith,
     /// Function-clause failure with the current call arguments.
@@ -859,6 +951,22 @@ impl<'build> NativeBuild<'_, 'build> {
         self.inner.small(value).map(|inner| NativeBuilt { inner })
     }
 
+    /// Stage one exact signed machine integer.
+    ///
+    /// Values outside the immediate range become canonical resident bignums.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when exact recipe storage cannot be allocated.
+    pub fn signed_integer(
+        &mut self,
+        value: i64,
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        self.inner
+            .signed_integer(value)
+            .map(|inner| NativeBuilt { inner })
+    }
+
     /// Stage one canonical arbitrary-precision integer.
     ///
     /// # Errors
@@ -907,6 +1015,20 @@ impl<'build> NativeBuild<'_, 'build> {
         value: Port,
     ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
         self.inner.port(value).map(|inner| NativeBuilt { inner })
+    }
+
+    /// Stage one opaque DREAM-native resource identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when recipe storage cannot be allocated.
+    pub fn resource(
+        &mut self,
+        value: ResourceRef,
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        self.inner
+            .resource(value)
+            .map(|inner| NativeBuilt { inner })
     }
 
     /// Stage canonical nil.
@@ -966,6 +1088,29 @@ impl<'build> NativeBuild<'_, 'build> {
         self.inner.tuple(&inner).map(|inner| NativeBuilt { inner })
     }
 
+    /// Stage one canonical flat map with strictly ordered atom keys.
+    ///
+    /// This is the narrow map constructor needed by native resource metadata
+    /// results. Keys must be unique and already follow BEAM total-term order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection for duplicate or descending keys, foreign
+    /// values, invalid geometry, or allocation failure.
+    pub fn ordered_atom_map(
+        &mut self,
+        pairs: &[(Atom, NativeBuilt<'build>)],
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        let mut inner = Vec::new();
+        inner
+            .try_reserve_exact(pairs.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        inner.extend(pairs.iter().map(|(key, value)| (key.clone(), value.inner)));
+        self.inner
+            .ordered_atom_map(&inner)
+            .map(|inner| NativeBuilt { inner })
+    }
+
     /// Select the sole result of this return transaction.
     ///
     /// # Errors
@@ -1003,6 +1148,12 @@ pub trait NativeCallBackend {
     /// Backends without an immediate path return `false` without mutation;
     /// [`NativeCall::return_atom`] then uses the ordinary semantic build plan.
     fn install_return_atom(&mut self, _value: Atom) -> bool {
+        false
+    }
+    /// Stage one fixed atom whose destination was prepared before body entry.
+    ///
+    /// A backend without that exact preflight returns `false` without mutation.
+    fn install_prepared_return_atom(&mut self, _value: Atom) -> bool {
         false
     }
     /// Stage one destination-scoped semantic build plan.
@@ -1174,6 +1325,35 @@ impl<'call> NativeCall<'call> {
             let value = builder.atom(value)?;
             builder.select(value)
         })
+    }
+
+    /// Install a fixed atom only through a preprepared, allocation-free path.
+    ///
+    /// This terminal is for a native body whose private infallible effect must
+    /// occur after terminal preparation and must never be replayed. It has no
+    /// semantic-build fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns a rejection when the cohort is foreign, a terminal is already
+    /// installed, or the backend did not prepare this exact atom before body
+    /// entry.
+    pub fn return_prepared_atom(
+        &mut self,
+        args: BifArgs<'call>,
+        value: Atom,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.begin_terminal()?;
+        if !core::ptr::eq(self.brand, args.scope.brand) {
+            return Err(NativeCallInstallRejection::ForeignCall);
+        }
+        if !self.backend.install_prepared_return_atom(value) {
+            return Err(NativeCallInstallRejection::BackendInvariant);
+        }
+        self.terminal_installed = true;
+        Ok(NativeOutcome::Return(InstalledReturn {
+            _brand: PhantomData,
+        }))
     }
 
     /// Build and install one canonical process identity as the result.
@@ -1657,8 +1837,24 @@ inventory::collect!(BifRegistration);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::any::Any;
     use core::cell::Cell;
     use dreamvm_term as term_crate;
+    use std::sync::Arc;
+
+    struct TestResource;
+
+    impl dreamvm_term::ErasedResource for TestResource {
+        fn is_closed(&self) -> bool {
+            false
+        }
+
+        fn force_close(&self) {}
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
 
     struct EmptyArgs;
 
@@ -1980,6 +2176,40 @@ mod tests {
         (ResidentArgs { owner, lease, word }, reference)
     }
 
+    fn resident_resource() -> (ResidentArgs, dreamvm_term::ResourceRef) {
+        let runtime =
+            dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let resource = dreamvm_term::ResourceRef::from_erased(
+            Arc::new(TestResource),
+            core::any::type_name::<TestResource>(),
+        );
+        let mut owner = dreamvm_term::RegionSetOwner::new_empty(&lease).unwrap();
+        let expected = resource.clone();
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+            assert!(roots.is_empty());
+            let value = builder.resource(expected)?;
+            builder.select_result(value)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> { unreachable!() },
+            term_crate::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                .unwrap(),
+        )
+        .unwrap();
+        let word = owner
+            .install_prepared_term_build(
+                &lease,
+                Box::new([]),
+                dreamvm_term::RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap()
+            .exported_root;
+        (ResidentArgs { owner, lease, word }, resource)
+    }
+
     fn resident_list(elements: usize, improper_tail: Option<i64>) -> ResidentArgs {
         let runtime =
             dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
@@ -2118,6 +2348,45 @@ mod tests {
             .unwrap();
         assert_eq!(projected, expected);
         assert_eq!(callbacks.get(), 1);
+    }
+
+    #[test]
+    fn resource_projection_borrows_payload_and_destination_build_owns_exact_arc() {
+        let (resident, expected) = resident_resource();
+        let strong_before = expected.strong_count();
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &resident));
+        let projected_type = args
+            .with_term_ref(0, |resource| {
+                resource.with_resource(|resource| {
+                    assert_eq!(resource.type_name(), core::any::type_name::<TestResource>());
+                    resource.with_downcast::<TestResource, _>(|_| resource.type_name())
+                })
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(projected_type, core::any::type_name::<TestResource>());
+        assert_eq!(expected.strong_count(), strong_before);
+
+        let empty = EmptyArgs;
+        let empty_args = BifArgs::from_scope(TermScope::from_backend(&brand, &empty));
+        let mut recording = RecordingCall::default();
+        let mut call = NativeCall::from_backend(&brand, &mut recording);
+        let outcome = call
+            .return_built(empty_args, &[], |builder| {
+                let value = builder.resource(expected.clone())?;
+                let size = builder.small(2)?;
+                let map = builder.ordered_atom_map(&[
+                    (Atom::known("memory"), value),
+                    (Atom::known("size"), size),
+                ])?;
+                builder.select(map)
+            })
+            .unwrap();
+        assert!(matches!(outcome, NativeOutcome::Return(_)));
+        assert!(recording.built);
     }
 
     #[test]

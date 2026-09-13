@@ -1152,6 +1152,17 @@ pins under the holder's existing complete-root inventory. Publication remains
 one destination transaction; no pin or execution word crosses back into the
 BIF crate.
 
+The exact six `counters` rows are once-only stateless calls. After their sole
+cost and body invocation, the resident stateless holder may retain either a
+portable rootless build plan or a value-free exception decision. That terminal
+contributes zero execution roots and survives destination inventory retry; it
+never retains a transaction-local pin. The holder also records whether literal
+installation already completed, so replay resumes settlement without
+reinstalling literals or invoking the callback. The fixed `ok` result for
+`add/3`, `sub/3`, and `put/3` is prepared before invocation. The callback
+installs that terminal proof before the validated atomic mutation, after which
+the scheduler copies the prevalidated word without fallible construction.
+
 Other selected process BIFs do not enter that stateless holder or replay path.
 `Bif0`, direct and tail external calls, and a process sentinel reached through
 `nif_start` invoke the selected process table at the lexical instruction over

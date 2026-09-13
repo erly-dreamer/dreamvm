@@ -243,6 +243,54 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration,test-observability \
     --test selected_process_info_transport_oracle
 require_and_run_exact_test \
+    selected_counters_fixed_ok \
+    fixed_ok_classifier_and_private_mutation_commit_are_exact \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_counters_resource_oracle
+require_and_run_exact_test \
+    selected_counters_new_retry \
+    rootless_new_retries_without_body_cost_or_resource_replay \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_counters_resource_oracle
+require_and_run_exact_test \
+    selected_counters_badoption_retry \
+    badoption_exception_retries_without_body_or_cost_replay \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_counters_resource_oracle
+require_and_run_exact_test \
+    selected_counters_snapshot_retry \
+    get_and_info_snapshots_retry_without_body_or_cost_replay \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_counters_resource_oracle
+require_and_run_exact_test \
+    selected_counters_local_otp \
+    all_six_counters_mfas_match_pinned_otp_locally \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_counters_resource_oracle
+require_and_run_exact_test \
+    selected_counters_error_otp \
+    every_counters_error_frame_matches_pinned_otp \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_counters_resource_oracle
+require_and_run_exact_test \
+    selected_counters_cross_owner_gc \
+    resource_crosses_owner_and_survives_major_gc_before_exact_mutation \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_counters_resource_oracle
+require_and_run_exact_test \
+    selected_counters_terminal_teardown \
+    scheduler_teardown_retires_parked_rootless_resource_once \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_counters_resource_oracle
+require_and_run_exact_test \
     selected_owner_local_self_send \
     owner_local_self_send_round_trips_without_installing_ingress \
     cargo test -p dreamvm-sched --no-default-features \

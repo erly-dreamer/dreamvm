@@ -547,6 +547,29 @@ first, and then rebuild DREAM against the result.
   that need a custom error handler currently set `ProcessFlags::error_handler`
   through the membership-preserving test projection rather than pretending
   that the BIF executed.
+- **Contain postpublication retirement incidents from ordinary selected
+  stateless builders.** The counters once-terminal path now carries a contained
+  old-owner retirement incident through durable result publication and records
+  it afterward, without retrying the callback. The older generic selected
+  stateless builder still discards that incident, and its shared direct process
+  and port consumers inherit the omission. Make those paths publish first,
+  contain and report the incident afterward, and never convert it into callback
+  replay. Add a hostile old-Resource regression that proves publication and
+  exactly-once retirement.
+- **Give counters references their OTP ETF identity.** OTP encodes a
+  counters reference as `NEWER_REFERENCE_EXT`, and decoding it in the same VM
+  recovers equal identity and the same mutable counter state while the saved
+  magic-resource association and original allocation remain live. After they
+  die, decoding yields an ordinary reference that counters operations reject.
+  DREAM's selected B5 Resource descriptor and default `Repr::Resource` are
+  intentionally not ETF-serializable. Close the gap with a VM-minted MagicRef
+  shell whose save and recovery payload retains the live counters resource;
+  never encode a `ResourceRef` pointer. Differentially pin reference equality
+  and the value after a live `term_to_binary/1` and `binary_to_term/1` round
+  trip, then pin the ordinary-reference and `badarg` fallback after the
+  original allocation dies. This remains
+  required for C1 Resource and ETF completion even though the selected local
+  and cross-owner counters BIF vertical is complete.
 - **Large-map enumeration order depends on insertion history.** DREAM now
   enumerates a large map in its `imbl` trie order, which is hash-distributed
   and stable for one map value, but `imbl` places an entry inside a node at the

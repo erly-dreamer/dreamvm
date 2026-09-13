@@ -795,7 +795,7 @@ impl SelectedOwnedEtfEncodeSession {
                 let error = match failure.rejection {
                     OwnedTermVisitCursorRejection::Visitor(error) => error,
                     OwnedTermVisitCursorRejection::Resource => EtfError::UnsupportedTermShape {
-                        reason: "Resource terms are not ETF-serialisable (OTP: not distributable)",
+                        reason: "DREAM Resource terms are not ETF-serialisable",
                     },
                     OwnedTermVisitCursorRejection::PrivateTerm => EtfError::UnsupportedTermShape {
                         reason: "private VM term cannot be encoded in ETF",
