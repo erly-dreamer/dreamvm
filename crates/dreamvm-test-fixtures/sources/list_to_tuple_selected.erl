@@ -2,7 +2,10 @@
 %%
 %% OTP source: erts/emulator/beam/bif.c list_to_tuple_1 (OTP 29.0.5).
 -module(list_to_tuple_selected).
--export([empty/0, mixed/0, improper/0, non_list/0]).
+-export([empty/0, mixed/0, improper/0, non_list/0, convert/1]).
+
+convert(Value) ->
+    {value, erlang:list_to_tuple(Value)}.
 
 empty() ->
     erlang:list_to_tuple([]).

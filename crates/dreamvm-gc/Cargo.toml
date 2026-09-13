@@ -24,8 +24,9 @@ term-heap-kernel-migration = [
 # envelope over the selected execution word. This is a safe shadow packet and
 # does not alter ProcessHeap or either production collector.
 term-major-density-packet = ["term-heap-kernel-migration"]
-# Caller-thread counters for focused collection and term-storage measurements.
-# Normal builds contain neither the counter storage nor recording calls.
+# Caller-thread counters for focused collection and term-storage measurements,
+# plus one postcommit term-build retirement-incident seam. Normal builds contain
+# neither the observation storage nor its recording and injection calls.
 test-observability = ["dreamvm-term/test-observability"]
 
 [dependencies]

@@ -968,6 +968,17 @@ A guard failure branches before that allocation. Trap and yielding starts use
 their existing scheduler paths. Any failed settlement aborts the exact request
 before the shared resident transaction-failure terminal is installed.
 
+Ordinary stateless result and exception builds retain a contained old-owner
+retirement incident across their lexical terminal settlement. A terminal that
+publishes successfully is durable before the scheduler reports the incident;
+a post-build settlement failure preserves that exact failure and reports the
+already-committed retirement without retrying or invoking the BIF again. The
+same carrier covers synchronous direct ProcessBIF term builds. That path first
+publishes its destination or exception, then commits an already-prepared
+effect or self-GC request, and only then reports the incident. Direct-port term
+builds still need a separate transaction closure because some of their owner
+replacements precede request arming or host preparation.
+
 The six selected `counters` rows add one purpose-bounded once-terminal inside
 that existing resident holder. `new/2`, `get/2`, and `info/1` retain a rootless
 portable result plan; a decided error retains only its exception spec. On

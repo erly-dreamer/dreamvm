@@ -547,15 +547,19 @@ first, and then rebuild DREAM against the result.
   that need a custom error handler currently set `ProcessFlags::error_handler`
   through the membership-preserving test projection rather than pretending
   that the BIF executed.
-- **Contain postpublication retirement incidents from ordinary selected
-  stateless builders.** The counters once-terminal path now carries a contained
-  old-owner retirement incident through durable result publication and records
-  it afterward, without retrying the callback. The older generic selected
-  stateless builder still discards that incident, and its shared direct process
-  and port consumers inherit the omission. Make those paths publish first,
-  contain and report the incident afterward, and never convert it into callback
-  replay. Add a hostile old-Resource regression that proves publication and
-  exactly-once retirement.
+- **Carry ProcessRegion retirement incidents through direct-port
+  settlement.** A selected direct-port term build can replace the process owner
+  before the request arm, host preparation, visible effect, or lexical terminal
+  commits. Carry the incident through `OpenOwned`, control, owned-data,
+  monitor, and generic Port, Ref, Ports, Info, and Data sinks, including
+  `open_port` host-preparation and armed-request refusal exits. A successful
+  path publishes its terminal and every prepared port or monitor effect before
+  reporting the incident. A failed path preserves its exact defined outcome
+  and still reports the committed retirement. Neither path retries or
+  reinvokes the callback. Exercise the success and post-build failure orders
+  with real port operations and one injected committed retirement outcome;
+  retain the lower hostile-Resource retirement tests as the destructor-panic
+  containment evidence.
 - **Give counters references their OTP ETF identity.** OTP encodes a
   counters reference as `NEWER_REFERENCE_EXT`, and decoding it in the same VM
   recovers equal identity and the same mutable counter state while the saved

@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 thread_local! {
     static TEST_SELECTED_RESIDENT_ACTION_INSTALL_RETRY: Cell<u8> = const { Cell::new(0) };
     static TEST_SELECTED_ONCE_TERMINAL_SETTLEMENT_RETRY: Cell<Option<u8>> = const { Cell::new(None) };
+    static TEST_SELECTED_RESIDENT_BUILD_RETIREMENT_REPORTS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(all(
@@ -338,6 +339,29 @@ enum RunningResidentOnceBuild {
     },
     Retry(dreamvm_term::PreparedTermBuildPlan),
     Fatal(dreamvm_interp::ResidentStatelessBifFailure),
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct RunningResidentStatelessBuild {
+    built: dreamvm_gc::ProcessBuiltTerm,
+    retirement_incident: bool,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn report_running_resident_stateless_build_retirement(
+    retirement_incident: bool,
+    consumer: &'static str,
+) {
+    if retirement_incident {
+        #[cfg(feature = "test-observability")]
+        TEST_SELECTED_RESIDENT_BUILD_RETIREMENT_REPORTS
+            .with(|reports| reports.set(reports.get().saturating_add(1)));
+        tracing::error!(
+            target: "dreamvm_sched::resident_build",
+            consumer = consumer,
+            "selected resident build contained an owner retirement panic"
+        );
+    }
 }
 
 /// Result of one stopped selected child activation attempt.
@@ -22002,7 +22026,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         plan: PreparedTermBuildPlan,
         pins: Vec<RegionSetPinnedTerm>,
-    ) -> Result<dreamvm_gc::ProcessBuiltTerm, dreamvm_interp::ResidentStatelessBifFailure> {
+    ) -> Result<RunningResidentStatelessBuild, dreamvm_interp::ResidentStatelessBifFailure> {
         use dreamvm_gc::{
             ProcessRegionModuleLiteralTermBuildPreparationFailure as LiteralPreparationFailure,
             ProcessRegionTermBuildPreparationFailure as PreparationFailure,
@@ -22048,9 +22072,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 let commit = prepared
                     .build()
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                let (built, _objects, _words, _retirement_incident) = commit.into_parts();
+                let (built, _objects, _words, retirement_incident) = commit.into_parts();
                 drop(retained_zero_roots);
-                Ok::<_, ResidentStatelessBifFailure>(built)
+                Ok::<_, ResidentStatelessBifFailure>(RunningResidentStatelessBuild {
+                    built,
+                    retirement_incident,
+                })
             },
         )
         .map_err(|_| ResidentStatelessBifFailure::RootInventory)?
@@ -22891,14 +22918,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             builder.select_result(value)
                         })
                         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                        let built = self.build_running_resident_stateless_term(
+                        let RunningResidentStatelessBuild {
+                            built,
+                            retirement_incident,
+                        } = self.build_running_resident_stateless_term(
                             task,
                             heap_scope,
                             plan,
                             vec![pin],
                         )?;
-                        task.interp
-                            .finish_resident_stateless_bif_return_build(target, built)
+                        let terminal = task
+                            .interp
+                            .finish_resident_stateless_bif_return_build(target, built);
+                        report_running_resident_stateless_build_retirement(
+                            retirement_incident,
+                            "ordinary-return-term",
+                        );
+                        terminal
                     }
                     ResidentStatelessBifStagedTerminal::ReturnBuild {
                         arguments,
@@ -22919,16 +22955,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     built,
                                     retirement_incident,
                                 } => {
-                                    task.interp.finish_resident_stateless_bif_return_build(
-                                        target, built,
-                                    )?;
-                                    if retirement_incident {
-                                        tracing::error!(
-                                            target: "dreamvm_sched::stateless_bif",
-                                            "once-only stateless BIF result committed after contained owner retirement panic"
-                                        );
-                                    }
-                                    Ok(())
+                                    let terminal = task
+                                        .interp
+                                        .finish_resident_stateless_bif_return_build(target, built);
+                                    report_running_resident_stateless_build_retirement(
+                                        retirement_incident,
+                                        "ordinary-once-return-build",
+                                    );
+                                    terminal
                                 }
                                 RunningResidentOnceBuild::Retry(plan) => {
                                     task.interp.restore_resident_stateless_bif_once_terminal(
@@ -22960,16 +22994,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     .ok_or(ResidentStatelessBifFailure::TerminalInstall)?,
                             );
                         }
-                        let built = self.build_running_resident_stateless_term(
+                        let RunningResidentStatelessBuild {
+                            built,
+                            retirement_incident,
+                        } = self.build_running_resident_stateless_term(
                             task, heap_scope, plan, selected,
                         )?;
-                        if request.target() == dreamvm_interp::ResidentBifTarget::BinaryMatch {
-                            task.interp
-                                .finish_resident_binary_match_build(target, heap_scope, built)
-                        } else {
-                            task.interp
-                                .finish_resident_stateless_bif_return_build(target, built)
-                        }
+                        let terminal =
+                            if request.target() == dreamvm_interp::ResidentBifTarget::BinaryMatch {
+                                task.interp
+                                    .finish_resident_binary_match_build(target, heap_scope, built)
+                            } else {
+                                task.interp
+                                    .finish_resident_stateless_bif_return_build(target, built)
+                            };
+                        report_running_resident_stateless_build_retirement(
+                            retirement_incident,
+                            "ordinary-return-build",
+                        );
+                        terminal
                     }
                     ResidentStatelessBifStagedTerminal::Exception { spec, value } => {
                         if once_only_counters {
@@ -23090,29 +23133,44 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 builder.select_result(roles)
                             })
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                        let built = self.build_running_resident_stateless_term(
+                        let RunningResidentStatelessBuild {
+                            built,
+                            retirement_incident,
+                        } = self.build_running_resident_stateless_term(
                             task, heap_scope, plan, selected,
                         )?;
                         let owner_nil = heap_scope.nil();
                         let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
                         let mut roles = [owner_nil; 5];
-                        heap_scope
+                        if heap_scope
                             .unpack_built_tuple_into(built, &mut roles)
-                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                            .is_err()
+                        {
+                            report_running_resident_stateless_build_retirement(
+                                retirement_incident,
+                                "ordinary-exception",
+                            );
+                            return Err(ResidentStatelessBifFailure::TerminalInstall);
+                        }
                         installed[..5].copy_from_slice(&roles);
                         let metadata =
                             ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(
                                 reason.1,
                             );
                         let exception = metadata.finish_installed(installed, owner_nil);
-                        if once_only_counters {
+                        let terminal = if once_only_counters {
                             task.interp.finish_resident_stateless_bif_once_exception(
                                 target, spec, exception,
                             )
                         } else {
                             task.interp
                                 .finish_resident_stateless_bif_exception(target, exception)
-                        }
+                        };
+                        report_running_resident_stateless_build_retirement(
+                            retirement_incident,
+                            "ordinary-exception",
+                        );
+                        terminal
                     }
                 },
             }?;
@@ -23244,9 +23302,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 enum PreparedDirectTerminal {
                     ReturnArgument(usize),
                     ReturnAtom(dreamvm_term::AtomIndex),
-                    ReturnBuild(dreamvm_gc::ProcessBuiltTerm),
+                    ReturnBuild(RunningResidentStatelessBuild),
                     GuardFailed,
-                    Exception(dreamvm_error::ResidentException),
+                    Exception {
+                        exception: dreamvm_error::ResidentException,
+                        retirement_incident: bool,
+                    },
                 }
 
                 let prepared_terminal = match terminal {
@@ -23408,61 +23469,101 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 },
                             )
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                            let built = self.build_running_resident_stateless_term(
+                            let RunningResidentStatelessBuild {
+                                built,
+                                retirement_incident,
+                            } = self.build_running_resident_stateless_term(
                                 task, heap_scope, plan, selected,
                             )?;
                             let owner_nil = heap_scope.nil();
                             let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
                             let mut roles = [owner_nil; 5];
-                            heap_scope
+                            if heap_scope
                                 .unpack_built_tuple_into(built, &mut roles)
-                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                                .is_err()
+                            {
+                                report_running_resident_stateless_build_retirement(
+                                    retirement_incident,
+                                    "direct-process-bif",
+                                );
+                                return Err(ResidentStatelessBifFailure::TerminalInstall);
+                            }
                             installed[..5].copy_from_slice(&roles);
                             let metadata =
                                 ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(
                                     reason.1,
                                 );
-                            PreparedDirectTerminal::Exception(
-                                metadata.finish_installed(installed, owner_nil),
-                            )
+                            PreparedDirectTerminal::Exception {
+                                exception: metadata.finish_installed(installed, owner_nil),
+                                retirement_incident,
+                            }
                         }
                     }
                 };
 
-                match prepared_terminal {
-                    PreparedDirectTerminal::ReturnArgument(index) => task
-                        .interp
-                        .finish_direct_process_bif_return_argument(call, index)?,
-                    PreparedDirectTerminal::ReturnAtom(atom) => task
-                        .interp
-                        .finish_direct_process_bif_return_atom(heap_scope, call, &atom)?,
-                    PreparedDirectTerminal::ReturnBuild(built) => task
-                        .interp
-                        .finish_direct_process_bif_return_build(call, built)?,
-                    PreparedDirectTerminal::GuardFailed => {
-                        task.interp.finish_direct_process_bif_guard_failure(call)?
-                    }
-                    PreparedDirectTerminal::Exception(exception) => task
-                        .interp
-                        .finish_direct_process_bif_exception(call, exception)?,
+                let (terminal, retirement_incident) = match prepared_terminal {
+                    PreparedDirectTerminal::ReturnArgument(index) => (
+                        task.interp
+                            .finish_direct_process_bif_return_argument(call, index),
+                        false,
+                    ),
+                    PreparedDirectTerminal::ReturnAtom(atom) => (
+                        task.interp
+                            .finish_direct_process_bif_return_atom(heap_scope, call, &atom),
+                        false,
+                    ),
+                    PreparedDirectTerminal::ReturnBuild(build) => (
+                        task.interp
+                            .finish_direct_process_bif_return_build(call, build.built),
+                        build.retirement_incident,
+                    ),
+                    PreparedDirectTerminal::GuardFailed => (
+                        task.interp.finish_direct_process_bif_guard_failure(call),
+                        false,
+                    ),
+                    PreparedDirectTerminal::Exception {
+                        exception,
+                        retirement_incident,
+                    } => (
+                        task.interp
+                            .finish_direct_process_bif_exception(call, exception),
+                        retirement_incident,
+                    ),
+                };
+                if let Err(failure) = terminal {
+                    report_running_resident_stateless_build_retirement(
+                        retirement_incident,
+                        "direct-process-bif",
+                    );
+                    return Err(failure);
                 }
                 if let Some(mode) = self_gc {
                     let resume_ip = task.interp.ip;
                     self.process_mut().request_gc(mode);
+                    report_running_resident_stateless_build_retirement(
+                        retirement_incident,
+                        "direct-process-bif",
+                    );
                     return Ok(RunningSelectedProcessBifSettlement::SelfGcYield { resume_ip });
                 }
-                match self.commit_running_selected_process_bif_effect(prepared_publication) {
-                    RunningSelectedProcessBifEffectCommit::Committed => {
-                        Ok(RunningSelectedProcessBifSettlement::Continue)
-                    }
-                    RunningSelectedProcessBifEffectCommit::PostpublicationIncident(containment) => {
-                        Ok(
+                let settlement =
+                    match self.commit_running_selected_process_bif_effect(prepared_publication) {
+                        RunningSelectedProcessBifEffectCommit::Committed => {
+                            Ok(RunningSelectedProcessBifSettlement::Continue)
+                        }
+                        RunningSelectedProcessBifEffectCommit::PostpublicationIncident(
+                            containment,
+                        ) => Ok(
                             RunningSelectedProcessBifSettlement::PostpublicationIncident(
                                 containment,
                             ),
-                        )
-                    }
-                }
+                        ),
+                    };
+                report_running_resident_stateless_build_retirement(
+                    retirement_incident,
+                    "direct-process-bif",
+                );
+                settlement
             }
         }
     }
@@ -24847,7 +24948,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 })
                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                let built = self.build_running_resident_stateless_term(
+                let RunningResidentStatelessBuild {
+                    built,
+                    retirement_incident: _,
+                } = self.build_running_resident_stateless_term(
                     task,
                     heap_scope,
                     terminal_plan,
@@ -25098,12 +25202,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     builder.select_result(value)
                 })
                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                PreparedPortTerminal::Build(self.build_running_resident_stateless_term(
-                    task,
-                    heap_scope,
-                    plan,
-                    Vec::new(),
-                )?)
+                let RunningResidentStatelessBuild {
+                    built,
+                    retirement_incident: _,
+                } =
+                    self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+                PreparedPortTerminal::Build(built)
             }
             ResidentPortSettlementPlan::Ref(reference) => {
                 let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
@@ -25114,12 +25218,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     builder.select_result(value)
                 })
                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                PreparedPortTerminal::Build(self.build_running_resident_stateless_term(
-                    task,
-                    heap_scope,
-                    plan,
-                    Vec::new(),
-                )?)
+                let RunningResidentStatelessBuild {
+                    built,
+                    retirement_incident: _,
+                } =
+                    self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+                PreparedPortTerminal::Build(built)
             }
             ResidentPortSettlementPlan::Argument(index) => {
                 PreparedPortTerminal::Word(task.interp.prepare_direct_port_argument_return(
@@ -25140,12 +25244,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     builder.select_result(list)
                 })
                 .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                PreparedPortTerminal::Build(self.build_running_resident_stateless_term(
-                    task,
-                    heap_scope,
-                    plan,
-                    Vec::new(),
-                )?)
+                let RunningResidentStatelessBuild {
+                    built,
+                    retirement_incident: _,
+                } =
+                    self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+                PreparedPortTerminal::Build(built)
             }
             ResidentPortSettlementPlan::Build(ResidentPortBuildPlan::Info {
                 snapshot,
@@ -25155,12 +25259,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }) => {
                 let plan =
                     selected_port_info_term_plan(snapshot, item, registered_name, monitored_by)?;
-                PreparedPortTerminal::Build(self.build_running_resident_stateless_term(
-                    task,
-                    heap_scope,
-                    plan,
-                    Vec::new(),
-                )?)
+                let RunningResidentStatelessBuild {
+                    built,
+                    retirement_incident: _,
+                } =
+                    self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+                PreparedPortTerminal::Build(built)
             }
             ResidentPortSettlementPlan::Build(ResidentPortBuildPlan::Data(
                 dreamvm_port::SelectedPortDataSnapshot::Undefined,
@@ -45592,6 +45696,13 @@ impl ProcessKernel {
             ))
         })
         .flatten()
+    }
+
+    /// Take the number of selected resident-build retirement reports emitted
+    /// on this scheduler test thread.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    pub(crate) fn test_take_selected_resident_build_retirement_reports() -> usize {
+        TEST_SELECTED_RESIDENT_BUILD_RETIREMENT_REPORTS.with(|reports| reports.replace(0))
     }
 
     /// Exercise only the recovering pending-seat transaction for selected

@@ -4442,6 +4442,22 @@ impl Scheduler {
         self.kernel.test_selected_once_terminal_observation(pid)
     }
 
+    /// Make the next committed RegionSet-replacing process term build report
+    /// an old-owner retirement incident.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_arm_process_region_term_build_retirement_incident(&mut self) {
+        self.claim_test_resident_home();
+        dreamvm_gc::test_arm_process_region_term_build_retirement_incident();
+    }
+
+    /// Take selected resident-build retirement reports on this test thread.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_take_selected_resident_build_retirement_reports() -> usize {
+        crate::process_kernel::ProcessKernel::test_take_selected_resident_build_retirement_reports()
+    }
+
     /// Force one callback-complete counters terminal to repark before
     /// destination settlement.
     #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]

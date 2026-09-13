@@ -715,6 +715,16 @@ exit or teardown retires an unpublished Resource-bearing plan once;
 cross-owner copy and collection keep the selected `0x87` descriptor's exact
 resource identity.
 
+An ordinary stateless or synchronous direct ProcessBIF ProcessRegion build
+also carries any contained old-owner retirement incident past result or
+exception settlement. The ordinary path reports only after its lexical
+terminal is durable. The direct ProcessBIF path additionally commits an
+already-prepared effect or self-GC request before reporting. A post-build
+settlement failure reports the committed retirement while preserving the same
+failure; no incident becomes Retry and no callback is replayed. Direct-port
+builds remain a separate open transaction because owner replacement can
+precede port request arming and host preparation.
+
 The cases are semantic, not a frozen Rust enum layout. Opaque or thread-affine
 Rust-host and fiber payloads may stay in specialized attachment stores keyed by
 exact VM, PID, directory, and attachment generation. Such an attachment can pin

@@ -9,10 +9,11 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
 use dreamvm_error::BifVisibility;
-use dreamvm_ir::{DreamModule, lower};
+use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
-use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
+use dreamvm_term::{BifResolver, OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
+use erly_symbols::Atom;
 
 const FIXTURE: &str = "list_to_tuple_selected";
 const DRIVE_BUDGET: usize = 100_000;
@@ -27,6 +28,7 @@ fn fixture_bif_table() -> BifTable {
     }
 
     let mut table = BifTable::new();
+    table.extend_process_bif_resolver();
     assert!(
         table.lookup("erlang", "list_to_tuple", 1).is_some(),
         "the normal selected BIF table links erlang:list_to_tuple/1"
@@ -34,7 +36,12 @@ fn fixture_bif_table() -> BifTable {
     let missing = dreamvm_bif_erlang::CANONICAL_BIFS
         .iter()
         .copied()
-        .filter(|&(module, function, arity)| table.lookup(module, function, arity).is_none())
+        .filter(|&(module, function, arity)| {
+            table.lookup(module, function, arity).is_none()
+                && table
+                    .resolve_process_bif_index(&Atom::known(module), &Atom::known(function), arity)
+                    .is_none()
+        })
         .map(|(module, function, arity)| BifRegistration {
             module,
             function,
@@ -50,6 +57,22 @@ fn fixture_bif_table() -> BifTable {
         .collect::<Vec<_>>();
     table.extend_entries(missing);
     table
+}
+
+fn function_body<'module>(
+    module: &'module DreamModule,
+    name: &str,
+    arity: u32,
+) -> &'module [Instruction] {
+    let name = Atom::from_utf8(name.as_bytes()).expect("fixture function name is an atom");
+    let start = module
+        .resolve_function(&name, arity)
+        .unwrap_or_else(|| panic!("fixture must define {name}/{arity}"));
+    let end = module.instructions[start..]
+        .iter()
+        .position(|instruction| matches!(instruction, Instruction::FuncInfo { .. }))
+        .map_or(module.instructions.len(), |offset| start + offset);
+    &module.instructions[start..end]
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -99,6 +122,31 @@ impl Scenario {
             .expect("parse list_to_tuple_selected.beam");
         let table = fixture_bif_table();
         let module: DreamModule = lower(&repr, &table).expect("lower list_to_tuple fixture");
+        let list_to_tuple = table
+            .lookup("erlang", "list_to_tuple", 1)
+            .expect("the selected stateless BIF table owns erlang:list_to_tuple/1");
+        for function in ["convert", "catch_convert"] {
+            assert_eq!(
+                function_body(&module, function, 1)
+                    .iter()
+                    .filter(|instruction| {
+                        let Instruction::CallExt { arity: 1, dest } = instruction else {
+                            return false;
+                        };
+                        module
+                            .atom(dest.module)
+                            .is_some_and(|atom| atom.as_str() == "erlang")
+                            && module
+                                .atom(dest.function)
+                                .is_some_and(|atom| atom.as_str() == "list_to_tuple")
+                            && dest.bif_ref() == Some(list_to_tuple)
+                            && dest.process_bif_index().is_none()
+                    })
+                    .count(),
+                1,
+                "{function}/1 executes one real selected list_to_tuple/1 CallExt",
+            );
+        }
         let mut scheduler = Scheduler::new(AtomTable::default(), table);
         let owner = scheduler
             .activate_portable_module(Arc::new(module))
@@ -212,5 +260,159 @@ fn selected_list_to_tuple_matches_pinned_otp_for_values_and_badarg() {
     assert_eq!(
         otp,
         "{}\n{ok,42,{nested,9}}\n{error,badarg}\n{error,badarg}\n"
+    );
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn ordinary_and_direct_process_bif_report_injected_term_build_retirement_after_terminals() {
+    assert_eq!(
+        Scheduler::test_take_selected_resident_build_retirement_reports(),
+        0,
+    );
+
+    let mut ordinary = Scenario::new();
+    let function = ordinary
+        .scheduler
+        .atom_table()
+        .intern("convert")
+        .expect("intern list_to_tuple fixture function");
+    let pid = ordinary.scheduler.spawn_activated_module(
+        Arc::clone(&ordinary.owner),
+        EntryPoint {
+            function,
+            args: vec![OwnedTerm::portable_nil()],
+        },
+        SpawnOpts::default(),
+    );
+    ordinary
+        .scheduler
+        .test_arm_process_region_term_build_retirement_incident();
+    assert_eq!(
+        Scheduler::test_take_selected_resident_build_retirement_reports(),
+        0,
+    );
+    let result = (0..DRIVE_BUDGET)
+        .find_map(|_| match ordinary.scheduler.run_one() {
+            RunResult::Exited(exited, SchedulerExitReason::Normal, value) if exited == pid => {
+                Some(decode(value))
+            }
+            RunResult::Exited(exited, reason, _) if exited == pid => {
+                panic!("selected list_to_tuple fixture exited abnormally: {reason:?}")
+            }
+            RunResult::Exception(exited, error) if exited == pid => {
+                panic!("selected list_to_tuple fixture raised: {error:?}")
+            }
+            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                panic!("node terminated while driving selected list_to_tuple fixture")
+            }
+            _ => None,
+        })
+        .expect("selected list_to_tuple retirement-incident fixture did not finish");
+    assert_eq!(
+        result,
+        vec![
+            Token::BeginTuple(2),
+            Token::Atom("value".to_owned()),
+            Token::BeginTuple(0),
+            Token::End,
+            Token::End,
+        ],
+    );
+    assert_eq!(
+        Scheduler::test_take_selected_resident_build_retirement_reports(),
+        1,
+        "the ordinary ReturnBuild terminal publishes before one incident report",
+    );
+    assert_eq!(
+        Scheduler::test_take_selected_resident_build_retirement_reports(),
+        0,
+        "the ordinary retirement incident is reported exactly once",
+    );
+
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+        "convergence_apply_identity",
+    ))
+    .expect("parse the real self/0 fixture");
+    let table = fixture_bif_table();
+    let module = lower(&repr, &table).expect("lower the real self/0 fixture");
+    let self_process_bif = table
+        .resolve_process_bif_index(&Atom::known("erlang"), &Atom::known("self"), 0)
+        .expect("the selected process-BIF resolver owns erlang:self/0");
+    let self_sites = function_body(&module, "target_self", 0)
+        .iter()
+        .filter_map(|instruction| match instruction {
+            Instruction::Bif0 { dest, .. }
+                if module
+                    .atom(dest.module)
+                    .is_some_and(|atom| atom.as_str() == "erlang")
+                    && module
+                        .atom(dest.function)
+                        .is_some_and(|atom| atom.as_str() == "self") =>
+            {
+                Some(dest)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(self_sites.len(), 1, "target_self/0 has one self/0 Bif0");
+    assert!(self_sites[0].bif_ref().is_none());
+    assert_eq!(
+        self_sites[0].process_bif_index(),
+        Some(self_process_bif),
+        "the target_self/0 Bif0 retains the real process-BIF table slot",
+    );
+    let mut scheduler = Scheduler::new(AtomTable::default(), table);
+    let owner = scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate the real self/0 fixture");
+    let function = scheduler
+        .atom_table()
+        .intern("target_self")
+        .expect("intern target_self/0");
+    let pid = scheduler.spawn_activated_module(
+        owner,
+        EntryPoint {
+            function,
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+    scheduler.test_arm_process_region_term_build_retirement_incident();
+    assert_eq!(
+        Scheduler::test_take_selected_resident_build_retirement_reports(),
+        0,
+    );
+    let direct_result = (0..DRIVE_BUDGET)
+        .find_map(|_| match scheduler.run_one() {
+            RunResult::Exited(exited, SchedulerExitReason::Normal, value) if exited == pid => {
+                Some(value)
+            }
+            RunResult::Exited(exited, reason, _) if exited == pid => {
+                panic!("selected self/0 fixture exited abnormally: {reason:?}")
+            }
+            RunResult::Exception(exited, error) if exited == pid => {
+                panic!("selected self/0 fixture raised: {error:?}")
+            }
+            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                panic!("node terminated while driving selected self/0 fixture")
+            }
+            _ => None,
+        })
+        .expect("selected self/0 retirement-incident fixture did not finish");
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(direct_result).expect("self/0 result projects to ETF"),
+        erly_etf::Term::Pid(pid.to_erly()),
+        "the synchronous direct ProcessBIF publishes the exact caller PID",
+    );
+    assert_eq!(
+        Scheduler::test_take_selected_resident_build_retirement_reports(),
+        1,
+        "the direct ProcessBIF terminal publishes before one incident report",
+    );
+    assert_eq!(
+        Scheduler::test_take_selected_resident_build_retirement_reports(),
+        0,
+        "the direct ProcessBIF retirement incident is reported exactly once",
     );
 }

@@ -34,6 +34,34 @@ std::thread_local! {
     };
 }
 
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+std::thread_local! {
+    static TEST_NEXT_PROCESS_REGION_TERM_BUILD_RETIREMENT_INCIDENT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+fn take_test_process_region_term_build_retirement_incident() -> bool {
+    TEST_NEXT_PROCESS_REGION_TERM_BUILD_RETIREMENT_INCIDENT.with(|armed| armed.replace(false))
+}
+
+/// Make the next committed RegionSet-replacing process term build report an
+/// old-owner retirement incident.
+///
+/// This test-only observation seam changes only the incident bit returned
+/// after the RegionSet replacement has committed. It does not bypass term
+/// construction, root rewriting, heap accounting, or result publication.
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[doc(hidden)]
+pub fn test_arm_process_region_term_build_retirement_incident() {
+    TEST_NEXT_PROCESS_REGION_TERM_BUILD_RETIREMENT_INCIDENT.with(|armed| {
+        assert!(
+            !armed.replace(true),
+            "a term-build retirement incident is already armed"
+        );
+    });
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReplacementOwnerExitFanoutStorageFault {
@@ -5509,6 +5537,12 @@ impl ProcessRegionTermBuilder<'_, '_> {
             commit.replacement_young_binary_words,
             commit.replacement_old_binary_words,
         );
+        #[cfg(feature = "test-observability")]
+        let injected_retirement_incident = commit.rewritten_existing_roots.is_some()
+            && take_test_process_region_term_build_retirement_incident();
+        #[cfg(not(feature = "test-observability"))]
+        let injected_retirement_incident = false;
+        let retirement_incident = commit.retirement_incident || injected_retirement_incident;
         Ok(ProcessRegionTermBuildCommit {
             built_result: ProcessBuiltTerm {
                 word: commit.exported_root,
@@ -5516,7 +5550,7 @@ impl ProcessRegionTermBuilder<'_, '_> {
             },
             constructed_objects: commit.constructed_objects,
             constructed_words: commit.constructed_words,
-            retirement_incident: commit.retirement_incident,
+            retirement_incident,
         })
     }
 

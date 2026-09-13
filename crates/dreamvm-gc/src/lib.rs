@@ -124,6 +124,9 @@ mod stats;
 // an upward dependency on this crate. Re-export it through the GC surface.
 #[cfg(feature = "unsafe-arena")]
 pub use dreamvm_term::arena_kernel::{Region, region_is_empty_via_ptr};
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[doc(hidden)]
+pub use heap::test_arm_process_region_term_build_retirement_incident;
 pub use heap::{
     BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap, ProcessHeapObservation,
     heap_sizes_slice, next_bin_vheap_size, next_bin_vheap_size_with_floor,

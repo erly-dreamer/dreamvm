@@ -517,8 +517,11 @@ claim of negligible overhead.
 ### Focused collection observation
 
 The non-default `test-observability` feature exposes caller-thread reset and
-take operations for exact collection counters and forwards the term crate's
-separate physical-storage observer. Request counts are recorded at
+take operations for exact collection counters, forwards the term crate's
+separate physical-storage observer, and can make the next committed
+RegionSet-replacing process term build report one retirement incident. That
+one-shot seam changes only the postcommit observation returned to an upper
+consumer. Request counts are recorded at
 the public minor, major, and hibernate entries. Pass counts are recorded only
 by the collector cores, after policy has selected the pass, so a minor request
 that escalates reports one minor request, one escalation, and one major/full
@@ -541,10 +544,11 @@ vectors. Taking a snapshot resets the calling thread's counters; no term
 contents or addresses are retained.
 
 Builds without `test-observability` contain neither the caller-thread storage
-nor recording calls. The measurement surface does not change collector policy,
-root discovery, movement, or reclamation. Stopped caller-thread snapshots can
-be combined with `GcObservationSnapshot::merge_from`; the domain-owned merge
-uses saturating field-wise addition and retains no thread or term identity.
+nor its recording and injection calls. The observation surface does not change
+collector policy, root discovery, movement, or reclamation. Stopped
+caller-thread snapshots can be combined with
+`GcObservationSnapshot::merge_from`; the domain-owned merge uses saturating
+field-wise addition and retains no thread or term identity.
 
 All runtime collection entries execute while a scheduler owns the process
 heap: ordinary slot-boundary collection, hibernate collection, and taskless
