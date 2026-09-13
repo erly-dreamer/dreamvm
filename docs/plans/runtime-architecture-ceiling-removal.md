@@ -654,7 +654,13 @@ RegionSet convergence uses these review boundaries:
   durable VM carrier. Prove every match,
   timeout, interruption, cancellation, process-exit, install-failure, builder
   rollback, completion, and drop terminal exactly once. Zero process-word roots
-  do not imply zero detached ownership.
+  do not imply zero detached ownership. The selected direct ProcessBIF
+  sub-boundary is complete: one thread-bound zero-root holder retains its exact
+  `CallExt`, tail `CallExtOnly`, or `nif_start` continuation and executable
+  generation beside the `Send` future, then consumes both across return, raise,
+  recipe failure, refusal, cancellation, kill, close, containment, and teardown
+  without redispatch or recharge. Remaining generic native, fiber, mailbox,
+  and default-profile holders keep this aggregate item open.
 - [ ] Make one safe backend with the identical word and public contract the
   production collector, and delete every incompatible old list, tuple, slab,
   ledger, and arena implementation in the same migration series. A later

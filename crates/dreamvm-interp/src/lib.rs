@@ -8175,6 +8175,31 @@ pub struct ResidentProcessBifCall {
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
+/// Publication state of one parked direct process-BIF continuation.
+///
+/// The state records only which destination terminal already committed. The
+/// result or exception itself remains owned by the ordinary register or
+/// exception holder, so this is not a second value authority.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParkedResidentProcessBifTrapStage {
+    Awaiting,
+    Returned,
+    Raised,
+}
+
+/// Exact lexical continuation paired with one selected pending trap future.
+///
+/// Arguments remain in the interpreter's X-register prefix and are already
+/// covered by the suspended execution root inventory. This holder owns only
+/// scalar call coordinates and the thread-bound dispatch borrow that keeps the
+/// issuing executable generation alive. It therefore adds no GC root role.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ParkedResidentProcessBifTrap {
+    call: ResidentProcessBifCall,
+    stage: ParkedResidentProcessBifTrapStage,
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl core::fmt::Debug for ResidentProcessBifCall {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -8206,6 +8231,44 @@ impl ResidentProcessBifCall {
     #[must_use]
     pub fn has_failure_branch(&self) -> bool {
         self.fail != Label::NO_FAIL
+    }
+
+    fn assert_detached_root_contract(&self) {
+        let Self {
+            bif,
+            resume_ip,
+            continuation_ip,
+            failure_ip,
+            site,
+            destination,
+            prepared_destination,
+            fail,
+            tail,
+            owner,
+            argument_count,
+            _thread_bound,
+        } = self;
+        let _: &dreamvm_process::ProcessBifIndex = bif;
+        let _: &usize = resume_ip;
+        let _: &Option<usize> = continuation_ip;
+        let _: &Option<usize> = failure_ip;
+        let _: &ResidentStatelessBifSite = site;
+        let _: &Register = destination;
+        let _: &ResidentOperandDestination = prepared_destination;
+        let _: &Label = fail;
+        let _: &bool = tail;
+        let _: &ExecutionModuleDispatchBorrow = owner;
+        let _: &usize = argument_count;
+        let _: &core::marker::PhantomData<std::rc::Rc<()>> = _thread_bound;
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ParkedResidentProcessBifTrap {
+    fn assert_detached_root_contract(&self) {
+        let Self { call, stage } = self;
+        call.assert_detached_root_contract();
+        let _: &ParkedResidentProcessBifTrapStage = stage;
     }
 }
 
@@ -11088,60 +11151,6 @@ impl ResidentSelectValResultPartition<'_> {
     }
 }
 
-/// One-shot owner-minted publication partition for a resumed trap's X0.
-///
-/// The scheduler may request this only after the complete RootInventory borrow
-/// has ended. The old X0 therefore participates in any owner replacement, and
-/// the committed unpublished result overwrites it only in the infallible tail
-/// before the resident becomes runnable.
-#[cfg(feature = "term-heap-kernel-migration")]
-#[doc(hidden)]
-#[must_use = "a trap-resume result partition must publish or leave X0 unchanged"]
-pub struct TrapResumeResultPartition<'slot> {
-    x0: &'slot mut ProcessWord,
-    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-#[allow(
-    dead_code,
-    reason = "the body is a compile-time negative capability proof"
-)]
-fn assert_trap_resume_result_partition_is_move_only_and_thread_bound() {
-    struct InvalidClone;
-    trait AmbiguousIfClone<Marker> {
-        fn check() {}
-    }
-    impl<T: ?Sized> AmbiguousIfClone<()> for T {}
-    impl<T: Clone> AmbiguousIfClone<InvalidClone> for T {}
-    let _ = <TrapResumeResultPartition<'static> as AmbiguousIfClone<_>>::check;
-
-    struct InvalidSend;
-    trait AmbiguousIfSend<Marker> {
-        fn check() {}
-    }
-    impl<T: ?Sized> AmbiguousIfSend<()> for T {}
-    impl<T: ?Sized + Send> AmbiguousIfSend<InvalidSend> for T {}
-    let _ = <TrapResumeResultPartition<'static> as AmbiguousIfSend<_>>::check;
-
-    struct InvalidSync;
-    trait AmbiguousIfSync<Marker> {
-        fn check() {}
-    }
-    impl<T: ?Sized> AmbiguousIfSync<()> for T {}
-    impl<T: ?Sized + Sync> AmbiguousIfSync<InvalidSync> for T {}
-    let _ = <TrapResumeResultPartition<'static> as AmbiguousIfSync<_>>::check;
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-impl TrapResumeResultPartition<'_> {
-    /// Consume the partition and infallibly publish one already committed
-    /// process-owned result.
-    pub fn publish(self, result: dreamvm_gc::ProcessBuiltTerm) {
-        result.publish_into(self.x0);
-    }
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 enum PreparedYieldingBuildTargetKind {
     Retained {
@@ -13621,6 +13630,14 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// BIF dispatch.
     #[cfg(feature = "term-heap-kernel-migration")]
     resident_stateless_bif: Option<ResidentStatelessBifCohort>,
+
+    /// Exact direct process-BIF continuation paired with `Process::pending_trap`.
+    ///
+    /// The future is `Send`, but this holder deliberately is not: its marked
+    /// execution dispatch borrow remains on the scheduler-owned interpreter.
+    /// Suspended X/Y extents retain every argument root and the X0 destination.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    parked_direct_process_bif_trap: Option<ParkedResidentProcessBifTrap>,
 
     /// Next nonwrapping identity for selected stateless-BIF dispatch.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -22191,6 +22208,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             #[cfg(feature = "term-heap-kernel-migration")]
                 resident_stateless_bif: _resident_stateless_bif,
             #[cfg(feature = "term-heap-kernel-migration")]
+                parked_direct_process_bif_trap: _parked_direct_process_bif_trap,
+            #[cfg(feature = "term-heap-kernel-migration")]
                 next_resident_stateless_bif_generation: _next_resident_stateless_bif_generation,
             #[cfg(feature = "term-heap-kernel-migration")]
                 pending_resident_exception_materialization: _pending_resident_exception_materialization,
@@ -22247,6 +22266,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let _: &Option<PendingModuleActivationRetry> = _pending_module_activation_retry;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<ResidentReceiveCandidateHolder> = _resident_receive_candidate;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<ParkedResidentProcessBifTrap> = _parked_direct_process_bif_trap;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Some(holder) = _parked_direct_process_bif_trap.as_ref() {
+            holder.assert_detached_root_contract();
+        }
         let _: fn(&NativeRecursionContinuation) =
             NativeRecursionContinuation::assert_detached_root_contract;
         #[cfg(feature = "unsafe-jit")]
@@ -22546,6 +22571,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             #[cfg(feature = "term-heap-kernel-migration")]
             resident_stateless_bif: None,
             #[cfg(feature = "term-heap-kernel-migration")]
+            parked_direct_process_bif_trap: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
             next_resident_stateless_bif_generation: Some(core::num::NonZeroU64::MIN),
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_resident_exception_materialization: None,
@@ -22633,6 +22660,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         assert!(
             self.resident_persistent_term.is_none(),
             "hibernate cannot hand off while persistent-term settlement is active"
+        );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert!(
+            self.parked_direct_process_bif_trap.is_none(),
+            "hibernate cannot hand off while a direct process BIF trap is parked"
         );
         assert_eq!(
             self.apply_fun_depth, 0,
@@ -37163,6 +37195,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if self.ip != call.resume_ip
             || self.resident_stateless_bif.is_some()
             || call.argument_count > self.x_regs.len()
+            || !self.dispatch_module.as_ref().is_some_and(|owner| {
+                call.owner.same_owner(owner)
+                    && call
+                        .owner
+                        .same_activated_generation(&owner.dispatch_borrow())
+            })
         {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
@@ -37657,14 +37695,207 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
-    /// Advance one installed direct asynchronous trap exactly once.
+    /// Arm one direct process-BIF continuation before its future is visible.
+    ///
+    /// The issuing IP, saved destination, tail return, and dispatch borrow stay
+    /// private until the future's resume recipe commits a terminal. Rejection
+    /// returns the intact call so the scheduler can retire it without losing
+    /// executable ownership.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn finish_direct_process_bif_trap(
+    pub fn arm_direct_process_bif_trap(
         &mut self,
         call: ResidentProcessBifCall,
-    ) -> Result<usize, ResidentStatelessBifFailure> {
-        self.advance_direct_process_bif_call(&call)
+    ) -> Result<(), (ResidentStatelessBifFailure, ResidentProcessBifCall)> {
+        if let Err(failure) = self.validate_direct_process_bif_call(&call) {
+            return Err((failure, call));
+        }
+        let site_is_valid = match call.site {
+            ResidentStatelessBifSite::CallExt => !call.tail && call.destination == Register::X(0),
+            ResidentStatelessBifSite::CallExtOnly
+            | ResidentStatelessBifSite::NifStartBifIntercept => {
+                call.tail && call.destination == Register::X(0)
+            }
+            ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif => false,
+        };
+        let destination_is_valid =
+            self.prepared_operand_destination_matches(call.destination, call.prepared_destination);
+        if self.parked_direct_process_bif_trap.is_some()
+            || self.direct_tail_return_pending
+            || self.direct_tail_return_after_yielding
+            || call.has_failure_branch()
+            || (call.tail && call.continuation_ip.is_some())
+            || (!call.tail && call.continuation_ip.is_none())
+            || call.failure_ip.is_some()
+            || !site_is_valid
+            || !destination_is_valid
+        {
+            return Err((ResidentStatelessBifFailure::StaleRequest, call));
+        }
+        self.parked_direct_process_bif_trap = Some(ParkedResidentProcessBifTrap {
+            call,
+            stage: ParkedResidentProcessBifTrapStage::Awaiting,
+        });
+        Ok(())
+    }
+
+    /// Whether one direct process-BIF future retains its lexical continuation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_parked_direct_process_bif_trap(&self) -> bool {
+        self.parked_direct_process_bif_trap.is_some()
+    }
+
+    /// Withdraw an unpublished direct process-BIF continuation.
+    ///
+    /// This is the paired terminal when future publication or a later effect
+    /// commit is refused. A destination that already committed must instead be
+    /// consumed through [`Self::finish_parked_direct_process_bif_resume`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn abort_parked_direct_process_bif_trap(&mut self) -> bool {
+        let Some(holder) = self.parked_direct_process_bif_trap.as_ref() else {
+            return false;
+        };
+        assert_eq!(
+            holder.stage,
+            ParkedResidentProcessBifTrapStage::Awaiting,
+            "a committed process-BIF destination cannot be aborted"
+        );
+        drop(self.parked_direct_process_bif_trap.take());
+        true
+    }
+
+    /// Publish a committed trap result into its saved direct destination.
+    ///
+    /// Generic native and fiber traps retain their X0 destination. A direct
+    /// process BIF consumes its exact prepared X0 destination and only then
+    /// exposes its ordinary IP or tail-return continuation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn publish_parked_trap_return_build(&mut self, result: dreamvm_gc::ProcessBuiltTerm) {
+        if let Some(holder) = self.parked_direct_process_bif_trap.as_ref() {
+            assert_eq!(
+                holder.stage,
+                ParkedResidentProcessBifTrapStage::Awaiting,
+                "one process-BIF resume recipe publishes one destination terminal"
+            );
+            assert!(
+                self.validate_direct_process_bif_call(&holder.call).is_ok(),
+                "a parked direct process-BIF return retains its exact executable generation"
+            );
+        }
+        let Self {
+            x_regs,
+            ip,
+            parked_direct_process_bif_trap,
+            direct_tail_return_pending,
+            ..
+        } = self;
+        let Some(holder) = parked_direct_process_bif_trap.as_mut() else {
+            result.publish_into(
+                x_regs
+                    .first_mut()
+                    .expect("a BEAM interpreter always allocates X0"),
+            );
+            return;
+        };
+        let tail = holder.call.tail;
+        let continuation_ip = if tail {
+            0
+        } else {
+            holder
+                .call
+                .continuation_ip
+                .expect("a prevalidated non-tail call retains its continuation")
+        };
+        let slot = x_regs
+            .first_mut()
+            .expect("a prevalidated direct process-BIF trap retains X0");
+        result.publish_into(slot);
+        holder.stage = ParkedResidentProcessBifTrapStage::Returned;
+        if tail {
+            *direct_tail_return_pending = true;
+        } else {
+            *ip = continuation_ip;
+        }
+    }
+
+    /// Publish a completed trap exception against its saved direct call.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn publish_parked_trap_exception(&mut self, exception: ResidentException) {
+        if let Some(holder) = self.parked_direct_process_bif_trap.as_ref() {
+            assert_eq!(
+                holder.stage,
+                ParkedResidentProcessBifTrapStage::Awaiting,
+                "one process-BIF resume recipe publishes one destination terminal"
+            );
+            assert!(
+                self.validate_direct_process_bif_call(&holder.call).is_ok(),
+                "a parked direct process-BIF exception retains its exact executable generation"
+            );
+            assert!(!holder.call.has_failure_branch());
+        }
+        let Self {
+            exception: destination,
+            parked_direct_process_bif_trap,
+            ..
+        } = self;
+        assert!(
+            destination.is_none(),
+            "resident exception publication cannot overwrite a live holder"
+        );
+        *destination = Some(exception);
+        if let Some(holder) = parked_direct_process_bif_trap.as_mut() {
+            holder.stage = ParkedResidentProcessBifTrapStage::Raised;
+        }
+    }
+
+    /// Validate and consume the direct holder paired with one consumed future.
+    ///
+    /// Failed and unattempted recipes retire the still-unpublished call.
+    /// Successful latches must match the exact destination stage that already
+    /// committed. The generic native/fiber path reports `Ok(false)`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn validate_parked_direct_process_bif_resume(
+        &self,
+        terminal: dreamvm_error::ResumeContextTerminal,
+    ) -> Result<bool, ResidentStatelessBifFailure> {
+        let Some(holder) = self.parked_direct_process_bif_trap.as_ref() else {
+            return Ok(false);
+        };
+        use dreamvm_error::ResumeContextTerminal as Terminal;
+        if !matches!(
+            (holder.stage, terminal),
+            (
+                ParkedResidentProcessBifTrapStage::Awaiting,
+                Terminal::Failed
+            ) | (
+                ParkedResidentProcessBifTrapStage::Awaiting,
+                Terminal::Unattempted
+            ) | (
+                ParkedResidentProcessBifTrapStage::Returned,
+                Terminal::Returned
+            ) | (ParkedResidentProcessBifTrapStage::Raised, Terminal::Raised)
+        ) {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        Ok(true)
+    }
+
+    /// Consume one previously validated direct process-BIF resume terminal.
+    ///
+    /// The scheduler calls this only while retaining the same resident lease
+    /// that performed terminal validation and publication. The take itself is
+    /// infallible so no assertion can unwind after a result or exception has
+    /// become visible.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_parked_direct_process_bif_resume(&mut self) -> bool {
+        self.parked_direct_process_bif_trap.take().is_some()
     }
 
     /// Install one direct yielding continuation over the existing X prefix.
@@ -40530,25 +40761,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
-    /// Mint the sole unpublished X0 partition after a complete trap-resume
-    /// root transaction has ended.
-    ///
-    /// The scheduler keeps the resident parked while this partition lives and
-    /// consumes it immediately before publishing Runnable. No raw register
-    /// word or mutable register slice escapes.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    pub fn trap_resume_result_partition(&mut self) -> TrapResumeResultPartition<'_> {
-        let x0 = self
-            .x_regs
-            .first_mut()
-            .expect("a BEAM interpreter always allocates X0");
-        TrapResumeResultPartition {
-            x0,
-            _thread_bound: core::marker::PhantomData,
-        }
-    }
-
     /// Admit one selected yielding continuation from the exact live X-argument
     /// prefix.
     ///
@@ -42970,6 +43182,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     self.resident_stateless_bif.is_none(),
                     "hibernate root scope excludes stateless BIF dispatch"
                 );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                assert!(
+                    self.parked_direct_process_bif_trap.is_none(),
+                    "hibernate root scope excludes a parked direct process BIF trap"
+                );
             }
         }
 
@@ -43268,6 +43485,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     self.resident_stateless_bif.is_none(),
                     "hibernate root scope excludes stateless BIF dispatch"
                 );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                assert!(
+                    self.parked_direct_process_bif_trap.is_none(),
+                    "hibernate root scope excludes a parked direct process BIF trap"
+                );
             }
         }
 
@@ -43380,6 +43602,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.resident_module_info = None;
         self.resident_introspect_source = None;
         self.resident_stateless_bif = None;
+        self.parked_direct_process_bif_trap = None;
         self.resident_lexical_semantic.clear();
         self.resident_ets = None;
         self.parked_resident_ets_folds.clear();
@@ -48054,8 +48277,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // argument, effect, or body authority survives to this prologue.
         #[cfg(feature = "term-heap-kernel-migration")]
         if self.process.direct_tail_return_pending {
+            let step = match self.tail_return_step() {
+                Ok(step) => step,
+                Err(error) => {
+                    self.save_dispatch_module();
+                    return Err(error);
+                }
+            };
             self.process.direct_tail_return_pending = false;
-            match self.tail_return_step()? {
+            match step {
                 DispatchStep::Continue => {}
                 other => return self.finalize_step(other),
             }

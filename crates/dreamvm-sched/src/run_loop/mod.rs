@@ -6899,15 +6899,33 @@ impl Scheduler {
                                 publication,
                             }) => {
                                 slot.finish_pending_fiber_bootstrap(&active_kernel, &erl_pid);
-                                if !active_kernel.install_pending_trap(&erl_pid, future) {
+                                if let Err((_failure, call)) =
+                                    task.interp.arm_direct_process_bif_trap(call)
+                                {
+                                    drop(call);
+                                    if let Err(incident) = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| drop(future)),
+                                    ) {
+                                        crate::host_attachment::retire_panic_contained(incident);
+                                    }
                                     active_kernel.install_running_resident_transaction_failure(
                                         task,
                                         &mut heap_scope,
                                     );
                                     continue;
                                 }
-                                let advance = task.interp.finish_direct_process_bif_trap(call);
-                                if advance.is_err() {
+                                if let Err(future) = active_kernel
+                                    .install_pending_direct_process_bif_trap(&erl_pid, future)
+                                {
+                                    assert!(
+                                        task.interp.abort_parked_direct_process_bif_trap(),
+                                        "a refused direct process-BIF future retains its armed continuation"
+                                    );
+                                    if let Err(incident) = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| drop(future)),
+                                    ) {
+                                        crate::host_attachment::retire_panic_contained(incident);
+                                    }
                                     active_kernel.install_running_resident_transaction_failure(
                                         task,
                                         &mut heap_scope,

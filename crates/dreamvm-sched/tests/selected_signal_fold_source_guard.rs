@@ -93,3 +93,26 @@ fn selected_drain_uses_the_fold_before_taking_rootless_control_signals() {
     }
     assert!(drain.contains("only direct kill bypasses the selected arrival-ordered fold"));
 }
+
+#[test]
+fn general_service_settles_a_waiting_resident_signal_before_wake() {
+    let drain = include_str!("../src/run_loop/drain.rs");
+    let wake = rust_item(drain, "fn finish_drained_resident_signal_wakeup(");
+    let waiting = wake
+        .find("service_authority\n            && status == ProcessStatus::Waiting")
+        .expect("General service recognizes a Waiting resident signal boundary");
+    let pending = wake[waiting..]
+        .find("dreamvm_process::Process::has_pending_signals")
+        .map(|offset| waiting + offset)
+        .expect("the boundary observes the resident Inbox prefix");
+    let fold = wake[pending..]
+        .find("match self.fold_parked_signals(pid)")
+        .map(|offset| pending + offset)
+        .expect("the same service owns the selected signal fold");
+    let status = wake[fold..]
+        .find("match status")
+        .map(|offset| fold + offset)
+        .expect("status wake policy follows signal settlement");
+    assert!(waiting < pending && pending < fold && fold < status);
+    assert!(wake[status..].contains("ProcessStatus::TrapWaiting"));
+}

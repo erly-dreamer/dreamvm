@@ -96,7 +96,7 @@ fn owned_role_exception_joins_one_complete_inventory_before_publication() {
     let commit = position(terminal, ".install()");
     let publish = position(
         terminal,
-        ".install_resident_exception(metadata.finish_installed",
+        ".publish_parked_trap_exception(metadata.finish_installed",
     );
     assert!(inventory < prepare);
     assert!(prepare < admission);
@@ -130,12 +130,12 @@ fn return_and_fresh_exception_publish_only_after_complete_root_admission() {
         (
             "fn install_parked_trap_return_with_pg_flush(",
             ".build()",
-            "trap_resume_result_partition().publish(built)",
+            "publish_parked_trap_return_build(built)",
         ),
         (
             "pub(crate) fn install_parked_trap_fresh_exception(",
             ".build()",
-            ".install_resident_exception(metadata.finish_installed",
+            ".publish_parked_trap_exception(metadata.finish_installed",
         ),
     ] {
         let terminal = rust_item(&kernel, marker);
@@ -173,7 +173,7 @@ fn owned_exception_is_one_same_backing_cohort_before_publication() {
     let admit = position(terminal, "inventory.admit(admission)");
     let commit = position(terminal, "prepared.install()");
     let retained = position(terminal, "drop(retained_zero_roots)");
-    let publish = position(terminal, ".install_resident_exception(");
+    let publish = position(terminal, ".publish_parked_trap_exception(");
     assert!(split < inventory);
     assert!(inventory < prepare);
     assert!(prepare < admit);
@@ -201,14 +201,21 @@ fn latch_terminal_is_the_only_runnable_and_queue_publication() {
         assert!(finish.contains(terminal));
     }
     let validate = position(finish, "ProcessStatus::TrapWaiting");
+    let direct_validate = position(
+        finish,
+        "validate_parked_direct_process_bif_resume(terminal)",
+    );
     let failure_exception = position(finish, "finish_owner_minted_value");
+    let direct_consume = position(finish, "finish_parked_direct_process_bif_resume()");
     let runnable = position(
         finish,
         "resident.process_mut().status = ProcessStatus::Runnable",
     );
     let queued = position(finish, "lease.finish_queued(false)");
-    assert!(validate < failure_exception);
-    assert!(failure_exception < runnable);
+    assert!(validate < direct_validate);
+    assert!(direct_validate < failure_exception);
+    assert!(failure_exception < direct_consume);
+    assert!(direct_consume < runnable);
     assert!(runnable < queued);
     assert_eq!(finish.matches("ProcessStatus::Runnable").count(), 1);
     assert_eq!(finish.matches("finish_queued(false)").count(), 1);
@@ -271,4 +278,108 @@ fn scheduler_cancellation_retires_the_pending_fiber_under_unwind_containment() {
     let signal_terminal = position(interrupt, "match self.fold_parked_signals(pid)");
     assert!(fatal < selected_cancel);
     assert!(selected_cancel < signal_terminal);
+
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+    let containment = rust_item(
+        &kernel,
+        "pub(crate) fn contain_running_process_bif_postpublication(",
+    );
+    let remove = position(containment, "pending_trap.take()");
+    let abort = position(containment, "abort_parked_direct_process_bif_trap()");
+    let retire = position(containment, "AssertUnwindSafe(|| drop(future))");
+    assert!(remove < abort && abort < retire);
+}
+
+#[test]
+fn direct_process_bif_traps_keep_one_legal_call_and_never_redispatch_on_resume() {
+    let root = workspace_root();
+    let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
+    let arm = rust_item(&interp, "pub fn arm_direct_process_bif_trap(");
+    for required in [
+        "ResidentStatelessBifSite::CallExt => !call.tail && call.destination == Register::X(0)",
+        "ResidentStatelessBifSite::CallExtOnly",
+        "ResidentStatelessBifSite::NifStartBifIntercept",
+        "call.tail && call.destination == Register::X(0)",
+        "ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif => false",
+        "prepared_operand_destination_matches(call.destination, call.prepared_destination)",
+        "call.has_failure_branch()",
+        "call.failure_ip.is_some()",
+        "ParkedResidentProcessBifTrapStage::Awaiting",
+    ] {
+        assert!(
+            arm.contains(required),
+            "missing direct trap shape law: {required}"
+        );
+    }
+
+    let invoke = rust_item(&interp, "pub fn invoke_direct_process_bif(");
+    let cost = position(invoke, ".selected_cost(call.bif, args)");
+    let body = position(invoke, ".dispatch_selected(call.bif, caller");
+    let charge = position(invoke, "*fcalls = fcalls.saturating_sub(scaled)");
+    assert!(cost < body && body < charge);
+    assert_eq!(
+        invoke
+            .matches(".dispatch_selected(call.bif, caller")
+            .count(),
+        1
+    );
+
+    let result = rust_item(
+        &interp,
+        concat!("pub fn publish_parked_trap_", "return_build("),
+    );
+    let publish = position(result, "result.publish_into(slot)");
+    let returned = position(
+        result,
+        "holder.stage = ParkedResidentProcessBifTrapStage::Returned",
+    );
+    let ordinary = position(result, "*ip = continuation_ip");
+    let tail = position(result, "*direct_tail_return_pending = true");
+    assert!(publish < returned && returned < ordinary && returned < tail);
+
+    let run = position(
+        &interp,
+        "pub fn run(mut self) -> Result<ProcessWord, InterpError>",
+    );
+    let tail_resume = interp
+        .rfind("if self.process.direct_tail_return_pending")
+        .expect("the dispatcher retains the direct ProcessBIF tail latch");
+    let tail_source = &interp[tail_resume..];
+    let sentinel = position(tail_source, "// Sentinel / HO-continuation");
+    let tail_source = &tail_source[..sentinel];
+    let attempt = position(tail_source, "let step = match self.tail_return_step()");
+    let save_owner = position(tail_source, "self.save_dispatch_module()");
+    let retry = position(tail_source, "return Err(error)");
+    let clear = position(
+        tail_source,
+        "self.process.direct_tail_return_pending = false",
+    );
+    assert!(run < tail_resume);
+    assert!(attempt < save_owner && save_owner < retry && retry < clear);
+
+    let raised = rust_item(
+        &interp,
+        concat!("pub fn publish_parked_trap_", "exception("),
+    );
+    assert!(
+        position(raised, "*destination = Some(exception)")
+            < position(
+                raised,
+                "holder.stage = ParkedResidentProcessBifTrapStage::Raised",
+            )
+    );
+
+    let drain = read(root.join("crates/dreamvm-sched/src/run_loop/drain.rs"));
+    let resume = rust_item(&drain, "fn resolve_ready_trap_completion(");
+    for forbidden in [
+        "invoke_direct_process_bif",
+        "dispatch_selected",
+        "selected_cost",
+        "charge_resident_stateless_bif_cost",
+    ] {
+        assert!(
+            !resume.contains(forbidden),
+            "resume replayed direct ProcessBIF work: {forbidden}"
+        );
+    }
 }

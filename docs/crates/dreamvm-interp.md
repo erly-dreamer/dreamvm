@@ -1152,20 +1152,35 @@ pins under the holder's existing complete-root inventory. Publication remains
 one destination transaction; no pin or execution word crosses back into the
 BIF crate.
 
-Other selected process BIFs do not enter that holder or replay path. `Bif0`, direct
-and tail external calls, and a process sentinel reached through `nif_start`
-invoke the selected process table at the lexical instruction over the existing
-X prefix and the slot's one `ProcessTermContext`. Cost and body run once. The
-interpreter then hands the scheduler a purpose-neutral private terminal and an
-optional validated effect package; it never re-enters the BIF body at the same
-instruction pointer. The scheduler installs the destination, exception, trap,
-or yielding authority before publishing the effect. Direct fixed-atom returns
-use an owner-local immediate terminal rather than opening another root
-inventory. A tail result retains only a scalar return continuation, consumed
-once by the next immediate dispatcher prologue through the canonical
-`tail_return_step`, so apply and trace sentinels plus return accounting remain
-identical to ordinary calls. No path adapts the arguments back to `Term` or
-`[Term]`.
+Other selected process BIFs do not enter that stateless holder or replay path.
+`Bif0`, direct and tail external calls, and a process sentinel reached through
+`nif_start` invoke the selected process table at the lexical instruction over
+the existing X prefix and the slot's one `ProcessTermContext`. Cost and body
+run once. The interpreter then hands the scheduler a purpose-neutral private
+terminal and an optional validated effect package; it never re-enters the BIF
+body at the same instruction pointer. Direct fixed-atom returns use an
+owner-local immediate terminal rather than opening another root inventory.
+
+When a direct ProcessBIF returns an asynchronous trap, the interpreter arms one
+private move-only parked continuation before the future becomes visible. It
+retains the exact ProcessBIF row, call IP, ordinary continuation or tail shape,
+prepared X0 destination, argument extent, and issuing executable-generation
+borrow. The X prefix remains in the suspended execution root inventory, so the
+holder itself has a typed zero-root contract and cannot cross a thread. Only
+`CallExt` and tail `CallExtOnly` or `nif_start` forms may arm it; fixed BIF and
+GC-BIF forms cannot produce a selected asynchronous ProcessBIF.
+
+Ready settlement first builds and publishes the result or exception against
+that saved call, then consumes the matching Returned, Raised, Failed, or
+Unattempted latch exactly once. An ordinary return advances to its saved IP. A
+tail return arms the canonical `tail_return_step`; a signal-service retry keeps
+both that latch and the exact dispatch owner until the step succeeds. Future
+seat refusal and postpublication containment abort the Awaiting holder before
+contained retirement of a possibly hostile future. Ready return, raise, recipe
+failure, and trap-exit close consume their correlated latch after taking the
+future. Fatal exit retires the future before process teardown drops the holder;
+other teardown retires both authorities exactly once. No path adapts the
+arguments back to `Term` or `[Term]`.
 
 Each slot picks one of two dispatch monomorphizations: hooks live, or hooks
 compiled out entirely. The pick is one branch at the slot boundary, driven by

@@ -1092,8 +1092,8 @@ impl Scheduler {
         }
     }
 
-    /// Apply the full holder and status wake policy after arrival is
-    /// drained. `false` retains selected system-task roots which need a
+    /// Apply the full holder and status wake policy after arrival is drained.
+    /// `false` retains selected signal-fold or system-task work behind its
     /// purpose-bound service retry rather than an allocating ordinary wake.
     fn finish_drained_resident_signal_wakeup(
         &mut self,
@@ -1188,6 +1188,28 @@ impl Scheduler {
                 .unwrap_or(false)
         {
             return self.service_selected_parked_system_tasks(pid);
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if service_authority
+            && status == ProcessStatus::Waiting
+            && self
+                .kernel
+                .with_resident(pid, dreamvm_process::Process::has_pending_signals)
+                .unwrap_or(false)
+        {
+            // `ResidentSignalServiceBoundary` parks a running interpreter at
+            // the same instruction and nominates this exact General service.
+            // Arrival draining alone only folds an `ArrivalOwnerClaim` into
+            // the resident Inbox; it cannot consume a signal that was already
+            // resident when a completed tail continuation reached its return
+            // boundary. Settle that resident prefix before waking the same IP,
+            // or the interpreter and General service can hand the unchanged
+            // signal back and forth forever.
+            match self.fold_parked_signals(pid) {
+                ParkedFoldOutcome::Drained => {}
+                ParkedFoldOutcome::Yielded => return false,
+                ParkedFoldOutcome::Terminated => return true,
+            }
         }
         match status {
             // Wake-eligible: a plain `Waiting` (Category B producer) OR a

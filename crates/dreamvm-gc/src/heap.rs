@@ -5025,7 +5025,9 @@ pub struct ProcessRegionRecoverableOwnedTermTermBuildInstaller<'heap, 'roots> {
 /// Opaque destination-owned result of one committed direct term build.
 ///
 /// The value grants no execution-word projection. Its sole production
-/// consumer is the scheduler's move-only unpublished X0/result partition.
+/// consumer is the interpreter's holder-aware trap-result publisher, which
+/// validates either a saved direct process-BIF X0 continuation or the generic
+/// native/fiber X0 destination.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 #[doc(hidden)]

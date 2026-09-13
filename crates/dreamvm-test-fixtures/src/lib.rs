@@ -1136,10 +1136,12 @@ static PROCESS_INFO_BLOCKED_STATES_BEAM: &[u8] =
 /// transport oracle. The Rust harness fixes target and requester placement,
 /// while this module supplies a receive-parked target, an acknowledged
 /// ordinary marker, a real process-info caller, and caller-mailbox preservation
-/// across the request/reply trap. Real `exit(Target, kill)` callers prove
-/// single-request and same-sender request/terminal ordering. Hibernated,
-/// suspended, and sensitive targets cover off-slot service and OTP's diagnostic
-/// scrubbing rules. See `sources/process_info_selected_transport.erl`.
+/// across the request/reply trap. Real `exit(Target, kill)` callers preserve
+/// legacy/default parity coverage but remain outside the selected direct
+/// ProcessBIF cut, whose exact close tests inject the production signal shape.
+/// Hibernated, suspended, and sensitive targets cover off-slot service and
+/// OTP's diagnostic scrubbing rules. See
+/// `sources/process_info_selected_transport.erl`.
 static PROCESS_INFO_SELECTED_TRANSPORT_BEAM: &[u8] =
     include_bytes!("../fixtures/process_info_selected_transport.beam");
 

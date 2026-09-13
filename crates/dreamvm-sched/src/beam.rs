@@ -4421,6 +4421,29 @@ impl Scheduler {
         self.kernel.pids_with_pending_traps()
     }
 
+    /// Whether a real selected BEAM trap retains its exact direct ProcessBIF
+    /// continuation while parked.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn test_has_parked_direct_process_bif_trap(&self, pid: &DreamPid) -> bool {
+        self.kernel.test_has_parked_direct_process_bif_trap(pid)
+    }
+
+    /// Exercise the lower recovering trap-seat transaction without arming an
+    /// interpreter continuation. Real fixture tests cover the paired lane.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_install_pending_direct_process_bif_trap(
+        &mut self,
+        pid: &DreamPid,
+        future: dreamvm_process::TrapFuture,
+    ) -> Result<(), dreamvm_process::TrapFuture> {
+        self.claim_test_resident_home();
+        self.kernel
+            .test_install_pending_direct_process_bif_trap(pid, future)
+    }
+
     /// Borrow resident-independent process state during stopped scheduler-set
     /// assembly.
     pub(crate) fn process_state(&self) -> &dreamvm_process::ProcessState {

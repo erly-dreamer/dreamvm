@@ -977,20 +977,32 @@ result, and arms the generic same-IP terminal. Exact-key replacement does not
 reserve growth, and any fatal build or ownership rejection aborts before a
 dictionary write.
 
-Other selected process BIFs use a distinct lexical authority. All selected `Bif0`,
-external-call, tail-call, and `nif_start` process sites invoke the process table
-inside the active dispatcher over the existing X prefix and the slot's single
-`ProcessTermContext`; only true stateless BIFs retain the scheduler request and
-same-IP replay route. The scheduler receives one purpose-neutral completion,
-prepares its private result and any visible effect, installs the destination or
-trap seat first, and publishes the effect last. Fixed atoms publish through an
-owner-local immediate terminal, so a system-task request ID detach and its `ok`
-return do not require two complete inventories. A caught incident after effect
-publication consumes a prevalidated owner-exit carrier and cannot return to a
-BEAM catch. Tail completions retain only a scalar return continuation that the
-next immediate dispatcher prologue consumes through canonical return, including
-trace sentinels and call-time and call-memory accounting. No callback receives
-the run lease, process heap, or a legacy term slice.
+Other selected process BIFs use a distinct lexical authority. All selected
+`Bif0`, external-call, tail-call, and `nif_start` process sites invoke the
+process table inside the active dispatcher over the existing X prefix and the
+slot's single `ProcessTermContext`; only true stateless BIFs retain the
+scheduler request and same-IP replay route. The scheduler receives one
+purpose-neutral completion, prepares its private result and any visible
+effect, installs the destination or trap seat first, and publishes the effect
+last. Fixed atoms publish through an owner-local immediate terminal, so a
+system-task request ID detach and its `ok` return do not require two complete
+inventories. A caught incident after effect publication consumes a prevalidated
+owner-exit carrier and cannot return to a BEAM catch.
+
+A direct asynchronous ProcessBIF arms an interpreter-owned parked continuation
+before the scheduler makes its `TrapFuture` visible. The holder retains the
+exact ProcessBIF row, call and continuation coordinates, tail shape, prepared
+X0 destination, argument extent, and executable-generation borrow. It is
+thread-bound and contributes a typed zero to the complete root inventory;
+arguments remain in the parked interpreter's live X prefix. The pending-future
+seat returns the future intact on refusal so the caller can abort the holder
+before contained destruction. Ready, cancellation, kill, close, transaction
+failure, effect containment, and process teardown consume the paired future
+and holder exactly once. Normal completion publishes to the saved X0 before
+advancing the ordinary IP or arming canonical tail return. A fallible
+tail-return signal-service boundary keeps both the latch and exact dispatch
+owner for the retry. No callback receives the run lease, process heap, or a
+legacy term slice.
 
 The selected synchronous self-GC effect is a rootless exception to external
 effect preparation. Settlement first installs the `true` return and advances
@@ -1527,6 +1539,13 @@ is:
   signal when direct scheduling would violate signal order, and `schedule`,
   which handles incoming signals and executes queued system tasks before
   normal Erlang execution.
+- A running interpreter that reaches `ResidentSignalServiceBoundary` parks as
+  `Waiting` at the same IP and nominates General Service. That service folds an
+  already-resident Inbox signal even when no arrival claim remains. Retry keeps
+  the service and the same interpreter state; fatal fold closes immediately;
+  only a drained prefix reaches the ordinary Waiting wake policy. This also
+  preserves a completed direct ProcessBIF tail latch and its dispatch owner
+  across a signal-service boundary instead of replaying the original call.
 - Process introspection adds a stricter request-position boundary. Stable
   ingress commits only the prefix through the request and restores the
   untouched suffix at the producer front. The target fold pre-reserves both
@@ -1780,13 +1799,16 @@ recipe to one parked-resident `ResumeContext`, and records exactly one
 `Unattempted`, `Failed`, `Returned`, or `Raised` terminal. A return prepares a
 `PreparedTermBuildPlan` against the resident's complete mutable
 `RootInventory`, builds through its exact `ProcessTermScope`, and publishes the
-one unpublished output through the interpreter's X0 partition. A raise imports
-one-backing `OwnedException` roles through the same heap and inventory before
-installing `ResidentException`. The ordered-role raise terminal similarly
-imports every `OwnedTerm` role, applies one `PreparedTermBuildPlan`, and
-publishes the completed `ResidentException` in that same transaction. Recipe
-code receives no Process, heap, root slice, register, atom-table, or resident
-Store handle.
+one unpublished output through the interpreter's holder-aware publisher.
+Generic native and fiber traps retain X0. A direct ProcessBIF additionally
+validates the exact parked call and executable generation, then correlates the
+published destination with its private terminal latch before becoming
+Runnable. A raise imports one-backing `OwnedException` roles through the same
+heap and inventory before installing `ResidentException`. The ordered-role
+raise terminal similarly imports every `OwnedTerm` role, applies one
+`PreparedTermBuildPlan`, and publishes the completed `ResidentException` in
+that same transaction. Recipe code receives no Process, heap, root slice,
+register, atom-table, or resident Store handle.
 
 The explicit code service follows that same boundary. Its selected reply and
 retained `load_binary` purge terminal both move one `TrapCompletion`; named

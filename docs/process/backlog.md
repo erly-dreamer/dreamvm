@@ -528,16 +528,6 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
-- **Retain the exact direct selected ProcessBIF continuation across an async
-  trap.** The lexical call owner currently validates and advances when the
-  `TrapFuture` is installed, then is dropped before `resume_completed_traps`
-  publishes the completion through the generic X0-only trap destination.
-  Preserve the exact destination, guard, tail-return, module-owner, and call
-  coordinates until the ready recipe commits or the trap is cancelled. A
-  real-BEAM `process_info/2` oracle must cover `CallExt`, arbitrary-destination
-  BIF forms, and tail forms. The stale self value observed by the current
-  selected process-info oracle proves this boundary is incomplete, but does
-  not by itself prove that X0 publication is its only cause.
 - **Apply the external-function handler disposition to dynamic `apply/2`
   export misses.** `prepare_apply2_dispatch` correctly keeps a local closure's
   absent generation on the `undefined_lambda/3` path, and an absent external

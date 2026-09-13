@@ -1657,7 +1657,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
             concat!("install_resident_", "exception("),
             BTreeMap::from([
                 ("crates/dreamvm-interp/src/lib.rs".to_owned(), 12),
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 5),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 2),
                 (
                     "crates/dreamvm-sched/tests/selected_exception_terminal_source_guard.rs"
                         .to_owned(),
@@ -1666,11 +1666,6 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                 (
                     "crates/dreamvm-sched/tests/selected_port_upper_source_guard.rs".to_owned(),
                     1,
-                ),
-                (
-                    "crates/dreamvm-sched/tests/selected_trap_resume_terminal_source_guard.rs"
-                        .to_owned(),
-                    3,
                 ),
             ]),
             "only the interpreter and scheduler bounded resident exception terminals install the slot",
@@ -1997,7 +1992,7 @@ fn trap_resume_capabilities_are_pinned_before_scheduler_publication() {
 
     for (token, expected, message) in [
         (
-            concat!("trap_resume_result_", "partition("),
+            concat!("publish_parked_trap_", "return_build("),
             BTreeMap::from([
                 ("crates/dreamvm-interp/src/lib.rs".to_owned(), 1),
                 ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 3),
@@ -2011,7 +2006,7 @@ fn trap_resume_capabilities_are_pinned_before_scheduler_publication() {
                     1,
                 ),
             ]),
-            "the interpreter and scheduler selected terminal own unpublished X0 partitions",
+            "one holder-aware interpreter publisher owns every selected trap return",
         ),
         (
             concat!("install_parked_trap_", "return("),
@@ -2020,6 +2015,19 @@ fn trap_resume_capabilities_are_pinned_before_scheduler_publication() {
                 ("crates/dreamvm-sched/src/run_loop/drain.rs".to_owned(), 1),
             ]),
             "the private ResumeDestination has exact scheduler return transaction callers",
+        ),
+        (
+            concat!("publish_parked_trap_", "exception("),
+            BTreeMap::from([
+                ("crates/dreamvm-interp/src/lib.rs".to_owned(), 1),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 3),
+                (
+                    "crates/dreamvm-sched/tests/selected_trap_resume_terminal_source_guard.rs"
+                        .to_owned(),
+                    3,
+                ),
+            ]),
+            "one holder-aware interpreter publisher owns every selected trap exception",
         ),
         (
             concat!("install_parked_trap_", "exception("),

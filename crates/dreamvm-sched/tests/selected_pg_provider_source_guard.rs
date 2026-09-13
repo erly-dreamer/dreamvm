@@ -118,14 +118,31 @@ fn group_detachment_and_host_admission_follow_the_durable_trap() {
     assert!(pg < inventory && inventory < detach && detach < retained);
 
     let run_loop = include_str!("../src/run_loop/mod.rs");
-    let trap = run_loop
-        .find("finish_direct_process_bif_trap(call)")
-        .expect("trap installation");
-    let publish = run_loop[trap..]
+    let arm = run_loop
+        .find("task.interp.arm_direct_process_bif_trap(call)")
+        .expect("exact continuation arm");
+    let seat = run_loop[arm..]
+        .find("install_pending_direct_process_bif_trap(&erl_pid, future)")
+        .map(|offset| arm + offset)
+        .expect("recoverable future seat");
+    let publish = run_loop[seat..]
         .find("commit_running_selected_process_bif_effect(publication)")
-        .map(|offset| trap + offset)
+        .map(|offset| seat + offset)
         .expect("post-trap effect publication");
-    assert!(trap < publish);
+    assert!(arm < seat && seat < publish);
+    let refusal = &run_loop[seat..publish];
+    let abort = refusal
+        .find("abort_parked_direct_process_bif_trap()")
+        .expect("paired continuation abort");
+    let contained_drop = refusal[abort..]
+        .find("AssertUnwindSafe(|| drop(future))")
+        .map(|offset| abort + offset)
+        .expect("contained future retirement");
+    let failure = refusal[contained_drop..]
+        .find("install_running_resident_transaction_failure")
+        .map(|offset| contained_drop + offset)
+        .expect("defined transaction failure");
+    assert!(abort < contained_drop && contained_drop < failure);
 
     let commit = rust_item(kernel, "fn commit_prepared_selected_process_bif_effect(");
     assert!(commit.contains("producer.publish(group)?"));
@@ -170,7 +187,7 @@ fn notifications_restore_fifo_and_demonitor_flushes_before_return_publication() 
         .find("commit_resident_message_flush")
         .expect("allocation-free flush commit");
     let publish = resume
-        .find("trap_resume_result_partition().publish(built)")
+        .find("publish_parked_trap_return_build(built)")
         .expect("result publication");
     assert!(prepare_flush < build && build < commit_flush && commit_flush < publish);
 }

@@ -2,9 +2,10 @@
 //!
 //! Every process in these tests executes the pinned-OTP fixture. Rust fixes
 //! the two scheduler homes and controls which owner runs next, but it does not
-//! construct an interpreter program or publish a process signal directly.
-//! This makes the target request, the requester's trap, ordinary suffixes, and
-//! terminal exits travel through the production BEAM BIF and ingress paths.
+//! construct an interpreter program. Target requests, requester traps, and
+//! ordinary suffixes travel through the production BEAM BIF and ingress paths.
+//! The closed and fatal continuation cases each inject one production exit
+//! signal because selected `exit/2` remains outside this cut.
 //!
 //! OTP 29.0.5 authorities:
 //!
@@ -18,48 +19,307 @@
 #![cfg(feature = "term-heap-kernel-migration")]
 
 use std::collections::HashMap;
+#[cfg(feature = "test-observability")]
+use std::future::Future;
+#[cfg(feature = "test-observability")]
+use std::pin::Pin;
+use std::process::Command;
+#[cfg(feature = "test-observability")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "test-observability")]
+use std::task::{Context, Poll};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
 use dreamvm_code_server::ActivatedExecutionModule;
-use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::{ProcessExecutionRootKind, ProcessStatus, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason, SchedulerSet};
-use dreamvm_term::{
-    OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Pid as DreamPid, Term, VmIdentityDomain,
+use dreamvm_error::BifVisibility;
+#[cfg(feature = "test-observability")]
+use dreamvm_error::{
+    Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeFailureKind, ResumeRecipe,
+    TrapCompletion, TrapFuture,
 };
+use dreamvm_ir::{DreamModule, Instruction, lower};
+use dreamvm_process::{ProcessExecutionRootKind, ProcessPriority, ProcessStatus, SpawnOpts};
+use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason, SchedulerSet};
+#[cfg(feature = "test-observability")]
+use dreamvm_term::RegionSetTermBuildRejection;
+use dreamvm_term::{
+    BifResolver, OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Pid as DreamPid,
+    VmIdentityDomain,
+};
+use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 const CALLER_HOME: usize = 0;
 const TARGET_HOME: usize = 1;
 const DRIVE_BUDGET: usize = 4_000;
+const FIXTURE: &str = "process_info_selected_transport";
 
 type LocalPidKey = (u32, u32);
 type Placement = Arc<Mutex<HashMap<LocalPidKey, usize>>>;
+
+#[cfg(feature = "test-observability")]
+struct HostilePendingTrap {
+    dropped: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "test-observability")]
+impl Future for HostilePendingTrap {
+    type Output = TrapCompletion;
+
+    fn poll(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Pending
+    }
+}
+
+#[cfg(feature = "test-observability")]
+impl Drop for HostilePendingTrap {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+        panic!("hostile refused trap future drop");
+    }
+}
+
+#[cfg(feature = "test-observability")]
+fn hostile_pending_trap(dropped: Arc<AtomicBool>) -> TrapFuture {
+    Box::pin(HostilePendingTrap { dropped })
+}
+
+#[cfg(feature = "test-observability")]
+struct UnattemptedTrapRecipe;
+
+#[cfg(feature = "test-observability")]
+impl ResumeRecipe for UnattemptedTrapRecipe {
+    fn resume(
+        self: Box<Self>,
+        _context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        Err(ResumeFailure::new(ResumeFailureKind::Build, false))
+    }
+}
+
+#[cfg(feature = "test-observability")]
+struct CommitThenPanicTrapRecipe;
+
+#[cfg(feature = "test-observability")]
+impl ResumeRecipe for CommitThenPanicTrapRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        let _committed = context.return_term(|builder, roots| {
+            debug_assert!(roots.is_empty());
+            let value = builder.atom(Atom::known("committed_before_panic"))?;
+            builder.select_result(value)
+        })?;
+        panic!("resume recipe panicked after committing its return")
+    }
+}
 
 fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> LocalPidKey {
     pid.local_parts(domain)
         .expect("the deterministic placement table only contains local pids")
 }
 
-fn atom(name: &str) -> Term {
-    Term::atom(Atom::from_utf8(name.as_bytes()).expect("fixture atoms are ASCII"))
+fn atom(name: &str) -> EtfTerm {
+    EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).expect("fixture atoms are ASCII"))
 }
 
-fn atom_list(names: &[&str]) -> Term {
-    names
-        .iter()
-        .rev()
-        .fold(Term::nil(), |tail, name| Term::cons(atom(name), tail))
+fn atom_list(names: &[&str]) -> EtfTerm {
+    EtfTerm::List {
+        elements: names.iter().map(|name| atom(name)).collect(),
+        tail: Box::new(EtfTerm::Nil),
+    }
 }
 
-fn lower_fixture(atoms: &AtomTable, bifs: &BifTable) -> DreamModule {
+fn fixture_bif_table() -> BifTable {
+    fn unexpected_fixture_bif<'call>(
+        call: &mut NativeCall<'call>,
+        _args: BifArgs<'call>,
+    ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+        call.raise(ExceptionSpec::Badarg)
+            .expect("the fixture-only selected terminal installs")
+    }
+
+    let mut table = BifTable::new();
+    table.extend_process_bif_resolver();
+    for (module, function, arity) in [
+        ("erlang", "process_info", 2),
+        ("erts_internal", "request_system_task", 3),
+    ] {
+        let module = Atom::from_utf8(module.as_bytes()).expect("selected process BIF module atom");
+        let function =
+            Atom::from_utf8(function.as_bytes()).expect("selected process BIF function atom");
+        assert!(
+            table
+                .resolve_process_bif_index(&module, &function, arity)
+                .is_some(),
+            "the fixture target {module}:{function}/{arity} must retain its real process-BIF row",
+        );
+    }
+    // Runtime support modules call these non-target predicates and arithmetic
+    // rows while lowering their IO and distribution-controller processes.
+    // Keep the fail-closed stand-ins deliberately narrower than the
+    // ProcessBIFs this oracle exercises.
+    let missing = [
+        ("erlang", "is_pid", 1),
+        ("erlang", "-", 2),
+        ("erlang", "+", 2),
+    ]
+    .into_iter()
+    .filter(|&(module, function, arity)| {
+        let module = Atom::from_utf8(module.as_bytes()).expect("canonical module atom");
+        let function = Atom::from_utf8(function.as_bytes()).expect("canonical function atom");
+        table.resolve_bif(&module, &function, arity).is_none()
+            && table
+                .resolve_process_bif_index(&module, &function, arity)
+                .is_none()
+    })
+    .map(|(module, function, arity)| BifRegistration {
+        module,
+        function,
+        arity,
+        cost_model: BifCostModel::Constant(1),
+        func: unexpected_fixture_bif,
+        cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+        capability: None,
+        visibility: BifVisibility::Public,
+        native_impl: env!("CARGO_PKG_NAME"),
+        origin: module_path!(),
+    })
+    .collect::<Vec<_>>();
+    table.extend_entries(missing);
+    table
+}
+
+fn lower_fixture(bifs: &BifTable) -> DreamModule {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
         "process_info_selected_transport",
     ))
     .expect("parse process_info_selected_transport.beam");
     lower(&repr, bifs).expect("lower process-info transport fixture")
+}
+
+fn function_body<'module>(
+    module: &'module DreamModule,
+    name: &str,
+    arity: u32,
+) -> &'module [Instruction] {
+    let name = Atom::from_utf8(name.as_bytes()).expect("fixture function name is an atom");
+    let start = module
+        .resolve_function(&name, arity)
+        .unwrap_or_else(|| panic!("fixture must define {name}/{arity}"));
+    let end = module.instructions[start..]
+        .iter()
+        .position(|instruction| matches!(instruction, Instruction::FuncInfo { .. }))
+        .map_or(module.instructions.len(), |offset| start + offset);
+    &module.instructions[start..end]
+}
+
+fn assert_direct_process_info_call_sites() {
+    let bifs = fixture_bif_table();
+    let process_info = bifs
+        .resolve_process_bif_index(&Atom::known("erlang"), &Atom::known("process_info"), 2)
+        .expect("selected process-BIF resolver owns process_info/2");
+    let module = lower_fixture(&bifs);
+    for (name, arity, tail) in [("probe", 3, false), ("probe_tail", 2, true)] {
+        let body = function_body(&module, name, arity);
+        let sites = body
+            .iter()
+            .filter_map(|instruction| match instruction {
+                Instruction::CallExt { arity: 2, dest } if !tail => Some(dest),
+                Instruction::CallExtOnly { arity: 2, dest } if tail => Some(dest),
+                _ => None,
+            })
+            .filter(|dest| {
+                module
+                    .atom(dest.module)
+                    .is_some_and(|atom| atom.as_str() == "erlang")
+                    && module
+                        .atom(dest.function)
+                        .is_some_and(|atom| atom.as_str() == "process_info")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sites.len(), 1, "{name}/{arity} has one process_info/2 site");
+        let site = sites[0];
+        assert!(site.bif_ref().is_none());
+        assert_eq!(site.process_bif_index(), Some(process_info));
+        assert!(
+            body.iter().all(|instruction| !matches!(
+                instruction,
+                Instruction::Bif1 { .. }
+                    | Instruction::Bif2 { .. }
+                    | Instruction::Bif3 { .. }
+                    | Instruction::GcBif1 { .. }
+                    | Instruction::GcBif2 { .. }
+                    | Instruction::GcBif3 { .. }
+            )),
+            "OTP lowers the trapping process BIF through an external call, never an inline BIF opcode",
+        );
+    }
+
+    let request_system_task = bifs
+        .resolve_process_bif_index(
+            &Atom::known("erts_internal"),
+            &Atom::known("request_system_task"),
+            3,
+        )
+        .expect("selected process-BIF resolver owns request_system_task/3");
+    let requester = function_body(&module, "gc_requester", 1);
+    assert_eq!(
+        requester
+            .iter()
+            .filter(|instruction| {
+                let Instruction::CallExt { arity: 3, dest } = instruction else {
+                    return false;
+                };
+                module
+                    .atom(dest.module)
+                    .is_some_and(|atom| atom.as_str() == "erts_internal")
+                    && module
+                        .atom(dest.function)
+                        .is_some_and(|atom| atom.as_str() == "request_system_task")
+                    && dest.bif_ref().is_none()
+                    && dest.process_bif_index() == Some(request_system_task)
+            })
+            .count(),
+        1,
+        "the GC requester uses one exact selected process-BIF system task",
+    );
+}
+
+fn run_pinned_otp_direct_continuations() -> Option<String> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,{FIXTURE}}} = code:load_abs(\"{}\"), \
+         Target = spawn(fun() -> receive stop -> ok end end), \
+         NonTail = {FIXTURE}:probe(self(),Target,message_queue_len), \
+         receive NonTail -> ok end, \
+         Tail = {FIXTURE}:probe_tail(Target,message_queue_len), \
+         Target ! stop, \
+         io:format(\"~0p~n\",[{{element(4,NonTail),Tail}}]), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP direct process-BIF continuation oracle");
+    assert!(
+        output.status.success(),
+        "OTP direct process-BIF continuation oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
 }
 
 struct Scenario {
@@ -71,8 +331,8 @@ struct Scenario {
 impl Scenario {
     fn new() -> Self {
         let atoms = AtomTable::default();
-        let bifs = BifTable::new();
-        let module = lower_fixture(&atoms, &bifs);
+        let bifs = fixture_bif_table();
+        let module = lower_fixture(&bifs);
         let mut primary = Scheduler::new(atoms, bifs);
         let module = primary
             .activate_portable_module(Arc::new(module))
@@ -113,16 +373,26 @@ impl Scenario {
         }
     }
 
-    fn spawn_fixture(&mut self, home: usize, function: &str, args: Vec<Term>) -> DreamPid {
+    fn spawn_fixture(&mut self, home: usize, function: &str, args: Vec<EtfTerm>) -> DreamPid {
+        self.spawn_fixture_with_opts(home, function, args, SpawnOpts::default())
+    }
+
+    fn spawn_fixture_with_opts(
+        &mut self,
+        home: usize,
+        function: &str,
+        args: Vec<EtfTerm>,
+        opts: SpawnOpts,
+    ) -> DreamPid {
         let function = self.schedulers[home]
             .atom_table()
             .intern(function)
             .expect("intern fixture function");
-        let pid = self.schedulers[home].spawn_activated_module(
-            Arc::clone(&self.module),
-            EntryPoint { function, args },
-            SpawnOpts::default(),
-        );
+        let entry = self.schedulers[home]
+            .prepare_selected_direct_entry(function, &args)
+            .expect("prepare selected process-info fixture arguments");
+        let pid =
+            self.schedulers[home].spawn_activated_module(Arc::clone(&self.module), entry, opts);
         self.placement
             .lock()
             .expect("placement table poisoned")
@@ -144,7 +414,7 @@ impl Scenario {
         let target = self.spawn_fixture(
             TARGET_HOME,
             "target",
-            vec![Term::pid(ready_observer.clone())],
+            vec![EtfTerm::Pid(ready_observer.to_erly())],
         );
         self.drive_until_status(TARGET_HOME, &target, ProcessStatus::Waiting);
         let exits = self.drive_until_exits(&[ready_observer.clone()]);
@@ -164,7 +434,7 @@ impl Scenario {
         let target = self.spawn_fixture(
             TARGET_HOME,
             "hibernated_target",
-            vec![Term::pid(ready_observer.clone())],
+            vec![EtfTerm::Pid(ready_observer.to_erly())],
         );
         self.drive_until_status(TARGET_HOME, &target, ProcessStatus::Hibernated);
         let exits = self.drive_until_exits(&[ready_observer.clone()]);
@@ -183,7 +453,7 @@ impl Scenario {
         let target = self.spawn_fixture(
             TARGET_HOME,
             "sensitive_target",
-            vec![Term::pid(ready_observer.clone())],
+            vec![EtfTerm::Pid(ready_observer.to_erly())],
         );
         self.drive_until_status(TARGET_HOME, &target, ProcessStatus::Waiting);
         let exits = self.drive_until_exits(&[ready_observer.clone()]);
@@ -250,6 +520,17 @@ impl Scenario {
                         );
                         exits.insert(pid, decode_owned(value));
                     }
+                    RunResult::Exception(
+                        pid,
+                        dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                    ) if awaited.iter().any(|awaited| awaited == &pid) => {
+                        let (class, flags, reason, stacktrace) = exception.into_parts();
+                        panic!(
+                            "awaited fixture process {pid:?} raised {class:?}/{flags:?}: reason={:?} stacktrace={:?}",
+                            decode_owned(reason),
+                            decode_owned(stacktrace),
+                        )
+                    }
                     RunResult::Exception(pid, error)
                         if awaited.iter().any(|awaited| awaited == &pid) =>
                     {
@@ -267,6 +548,98 @@ impl Scenario {
         }
         let missing: Vec<_> = awaited.iter().filter(|pid| !exits.contains(pid)).collect();
         panic!("fixture processes did not exit within the drive budget: {missing:?}");
+    }
+
+    fn drive_home_until_exits(&mut self, home: usize, awaited: &[DreamPid]) -> ExitSet {
+        let mut exits = ExitSet::default();
+        for _ in 0..DRIVE_BUDGET {
+            match self.schedulers[home].run_one() {
+                RunResult::Exited(pid, reason, value)
+                    if awaited.iter().any(|awaited| awaited == &pid) =>
+                {
+                    assert!(
+                        matches!(&reason, SchedulerExitReason::Normal),
+                        "awaited fixture process {pid:?} exited abnormally: {reason:?}"
+                    );
+                    exits.insert(pid, decode_owned(value));
+                }
+                RunResult::Exception(
+                    pid,
+                    dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                ) if awaited.iter().any(|awaited| awaited == &pid) => {
+                    let (class, flags, reason, stacktrace) = exception.into_parts();
+                    panic!(
+                        "awaited fixture process {pid:?} raised {class:?}/{flags:?}: reason={:?} stacktrace={:?}",
+                        decode_owned(reason),
+                        decode_owned(stacktrace),
+                    )
+                }
+                RunResult::Exception(pid, error)
+                    if awaited.iter().any(|awaited| awaited == &pid) =>
+                {
+                    panic!("awaited fixture process {pid:?} raised: {error:?}")
+                }
+                RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                    panic!("node terminated while driving one fixture home")
+                }
+                _ => {}
+            }
+            if awaited.iter().all(|pid| exits.contains(pid)) {
+                return exits;
+            }
+        }
+        let missing: Vec<_> = awaited.iter().filter(|pid| !exits.contains(pid)).collect();
+        panic!(
+            "fixture processes did not exit on home {home} within the drive budget: {missing:?}"
+        );
+    }
+
+    #[cfg(feature = "test-observability")]
+    fn drive_home_until_exception(
+        &mut self,
+        home: usize,
+        awaited: &DreamPid,
+    ) -> dreamvm_interp::InterpError {
+        for _ in 0..DRIVE_BUDGET {
+            match self.schedulers[home].run_one() {
+                RunResult::Exception(pid, error) if &pid == awaited => return error,
+                RunResult::Exited(pid, reason, _) if &pid == awaited => {
+                    panic!("fixture process {pid:?} exited instead of raising: {reason:?}")
+                }
+                RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                    panic!("node terminated while driving one fixture exception")
+                }
+                _ => {}
+            }
+        }
+        panic!("fixture process {awaited:?} did not raise within the drive budget");
+    }
+
+    #[cfg(feature = "test-observability")]
+    fn drain_target_request(&mut self, target: &DreamPid) {
+        for _ in 0..DRIVE_BUDGET {
+            match self.schedulers[TARGET_HOME].run_one() {
+                RunResult::Exception(pid, error) if &pid == target => {
+                    panic!("process-info target raised while retiring its request: {error:?}")
+                }
+                RunResult::Exited(pid, reason, _) if &pid == target => {
+                    panic!("process-info target exited while retiring its request: {reason:?}")
+                }
+                RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                    panic!("node terminated while retiring the process-info request")
+                }
+                _ => {}
+            }
+            if self.schedulers[TARGET_HOME]
+                .test_with_resident(target, |process| {
+                    process.status == ProcessStatus::Waiting && process.pending_signal_len() == 0
+                })
+                .unwrap_or(false)
+            {
+                return;
+            }
+        }
+        panic!("process-info target did not retire its accepted request");
     }
 
     fn settle(&mut self, rounds: usize) {
@@ -448,6 +821,13 @@ fn assert_waiting_snapshot(value: &Value) {
     );
 }
 
+fn assert_empty_message_queue_snapshot(value: &Value) {
+    assert_eq!(
+        value,
+        &Value::tuple(vec![Value::atom("message_queue_len"), Value::Small(0),])
+    );
+}
+
 fn envelope_fields<'a>(value: &'a Value, tag: &str, arity: usize) -> &'a [Value] {
     let Value::Tuple(fields) = value else {
         panic!("expected {tag} envelope, found {value:?}");
@@ -457,25 +837,405 @@ fn envelope_fields<'a>(value: &'a Value, tag: &str, arity: usize) -> &'a [Value]
     fields
 }
 
-fn info_items() -> Term {
+fn info_items() -> EtfTerm {
     atom_list(&["status", "messages", "message_queue_len"])
 }
 
-fn run_probe(scenario: &mut Scenario, target: &DreamPid, items: Term) -> Value {
+fn run_probe(scenario: &mut Scenario, target: &DreamPid, items: EtfTerm) -> Value {
     let observer = scenario.spawn_observer();
     let requester = scenario.spawn_fixture(
         CALLER_HOME,
         "probe",
         vec![
-            Term::pid(observer.clone()),
-            Term::pid(target.clone()),
+            EtfTerm::Pid(observer.to_erly()),
+            EtfTerm::Pid(target.to_erly()),
             items,
         ],
     );
     scenario.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
+    #[cfg(feature = "test-observability")]
+    {
+        assert!(
+            scenario.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(&requester)
+        );
+        assert_eq!(
+            scenario.schedulers[CALLER_HOME]
+                .test_with_resident(&requester, |process| process.pending_trap.is_some()),
+            Some(true),
+        );
+    }
     let exits = scenario.drive_until_exits(&[requester.clone(), observer.clone()]);
     assert_eq!(exits.value(&requester), exits.value(&observer));
+    assert!(
+        !scenario.schedulers[CALLER_HOME].test_contains_resident(&requester),
+        "one resumed non-tail continuation exits once and retains no parked holder",
+    );
     exits.value(&requester).clone()
+}
+
+#[test]
+fn direct_process_bif_non_tail_and_tail_continuations_resume_once() {
+    let Some(otp) = run_pinned_otp_direct_continuations() else {
+        eprintln!("skipping pinned OTP comparison: OTP toolchain unavailable");
+        return;
+    };
+    assert_eq!(
+        otp, "{{message_queue_len,0},{message_queue_len,0}}\n",
+        "pinned OTP defines both direct continuation results",
+    );
+    assert_direct_process_info_call_sites();
+
+    let mut ordinary = Scenario::new();
+    let target = ordinary.spawn_target();
+    let reply = run_probe(&mut ordinary, &target, atom("message_queue_len"));
+    let reply = envelope_fields(&reply, "process_info_reply", 4);
+    assert_eq!(reply[2], Value::Pid(target));
+    assert_empty_message_queue_snapshot(&reply[3]);
+
+    let mut tail = Scenario::new();
+    let target = tail.spawn_target();
+    let requester = tail.spawn_fixture(
+        CALLER_HOME,
+        "probe_tail",
+        vec![EtfTerm::Pid(target.to_erly()), atom("message_queue_len")],
+    );
+    tail.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
+    #[cfg(feature = "test-observability")]
+    {
+        assert!(tail.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(&requester));
+        assert_eq!(
+            tail.schedulers[CALLER_HOME]
+                .test_with_resident(&requester, |process| process.pending_trap.is_some()),
+            Some(true),
+        );
+    }
+    let exits = tail.drive_until_exits(&[requester.clone()]);
+    assert_empty_message_queue_snapshot(exits.value(&requester));
+    assert!(
+        !tail.schedulers[CALLER_HOME].test_contains_resident(&requester),
+        "one resumed tail continuation exits once and retains no parked holder",
+    );
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn direct_process_bif_continuation_survives_requested_major_gc_while_parked() {
+    assert_direct_process_info_call_sites();
+
+    let mut scenario = Scenario::new();
+    let target = scenario.spawn_target();
+    let observer = scenario.spawn_observer();
+    let requester = scenario.spawn_fixture(
+        CALLER_HOME,
+        "probe",
+        vec![
+            EtfTerm::Pid(observer.to_erly()),
+            EtfTerm::Pid(target.to_erly()),
+            atom("message_queue_len"),
+        ],
+    );
+    scenario.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
+    assert!(scenario.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(&requester));
+    assert_eq!(
+        scenario.schedulers[CALLER_HOME]
+            .test_with_resident(&requester, |process| process.pending_trap.is_some()),
+        Some(true),
+    );
+
+    let collections_before = scenario.schedulers[CALLER_HOME]
+        .vm_registries()
+        .gc_accounting
+        .totals()
+        .0;
+    let collector = scenario.spawn_fixture_with_opts(
+        CALLER_HOME,
+        "gc_requester",
+        vec![EtfTerm::Pid(requester.to_erly())],
+        SpawnOpts {
+            priority: Some(ProcessPriority::High),
+            min_heap_size: Some(100_000),
+            ..SpawnOpts::default()
+        },
+    );
+    let collected = scenario.drive_home_until_exits(CALLER_HOME, &[collector.clone()]);
+    assert_eq!(collected.value(&collector), &Value::atom("ok"));
+    assert_eq!(
+        scenario.schedulers[CALLER_HOME]
+            .vm_registries()
+            .gc_accounting
+            .totals()
+            .0,
+        collections_before + 1,
+        "the real system task collects the parked caller exactly once",
+    );
+    assert_eq!(
+        scenario.schedulers[CALLER_HOME]
+            .test_with_resident(&requester, |process| process.status.clone()),
+        Some(ProcessStatus::TrapWaiting),
+        "the withheld process-info target cannot complete the parked call",
+    );
+    assert!(scenario.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(&requester));
+
+    let exits = scenario.drive_until_exits(&[requester.clone(), observer.clone()]);
+    assert_eq!(exits.value(&requester), exits.value(&observer));
+    let reply = envelope_fields(exits.value(&requester), "process_info_reply", 4);
+    assert_eq!(reply[2], Value::Pid(target));
+    assert_empty_message_queue_snapshot(&reply[3]);
+    assert!(!scenario.schedulers[CALLER_HOME].test_contains_resident(&requester));
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn direct_process_bif_trap_seat_returns_every_refused_future_intact() {
+    let mut scheduler = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let resident = scheduler.test_admit_resident(SpawnOpts::default());
+
+    let installed: TrapFuture = Box::pin(std::future::pending());
+    assert!(
+        scheduler
+            .test_install_pending_direct_process_bif_trap(&resident, installed)
+            .is_ok()
+    );
+    assert_eq!(
+        scheduler.test_with_resident(&resident, |process| {
+            (process.status.clone(), process.pending_trap.is_some())
+        }),
+        Some((ProcessStatus::TrapWaiting, true)),
+        "the successful lower seat publishes the exact future and trap status",
+    );
+
+    let occupied_drop = Arc::new(AtomicBool::new(false));
+    let occupied = scheduler
+        .test_install_pending_direct_process_bif_trap(
+            &resident,
+            hostile_pending_trap(Arc::clone(&occupied_drop)),
+        )
+        .expect_err("an occupied trap seat must return the candidate future");
+    assert!(!occupied_drop.load(Ordering::SeqCst));
+    assert_eq!(
+        scheduler.test_take_pending_trap_pids(),
+        vec![resident.clone()]
+    );
+    assert!(
+        scheduler.test_take_pending_trap_pids().is_empty(),
+        "an occupied refusal cannot duplicate the sole pending-trap index",
+    );
+    let occupied_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(occupied)));
+    assert!(occupied_panic.is_err());
+    assert!(occupied_drop.load(Ordering::SeqCst));
+
+    let mut foreign_scheduler = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    let absent = foreign_scheduler.test_admit_resident(SpawnOpts::default());
+    let absent_drop = Arc::new(AtomicBool::new(false));
+    let absent_future = scheduler
+        .test_install_pending_direct_process_bif_trap(
+            &absent,
+            hostile_pending_trap(Arc::clone(&absent_drop)),
+        )
+        .expect_err("an absent resident must return the candidate future");
+    assert!(!absent_drop.load(Ordering::SeqCst));
+    let absent_panic =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(absent_future)));
+    assert!(absent_panic.is_err());
+    assert!(absent_drop.load(Ordering::SeqCst));
+}
+
+#[cfg(feature = "test-observability")]
+fn assert_parked_direct_process_bif_terminal(completion: TrapCompletion, expected_reason: &str) {
+    let mut scenario = Scenario::new();
+    let target = scenario.spawn_target();
+    let requester = scenario.spawn_fixture(
+        CALLER_HOME,
+        "probe_tail",
+        vec![EtfTerm::Pid(target.to_erly()), atom("message_queue_len")],
+    );
+    scenario.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
+    assert!(scenario.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(&requester));
+    assert_eq!(
+        scenario.schedulers[CALLER_HOME]
+            .test_with_resident(&requester, |process| process.pending_trap.is_some()),
+        Some(true),
+    );
+
+    let parked = scenario.schedulers[CALLER_HOME]
+        .test_with_resident_mut_preserving_membership(&requester, |process| {
+            process
+                .pending_trap
+                .replace(Box::pin(std::future::ready(completion)))
+        })
+        .flatten()
+        .expect("the real ProcessBIF trap retains its original pending future");
+    drop(parked);
+    let error = scenario.drive_home_until_exception(CALLER_HOME, &requester);
+    let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error else {
+        panic!("direct ProcessBIF completion installed the wrong failure: {error:?}");
+    };
+    let (class, _flags, reason, _stacktrace) = exception.into_parts();
+    assert_eq!(class, Class::Error);
+    assert_eq!(decode_owned(reason), Value::atom(expected_reason));
+    assert!(!scenario.schedulers[CALLER_HOME].test_contains_resident(&requester));
+
+    scenario.drain_target_request(&target);
+    for _ in 0..8 {
+        match scenario.schedulers[CALLER_HOME].run_one() {
+            RunResult::Exited(pid, _, _) | RunResult::Exception(pid, _) if pid == requester => {
+                panic!("one consumed direct ProcessBIF holder published a duplicate terminal")
+            }
+            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                panic!("node terminated while checking the consumed direct ProcessBIF holder")
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn direct_process_bif_holder_correlates_raised_failed_and_unattempted_latches() {
+    assert_parked_direct_process_bif_terminal(
+        TrapCompletion::Resume(dreamvm_error::resume::raise_build(
+            Class::Error,
+            |builder| {
+                let reason = builder.atom(Atom::known("injected_process_bif_raise"))?;
+                builder.select_result(reason)
+            },
+        )),
+        "injected_process_bif_raise",
+    );
+    assert_parked_direct_process_bif_terminal(
+        TrapCompletion::Resume(dreamvm_error::resume::return_build(|_builder| {
+            Err(RegionSetTermBuildRejection::Allocation)
+        })),
+        "system_limit",
+    );
+    assert_parked_direct_process_bif_terminal(
+        TrapCompletion::Resume(Box::new(UnattemptedTrapRecipe)),
+        "system_limit",
+    );
+
+    let mut scenario = Scenario::new();
+    let target = scenario.spawn_target();
+    let requester = scenario.spawn_fixture(
+        CALLER_HOME,
+        "probe_tail",
+        vec![EtfTerm::Pid(target.to_erly()), atom("message_queue_len")],
+    );
+    scenario.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
+    assert!(scenario.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(&requester));
+    let parked = scenario.schedulers[CALLER_HOME]
+        .test_with_resident_mut_preserving_membership(&requester, |process| {
+            process
+                .pending_trap
+                .replace(Box::pin(std::future::ready(TrapCompletion::Resume(
+                    Box::new(CommitThenPanicTrapRecipe),
+                ))))
+        })
+        .flatten()
+        .expect("the real ProcessBIF trap retains its original pending future");
+    drop(parked);
+    let exits = scenario.drive_home_until_exits(CALLER_HOME, &[requester.clone()]);
+    assert_eq!(
+        exits.value(&requester),
+        &Value::atom("committed_before_panic")
+    );
+    assert!(!scenario.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(&requester));
+    scenario.drain_target_request(&target);
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn trapped_abnormal_exit_closes_one_parked_direct_process_bif_continuation() {
+    let mut scenario = Scenario::new();
+    let target = scenario.spawn_target();
+    let requester = scenario.spawn_fixture(
+        CALLER_HOME,
+        "probe_tail",
+        vec![EtfTerm::Pid(target.to_erly()), atom("message_queue_len")],
+    );
+    scenario.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
+    assert!(scenario.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(&requester));
+    assert_eq!(
+        scenario.schedulers[CALLER_HOME]
+            .test_with_resident(&requester, |process| process.pending_trap.is_some()),
+        Some(true),
+    );
+    scenario.schedulers[CALLER_HOME]
+        .test_with_resident_mut_preserving_membership(&requester, |process| {
+            process.flags.trap_exit = true;
+        })
+        .expect("the parked requester remains on its exact owner");
+
+    assert!(
+        scenario.schedulers[CALLER_HOME].test_with_resident_ops(|residents| {
+            residents.enqueue_exit_signal(
+                &requester,
+                target.clone(),
+                dreamvm_process::ExitReason::SystemLimit,
+                false,
+                false,
+            )
+        })
+    );
+    scenario.schedulers[CALLER_HOME].wake_for_signal(requester.clone());
+    let exits = scenario.drive_home_until_exits(CALLER_HOME, &[requester.clone()]);
+    assert_eq!(
+        exits.value(&requester),
+        &Value::tuple(vec![Value::atom("error"), Value::atom("closed")]),
+    );
+    assert!(!scenario.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(&requester));
+    assert!(!scenario.schedulers[CALLER_HOME].test_contains_resident(&requester));
+    scenario.drain_target_request(&target);
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn fatal_exit_retires_one_parked_direct_process_bif_continuation() {
+    let mut scenario = Scenario::new();
+    let target = scenario.spawn_target();
+    let requester = scenario.spawn_fixture(
+        CALLER_HOME,
+        "probe_tail",
+        vec![EtfTerm::Pid(target.to_erly()), atom("message_queue_len")],
+    );
+    scenario.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
+    assert!(scenario.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(&requester));
+    assert_eq!(
+        scenario.schedulers[CALLER_HOME]
+            .test_with_resident(&requester, |process| process.pending_trap.is_some()),
+        Some(true),
+    );
+
+    // Selected `exit/2` is outside this cut. Inject the same production
+    // direct-kill signal shape that its owner-side implementation publishes,
+    // then apply the normal signal wake gate.
+    assert!(
+        scenario.schedulers[CALLER_HOME].test_with_resident_ops(|residents| {
+            residents.enqueue_exit_signal(
+                &requester,
+                target.clone(),
+                dreamvm_process::ExitReason::Kill,
+                false,
+                false,
+            )
+        })
+    );
+    scenario.schedulers[CALLER_HOME].wake_for_signal(requester.clone());
+    scenario.drive_until_absent(CALLER_HOME, &requester);
+    assert!(!scenario.schedulers[CALLER_HOME].test_has_parked_direct_process_bif_trap(&requester));
+
+    scenario.drain_target_request(&target);
+    let conserved = scenario.schedulers[TARGET_HOME]
+        .test_with_resident(&target, |process| {
+            (
+                process.status.clone(),
+                process.pending_introspect_is_empty(),
+                process
+                    .execution_root_counts()
+                    .get(ProcessExecutionRootKind::ResidentIntrospectSource),
+            )
+        })
+        .expect("the live target retires the dead requester's source");
+    assert_eq!(conserved, (ProcessStatus::Waiting, true, 0));
 }
 
 #[test]
@@ -485,7 +1245,7 @@ fn self_status_is_running_in_singleton_and_list_forms() {
     let requester = scenario.spawn_fixture(
         CALLER_HOME,
         "self_status",
-        vec![Term::pid(observer.clone())],
+        vec![EtfTerm::Pid(observer.to_erly())],
     );
     let exits = scenario.drive_until_exits(&[requester.clone(), observer.clone()]);
     assert_eq!(exits.value(&requester), exits.value(&observer));
@@ -510,8 +1270,8 @@ fn request_cutoff_excludes_later_ordinary_suffix_and_reports_waiting() {
         CALLER_HOME,
         "probe",
         vec![
-            Term::pid(reply_observer.clone()),
-            Term::pid(target.clone()),
+            EtfTerm::Pid(reply_observer.to_erly()),
+            EtfTerm::Pid(target.to_erly()),
             info_items(),
         ],
     );
@@ -523,8 +1283,8 @@ fn request_cutoff_excludes_later_ordinary_suffix_and_reports_waiting() {
         CALLER_HOME,
         "marker",
         vec![
-            Term::pid(marker_observer.clone()),
-            Term::pid(target.clone()),
+            EtfTerm::Pid(marker_observer.to_erly()),
+            EtfTerm::Pid(target.to_erly()),
             marker,
         ],
     );
@@ -563,8 +1323,8 @@ fn caller_ingress_reply_preserves_an_earlier_caller_mailbox_message() {
         CALLER_HOME,
         "probe_with_prequeued_marker",
         vec![
-            Term::pid(observer.clone()),
-            Term::pid(target.clone()),
+            EtfTerm::Pid(observer.to_erly()),
+            EtfTerm::Pid(target.to_erly()),
             info_items(),
             atom("before_reply"),
         ],
@@ -594,8 +1354,8 @@ fn same_sender_request_and_kill_order_is_observable_in_both_directions() {
         CALLER_HOME,
         "request_then_kill",
         vec![
-            Term::pid(observer.clone()),
-            Term::pid(target.clone()),
+            EtfTerm::Pid(observer.to_erly()),
+            EtfTerm::Pid(target.to_erly()),
             info_items(),
         ],
     );
@@ -616,8 +1376,8 @@ fn same_sender_request_and_kill_order_is_observable_in_both_directions() {
         CALLER_HOME,
         "kill_then_request",
         vec![
-            Term::pid(observer.clone()),
-            Term::pid(target.clone()),
+            EtfTerm::Pid(observer.to_erly()),
+            EtfTerm::Pid(target.to_erly()),
             info_items(),
         ],
     );
@@ -640,7 +1400,10 @@ fn dead_target_returns_undefined_and_dead_requester_leaves_no_reply_root() {
     let killer = dead_target.spawn_fixture(
         CALLER_HOME,
         "killer",
-        vec![Term::pid(kill_observer.clone()), Term::pid(target.clone())],
+        vec![
+            EtfTerm::Pid(kill_observer.to_erly()),
+            EtfTerm::Pid(target.to_erly()),
+        ],
     );
     dead_target.drive_until_exits(&[killer, kill_observer]);
     dead_target.drive_until_absent(TARGET_HOME, &target);
@@ -650,8 +1413,8 @@ fn dead_target_returns_undefined_and_dead_requester_leaves_no_reply_root() {
         CALLER_HOME,
         "probe",
         vec![
-            Term::pid(reply_observer.clone()),
-            Term::pid(target.clone()),
+            EtfTerm::Pid(reply_observer.to_erly()),
+            EtfTerm::Pid(target.to_erly()),
             info_items(),
         ],
     );
@@ -669,23 +1432,35 @@ fn dead_target_returns_undefined_and_dead_requester_leaves_no_reply_root() {
         CALLER_HOME,
         "probe",
         vec![
-            Term::pid(abandoned_reply.clone()),
-            Term::pid(target.clone()),
+            EtfTerm::Pid(abandoned_reply.to_erly()),
+            EtfTerm::Pid(target.to_erly()),
             info_items(),
         ],
     );
     dead_requester.drive_until_status(CALLER_HOME, &requester, ProcessStatus::TrapWaiting);
+    #[cfg(feature = "test-observability")]
+    {
+        assert!(
+            dead_requester.schedulers[CALLER_HOME]
+                .test_has_parked_direct_process_bif_trap(&requester)
+        );
+        assert_eq!(
+            dead_requester.schedulers[CALLER_HOME]
+                .test_with_resident(&requester, |process| process.pending_trap.is_some()),
+            Some(true),
+        );
+    }
 
     let kill_observer = dead_requester.spawn_observer();
     let killer = dead_requester.spawn_fixture(
         CALLER_HOME,
         "killer",
         vec![
-            Term::pid(kill_observer.clone()),
-            Term::pid(requester.clone()),
+            EtfTerm::Pid(kill_observer.to_erly()),
+            EtfTerm::Pid(requester.to_erly()),
         ],
     );
-    dead_requester.drive_until_exits(&[killer, kill_observer]);
+    dead_requester.drive_home_until_exits(CALLER_HOME, &[killer, kill_observer]);
     dead_requester.drive_until_absent(CALLER_HOME, &requester);
     dead_requester.settle(128);
 
@@ -764,8 +1539,8 @@ fn hibernated_and_suspended_targets_serve_without_running_user_code() {
         CALLER_HOME,
         "suspend_then_probe",
         vec![
-            Term::pid(observer.clone()),
-            Term::pid(target.clone()),
+            EtfTerm::Pid(observer.to_erly()),
+            EtfTerm::Pid(target.to_erly()),
             info_items(),
         ],
     );

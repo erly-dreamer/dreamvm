@@ -25,7 +25,7 @@ the result is ready. Other schedulers and Tokio workers continue independently.
 
 ## Trap-and-resume
 
-The trap path has four parts:
+The generic native and fiber trap path has four parts:
 
 1. A BIF that needs asynchronous work returns `NativeOutcome::Trap(future)`.
    The future owns its operation and result; there is no process-global trap
@@ -38,6 +38,17 @@ The trap path has four parts:
    scheduler's published trap futures. A completed value goes into `X[0]`; an
    error becomes the process's pending exception. The process is then runnable
    at the saved instruction.
+
+Selected direct ProcessBIF calls use a stricter variation. Before the future
+becomes visible, the interpreter arms one move-only parked continuation paired
+with that future. It retains the exact ProcessBIF call, its issuing executable
+generation, the prepared X0 destination, and either the ordinary continuation
+IP or the tail-call shape. Installing the pair does not advance the ordinary
+IP or arm tail return. Ready settlement publishes the result to the saved
+destination or installs the exception, then records its matching terminal
+latch. It then consumes the holder and either advances to the saved ordinary
+IP or arms the canonical tail-return step. Generic native and fiber traps
+continue to use the X0 and saved-instruction behavior above.
 
 `TrapWaiting` is distinct from a process waiting in `receive`. An unrelated
 message should wake a receive waiter so it can inspect its mailbox, but it must

@@ -195,6 +195,21 @@ or a scheduler sidecar. This lower composition is current under the migration
 feature; making it the default and closing every root-bearing publisher remain
 part of the atomic holder cut.
 
+Selected direct asynchronous ProcessBIF calls now keep their exact lexical
+continuation through completion. The interpreter arms one thread-bound,
+zero-root holder before the scheduler publishes the paired `TrapFuture`; it
+retains the ProcessBIF row, call and continuation coordinates, tail shape,
+prepared X0 destination, argument extent, and executable-generation borrow.
+Ready recipes publish once and consume the correlated latch. Seat refusal and
+postpublication containment abort the Awaiting holder before contained
+future retirement. Ready return, raise, recipe failure, and trap-exit close
+consume their correlated latch after taking the future. Fatal exit retires the
+future before teardown drops the holder; other teardown retires both exactly
+once. The call body and cost run only at initial dispatch. Real
+`process_info/2` `CallExt` and tail `CallExtOnly` fixtures cover ordinary
+completion and collection while parked against pinned OTP. Fixed BIF and
+GC-BIF forms remain synchronous and cannot enter this lane.
+
 Native residents remain parked and are exact-leased only while their host or
 fiber attachment is driven. They never enter BEAM run lanes. Exit, halt,
 construction rollback, and scheduler shutdown share composite terminal

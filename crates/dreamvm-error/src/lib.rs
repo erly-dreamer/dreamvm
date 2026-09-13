@@ -119,9 +119,10 @@ pub trait ResumeRecipe: Send + 'static {
 /// Scheduler-owned destination operations for one native resume.
 ///
 /// Implementations join the exact current resident, its complete root
-/// inventory, atom authority, and unpublished X0 output slot. Successful
-/// methods publish X0 atomically. Rejection leaves every resident root and
-/// heap-policy word unchanged.
+/// inventory, atom authority, and unpublished output slot. Generic native and
+/// fiber traps publish X0; a direct ProcessBIF first validates its saved X0
+/// continuation through the same destination implementation. Rejection leaves
+/// every resident root and heap-policy word unchanged.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub trait ResumeDestination {
@@ -194,8 +195,9 @@ pub trait ResumeDestination {
 ///
 /// The scheduler constructs this capability only after it has joined the exact
 /// current heap, complete root inventory, destination atom authority, and one
-/// unpublished X0 output slot. The context is single-use and thread-bound. It
-/// exposes no process, heap, root, atom-table, or execution-word handle.
+/// unpublished output slot selected by the parked trap holder. The context is
+/// single-use and thread-bound. It exposes no process, heap, root, atom-table,
+/// or execution-word handle.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ResumeContext<'resume> {

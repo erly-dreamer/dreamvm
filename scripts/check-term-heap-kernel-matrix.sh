@@ -207,6 +207,42 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration \
     --test selected_receive_candidate_source_stability
 require_and_run_exact_test \
+    selected_direct_process_bif_continuation \
+    direct_process_bif_non_tail_and_tail_continuations_resume_once \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_process_info_transport_oracle
+require_and_run_exact_test \
+    selected_direct_process_bif_parked_gc \
+    direct_process_bif_continuation_survives_requested_major_gc_while_parked \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_process_info_transport_oracle
+require_and_run_exact_test \
+    selected_direct_process_bif_recovering_seat \
+    direct_process_bif_trap_seat_returns_every_refused_future_intact \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_process_info_transport_oracle
+require_and_run_exact_test \
+    selected_direct_process_bif_terminal_latches \
+    direct_process_bif_holder_correlates_raised_failed_and_unattempted_latches \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_process_info_transport_oracle
+require_and_run_exact_test \
+    selected_direct_process_bif_interrupted_closed \
+    trapped_abnormal_exit_closes_one_parked_direct_process_bif_continuation \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_process_info_transport_oracle
+require_and_run_exact_test \
+    selected_direct_process_bif_requester_death \
+    fatal_exit_retires_one_parked_direct_process_bif_continuation \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_process_info_transport_oracle
+require_and_run_exact_test \
     selected_owner_local_self_send \
     owner_local_self_send_round_trips_without_installing_ingress \
     cargo test -p dreamvm-sched --no-default-features \

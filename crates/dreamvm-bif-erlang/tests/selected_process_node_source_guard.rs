@@ -173,17 +173,40 @@ fn direct_process_terminal_precedes_effect_and_has_one_cost_path() {
         "Err(InterpError::ProcessBifSettlementReady { completion })",
         "Err(InterpError::ResidentExceptionUnwindRequested { request })",
     );
-    let install = settlement
-        .find("install_pending_trap")
-        .expect("the sole trap authority is installed");
-    let publish = settlement
+    let trap = between(
+        settlement,
+        "Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Trap {",
+        "Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Yield {",
+    );
+    let arm = trap
+        .find("arm_direct_process_bif_trap")
+        .expect("the direct ProcessBIF continuation is armed");
+    let install = trap
+        .find("install_pending_direct_process_bif_trap")
+        .expect("the paired direct ProcessBIF future is installed");
+    let publish = trap
         .find("commit_running_selected_process_bif_effect")
         .expect("the validated effect is published");
-    assert!(install < publish);
-    assert!(settlement.contains("if !active_kernel.install_pending_trap"));
-    assert!(settlement.contains("contain_running_process_bif_postpublication"));
-    assert!(!settlement.contains("StatelessBifDispatchRequested"));
-    assert!(!settlement.contains("finish_resident_stateless_bif_replay"));
+    assert!(arm < install && install < publish);
+    let refusal = between(
+        trap,
+        "if let Err(future) = active_kernel",
+        "match active_kernel",
+    );
+    let abort = refusal
+        .find("abort_parked_direct_process_bif_trap")
+        .expect("future-seat refusal aborts the paired holder");
+    let retire = refusal
+        .find("AssertUnwindSafe(|| drop(future))")
+        .expect("future-seat refusal contains future retirement");
+    let failure = refusal
+        .find("install_running_resident_transaction_failure")
+        .expect("future-seat refusal installs the defined failure terminal");
+    assert!(abort < retire && retire < failure);
+    assert!(!trap.contains(".install_pending_trap("));
+    assert!(trap.contains("contain_running_process_bif_postpublication"));
+    assert!(!trap.contains("StatelessBifDispatchRequested"));
+    assert!(!trap.contains("finish_resident_stateless_bif_replay"));
 }
 
 #[test]
@@ -266,7 +289,20 @@ fn direct_fixed_atoms_and_tail_returns_use_their_narrow_terminals() {
         "if self.process.direct_tail_return_pending",
         "// Sentinel / HO-continuation trapping-tail-call resume",
     );
-    assert_eq!(prologue.matches("self.tail_return_step()?").count(), 1);
+    assert_eq!(prologue.matches("self.tail_return_step()").count(), 1);
+    let attempt = prologue
+        .find("let step = match self.tail_return_step()")
+        .expect("the direct tail continuation attempts the canonical return");
+    let save = prologue
+        .find("self.save_dispatch_module()")
+        .expect("tail retry saves the exact executable generation");
+    let retry = prologue
+        .find("return Err(error)")
+        .expect("tail retry returns with the continuation armed");
+    let clear = prologue
+        .find("self.process.direct_tail_return_pending = false")
+        .expect("the latch clears only after the return step succeeds");
+    assert!(attempt < save && save < retry && retry < clear);
     let tail = between(
         &interp,
         "fn tail_return_step(&mut self)",

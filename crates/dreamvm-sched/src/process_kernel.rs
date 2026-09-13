@@ -3055,6 +3055,41 @@ impl ResidentCallbackContext<'_, '_> {
         })
     }
 
+    /// Install one direct process-BIF future without consuming it on refusal.
+    ///
+    /// The interpreter arms the paired continuation before this publication,
+    /// so a failed seat or stale resident must return the future intact. The
+    /// caller can then abort the continuation before it retires the future,
+    /// including when the future's destructor panics.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn install_pending_direct_process_bif_trap(
+        &mut self,
+        pid: &DreamPid,
+        future: dreamvm_process::TrapFuture,
+    ) -> Result<(), dreamvm_process::TrapFuture> {
+        let prepared = match self
+            .residents
+            .prepare_pending_pid(pid, crate::resident_store::PendingResidentKind::Trap)
+        {
+            Ok(prepared) => prepared,
+            Err(_) => return Err(future),
+        };
+        let mut future = Some(future);
+        let installed = self.write_process_by_status(pid, |process| {
+            if process.pending_trap.is_some() {
+                return false;
+            }
+            process.pending_trap = future.take();
+            process.status = ProcessStatus::TrapWaiting;
+            true
+        });
+        if installed != Some(true) {
+            return Err(future.expect("a refused direct process-BIF trap retains its exact future"));
+        }
+        self.residents.commit_pending(prepared);
+        Ok(())
+    }
+
     /// Consume one prepared exact address under a status-derived disposition.
     ///
     /// The semantic action already proved the resident generation and route.
@@ -11641,6 +11676,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         future: dreamvm_process::TrapFuture,
     ) -> bool {
         ResidentOwner::install_pending_trap(&mut self.context, pid, future)
+    }
+
+    /// Publish the future paired with one armed direct process-BIF continuation.
+    ///
+    /// Refusal returns the future intact so the caller can retire the
+    /// continuation first. Generic native and fiber traps keep using the
+    /// ordinary consuming trap seat.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_pending_direct_process_bif_trap(
+        &mut self,
+        pid: &DreamPid,
+        future: dreamvm_process::TrapFuture,
+    ) -> Result<(), dreamvm_process::TrapFuture> {
+        self.context
+            .install_pending_direct_process_bif_trap(pid, future)
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -26797,6 +26847,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         containment: PreparedRunningProcessBifContainment,
         completion: crate::run_loop::PendingActiveBeamCompletion,
     ) {
+        let pending_trap = self.process_mut().pending_trap.take();
+        if task.interp.has_parked_direct_process_bif_trap() {
+            let _ = task.interp.abort_parked_direct_process_bif_trap();
+        }
+        let pending_trap_retirement = pending_trap
+            .map(|future| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(future))));
         task.interp.cancel_direct_process_bif_tail_return();
         let PreparedRunningProcessBifContainment {
             retry,
@@ -26806,6 +26862,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             snapshot_selected_exit_trace(self.vm_registries, self.process());
         terminal.exit_trace = exit_trace;
         terminal.holder_drop_panic = trace_incident;
+        if let Some(retirement) = pending_trap_retirement {
+            retain_first_panic(retirement, &mut terminal.holder_drop_panic);
+        }
         let status = ExitStatusReason { is_normal: false };
         let reason = {
             let ResidentAccess::Current(resident) = &mut self.context.residents else {
@@ -33489,9 +33548,10 @@ impl ProcessKernel {
     /// Import one owned trap result into its exact parked BEAM resident.
     ///
     /// The resident stays withdrawn while the owned source, complete running
-    /// root inventory, destination atom authority, and unpublished X0 result
-    /// participate in one fused process-region transaction. Every rejection
-    /// precedes publication and the lease restores its original membership.
+    /// root inventory, destination atom authority, and unpublished result
+    /// participate in one fused process-region transaction. A direct process
+    /// BIF publishes to its saved X0 destination; generic native and fiber
+    /// traps retain their ordinary X0 destination.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn install_parked_trap_detached_return(
         &mut self,
@@ -33565,7 +33625,7 @@ impl ProcessKernel {
                     .install_prepared_detached_term_built(detached)
                     .map_err(|_| ResumeFailure::new(ResumeFailureKind::Install, false))?;
                 drop(retained_zero_roots);
-                task.interp.trap_resume_result_partition().publish(built);
+                task.interp.publish_parked_trap_return_build(built);
                 if commit.retirement_incident {
                     tracing::error!(
                         target: "dreamvm_sched::trap_resume",
@@ -33696,7 +33756,7 @@ impl ProcessKernel {
                     .map_err(|_| ResumeFailure::new(ResumeFailureKind::Install, false))?;
                 let (built, _objects, _words, retirement_incident) = commit.into_parts();
                 drop(retained_zero_roots);
-                task.interp.trap_resume_result_partition().publish(built);
+                task.interp.publish_parked_trap_return_build(built);
                 if retirement_incident {
                     tracing::error!(
                         target: "dreamvm_sched::trap_resume",
@@ -33867,7 +33927,7 @@ impl ProcessKernel {
                     .inbox
                     .commit_resident_message_flush(prepared_pg_flush);
             }
-            task.interp.trap_resume_result_partition().publish(built);
+            task.interp.publish_parked_trap_return_build(built);
             if retirement_incident {
                 tracing::error!(
                     target: "dreamvm_sched::trap_resume",
@@ -34003,7 +34063,7 @@ impl ProcessKernel {
             built.publish_into(&mut installed[0]);
             drop(retained_zero_roots);
             task.interp
-                .install_resident_exception(metadata.finish_installed(installed, owner_nil));
+                .publish_parked_trap_exception(metadata.finish_installed(installed, owner_nil));
             if retirement_incident {
                 tracing::error!(
                     target: "dreamvm_sched::trap_resume",
@@ -34131,7 +34191,7 @@ impl ProcessKernel {
             built.publish_into(&mut installed[0]);
             drop(retained_zero_roots);
             task.interp
-                .install_resident_exception(metadata.finish_installed(installed, owner_nil));
+                .publish_parked_trap_exception(metadata.finish_installed(installed, owner_nil));
             if retirement_incident {
                 tracing::error!(
                     target: "dreamvm_sched::trap_resume",
@@ -34259,7 +34319,7 @@ impl ProcessKernel {
             })?;
             drop(retained_zero_roots);
             task.interp
-                .install_resident_exception(metadata.finish_installed(outputs, owner_nil));
+                .publish_parked_trap_exception(metadata.finish_installed(outputs, owner_nil));
             if commit.retirement_incident {
                 tracing::error!(
                     target: "dreamvm_sched::trap_resume",
@@ -34310,6 +34370,13 @@ impl ProcessKernel {
             {
                 return false;
             }
+            let direct_process_bif = match task
+                .interp
+                .validate_parked_direct_process_bif_resume(terminal)
+            {
+                Ok(present) => present,
+                Err(_) => return false,
+            };
             match terminal {
                 ResumeContextTerminal::Returned => {
                     if task.interp.has_resident_exception() {
@@ -34343,6 +34410,9 @@ impl ProcessKernel {
                         metadata.finish_owner_minted_value(value, owner_nil),
                     );
                 }
+            }
+            if direct_process_bif {
+                let _ = task.interp.finish_parked_direct_process_bif_resume();
             }
             resident.process_mut().status = ProcessStatus::Runnable;
             true
@@ -45143,6 +45213,26 @@ impl ProcessKernel {
         write: impl FnOnce(&mut Task<LatencyPolicy>) -> R,
     ) -> Option<R> {
         self.residents.with_beam_task_mut(pid, write).ok().flatten()
+    }
+
+    /// Observe whether one BEAM task retains the continuation paired with its
+    /// pending direct process-BIF future.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    pub(crate) fn test_has_parked_direct_process_bif_trap(&self, pid: &DreamPid) -> bool {
+        self.with_beam_task(pid, |task| task.interp.has_parked_direct_process_bif_trap())
+            .unwrap_or(false)
+    }
+
+    /// Exercise only the recovering pending-seat transaction for selected
+    /// integration evidence. This does not arm an interpreter continuation;
+    /// paired run-loop behavior is proved by real process-BIF fixtures.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    pub(crate) fn test_install_pending_direct_process_bif_trap(
+        &mut self,
+        pid: &DreamPid,
+        future: dreamvm_process::TrapFuture,
+    ) -> Result<(), dreamvm_process::TrapFuture> {
+        self.with_resident_owner(|owner| owner.install_pending_direct_process_bif_trap(pid, future))
     }
 
     #[cfg(feature = "beam")]

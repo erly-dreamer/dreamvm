@@ -689,6 +689,20 @@ standalone-continuation arm. A later
 standalone owner needs a real consumer and a fresh concrete root, yield,
 terminal, generation, and density packet.
 
+One selected direct ProcessBIF trap pairs the resident's `TrapFuture` with a
+private interpreter continuation before the future enters the pending index.
+That move-only, thread-bound holder retains only scalar call coordinates and
+the exact executable-generation borrow; its argument words remain in the
+parked interpreter's X prefix, so the holder contributes a typed zero to the
+root inventory. A ready recipe publishes against the saved X0 and records one
+Returned or Raised latch before the scheduler consumes the holder and queues
+Runnable. Failed and Unattempted recipes consume the still-Awaiting holder.
+Seat refusal and postpublication containment abort it before contained future
+retirement. Trap-exit close retires the future and consumes its Returned latch;
+fatal exit retires the future before teardown drops the holder, and other
+teardown retires both authorities exactly once. The initial call charges and
+dispatches once; resumption never invokes its BIF row.
+
 The cases are semantic, not a frozen Rust enum layout. Opaque or thread-affine
 Rust-host and fiber payloads may stay in specialized attachment stores keyed by
 exact VM, PID, directory, and attachment generation. Such an attachment can pin
