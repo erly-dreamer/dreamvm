@@ -201,6 +201,12 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration \
     --test selected_self_gc_oracle
 require_and_run_exact_test \
+    selected_receive_candidate_source_stability \
+    selected_receive_removal_ignores_an_overwritten_match_register \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_receive_candidate_source_stability
+require_and_run_exact_test \
     selected_name_export_oracle \
     selected_whereis_and_function_exported_match_current_otp_authority \
     cargo test -p dreamvm-sched --no-default-features \

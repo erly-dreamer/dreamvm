@@ -1587,6 +1587,10 @@ static SELECTED_PERSISTENT_TERM_HYBRID_DETACH_BEAM: &[u8] =
 // oracle. Source: sources/selected_self_gc_settlement.erl. OTP 29.0.5.
 static SELECTED_SELF_GC_SETTLEMENT_BEAM: &[u8] =
     include_bytes!("../fixtures/selected_self_gc_settlement.beam");
+// Selected receive-candidate source-stability oracle. Source:
+// sources/selected_receive_candidate_source_stability.erl. OTP 29.0.5.
+static SELECTED_RECEIVE_CANDIDATE_SOURCE_STABILITY_BEAM: &[u8] =
+    include_bytes!("../fixtures/selected_receive_candidate_source_stability.beam");
 // Selected lexical process-BIF oracle for exact name-registry identity results
 // and current-generation export visibility. Source:
 // sources/selected_name_export_observation.erl. OTP 29.0.5.
@@ -2549,6 +2553,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "selected_name_export_observation" => SELECTED_NAME_EXPORT_OBSERVATION_BEAM,
         "selected_persistent_term_hybrid_detach" => SELECTED_PERSISTENT_TERM_HYBRID_DETACH_BEAM,
         "selected_self_gc_settlement" => SELECTED_SELF_GC_SETTLEMENT_BEAM,
+        "selected_receive_candidate_source_stability" => {
+            SELECTED_RECEIVE_CANDIDATE_SOURCE_STABILITY_BEAM
+        }
         "ho_bif_preempt" => HO_BIF_PREEMPT_BEAM,
         "bif_reduction_cost" => BIF_REDUCTION_COST_BEAM,
         "otp/dict" => OTP_DICT_BEAM,
@@ -3012,6 +3019,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "selected_name_export_observation",
         "selected_persistent_term_hybrid_detach",
         "selected_process_dictionary",
+        "selected_receive_candidate_source_stability",
         "selected_self_gc_settlement",
         "self_node_routing",
         "seq_trace_events",

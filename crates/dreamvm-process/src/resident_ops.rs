@@ -5388,16 +5388,16 @@ impl ProcessTermContext<'_> {
     /// Prepare and detach one exact receive source under one running inventory.
     ///
     /// The purpose terminal is called only by the scheduler's sealed
-    /// `RunningRootInventory` projection. Payload and label words remain inside
-    /// this process-owned operation; only detached owners and the rootless
-    /// removal proof return.
+    /// `RunningRootInventory` projection. The opaque candidate selects the
+    /// inventoried mailbox word directly; no mutable interpreter destination
+    /// is consulted. Payload and label words remain inside this process-owned
+    /// operation; only detached owners and the rootless removal proof return.
     #[doc(hidden)]
     pub fn prepare_exact_resident_receive_removal(
         &self,
         process: &mut Process,
         lease: &SchedulerTermLease,
-        generation: core::num::NonZeroU64,
-        matched: ExecutionWord,
+        candidate: &crate::ResidentReceiveCandidate,
         identity_domain: &VmIdentityDomain,
     ) -> Result<
         (
@@ -5406,14 +5406,11 @@ impl ProcessTermContext<'_> {
         ),
         ResidentReceiveRemovalPreparationFailure,
     > {
-        let candidate = process
-            .inbox
-            .current_resident_receive_candidate(generation)
-            .map_err(|_| ResidentReceiveRemovalPreparationFailure::StaleCandidate)?;
+        let generation = candidate.generation();
         let rare_is_none = process.rare.is_none();
         process
             .inbox
-            .with_resident_receive_candidate_words(&candidate, matched, |payload, live_trace| {
+            .with_resident_receive_candidate_words(candidate, |payload, live_trace| {
                 let prepared_rare = if live_trace.is_some() && rare_is_none {
                     Some(
                         crate::process::ProcessRareStateBox::try_new(identity_domain.clone())
@@ -10637,8 +10634,7 @@ mod native_mailbox_tests {
         process: &mut Process,
         heap: &mut ProcessHeap,
         lease: &SchedulerTermLease,
-        generation: core::num::NonZeroU64,
-        matched: ExecutionWord,
+        candidate: &ResidentReceiveCandidate,
         identity_domain: &VmIdentityDomain,
     ) -> Result<
         (
@@ -10651,8 +10647,7 @@ mod native_mailbox_tests {
             ProcessTermContext::new(&mut scope).prepare_exact_resident_receive_removal(
                 process,
                 lease,
-                generation,
-                matched,
+                candidate,
                 identity_domain,
             )
         })
@@ -10725,8 +10720,7 @@ mod native_mailbox_tests {
             &mut process,
             &mut heap,
             table.term_domain_lease(),
-            generation,
-            target,
+            &priority_candidate,
             table.identity_domain(),
         )
         .expect("priority preparation");
@@ -10749,8 +10743,7 @@ mod native_mailbox_tests {
             &mut process,
             &mut heap,
             table.term_domain_lease(),
-            ordinary_candidate.generation(),
-            target,
+            &ordinary_candidate,
             table.identity_domain(),
         )
         .expect("ordinary preparation");
@@ -10787,38 +10780,18 @@ mod native_mailbox_tests {
             .install_current_resident_receive_candidate(&mut target)
             .expect("candidate install")
             .expect("candidate message");
-        let wrong_generation = core::num::NonZeroU64::new(
-            candidate
-                .generation()
-                .get()
-                .checked_add(1)
-                .expect("fixture generation"),
-        )
-        .expect("nonzero fixture generation");
-        assert!(matches!(
-            prepare_receive(
-                &mut process,
-                &mut heap,
-                table.term_domain_lease(),
-                wrong_generation,
-                target,
-                table.identity_domain(),
-            ),
-            Err(ResidentReceiveRemovalPreparationFailure::StaleCandidate)
-        ));
+        target = proof.small(999).expect("overwritten receive destination");
+        assert_ne!(target, payload);
+        collect_process_roots(&mut process, &mut heap, table.term_domain_lease());
         assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
         assert_eq!(process.inbox.resident_root_counts(), before_roots);
-        assert_eq!(process.receive_timer.as_ref(), Some(&receive_timer));
-        assert_eq!(process.receive_timeout_ip, Some(91));
-
         ProcessRareStateBox::reject_next_allocation_for_test();
         assert!(matches!(
             prepare_receive(
                 &mut process,
                 &mut heap,
                 table.term_domain_lease(),
-                candidate.generation(),
-                target,
+                &candidate,
                 table.identity_domain(),
             ),
             Err(ResidentReceiveRemovalPreparationFailure::ColdState(_))
@@ -10835,8 +10808,7 @@ mod native_mailbox_tests {
                 &mut process,
                 &mut heap,
                 foreign.term_domain_lease(),
-                candidate.generation(),
-                target,
+                &candidate,
                 table.identity_domain(),
             ),
             Err(ResidentReceiveRemovalPreparationFailure::Detach(_))
@@ -10851,8 +10823,7 @@ mod native_mailbox_tests {
             &mut process,
             &mut heap,
             table.term_domain_lease(),
-            candidate.generation(),
-            target,
+            &candidate,
             table.identity_domain(),
         )
         .expect("same candidate retry");
@@ -10914,7 +10885,7 @@ mod native_mailbox_tests {
         assert!(
             process
                 .inbox
-                .with_resident_receive_candidate_words(&first_candidate, first, |_, _| ())
+                .with_resident_receive_candidate_words(&first_candidate, |_, _| ())
                 .is_err()
         );
         let second_candidate = process

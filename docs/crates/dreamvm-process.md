@@ -1650,16 +1650,18 @@ remain parked and are exact-leased only for the drive; they never enter BEAM
 lanes.
 
 Selected BEAM receive uses a separate purpose terminal. The inbox exposes an
-opaque lane, index, and generation candidate while the matched word stays in
-the interpreter register inventory. Once `remove_message` is chosen, the
-scheduler's complete running root inventory lends the process heap and matched
-register together. The process validates the unchanged candidate, preallocates
-any cold sequence-trace state, and detaches the payload plus live label as one
-same-backing owned cohort. Only an allocation-complete removal proof and the
-owned trace roles leave that scope. Committing the proof removes the exact
-entry, resets both scan cursors, applies preserve, reset, or install token
-semantics, updates message and root counts, and takes the receive timer without
-allocation.
+opaque lane, index, and generation candidate while the matched mailbox entry
+remains the canonical `InboxMessage` root. `loop_rec` may copy that payload into
+an interpreter register for clause matching, but the register is not removal
+authority and may be overwritten before `remove_message`. Once removal is
+chosen, the scheduler's complete running root inventory lends the process heap
+and exact candidate-selected mailbox payload together. The process validates
+the unchanged candidate, preallocates any cold sequence-trace state, and
+detaches the payload plus live label as one same-backing owned cohort. Only an
+allocation-complete removal proof and the owned trace roles leave that scope.
+Committing the proof removes the exact entry, resets both scan cursors, applies
+preserve, reset, or install token semantics, updates message and root counts,
+and takes the receive timer without allocation.
 
 Its owned `ProcessSummary` operation is the only cross-crate live per-process
 summary surface. Both off-VM query consumers bind that operation after routing

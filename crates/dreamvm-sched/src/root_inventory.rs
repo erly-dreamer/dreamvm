@@ -3978,10 +3978,11 @@ impl<'roots> RunningRootInventory<'roots> {
     /// Prepare one exact selected receive without exposing a process word.
     ///
     /// This purpose terminal consumes the complete running holder scope. The
-    /// interpreter lends its task-private candidate and register root directly
-    /// to the process term context, which prevalidates the mailbox source and
-    /// detaches the message and optional live label as one cohort. Only the
-    /// rootless removal proof and owned trace inputs may leave the terminal.
+    /// interpreter lends its task-private scalar candidate directly to the
+    /// process term context, which validates and selects the already-inventoried
+    /// mailbox payload, then detaches the message and optional live label as one
+    /// cohort. Only the rootless removal proof and owned trace inputs may leave
+    /// the terminal.
     pub(crate) fn prepare_exact_resident_receive_removal(
         self,
         term_context: &dreamvm_process::ProcessTermContext<'_>,
@@ -4018,7 +4019,7 @@ impl<'roots> RunningRootInventory<'roots> {
         );
 
         let result = interp
-            .with_resident_receive_removal_source(request, |candidate, matched| {
+            .with_resident_receive_removal_source(request, |candidate| {
                 assert_eq!(
                     candidate.generation(),
                     request.generation(),
@@ -4027,8 +4028,7 @@ impl<'roots> RunningRootInventory<'roots> {
                 term_context.prepare_exact_resident_receive_removal(
                     process,
                     term_lease,
-                    request.generation(),
-                    matched,
+                    candidate,
                     identity_domain,
                 )
             })

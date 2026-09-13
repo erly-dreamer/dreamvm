@@ -1430,16 +1430,18 @@ held, so the scheduler must not treat plain parked-receive coverage as proof
 of receive-timer suspension parity.
 
 Selected `remove_message` settlement is a same-IP scheduler service while its
-task-private candidate barrier is active. The first attempt prepares the exact
-mailbox removal under the complete running root inventory and, when the inbound
-token requests a receive event, retains only a destination PID and move-only
-owned recipe across route or capacity retry. Ordinary ingress remains behind
-that service marker. Trace publication settles before the allocation-free
-mailbox, token, cursor, and timer commit; a dead tracer is an explicit no-event
-settlement. A publication incident is retained through that commit and then
-selects contained process failure. Successful settlement retires the barrier
-and advances the body IP once, so neither retry nor task teardown can replay
-the receive event or message body.
+task-private scalar candidate barrier is active. The first attempt validates
+that candidate against the canonical `InboxMessage` root and prepares the exact
+mailbox removal under the complete running root inventory; it does not reread
+the mutable register that received the clause-match copy. When the inbound token
+requests a receive event, settlement retains only a destination PID and
+move-only owned recipe across route or capacity retry. Ordinary ingress remains
+behind that service marker. Trace publication settles before the
+allocation-free mailbox, token, cursor, and timer commit; a dead tracer is an
+explicit no-event settlement. A publication incident is retained through that
+commit and then selects contained process failure. Successful settlement retires
+the barrier and advances the body IP once, so neither retry nor task teardown can
+replay the receive event or message body.
 
 Suspension parks execution, not signal handling. The owning scheduler's wake
 drains route a signal wake for a `Suspended` task-backed resident into the

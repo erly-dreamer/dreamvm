@@ -8644,7 +8644,6 @@ pub struct ResidentReceiveRemovalRequest {
     generation: core::num::NonZeroU64,
     selection_ip: usize,
     resume_ip: usize,
-    destination: Register,
     _thread_bound: core::marker::PhantomData<std::cell::Cell<()>>,
 }
 
@@ -8656,7 +8655,6 @@ impl core::fmt::Debug for ResidentReceiveRemovalRequest {
             .field("generation", &self.generation)
             .field("selection_ip", &self.selection_ip)
             .field("resume_ip", &self.resume_ip)
-            .field("destination", &self.destination)
             .finish()
     }
 }
@@ -8675,7 +8673,6 @@ impl ResidentReceiveRemovalRequest {
 struct ResidentReceiveCandidateHolder {
     candidate: dreamvm_process::ResidentReceiveCandidate,
     selection_ip: usize,
-    destination: Register,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -40281,19 +40278,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.commit_update_record_materialization(target, value);
     }
 
-    /// Lend the exact task-private receive candidate and matched register word.
+    /// Lend the exact task-private receive candidate.
     ///
-    /// The callback cannot retain the candidate reference. The word remains an
-    /// inventoried register root throughout the scheduler transaction.
+    /// The callback cannot retain the candidate reference. The process-owned
+    /// terminal validates it against the inventoried mailbox payload directly;
+    /// later writes to the original destination register are irrelevant.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn with_resident_receive_removal_source<R>(
         &self,
         request: &ResidentReceiveRemovalRequest,
-        read: impl for<'candidate> FnOnce(
-            &'candidate dreamvm_process::ResidentReceiveCandidate,
-            ProcessWord,
-        ) -> R,
+        read: impl for<'candidate> FnOnce(&'candidate dreamvm_process::ResidentReceiveCandidate) -> R,
     ) -> Result<R, ResidentReceiveFailure> {
         let holder = self
             .resident_receive_candidate
@@ -40302,27 +40297,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if holder.candidate.generation() != request.generation
             || holder.selection_ip != request.selection_ip
             || request.resume_ip != self.ip
-            || holder.destination != request.destination
         {
             return Err(ResidentReceiveFailure::StaleCandidate);
         }
-        let matched = match holder.destination {
-            Register::X(index) => self.x_regs.get(usize::from(index)),
-            Register::Y(index) => usize::from(index)
-                .checked_add(1)
-                .filter(|index| *index <= self.y_top)
-                .and_then(|index| self.y_stack.get(self.y_top - index)),
-        }
-        .copied()
-        .ok_or(ResidentReceiveFailure::StaleCandidate)?;
-        Ok(read(&holder.candidate, matched))
+        Ok(read(&holder.candidate))
     }
 
     /// Finish one trace-settled selected receive exactly once.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn finish_resident_receive_removal(&mut self, request: ResidentReceiveRemovalRequest) {
-        self.with_resident_receive_removal_source(&request, |_, _| ())
+        self.with_resident_receive_removal_source(&request, |_| ())
             .expect("a prevalidated selected receive remains exact through commit");
         let next_ip = request
             .resume_ip
@@ -74313,7 +74298,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.resident_receive_candidate = Some(ResidentReceiveCandidateHolder {
                     candidate,
                     selection_ip: self.process.ip,
-                    destination: *dst,
                 });
                 self.process.ip += 1;
             } else if *fail == Label::NO_FAIL {
@@ -74490,7 +74474,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     generation: holder.candidate.generation(),
                     selection_ip: holder.selection_ip,
                     resume_ip: self.process.ip,
-                    destination: holder.destination,
                     _thread_bound: core::marker::PhantomData,
                 },
             });

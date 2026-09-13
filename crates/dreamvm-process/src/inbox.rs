@@ -11538,33 +11538,31 @@ impl Inbox {
     /// Lend the exact current payload and optional live label without removal.
     ///
     /// The callback is used only by the scheduler's complete running-root
-    /// transaction. It may form one same-backing owned cohort, but it cannot
-    /// retain a borrow of the inbox or mutate the candidate.
+    /// transaction. The scalar candidate selects and validates the mailbox
+    /// payload directly, so later writes to the interpreter's match register
+    /// cannot redirect removal. The callback may form one same-backing owned
+    /// cohort, but it cannot retain a borrow of the inbox or mutate the
+    /// candidate.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub(crate) fn with_resident_receive_candidate_words<R>(
         &self,
         candidate: &ResidentReceiveCandidate,
-        matched: ExecutionWord,
         lend: impl FnOnce(ExecutionWord, Option<(ExecutionWord, ResidentSeqTraceMetadata)>) -> R,
     ) -> Result<R, ResidentReceiveCandidateRejection> {
         let entry = self.validate_resident_receive_candidate(candidate)?;
         let InboxEntry::Message { term, token } = entry else {
             unreachable!("a validated receive candidate remains a message")
         };
-        if *term != matched {
-            return Err(ResidentReceiveCandidateRejection::Stale);
-        }
         Ok(lend(*term, token.live_trace_parts()))
     }
 
     /// Lend one exact fiber candidate only to the process-owned purpose
     /// terminal.
     ///
-    /// Unlike the interpreter sibling, a BEAM fiber has no matched X-register
-    /// root to compare. The mailbox entry remains part of the complete process
-    /// inventory throughout this higher-ranked call, and only the scalar
-    /// coordinate survives it.
+    /// The mailbox entry remains part of the complete process inventory
+    /// throughout this higher-ranked call, and only the scalar coordinate
+    /// survives it.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn with_resident_fiber_receive_candidate_words<R>(
         &self,

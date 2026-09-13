@@ -1002,13 +1002,16 @@ messages. `remove_message` commits the selected message and its sequence-trace
 token together. A wait parks only after the current scan has found no match.
 
 Under the selected heap, `loop_rec` reserves its destination before reading the
-mailbox, installs the exact candidate word in that register, and retains only a
-scalar candidate barrier. `loop_rec_end` advances that exact generation without
-removing it. `remove_message` yields a typed scheduler request at the same IP;
-the scheduler settles any receive trace before consuming the candidate, then
-the interpreter clears the barrier and advances past `remove_message` exactly
-once. Destination or detach capacity refusal leaves the cursor, token, timer,
-register, and instruction pointer unchanged.
+mailbox, copies the candidate word into that register for clause matching, and
+retains only a scalar candidate barrier. The mailbox entry remains the canonical
+`InboxMessage` root, so later clause instructions may overwrite the destination
+without changing which message `remove_message` names. `loop_rec_end` advances
+that exact generation without removing it. `remove_message` yields a typed
+scheduler request at the same IP; the scheduler settles any receive trace before
+consuming the candidate, then the interpreter clears the barrier and advances
+past `remove_message` exactly once. Destination or detach capacity refusal leaves
+the cursor, token, timer, current register state, and instruction pointer
+unchanged.
 
 For `receive ... after T`, the interpreter is the execution authority for
 validating `T`: `infinity` and integer milliseconds through

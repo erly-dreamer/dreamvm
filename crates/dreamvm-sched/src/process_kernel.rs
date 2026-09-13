@@ -17197,10 +17197,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Settle one exact selected BEAM `remove_message` transaction.
     ///
-    /// Candidate projection has already installed the matched word in the
-    /// interpreter register root. This method prevalidates the unchanged
-    /// mailbox coordinate, detaches message and live label once under the
-    /// complete running inventory, publishes the receive event, and only then
+    /// Candidate projection has installed the matched word in an interpreter
+    /// register for BEAM code, but settlement uses only the scalar mailbox
+    /// coordinate. This method prevalidates that unchanged coordinate, detaches
+    /// message and live label once under the complete running inventory,
+    /// publishes the receive event, and only then
     /// commits the allocation-free mailbox/token/timer transition. A route or
     /// destination-capacity refusal retains only the owned recipe and rootless
     /// removal proof; it never reopens the source heap.
