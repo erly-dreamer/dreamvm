@@ -1,13 +1,14 @@
-%% Selected counters Resource vertical fixture.
+%% Selected counters MagicRef vertical fixture.
 %%
 %% Every exported function executes real counters bytecode. The Rust harness
 %% controls scheduler placement and one settlement retry, but never constructs
 %% a counters result or calls a counters body directly.
--module(selected_counters_resource).
+-module(selected_counters_magic_ref).
 -export([retry_new/0, retry_get/0, retry_info/0, retry_badopt/0,
          local_all/0, errors/0,
          cross_sender/1, cross_receiver/1, gc_requester/1,
-         send_continue/1, await_one/0, wait/0]).
+         send_continue/1, export_counter/1, release_counter/1,
+         read_counter/1, await_one/0, wait/0]).
 
 retry_new() ->
     Ref = counters:new(1, []),
@@ -102,6 +103,24 @@ gc_requester(Target) ->
 send_continue(Target) ->
     Target ! continue,
     continued.
+
+export_counter(Observer) ->
+    Ref = counters:new(1, [atomics]),
+    ok = counters:put(Ref, 1, 73),
+    Observer ! Ref,
+    receive
+        stop -> counters:get(Ref, 1)
+    end.
+
+release_counter(Target) ->
+    Target ! stop,
+    released.
+
+read_counter(Ref) ->
+    try counters:get(Ref, 1)
+    catch
+        error:badarg -> badarg
+    end.
 
 await_one() ->
     receive

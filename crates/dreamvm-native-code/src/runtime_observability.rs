@@ -122,12 +122,12 @@ pub enum NativeBoundaryEvent {
     TupleValidation,
     /// The counters backend tag passed validation.
     BackendValidation,
-    /// The counters reference contained a resource term.
-    ResourceTermValidation,
-    /// The resource carried the expected concrete type name.
-    ResourceTypeValidation,
-    /// The erased resource downcast to the counters resource succeeded.
-    ResourceDowncast,
+    /// The counters tuple contained a reference term.
+    ReferenceTermValidation,
+    /// The magic-reference payload downcast to the counters allocation.
+    CountersPayloadDowncast,
+    /// The magic-reference shell matched the counters allocation identity.
+    MagicRefIdentityValidation,
     /// The one-based counters index passed validation.
     IndexValidation,
     /// The counters increment passed signed or unsigned validation.
@@ -174,12 +174,12 @@ pub struct NativeBoundarySnapshot {
     pub tuple_validations: u64,
     /// Successful counters backend validations.
     pub backend_validations: u64,
-    /// Successful counters resource-term validations.
-    pub resource_term_validations: u64,
-    /// Successful counters concrete-resource type validations.
-    pub resource_type_validations: u64,
-    /// Successful counters resource downcasts.
-    pub resource_downcasts: u64,
+    /// Successful counters reference-term validations.
+    pub reference_term_validations: u64,
+    /// Successful counters payload downcasts.
+    pub counters_payload_downcasts: u64,
+    /// Successful counters magic-reference identity validations.
+    pub magic_ref_identity_validations: u64,
     /// Successful counters index validations.
     pub index_validations: u64,
     /// Successful counters increment validations.
@@ -231,9 +231,9 @@ struct NativeBoundaryCounters {
     extra_reduction_drains: AtomicU64,
     tuple_validations: AtomicU64,
     backend_validations: AtomicU64,
-    resource_term_validations: AtomicU64,
-    resource_type_validations: AtomicU64,
-    resource_downcasts: AtomicU64,
+    reference_term_validations: AtomicU64,
+    counters_payload_downcasts: AtomicU64,
+    magic_ref_identity_validations: AtomicU64,
     index_validations: AtomicU64,
     increment_validations: AtomicU64,
     atomic_updates: AtomicU64,
@@ -259,9 +259,9 @@ impl NativeBoundaryCounters {
             NativeBoundaryEvent::ExtraReductionDrain => &self.extra_reduction_drains,
             NativeBoundaryEvent::TupleValidation => &self.tuple_validations,
             NativeBoundaryEvent::BackendValidation => &self.backend_validations,
-            NativeBoundaryEvent::ResourceTermValidation => &self.resource_term_validations,
-            NativeBoundaryEvent::ResourceTypeValidation => &self.resource_type_validations,
-            NativeBoundaryEvent::ResourceDowncast => &self.resource_downcasts,
+            NativeBoundaryEvent::ReferenceTermValidation => &self.reference_term_validations,
+            NativeBoundaryEvent::CountersPayloadDowncast => &self.counters_payload_downcasts,
+            NativeBoundaryEvent::MagicRefIdentityValidation => &self.magic_ref_identity_validations,
             NativeBoundaryEvent::IndexValidation => &self.index_validations,
             NativeBoundaryEvent::IncrementValidation => &self.increment_validations,
             NativeBoundaryEvent::AtomicUpdate => &self.atomic_updates,
@@ -291,9 +291,9 @@ impl NativeBoundaryCounters {
             extra_reduction_drains: load(&self.extra_reduction_drains),
             tuple_validations: load(&self.tuple_validations),
             backend_validations: load(&self.backend_validations),
-            resource_term_validations: load(&self.resource_term_validations),
-            resource_type_validations: load(&self.resource_type_validations),
-            resource_downcasts: load(&self.resource_downcasts),
+            reference_term_validations: load(&self.reference_term_validations),
+            counters_payload_downcasts: load(&self.counters_payload_downcasts),
+            magic_ref_identity_validations: load(&self.magic_ref_identity_validations),
             index_validations: load(&self.index_validations),
             increment_validations: load(&self.increment_validations),
             atomic_updates: load(&self.atomic_updates),
@@ -318,9 +318,9 @@ impl NativeBoundaryCounters {
             &self.extra_reduction_drains,
             &self.tuple_validations,
             &self.backend_validations,
-            &self.resource_term_validations,
-            &self.resource_type_validations,
-            &self.resource_downcasts,
+            &self.reference_term_validations,
+            &self.counters_payload_downcasts,
+            &self.magic_ref_identity_validations,
             &self.index_validations,
             &self.increment_validations,
             &self.atomic_updates,
@@ -385,9 +385,9 @@ impl ScopedProbeKind {
             | NativeBoundaryEvent::ExtraReductionDrain
             | NativeBoundaryEvent::TupleValidation
             | NativeBoundaryEvent::BackendValidation
-            | NativeBoundaryEvent::ResourceTermValidation
-            | NativeBoundaryEvent::ResourceTypeValidation
-            | NativeBoundaryEvent::ResourceDowncast
+            | NativeBoundaryEvent::ReferenceTermValidation
+            | NativeBoundaryEvent::CountersPayloadDowncast
+            | NativeBoundaryEvent::MagicRefIdentityValidation
             | NativeBoundaryEvent::IndexValidation
             | NativeBoundaryEvent::IncrementValidation
             | NativeBoundaryEvent::AtomicUpdate
@@ -781,9 +781,9 @@ mod tests {
                         NativeBoundaryEvent::ExtraReductionDrain,
                         NativeBoundaryEvent::TupleValidation,
                         NativeBoundaryEvent::BackendValidation,
-                        NativeBoundaryEvent::ResourceTermValidation,
-                        NativeBoundaryEvent::ResourceTypeValidation,
-                        NativeBoundaryEvent::ResourceDowncast,
+                        NativeBoundaryEvent::ReferenceTermValidation,
+                        NativeBoundaryEvent::CountersPayloadDowncast,
+                        NativeBoundaryEvent::MagicRefIdentityValidation,
                         NativeBoundaryEvent::IndexValidation,
                         NativeBoundaryEvent::IncrementValidation,
                         NativeBoundaryEvent::AtomicUpdate,
@@ -814,9 +814,9 @@ mod tests {
             extra_reduction_drains: 4,
             tuple_validations: 4,
             backend_validations: 4,
-            resource_term_validations: 4,
-            resource_type_validations: 4,
-            resource_downcasts: 4,
+            reference_term_validations: 4,
+            counters_payload_downcasts: 4,
+            magic_ref_identity_validations: 4,
             index_validations: 4,
             increment_validations: 4,
             atomic_updates: 4,

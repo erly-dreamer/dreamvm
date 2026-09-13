@@ -191,6 +191,8 @@ pub struct ModuleTracer {
 /// The per-VM states migrated from `lifecycle.rs` + `trace.rs` statics
 /// to per-Scheduler ownership.
 pub struct VmRegistries {
+    /// Weak same-VM recovery authority for canonical counters references.
+    pub(crate) counters_magic_references: Arc<crate::counters::CountersMagicReferenceDomain>,
     /// DREAM offloads submitted by this VM and the ceiling declared by its
     /// runtime composition.
     pub blocking_pool: Arc<dreamvm_resources::blocking_pool::BlockingPoolAccounting>,
@@ -824,7 +826,10 @@ impl VmRegistries {
         environment: Arc<dreamvm_resources::env_store::EnvStore>,
         identity_domain: dreamvm_term::VmIdentityDomain,
     ) -> Self {
+        let counters_magic_references =
+            crate::counters::CountersMagicReferenceDomain::new(identity_domain.clone());
         Self {
+            counters_magic_references,
             blocking_pool: Arc::new(
                 dreamvm_resources::blocking_pool::BlockingPoolAccounting::default(),
             ),

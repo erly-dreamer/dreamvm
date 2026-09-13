@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-09-13T19:22:20Z"
-git_commit       = "ee49aabf909d383b9a962acce12e2c3eacbc26c0"
+generated_at     = "2026-09-13T20:51:09Z"
+git_commit       = "4569c85ebd4907fe35eaf4deab8237940c695cc5"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -61,6 +61,7 @@ convergence_fun_identity = "9aefad2fec501f4b3445ebe7235863c30cb95c36f26e9e5fae93
 convergence_fun_lifecycle = "7398946e5245e0e7c899a6e9905720e7512411a5145fa10912d1404e976645b4"
 convergence_mixed_target = "507a2db91d3642aa821b03f5ed44793f976d117ba794d03d2cfcbb65d802ddcd"
 convergence_priority_messages = "b533d159e4d40dd91a49aff10edecbfa1bd4cf3b1af943526bb36edbc68c032a"
+counters_magic_ref_etf = "5415db418579a453d01f321269c8f70d5a739037a0ceb0dac626a2637b4be405"
 cover_compiled = "a5d63377d4a4492bfb8125794f939c74aa8ee8ec49250bcdcb2057c5630521b2"
 cprof_driver = "284c16c53da72871f40ed07c0d000de70779e5a89c6c965a296d28128d657d13"
 cross_module_ho_fun_callee = "144ef10a27230d5beca8e41c570bd8f424aedea77a021acfd92395853aba54a4"
@@ -326,7 +327,7 @@ sb_bridge_cb = "7fbe6be14dc351384aee5733df2447a84082a832c04f9b23fe5b97712bfd06a5
 select_arity_test = "1371237069ede47193586363787e23fa190fffaa8fe6035146b2e16e664dabcd"
 selected_call_trace = "adb1f53fdd5c5b12fc08344c3c961908dec026f966ca3d5e1606cbf6aab4ab2d"
 selected_call_trace_peer = "5f2b6bf03cb166b7d2d32a74c7d2a38dfee64c30825eb775e95db9c8f1511442"
-selected_counters_resource = "850dad8bede0cc2516e560d54d12f9bbd00d81443a296ca21033756a5c30c7a1"
+selected_counters_magic_ref = "6895e27b43ffc673ea1e65f601cc5b6052256088fd5db03f303962d18256ded4"
 selected_exception_trace = "46badf0124612f73ba511af9739abd5706c65564d5644c1c117aabbbef2eed0b"
 selected_name_export_observation = "4ca26f3b78ed61225430052ad59f54261917158d4dda1764dd3b8cf09faa9e0a"
 selected_persistent_term_hybrid_detach = "8fdd07f3c2d264ed6d27497091f23f926c1ef50e26f692a986e831170e2d65c8"

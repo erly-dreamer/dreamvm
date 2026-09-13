@@ -27,17 +27,19 @@
 //! OTP's two backends (`atomics` and `write_concurrency`) differ only in their
 //! concurrency and read-consistency tradeoffs; the value semantics are
 //! identical (a counters object is a counters object). DREAM backs both with a
-//! single resource payload, `CountersResource`, holding a `Vec<AtomicI64>`.
-//! The default heap stores it in `Repr::Resource`; the selected RegionSet heap
-//! stores the same resource identity in its B5 resident-resource descriptor.
+//! private `CountersAllocation` holding a `Vec<AtomicI64>`. The opaque tuple
+//! contains a canonical VM-minted magic reference whose payload retains that
+//! allocation; its physical descriptor is not part of the public contract.
 //!
-//! The opaque return value follows OTP's local tag and reference-like contract:
-//! `{atomics, Resource}` or `{write_concurrency, Resource}`. Erlang code can
-//! pattern-match the tag and pass the ref between local processes. The inner
-//! resource is opaque, so its physical descriptor is not part of the public
-//! contract. Unlike OTP's reference, neither DREAM Resource representation can
-//! yet be encoded by `term_to_binary/1`; that compatibility gap remains
-//! explicit.
+//! The return value therefore follows OTP's local tag and reference contract:
+//! `{atomics, Ref}` or `{write_concurrency, Ref}`. Erlang code can
+//! pattern-match the tag and pass the ref between local processes. Direct ETF
+//! encoding saves a weak, VM-local recovery association. Decoding while the
+//! allocation remains live recovers equal identity and the same mutable state;
+//! after it dies, the bytes decode as an ordinary reference which counters
+//! operations reject with `badarg`. The selected runtime has the same codec
+//! recipe, although its BEAM `term_to_binary` and `binary_to_term` BIF routes
+//! are not yet available.
 //!
 //! Atomic cells prevent lost updates when the opaque counter reference is
 //! shared by processes running on different physical schedulers or by host
@@ -46,9 +48,9 @@
 //! (`zlib_deflate_ffi` and `wcwidth_ffi`), neither of which is this one.
 
 use std::any::Any;
-use std::collections::TryReserveError;
-use std::sync::Arc;
+use std::collections::{HashMap, TryReserveError};
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
@@ -62,7 +64,7 @@ use dreamvm_error::Exception;
     not(feature = "term-heap-kernel-migration")
 ))]
 use dreamvm_native_code::{NativeBoundaryEvent, record_native_boundary_event};
-use dreamvm_term::{ErasedResource, ResourceRef};
+use dreamvm_term::{LocalRefIdentityKey, MagicPayload, MagicReferenceRecovery, Ref};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
@@ -119,7 +121,7 @@ fn record_selected_counters_retirement() {
     });
 }
 
-/// Take selected counters cost, body, resource-construction, and retirement
+/// Take selected counters cost, body, allocation-construction, and retirement
 /// counts.
 #[cfg(feature = "test-observability")]
 #[doc(hidden)]
@@ -137,60 +139,180 @@ pub fn test_selected_fixed_ok_mutation_admission() {
 }
 
 // ---------------------------------------------------------------------------
-// CountersResource: the backing array stored through DREAM Resource authority.
+// CountersAllocation: the backing array retained by one canonical magic ref.
 // ---------------------------------------------------------------------------
 
 /// A fixed-size array of 64-bit signed counters.
 ///
-/// Implements [`ErasedResource`] directly (the same pattern as the crypto
-/// streaming-hash resource) so `as_any` returns `self` for typed downcast from
-/// a [`ResourceRef`] received as a BIF argument. There is no explicit-close
-/// path: counters are plain memory, automatically reclaimed when the last term
-/// reference is dropped (OTP: "automatically garbage collected when they are no
-/// longer referenced").
-struct CountersResource {
+/// There is no explicit-close path: counters are plain memory, automatically
+/// reclaimed when the last payload-bearing reference is dropped (OTP:
+/// "automatically garbage collected when they are no longer referenced").
+struct CountersAllocation {
+    /// Exact canonical reference shell exposed to BEAM code.
+    reference: Ref,
+    /// Recovery owner retained until this allocation's final drop.
+    recovery: Arc<CountersMagicReferenceDomain>,
     /// Backend selected by `new/2`, retained to reject forged tag swaps.
     backend: Backend,
     /// One atomic per logical counter. `cells.len()` is the array size.
     cells: Vec<AtomicI64>,
 }
 
-#[cfg(feature = "test-observability")]
-impl Drop for CountersResource {
+impl Drop for CountersAllocation {
     fn drop(&mut self) {
+        self.recovery
+            .remove_magic_reference(&self.reference, self.allocation_key());
+        #[cfg(feature = "test-observability")]
         record_selected_counters_retirement();
     }
 }
 
-impl CountersResource {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CountersAllocationKey(usize);
+
+impl CountersAllocation {
     /// Allocate a zero-initialised counters array of `size` cells.
-    fn try_new(size: usize, backend: Backend) -> Result<Arc<Self>, TryReserveError> {
+    fn try_new(
+        recovery: Arc<CountersMagicReferenceDomain>,
+        size: usize,
+        backend: Backend,
+    ) -> Result<Arc<Self>, TryReserveError> {
         let mut cells = Vec::new();
         cells.try_reserve_exact(size)?;
         cells.resize_with(size, || AtomicI64::new(0));
-        Ok(Arc::new(Self { backend, cells }))
+        let reference = recovery
+            .identity_domain
+            .mint_magic_ref(dreamvm_term::magic_ref_counter_words(
+                dreamvm_term::next_ref_counter(),
+            ))
+            .expect("a running counters registry retains an active VM identity");
+        Ok(Arc::new(Self {
+            reference,
+            recovery,
+            backend,
+            cells,
+        }))
     }
 
-    /// Produce a `ResourceRef` from this `Arc<CountersResource>`.
-    fn into_resource_ref(self: Arc<Self>) -> ResourceRef {
-        let erased: Arc<dyn ErasedResource> = self;
-        ResourceRef::from_erased(erased, std::any::type_name::<CountersResource>())
+    fn allocation_key(&self) -> CountersAllocationKey {
+        CountersAllocationKey(self as *const Self as usize)
+    }
+
+    fn magic_payload(self: &Arc<Self>) -> MagicPayload {
+        MagicPayload::with_save_hook(Arc::clone(self), save_counters_magic_reference)
     }
 }
 
-impl ErasedResource for CountersResource {
-    fn is_closed(&self) -> bool {
-        // Counters have no closed state; they live until GC reclaims the term.
-        false
+struct CountersMagicReferenceEntry {
+    allocation: Weak<CountersAllocation>,
+    allocation_key: CountersAllocationKey,
+}
+
+/// Per-VM weak recovery authority for serialized counters references.
+pub(crate) struct CountersMagicReferenceDomain {
+    identity_domain: dreamvm_term::VmIdentityDomain,
+    entries: Mutex<HashMap<LocalRefIdentityKey, CountersMagicReferenceEntry>>,
+}
+
+impl CountersMagicReferenceDomain {
+    pub(crate) fn new(identity_domain: dreamvm_term::VmIdentityDomain) -> Arc<Self> {
+        let domain = Arc::new(Self {
+            identity_domain: identity_domain.clone(),
+            entries: Mutex::new(HashMap::new()),
+        });
+        let recovery: Arc<dyn MagicReferenceRecovery> = domain.clone();
+        identity_domain.bind_magic_reference_recovery(Arc::downgrade(&recovery));
+        domain
     }
 
-    fn force_close(&self) {
-        // No-op: counters hold no scarce resource to release eagerly.
+    fn try_new(
+        self: &Arc<Self>,
+        size: usize,
+        backend: Backend,
+    ) -> Result<Arc<CountersAllocation>, TryReserveError> {
+        CountersAllocation::try_new(Arc::clone(self), size, backend)
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
+    fn save_magic_reference(
+        &self,
+        allocation: &Arc<CountersAllocation>,
+        reference: &Ref,
+    ) -> Result<(), dreamvm_term::MagicReferenceSaveError> {
+        let Some(key) = reference.exact_local_identity_key() else {
+            return Err(dreamvm_term::MagicReferenceSaveError::IdentityMismatch);
+        };
+        if allocation.reference.exact_local_identity_key().as_ref() != Some(&key) {
+            return Err(dreamvm_term::MagicReferenceSaveError::IdentityMismatch);
+        }
+
+        let allocation_key = CountersAllocationKey(Arc::as_ptr(allocation) as usize);
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = entries.get(&key)
+            && let Some(existing_allocation) = existing.allocation.upgrade()
+        {
+            if Arc::ptr_eq(&existing_allocation, allocation) {
+                return Ok(());
+            }
+            return Err(dreamvm_term::MagicReferenceSaveError::IdentityCollision);
+        }
+        entries.insert(
+            key,
+            CountersMagicReferenceEntry {
+                allocation: Arc::downgrade(allocation),
+                allocation_key,
+            },
+        );
+        Ok(())
     }
+
+    fn remove_magic_reference(&self, reference: &Ref, allocation_key: CountersAllocationKey) {
+        let Some(key) = reference.exact_local_identity_key() else {
+            return;
+        };
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entries
+            .get(&key)
+            .is_some_and(|entry| entry.allocation_key == allocation_key)
+        {
+            entries.remove(&key);
+        }
+    }
+}
+
+impl MagicReferenceRecovery for CountersMagicReferenceDomain {
+    fn recover_magic_reference(&self, reference: &Ref) -> Option<MagicPayload> {
+        let key = reference.exact_local_identity_key()?;
+        let allocation = {
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let allocation = entries.get(&key)?.allocation.upgrade();
+            if allocation.is_none() {
+                entries.remove(&key);
+            }
+            allocation
+        }?;
+        Some(allocation.magic_payload())
+    }
+}
+
+fn save_counters_magic_reference(
+    opaque: &Arc<dyn Any + Send + Sync>,
+    reference: &Ref,
+) -> Result<(), dreamvm_term::MagicReferenceSaveError> {
+    let allocation = Arc::clone(opaque)
+        .downcast::<CountersAllocation>()
+        .expect("a counters magic payload retains its exact allocation");
+    allocation
+        .recovery
+        .save_magic_reference(&allocation, reference)
 }
 
 // ---------------------------------------------------------------------------
@@ -319,16 +441,17 @@ fn put_arg(value: IntegerSignMagnitude) -> Result<i64, ArgumentRejection> {
     }
 }
 
-/// Borrow the backing `CountersResource` for a counters-ref term and apply `f`.
+/// Borrow the backing `CountersAllocation` for a counters-ref term and apply
+/// `f`.
 ///
-/// This is the single downcast site. It validates the opaque ref shape, then
-/// hands the backend tag and `&CountersResource` to `f`. The resource stays
-/// alive for the duration of the call because `ref_term` retains the enclosing
-/// Resource descriptor for the lexical borrow.
+/// This is the single downcast site. It validates the opaque ref shape and
+/// exact shell identity, then hands the backend tag and allocation to `f`. The
+/// payload stays alive for the lexical borrow because `ref_term` retains the
+/// enclosing magic reference.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn with_counters<F, R>(ref_term: &Term, f: F) -> Result<R, Exception>
 where
-    F: FnOnce(Backend, &CountersResource) -> Result<R, Exception>,
+    F: FnOnce(Backend, &CountersAllocation) -> Result<R, Exception>,
 {
     let ReprView::Tuple(elems) = ref_term.view() else {
         return Err(Exception::badarg_no_interner());
@@ -346,26 +469,26 @@ where
     };
     #[cfg(feature = "test-observability")]
     record_native_boundary_event(NativeBoundaryEvent::BackendValidation);
-    let ReprView::Resource(res) = elems[1].view() else {
+    let ReprView::Ref(reference) = elems[1].view() else {
         return Err(Exception::badarg_no_interner());
     };
     #[cfg(feature = "test-observability")]
-    record_native_boundary_event(NativeBoundaryEvent::ResourceTermValidation);
-    if res.type_name() != std::any::type_name::<CountersResource>() {
-        return Err(Exception::badarg_no_interner());
-    }
-    #[cfg(feature = "test-observability")]
-    record_native_boundary_event(NativeBoundaryEvent::ResourceTypeValidation);
-    let any_ref: &dyn Any = res.as_erased_any();
-    let res_ref = any_ref
-        .downcast_ref::<CountersResource>()
+    record_native_boundary_event(NativeBoundaryEvent::ReferenceTermValidation);
+    let allocation = elems[1]
+        .magic_payload()
+        .and_then(|payload| payload.downcast_ref::<CountersAllocation>())
         .ok_or_else(Exception::badarg_no_interner)?;
     #[cfg(feature = "test-observability")]
-    record_native_boundary_event(NativeBoundaryEvent::ResourceDowncast);
-    if res_ref.backend != backend {
+    record_native_boundary_event(NativeBoundaryEvent::CountersPayloadDowncast);
+    if &allocation.reference != reference {
         return Err(Exception::badarg_no_interner());
     }
-    f(backend, res_ref)
+    #[cfg(feature = "test-observability")]
+    record_native_boundary_event(NativeBoundaryEvent::MagicRefIdentityValidation);
+    if allocation.backend != backend {
+        return Err(Exception::badarg_no_interner());
+    }
+    f(backend, allocation)
 }
 
 /// Extract a 1-based index, returning the 0-based offset into `cells`.
@@ -556,21 +679,20 @@ fn selected_options(args: BifArgs<'_>) -> Result<Backend, ArgumentRejection> {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_resource<R>(
+fn selected_magic_reference<R>(
     term: TermRef<'_>,
     backend: Backend,
-    read: impl for<'resource> FnOnce(&'resource CountersResource) -> Result<R, ArgumentRejection>,
+    read: impl for<'allocation> FnOnce(&'allocation CountersAllocation) -> Result<R, ArgumentRejection>,
 ) -> Result<R, ArgumentRejection> {
-    term.with_resource(|resource| {
-        if resource.type_name() != std::any::type_name::<CountersResource>() {
-            return Err(ArgumentRejection::Badarg);
-        }
-        resource
-            .with_downcast::<CountersResource, _>(|resource| {
-                if resource.backend != backend {
+    term.with_magic_ref(|reference| {
+        reference
+            .with_downcast::<CountersAllocation, _>(|allocation| {
+                if !reference.identity_matches(&allocation.reference)
+                    || allocation.backend != backend
+                {
                     return Err(ArgumentRejection::Badarg);
                 }
-                read(resource)
+                read(allocation)
             })
             .unwrap_or(Err(ArgumentRejection::Badarg))
     })
@@ -581,9 +703,9 @@ fn selected_resource<R>(
 #[cfg(feature = "term-heap-kernel-migration")]
 fn with_selected_counters<R>(
     args: BifArgs<'_>,
-    read: impl for<'resource> FnOnce(
+    read: impl for<'allocation> FnOnce(
         Backend,
-        &'resource CountersResource,
+        &'allocation CountersAllocation,
     ) -> Result<R, ArgumentRejection>,
 ) -> Result<R, ArgumentRejection> {
     args.with_term_ref(0, |reference| {
@@ -599,8 +721,8 @@ fn with_selected_counters<R>(
             .map_err(selected_projection_rejection)?
             .ok_or(ArgumentRejection::Badarg)??;
         reference
-            .with_tuple_element(1, |resource| {
-                selected_resource(resource, backend, |resource| read(backend, resource))
+            .with_tuple_element(1, |reference| {
+                selected_magic_reference(reference, backend, |allocation| read(backend, allocation))
             })
             .map_err(selected_projection_rejection)?
             .ok_or(ArgumentRejection::Badarg)?
@@ -644,6 +766,15 @@ fn selected_install_failure<'call>(
         .expect("a rejected counters terminal leaves one exception terminal available")
 }
 
+fn try_new_counters(
+    size: usize,
+    backend: Backend,
+) -> Result<Arc<CountersAllocation>, TryReserveError> {
+    crate::vm_registries::with_current_or_fallback(|vm| {
+        vm.counters_magic_references.try_new(size, backend)
+    })
+}
+
 // ---------------------------------------------------------------------------
 // counters:new/2
 // ---------------------------------------------------------------------------
@@ -652,7 +783,7 @@ fn selected_install_failure<'call>(
 ///
 /// Allocates `Size` zero-initialised 64-bit counters. `Opts` must be `[atomics]`
 /// (default), `[]` (treated as `[atomics]`), or `[write_concurrency]`. Returns
-/// the OTP-shaped opaque ref `{Tag, Resource}` where `Tag` echoes the chosen
+/// the OTP-shaped opaque ref `{Tag, reference()}` where `Tag` echoes the chosen
 /// backend (`atomics` for `[]` / `[atomics]`).
 ///
 /// Options are validated first. An unrecognized or malformed option shape
@@ -676,13 +807,10 @@ pub fn bif_counters_new(size: Term, opts: Term) -> Result<Term, Exception> {
         ArgumentRejection::Badarg => Exception::badarg_no_interner(),
     })?;
 
-    let resource = CountersResource::try_new(n, backend)
-        .map_err(|_| Exception::system_limit_no_interner())?
-        .into_resource_ref();
-    Ok(Term::tuple(vec![
-        atom(backend.tag()),
-        Term::resource(resource),
-    ]))
+    let allocation =
+        try_new_counters(n, backend).map_err(|_| Exception::system_limit_no_interner())?;
+    let reference = Term::magic_reference(allocation.reference.clone(), allocation.magic_payload());
+    Ok(Term::tuple(vec![atom(backend.tag()), reference]))
 }
 
 /// Selected lexical `counters:new/2` implementation.
@@ -702,16 +830,18 @@ pub fn bif_counters_new_selected<'call>(
         Ok(size) => size,
         Err(rejection) => return selected_exception(call, rejection),
     };
-    let resource = match CountersResource::try_new(size, backend) {
-        Ok(resource) => resource.into_resource_ref(),
+    let allocation = match try_new_counters(size, backend) {
+        Ok(allocation) => allocation,
         Err(_) => return selected_exception(call, ArgumentRejection::SystemLimit),
     };
+    let identity = allocation.reference.clone();
+    let payload = allocation.magic_payload();
     #[cfg(feature = "test-observability")]
     record_selected_counters_construction();
     match call.return_built(args, &[], move |builder| {
         let tag = builder.atom(Atom::known(backend.tag()))?;
-        let resource = builder.resource(resource)?;
-        let reference = builder.tuple(&[tag, resource])?;
+        let reference = builder.magic_reference(identity, payload)?;
+        let reference = builder.tuple(&[tag, reference])?;
         builder.select(reference)
     }) {
         Ok(outcome) => outcome,
@@ -827,8 +957,8 @@ pub fn bif_counters_add_selected<'call>(
 ///
 /// This is the shared semantic seam for native code that has already selected
 /// the exact `counters:add/3` definition. It deliberately accepts opaque
-/// [`Term`] references rather than exposing the counters resource layout. The
-/// helper performs the same ref, backend, resource, index, and increment
+/// [`Term`] references rather than exposing the counters allocation. The
+/// helper performs the same ref, backend, magic-identity, index, and increment
 /// validation as ordinary BIF dispatch, applies the atomic wrapping update,
 /// and returns the canonical `ok` term.
 ///
@@ -1118,6 +1248,195 @@ mod tests {
             ReprView::Atom(atom) => Some(atom.atom().as_str()),
             _ => None,
         }
+    }
+
+    fn with_fresh_vm<R>(run: impl FnOnce(&dreamvm_term::VmIdentityDomain) -> R) -> R {
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let vm = Arc::new(
+            crate::VmRegistries::with_spawn_defaults_environment_and_identity(
+                Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+                Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+                identity_domain.clone(),
+            ),
+        );
+        let previous = crate::snapshot_current_vm();
+        crate::set_current_vm(vm);
+        let result = run(&identity_domain);
+        crate::restore_current_vm(previous);
+        result
+    }
+
+    #[test]
+    fn recovery_is_idempotent_collision_safe_and_exact_on_drop() {
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let recovery = CountersMagicReferenceDomain::new(identity_domain);
+        let first = recovery.try_new(1, Backend::Atomics).unwrap();
+        let first_payload = first.magic_payload();
+        first_payload.save_reference(&first.reference).unwrap();
+        first_payload.save_reference(&first.reference).unwrap();
+
+        let colliding = Arc::new(CountersAllocation {
+            reference: first.reference.clone(),
+            recovery: Arc::clone(&recovery),
+            backend: Backend::Atomics,
+            cells: vec![AtomicI64::new(0)],
+        });
+        assert_eq!(
+            colliding
+                .magic_payload()
+                .save_reference(&colliding.reference),
+            Err(dreamvm_term::MagicReferenceSaveError::IdentityCollision)
+        );
+        drop(colliding);
+
+        let recovered = recovery
+            .recover_magic_reference(&first.reference)
+            .expect("a mismatched drop cannot erase the live allocation");
+        assert!(std::ptr::eq(
+            recovered.downcast_ref::<CountersAllocation>().unwrap(),
+            Arc::as_ptr(&first)
+        ));
+        drop(recovered);
+        drop(first_payload);
+        let identity = first.reference.clone();
+        drop(first);
+        assert!(recovery.recover_magic_reference(&identity).is_none());
+    }
+
+    #[test]
+    fn recovery_replaces_expired_entries_without_accepting_a_stale_drop() {
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let recovery = CountersMagicReferenceDomain::new(identity_domain.clone());
+        let reference = identity_domain
+            .mint_magic_ref(dreamvm_term::magic_ref_counter_words(
+                dreamvm_term::next_ref_counter(),
+            ))
+            .unwrap();
+        let stale = Arc::new(CountersAllocation {
+            reference: reference.clone(),
+            recovery: Arc::clone(&recovery),
+            backend: Backend::Atomics,
+            cells: vec![AtomicI64::new(0)],
+        });
+        let replacement = Arc::new(CountersAllocation {
+            reference: reference.clone(),
+            recovery: Arc::clone(&recovery),
+            backend: Backend::Atomics,
+            cells: vec![AtomicI64::new(0)],
+        });
+        let stale_key = stale.allocation_key();
+        let stale_weak = Arc::downgrade(&stale);
+        drop(stale);
+        recovery.entries.lock().unwrap().insert(
+            reference.exact_local_identity_key().unwrap(),
+            CountersMagicReferenceEntry {
+                allocation: stale_weak.clone(),
+                allocation_key: stale_key,
+            },
+        );
+        assert!(recovery.recover_magic_reference(&reference).is_none());
+        assert!(recovery.entries.lock().unwrap().is_empty());
+        recovery.entries.lock().unwrap().insert(
+            reference.exact_local_identity_key().unwrap(),
+            CountersMagicReferenceEntry {
+                allocation: stale_weak,
+                allocation_key: stale_key,
+            },
+        );
+
+        replacement
+            .magic_payload()
+            .save_reference(&reference)
+            .unwrap();
+        recovery.remove_magic_reference(&reference, stale_key);
+        let recovered = recovery
+            .recover_magic_reference(&reference)
+            .expect("the replacement survives retirement of the stale allocation");
+        assert!(std::ptr::eq(
+            recovered.downcast_ref::<CountersAllocation>().unwrap(),
+            Arc::as_ptr(&replacement),
+        ));
+    }
+
+    #[test]
+    fn recovery_rejects_unknown_ordinary_and_foreign_identities() {
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let recovery = CountersMagicReferenceDomain::new(identity_domain.clone());
+        let unknown = identity_domain
+            .mint_magic_ref(dreamvm_term::magic_ref_counter_words(
+                dreamvm_term::next_ref_counter(),
+            ))
+            .unwrap();
+        let ordinary = identity_domain.mint_ref([7, 0, 0]).unwrap();
+        let foreign_domain = dreamvm_term::VmIdentityDomain::new();
+        let foreign = foreign_domain
+            .mint_magic_ref(dreamvm_term::magic_ref_counter_words(
+                dreamvm_term::next_ref_counter(),
+            ))
+            .unwrap();
+
+        assert!(identity_domain.recover_magic_reference(&unknown).is_none());
+        assert!(identity_domain.recover_magic_reference(&ordinary).is_none());
+        assert!(identity_domain.recover_magic_reference(&foreign).is_none());
+        assert!(recovery.recover_magic_reference(&foreign).is_none());
+    }
+
+    #[test]
+    fn forged_magic_shell_cannot_rebind_another_counters_payload() {
+        let identity_domain = dreamvm_term::VmIdentityDomain::new();
+        let recovery = CountersMagicReferenceDomain::new(identity_domain);
+        let first = recovery.try_new(1, Backend::Atomics).unwrap();
+        let second = recovery.try_new(1, Backend::Atomics).unwrap();
+        assert_eq!(
+            second.magic_payload().save_reference(&first.reference),
+            Err(dreamvm_term::MagicReferenceSaveError::IdentityMismatch),
+        );
+        let forged = Term::tuple(vec![
+            atom("atomics"),
+            Term::magic_reference(first.reference.clone(), second.magic_payload()),
+        ]);
+        assert!(with_counters(&forged, |_, _| Ok(())).is_err());
+    }
+
+    #[test]
+    fn both_backends_recover_live_etf_identity_and_fall_back_after_drop() {
+        with_fresh_vm(|identity_domain| {
+            for backend in [Backend::Atomics, Backend::WriteConcurrency] {
+                let options = Term::cons(atom(backend.tag()), Term::nil());
+                let counter = bif_counters_new_inner(int(1), options).unwrap();
+                bif_counters_put_inner(counter.clone(), int(1), int(41)).unwrap();
+                let bytes = dreamvm_etf::term_to_binary(&counter).unwrap();
+                let recovered =
+                    dreamvm_etf::binary_to_term_in_domain(&bytes, identity_domain, None).unwrap();
+                assert_eq!(
+                    bif_counters_get_inner(recovered.clone(), int(1)).unwrap(),
+                    int(41)
+                );
+                assert_eq!(counter, recovered);
+                bif_counters_put_inner(recovered.clone(), int(1), int(42)).unwrap();
+                assert_eq!(
+                    bif_counters_get_inner(counter.clone(), int(1)).unwrap(),
+                    int(42),
+                    "the recovered alias shares the original allocation",
+                );
+
+                drop(counter);
+                assert_eq!(
+                    bif_counters_get_inner(recovered.clone(), int(1)).unwrap(),
+                    int(42)
+                );
+                drop(recovered);
+
+                let ordinary =
+                    dreamvm_etf::binary_to_term_in_domain(&bytes, identity_domain, None).unwrap();
+                let ReprView::Tuple(fields) = ordinary.view() else {
+                    panic!("decoded counters reference must retain its tuple shell");
+                };
+                assert!(fields[1].as_reference().is_some());
+                assert!(fields[1].magic_payload().is_none());
+                assert!(bif_counters_get_inner(ordinary, int(1)).is_err());
+            }
+        });
     }
 
     // Differential basis (OTP 29.0.5, `mise exec -- escript`):
@@ -1415,17 +1734,20 @@ mod selected_test_support {
         }
     }
 
-    fn resident_mutation_args(value: i64) -> (ResidentArgs, Arc<CountersResource>) {
-        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    fn resident_mutation_args(value: i64) -> (ResidentArgs, Arc<CountersAllocation>) {
+        let identity_domain = VmIdentityDomain::new();
+        let recovery = CountersMagicReferenceDomain::new(identity_domain.clone());
+        let runtime = VmIdentityRuntimeOwner::new(identity_domain);
         let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
         let mut owner = RegionSetOwner::new_empty(&lease).unwrap();
-        let counters = CountersResource::try_new(1, Backend::Atomics).unwrap();
-        let resource = Arc::clone(&counters).into_resource_ref();
+        let counters = recovery.try_new(1, Backend::Atomics).unwrap();
+        let identity = counters.reference.clone();
+        let payload = counters.magic_payload();
         let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
             assert!(roots.is_empty());
             let tag = builder.atom(Atom::known("atomics"))?;
-            let resource = builder.resource(resource)?;
-            let reference = builder.tuple(&[tag, resource])?;
+            let magic_reference = builder.magic_reference(identity, payload)?;
+            let reference = builder.tuple(&[tag, magic_reference])?;
             builder.select_result(reference)
         })
         .unwrap()
@@ -1456,6 +1778,54 @@ mod selected_test_support {
                 words,
             },
             counters,
+        )
+    }
+
+    fn resident_forged_mutation_args() -> (
+        ResidentArgs,
+        Arc<CountersAllocation>,
+        Arc<CountersAllocation>,
+    ) {
+        let identity_domain = VmIdentityDomain::new();
+        let recovery = CountersMagicReferenceDomain::new(identity_domain.clone());
+        let runtime = VmIdentityRuntimeOwner::new(identity_domain);
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut owner = RegionSetOwner::new_empty(&lease).unwrap();
+        let shell = recovery.try_new(1, Backend::Atomics).unwrap();
+        let payload = recovery.try_new(1, Backend::Atomics).unwrap();
+        let identity = shell.reference.clone();
+        let magic_payload = payload.magic_payload();
+        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+            assert!(roots.is_empty());
+            let tag = builder.atom(Atom::known("atomics"))?;
+            let magic_reference = builder.magic_reference(identity, magic_payload)?;
+            let reference = builder.tuple(&[tag, magic_reference])?;
+            builder.select_result(reference)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let reference = owner
+            .install_prepared_term_build(
+                &lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap()
+            .exported_root;
+        let proof = execution_word_proof();
+        (
+            ResidentArgs {
+                owner,
+                lease,
+                words: Box::new([reference, proof.small(1).unwrap(), proof.small(7).unwrap()]),
+            },
+            shell,
+            payload,
         )
     }
 
@@ -1499,5 +1869,21 @@ mod selected_test_support {
                 }
             }
         }
+
+        let (resident, shell, payload) = resident_forged_mutation_args();
+        let brand = NativeCallBrand::new();
+        let scope = TermScope::from_backend(&brand, &resident);
+        let args = BifArgs::from_scope(scope);
+        let mut terminal = RecordingTerminal {
+            prepared: PreparedOk::Exact,
+            returned: false,
+            exception: None,
+        };
+        let mut call = NativeCall::from_backend(&brand, &mut terminal);
+        let _ = bif_counters_add_selected_inner(&mut call, args);
+        assert!(!terminal.returned);
+        assert_eq!(terminal.exception, Some(ExceptionSpec::Badarg));
+        assert_eq!(shell.cells[0].load(Ordering::SeqCst), 0);
+        assert_eq!(payload.cells[0].load(Ordering::SeqCst), 0);
     }
 }

@@ -3,9 +3,10 @@
 //! The selected runtime compiles a structurally validated `erly_etf::Term`
 //! into `SelectedEtfTermBuildRecipe` before the value crosses into the
 //! scheduler. This guard keeps that recipe a Send-safe semantic authority: it
-//! may retain canonical identities and scalar payloads, but it must not retain
-//! the ETF tree, a DREAM term, an execution word, an off-heap owner, or a
-//! destination-local prepared build plan.
+//! may retain canonical identities, scalar payloads, and an exact recovered
+//! `MagicPayload`, but it must not retain the ETF tree, a DREAM term, an
+//! execution word, an off-heap owner, or a destination-local prepared build
+//! plan.
 //!
 //! The companion compiler census pins the other half of the boundary. Recipe
 //! compilation borrows its source, walks it iteratively, charges both semantic
@@ -60,4 +61,7 @@ fn compilation_is_borrowed_bounded_and_iterative() {
     assert!(source.contains("scalar_bytes > maximum"));
     assert!(source.contains("BuildOp::ExternalFun"));
     assert!(source.contains("BuildOp::LocalFun"));
+    assert!(source.contains("BuildOp::MagicReference(reference, payload)"));
+    assert!(source.contains("identity_domain.recover_magic_reference(&reference)"));
+    assert!(source.contains("builder.magic_reference(reference.clone(), payload.clone())"));
 }

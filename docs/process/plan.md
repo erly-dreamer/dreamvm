@@ -30,11 +30,13 @@ async and thread homes still use `TaskBridge` as a second message owner. The
 high-priority convergence program consumes C1 through C5 of the runtime
 architecture plan rather than creating temporary term, mailbox, root, or code
 lifetime authority. The semantic fixture spine and complete local and
-cross-owner selected counters BIF vertical are now in place. Its OTP ETF
-identity remains open with the broader C1 Resource family. The remaining work
-joins the resident mailbox, exact-pid apply, parent publication, fun generation,
-and every native home. Public guides continue to describe current helper behavior
-until the activation and bridge-deletion gates pass. See the
+cross-owner selected counters BIF vertical are now in place. Counters use a
+canonical MagicRef identity with weak same-VM recovery in both heap
+compositions, including the selected inbound codec recipe. The selected BEAM
+ETF BIF routes remain open as a continuation-bearing C1 boundary. The remaining
+work joins the resident mailbox, exact-pid apply, parent publication, fun
+generation, and every native home. Public guides continue to describe current
+helper behavior until the activation and bridge-deletion gates pass. See the
 [process-convergence plan](../plans/rust-beam-process-convergence.md) and its
 [normative design](../design/process/rust-beam-process-convergence.md).
 
@@ -290,9 +292,11 @@ owner, storage, lease, recovery, or materialization authority. The MagicRef
 projection
 copies only its normalized local reference shell, retains its opaque payload
 through the existing Fragment manifest, and invokes no save or recovery. Both
-Fragment sources remain test-only. Selected counters are the first complete
-local production Resource holder vertical; generic Resource, MagicRef, and the
-remaining holder integrations stay open.
+Fragment sources remain test-only. Selected counters are a complete local
+production MagicRef holder vertical with canonical reference identity and weak
+same-VM ETF recovery; generic Resource and the remaining MagicRef holder
+integrations stay open. Selected BEAM ETF BIF routing remains a
+continuation-boundary residual.
 Local identity semantics retain only lifecycle-stable numeric fields. Ordinary
 External identities join an exact Fragment-manifest node-incarnation owner;
 equality, hash, and order observe only their canonical metadata while the

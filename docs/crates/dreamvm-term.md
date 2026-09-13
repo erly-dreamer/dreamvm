@@ -624,8 +624,10 @@ The Store never receives `Ref` or `MagicPayload`, invokes no save or recovery,
 and retains the payload only through the existing Fragment manifest. External
 MagicRef provenance rejects during complete semantic validation before
 hashing, comparison, or publication. The legacy Fragment source remains
-test-only, while production MagicRef holders and root integration stay open.
-This adds no new transfer, 5c, runtime, or public constructor authority.
+test-only. Selected counters use this descriptor as a complete production
+MagicRef holder with its existing scan, relocation, collection, rollback, and
+retirement authority; other holder families and general root integration stay
+open. This adds no new 5c or public constructor authority.
 
 The NativeRecord Fragment shape stores the exact payload
 `[module, name, exported, field_names..., values...]`, with checked extent
@@ -1020,8 +1022,8 @@ manifest and is never reconstructed by Store semantics. External MagicRef proven
 during complete semantic validation before hashing, comparison, or
 publication, and foreign-VM roots reject before semantic work. Legacy Resource
 and MagicRef Fragment construction remains test-only and inactive. Selected
-counters now construct and project the first local production B5 Resource
-vertical; generic Resource, MagicRef, and the remaining holder and root
+counters now construct and project a complete local production B5 MagicRef
+vertical; generic Resource and the remaining MagicRef holder and root
 integrations remain open. The production `HamtMapStorage`
 source-node adapter and holder cutover, production current-`Term` and
 scoped-execution adapters, public and production observable ordering,
@@ -1346,7 +1348,7 @@ recoverable reference identity. A VM identity domain retains a deduplicated
 weak set of recovery services and consults them only for exact three-word
 local magic identities; ordinary, pid, foreign, and expired references remain
 ordinary terms. The term layer defines this dependency-inversion seam but
-knows nothing about Rustler allocations or resource registries.
+knows nothing about any higher-layer allocation or recovery registry.
 
 Destination-aware transfer preserves a same-VM magic reference and its exact
 payload. When an Internal magic reference crosses to another VM, DREAM matches
@@ -1814,8 +1816,8 @@ provenance rejects during complete semantic validation before hashing,
 comparison, or publication. The Store invokes no save or recovery, creates no
 cache or materialized term, and adds no direct or additional per-Magic payload
 owner edge beyond the existing retained Fragment manifest.
-The legacy Fragment source and all production MagicRef holder integration
-remain open.
+The legacy Fragment source and production MagicRef holder integration beyond
+the selected counters vertical remain open.
 For OTP 29 native records, the definition's exported flag participates in
 exact equality, ordering, and hashing alongside module, name, and fields, as
 it does in OTP's record comparison and external form. Regression tests pin

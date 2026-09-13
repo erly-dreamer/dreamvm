@@ -85,6 +85,7 @@ enum BuildOp {
     Pid(dreamvm_term::Pid),
     Port(dreamvm_term::Port),
     Reference(dreamvm_term::Ref),
+    MagicReference(dreamvm_term::Ref, dreamvm_term::MagicPayload),
     Tuple(usize),
     List(usize),
     Map(usize),
@@ -298,12 +299,12 @@ impl SelectedEtfTermBuildRecipe {
                                 limits.maximum_scalar_bytes,
                                 value.node(),
                             )?;
-                            try_push(
-                                &mut ops,
-                                BuildOp::Reference(
-                                    identity_domain.classify_ref(value.clone(), None)?,
-                                ),
-                            )?;
+                            let reference = identity_domain.classify_ref(value.clone(), None)?;
+                            let op = match identity_domain.recover_magic_reference(&reference) {
+                                Some(payload) => BuildOp::MagicReference(reference, payload),
+                                None => BuildOp::Reference(reference),
+                            };
+                            try_push(&mut ops, op)?;
                         }
                         Term::Tuple(fields) => {
                             try_push(&mut work, CompileWork::Tuple(fields.len()))?;
@@ -535,6 +536,9 @@ impl SelectedEtfTermBuildRecipe {
                 BuildOp::Pid(pid) => builder.pid(pid.clone())?,
                 BuildOp::Port(port) => builder.port(port.clone())?,
                 BuildOp::Reference(reference) => builder.reference(reference.clone())?,
+                BuildOp::MagicReference(reference, payload) => {
+                    builder.magic_reference(reference.clone(), payload.clone())?
+                }
                 BuildOp::Tuple(count) => builder.tuple(&take_last(&mut values, *count)?)?,
                 BuildOp::List(count) => {
                     let mut tail = values
@@ -645,12 +649,89 @@ mod tests {
     use super::*;
     use erly_etf::{Export, NewFun};
     use erly_symbols::Pid;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, Weak};
 
     fn limits() -> SelectedEtfTermBuildLimits {
         SelectedEtfTermBuildLimits::new(256, 16 * 1024)
     }
 
     fn assert_send_sync<T: Send + Sync>() {}
+
+    struct RecoveryPayload {
+        value: u8,
+        saves: Arc<AtomicUsize>,
+    }
+
+    fn record_recovery_save(
+        opaque: &Arc<dyn std::any::Any + Send + Sync>,
+        _reference: &dreamvm_term::Ref,
+    ) -> Result<(), dreamvm_term::MagicReferenceSaveError> {
+        opaque
+            .downcast_ref::<RecoveryPayload>()
+            .expect("the recovery hook retains its exact payload")
+            .saves
+            .fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    struct TestRecovery {
+        entry: Mutex<Option<(dreamvm_term::Ref, Weak<RecoveryPayload>)>>,
+    }
+
+    impl dreamvm_term::MagicReferenceRecovery for TestRecovery {
+        fn recover_magic_reference(
+            &self,
+            reference: &dreamvm_term::Ref,
+        ) -> Option<dreamvm_term::MagicPayload> {
+            let entry = self.entry.lock().unwrap();
+            let (saved, payload) = entry.as_ref()?;
+            (saved == reference)
+                .then(|| payload.upgrade())
+                .flatten()
+                .map(|payload| {
+                    dreamvm_term::MagicPayload::with_save_hook(payload, record_recovery_save)
+                })
+        }
+    }
+
+    fn install_recipe(
+        recipe: &SelectedEtfTermBuildRecipe,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<bool, dreamvm_term::RegionSetTermBuildRejection> {
+        use dreamvm_term::{
+            RegionSetFragmentInstallVHeapBase, RegionSetOwner, TermBuildRootMap, atom_registry,
+        };
+
+        let mut owner = RegionSetOwner::new_empty(lease).unwrap();
+        let plan = recipe
+            .prepare_plan()
+            .unwrap()
+            .prepare_same_vm_process_term_build(
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+            )
+            .unwrap();
+        let root = owner
+            .install_prepared_term_build(
+                lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )?
+            .exported_root;
+        Ok(owner
+            .with_term_ref(lease, root, |term| {
+                term.with_magic_ref(|_, payload| {
+                    payload
+                        .downcast_ref::<RecoveryPayload>()
+                        .is_some_and(|payload| payload.value == 7)
+                })
+                .unwrap()
+                .unwrap_or(false)
+            })
+            .unwrap())
+    }
 
     #[test]
     fn compiles_full_fun_and_container_dialect_to_one_plan() {
@@ -694,6 +775,49 @@ mod tests {
             names,
             ["erlang", "length", "fixture", "nonode@nohost", "key"]
         );
+    }
+
+    #[test]
+    fn magic_reference_recipe_retains_live_payload_across_rejected_install() {
+        let domain = VmIdentityDomain::new();
+        let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+        let (_domain_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let saves = Arc::new(AtomicUsize::new(0));
+        let payload = Arc::new(RecoveryPayload {
+            value: 7,
+            saves: Arc::clone(&saves),
+        });
+        let reference = domain
+            .mint_magic_ref(dreamvm_term::magic_ref_counter_words(9_001))
+            .unwrap();
+        let recovery = Arc::new(TestRecovery {
+            entry: Mutex::new(Some((reference.clone(), Arc::downgrade(&payload)))),
+        });
+        let service: Arc<dyn dreamvm_term::MagicReferenceRecovery> = recovery.clone();
+        domain.bind_magic_reference_recovery(Arc::downgrade(&service));
+        let source = Term::Reference(reference.to_erly());
+        let recipe =
+            SelectedEtfTermBuildRecipe::from_structurally_validated(&source, &domain, limits())
+                .unwrap();
+        drop(payload);
+        assert_eq!(saves.load(Ordering::SeqCst), 0);
+
+        let foreign = VmIdentityDomain::new();
+        let foreign_runtime = dreamvm_term::VmIdentityRuntimeOwner::new(foreign);
+        let (_foreign_owner, foreign_lease) = foreign_runtime.claim_term_domain_owner().unwrap();
+        assert_eq!(
+            install_recipe(&recipe, &foreign_lease),
+            Err(dreamvm_term::RegionSetTermBuildRejection::RefIdentity),
+        );
+        assert_eq!(saves.load(Ordering::SeqCst), 0);
+        assert_eq!(install_recipe(&recipe, &lease), Ok(true));
+        assert_eq!(saves.load(Ordering::SeqCst), 0);
+        drop(recipe);
+
+        let ordinary =
+            SelectedEtfTermBuildRecipe::from_structurally_validated(&source, &domain, limits())
+                .unwrap();
+        assert_eq!(install_recipe(&ordinary, &lease), Ok(false));
     }
 
     #[test]

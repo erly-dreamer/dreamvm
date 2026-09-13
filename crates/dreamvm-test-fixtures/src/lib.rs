@@ -232,6 +232,10 @@ static REGISTER_STORAGE_PRESSURE_BEAM: &[u8] =
 // Native-boundary attribution fixture. Its add_loop/2 body reaches the static
 // counters:add/3 BIF through CallExt while retaining a local self-tail loop.
 static SUBSYS_COUNTERS_BEAM: &[u8] = include_bytes!("../fixtures/subsys_counters.beam");
+/// Default-profile live and expired counters MagicRef ETF round trip.
+/// See `sources/counters_magic_ref_etf.erl`.
+static COUNTERS_MAGIC_REF_ETF_BEAM: &[u8] =
+    include_bytes!("../fixtures/counters_magic_ref_etf.beam");
 // Allocation-pressure GC trigger: builds a large list in one
 // tail-recursive cons burst and returns {MinGcsBefore, MinGcsAfter, ListLen}
 // so the oracle can assert a GC fired during the build, not only
@@ -1151,13 +1155,13 @@ static PROCESS_INFO_SELECTED_TRANSPORT_BEAM: &[u8] =
 static SELECTED_PORT_BUILD_RETIREMENT_BEAM: &[u8] =
     include_bytes!("../fixtures/selected_port_build_retirement.beam");
 
-/// Complete selected lexical counters Resource fixture. It covers every public
+/// Complete selected lexical counters MagicRef fixture. It covers every public
 /// counters MFA, exact error metadata, a forced once-terminal retry, and a
-/// Resource descriptor crossing scheduler homes. `add/3` and `sub/3` wrap at
+/// payload-bearing reference crossing scheduler homes. `add/3` and `sub/3` wrap at
 /// 64 bits, while `put/3` accepts only signed 64-bit values. See
-/// `sources/selected_counters_resource.erl`.
-static SELECTED_COUNTERS_RESOURCE_BEAM: &[u8] =
-    include_bytes!("../fixtures/selected_counters_resource.beam");
+/// `sources/selected_counters_magic_ref.erl`.
+static SELECTED_COUNTERS_MAGIC_REF_BEAM: &[u8] =
+    include_bytes!("../fixtures/selected_counters_magic_ref.beam");
 
 /// `soft_purge` / `check_process_code` live-frame correctness oracle
 /// (ADR 0016): a worker parked with a live frame in the old
@@ -2136,6 +2140,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "lattice_loop" => LATTICE_LOOP_BEAM,
         "register_storage_pressure" => REGISTER_STORAGE_PRESSURE_BEAM,
         "subsys_counters" => SUBSYS_COUNTERS_BEAM,
+        "counters_magic_ref_etf" => COUNTERS_MAGIC_REF_ETF_BEAM,
         "alloc_pressure_probe" => ALLOC_PRESSURE_PROBE_BEAM,
         "heap_need_probe" => HEAP_NEED_PROBE_BEAM,
         "guards" => GUARDS_BEAM,
@@ -2340,7 +2345,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "process_info_blocked_states" => PROCESS_INFO_BLOCKED_STATES_BEAM,
         "process_info_selected_transport" => PROCESS_INFO_SELECTED_TRANSPORT_BEAM,
         "selected_port_build_retirement" => SELECTED_PORT_BUILD_RETIREMENT_BEAM,
-        "selected_counters_resource" => SELECTED_COUNTERS_RESOURCE_BEAM,
+        "selected_counters_magic_ref" => SELECTED_COUNTERS_MAGIC_REF_BEAM,
         "purge_live_frame" => PURGE_LIVE_FRAME_BEAM,
         "raise_reraise_test" => RAISE_RERAISE_TEST_BEAM,
         "try_after_reraise_class" => TRY_AFTER_RERAISE_CLASS_BEAM,
@@ -2782,6 +2787,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "convergence_fun_lifecycle",
         "convergence_mixed_target",
         "convergence_priority_messages",
+        "counters_magic_ref_etf",
         "cover_compiled",
         "cprof_driver",
         "cross_module_ho_fun_callee",
@@ -3033,7 +3039,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "select_arity_test",
         "selected_call_trace",
         "selected_call_trace_peer",
-        "selected_counters_resource",
+        "selected_counters_magic_ref",
         "selected_exception_trace",
         "selected_name_export_observation",
         "selected_persistent_term_hybrid_detach",

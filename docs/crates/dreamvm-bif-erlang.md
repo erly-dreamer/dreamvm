@@ -156,15 +156,20 @@ real-BEAM oracle covers empty, ordered mixed and nested values, and both invalid
 input families against OTP 29.0.5.
 
 The complete selected local `counters` BIF surface uses that lexical boundary
-for `new/2`, `get/2`, `add/3`, `sub/3`, `put/3`, and `info/1`. Resource
-arguments are borrowed without cloning their descriptor owner. Mutators
+for `new/2`, `get/2`, `add/3`, `sub/3`, `put/3`, and `info/1`. Each returned
+tuple carries a canonical VM-minted MagicRef whose private payload retains the
+`CountersAllocation`; arguments borrow that payload without cloning its owner.
+Mutators
 validate every argument and install the prebuilt `ok` terminal before one
 infallible atomic update. Term-building and exception rows retain one
 callback-complete, zero-execution-root plan or exception decision across
-inventory retry, so cost, resource construction, snapshots, and validation
+inventory retry, so cost, allocation construction, snapshots, and validation
 run once. The real-BEAM differential covers every MFA, exact OTP error frames,
-cross-owner sharing, moving collection, retry, and unpublished-resource
-teardown.
+cross-owner sharing, moving collection, retry, and unpublished-MagicRef
+teardown. Direct ETF encode and VM-bound decode recover equal identity and
+shared state only while the original allocation remains live; expired or
+foreign shells remain ordinary references. Selected BEAM ETF BIF routing is a
+separate continuation-boundary residual.
 
 Selected `erts_internal:garbage_collect/1` accepts only the OTP `major` and
 `minor` atoms and installs the canonical `true` result. A successful return
@@ -796,11 +801,11 @@ workspace's alternate term representation and is not an additional FFI owner.
 
 The nondefault `test-observability` feature lets a maintainer join one exact
 external BEAM callsite to successful phases inside `counters:add/3`. The body
-records tuple shape, backend tag, resource term, concrete resource type,
-downcast, index, increment, atomic update, and cached `ok` construction only
-after each phase succeeds. Attribution is still owned by the exact callsite
-scope entered by the interpreter, so other counters operations and direct Rust
-dispatches cannot contribute to a selected site.
+records tuple shape, backend tag, reference-shell validation, counters-payload
+downcast, MagicRef identity validation, index, increment, atomic update, and
+cached `ok` construction only after each phase succeeds. Attribution is still
+owned by the exact callsite scope entered by the interpreter, so other counters
+operations and direct Rust dispatches cannot contribute to a selected site.
 
 The feature forwards the process-wide observer from `dreamvm-native-code`, a
 lower-layer diagnostic owner. Default builds omit the optional dependency and

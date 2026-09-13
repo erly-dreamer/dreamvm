@@ -387,9 +387,9 @@ RegionSet convergence uses these review boundaries:
   floats, and a deferred record descendant before equality or publication.
   External MagicRef provenance rejects during complete semantic validation before
   hashing, comparison, or publication. The Resource and MagicRef Fragment
-  sources remain test-only and inactive. Selected counters are the first local
-  production Resource holder vertical; generic Resource, MagicRef, and the
-  remaining holder and root integrations remain open.
+  sources remain test-only and inactive. Selected counters are a complete local
+  production MagicRef holder vertical; generic Resource and the remaining
+  MagicRef holder and root integrations remain open.
   A root-only consuming constructor admits an opaque direct same-VM Store as a
   nested map. One iterative operation-scoped engine discovers each immutable
   Store DAG, prepares each transient key schedule once, and supplies
@@ -497,15 +497,18 @@ RegionSet convergence uses these review boundaries:
   strict-provenance evidence are closed. No callable-generation lease, loaded
   code module owner, native binding, artifact, cache, or ambient lookup enters
   the carrier.
-- [x] Join the first production Resource BIF vertical through selected
+- [x] Join the counters production MagicRef vertical through selected
   `counters:new/2`, `get/2`, `add/3`, `sub/3`, `put/3`, and `info/1`. The B5
-  `0x87` descriptor is projected only through a lexical borrowed payload view.
+  `0x84` descriptor is projected only through a lexical borrowed payload view.
   Term-building results and exact exception decisions retain one zero-root
   once-terminal across inventory retry, while mutators install prepared `ok`
   before one atomic update. Real-BEAM OTP differentials cover the complete
   surface, error metadata, same-owner and cross-owner use, forced collection,
-  retry without replay, and teardown of an unpublished Resource plan. The ETF
-  identity round trip remains open.
+  retry without replay, and teardown of an unpublished MagicRef plan. A private
+  per-VM weak recovery domain closes direct ETF live-identity and expired
+  ordinary-reference behavior in both heap compositions, including the
+  selected inbound codec recipe. Selected BEAM ETF BIF routing remains an
+  execution-boundary residual in the backlog.
 - [ ] Complete unrestricted valid-graph and DAG admission and production
   collector integration, production Fun and the remaining Resource holders,
   exhaustive root integration, and the full

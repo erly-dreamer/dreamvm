@@ -554,20 +554,18 @@ first, and then rebuild DREAM against the result.
   that need a custom error handler currently set `ProcessFlags::error_handler`
   through the membership-preserving test projection rather than pretending
   that the BIF executed.
-- **Give counters references their OTP ETF identity.** OTP encodes a
-  counters reference as `NEWER_REFERENCE_EXT`, and decoding it in the same VM
-  recovers equal identity and the same mutable counter state while the saved
-  magic-resource association and original allocation remain live. After they
-  die, decoding yields an ordinary reference that counters operations reject.
-  DREAM's selected B5 Resource descriptor and default `Repr::Resource` are
-  intentionally not ETF-serializable. Close the gap with a VM-minted MagicRef
-  shell whose save and recovery payload retains the live counters resource;
-  never encode a `ResourceRef` pointer. Differentially pin reference equality
-  and the value after a live `term_to_binary/1` and `binary_to_term/1` round
-  trip, then pin the ordinary-reference and `badarg` fallback after the
-  original allocation dies. This remains
-  required for C1 Resource and ETF completion even though the selected local
-  and cross-owner counters BIF vertical is complete.
+- **Route selected counters ETF BIFs through the continuation boundary.**
+  Counters now use a canonical VM-minted MagicRef shell in both heap
+  compositions. Direct ETF encode and decode, plus the selected inbound codec
+  recipe, recover equal identity and shared mutable state only while the
+  original allocation remains live; an expired association yields an ordinary
+  reference and counters operations raise `badarg`. The remaining gap is
+  execution: selected `erlang:term_to_binary/1,2` and
+  `erlang:binary_to_term/1,2` do not yet have continuation-bearing BIF routes.
+  Route them without replaying encode, decode, cost, or atom admission across
+  inventory retry and collection. Pin success, option and malformed-input
+  errors, same-VM live recovery, expired ordinary-reference fallback, and
+  cross-owner transfer with a real BEAM differential against OTP 29.0.5.
 - **Large-map enumeration order depends on insertion history.** DREAM now
   enumerates a large map in its `imbl` trie order, which is hash-distributed
   and stable for one map value, but `imbl` places an entry inside a node at the

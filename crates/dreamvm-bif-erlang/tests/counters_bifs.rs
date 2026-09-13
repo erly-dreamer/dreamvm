@@ -1,9 +1,9 @@
 //! Behavioural tests for the `counters:*` BIFs (v0.5 B4).
 //!
 //! These dispatch through the real `BifTable` and thread the opaque ref the
-//! way Erlang code does: `new/2` returns `{Tag, Resource}`, and that term is
-//! passed back into `get`/`add`/`sub`/`put`/`info`. No mocking -- the resource
-//! is a real `Repr::Resource` backed by `Vec<AtomicI64>`.
+//! way Erlang code does: `new/2` returns `{Tag, reference()}`, and that term is
+//! passed back into `get`/`add`/`sub`/`put`/`info`. The reference is a real
+//! VM-minted magic-ref shell retaining the counters allocation.
 //!
 //! The expected values are pinned against OTP 29.0.5 (captured live):
 //!   1> R = counters:new(3,[atomics]),
@@ -88,7 +88,7 @@ fn ok_atom() -> Term {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn new_default_opts_returns_atomics_tagged_resource() {
+fn new_default_opts_returns_atomics_tagged_reference() {
     let t = BifTable::new();
     let r = new_counter(&t, 3, nil());
     let ReprView::Tuple(elems) = r.view() else {
@@ -97,9 +97,10 @@ fn new_default_opts_returns_atomics_tagged_resource() {
     assert_eq!(elems.len(), 2, "ref must be a 2-tuple");
     assert_eq!(elems[0], atom_term("atomics"), "[] defaults to atomics tag");
     assert!(
-        matches!(elems[1].view(), ReprView::Resource(_)),
-        "second element must be a resource"
+        matches!(elems[1].view(), ReprView::Ref(_)),
+        "second element must be a reference"
     );
+    assert!(elems[1].magic_payload().is_some());
 }
 
 #[test]
@@ -418,8 +419,8 @@ fn checked_add_rejects_every_opaque_ref_validation_boundary() {
     let ReprView::Tuple(write_concurrency_parts) = write_concurrency.view() else {
         panic!("counter ref must be a tuple");
     };
-    let atomics_resource = atomics_parts[1].clone();
-    let write_concurrency_resource = write_concurrency_parts[1].clone();
+    let atomics_reference = atomics_parts[1].clone();
+    let write_concurrency_reference = write_concurrency_parts[1].clone();
     let foreign = Term::resource(ResourceRef::from_erased(
         Arc::new(ForeignResource(AtomicBool::new(false))),
         "tests::ForeignResource",
@@ -428,11 +429,11 @@ fn checked_add_rejects_every_opaque_ref_validation_boundary() {
     let malformed = [
         atom_term("not_a_ref"),
         Term::tuple(vec![atom_term("atomics")]),
-        Term::tuple(vec![atom_term("bogus"), atomics_resource.clone()]),
-        Term::tuple(vec![atom_term("atomics"), atom_term("not_a_resource")]),
+        Term::tuple(vec![atom_term("bogus"), atomics_reference.clone()]),
+        Term::tuple(vec![atom_term("atomics"), atom_term("not_a_reference")]),
         Term::tuple(vec![atom_term("atomics"), foreign]),
-        Term::tuple(vec![atom_term("atomics"), write_concurrency_resource]),
-        Term::tuple(vec![atom_term("write_concurrency"), atomics_resource]),
+        Term::tuple(vec![atom_term("atomics"), write_concurrency_reference]),
+        Term::tuple(vec![atom_term("write_concurrency"), atomics_reference]),
     ];
     for (case, bad_ref) in malformed.iter().enumerate() {
         assert_badarg(

@@ -994,7 +994,11 @@ again. Mutators instead receive an exact prebuilt `ok` word and publish it
 without fallible construction after the callback's allocation-free atomic
 operation. The callback cannot perform that operation until it has installed
 the matching terminal proof. Abort, fatal exit, and resident teardown retire
-an unpublished Resource plan exactly once.
+an unpublished MagicRef plan exactly once. Its canonical reference shell and
+private counters payload survive cross-owner transfer and collection. A
+recovered selected ETF recipe retains that same payload across admission retry
+without invoking the save hook; after the allocation dies, the same shell
+builds an ordinary reference.
 
 Process-dictionary calls reuse that withdrawn stateless holder while retaining
 process-owned semantics. The scheduler admits the complete running root

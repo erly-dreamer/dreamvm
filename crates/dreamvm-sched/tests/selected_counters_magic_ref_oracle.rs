@@ -1,4 +1,4 @@
-//! Real-BEAM oracle for the selected `counters` Resource vertical.
+//! Real-BEAM oracle for the selected `counters` MagicRef vertical.
 //!
 //! Every result is produced by the pinned-OTP fixture through the production
 //! selected stateless-BIF path. The test-only retry seam acts only after the
@@ -25,7 +25,7 @@ use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 const DRIVE_BUDGET: usize = 4_000;
-const FIXTURE: &str = "selected_counters_resource";
+const FIXTURE: &str = "selected_counters_magic_ref";
 const CALLER_HOME: usize = 0;
 const TARGET_HOME: usize = 1;
 
@@ -255,7 +255,7 @@ fn exit_value<'a>(exits: &'a [(DreamPid, EtfTerm)], pid: &DreamPid) -> &'a EtfTe
 
 fn lower_fixture(bifs: &BifTable) -> DreamModule {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
-        .expect("parse selected_counters_resource.beam");
+        .expect("parse selected_counters_magic_ref.beam");
     lower(&repr, bifs).expect("lower selected counters fixture")
 }
 
@@ -404,7 +404,7 @@ fn fixed_ok_classifier_and_private_mutation_commit_are_exact() {
 }
 
 #[test]
-fn rootless_new_retries_without_body_cost_or_resource_replay() {
+fn rootless_new_retries_without_body_cost_or_allocation_replay() {
     assert_eq!(
         test_take_selected_counters_observation(),
         ([0; 6], [0; 6], 0, 0)
@@ -426,8 +426,8 @@ fn rootless_new_retries_without_body_cost_or_resource_replay() {
     let first = test_take_selected_counters_observation();
     assert_eq!(first.0, [1, 0, 0, 0, 0, 0], "new/2 charges once");
     assert_eq!(first.1, [1, 0, 0, 0, 0, 0], "new/2 body runs once");
-    assert_eq!(first.2, 1, "new/2 constructs one exact resource");
-    assert_eq!(first.3, 0, "the retained plan still owns that resource");
+    assert_eq!(first.2, 1, "new/2 constructs one exact allocation");
+    assert_eq!(first.3, 0, "the retained plan still owns that allocation");
 
     assert_eq!(scenario.drive_until_exit(&pid), EtfTerm::SmallInteger(0));
     let resumed = test_take_selected_counters_observation();
@@ -441,10 +441,13 @@ fn rootless_new_retries_without_body_cost_or_resource_replay() {
         [0, 1, 0, 0, 0, 0],
         "settlement does not reinvoke new/2; the later get/2 runs once",
     );
-    assert_eq!(resumed.2, 0, "settlement does not reconstruct the resource");
+    assert_eq!(
+        resumed.2, 0,
+        "settlement does not reconstruct the allocation"
+    );
     assert_eq!(
         resumed.3, 1,
-        "the exited process retires that resource once"
+        "the exited process retires that allocation once"
     );
     assert_eq!(
         scenario
@@ -472,7 +475,7 @@ fn badoption_exception_retries_without_body_or_cost_replay() {
     let first = test_take_selected_counters_observation();
     assert_eq!(first.0, [1, 0, 0, 0, 0, 0]);
     assert_eq!(first.1, [1, 0, 0, 0, 0, 0]);
-    assert_eq!(first.2, 0, "invalid options construct no resource");
+    assert_eq!(first.2, 0, "invalid options construct no allocation");
 
     let result = scenario.drive_until_exit(&pid);
     let EtfTerm::Tuple(fields) = &result else {
@@ -544,8 +547,8 @@ fn get_and_info_snapshots_retry_without_body_or_cost_replay() {
         expected[row] = 1;
         assert_eq!(first.0, expected, "{function} charges once before retry");
         assert_eq!(first.1, expected, "{function} body runs once before retry");
-        assert_eq!(first.2, 1, "the setup new/2 constructs one Resource");
-        assert_eq!(first.3, 0, "the retained holder still owns the Resource");
+        assert_eq!(first.2, 1, "the setup new/2 constructs one allocation");
+        assert_eq!(first.3, 0, "the retained holder still owns the allocation");
 
         let result = scenario.drive_until_exit(&pid);
         if function == "retry_get" {
@@ -569,7 +572,7 @@ fn get_and_info_snapshots_retry_without_body_or_cost_replay() {
 }
 
 #[test]
-fn scheduler_teardown_retires_parked_rootless_resource_once() {
+fn scheduler_teardown_retires_parked_rootless_magic_ref_once() {
     assert_eq!(
         test_take_selected_counters_observation(),
         ([0; 6], [0; 6], 0, 0)
@@ -585,14 +588,14 @@ fn scheduler_teardown_retires_parked_rootless_resource_once() {
     assert_eq!(
         test_take_selected_counters_observation(),
         ([1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0], 1, 0),
-        "the parked RootlessBuild owns one unpublished Resource",
+        "the parked RootlessBuild owns one unpublished MagicRef",
     );
 
     drop(scenario);
     assert_eq!(
         test_take_selected_counters_observation(),
         ([0; 6], [0; 6], 0, 1),
-        "scheduler teardown retires the retained Resource exactly once without replay",
+        "scheduler teardown retires the retained MagicRef exactly once without replay",
     );
 }
 
@@ -678,7 +681,71 @@ fn every_counters_error_frame_matches_pinned_otp() {
 }
 
 #[test]
-fn resource_crosses_owner_and_survives_major_gc_before_exact_mutation() {
+fn selected_etf_recipe_recovers_only_while_exact_allocation_is_live() {
+    let mut scenario = CrossScenario::new();
+    let observer = scenario.spawn(CALLER_HOME, "await_one", vec![], SpawnOpts::default());
+    scenario.drive_until_status(CALLER_HOME, &observer, ProcessStatus::Waiting);
+    let holder = scenario.spawn(
+        TARGET_HOME,
+        "export_counter",
+        vec![EtfTerm::Pid(observer.to_erly())],
+        SpawnOpts::default(),
+    );
+    let exported = scenario.drive_until_exits(&[observer.clone()]);
+    let reference = exit_value(&exported, &observer).clone();
+    let EtfTerm::Tuple(fields) = &reference else {
+        panic!("the selected counters value must retain its tagged tuple shell");
+    };
+    assert!(matches!(
+        fields.as_slice(),
+        [EtfTerm::Atom(_), EtfTerm::Reference(_)]
+    ));
+    assert_eq!(
+        scenario.schedulers[TARGET_HOME]
+            .test_with_resident(&holder, |process| process.status.clone()),
+        Some(ProcessStatus::Waiting),
+        "the source allocation remains live while the ETF identity is recovered",
+    );
+
+    let recovered = scenario.spawn(
+        CALLER_HOME,
+        "read_counter",
+        vec![reference.clone()],
+        SpawnOpts::default(),
+    );
+    let recovered_exit = scenario.drive_until_exits(&[recovered.clone()]);
+    assert_eq!(
+        exit_value(&recovered_exit, &recovered),
+        &EtfTerm::SmallInteger(73),
+        "the selected inbound recipe recovers the exact live counters payload",
+    );
+
+    let releaser = scenario.spawn(
+        CALLER_HOME,
+        "release_counter",
+        vec![EtfTerm::Pid(holder.to_erly())],
+        SpawnOpts::default(),
+    );
+    let released = scenario.drive_until_exits(&[releaser.clone(), holder.clone()]);
+    assert_eq!(exit_value(&released, &releaser), &atom("released"));
+    assert_eq!(exit_value(&released, &holder), &EtfTerm::SmallInteger(73));
+
+    let expired = scenario.spawn(
+        CALLER_HOME,
+        "read_counter",
+        vec![reference],
+        SpawnOpts::default(),
+    );
+    let expired_exit = scenario.drive_until_exits(&[expired.clone()]);
+    assert_eq!(
+        exit_value(&expired_exit, &expired),
+        &atom("badarg"),
+        "an expired recovery association decodes as an ordinary reference",
+    );
+}
+
+#[test]
+fn magic_ref_crosses_owner_and_survives_major_gc_before_exact_mutation() {
     let mut scenario = CrossScenario::new();
     let observer = scenario.spawn(CALLER_HOME, "await_one", vec![], SpawnOpts::default());
     scenario.drive_until_status(CALLER_HOME, &observer, ProcessStatus::Waiting);
@@ -700,7 +767,7 @@ fn resource_crosses_owner_and_survives_major_gc_before_exact_mutation() {
     assert_eq!(
         exit_value(&held, &observer),
         &EtfTerm::Tuple(vec![atom("held"), EtfTerm::Pid(receiver.to_erly()),]),
-        "the target acknowledges only after retaining the Resource across its inner receive",
+        "the target acknowledges only after retaining the MagicRef across its inner receive",
     );
     assert_eq!(
         scenario.schedulers[TARGET_HOME]
@@ -738,7 +805,7 @@ fn resource_crosses_owner_and_survives_major_gc_before_exact_mutation() {
         scenario.schedulers[TARGET_HOME]
             .test_with_resident(&receiver, |process| process.status.clone()),
         Some(ProcessStatus::Waiting),
-        "system-task service preserves the receive-parked process and its Resource root",
+        "system-task service preserves the receive-parked process and its MagicRef root",
     );
 
     let continuer = scenario.spawn(

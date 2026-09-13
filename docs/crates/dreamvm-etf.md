@@ -82,9 +82,9 @@ owner on success and failure. It covers the complete public BEAM value graph,
 including canonical flat and HAMT maps, local and external identities, funs,
 native records, binaries, and partial bitstrings. Resource values are rejected
 because DREAM's Resource representations have no canonical ETF identity.
-Unlike OTP's counters reference, they therefore do not round-trip through ETF;
-the parity register owns that open gap. MagicRef saves its weak recovery
-association before the generic ETF tree exposes the reference.
+Selected counters no longer use that representation: their canonical MagicRef
+encodes as its reference shell and saves a weak recovery association before the
+generic ETF tree exposes the identity.
 
 Inbound selected distribution compiles each structurally validated generic
 ETF tree into a Send-safe semantic recipe before it crosses into the
@@ -94,6 +94,10 @@ tree, execution word, or heap authority. The destination scheduler admits its
 atoms and creates the sole `PreparedTermBuildPlan` under local authority. This
 route includes external funs and value-only local funs; invocation later
 qualifies a local fun against the exact activated module generation.
+When an exact same-VM counters association remains live, reference compilation
+also retains its recovered MagicRef payload in that immutable recipe. Decode
+does not save or mint an association. Unknown, expired, noncanonical, and
+foreign identities stay ordinary references.
 
 A token-carrying inbound message joins its payload recipe and label recipe in
 one private two-result build. The destination installs that build once, then
@@ -126,6 +130,13 @@ VM-bound decoder recovers the payload only while the original allocation
 remains live. This applies to both the direct codec and the generic
 distribution bridge. Raw, stale, or foreign decode remains an ordinary
 reference; bytes and generic trees never own the payload.
+
+Counters use the same MagicRef contract with their own private per-VM weak
+recovery domain. Direct default-heap encode and decode, and selected generic
+conversion, preserve equal identity and shared mutable state while the
+allocation lives. Selected BEAM calls to `term_to_binary` and `binary_to_term`
+still require their continuation-bearing BIF routes; that execution gap is not
+a codec or representation limitation.
 
 Both the direct decoder and the generic distribution bridge reject a
 `MAP_EXT` tree with duplicate keys. Generic conversion checks each converted

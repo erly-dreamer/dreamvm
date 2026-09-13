@@ -137,9 +137,9 @@ fn assert_direct_route(snapshot: NativeBoundarySnapshot) {
     assert_eq!(snapshot.extra_reduction_drains, interpreted);
     assert_eq!(snapshot.tuple_validations, interpreted);
     assert_eq!(snapshot.backend_validations, interpreted);
-    assert_eq!(snapshot.resource_term_validations, interpreted);
-    assert_eq!(snapshot.resource_type_validations, interpreted);
-    assert_eq!(snapshot.resource_downcasts, interpreted);
+    assert_eq!(snapshot.reference_term_validations, interpreted);
+    assert_eq!(snapshot.counters_payload_downcasts, interpreted);
+    assert_eq!(snapshot.magic_ref_identity_validations, interpreted);
     assert_eq!(snapshot.index_validations, interpreted);
     assert_eq!(snapshot.increment_validations, interpreted);
     assert_eq!(snapshot.atomic_updates, interpreted);

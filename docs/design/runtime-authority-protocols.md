@@ -703,17 +703,26 @@ fatal exit retires the future before teardown drops the holder, and other
 teardown retires both authorities exactly once. The initial call charges and
 dispatches once; resumption never invokes its BIF row.
 
-The selected local counters Resource vertical uses the resident stateless
+The selected local counters MagicRef vertical uses the resident stateless
 holder, not the direct ProcessBIF trap holder. Each of its six rows charges and
 invokes once. A term-building result or decided exception becomes one portable,
 zero-execution-root once-terminal before destination settlement. Inventory
 retry restores that exact terminal and skips callback, cost, literal install,
-snapshot, and resource construction. A mutator instead installs the exact
+snapshot, and allocation construction. A mutator instead installs the exact
 prebuilt `ok` terminal proof before its infallible private atomic operation;
 the scheduler then publishes that word without fallible construction. Fatal
-exit or teardown retires an unpublished Resource-bearing plan once;
-cross-owner copy and collection keep the selected `0x87` descriptor's exact
-resource identity.
+exit or teardown retires an unpublished MagicRef-bearing plan once;
+cross-owner copy and collection keep the selected `0x84` descriptor's exact
+reference shell and counters payload.
+
+Each VM owns one private weak counters-recovery domain. Construction mints the
+canonical reference shell before publishing its payload. ETF encoding saves an
+idempotent association between that exact shell and live allocation, while
+decode consults recovery without saving or minting. A live association restores
+the same payload and mutable state; an expired, unknown, noncanonical, or
+foreign identity remains an ordinary reference. The selected inbound codec
+retains the recovered payload in its immutable retry recipe and creates the
+sole destination MagicRef only after local admission.
 
 An ordinary stateless or synchronous direct ProcessBIF ProcessRegion build
 also carries any contained old-owner retirement incident past result or

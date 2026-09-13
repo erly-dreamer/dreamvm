@@ -5,8 +5,8 @@
 //! entry's `otp_expr` through the pinned OTP (29.0.5) and authors
 //! `expected_value` from OTP's actual output. This test is the DREAM side of
 //! that contract: it parses the same TOML, maps each entry's `oracle_tag` to
-//! the equivalent `BifTable` call sequence (no mocking -- a real
-//! `Repr::Resource` backed by `Vec<AtomicI64>`), and asserts DREAM's
+//! the equivalent `BifTable` call sequence (no mocking, using a real VM-minted
+//! MagicRef backed by `Vec<AtomicI64>`), and asserts DREAM's
 //! projection equals the OTP-authored `expected_value`.
 //!
 //! A counter ref is opaque, so each `oracle_tag` constructs a FRESH ref via

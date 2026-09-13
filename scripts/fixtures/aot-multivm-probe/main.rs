@@ -393,14 +393,17 @@ impl ReadyNativeDefinitionObservation {
             ("tuple_validations", snapshot.tuple_validations),
             ("backend_validations", snapshot.backend_validations),
             (
-                "resource_term_validations",
-                snapshot.resource_term_validations,
+                "reference_term_validations",
+                snapshot.reference_term_validations,
             ),
             (
-                "resource_type_validations",
-                snapshot.resource_type_validations,
+                "counters_payload_downcasts",
+                snapshot.counters_payload_downcasts,
             ),
-            ("resource_downcasts", snapshot.resource_downcasts),
+            (
+                "magic_ref_identity_validations",
+                snapshot.magic_ref_identity_validations,
+            ),
             ("index_validations", snapshot.index_validations),
             ("increment_validations", snapshot.increment_validations),
             ("atomic_updates", snapshot.atomic_updates),

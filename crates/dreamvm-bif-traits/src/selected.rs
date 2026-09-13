@@ -8,7 +8,7 @@ use dreamvm_error::{
     YieldingBifStart,
 };
 use dreamvm_term::{
-    BuiltTerm, OwnedBinaryBytes, Pid, Port, PreparedTermBuildPlan, Ref,
+    BuiltTerm, MagicPayload, OwnedBinaryBytes, Pid, Port, PreparedTermBuildPlan, Ref,
     RegionSetIntegerSignMagnitude, RegionSetListItem, RegionSetListVisit, RegionSetNumber,
     RegionSetPinnedTerm, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
     RegionSetTermRef, RegionSetTermRefRejection, RegionSetTermWalkControl, RegionSetTermWalkEdge,
@@ -154,6 +154,18 @@ pub struct LexicalResourceRef<'view> {
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
+/// One callback-scoped view of a payload-bearing reference.
+///
+/// This view exposes neither the cloneable payload owner nor VM identity
+/// authority. Typed payload access and identity inspection remain inside a
+/// higher-ranked callback.
+#[derive(Clone, Copy)]
+pub struct LexicalMagicRef<'view> {
+    identity: &'view Ref,
+    payload: &'view MagicPayload,
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+
 /// Allocation-free sign and magnitude classification of one BEAM integer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TermIntegerSignMagnitude {
@@ -184,6 +196,22 @@ impl LexicalResourceRef<'_> {
         read: impl for<'resource> FnOnce(&'resource T) -> R,
     ) -> Option<R> {
         self.erased.downcast_ref::<T>().map(read)
+    }
+}
+
+impl LexicalMagicRef<'_> {
+    /// Whether this shell carries the exact expected reference identity.
+    #[must_use]
+    pub fn identity_matches(self, expected: &Ref) -> bool {
+        self.identity == expected
+    }
+
+    /// Lend the opaque payload when its concrete Rust type matches `T`.
+    pub fn with_downcast<T: Any, R>(
+        self,
+        read: impl for<'payload> FnOnce(&'payload T) -> R,
+    ) -> Option<R> {
+        self.payload.downcast_ref::<T>().map(read)
     }
 }
 
@@ -391,6 +419,24 @@ impl TermRef<'_> {
             read(LexicalResourceRef {
                 type_name,
                 erased,
+                _thread_bound: PhantomData,
+            })
+        })
+    }
+
+    /// Lend one payload-bearing reference from this exact resident owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed resident storage.
+    pub fn with_magic_ref<R>(
+        self,
+        read: impl for<'reference> FnOnce(LexicalMagicRef<'reference>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        self.joined.with_magic_ref(|identity, payload| {
+            read(LexicalMagicRef {
+                identity,
+                payload,
                 _thread_bound: PhantomData,
             })
         })
@@ -1028,6 +1074,21 @@ impl<'build> NativeBuild<'_, 'build> {
     ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
         self.inner
             .resource(value)
+            .map(|inner| NativeBuilt { inner })
+    }
+
+    /// Stage one payload-bearing canonical reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when recipe storage cannot be allocated.
+    pub fn magic_reference(
+        &mut self,
+        identity: Ref,
+        payload: MagicPayload,
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        self.inner
+            .magic_reference(identity, payload)
             .map(|inner| NativeBuilt { inner })
     }
 
