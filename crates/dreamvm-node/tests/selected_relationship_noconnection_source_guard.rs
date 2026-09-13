@@ -54,7 +54,7 @@ fn selected_scheduler_retains_each_relationship_event_fifo_head_on_retry() {
     let inbox = between(
         drain,
         "pub(super) fn drain_dist_inbox(&mut self)",
-        "/// Drain exact staged-delivery wakes",
+        "pub(super) fn drain_scheduler_inbox(&mut self) -> bool",
     );
     assert!(inbox.contains("dist_inbox_rx.take_front()"));
     assert!(inbox.contains("apply_selected_dist_event(event)"));

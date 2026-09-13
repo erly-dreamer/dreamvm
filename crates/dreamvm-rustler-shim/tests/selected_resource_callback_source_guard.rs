@@ -7,6 +7,30 @@ fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
     &tail[..end]
 }
 
+fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'source str {
+    let start = source
+        .find(declaration)
+        .unwrap_or_else(|| panic!("missing declaration: {declaration}"));
+    let body_start = source[start..]
+        .find('{')
+        .map(|offset| start + offset)
+        .expect("declaration body must open");
+    let mut depth = 0usize;
+    for (offset, byte) in source.as_bytes()[body_start..].iter().enumerate() {
+        match *byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[start..body_start + offset + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("declaration body must close: {declaration}")
+}
+
 #[test]
 fn selected_callback_terms_cannot_fall_back_to_the_legacy_arena() {
     let rustler = include_str!("../src/lib.rs");
@@ -96,30 +120,34 @@ fn selected_callback_semantics_are_canonical_without_resource_byte_clones() {
 }
 
 #[test]
-fn selected_message_commit_contains_postcommit_wake_incidents_without_replay() {
+fn selected_message_commit_contains_postcommit_arrival_incidents_without_replay() {
     let process = include_str!("../../dreamvm-process/src/table.rs");
-    let commit = section(
-        process,
-        "fn commit_selected_resident_message(",
-        "/// Publish one allocation-complete selected port exit.",
-    );
-    let routed = &commit[commit
-        .find("SelectedOwnerExitWake::Routed { home, batch } => {")
-        .expect("routed Message commit arm remains explicit")..];
-    let message = routed
-        .find("message_commit.commit()")
+    let message = declaration_body(process, "fn commit_selected_resident_message(");
+    let routed = message
+        .find("SelectedOwnerExitWake::Routed {")
+        .expect("routed Message commit arm remains explicit");
+    assert!(message[routed..].contains("commit_selected_routed_publication("));
+
+    let publish = declaration_body(process, "fn commit_selected_routed_publication<");
+    let payload = publish
+        .find("let claim = publish(commit)")
         .expect("message publication remains explicit");
-    let wake = routed
-        .find("wake_commit.commit()")
-        .expect("routed wake publication remains explicit");
-    let finish = routed
-        .find(
-            "contain_selected_routed_wake_incident(owner, outbox.finish_prepared_routed_wake(home));",
-        )
-        .expect("routed wake completion contains a postcommit callback incident");
-    assert!(message < wake && wake < finish);
-    assert!(routed[finish..].contains("Ok(true)"));
-    assert!(!routed.contains("finish_prepared_routed_wake(home)?"));
+    let notice = publish
+        .find("notice_commit.commit()")
+        .expect("arrival-notice publication remains explicit");
+    let activity = notice
+        + publish[notice..]
+            .find("outbox.record_activity()")
+            .expect("durable arrival records source activity");
+    let finish = activity
+        + publish[activity..]
+            .find("finish_prepared_arrival_notice(home)")
+            .expect("arrival completion invokes the prepared callback");
+    let contain = publish
+        .find("contain_selected_routed_wake_incident(owner, incident)")
+        .expect("postcommit callback incidents remain contained");
+    assert!(payload < notice && notice < activity && activity < finish && finish < contain);
+    assert!(!publish[contain..].contains('?'));
 }
 
 #[test]

@@ -239,9 +239,9 @@ fn selected_receive_removal_ignores_an_overwritten_match_register() {
         .activate_portable_module(Arc::new(module))
         .expect("activate dynamic system-task fixture");
     let mut schedulers =
-        SchedulerSet::build_with_home_of(primary, 2, Arc::new(|_| 0)).into_schedulers();
+        SchedulerSet::build_with_home_of(primary, 1, Arc::new(|_| 0)).into_schedulers();
+    assert_eq!(schedulers.len(), 1, "the oracle uses the N=1 local lane");
     let mut scheduler = schedulers.remove(0);
-    let _sibling = schedulers.remove(0);
     let target_function = scheduler
         .atom_table()
         .intern("target")
@@ -253,6 +253,11 @@ fn selected_receive_removal_ignores_an_overwritten_match_register() {
             args: Vec::new(),
         },
         SpawnOpts::default(),
+    );
+    assert_eq!(
+        scheduler.test_resolve_resident_route(&target),
+        Err(dreamvm_process::PidMigrationError::RoutesDisabled),
+        "N=1 publishes no shared route for the target",
     );
     for _ in 0..DRIVE_BUDGET {
         if scheduler
@@ -290,6 +295,11 @@ fn selected_receive_removal_ignores_an_overwritten_match_register() {
         )
         .expect("prepare target and compound request ID as direct-entry arguments");
     let requester = scheduler.spawn_activated_module(owner, entry, SpawnOpts::default());
+    assert_eq!(
+        scheduler.test_resolve_resident_route(&requester),
+        Err(dreamvm_process::PidMigrationError::RoutesDisabled),
+        "N=1 publishes no shared route for the requester",
+    );
     let collections_before = scheduler.vm_registries().gc_accounting.totals().0;
     let mut result = None;
     for _ in 0..DRIVE_BUDGET {
@@ -352,5 +362,10 @@ fn selected_receive_removal_ignores_an_overwritten_match_register() {
         }),
         Some(false),
         "the exact request must retire from the target after one reply",
+    );
+    assert_eq!(
+        scheduler.test_resolve_resident_route(&target),
+        Err(dreamvm_process::PidMigrationError::RoutesDisabled),
+        "the owner-local request and reply install no shared route",
     );
 }

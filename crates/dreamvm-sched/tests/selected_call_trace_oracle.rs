@@ -25,6 +25,31 @@ const FIXTURE: &str = "selected_call_trace";
 const PEER_FIXTURE: &str = "selected_call_trace_peer";
 const EXPECTED: &str = "all_call_entries_before_body";
 
+fn selected_target_bif_table() -> BifTable {
+    let mut table = BifTable::new();
+    table.extend_process_bif_resolver();
+    for (module, function, arity) in [("erlang", "self", 0), ("erlang", "process_info", 1)] {
+        let module_atom =
+            Atom::from_utf8(module.as_bytes()).expect("selected process BIF module atom");
+        let function_atom =
+            Atom::from_utf8(function.as_bytes()).expect("selected process BIF function atom");
+        assert!(
+            table
+                .resolve_process_bif_index(&module_atom, &function_atom, arity)
+                .is_some(),
+            "{module}:{function}/{arity} must use its real selected process BIF row",
+        );
+    }
+    let put = table
+        .lookup("erlang", "put", 2)
+        .expect("erlang:put/2 must use its real selected stateless row");
+    assert!(
+        table.is_pdict_bif(put),
+        "erlang:put/2 must retain selected process-dictionary classification",
+    );
+    table
+}
+
 fn source_detach_bif_table() -> BifTable {
     fn unexpected_fixture_bif<'call>(
         call: &mut NativeCall<'call>,
@@ -34,12 +59,20 @@ fn source_detach_bif_table() -> BifTable {
             .expect("the fixture-only selected terminal installs")
     }
 
-    let mut table = BifTable::new();
-    table.extend_process_bif_resolver();
+    let mut table = selected_target_bif_table();
     let missing = dreamvm_bif_erlang::CANONICAL_BIFS
         .iter()
         .copied()
         .filter(|&(module, function, arity)| {
+            if matches!(
+                (module, function, arity),
+                ("erlang", "spawn", 3)
+                    | ("erlang", "monitor", 2)
+                    | ("erlang", "trace", 3)
+                    | ("erlang", "trace_pattern", 3)
+            ) {
+                return false;
+            }
             let module = Atom::from_utf8(module.as_bytes()).expect("canonical module atom");
             let function = Atom::from_utf8(function.as_bytes()).expect("canonical function atom");
             table.resolve_bif(&module, &function, arity).is_none()
@@ -165,21 +198,25 @@ fn configured_source_detach_dream() -> (
     (scheduler, owner)
 }
 
-fn run_dream() -> String {
+fn configured_runtime_dream(function: &str) -> (Scheduler, dreamvm_term::Pid) {
+    let target_table = selected_target_bif_table();
     let peer_repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(PEER_FIXTURE))
         .expect("parse selected call-trace peer fixture");
-    let peer: DreamModule = lower(&peer_repr, &BifTable::new()).expect("lower peer fixture");
+    let peer: DreamModule = lower(&peer_repr, &target_table).expect("lower peer fixture");
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
         .expect("parse selected call-trace fixture");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower fixture");
-    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let module: DreamModule = lower(&repr, &target_table).expect("lower fixture");
+    let mut scheduler = Scheduler::new(AtomTable::default(), source_detach_bif_table());
     scheduler
         .activate_portable_module(Arc::new(peer))
         .expect("activate exact selected call-trace peer owner");
     let owner = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate exact selected call-trace owner");
-    let function = scheduler.atom_table().intern("run").expect("intern run/0");
+    let function = scheduler
+        .atom_table()
+        .intern(function)
+        .expect("intern selected call-trace entry");
     let entry = scheduler.spawn_activated_module(
         owner,
         EntryPoint {
@@ -188,7 +225,17 @@ fn run_dream() -> String {
         },
         SpawnOpts::default(),
     );
+    assert_eq!(
+        scheduler.test_resolve_resident_route(&entry),
+        Err(dreamvm_process::PidMigrationError::RoutesDisabled),
+        "the real worker/tracer graph starts without a shared arrival route",
+    );
 
+    (scheduler, entry)
+}
+
+fn run_dream() -> String {
+    let (mut scheduler, entry) = configured_runtime_dream("run");
     for _ in 0..100_000 {
         match scheduler.run_one() {
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
@@ -210,6 +257,56 @@ fn run_dream() -> String {
         }
     }
     panic!("selected call-trace fixture did not finish")
+}
+
+#[test]
+fn owner_local_self_send_round_trips_without_installing_ingress() {
+    let (mut scheduler, entry) = configured_runtime_dream("owner_local_self");
+    assert!(
+        !scheduler
+            .test_with_resident(&entry, dreamvm_process::Process::has_staged_arrival)
+            .expect("owner-local self sender starts resident"),
+        "the routes-disabled resident starts without staged arrival authority",
+    );
+    assert!(
+        matches!(scheduler.run_one(), RunResult::Yielded(pid) if pid == entry),
+        "the first send drive retains exactly one BeamPreparing normalization stage",
+    );
+    assert_eq!(
+        scheduler.test_resolve_resident_route(&entry),
+        Err(dreamvm_process::PidMigrationError::RoutesDisabled),
+        "owner-local self-send must not install a shared route or ingress",
+    );
+
+    let mut result = None;
+    for _ in 0..100_000 {
+        match scheduler.run_one() {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
+                result = value
+                    .as_portable_atom()
+                    .map(|atom| atom.as_str().to_owned());
+                break;
+            }
+            RunResult::Exited(pid, reason, _) if pid == entry => {
+                panic!("owner-local self sender exited abnormally: {reason:?}")
+            }
+            RunResult::Exception(pid, error) if pid == entry => {
+                panic!("owner-local self sender raised: {error:?}")
+            }
+            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                panic!("node terminated while driving owner-local self-send")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(result.as_deref(), Some("owner_local_self_round_trip"));
+
+    let Some(otp) = run_pinned_otp("owner_local_self") else {
+        eprintln!("skipping OTP leg: pinned OTP 29.0.5 is unavailable");
+        return;
+    };
+    assert_eq!(otp.trim(), "owner_local_self_round_trip");
+    assert_eq!(result.as_deref(), Some(otp.trim()));
 }
 
 fn run_pinned_otp(function: &str) -> Option<String> {

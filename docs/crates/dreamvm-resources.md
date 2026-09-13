@@ -636,10 +636,14 @@ term conversion or a process root. They never contain an execution word,
 fragment coordinate, or process-heap pointer. Recipient import is deliberately
 absent from this crate: the scheduler consumes an owner or materializes a
 recipe through one prepared destination transaction, then uses the process
-inbox's already-reserved, allocation-free publication terminal. System-task
-and remaining native protocol carriers keep their existing shapes until their
-complete producer and consumer boundaries change. The channel and single
-ordered `InboxProducer` spine are unchanged.
+inbox's already-reserved, allocation-free publication terminal. In the
+selected runtime, complete message, signal, system-task, liveness, and
+introspection carriers enter one process-owned `ArrivalIngress` or its N=1
+owner-local equivalent. The cross-scheduler channel transports only a typed
+arrival notice for a nonquiet accepted frontier; scheduler controls remain a
+separate lane. `Receiver::close_and_drain_owned` returns every accepted notice
+so the VM can classify and purpose-retire it outside the channel lock. The
+default runtime retains its cfg-isolated `InboxProducer` and delivery wake.
 
 The selected process-liveness channel separates request ownership from reply
 completion. `ProcessLivenessAck` can only become a default-false
@@ -648,7 +652,7 @@ caller-ingress fold consumes it. Dropping either unique carrier settles false,
 which keeps target retirement and caller teardown from stranding a waiter.
 
 Selected process introspection has the corresponding typed result channel.
-`ResidentIntrospectReplyAck` becomes a stable-ingress
+`ResidentIntrospectReplyAck` becomes an arrival-ingress
 `ResidentIntrospectReplyFence` whose default is `undefined`; target service may
 replace it with one `DetachedTerm`, but only caller ingress completes
 `ResidentIntrospectReplyWait`. `IntrospectItems` carries arbitrary dictionary

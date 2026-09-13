@@ -182,6 +182,7 @@ pub use dist_spawn_cleanup_limit::{
 pub use dreamvm_bif_traits::KernelMask;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use inbox::InboxEntry;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[doc(hidden)]
 pub use inbox::InboxProducer;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -191,9 +192,12 @@ pub use inbox::TakeMatching;
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use inbox::{
+    ArrivalIngress, ArrivalOwnerClaim, ArrivalWakeClaim, ArrivalWakeNotice,
     GuardedResidentRootlessStagedPublication, GuardedResidentStagedDrain,
-    GuardedResidentStagedFront, GuardedResidentStagedPublication,
+    GuardedResidentStagedFront, GuardedResidentStagedPublication, OwnerLocalArrivalCommit,
+    PreparedArrivalOwnerAction, PreparedOwnerLocalArrivalBatch,
     ResidentRootlessStagedFrontPreparation, ResidentStagedFrontPreparation,
+    RoutedArrivalOwnerClaim,
 };
 pub use inbox::{Inbox, StagedEntry, StagedSignal};
 #[doc(hidden)]

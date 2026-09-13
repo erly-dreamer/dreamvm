@@ -11,9 +11,10 @@
 
 use std::sync::Arc;
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 use dreamvm_term::Pid;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::inbox::InboxProducer;
 use crate::live_set::SharedLiveSet;
 
@@ -37,6 +38,7 @@ impl InboxDirectory {
         let Self { live_set } = self;
         let _: &SharedLiveSet = live_set;
         let _: fn(&crate::live_set::LiveSet) = crate::live_set::LiveSet::assert_gc_field_contract;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: fn(&InboxProducer) = InboxProducer::assert_detached_root_contract;
     }
 
@@ -60,7 +62,7 @@ impl InboxDirectory {
 
     /// Test-only projection for legacy facade assertions. Production delivery
     /// resolves an exact pinned route through `PidDirectory`.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn get(&self, pid: &Pid) -> Option<(usize, Arc<InboxProducer>)> {
         let route = self.live_set.resolve_route(pid).ok()?;
         let home = match route.phase {
@@ -81,7 +83,7 @@ impl std::fmt::Debug for InboxDirectory {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use crate::live_set::{PublicationPhase, PublicationReservationError, new_shared};

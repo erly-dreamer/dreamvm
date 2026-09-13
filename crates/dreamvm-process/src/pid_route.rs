@@ -4,6 +4,7 @@
 //! authority. A route relation describes two coherent observations, and a
 //! routed signal only proves that its payload names the PID in its observation.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use std::sync::Arc;
 
 use dreamvm_resources::cross_sched::CrossSchedSignal;
@@ -133,6 +134,10 @@ pub(crate) fn classify_re_resolution(
             | PidMigrationError::RouteEpochExhausted
             | PidMigrationError::CorruptState,
         ) => return PidRouteRelation::CorruptTransition,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        Err(PidMigrationError::ArrivalIngressInstalled) => {
+            return PidRouteRelation::CorruptTransition;
+        }
     };
 
     if !same_exact_local_pid(observed.key().pid(), current.key().pid()) {
@@ -141,6 +146,7 @@ pub(crate) fn classify_re_resolution(
     if observed.key().directory_generation() != current.key().directory_generation() {
         return PidRouteRelation::StaleGeneration;
     }
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     if !Arc::ptr_eq(observed.producer(), current.producer()) {
         return PidRouteRelation::StaleProducer;
     }
@@ -222,12 +228,13 @@ fn pid_target(signal: &CrossSchedSignal) -> Option<&Pid> {
         | CrossSchedSignal::Exit { target, .. }
         | CrossSchedSignal::GroupLeader { target, .. }
         | CrossSchedSignal::SystemTask { target, .. }
-        | CrossSchedSignal::Wake { target }
         | CrossSchedSignal::IntrospectReply { target, .. }
         | CrossSchedSignal::SuspendProcess { target, .. }
         | CrossSchedSignal::ResumeProcess { target, .. }
         | CrossSchedSignal::ReleaseSuspend { target, .. }
         | CrossSchedSignal::SetTraceFlags { target, .. } => Some(target),
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        CrossSchedSignal::Wake { target } => Some(target),
         #[cfg(feature = "term-heap-kernel-migration")]
         CrossSchedSignal::AutoloadReady { target } => Some(target),
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -237,7 +244,7 @@ fn pid_target(signal: &CrossSchedSignal) -> Option<&Pid> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use std::sync::Arc;

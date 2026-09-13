@@ -16,11 +16,13 @@ use std::collections::VecDeque;
 #[cfg(feature = "term-heap-kernel-migration")]
 use std::num::NonZeroU64;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
-use std::sync::Condvar;
+use std::sync::OnceLock;
 #[cfg(feature = "term-heap-kernel-migration")]
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::Ordering;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::{Arc, Condvar, Mutex};
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_gc::{
@@ -550,7 +552,7 @@ impl ResidentOwnedSendPayload {
     /// Convert this destination-neutral source into one local user message.
     #[doc(hidden)]
     pub fn into_local_message(self, priority: bool) -> ResidentStagedMessage {
-        let mut roles = Vec::with_capacity(2);
+        let roles = Vec::with_capacity(2);
         self.into_local_message_with_storage(priority, roles)
     }
 
@@ -5843,7 +5845,7 @@ impl InboxFragmentRootAuthority {
     pub fn retain(&self) {}
 }
 
-/// One element of the thread-safe outer staging buffer ([`InboxProducer`]).
+/// One element of cross-owner arrival staging.
 ///
 /// Distinct from [`InboxEntry`] (the inner arrival-ordered deque element)
 /// because the staging buffer must remember one extra bit the deque tracks
@@ -7106,46 +7108,44 @@ impl StagedSignal {
 }
 
 // ---------------------------------------------------------------------------
-// InboxProducer -- the thread-safe outer staging buffer (ADR 0022)
+// ArrivalIngress and the default staging producer (ADR 0022, ADR 0043)
 // ---------------------------------------------------------------------------
 
-/// The producer end of an [`Inbox`]: a thread-safe staging buffer any sender on
-/// any scheduler can enqueue into WITHOUT `&mut` on the owning scheduler's
-/// `ProcessTable`.
+/// Thread-safe cross-owner arrival state for one process.
 ///
-/// This is the decoupling of message DELIVERY from scheduler PLACEMENT. The
-/// owning scheduler (the single consumer) folds the staged entries into the
-/// inner arrival-ordered deque via [`Inbox::ingest`] before each receive scan /
-/// signal drain; the handle (`Arc<InboxProducer>`) is STABLE across migration,
-/// so a sender holding a clone keeps enqueuing into the same buffer regardless
-/// of which scheduler currently owns the process. That stability is what makes
-/// cross-table migration FIFO-safe by construction: one ordered queue, one
-/// consumer, no second delivery path.
+/// Under the selected profile, the stable `ArrivalCell` installs this
+/// value lazily for routed multi-scheduler admission. One mutex owns staged
+/// batches, accepted and observed frontiers, close, and wake state. A move-only
+/// claim becomes one transport notice and then the process's resident drain
+/// claim. The guarded `Action` consumer creates resident words only through the
+/// exact destination heap transaction. Selected movement refuses an installed
+/// ingress until owner-granted transfer owns restamping and the ordering fence.
+/// A single-scheduler VM retains the same batch in an owner-local claim and
+/// does not install this value.
 ///
-/// First cut: `Mutex<Vec<InboxEntry>>` (mirroring the existing per-scheduler
-/// `cross_sched::Channel`). A lock-free MPSC swap behind this same boundary is
-/// a later, loom-gated change that needs no DREAM-side `unsafe`. The staging
-/// buffer is `Send + Sync` because every staged migration value has one
-/// move-only detached owner; the legacy path uses
-/// [`dreamvm_term::OffHeapTerm`]. The consumer may create resident words only
-/// through its exact destination heap transaction.
-///
-/// Producers must detach every heap-carried value before staging it, so the
-/// staged entry is independent of the sender's heap across the hop.
-pub struct InboxProducer {
+/// Under the default profile, `InboxProducer` aliases this type. Its mutex
+/// protects the legacy staging vector, and `Inbox::ingest` is the single
+/// consumer. Every staged heap-carried value is detached from its sender in
+/// both profiles.
+pub struct ArrivalIngress {
     /// Newly-arrived entries awaiting the consumer's next [`Inbox::ingest`], in
     /// producer-arrival (lock-acquisition) order.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     staged: Mutex<Vec<StagedEntry>>,
     #[cfg(feature = "term-heap-kernel-migration")]
-    staged: Mutex<OwnedBatchQueue<StagedEntry>>,
+    staged: Mutex<ArrivalIngressState>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    quiesced: Condvar,
     /// Count of staged entries, maintained UNDER `staged`'s lock. Once this
     /// producer is initialized, [`Self::take_staged`] reads the count before
     /// locking so an empty staging buffer returns after one atomic load.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     staged_len: AtomicUsize,
     /// Staged messages awaiting the owning scheduler's next fold.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     staged_messages: AtomicUsize,
     /// Staged signals awaiting the owning scheduler's next fold.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     staged_signals: AtomicUsize,
     /// Staged public system-task requests awaiting the owning scheduler's next
     /// fold.
@@ -7153,10 +7153,9 @@ pub struct InboxProducer {
     /// This exact scalar lets the owner admit the FIFO drain ahead of an
     /// operand-local semantic continuation without treating the request as a
     /// high-priority signal. Direct kill remains the only high-priority lane.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    staged_system_task_requests: AtomicUsize,
     /// Set when the owner begins exit. Relationship admission checks this under
     /// the staging lock, serializing admission with exit cleanup.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     closed: AtomicBool,
     /// NIF sends that won admission but have not published their payload yet.
     ///
@@ -7168,6 +7167,573 @@ pub struct InboxProducer {
     nif_send_reservations: AtomicUsize,
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     nif_send_reservations_drained: Condvar,
+}
+
+/// Legacy name retained only while the default inbox authority is selected.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub type InboxProducer = ArrivalIngress;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ArrivalWakeState {
+    Quiet(u64),
+    Claimed(u64),
+    Posted(u64),
+    OwnerClaimed(u64),
+    Terminal(u64),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ArrivalWakeState {
+    const fn generation(self) -> u64 {
+        match self {
+            Self::Quiet(generation)
+            | Self::Claimed(generation)
+            | Self::Posted(generation)
+            | Self::OwnerClaimed(generation)
+            | Self::Terminal(generation) => generation,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ArrivalIngressState {
+    queue: OwnedBatchQueue<StagedEntry>,
+    batch: Option<OwnedBatchDrain<StagedEntry>>,
+    borrowed: usize,
+    accepted: u64,
+    observed: u64,
+    messages: usize,
+    signals: usize,
+    high_priority_signals: usize,
+    system_task_requests: usize,
+    closed: bool,
+    wake: ArrivalWakeState,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ArrivalIngressState {
+    const fn new(closed: bool) -> Self {
+        Self {
+            queue: OwnedBatchQueue::new(),
+            batch: None,
+            borrowed: 0,
+            accepted: 0,
+            observed: 0,
+            messages: 0,
+            signals: 0,
+            high_priority_signals: 0,
+            system_task_requests: 0,
+            closed,
+            wake: if closed {
+                ArrivalWakeState::Terminal(0)
+            } else {
+                ArrivalWakeState::Quiet(0)
+            },
+        }
+    }
+
+    fn retained_len(&self) -> usize {
+        self.queue.len() + self.batch.as_ref().map_or(0, OwnedBatchDrain::len) + self.borrowed
+    }
+
+    fn assert_invariants(&self) {
+        let retained = u64::try_from(self.retained_len())
+            .ok()
+            .and_then(|retained| self.observed.checked_add(retained))
+            .expect("arrival ingress frontier fits u64");
+        assert_eq!(self.accepted, retained);
+        if matches!(self.wake, ArrivalWakeState::Terminal(_)) {
+            assert!(self.closed);
+        }
+        if self.closed
+            && self.retained_len() == 0
+            && !matches!(self.wake, ArrivalWakeState::OwnerClaimed(_))
+        {
+            assert!(matches!(self.wake, ArrivalWakeState::Terminal(_)));
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::ops::Deref for ArrivalIngressState {
+    type Target = OwnedBatchQueue<StagedEntry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.queue
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl std::ops::DerefMut for ArrivalIngressState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.queue
+    }
+}
+
+/// Move-only authority to publish the sole notice for one nonquiet ingress.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ArrivalWakeClaim {
+    ingress: Arc<ArrivalIngress>,
+    generation: u64,
+}
+
+/// Move-only owner authority carried by the resident from notice admission
+/// through the exact `RunLease` which drains the corresponding FIFO batch.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct RoutedArrivalOwnerClaim {
+    ingress: Arc<ArrivalIngress>,
+    generation: u64,
+    route: crate::ResolvedPidRoute,
+    action: PreparedArrivalOwnerAction,
+}
+
+/// Sole selected arrival authority retained by one resident until its next
+/// Action drain.
+///
+/// Routed arrivals keep the immutable cross-scheduler ingress claim. A
+/// routes-disabled single-scheduler VM keeps the already prepared batch
+/// directly in the resident instead, so local delivery installs neither a
+/// shared route nor an `Arc<Mutex<_>>` producer.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+enum ArrivalOwnerClaimKind {
+    Routed(RoutedArrivalOwnerClaim),
+    OwnerLocal {
+        target: dreamvm_term::Pid,
+        state: ArrivalIngressState,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ArrivalOwnerClaim {
+    inner: ArrivalOwnerClaimKind,
+}
+
+/// Exact-route proof that one live resident owns an `Action` seat.
+///
+/// The Store reserves the seat's capacity when it seats the resident. This
+/// token carries no allocation reservation of its own; it proves which route
+/// may consume that seating-time capacity after arrival is durable.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedArrivalOwnerAction {
+    route: crate::ResolvedPidRoute,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedArrivalOwnerAction {
+    pub(crate) fn new(route: crate::ResolvedPidRoute) -> Self {
+        Self { route }
+    }
+
+    #[must_use]
+    pub fn route(&self) -> &crate::ResolvedPidRoute {
+        &self.route
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ArrivalOwnerClaim {
+    pub(crate) fn seal_admission(&mut self) {
+        self.with_state(|state| {
+            state.closed = true;
+            state.assert_invariants();
+        });
+    }
+
+    /// Whether this claimed ingress has accepted work not yet folded by its
+    /// resident owner.
+    #[must_use]
+    pub fn has_staged(&self) -> bool {
+        self.inspect_state(|state| state.accepted != state.observed)
+    }
+
+    /// Accepted messages not yet folded by the resident owner.
+    #[must_use]
+    pub fn pending_message_len(&self) -> usize {
+        self.inspect_state(|state| state.messages)
+    }
+
+    /// Accepted signals not yet folded by the resident owner.
+    #[must_use]
+    pub fn pending_signal_len(&self) -> usize {
+        self.inspect_state(|state| state.signals)
+    }
+
+    /// Whether the claimed ingress retains a high-priority signal.
+    #[must_use]
+    pub fn has_staged_high_priority_signal(&self) -> bool {
+        self.inspect_state(|state| state.high_priority_signals != 0)
+    }
+
+    /// Whether the claimed ingress retains a resident system-task request.
+    #[must_use]
+    pub fn has_staged_resident_system_task_request(&self) -> bool {
+        self.inspect_state(|state| state.system_task_requests != 0)
+    }
+
+    fn inspect_state<R>(&self, inspect: impl FnOnce(&ArrivalIngressState) -> R) -> R {
+        match &self.inner {
+            ArrivalOwnerClaimKind::Routed(claim) => {
+                let state = claim
+                    .ingress
+                    .staged
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                inspect(&state)
+            }
+            ArrivalOwnerClaimKind::OwnerLocal { state, .. } => inspect(state),
+        }
+    }
+
+    fn with_state<R>(&mut self, update: impl FnOnce(&mut ArrivalIngressState) -> R) -> R {
+        match &mut self.inner {
+            ArrivalOwnerClaimKind::Routed(claim) => {
+                let mut state = claim
+                    .ingress
+                    .staged
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                update(&mut state)
+            }
+            ArrivalOwnerClaimKind::OwnerLocal { state, .. } => update(state),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        match &self.inner {
+            ArrivalOwnerClaimKind::Routed(claim) => claim.generation,
+            ArrivalOwnerClaimKind::OwnerLocal { state, .. } => state.wake.generation(),
+        }
+    }
+
+    fn notify_quiesced(&self) {
+        if let ArrivalOwnerClaimKind::Routed(claim) = &self.inner {
+            claim.ingress.quiesced.notify_all();
+        }
+    }
+
+    pub(crate) fn new_owner_local(
+        target: dreamvm_term::Pid,
+        batch: PreparedOwnerLocalArrivalBatch,
+    ) -> Self {
+        let exact_target = target.clone();
+        let mut state = ArrivalIngressState::new(false);
+        state.wake = ArrivalWakeState::OwnerClaimed(1);
+        let mut owner = Self {
+            inner: ArrivalOwnerClaimKind::OwnerLocal { target, state },
+        };
+        owner
+            .append_owner_local(&exact_target, batch)
+            .unwrap_or_else(|_| panic!("a fresh local arrival owner accepts its first batch"));
+        owner
+    }
+
+    pub(crate) fn append_owner_local(
+        &mut self,
+        target: &dreamvm_term::Pid,
+        batch: PreparedOwnerLocalArrivalBatch,
+    ) -> Result<(), PreparedOwnerLocalArrivalBatch> {
+        let ArrivalOwnerClaimKind::OwnerLocal {
+            target: owner_target,
+            state,
+        } = &mut self.inner
+        else {
+            return Err(batch);
+        };
+        if owner_target != target {
+            return Err(batch);
+        }
+        if state.closed {
+            return Err(batch);
+        }
+        assert!(matches!(state.wake, ArrivalWakeState::OwnerClaimed(_)));
+        let accepted = state
+            .accepted
+            .checked_add(u64::try_from(batch.batch.len()).expect("arrival batch fits u64"))
+            .expect("arrival accepted frontier exhausted");
+        let messages = state
+            .messages
+            .checked_add(batch.messages)
+            .expect("message count overflowed");
+        let signals = state
+            .signals
+            .checked_add(batch.signals)
+            .expect("signal count overflowed");
+        let high_priority_signals = state
+            .high_priority_signals
+            .checked_add(batch.high_priority_signals)
+            .expect("high-priority signal count overflowed");
+        let system_task_requests = state
+            .system_task_requests
+            .checked_add(batch.system_task_requests)
+            .expect("system-task request count overflowed");
+        state.commit_prepared(batch.batch);
+        state.accepted = accepted;
+        state.messages = messages;
+        state.signals = signals;
+        state.high_priority_signals = high_priority_signals;
+        state.system_task_requests = system_task_requests;
+        state.assert_invariants();
+        Ok(())
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl RoutedArrivalOwnerClaim {
+    #[must_use]
+    pub fn route(&self) -> &crate::ResolvedPidRoute {
+        &self.route
+    }
+
+    #[must_use]
+    pub fn action(&self) -> &PreparedArrivalOwnerAction {
+        &self.action
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl From<RoutedArrivalOwnerClaim> for ArrivalOwnerClaim {
+    fn from(claim: RoutedArrivalOwnerClaim) -> Self {
+        Self {
+            inner: ArrivalOwnerClaimKind::Routed(claim),
+        }
+    }
+}
+
+/// Typed remote notice for one exact arrival-cell wake generation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct ArrivalWakeNotice {
+    route: crate::ResolvedPidRoute,
+    claim: Option<ArrivalWakeClaim>,
+    action: Option<PreparedArrivalOwnerAction>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ArrivalWakeClaim {
+    fn retire_claimed(&self) -> Vec<StagedEntry> {
+        let mut state = self
+            .ingress
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(
+            state.wake,
+            ArrivalWakeState::Claimed(generation) if generation == self.generation
+        ) {
+            return Vec::new();
+        }
+        state.closed = true;
+        state.wake = ArrivalWakeState::Terminal(self.generation);
+        let mut retired = state.batch.take().map_or_else(Vec::new, Iterator::collect);
+        retired.extend(state.queue.drain());
+        state.observed = state.accepted;
+        state.borrowed = 0;
+        state.messages = 0;
+        state.signals = 0;
+        state.high_priority_signals = 0;
+        state.system_task_requests = 0;
+        state.assert_invariants();
+        self.ingress.quiesced.notify_all();
+        drop(state);
+        retired
+    }
+
+    /// Publish this generation against the exact route which selected ingress.
+    pub(crate) fn into_notice(
+        self,
+        route: crate::ResolvedPidRoute,
+        action: PreparedArrivalOwnerAction,
+    ) -> Option<ArrivalWakeNotice> {
+        if action.route != route {
+            drop(self.retire_claimed());
+            return None;
+        }
+        if !route.same_arrival_ingress(&self.ingress) {
+            drop(self.retire_claimed());
+            return None;
+        }
+        let mut state = self
+            .ingress
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(
+            state.wake,
+            ArrivalWakeState::Claimed(generation) if generation == self.generation
+        ) {
+            drop(state);
+            drop(self.retire_claimed());
+            return None;
+        }
+        state.wake = ArrivalWakeState::Posted(self.generation);
+        drop(state);
+        Some(ArrivalWakeNotice {
+            route,
+            claim: Some(self),
+            action: Some(action),
+        })
+    }
+
+    /// Convert a local publication directly into its resident owner claim.
+    pub(crate) fn claim_local(
+        self,
+        route: crate::ResolvedPidRoute,
+        action: PreparedArrivalOwnerAction,
+    ) -> Option<RoutedArrivalOwnerClaim> {
+        if action.route != route {
+            drop(self.retire_claimed());
+            return None;
+        }
+        if !route.same_arrival_ingress(&self.ingress) {
+            drop(self.retire_claimed());
+            return None;
+        }
+        let mut state = self
+            .ingress
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(
+            state.wake,
+            ArrivalWakeState::Claimed(generation) if generation == self.generation
+        ) {
+            drop(state);
+            drop(self.retire_claimed());
+            return None;
+        }
+        state.wake = ArrivalWakeState::OwnerClaimed(self.generation);
+        drop(state);
+        Some(RoutedArrivalOwnerClaim {
+            ingress: self.ingress,
+            generation: self.generation,
+            route,
+            action,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ArrivalWakeNotice {
+    fn retire_posted(&mut self) -> Vec<StagedEntry> {
+        let Some(claim) = self.claim.take() else {
+            return Vec::new();
+        };
+        let mut state = claim
+            .ingress
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(
+            state.wake,
+            ArrivalWakeState::Posted(generation) if generation == claim.generation
+        ) {
+            return Vec::new();
+        }
+        state.closed = true;
+        state.wake = ArrivalWakeState::Terminal(claim.generation);
+        let mut retired = state.batch.take().map_or_else(Vec::new, Iterator::collect);
+        retired.extend(state.queue.drain());
+        state.observed = state.accepted;
+        state.borrowed = 0;
+        state.messages = 0;
+        state.signals = 0;
+        state.high_priority_signals = 0;
+        state.system_task_requests = 0;
+        state.assert_invariants();
+        claim.ingress.quiesced.notify_all();
+        drop(state);
+        retired
+    }
+
+    /// Exact route which must still name the notice's stable arrival cell.
+    #[must_use]
+    pub fn route(&self) -> &crate::ResolvedPidRoute {
+        &self.route
+    }
+
+    /// Restamp a posted notice onto a freshly classified route for the same
+    /// immutable ingress cell.
+    #[doc(hidden)]
+    pub fn restamp(mut self, route: crate::ResolvedPidRoute) -> Result<Self, Self> {
+        let Some(claim) = self.claim.as_ref() else {
+            return Err(self);
+        };
+        if !route.same_arrival_ingress(&claim.ingress)
+            || route.key().pid() != self.route.key().pid()
+        {
+            return Err(self);
+        }
+        self.route = route;
+        self.action = Some(PreparedArrivalOwnerAction::new(self.route.clone()));
+        Ok(self)
+    }
+
+    /// Accept this exact posted generation for its resident owner.
+    pub fn into_owner_claim(mut self) -> Option<RoutedArrivalOwnerClaim> {
+        let claim = self.claim.as_ref()?;
+        let action = self.action.as_ref()?;
+        if action.route != self.route {
+            drop(self.retire_posted());
+            return None;
+        }
+        if !self.route.same_arrival_ingress(&claim.ingress) {
+            drop(self.retire_posted());
+            return None;
+        }
+        let mut state = claim
+            .ingress
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(
+            state.wake,
+            ArrivalWakeState::Posted(generation) if generation == claim.generation
+        ) {
+            drop(state);
+            drop(self.retire_posted());
+            return None;
+        }
+        state.wake = ArrivalWakeState::OwnerClaimed(claim.generation);
+        let generation = claim.generation;
+        let ingress = Arc::clone(&claim.ingress);
+        drop(state);
+        self.claim.take();
+        let action = self
+            .action
+            .take()
+            .expect("a validated notice retains its Action proof");
+        Some(RoutedArrivalOwnerClaim {
+            ingress,
+            generation,
+            route: self.route.clone(),
+            action,
+        })
+    }
+
+    /// Close this posted ingress and return every accepted source for
+    /// VM-owned shutdown classification.
+    ///
+    /// The arrival transport receiver calls this after it has closed sender
+    /// admission. Returning the entries, rather than destroying them in the
+    /// generic channel, preserves the process layer's exact request and
+    /// resource retirement terminals.
+    #[doc(hidden)]
+    pub fn retire_for_shutdown(mut self) -> Vec<StagedEntry> {
+        self.retire_posted()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for ArrivalWakeNotice {
+    fn drop(&mut self) {
+        drop(self.retire_posted());
+    }
 }
 
 /// One allocation-complete selected signal entry awaiting its exact producer.
@@ -7203,7 +7769,7 @@ pub enum PreparedResidentPortExitReason<'reason> {
     Abnormal(&'reason OwnedTerm),
 }
 
-/// One allocation-complete system-task reply entry awaiting its producer.
+/// One allocation-complete system-task reply entry awaiting arrival admission.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct PreparedResidentSystemTaskReplyBatch {
@@ -7211,7 +7777,7 @@ pub struct PreparedResidentSystemTaskReplyBatch {
     batch: PreparedOwnedBatch<StagedEntry>,
 }
 
-/// One allocation-complete call-trace entry awaiting its stable producer.
+/// One allocation-complete call-trace entry awaiting arrival admission.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct PreparedResidentCallTraceBatch {
@@ -7219,7 +7785,7 @@ pub struct PreparedResidentCallTraceBatch {
     batch: PreparedOwnedBatch<StagedEntry>,
 }
 
-/// One allocation-complete ordinary send-trace entry awaiting its producer.
+/// One allocation-complete ordinary send-trace entry awaiting arrival admission.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct PreparedResidentSendTraceBatch {
@@ -7227,7 +7793,7 @@ pub struct PreparedResidentSendTraceBatch {
     batch: PreparedOwnedBatch<StagedEntry>,
 }
 
-/// One allocation-complete sequential SEND entry awaiting its producer.
+/// One allocation-complete sequential SEND entry awaiting arrival admission.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct PreparedResidentSeqTraceSendBatch {
@@ -7235,7 +7801,7 @@ pub struct PreparedResidentSeqTraceSendBatch {
     batch: PreparedOwnedBatch<StagedEntry>,
 }
 
-/// One allocation-complete exit-trace entry awaiting its stable producer.
+/// One allocation-complete exit-trace entry awaiting arrival admission.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct PreparedResidentExitTraceBatch {
@@ -7243,12 +7809,56 @@ pub struct PreparedResidentExitTraceBatch {
     batch: PreparedOwnedBatch<StagedEntry>,
 }
 
-/// One allocation-complete sequential-trace receive entry awaiting its producer.
+/// One allocation-complete sequential-trace receive entry awaiting arrival admission.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct PreparedResidentSeqTraceReceiveBatch {
     entry: Option<StagedEntry>,
     batch: PreparedOwnedBatch<StagedEntry>,
+}
+
+/// One allocation-complete routes-disabled arrival retained directly by its
+/// resident owner.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedOwnerLocalArrivalBatch {
+    batch: PreparedOwnedBatch<StagedEntry>,
+    messages: usize,
+    signals: usize,
+    high_priority_signals: usize,
+    system_task_requests: usize,
+}
+
+/// Exact result of one routes-disabled resident arrival attempt.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum OwnerLocalArrivalCommit {
+    Accepted,
+    Rejected(PreparedOwnerLocalArrivalBatch),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedOwnerLocalArrivalBatch {
+    pub(crate) fn from_batch(
+        batch: PreparedOwnedBatch<StagedEntry>,
+        messages: usize,
+        signals: usize,
+        high_priority_signals: usize,
+        system_task_requests: usize,
+    ) -> Self {
+        debug_assert_eq!(messages + signals, 1);
+        Self {
+            batch,
+            messages,
+            signals,
+            high_priority_signals,
+            system_task_requests,
+        }
+    }
+
+    pub(crate) fn into_entries(self) -> Vec<StagedEntry> {
+        self.batch.into_entries()
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -7266,7 +7876,7 @@ impl PreparedResidentMessageBatch {
         })
     }
 
-    fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
+    pub(crate) fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
         let Some(entry) = self.entry.take() else {
             return Err(self);
         };
@@ -7295,7 +7905,7 @@ impl PreparedResidentCallTraceBatch {
         })
     }
 
-    fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
+    pub(crate) fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
         let Some(entry) = self.entry.take() else {
             return Err(self);
         };
@@ -7324,7 +7934,7 @@ impl PreparedResidentSendTraceBatch {
         })
     }
 
-    fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
+    pub(crate) fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
         let Some(entry) = self.entry.take() else {
             return Err(self);
         };
@@ -7353,7 +7963,7 @@ impl PreparedResidentSeqTraceSendBatch {
         })
     }
 
-    fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
+    pub(crate) fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
         let Some(entry) = self.entry.take() else {
             return Err(self);
         };
@@ -7384,7 +7994,7 @@ impl PreparedResidentSeqTraceReceiveBatch {
         })
     }
 
-    fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
+    pub(crate) fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
         let Some(entry) = self.entry.take() else {
             return Err(self);
         };
@@ -7430,7 +8040,7 @@ impl PreparedResidentExitTraceBatch {
         drop(core::mem::replace(&mut recipe.reason, reason));
     }
 
-    fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
+    pub(crate) fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
         let Some(entry) = self.entry.take() else {
             return Err(self);
         };
@@ -7465,7 +8075,7 @@ impl PreparedResidentSystemTaskReplyBatch {
         })
     }
 
-    fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
+    pub(crate) fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
         let Some(entry) = self.entry.take() else {
             return Err(self);
         };
@@ -7479,11 +8089,17 @@ impl PreparedResidentSystemTaskReplyBatch {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentSignalBatch {
-    fn is_system_task_request(&self) -> bool {
+    pub(crate) fn is_system_task_request(&self) -> bool {
         matches!(
             self.entry.as_ref(),
             Some(StagedEntry::ResidentSystemTaskRequest { .. })
         )
+    }
+
+    pub(crate) fn is_high_priority(&self) -> bool {
+        self.entry
+            .as_ref()
+            .is_some_and(StagedEntry::is_high_priority_signal)
     }
 
     /// Recover the unpublished signal entry for an outer abort transaction.
@@ -7644,7 +8260,7 @@ impl PreparedResidentSignalBatch {
         recipe.replace_selected_owner_exit_reason(roots);
     }
 
-    fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
+    pub(crate) fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
         let Some(entry) = self.entry.take() else {
             return Err(self);
         };
@@ -7654,81 +8270,26 @@ impl PreparedResidentSignalBatch {
         }
         Ok(self.batch)
     }
-
-    /// Retire a rejected request and recover its already prepared false reply.
-    pub(crate) fn retire_system_task_request(
-        mut self,
-    ) -> Result<RetiredSelectedSystemTaskRequest, Self> {
-        let Some(entry) = self.entry.take() else {
-            return Err(self);
-        };
-        match entry {
-            StagedEntry::ResidentSystemTaskRequest { signal, failure } => {
-                let failure = failure.map(|failure| *failure);
-                let source_drop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    drop(signal);
-                }));
-                Ok(RetiredSelectedSystemTaskRequest {
-                    failure,
-                    source_drop,
-                })
-            }
-            entry => {
-                self.entry = Some(entry);
-                Err(self)
-            }
-        }
-    }
-
-    /// Retire a rejected liveness request and recover its default-false reply.
-    pub(crate) fn retire_process_liveness_request(
-        mut self,
-    ) -> Result<RetiredSelectedProcessLivenessRequest, Self> {
-        let Some(entry) = self.entry.take() else {
-            return Err(self);
-        };
-        match entry.retire_selected_process_liveness_request() {
-            Ok(retired) => Ok(retired),
-            Err(entry) => {
-                self.entry = Some(entry);
-                Err(self)
-            }
-        }
-    }
-
-    /// Retire a rejected introspection request and recover its default reply.
-    pub(crate) fn retire_introspect_request(
-        mut self,
-    ) -> Result<RetiredSelectedIntrospectRequest, Self> {
-        let Some(entry) = self.entry.take() else {
-            return Err(self);
-        };
-        match entry.retire_selected_introspect_request() {
-            Ok(retired) => Ok(retired),
-            Err(entry) => {
-                self.entry = Some(entry);
-                Err(self)
-            }
-        }
-    }
 }
 
-/// One producer admission held while its paired wake becomes durable.
+/// One producer admission held after its paired notice is allocation-complete.
 ///
-/// The signal remains private until the caller commits its allocation-complete
-/// wake. Dropping an uncommitted admission releases the producer lock before
-/// destroying the detached signal batch.
+/// The signal remains private until the caller publishes it and consumes the
+/// returned wake claim into the already-prepared notice. Dropping an
+/// uncommitted admission releases the producer lock before destroying the
+/// detached signal batch.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct PreparedResidentSignalCommit<'producer> {
-    producer: &'producer InboxProducer,
-    staged: Option<std::sync::MutexGuard<'producer, OwnedBatchQueue<StagedEntry>>>,
+    producer: &'producer Arc<ArrivalIngress>,
+    staged: Option<std::sync::MutexGuard<'producer, ArrivalIngressState>>,
     batch: Option<PreparedOwnedBatch<StagedEntry>>,
     system_task_request: bool,
+    high_priority: bool,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentSignalCommit<'_> {
-    /// Abort an admitted signal before its paired wake becomes durable.
+    /// Abort a prepared signal before it becomes visible to the receiver.
     ///
     /// The producer lock is released before ownership of the intact entries is
     /// returned, so request retirement and user payload destruction happen
@@ -7739,23 +8300,53 @@ impl PreparedResidentSignalCommit<'_> {
         batch.map_or_else(Vec::new, PreparedOwnedBatch::into_entries)
     }
 
-    /// Publish the signal after its paired wake has committed.
-    pub(crate) fn commit(mut self) {
+    /// Publish the signal before consuming its wake claim into the notice.
+    pub(crate) fn commit(mut self) -> Option<ArrivalWakeClaim> {
         let Some(batch) = self.batch.take() else {
-            return;
+            return None;
         };
         let Some(staged) = self.staged.as_mut() else {
             drop(batch);
-            return;
+            return None;
         };
+        let was_quiet = staged.accepted == staged.observed
+            && staged.batch.is_none()
+            && matches!(staged.wake, ArrivalWakeState::Quiet(_));
+        let accepted = staged
+            .accepted
+            .checked_add(1)
+            .expect("arrival accepted frontier exhausted");
+        let signals = staged
+            .signals
+            .checked_add(1)
+            .expect("signal count overflowed");
+        let high_priority_signals = staged
+            .high_priority_signals
+            .checked_add(usize::from(self.high_priority))
+            .expect("high-priority signal count overflowed");
+        let system_task_requests = if self.system_task_request {
+            staged
+                .system_task_requests
+                .checked_add(1)
+                .expect("system-task request count overflowed")
+        } else {
+            staged.system_task_requests
+        };
+        let wake_generation = was_quiet.then(|| {
+            staged
+                .wake
+                .generation()
+                .checked_add(1)
+                .expect("arrival wake generation exhausted")
+        });
         staged.commit_prepared(batch);
-        self.producer.staged_signals.fetch_add(1, Ordering::Release);
-        if self.system_task_request {
-            self.producer
-                .staged_system_task_requests
-                .fetch_add(1, Ordering::Release);
-        }
-        self.producer.staged_len.fetch_add(1, Ordering::Release);
+        staged.accepted = accepted;
+        staged.signals = signals;
+        staged.high_priority_signals = high_priority_signals;
+        staged.system_task_requests = system_task_requests;
+        let claim = self.producer.publish_wake_claim(staged, wake_generation);
+        staged.assert_invariants();
+        claim
     }
 }
 
@@ -7767,29 +8358,48 @@ impl Drop for PreparedResidentSignalCommit<'_> {
     }
 }
 
-/// One producer admission held while a prepared reply wake becomes durable.
+/// One producer admission held after its paired reply notice is prepared.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct PreparedResidentSystemTaskReplyCommit<'producer> {
-    producer: &'producer InboxProducer,
-    staged: Option<std::sync::MutexGuard<'producer, OwnedBatchQueue<StagedEntry>>>,
+    producer: &'producer Arc<ArrivalIngress>,
+    staged: Option<std::sync::MutexGuard<'producer, ArrivalIngressState>>,
     batch: Option<PreparedOwnedBatch<StagedEntry>>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentSystemTaskReplyCommit<'_> {
-    pub(crate) fn commit(mut self) {
+    pub(crate) fn commit(mut self) -> Option<ArrivalWakeClaim> {
         let Some(batch) = self.batch.take() else {
-            return;
+            return None;
         };
         let Some(staged) = self.staged.as_mut() else {
             drop(batch);
-            return;
+            return None;
         };
+        let was_quiet = staged.accepted == staged.observed
+            && staged.batch.is_none()
+            && matches!(staged.wake, ArrivalWakeState::Quiet(_));
+        let accepted = staged
+            .accepted
+            .checked_add(1)
+            .expect("arrival accepted frontier exhausted");
+        let messages = staged
+            .messages
+            .checked_add(1)
+            .expect("message count overflowed");
+        let wake_generation = was_quiet.then(|| {
+            staged
+                .wake
+                .generation()
+                .checked_add(1)
+                .expect("arrival wake generation exhausted")
+        });
         staged.commit_prepared(batch);
-        self.producer
-            .staged_messages
-            .fetch_add(1, Ordering::Release);
-        self.producer.staged_len.fetch_add(1, Ordering::Release);
+        staged.accepted = accepted;
+        staged.messages = messages;
+        let claim = self.producer.publish_wake_claim(staged, wake_generation);
+        staged.assert_invariants();
+        claim
     }
 }
 
@@ -7826,30 +8436,26 @@ impl StagedSignal {
 /// the destination enters its fatal terminal.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub struct GuardedResidentStagedDrain<'producer> {
-    producer: &'producer InboxProducer,
-    staged: std::sync::MutexGuard<'producer, OwnedBatchQueue<StagedEntry>>,
-    drain: Option<OwnedBatchDrain<StagedEntry>>,
-    remaining_messages: usize,
-    remaining_signals: usize,
-    remaining_system_task_requests: usize,
+pub struct GuardedResidentStagedDrain {
+    owner: Option<ArrivalOwnerClaim>,
 }
 
 /// One unwind-safe staged front claim.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub struct GuardedResidentStagedFront<'drain, 'producer> {
-    drain: &'drain mut GuardedResidentStagedDrain<'producer>,
+pub struct GuardedResidentStagedFront<'drain> {
+    drain: &'drain mut GuardedResidentStagedDrain,
     entry: Option<StagedEntry>,
     is_message: bool,
+    is_high_priority: bool,
     is_system_task_request: bool,
 }
 
 /// Prepared rootless publication which restores its claimed source on unwind.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub struct GuardedResidentRootlessStagedPublication<'drain, 'producer> {
-    front: Option<GuardedResidentStagedFront<'drain, 'producer>>,
+pub struct GuardedResidentRootlessStagedPublication<'drain> {
+    front: Option<GuardedResidentStagedFront<'drain>>,
     publication: Option<PrevalidatedResidentSignalPublication>,
     #[cfg(test)]
     reject_postcommit: bool,
@@ -7858,34 +8464,70 @@ pub struct GuardedResidentRootlessStagedPublication<'drain, 'producer> {
 /// Result of reserving one guarded rootless producer front.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub enum ResidentRootlessStagedFrontPreparation<'drain, 'producer> {
+pub enum ResidentRootlessStagedFrontPreparation<'drain> {
     /// The source and destination reservation remain joined until publication.
-    Prepared(GuardedResidentRootlessStagedPublication<'drain, 'producer>),
+    Prepared(GuardedResidentRootlessStagedPublication<'drain>),
     /// A rooted source remains armed at the exact FIFO front.
-    Rooted(GuardedResidentStagedFront<'drain, 'producer>),
+    Rooted(GuardedResidentStagedFront<'drain>),
     /// A permanent reservation or validation failure retains the exact front.
-    Fatal(GuardedResidentStagedFront<'drain, 'producer>),
+    Fatal(GuardedResidentStagedFront<'drain>),
 }
 
 /// Armed rooted publication which restores its exact producer front on drop.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub struct GuardedResidentStagedPublication<'drain, 'producer> {
-    front: Option<GuardedResidentStagedFront<'drain, 'producer>>,
+pub struct GuardedResidentStagedPublication<'drain> {
+    front: Option<GuardedResidentStagedFront<'drain>>,
     publication: Option<PrevalidatedResidentStagedPublication>,
 }
 
-/// Result of prevalidating one rooted stable-producer front.
+/// Result of prevalidating one rooted arrival front.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub enum ResidentStagedFrontPreparation<'drain, 'producer> {
-    Prepared(GuardedResidentStagedPublication<'drain, 'producer>),
-    Retry(GuardedResidentStagedFront<'drain, 'producer>),
-    Fatal(GuardedResidentStagedFront<'drain, 'producer>),
+pub enum ResidentStagedFrontPreparation<'drain> {
+    Prepared(GuardedResidentStagedPublication<'drain>),
+    Retry(GuardedResidentStagedFront<'drain>),
+    Fatal(GuardedResidentStagedFront<'drain>),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl GuardedResidentStagedFront<'_, '_> {
+impl GuardedResidentStagedFront<'_> {
+    fn restore_current(&mut self) {
+        let Some(entry) = self.entry.take() else {
+            return;
+        };
+        let owner = self
+            .drain
+            .owner
+            .as_mut()
+            .expect("an active arrival drain retains its owner claim");
+        owner.with_state(|state| {
+            let drain = state
+                .batch
+                .as_mut()
+                .expect("an active arrival front retains its source batch");
+            if let Err(entry) = drain.restore_front(entry) {
+                std::mem::forget(entry);
+            }
+            state.borrowed = state
+                .borrowed
+                .checked_sub(1)
+                .expect("one borrowed arrival front remains accounted");
+            state.assert_invariants();
+        });
+        owner.notify_quiesced();
+    }
+
+    /// Restore this exact FIFO front and return its resident owner claim.
+    #[must_use]
+    pub fn restore_and_take_owner_claim(mut self) -> ArrivalOwnerClaim {
+        self.restore_current();
+        self.drain
+            .owner
+            .take()
+            .expect("an unfinished arrival drain retains its owner claim")
+    }
+
     fn is_rootless_identity(&self) -> bool {
         matches!(
             self.entry.as_ref(),
@@ -7965,6 +8607,56 @@ impl GuardedResidentStagedFront<'_, '_> {
         }
     }
 
+    /// Retire one exact introspection request and return its owner claim.
+    pub fn retire_selected_introspect_request_and_take_owner(
+        mut self,
+    ) -> Result<(RetiredSelectedIntrospectRequest, ArrivalOwnerClaim), Self> {
+        let entry = self
+            .entry
+            .take()
+            .expect("an active staged-front claim retains one entry");
+        match entry.retire_selected_introspect_request() {
+            Ok(retired) => {
+                let owner = self.commit_and_take_owner_claim();
+                Ok((retired, owner))
+            }
+            Err(entry) => {
+                self.entry = Some(entry);
+                Err(self)
+            }
+        }
+    }
+
+    /// Retire one exact system-task request and return its owner claim.
+    pub fn retire_selected_system_task_request_and_take_owner(
+        mut self,
+    ) -> Result<(RetiredSelectedSystemTaskRequest, ArrivalOwnerClaim), Self> {
+        let entry = self
+            .entry
+            .take()
+            .expect("an active staged-front claim retains one entry");
+        match entry {
+            StagedEntry::ResidentSystemTaskRequest { signal, failure } => {
+                let failure = failure.map(|failure| *failure);
+                let owner = self.commit_and_take_owner_claim();
+                let source_drop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(signal);
+                }));
+                Ok((
+                    RetiredSelectedSystemTaskRequest {
+                        failure,
+                        source_drop,
+                    },
+                    owner,
+                ))
+            }
+            entry => {
+                self.entry = Some(entry);
+                Err(self)
+            }
+        }
+    }
+
     fn take_rootless_identity_after_prevalidation(&mut self) -> Signal {
         let entry = self
             .entry
@@ -7980,31 +8672,64 @@ impl GuardedResidentStagedFront<'_, '_> {
     }
 
     /// Commit a successfully installed and published source.
-    fn commit(self) {
+    fn commit_state(&mut self) {
         assert!(
             self.entry.is_none(),
             "a staged front cannot commit before source transit"
         );
-        if self.is_message {
-            self.drain.remaining_messages = self
-                .drain
-                .remaining_messages
+        let owner = self
+            .drain
+            .owner
+            .as_mut()
+            .expect("an active arrival drain retains its owner claim");
+        owner.with_state(|state| {
+            state.observed = state
+                .observed
+                .checked_add(1)
+                .expect("arrival observed frontier exhausted");
+            state.borrowed = state
+                .borrowed
                 .checked_sub(1)
-                .expect("one committed message was counted in the guarded drain");
-        } else {
-            self.drain.remaining_signals = self
-                .drain
-                .remaining_signals
-                .checked_sub(1)
-                .expect("one committed signal was counted in the guarded drain");
-            if self.is_system_task_request {
-                self.drain.remaining_system_task_requests = self
-                    .drain
-                    .remaining_system_task_requests
+                .expect("one committed arrival front remains accounted");
+            if self.is_message {
+                state.messages = state
+                    .messages
                     .checked_sub(1)
-                    .expect("one committed system-task request was counted in the guarded drain");
+                    .expect("one committed message was counted in the arrival cohort");
+            } else {
+                state.signals = state
+                    .signals
+                    .checked_sub(1)
+                    .expect("one committed signal was counted in the arrival cohort");
+                if self.is_system_task_request {
+                    state.system_task_requests = state.system_task_requests.checked_sub(1).expect(
+                        "one committed system-task request was counted in the arrival cohort",
+                    );
+                }
+                if self.is_high_priority {
+                    state.high_priority_signals =
+                        state.high_priority_signals.checked_sub(1).expect(
+                            "one committed high-priority signal was counted in the arrival cohort",
+                        );
+                }
             }
-        }
+            state.assert_invariants();
+        });
+        owner.notify_quiesced();
+    }
+
+    fn commit(mut self) {
+        self.commit_state();
+    }
+
+    /// Commit this exact front and return the claim for a later owner slot.
+    #[must_use]
+    pub fn commit_and_take_owner_claim(mut self) -> ArrivalOwnerClaim {
+        self.commit_state();
+        self.drain
+            .owner
+            .take()
+            .expect("an unfinished arrival drain retains its owner claim")
     }
 
     /// Seal admission and retire the current source plus untouched suffix.
@@ -8028,7 +8753,7 @@ impl GuardedResidentStagedFront<'_, '_> {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl GuardedResidentRootlessStagedPublication<'_, '_> {
+impl GuardedResidentRootlessStagedPublication<'_> {
     /// Publish the prevalidated identity signal and retire its exact source.
     ///
     /// A rejected postcommit conversion returns the still-armed transaction.
@@ -8084,7 +8809,7 @@ impl GuardedResidentRootlessStagedPublication<'_, '_> {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl GuardedResidentStagedPublication<'_, '_> {
+impl GuardedResidentStagedPublication<'_> {
     /// Lend the prevalidated carrier to the one destination installer.
     pub fn take_publication(&mut self) -> PrevalidatedResidentStagedPublication {
         self.publication
@@ -8116,6 +8841,36 @@ impl GuardedResidentStagedPublication<'_, '_> {
             .commit();
     }
 
+    /// Commit one installed front and return the owner claim for a later slot.
+    #[must_use]
+    pub fn commit_and_take_owner_claim(mut self) -> ArrivalOwnerClaim {
+        assert!(
+            self.publication.is_none(),
+            "rooted publication commits only after installation"
+        );
+        self.front
+            .take()
+            .expect("an armed rooted transaction retains its source claim")
+            .commit_and_take_owner_claim()
+    }
+
+    /// Restore an uncommitted front and return the owner claim for retry.
+    #[must_use]
+    pub fn restore_and_take_owner_claim(mut self) -> ArrivalOwnerClaim {
+        if let Some(publication) = self.publication.take() {
+            let entry = publication.into_staged_entry();
+            let front = self
+                .front
+                .as_mut()
+                .expect("an armed rooted transaction retains its source claim");
+            assert!(front.entry.replace(entry).is_none());
+        }
+        self.front
+            .take()
+            .expect("an armed rooted transaction retains its source claim")
+            .restore_and_take_owner_claim()
+    }
+
     /// Seal admission after one-way source transit rejected.
     pub fn seal_admission_after_source_transit(mut self) -> Vec<StagedEntry> {
         assert!(
@@ -8130,7 +8885,7 @@ impl GuardedResidentStagedPublication<'_, '_> {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl Drop for GuardedResidentStagedPublication<'_, '_> {
+impl Drop for GuardedResidentStagedPublication<'_> {
     fn drop(&mut self) {
         let Some(publication) = self.publication.take() else {
             return;
@@ -8148,7 +8903,7 @@ impl Drop for GuardedResidentStagedPublication<'_, '_> {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl Drop for GuardedResidentRootlessStagedPublication<'_, '_> {
+impl Drop for GuardedResidentRootlessStagedPublication<'_> {
     fn drop(&mut self) {
         let Some(publication) = self.publication.take() else {
             return;
@@ -8166,27 +8921,15 @@ impl Drop for GuardedResidentRootlessStagedPublication<'_, '_> {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl Drop for GuardedResidentStagedFront<'_, '_> {
+impl Drop for GuardedResidentStagedFront<'_> {
     fn drop(&mut self) {
-        if let Some(entry) = self.entry.take() {
-            let drain = self
-                .drain
-                .drain
-                .as_mut()
-                .expect("an active guarded front retains its source drain");
-            if let Err(entry) = drain.restore_front(entry) {
-                // The front typestate proves the iterator has one empty slot.
-                // Do not run an arbitrary entry destructor while unwinding
-                // under the producer mutex if that invariant is corrupted.
-                std::mem::forget(entry);
-            }
-        }
+        self.restore_current();
     }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl<'producer> GuardedResidentStagedDrain<'producer> {
-    /// Seal producer admission while retaining every previously admitted
+impl GuardedResidentStagedDrain {
+    /// Seal ingress admission while retaining every previously admitted
     /// source in this guarded FIFO.
     ///
     /// Owner-exit preparation uses this before installing the prefix under its
@@ -8194,29 +8937,70 @@ impl<'producer> GuardedResidentStagedDrain<'producer> {
     /// while unwind still restores every unconsumed source through this
     /// guard's ordinary drop path.
     pub fn seal_admission(&mut self) {
-        self.producer.closed.store(true, Ordering::Relaxed);
+        let owner = self
+            .owner
+            .as_mut()
+            .expect("an active arrival drain retains its owner claim");
+        owner.seal_admission();
     }
 
     /// Claim the next exact FIFO entry while retaining unwind restoration.
-    pub fn claim_front<'drain>(
-        &'drain mut self,
-    ) -> Option<GuardedResidentStagedFront<'drain, 'producer>> {
-        let entry = self.drain.as_mut()?.next()?;
-        let is_message = matches!(
-            entry,
-            StagedEntry::ResidentMessage(_)
-                | StagedEntry::ResidentSystemTaskReply(_)
-                | StagedEntry::ResidentCallTrace(_)
-                | StagedEntry::ResidentSendTrace(_)
-                | StagedEntry::ResidentSeqTraceSend(_)
-                | StagedEntry::ResidentExitTrace(_)
-                | StagedEntry::ResidentSeqTraceReceive(_)
-        );
-        let is_system_task_request = matches!(entry, StagedEntry::ResidentSystemTaskRequest { .. });
+    pub fn claim_front<'drain>(&'drain mut self) -> Option<GuardedResidentStagedFront<'drain>> {
+        let owner = self
+            .owner
+            .as_mut()
+            .expect("an active arrival drain retains its owner claim");
+        let generation = owner.generation();
+        let claimed = owner.with_state(|state| {
+            assert!(matches!(
+                state.wake,
+                ArrivalWakeState::OwnerClaimed(current) if current == generation
+            ));
+            loop {
+                let entry = state.batch.as_mut().and_then(Iterator::next);
+                if let Some(entry) = entry {
+                    state.borrowed = state
+                        .borrowed
+                        .checked_add(1)
+                        .expect("arrival borrowed-front count overflowed");
+                    let is_message = matches!(
+                        entry,
+                        StagedEntry::ResidentMessage(_)
+                            | StagedEntry::ResidentSystemTaskReply(_)
+                            | StagedEntry::ResidentCallTrace(_)
+                            | StagedEntry::ResidentSendTrace(_)
+                            | StagedEntry::ResidentSeqTraceSend(_)
+                            | StagedEntry::ResidentExitTrace(_)
+                            | StagedEntry::ResidentSeqTraceReceive(_)
+                    );
+                    let is_system_task_request =
+                        matches!(entry, StagedEntry::ResidentSystemTaskRequest { .. });
+                    let is_high_priority = entry.is_high_priority_signal();
+                    break Some((entry, is_message, is_high_priority, is_system_task_request));
+                }
+                state.batch = None;
+                if state.queue.is_empty() {
+                    state.wake = if state.closed {
+                        ArrivalWakeState::Terminal(generation)
+                    } else {
+                        ArrivalWakeState::Quiet(generation)
+                    };
+                    state.assert_invariants();
+                    break None;
+                }
+                state.batch = Some(state.queue.drain());
+            }
+        });
+        let Some((entry, is_message, is_high_priority, is_system_task_request)) = claimed else {
+            owner.notify_quiesced();
+            self.owner.take();
+            return None;
+        };
         Some(GuardedResidentStagedFront {
             drain: self,
             entry: Some(entry),
             is_message,
+            is_high_priority,
             is_system_task_request,
         })
     }
@@ -8226,68 +9010,134 @@ impl<'producer> GuardedResidentStagedDrain<'producer> {
         &mut self,
         current: StagedEntry,
     ) -> Vec<StagedEntry> {
-        self.producer.closed.store(true, Ordering::Relaxed);
-        let mut retired = Vec::with_capacity(
-            self.drain
-                .as_ref()
-                .map_or(1, |drain| drain.len().saturating_add(1)),
-        );
-        retired.push(current);
-        if let Some(drain) = self.drain.take() {
-            retired.extend(drain);
-        }
-        self.remaining_messages = 0;
-        self.remaining_signals = 0;
-        self.remaining_system_task_requests = 0;
+        let mut owner = self
+            .owner
+            .take()
+            .expect("an active arrival drain retains its owner claim");
+        let generation = owner.generation();
+        let retired = owner.with_state(|state| {
+            state.closed = true;
+            state.wake = ArrivalWakeState::Terminal(generation);
+            let suffix_len =
+                state.batch.as_ref().map_or(0, OwnedBatchDrain::len) + state.queue.len();
+            let mut retired = Vec::with_capacity(suffix_len.saturating_add(1));
+            retired.push(current);
+            if let Some(drain) = state.batch.take() {
+                retired.extend(drain);
+            }
+            retired.extend(state.queue.drain());
+            state.observed = state.accepted;
+            state.borrowed = 0;
+            state.messages = 0;
+            state.signals = 0;
+            state.high_priority_signals = 0;
+            state.system_task_requests = 0;
+            state.assert_invariants();
+            retired
+        });
+        owner.notify_quiesced();
         retired
     }
 
     fn seal_admission_and_retire_suffix(&mut self) -> Vec<StagedEntry> {
-        self.producer.closed.store(true, Ordering::Relaxed);
-        let retired = self.drain.take().map_or_else(Vec::new, Iterator::collect);
-        self.remaining_messages = 0;
-        self.remaining_signals = 0;
-        self.remaining_system_task_requests = 0;
+        let mut owner = self
+            .owner
+            .take()
+            .expect("an active arrival drain retains its owner claim");
+        let generation = owner.generation();
+        let retired = owner.with_state(|state| {
+            state.closed = true;
+            state.wake = ArrivalWakeState::Terminal(generation);
+            let mut retired = state.batch.take().map_or_else(Vec::new, Iterator::collect);
+            retired.extend(state.queue.drain());
+            state.observed = state.accepted;
+            state.borrowed = 0;
+            state.messages = 0;
+            state.signals = 0;
+            state.high_priority_signals = 0;
+            state.system_task_requests = 0;
+            state.assert_invariants();
+            retired
+        });
+        owner.notify_quiesced();
         retired
+    }
+
+    /// Return the exact owner claim when destination work must retry.
+    #[must_use]
+    pub fn into_owner_claim(mut self) -> ArrivalOwnerClaim {
+        self.owner
+            .take()
+            .expect("an unfinished arrival drain retains its owner claim")
+    }
+
+    /// Seal the ingress and return its unclaimed accepted suffix for the
+    /// process-exit retirement transaction.
+    #[doc(hidden)]
+    pub fn seal_and_take_staged(mut self) -> Vec<StagedEntry> {
+        self.seal_admission_and_retire_suffix()
     }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl Drop for GuardedResidentStagedDrain<'_> {
+impl Drop for GuardedResidentStagedDrain {
     fn drop(&mut self) {
-        if let Some(drain) = self.drain.take() {
-            if let Err(drain) = self.staged.restore_front(drain) {
-                // This guard retains the producer mutex from drain to restore,
-                // so no writer can refill the destination. Preserve unwind
-                // containment rather than destroying entries under the lock
-                // if the generic queue invariant is nevertheless corrupted.
-                std::mem::forget(drain);
+        let Some(mut owner) = self.owner.take() else {
+            return;
+        };
+        let generation = owner.generation();
+        let retired = owner.with_state(|state| {
+            if !matches!(
+                state.wake,
+                ArrivalWakeState::OwnerClaimed(current) if current == generation
+            ) {
+                return None;
             }
-        }
-        self.producer
-            .staged_messages
-            .store(self.remaining_messages, Ordering::Release);
-        self.producer
-            .staged_signals
-            .store(self.remaining_signals, Ordering::Release);
-        self.producer
-            .staged_system_task_requests
-            .store(self.remaining_system_task_requests, Ordering::Release);
-        self.producer.staged_len.store(
-            self.remaining_messages
-                .checked_add(self.remaining_signals)
-                .expect("the guarded staged census fits usize"),
-            Ordering::Release,
-        );
+            state.closed = true;
+            let mut retired = state.batch.take().map_or_else(Vec::new, Iterator::collect);
+            retired.extend(state.queue.drain());
+            state.observed = state.accepted;
+            state.borrowed = 0;
+            state.messages = 0;
+            state.signals = 0;
+            state.high_priority_signals = 0;
+            state.system_task_requests = 0;
+            state.wake = ArrivalWakeState::Terminal(generation);
+            state.assert_invariants();
+            Some(retired)
+        });
+        let Some(retired) = retired else {
+            return;
+        };
+        owner.notify_quiesced();
+        drop(retired);
     }
 }
 
-impl InboxProducer {
-    /// Whether one admitted stable-producer entry awaits owner consumption.
+impl ArrivalIngress {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn publish_wake_claim(
+        self: &Arc<Self>,
+        state: &mut ArrivalIngressState,
+        generation: Option<u64>,
+    ) -> Option<ArrivalWakeClaim> {
+        let generation = generation?;
+        state.wake = ArrivalWakeState::Claimed(generation);
+        Some(ArrivalWakeClaim {
+            ingress: Arc::clone(self),
+            generation,
+        })
+    }
+
+    /// Whether one admitted arrival entry awaits owner consumption.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn has_staged(&self) -> bool {
-        self.staged_len.load(Ordering::Acquire) != 0
+        let state = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.accepted != state.observed
     }
 
     /// Whether a staged direct kill must dominate an ordinary owner service.
@@ -8298,14 +9148,11 @@ impl InboxProducer {
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn has_staged_high_priority_signal(&self) -> bool {
-        if self.staged_signals.load(Ordering::Acquire) == 0 {
-            return false;
-        }
         self.staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .any(StagedEntry::is_high_priority_signal)
+            .high_priority_signals
+            != 0
     }
 
     /// Whether one public system-task request awaits the owner-side FIFO fold.
@@ -8317,18 +9164,26 @@ impl InboxProducer {
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn has_staged_resident_system_task_request(&self) -> bool {
-        self.staged_system_task_requests.load(Ordering::Acquire) != 0
+        self.staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .system_task_requests
+            != 0
     }
 
     /// Compile-time ownership contract for the cross-scheduler staging owner.
     pub(crate) fn assert_detached_root_contract(&self) {
         let Self {
             staged,
-            staged_len,
-            staged_messages,
-            staged_signals,
             #[cfg(feature = "term-heap-kernel-migration")]
-            staged_system_task_requests,
+            quiesced,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            staged_len,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            staged_messages,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            staged_signals,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             closed,
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             nif_send_reservations,
@@ -8338,12 +9193,16 @@ impl InboxProducer {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &Mutex<Vec<StagedEntry>> = staged;
         #[cfg(feature = "term-heap-kernel-migration")]
-        let _: &Mutex<OwnedBatchQueue<StagedEntry>> = staged;
-        let _: &AtomicUsize = staged_len;
-        let _: &AtomicUsize = staged_messages;
-        let _: &AtomicUsize = staged_signals;
+        let _: &Mutex<ArrivalIngressState> = staged;
         #[cfg(feature = "term-heap-kernel-migration")]
-        let _: &AtomicUsize = staged_system_task_requests;
+        let _: &Condvar = quiesced;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let _: &AtomicUsize = staged_len;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let _: &AtomicUsize = staged_messages;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let _: &AtomicUsize = staged_signals;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &AtomicBool = closed;
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: &AtomicUsize = nif_send_reservations;
@@ -8353,17 +9212,21 @@ impl InboxProducer {
     }
 
     /// A fresh, empty producer handle.
-    fn new(closed: bool) -> Arc<Self> {
+    pub(crate) fn new(closed: bool) -> Arc<Self> {
         Arc::new(Self {
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             staged: Mutex::new(Vec::new()),
             #[cfg(feature = "term-heap-kernel-migration")]
-            staged: Mutex::new(OwnedBatchQueue::new()),
-            staged_len: AtomicUsize::new(0),
-            staged_messages: AtomicUsize::new(0),
-            staged_signals: AtomicUsize::new(0),
+            staged: Mutex::new(ArrivalIngressState::new(closed)),
             #[cfg(feature = "term-heap-kernel-migration")]
-            staged_system_task_requests: AtomicUsize::new(0),
+            quiesced: Condvar::new(),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            staged_len: AtomicUsize::new(0),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            staged_messages: AtomicUsize::new(0),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            staged_signals: AtomicUsize::new(0),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             closed: AtomicBool::new(closed),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             nif_send_reservations: AtomicUsize::new(0),
@@ -8376,9 +9239,10 @@ impl InboxProducer {
     ///
     /// Its staging methods discard late ordinary work after observing
     /// `closed`, so sharing it cannot mix state between dead inboxes.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn permanently_closed() -> Arc<Self> {
-        static CLOSED: OnceLock<Arc<InboxProducer>> = OnceLock::new();
-        Arc::clone(CLOSED.get_or_init(|| InboxProducer::new(true)))
+        static CLOSED: OnceLock<Arc<ArrivalIngress>> = OnceLock::new();
+        Arc::clone(CLOSED.get_or_init(|| ArrivalIngress::new(true)))
     }
 
     /// Stage a message for the owning process. Arrival order among concurrent
@@ -8500,18 +9364,22 @@ impl InboxProducer {
     /// re-entry or payload destructor running in the producer critical section.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn begin_prepared_resident_signal_commit(
-        &self,
+        self: &Arc<Self>,
         prepared: PreparedResidentSignalBatch,
     ) -> Result<PreparedResidentSignalCommit<'_>, PreparedResidentSignalBatch> {
         let guard = self
             .staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.closed.load(Ordering::Relaxed) {
+        if guard.closed {
             drop(guard);
             return Err(prepared);
         }
         let system_task_request = prepared.is_system_task_request();
+        let high_priority = prepared
+            .entry
+            .as_ref()
+            .is_some_and(StagedEntry::is_high_priority_signal);
         let batch = match prepared.try_into_batch() {
             Ok(batch) => batch,
             Err(prepared) => {
@@ -8524,13 +9392,14 @@ impl InboxProducer {
             staged: Some(guard),
             batch: Some(batch),
             system_task_request,
+            high_priority,
         })
     }
 
     /// Admit one allocation-complete system-task reply with its paired wake.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn begin_prepared_system_task_reply_commit(
-        &self,
+        self: &Arc<Self>,
         prepared: PreparedResidentSystemTaskReplyBatch,
     ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
         let batch = match prepared.try_into_batch() {
@@ -8544,7 +9413,7 @@ impl InboxProducer {
             .staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.closed.load(Ordering::Relaxed) {
+        if guard.closed {
             drop(guard);
             drop(batch);
             return None;
@@ -8559,7 +9428,7 @@ impl InboxProducer {
     /// Admit one allocation-complete resident user message with its wake.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn begin_prepared_resident_message_commit(
-        &self,
+        self: &Arc<Self>,
         prepared: PreparedResidentMessageBatch,
     ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
         let batch = match prepared.try_into_batch() {
@@ -8573,7 +9442,7 @@ impl InboxProducer {
             .staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.closed.load(Ordering::Relaxed) {
+        if guard.closed {
             drop(guard);
             drop(batch);
             return None;
@@ -8588,7 +9457,7 @@ impl InboxProducer {
     /// Admit one allocation-complete call trace with its paired wake.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn begin_prepared_call_trace_commit(
-        &self,
+        self: &Arc<Self>,
         prepared: PreparedResidentCallTraceBatch,
     ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
         let batch = match prepared.try_into_batch() {
@@ -8602,7 +9471,7 @@ impl InboxProducer {
             .staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.closed.load(Ordering::Relaxed) {
+        if guard.closed {
             drop(guard);
             drop(batch);
             return None;
@@ -8617,7 +9486,7 @@ impl InboxProducer {
     /// Admit one allocation-complete ordinary send trace with its paired wake.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn begin_prepared_send_trace_commit(
-        &self,
+        self: &Arc<Self>,
         prepared: PreparedResidentSendTraceBatch,
     ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
         let batch = match prepared.try_into_batch() {
@@ -8631,7 +9500,7 @@ impl InboxProducer {
             .staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.closed.load(Ordering::Relaxed) {
+        if guard.closed {
             drop(guard);
             drop(batch);
             return None;
@@ -8646,7 +9515,7 @@ impl InboxProducer {
     /// Admit one allocation-complete sequential SEND with its paired wake.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn begin_prepared_seq_trace_send_commit(
-        &self,
+        self: &Arc<Self>,
         prepared: PreparedResidentSeqTraceSendBatch,
     ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
         let batch = match prepared.try_into_batch() {
@@ -8660,7 +9529,7 @@ impl InboxProducer {
             .staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.closed.load(Ordering::Relaxed) {
+        if guard.closed {
             drop(guard);
             drop(batch);
             return None;
@@ -8675,7 +9544,7 @@ impl InboxProducer {
     /// Admit one allocation-complete exit trace with its paired wake.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn begin_prepared_exit_trace_commit(
-        &self,
+        self: &Arc<Self>,
         prepared: PreparedResidentExitTraceBatch,
     ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
         let batch = match prepared.try_into_batch() {
@@ -8689,7 +9558,7 @@ impl InboxProducer {
             .staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.closed.load(Ordering::Relaxed) {
+        if guard.closed {
             drop(guard);
             drop(batch);
             return None;
@@ -8704,7 +9573,7 @@ impl InboxProducer {
     /// Admit one allocation-complete receive trace with its paired wake.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn begin_prepared_seq_trace_receive_commit(
-        &self,
+        self: &Arc<Self>,
         prepared: PreparedResidentSeqTraceReceiveBatch,
     ) -> Option<PreparedResidentSystemTaskReplyCommit<'_>> {
         let batch = match prepared.try_into_batch() {
@@ -8718,7 +9587,7 @@ impl InboxProducer {
             .staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.closed.load(Ordering::Relaxed) {
+        if guard.closed {
             drop(guard);
             drop(batch);
             return None;
@@ -8754,6 +9623,7 @@ impl InboxProducer {
     /// admission wins, normal signal handling or exit cleanup owns the operation.
     /// If closure wins, the caller observes `false` and completes the operation's
     /// dead-target path.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn stage_relationship_signal(&self, signal: Signal) -> bool {
         debug_assert!(matches!(
             &signal,
@@ -8770,16 +9640,10 @@ impl InboxProducer {
         if self.closed.load(Ordering::Relaxed) {
             return false;
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let signal = StagedSignal::detach(signal);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let signal = StagedSignal::from_identity_signal(signal);
         guard.push(StagedEntry::Signal(Box::new(signal)));
         self.staged_signals.fetch_add(1, Ordering::Release);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.staged_len.store(guard.len(), Ordering::Release);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        self.staged_len.fetch_add(1, Ordering::Release);
         true
     }
 
@@ -8790,6 +9654,7 @@ impl InboxProducer {
     /// callers must observe `false` so they can send the required failure
     /// reply instead of silently losing the request after a stale directory
     /// lookup races process closure.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn stage_detached_signal(&self, signal: StagedSignal) -> bool {
         let mut guard = self
             .staged
@@ -8800,10 +9665,7 @@ impl InboxProducer {
         }
         guard.push(StagedEntry::Signal(Box::new(signal)));
         self.staged_signals.fetch_add(1, Ordering::Release);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.staged_len.store(guard.len(), Ordering::Release);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        self.staged_len.fetch_add(1, Ordering::Release);
         true
     }
 
@@ -8819,6 +9681,7 @@ impl InboxProducer {
     /// stager publishes the count under the mutex (Release) after pushing, so a
     /// reader that sees a non-zero count and then locks is guaranteed to observe
     /// the staged entry.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn take_staged(&self) -> Vec<StagedEntry> {
         if self.staged_len.load(Ordering::Acquire) == 0 {
             return Vec::new();
@@ -8830,13 +9693,7 @@ impl InboxProducer {
         self.staged_len.store(0, Ordering::Release);
         self.staged_messages.store(0, Ordering::Release);
         self.staged_signals.store(0, Ordering::Release);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        self.staged_system_task_requests.store(0, Ordering::Release);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let staged = std::mem::take(&mut *guard);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let staged = guard.drain().collect();
-        staged
+        std::mem::take(&mut *guard)
     }
 
     /// Fence and take one selected owner-side staged batch.
@@ -8847,24 +9704,11 @@ impl InboxProducer {
     /// transaction.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn begin_guarded_resident_drain(&self) -> GuardedResidentStagedDrain<'_> {
-        let mut staged = self
-            .staged
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let remaining_messages = self.staged_messages.swap(0, Ordering::Release);
-        let remaining_signals = self.staged_signals.swap(0, Ordering::Release);
-        let remaining_system_task_requests =
-            self.staged_system_task_requests.swap(0, Ordering::Release);
-        self.staged_len.store(0, Ordering::Release);
-        let drain = staged.drain();
+    pub fn begin_guarded_resident_drain(
+        owner: impl Into<ArrivalOwnerClaim>,
+    ) -> GuardedResidentStagedDrain {
         GuardedResidentStagedDrain {
-            producer: self,
-            staged,
-            drain: Some(drain),
-            remaining_messages,
-            remaining_signals,
-            remaining_system_task_requests,
+            owner: Some(owner.into()),
         }
     }
 
@@ -8873,34 +9717,43 @@ impl InboxProducer {
     /// Any NIF send that reserved first is allowed to publish. Waiting uses a
     /// condition variable that releases `staged`, so trace routing back to this
     /// same inbox cannot deadlock.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn close_admission(&self) {
-        let guard = self
+        let mut guard = self
             .staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.closed.store(true, Ordering::Relaxed);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let mut guard = guard;
-            while self.nif_send_reservations.load(Ordering::Relaxed) != 0 {
-                guard = self
-                    .nif_send_reservations_drained
-                    .wait(guard)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
+        while self.nif_send_reservations.load(Ordering::Relaxed) != 0 {
+            guard = self
+                .nif_send_reservations_drained
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
         drop(guard);
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn close_admission(&self) {
+        let mut state = self
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.closed = true;
+        if matches!(state.wake, ArrivalWakeState::Quiet(_)) {
+            state.wake = ArrivalWakeState::Terminal(state.wake.generation());
+        }
+        state.assert_invariants();
+    }
+
     /// Close admission and take every entry admitted first.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn close_and_take_staged(&self) -> Vec<StagedEntry> {
         let mut guard = self
             .staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.closed.store(true, Ordering::Relaxed);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
         while self.nif_send_reservations.load(Ordering::Relaxed) != 0 {
             guard = self
                 .nif_send_reservations_drained
@@ -8910,23 +9763,19 @@ impl InboxProducer {
         self.staged_len.store(0, Ordering::Release);
         self.staged_messages.store(0, Ordering::Release);
         self.staged_signals.store(0, Ordering::Release);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        self.staged_system_task_requests.store(0, Ordering::Release);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let staged = std::mem::take(&mut *guard);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let staged = guard.drain().collect();
-        staged
+        std::mem::take(&mut *guard)
     }
 
     /// Number of messages admitted to the process but not folded into its
     /// scheduler-owned inbox yet.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn message_len(&self) -> usize {
         self.staged_messages.load(Ordering::Acquire)
     }
 
     /// Number of signals admitted to the process but not folded into its
     /// scheduler-owned inbox yet.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn signal_len(&self) -> usize {
         self.staged_signals.load(Ordering::Acquire)
     }
@@ -8935,7 +9784,7 @@ impl InboxProducer {
 /// An admitted cross-scheduler NIF send whose trace must precede publication.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) struct NifSendReservation {
-    producer: Arc<InboxProducer>,
+    producer: Arc<ArrivalIngress>,
     active: bool,
     trace_staged: AtomicBool,
 }
@@ -9147,6 +9996,7 @@ pub struct Inbox {
     /// handles into the cross-scheduler inbox directory. If process closure
     /// wins before publication, the slot instead holds the shared inert closed
     /// producer so a later publication attempt cannot reopen admission.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     producer: OnceLock<Arc<InboxProducer>>,
 }
 
@@ -9525,6 +10375,7 @@ impl Inbox {
             signal_count: 0,
             signal_floor: 0,
             removals: 0,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             producer: OnceLock::new(),
         }
     }
@@ -10693,6 +11544,7 @@ impl Inbox {
     /// owning scheduler; the handle stays valid across migration (the `Arc`
     /// moves with the process). The sharded `pid -> Arc<InboxProducer>`
     /// addressing directory (a later sub-chunk) hands these out at spawn.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn producer(&self) -> Arc<InboxProducer> {
         Arc::clone(self.producer.get_or_init(|| InboxProducer::new(false)))
     }
@@ -10707,6 +11559,7 @@ impl Inbox {
     /// uninitialized producer slot, including at `+S 1`, returns an empty
     /// `Vec` without calling `InboxProducer::take_staged`. Once initialized, an
     /// empty producer performs one Acquire load and avoids its mutex.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn take_staged(&self) -> Vec<StagedEntry> {
         self.producer
             .get()
@@ -10714,6 +11567,7 @@ impl Inbox {
     }
 
     /// Close cross-scheduler admission without consuming staged work.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn close_admission(&self) {
         self.producer
             .get_or_init(InboxProducer::permanently_closed)
@@ -10721,6 +11575,7 @@ impl Inbox {
     }
 
     /// Close cross-scheduler relationship admission and take prior work.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn close_and_take_staged(&self) -> Vec<StagedEntry> {
         self.producer
             .get_or_init(InboxProducer::permanently_closed)
@@ -11343,14 +12198,24 @@ impl Inbox {
         }
     }
 
-    /// Messages admitted to this process across both the scheduler-owned
-    /// inbox and its cross-scheduler staging buffer.
+    /// Messages visible in this process's resident inbox.
+    ///
+    /// The default profile also includes its producer staging buffer. Selected
+    /// callers which need accepted but not yet folded arrivals must combine
+    /// this value with the process's arrival-owner claim under its exact lease.
     pub fn pending_message_len(&self) -> usize {
-        self.message_len()
-            + self
-                .producer
-                .get()
-                .map_or(0, |producer| producer.message_len())
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            self.message_len()
+                + self
+                    .producer
+                    .get()
+                    .map_or(0, |producer| producer.message_len())
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.message_len()
+        }
     }
 
     /// Whether the inbox holds no messages (signals may still be queued).
@@ -11976,7 +12841,6 @@ impl Inbox {
             signal_count,
             signal_floor,
             removals,
-            producer,
         } = self;
         let _: &mut InboxPublicationIdentity = publication_identity;
         let _: &mut VecDeque<InboxEntry> = entries;
@@ -11988,9 +12852,7 @@ impl Inbox {
         let _: &mut usize = signal_count;
         let _: &mut usize = signal_floor;
         let _: &mut u64 = removals;
-        let _: &mut OnceLock<Arc<InboxProducer>> = producer;
         let _: fn(&Signal) = Signal::assert_detached_root_contract;
-        let _: fn(&InboxProducer) = InboxProducer::assert_detached_root_contract;
         let mut visited_roots = 0usize;
         for entry in priority_messages.iter_mut().chain(entries.iter_mut()) {
             match entry {
@@ -12985,14 +13847,24 @@ impl Inbox {
         self.signal_count
     }
 
-    /// Signals admitted to this process across both the scheduler-owned inbox
-    /// and its cross-scheduler staging buffer.
+    /// Signals visible in this process's resident inbox.
+    ///
+    /// The default profile also includes its producer staging buffer. Selected
+    /// callers which need accepted but not yet folded arrivals must combine
+    /// this value with the process's arrival-owner claim under its exact lease.
     pub fn pending_signal_len(&self) -> usize {
-        self.signal_count
-            + self
-                .producer
-                .get()
-                .map_or(0, |producer| producer.signal_len())
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        {
+            self.signal_count
+                + self
+                    .producer
+                    .get()
+                    .map_or(0, |producer| producer.signal_len())
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            self.signal_count
+        }
     }
 
     /// Test-only: the arrival-ordered kinds of the inner deque entries (`'m'`
@@ -13076,9 +13948,9 @@ impl Inbox {
 
     /// Whether the ingested signal FIFO contains ordered liveness work.
     ///
-    /// Scheduler callers use this only after the stable producer has been
-    /// ingested by its routed wake. The scan therefore observes the same FIFO
-    /// that the parked signal fold will consume.
+    /// Scheduler callers use this only after the selected arrival-owner claim
+    /// has been folded by its resident `Action`. The scan therefore observes
+    /// the same FIFO that the parked signal fold will consume.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn has_pending_process_liveness_barrier(&self) -> bool {
         self.signal_count != 0
@@ -14566,11 +15438,11 @@ mod tests {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl Inbox {
-    pub(crate) fn prepare_selected_guarded_staged_publication<'drain, 'producer>(
+    pub(crate) fn prepare_selected_guarded_staged_publication<'drain>(
         &mut self,
         placeholder: ExecutionWord,
-        mut front: GuardedResidentStagedFront<'drain, 'producer>,
-    ) -> ResidentStagedFrontPreparation<'drain, 'producer> {
+        mut front: GuardedResidentStagedFront<'drain>,
+    ) -> ResidentStagedFrontPreparation<'drain> {
         let entry = front
             .entry
             .take()
@@ -14599,18 +15471,18 @@ impl Inbox {
         }
     }
 
-    pub(crate) fn prepare_selected_rootless_staged_publication<'drain, 'producer>(
+    pub(crate) fn prepare_selected_rootless_staged_publication<'drain>(
         &mut self,
-        front: GuardedResidentStagedFront<'drain, 'producer>,
-    ) -> ResidentRootlessStagedFrontPreparation<'drain, 'producer> {
+        front: GuardedResidentStagedFront<'drain>,
+    ) -> ResidentRootlessStagedFrontPreparation<'drain> {
         self.prepare_selected_rootless_staged_publication_with(front, |_| {})
     }
 
-    fn prepare_selected_rootless_staged_publication_with<'drain, 'producer>(
+    fn prepare_selected_rootless_staged_publication_with<'drain>(
         &mut self,
-        mut front: GuardedResidentStagedFront<'drain, 'producer>,
+        mut front: GuardedResidentStagedFront<'drain>,
         before_validate: impl FnOnce(&mut Self),
-    ) -> ResidentRootlessStagedFrontPreparation<'drain, 'producer> {
+    ) -> ResidentRootlessStagedFrontPreparation<'drain> {
         if !front.is_rootless_identity() {
             return ResidentRootlessStagedFrontPreparation::Rooted(front);
         }
@@ -14670,6 +15542,7 @@ impl Inbox {
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod migration_tests {
     use super::*;
+    use crate::live_set::PublicationPhase;
 
     #[test]
     fn selected_system_payload_preserves_the_destination_sequence_token() {
@@ -14710,6 +15583,374 @@ mod migration_tests {
         Signal::Link { from }
     }
 
+    fn arrival_route_fixture() -> (
+        Arc<crate::PidDirectory>,
+        Arc<ArrivalIngress>,
+        crate::ResolvedPidRoute,
+    ) {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let directory = crate::PidDirectory::new(domain, Arc::new(crate::PidGenerator::new()), 1);
+        directory.enable_inbox_routes();
+        let mut reservation = directory.reserve_fresh().expect("one fixture PID");
+        let target = reservation.pid().clone();
+        reservation
+            .prepare_publication(Some(0), PublicationPhase::Active)
+            .expect("one routed fixture publication");
+        reservation.publish();
+        let route = directory
+            .resolve_route(&target)
+            .expect("the active fixture route resolves");
+        let ingress = route
+            .open_arrival_ingress()
+            .expect("the exact fixture route opens one ingress");
+        (directory, ingress, route)
+    }
+
+    fn owner_local_identity_batch(from: dreamvm_term::Pid) -> PreparedOwnerLocalArrivalBatch {
+        let prepared = PreparedResidentSignalBatch::try_identity(link_signal(from))
+            .expect("one owner-local identity signal prepares");
+        let high_priority = usize::from(prepared.is_high_priority());
+        let system_task = usize::from(prepared.is_system_task_request());
+        let batch = prepared
+            .try_into_batch()
+            .unwrap_or_else(|_| panic!("one prepared local signal retains its exact slot"));
+        PreparedOwnerLocalArrivalBatch::from_batch(batch, 0, 1, high_priority, system_task)
+    }
+
+    #[test]
+    fn owner_local_arrival_revalidates_target_and_coalesces_fifo_batches() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let target = domain.mint_pid(61, 0).expect("target fixture pid");
+        let stale_target = domain.mint_pid(62, 0).expect("stale target fixture pid");
+        let first = domain.mint_pid(63, 0).expect("first source fixture pid");
+        let second = domain.mint_pid(64, 0).expect("second source fixture pid");
+
+        let mut owner = ArrivalOwnerClaim::new_owner_local(
+            target.clone(),
+            owner_local_identity_batch(first.clone()),
+        );
+        assert_eq!(
+            (owner.pending_message_len(), owner.pending_signal_len()),
+            (0, 1)
+        );
+        owner.inspect_state(|state| {
+            assert_eq!((state.accepted, state.observed, state.signals), (1, 0, 1));
+            assert!(matches!(state.wake, ArrivalWakeState::OwnerClaimed(1)));
+        });
+
+        let second_batch = owner
+            .append_owner_local(&stale_target, owner_local_identity_batch(second.clone()))
+            .expect_err("a stale target cannot mutate the local holder");
+        owner.inspect_state(|state| {
+            assert_eq!((state.accepted, state.observed, state.signals), (1, 0, 1));
+        });
+        if owner.append_owner_local(&target, second_batch).is_err() {
+            panic!("the exact target coalesces behind the first batch");
+        }
+        assert_eq!(
+            (owner.pending_message_len(), owner.pending_signal_len()),
+            (0, 2)
+        );
+
+        let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
+        for expected in [first, second] {
+            let mut front = drain
+                .claim_front()
+                .expect("the next local FIFO front remains");
+            let entry = front
+                .entry
+                .take()
+                .expect("the local front retains its source");
+            assert_eq!(staged_identity_pid(entry), expected);
+            front.commit();
+        }
+        assert!(drain.claim_front().is_none());
+    }
+
+    #[test]
+    fn arrival_ingress_claim_notice_and_owner_drain_conserve_fifo_frontiers() {
+        let (_directory, ingress, route) = arrival_route_fixture();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let first = domain.mint_pid(41, 0).expect("first fixture pid");
+        let second = domain.mint_pid(42, 0).expect("second fixture pid");
+
+        let first_commit = match ingress.begin_prepared_resident_signal_commit(
+            PreparedResidentSignalBatch::try_identity(link_signal(first.clone()))
+                .expect("the first identity signal prepares"),
+        ) {
+            Ok(commit) => commit,
+            Err(_) => panic!("the open ingress admits the first signal"),
+        };
+        let wake = first_commit
+            .commit()
+            .expect("the quiet ingress mints one wake claim");
+        let second_commit = match ingress.begin_prepared_resident_signal_commit(
+            PreparedResidentSignalBatch::try_identity(link_signal(second.clone()))
+                .expect("the second identity signal prepares"),
+        ) {
+            Ok(commit) => commit,
+            Err(_) => panic!("the nonquiet ingress admits the second signal"),
+        };
+        assert!(
+            second_commit.commit().is_none(),
+            "one nonquiet generation publishes only one wake"
+        );
+        {
+            let state = ingress
+                .staged
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!((state.accepted, state.observed), (2, 0));
+            assert_eq!((state.signals, state.retained_len()), (2, 2));
+            assert!(matches!(state.wake, ArrivalWakeState::Claimed(1)));
+        }
+
+        let notice = wake
+            .into_notice(
+                route.clone(),
+                PreparedArrivalOwnerAction::new(route.clone()),
+            )
+            .expect("the exact route accepts its sole wake notice");
+        let owner = notice
+            .into_owner_claim()
+            .expect("the posted generation becomes one owner claim");
+        let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
+        for expected in [first, second] {
+            let mut front = drain.claim_front().expect("the next FIFO signal remains");
+            let Signal::Link { from } = front.take_rootless_identity_after_prevalidation() else {
+                panic!("the fixture retains one identity link")
+            };
+            assert_eq!(from, expected);
+            front.commit();
+        }
+        assert!(drain.claim_front().is_none());
+        let state = ingress
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!((state.accepted, state.observed), (2, 2));
+        assert_eq!((state.signals, state.retained_len()), (0, 0));
+        assert!(matches!(state.wake, ArrivalWakeState::Quiet(1)));
+    }
+
+    #[test]
+    fn arrival_ingress_retry_drop_and_close_retire_exact_sources() {
+        let (_directory, ingress, route) = arrival_route_fixture();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let first = domain.mint_pid(43, 0).expect("first fixture pid");
+        let second = domain.mint_pid(44, 0).expect("second fixture pid");
+
+        let first_commit = match ingress.begin_prepared_resident_signal_commit(
+            PreparedResidentSignalBatch::try_identity(link_signal(first))
+                .expect("the first identity signal prepares"),
+        ) {
+            Ok(commit) => commit,
+            Err(_) => panic!("the first signal is admitted"),
+        };
+        let wake = first_commit
+            .commit()
+            .expect("the first signal mints one wake claim");
+        let second_commit = match ingress.begin_prepared_resident_signal_commit(
+            PreparedResidentSignalBatch::try_identity(link_signal(second))
+                .expect("the second identity signal prepares"),
+        ) {
+            Ok(commit) => commit,
+            Err(_) => panic!("the second signal is admitted"),
+        };
+        assert!(second_commit.commit().is_none());
+        let owner = wake
+            .claim_local(
+                route.clone(),
+                PreparedArrivalOwnerAction::new(route.clone()),
+            )
+            .expect("the local route claims the ingress");
+        let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
+        drop(
+            drain
+                .claim_front()
+                .expect("the first FIFO front is borrowed"),
+        );
+        let mut owner = drain.into_owner_claim();
+        {
+            let state = ingress
+                .staged
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!((state.accepted, state.observed, state.borrowed), (2, 0, 0));
+            assert_eq!(state.retained_len(), 2);
+            assert!(matches!(state.wake, ArrivalWakeState::OwnerClaimed(1)));
+        }
+
+        owner.seal_admission();
+        let late = domain.mint_pid(45, 0).expect("late fixture pid");
+        assert!(
+            ingress
+                .begin_prepared_resident_signal_commit(
+                    PreparedResidentSignalBatch::try_identity(link_signal(late))
+                        .expect("the late identity signal prepares"),
+                )
+                .is_err(),
+            "sealed admission returns the exact late source"
+        );
+        let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
+        let retired = drain
+            .claim_front()
+            .expect("the restored first front remains exact")
+            .seal_admission_and_retire();
+        assert_eq!(retired.len(), 2);
+        let state = ingress
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!((state.accepted, state.observed), (2, 2));
+        assert_eq!(state.retained_len(), 0);
+        assert!(matches!(state.wake, ArrivalWakeState::Terminal(1)));
+    }
+
+    #[test]
+    fn dropping_an_unconsumed_arrival_notice_terminally_retires_its_batch() {
+        let (_directory, ingress, route) = arrival_route_fixture();
+        let source = dreamvm_term::VmIdentityDomain::new()
+            .mint_pid(46, 0)
+            .expect("fixture pid");
+        let commit = match ingress.begin_prepared_resident_signal_commit(
+            PreparedResidentSignalBatch::try_identity(link_signal(source))
+                .expect("the identity signal prepares"),
+        ) {
+            Ok(commit) => commit,
+            Err(_) => panic!("the open ingress admits one signal"),
+        };
+        let wake = commit
+            .commit()
+            .expect("the quiet ingress mints one wake claim");
+        let notice = wake
+            .into_notice(route.clone(), PreparedArrivalOwnerAction::new(route))
+            .expect("the exact route accepts its notice");
+        drop(notice);
+
+        let state = ingress
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!((state.accepted, state.observed), (1, 1));
+        assert_eq!(state.retained_len(), 0);
+        assert!(matches!(state.wake, ArrivalWakeState::Terminal(1)));
+    }
+
+    #[test]
+    fn arrival_ingress_rootless_publication_preserves_relationship_and_liveness_order() {
+        let (_directory, ingress, route) = arrival_route_fixture();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let linked = domain.mint_pid(47, 0).expect("fixture link pid");
+        let (ack, mut wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        let batches = [
+            PreparedResidentSignalBatch::try_identity(link_signal(linked.clone()))
+                .expect("the relationship signal prepares"),
+            PreparedResidentSignalBatch::try_identity(Signal::ProcessLivenessReply {
+                fence: ack.into_reply_fence(),
+            })
+            .expect("the liveness reply prepares"),
+        ];
+        let mut wake = None;
+        for batch in batches {
+            let commit = match ingress.begin_prepared_resident_signal_commit(batch) {
+                Ok(commit) => commit,
+                Err(_) => panic!("the open ingress admits the prepared signal"),
+            };
+            let claim = commit.commit();
+            assert!(
+                wake.is_none() || claim.is_none(),
+                "one nonquiet ingress generation has one wake claim"
+            );
+            wake = wake.or(claim);
+        }
+        let owner = wake
+            .expect("the first admission mints one wake claim")
+            .claim_local(route.clone(), PreparedArrivalOwnerAction::new(route))
+            .expect("the exact local route claims the batch");
+        let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
+        let mut inbox = Inbox::new();
+        while let Some(front) = drain.claim_front() {
+            let prepared = inbox.prepare_selected_rootless_staged_publication(front);
+            let ResidentRootlessStagedFrontPreparation::Prepared(publication) = prepared else {
+                panic!("both fixture signals are rootless identity publications")
+            };
+            if publication.publish_into(&mut inbox).is_err() {
+                panic!("the reserved rootless publication commits")
+            }
+        }
+
+        let Some(Signal::Link { from }) = inbox.next_signal() else {
+            panic!("the relationship signal retains the first FIFO position")
+        };
+        assert_eq!(from, linked);
+        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Pending);
+        let Some(Signal::ProcessLivenessReply { mut fence }) = inbox.next_signal() else {
+            panic!("the liveness barrier retains the second FIFO position")
+        };
+        fence.mark_alive();
+        fence.complete();
+        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(true));
+    }
+
+    #[test]
+    fn arrival_ingress_message_and_trace_carriers_retain_one_fifo_generation() {
+        use dreamvm_trace::message::TraceTimestampSnapshot;
+
+        let (_directory, ingress, route) = arrival_route_fixture();
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let tracee = domain.mint_pid(48, 0).expect("fixture tracee");
+        let gc = SystemTaskKind::GarbageCollect {
+            mode: crate::GcRequest::Major,
+        };
+        let reply = ingress
+            .begin_prepared_system_task_reply_commit(system_task_reply_batch(
+                "arrival_request",
+                &gc,
+                true,
+            ))
+            .expect("the open ingress admits the reply");
+        let wake = reply
+            .commit()
+            .expect("the first message mints one wake claim");
+        let trace = ingress
+            .begin_prepared_exit_trace_commit(exit_trace_batch(
+                "arrival_reason",
+                tracee.clone(),
+                TraceTimestampSnapshot::Monotonic(49),
+            ))
+            .expect("the nonquiet ingress admits the trace");
+        assert!(trace.commit().is_none());
+
+        let owner = wake
+            .claim_local(route.clone(), PreparedArrivalOwnerAction::new(route))
+            .expect("the exact local route claims the carrier batch");
+        let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
+        let mut front = drain.claim_front().expect("the reply is first");
+        let reply = front.entry.take().expect("the front retains its reply");
+        front.commit();
+        assert_eq!(
+            system_task_reply_parts(reply),
+            (
+                "garbage_collect".to_owned(),
+                "arrival_request".to_owned(),
+                true,
+            )
+        );
+        let mut front = drain.claim_front().expect("the exit trace is second");
+        let trace = front.entry.take().expect("the front retains its trace");
+        front.commit();
+        assert_eq!(
+            exit_trace_parts(trace),
+            (
+                "arrival_reason".to_owned(),
+                tracee,
+                TraceTimestampSnapshot::Monotonic(49),
+            )
+        );
+        assert!(drain.claim_front().is_none());
+    }
+
     fn staged_identity_pid(entry: StagedEntry) -> dreamvm_term::Pid {
         let StagedEntry::Signal(signal) = entry else {
             panic!("the fixture stages only identity signals")
@@ -14727,123 +15968,6 @@ mod migration_tests {
             domain.mint_port(1).expect("fixture port"),
         )
         .expect("a normal port exit has no resident roots")
-    }
-
-    #[test]
-    fn prepared_signal_abort_recovers_the_exact_source() {
-        let inbox = Inbox::new();
-        let producer = inbox.producer();
-        let source = dreamvm_term::VmIdentityDomain::new()
-            .mint_pid(90, 0)
-            .expect("source fixture pid");
-        let prepared = PreparedResidentSignalBatch::try_identity(link_signal(source.clone()))
-            .expect("one signal batch preallocates");
-
-        let Ok(commit) = producer.begin_prepared_resident_signal_commit(prepared) else {
-            panic!("the live producer admits one prepared signal")
-        };
-        let entries = commit.abort();
-        let [entry] = entries
-            .try_into()
-            .unwrap_or_else(|_: Vec<StagedEntry>| panic!("abort returns one exact source"));
-        assert_eq!(staged_identity_pid(entry), source);
-        assert!(inbox.take_staged().is_empty());
-    }
-
-    #[test]
-    fn closed_producer_returns_the_exact_prepared_signal() {
-        let inbox = Inbox::new();
-        let producer = inbox.producer();
-        drop(inbox.close_and_take_staged());
-        let source = dreamvm_term::VmIdentityDomain::new()
-            .mint_pid(91, 0)
-            .expect("source fixture pid");
-        let prepared = PreparedResidentSignalBatch::try_identity(link_signal(source.clone()))
-            .expect("one signal batch preallocates");
-
-        let Err(rejected) = producer.begin_prepared_resident_signal_commit(prepared) else {
-            panic!("a closed producer rejects without erasing its source")
-        };
-        let entry = rejected
-            .into_uncommitted_entry()
-            .expect("the rejected batch retains one exact entry");
-        assert_eq!(staged_identity_pid(entry), source);
-        assert!(inbox.take_staged().is_empty());
-    }
-
-    #[test]
-    fn prepared_signal_commit_publishes_once() {
-        let inbox = Inbox::new();
-        let producer = inbox.producer();
-        let source = dreamvm_term::VmIdentityDomain::new()
-            .mint_pid(92, 0)
-            .expect("source fixture pid");
-        let prepared = PreparedResidentSignalBatch::try_identity(link_signal(source.clone()))
-            .expect("one signal batch preallocates");
-
-        let Ok(commit) = producer.begin_prepared_resident_signal_commit(prepared) else {
-            panic!("the live producer admits one prepared signal")
-        };
-        commit.commit();
-        let [entry] = inbox
-            .take_staged()
-            .try_into()
-            .unwrap_or_else(|_: Vec<StagedEntry>| panic!("commit publishes one exact source"));
-        assert_eq!(staged_identity_pid(entry), source);
-        assert!(inbox.take_staged().is_empty());
-    }
-
-    #[test]
-    fn staged_system_task_scalar_tracks_install_retry_and_consume_without_priority() {
-        let inbox = Inbox::new();
-        let producer = inbox.producer();
-        let requester = dreamvm_term::VmIdentityDomain::new()
-            .mint_pid(93, 0)
-            .expect("system-task requester pid");
-        let recipe = ResidentSignalPublicationRecipe::system_task(
-            owned_cohort(vec![OwnedTerm::portable_atom(erly_symbols::Atom::known(
-                "request_id",
-            ))]),
-            requester,
-            SystemTaskKind::GarbageCollect {
-                mode: crate::GcRequest::Major,
-            },
-        )
-        .expect("one request identifier forms a system-task recipe");
-        let prepared = PreparedResidentSignalBatch::try_system_task_request(recipe, None)
-            .expect("one system-task batch preallocates");
-
-        assert!(!producer.has_staged_resident_system_task_request());
-        let Ok(commit) = producer.begin_prepared_resident_signal_commit(prepared) else {
-            panic!("the live producer admits one prepared system task")
-        };
-        commit.commit();
-        assert!(producer.has_staged_resident_system_task_request());
-        assert!(producer.has_staged());
-        assert!(
-            !producer.has_staged_high_priority_signal(),
-            "a system task opens the owner drain without entering the kill lane",
-        );
-
-        let mut drain = producer.begin_guarded_resident_drain();
-        assert!(!producer.has_staged_resident_system_task_request());
-        let front = drain
-            .claim_front()
-            .expect("the exact request remains first");
-        drop(front);
-        drop(drain);
-        assert!(producer.has_staged_resident_system_task_request());
-
-        let [entry] = inbox
-            .take_staged()
-            .try_into()
-            .unwrap_or_else(|_: Vec<StagedEntry>| panic!("one exact request remains staged"));
-        assert!(matches!(
-            entry,
-            StagedEntry::ResidentSystemTaskRequest { .. }
-        ));
-        assert!(!producer.has_staged_resident_system_task_request());
-        assert!(!producer.has_staged());
     }
 
     #[test]
@@ -14943,725 +16067,6 @@ mod migration_tests {
     }
 
     #[test]
-    fn prepared_system_task_replies_preserve_exact_shape_and_fifo() {
-        let inbox = Inbox::new();
-        let producer = inbox.producer();
-        let gc = SystemTaskKind::GarbageCollect {
-            mode: crate::GcRequest::Major,
-        };
-        let code = SystemTaskKind::CheckProcessCode {
-            module: dreamvm_term::AtomIndex::pack(erly_symbols::Atom::known("reply_fixture"), 0, 0),
-        };
-        producer
-            .begin_prepared_system_task_reply_commit(system_task_reply_batch(
-                "first_request",
-                &gc,
-                false,
-            ))
-            .expect("the open producer admits the first reply")
-            .commit();
-        producer
-            .begin_prepared_system_task_reply_commit(system_task_reply_batch(
-                "second_request",
-                &code,
-                true,
-            ))
-            .expect("the open producer admits the second reply")
-            .commit();
-
-        let observed: Vec<_> = inbox
-            .take_staged()
-            .into_iter()
-            .map(system_task_reply_parts)
-            .collect();
-        assert_eq!(
-            observed,
-            vec![
-                (
-                    "garbage_collect".to_owned(),
-                    "first_request".to_owned(),
-                    false,
-                ),
-                (
-                    "check_process_code".to_owned(),
-                    "second_request".to_owned(),
-                    true,
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn prepared_exit_traces_preserve_reason_timestamp_and_fifo() {
-        use dreamvm_trace::message::TraceTimestampSnapshot;
-
-        let inbox = Inbox::new();
-        let producer = inbox.producer();
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let first = domain.mint_pid(31, 0).expect("fixture tracee");
-        let second = domain.mint_pid(32, 0).expect("fixture tracee");
-        producer
-            .begin_prepared_exit_trace_commit(exit_trace_batch(
-                "first_reason",
-                first.clone(),
-                TraceTimestampSnapshot::None,
-            ))
-            .expect("the open producer admits the first trace")
-            .commit();
-        producer
-            .begin_prepared_exit_trace_commit(exit_trace_batch(
-                "second_reason",
-                second.clone(),
-                TraceTimestampSnapshot::StrictMonotonic {
-                    time: 41,
-                    unique: 42,
-                },
-            ))
-            .expect("the open producer admits the second trace")
-            .commit();
-
-        let observed: Vec<_> = inbox
-            .take_staged()
-            .into_iter()
-            .map(exit_trace_parts)
-            .collect();
-        assert_eq!(
-            observed,
-            vec![
-                (
-                    "first_reason".to_owned(),
-                    first,
-                    TraceTimestampSnapshot::None,
-                ),
-                (
-                    "second_reason".to_owned(),
-                    second,
-                    TraceTimestampSnapshot::StrictMonotonic {
-                        time: 41,
-                        unique: 42,
-                    },
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn selected_exit_trace_builds_the_exact_timestamped_mailbox_message() {
-        use core::convert::Infallible;
-        use dreamvm_trace::message::TraceTimestampSnapshot;
-
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let runtime_owner = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
-        let (_term_owner, lease) = runtime_owner
-            .claim_term_domain_owner()
-            .expect("the fixture claims one term domain");
-        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease)
-            .expect("the matching lease builds one process heap");
-        let tracee = domain.mint_pid(34, 0).expect("fixture tracee");
-        let mut inbox = Inbox::new();
-        let producer = inbox.producer();
-        producer
-            .begin_prepared_exit_trace_commit(exit_trace_batch(
-                "trace_reason",
-                tracee.clone(),
-                TraceTimestampSnapshot::Now {
-                    mega_seconds: 1,
-                    seconds: 2,
-                    microseconds: 3,
-                },
-            ))
-            .expect("the open producer admits the trace")
-            .commit();
-
-        let placeholder = heap.with_term_scope(|scope| scope.nil());
-        let mut drain = producer.begin_guarded_resident_drain();
-        let front = drain.claim_front().expect("one trace is staged");
-        let ResidentStagedFrontPreparation::Prepared(mut guarded) =
-            inbox.prepare_selected_guarded_staged_publication(placeholder, front)
-        else {
-            panic!("the fresh destination prevalidates the trace")
-        };
-        let PrevalidatedResidentStagedPublication::ExitTrace(publication) =
-            guarded.take_publication()
-        else {
-            panic!("the staged trace prepares one destination-built publication")
-        };
-        let atoms = dreamvm_atom_table::AtomTable::default();
-        let postcommit = heap.with_term_scope(|mut scope| {
-            publication
-                .install_for_scheduler_terminal(&mut scope, &lease, &atoms, |_admission| {
-                    Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0))
-                })
-                .expect("the empty destination inventory installs the trace")
-        });
-        guarded.commit();
-        drop(drain);
-        assert!(
-            !inbox
-                .prepare_scheduler_resident_inbox_postcommit(postcommit)
-                .publish()
-        );
-
-        let mut message = None;
-        let roots = inbox.visit_roots_mut(|role, word| {
-            if role == InboxRootKind::Message {
-                assert!(message.replace(*word).is_none());
-            }
-        });
-        roots.retain();
-        let message = message.expect("the exit trace publishes one mailbox message");
-        heap.with_term_scope(|mut scope| {
-            scope
-                .with_term_ref(message, |event| {
-                    assert_eq!(event.tuple_arity().unwrap(), Some(5));
-                    event
-                        .with_tuple_element(0, |tag| {
-                            assert_eq!(tag.as_atom().unwrap().unwrap().as_str(), "trace_ts");
-                        })
-                        .unwrap()
-                        .unwrap();
-                    event
-                        .with_tuple_element(1, |observed| {
-                            assert_eq!(
-                                observed.with_pid(Clone::clone).unwrap(),
-                                Some(tracee.clone())
-                            );
-                        })
-                        .unwrap()
-                        .unwrap();
-                    event
-                        .with_tuple_element(2, |kind| {
-                            assert_eq!(kind.as_atom().unwrap().unwrap().as_str(), "exit");
-                        })
-                        .unwrap()
-                        .unwrap();
-                    event
-                        .with_tuple_element(3, |reason| {
-                            assert_eq!(reason.as_atom().unwrap().unwrap().as_str(), "trace_reason");
-                        })
-                        .unwrap()
-                        .unwrap();
-                    event
-                        .with_tuple_element(4, |timestamp| {
-                            assert_eq!(timestamp.tuple_arity().unwrap(), Some(3));
-                            for (index, expected) in [1, 2, 3].into_iter().enumerate() {
-                                timestamp
-                                    .with_tuple_element(index, |value| {
-                                        assert_eq!(value.as_small(), Some(expected));
-                                    })
-                                    .unwrap()
-                                    .unwrap();
-                            }
-                        })
-                        .unwrap()
-                        .unwrap();
-                })
-                .unwrap();
-        });
-    }
-
-    fn assert_call_trace_event(timestamp: dreamvm_trace::message::TraceTimestampSnapshot) {
-        use core::convert::Infallible;
-
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let runtime_owner = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
-        let (_term_owner, lease) = runtime_owner
-            .claim_term_domain_owner()
-            .expect("the fixture claims one term domain");
-        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease)
-            .expect("the matching lease builds one process heap");
-        let tracee = domain.mint_pid(33, 0).expect("fixture tracee");
-        let recipe = ResidentCallTraceRecipe::new(
-            tracee.clone(),
-            erly_symbols::Atom::known("trace_module"),
-            erly_symbols::Atom::known("trace_function"),
-            2,
-            timestamp,
-        );
-        let mut inbox = Inbox::new();
-        let producer = inbox.producer();
-        producer
-            .begin_prepared_call_trace_commit(
-                PreparedResidentCallTraceBatch::try_new(recipe)
-                    .unwrap_or_else(|_| panic!("the fixed call batch preallocates")),
-            )
-            .expect("the open producer admits the call event")
-            .commit();
-
-        let placeholder = heap.with_term_scope(|scope| scope.nil());
-        let mut drain = producer.begin_guarded_resident_drain();
-        let front = drain.claim_front().expect("one call event is staged");
-        let ResidentStagedFrontPreparation::Prepared(mut guarded) =
-            inbox.prepare_selected_guarded_staged_publication(placeholder, front)
-        else {
-            panic!("the fresh destination prevalidates the call event")
-        };
-        let PrevalidatedResidentStagedPublication::CallTrace(publication) =
-            guarded.take_publication()
-        else {
-            panic!("the staged call event prepares one publication")
-        };
-        let atoms = dreamvm_atom_table::AtomTable::default();
-        let postcommit = heap.with_term_scope(|mut scope| {
-            publication
-                .install_for_scheduler_terminal(&mut scope, &lease, &atoms, |_admission| {
-                    Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0))
-                })
-                .expect("the empty destination inventory installs the call event")
-        });
-        guarded.commit();
-        drop(drain);
-        assert!(
-            !inbox
-                .prepare_scheduler_resident_inbox_postcommit(postcommit)
-                .publish()
-        );
-
-        let mut message = None;
-        let roots = inbox.visit_roots_mut(|role, word| {
-            if role == InboxRootKind::Message {
-                assert!(message.replace(*word).is_none());
-            }
-        });
-        roots.retain();
-        let message = message.expect("the call event publishes one mailbox message");
-        heap.with_term_scope(|mut scope| {
-            scope
-                .with_term_ref(message, |event| {
-                    assert_eq!(
-                        event.tuple_arity().unwrap(),
-                        Some(
-                            if timestamp == dreamvm_trace::message::TraceTimestampSnapshot::None {
-                                4
-                            } else {
-                                5
-                            }
-                        )
-                    );
-                    event
-                        .with_tuple_element(0, |tag| {
-                            assert_eq!(
-                                tag.as_atom().unwrap().unwrap().as_str(),
-                                if timestamp == dreamvm_trace::message::TraceTimestampSnapshot::None
-                                {
-                                    "trace"
-                                } else {
-                                    "trace_ts"
-                                }
-                            );
-                        })
-                        .unwrap()
-                        .unwrap();
-                    event
-                        .with_tuple_element(1, |observed| {
-                            assert_eq!(
-                                observed.with_pid(Clone::clone).unwrap(),
-                                Some(tracee.clone())
-                            );
-                        })
-                        .unwrap()
-                        .unwrap();
-                    event
-                        .with_tuple_element(2, |kind| {
-                            assert_eq!(kind.as_atom().unwrap().unwrap().as_str(), "call");
-                        })
-                        .unwrap()
-                        .unwrap();
-                    event
-                        .with_tuple_element(3, |mfa| {
-                            assert_eq!(mfa.tuple_arity().unwrap(), Some(3));
-                            for (index, expected) in [(0, "trace_module"), (1, "trace_function")] {
-                                mfa.with_tuple_element(index, |value| {
-                                    assert_eq!(
-                                        value.as_atom().unwrap().unwrap().as_str(),
-                                        expected
-                                    );
-                                })
-                                .unwrap()
-                                .unwrap();
-                            }
-                            mfa.with_tuple_element(2, |value| {
-                                assert_eq!(value.as_small(), Some(2));
-                            })
-                            .unwrap()
-                            .unwrap();
-                        })
-                        .unwrap()
-                        .unwrap();
-                    if let dreamvm_trace::message::TraceTimestampSnapshot::StrictMonotonic {
-                        time,
-                        unique,
-                    } = timestamp
-                    {
-                        event
-                            .with_tuple_element(4, |observed| {
-                                assert_eq!(observed.tuple_arity().unwrap(), Some(2));
-                                for (index, expected) in [time, unique].into_iter().enumerate() {
-                                    observed
-                                        .with_tuple_element(index, |value| {
-                                            assert_eq!(value.as_small(), Some(expected));
-                                        })
-                                        .unwrap()
-                                        .unwrap();
-                                }
-                            })
-                            .unwrap()
-                            .unwrap();
-                    }
-                })
-                .unwrap();
-        });
-    }
-
-    #[test]
-    fn selected_call_trace_builds_rootless_arity_and_timestamp_shapes() {
-        use dreamvm_trace::message::TraceTimestampSnapshot;
-
-        assert_call_trace_event(TraceTimestampSnapshot::None);
-        assert_call_trace_event(TraceTimestampSnapshot::StrictMonotonic { time: 5, unique: 6 });
-    }
-
-    #[test]
-    fn selected_call_trace_busy_retry_restores_every_scalar() {
-        use dreamvm_trace::message::TraceTimestampSnapshot;
-
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let tracee = domain.mint_pid(34, 0).expect("fixture tracee");
-        let mut inbox = Inbox::new();
-        let producer = inbox.producer();
-        let recipe = ResidentCallTraceRecipe::new(
-            tracee.clone(),
-            erly_symbols::Atom::known("retry_module"),
-            erly_symbols::Atom::known("retry_function"),
-            3,
-            TraceTimestampSnapshot::Monotonic(41),
-        );
-        producer
-            .begin_prepared_call_trace_commit(
-                PreparedResidentCallTraceBatch::try_new(recipe)
-                    .unwrap_or_else(|_| panic!("the fixed call batch preallocates")),
-            )
-            .expect("the open producer admits the call event")
-            .commit();
-        let held = inbox
-            .publication_identity
-            .reserve()
-            .expect("hold the sole destination epoch");
-        let mut drain = producer.begin_guarded_resident_drain();
-        let front = drain.claim_front().expect("one call event is staged");
-        let ResidentStagedFrontPreparation::Retry(front) =
-            inbox.prepare_selected_guarded_staged_publication(nil_word(), front)
-        else {
-            panic!("a busy destination is retryable")
-        };
-        drop(front);
-        drop(drain);
-        drop(held);
-
-        let mut staged = inbox.take_staged();
-        assert_eq!(staged.len(), 1, "one exact recipe is restored");
-        let StagedEntry::ResidentCallTrace(recipe) =
-            staged.pop().expect("the retry restores the call recipe")
-        else {
-            panic!("the retry restores the call recipe")
-        };
-        let (roots, _plan, observed_tracee, module, function, arity, timestamp, class) = recipe
-            .into_prepared_parts()
-            .unwrap_or_else(|_| panic!("the restored recipe prepares again"));
-        assert!(roots.is_empty(), "one call event retains no owned value");
-        assert_eq!(class, None, "one call event retains no exception class");
-        assert_eq!(observed_tracee, tracee);
-        assert_eq!(module.as_str(), "retry_module");
-        assert_eq!(function.as_str(), "retry_function");
-        assert_eq!(arity, 3);
-        assert_eq!(timestamp, TraceTimestampSnapshot::Monotonic(41));
-    }
-
-    fn assert_seq_trace_receive_event(
-        sender_present: bool,
-        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
-    ) {
-        use core::convert::Infallible;
-
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let runtime_owner = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
-        let (_term_owner, lease) = runtime_owner
-            .claim_term_domain_owner()
-            .expect("the fixture claims one term domain");
-        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease)
-            .expect("the matching lease builds one process heap");
-        let sender = domain.mint_pid(35, 0).expect("fixture sender");
-        let receiver = domain.mint_pid(36, 0).expect("fixture receiver");
-        let recipe = ResidentSeqTraceReceiveRecipe::new(
-            OwnedTerm::portable_atom(erly_symbols::Atom::known("receive_message")),
-            OwnedTerm::portable_atom(erly_symbols::Atom::known("receive_label")),
-            17,
-            18,
-            sender_present.then(|| sender.clone()),
-            receiver.clone(),
-            timestamp,
-        );
-        let mut inbox = Inbox::new();
-        let producer = inbox.producer();
-        producer
-            .begin_prepared_seq_trace_receive_commit(
-                PreparedResidentSeqTraceReceiveBatch::try_new(recipe)
-                    .unwrap_or_else(|_| panic!("the fixed receive batch preallocates")),
-            )
-            .expect("the open producer admits the receive event")
-            .commit();
-
-        let placeholder = heap.with_term_scope(|scope| scope.nil());
-        let mut drain = producer.begin_guarded_resident_drain();
-        let front = drain.claim_front().expect("one receive event is staged");
-        let ResidentStagedFrontPreparation::Prepared(mut guarded) =
-            inbox.prepare_selected_guarded_staged_publication(placeholder, front)
-        else {
-            panic!("the fresh destination prevalidates the receive event")
-        };
-        let PrevalidatedResidentStagedPublication::SeqTraceReceive(publication) =
-            guarded.take_publication()
-        else {
-            panic!("the staged receive event prepares one publication")
-        };
-        let atoms = dreamvm_atom_table::AtomTable::default();
-        let postcommit = heap.with_term_scope(|mut scope| {
-            publication
-                .install_for_scheduler_terminal(&mut scope, &lease, &atoms, |_admission| {
-                    Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0))
-                })
-                .expect("the empty destination inventory installs the receive event")
-        });
-        guarded.commit();
-        drop(drain);
-        assert!(
-            !inbox
-                .prepare_scheduler_resident_inbox_postcommit(postcommit)
-                .publish()
-        );
-
-        let mut message = None;
-        let roots = inbox.visit_roots_mut(|role, word| {
-            if role == InboxRootKind::Message {
-                assert!(message.replace(*word).is_none());
-            }
-        });
-        roots.retain();
-        let message = message.expect("the receive event publishes one mailbox message");
-        heap.with_term_scope(|mut scope| {
-            scope
-                .with_term_ref(message, |event| {
-                    assert_eq!(
-                        event.tuple_arity().unwrap(),
-                        Some(if timestamp == dreamvm_trace::message::TraceTimestampSnapshot::None {
-                            3
-                        } else {
-                            4
-                        })
-                    );
-                    event
-                        .with_tuple_element(0, |tag| {
-                            assert_eq!(tag.as_atom().unwrap().unwrap().as_str(), "seq_trace");
-                        })
-                        .unwrap()
-                        .unwrap();
-                    event
-                        .with_tuple_element(1, |label| {
-                            assert_eq!(label.as_atom().unwrap().unwrap().as_str(), "receive_label");
-                        })
-                        .unwrap()
-                        .unwrap();
-                    event
-                        .with_tuple_element(2, |info| {
-                            assert_eq!(info.tuple_arity().unwrap(), Some(5));
-                            info.with_tuple_element(0, |kind| {
-                                assert_eq!(kind.as_atom().unwrap().unwrap().as_str(), "receive");
-                            })
-                            .unwrap()
-                            .unwrap();
-                            info.with_tuple_element(1, |counts| {
-                                assert_eq!(counts.tuple_arity().unwrap(), Some(2));
-                                for (index, expected) in [17, 18].into_iter().enumerate() {
-                                    counts
-                                        .with_tuple_element(index, |value| {
-                                            assert_eq!(value.as_small(), Some(expected));
-                                        })
-                                        .unwrap()
-                                        .unwrap();
-                                }
-                            })
-                            .unwrap()
-                            .unwrap();
-                            info.with_tuple_element(2, |observed| {
-                                if sender_present {
-                                    assert_eq!(
-                                        observed.with_pid(Clone::clone).unwrap(),
-                                        Some(sender.clone())
-                                    );
-                                } else {
-                                    assert_eq!(
-                                        observed.as_atom().unwrap().unwrap().as_str(),
-                                        "undefined"
-                                    );
-                                }
-                            })
-                            .unwrap()
-                            .unwrap();
-                            info.with_tuple_element(3, |observed| {
-                                assert_eq!(
-                                    observed.with_pid(Clone::clone).unwrap(),
-                                    Some(receiver.clone())
-                                );
-                            })
-                            .unwrap()
-                            .unwrap();
-                            info.with_tuple_element(4, |observed| {
-                                assert_eq!(
-                                    observed.as_atom().unwrap().unwrap().as_str(),
-                                    "receive_message"
-                                );
-                            })
-                            .unwrap()
-                            .unwrap();
-                        })
-                        .unwrap()
-                        .unwrap();
-                    if timestamp != dreamvm_trace::message::TraceTimestampSnapshot::None {
-                        event
-                            .with_tuple_element(3, |observed| match timestamp {
-                                dreamvm_trace::message::TraceTimestampSnapshot::None => {
-                                    unreachable!()
-                                }
-                                dreamvm_trace::message::TraceTimestampSnapshot::Now {
-                                    mega_seconds,
-                                    seconds,
-                                    microseconds,
-                                } => {
-                                    assert_eq!(observed.tuple_arity().unwrap(), Some(3));
-                                    for (index, expected) in
-                                        [mega_seconds, seconds, microseconds].into_iter().enumerate()
-                                    {
-                                        observed
-                                            .with_tuple_element(index, |value| {
-                                                assert_eq!(value.as_small(), Some(expected));
-                                            })
-                                            .unwrap()
-                                            .unwrap();
-                                    }
-                                }
-                                dreamvm_trace::message::TraceTimestampSnapshot::Monotonic(value) => {
-                                    assert_eq!(observed.as_small(), Some(value));
-                                }
-                                dreamvm_trace::message::TraceTimestampSnapshot::StrictMonotonic {
-                                    time,
-                                    unique,
-                                } => {
-                                    assert_eq!(observed.tuple_arity().unwrap(), Some(2));
-                                    for (index, expected) in [time, unique].into_iter().enumerate() {
-                                        observed
-                                            .with_tuple_element(index, |value| {
-                                                assert_eq!(value.as_small(), Some(expected));
-                                            })
-                                            .unwrap()
-                                            .unwrap();
-                                    }
-                                }
-                            })
-                            .unwrap()
-                            .unwrap();
-                    }
-                })
-                .unwrap();
-        });
-    }
-
-    #[test]
-    fn selected_receive_trace_preserves_optional_sender_and_timestamp_shapes() {
-        use dreamvm_trace::message::TraceTimestampSnapshot;
-
-        assert_seq_trace_receive_event(false, TraceTimestampSnapshot::None);
-        assert_seq_trace_receive_event(
-            true,
-            TraceTimestampSnapshot::Now {
-                mega_seconds: 1,
-                seconds: 2,
-                microseconds: 3,
-            },
-        );
-        assert_seq_trace_receive_event(true, TraceTimestampSnapshot::Monotonic(4));
-        assert_seq_trace_receive_event(
-            true,
-            TraceTimestampSnapshot::StrictMonotonic { time: 5, unique: 6 },
-        );
-    }
-
-    #[test]
-    fn selected_receive_trace_busy_retry_restores_both_roots_and_metadata() {
-        use dreamvm_trace::message::TraceTimestampSnapshot;
-
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let sender = domain.mint_pid(37, 0).expect("fixture sender");
-        let receiver = domain.mint_pid(38, 0).expect("fixture receiver");
-        let mut inbox = Inbox::new();
-        let producer = inbox.producer();
-        let recipe = ResidentSeqTraceReceiveRecipe::new(
-            OwnedTerm::portable_atom(erly_symbols::Atom::known("retry_message")),
-            OwnedTerm::portable_atom(erly_symbols::Atom::known("retry_label")),
-            27,
-            28,
-            Some(sender.clone()),
-            receiver.clone(),
-            TraceTimestampSnapshot::StrictMonotonic { time: 7, unique: 8 },
-        );
-        producer
-            .begin_prepared_seq_trace_receive_commit(
-                PreparedResidentSeqTraceReceiveBatch::try_new(recipe)
-                    .unwrap_or_else(|_| panic!("the fixed receive batch preallocates")),
-            )
-            .expect("the open producer admits the receive event")
-            .commit();
-        let held = inbox
-            .publication_identity
-            .reserve()
-            .expect("hold the sole destination epoch");
-        let mut drain = producer.begin_guarded_resident_drain();
-        let front = drain.claim_front().expect("one receive event is staged");
-        let ResidentStagedFrontPreparation::Retry(front) =
-            inbox.prepare_selected_guarded_staged_publication(nil_word(), front)
-        else {
-            panic!("a busy destination is retryable")
-        };
-        drop(front);
-        drop(drain);
-        drop(held);
-
-        let mut staged = inbox.take_staged();
-        assert_eq!(staged.len(), 1, "one exact recipe is restored");
-        let StagedEntry::ResidentSeqTraceReceive(recipe) =
-            staged.pop().expect("the retry restores the receive recipe")
-        else {
-            panic!("the retry restores the receive recipe")
-        };
-        let (roots, _plan, last_count, serial, observed_sender, observed_receiver, timestamp) =
-            recipe
-                .into_prepared_parts()
-                .unwrap_or_else(|_| panic!("the restored recipe prepares again"));
-        assert_eq!(
-            roots[0].as_portable_atom().unwrap().as_str(),
-            "retry_message"
-        );
-        assert_eq!(roots[1].as_portable_atom().unwrap().as_str(), "retry_label");
-        assert_eq!(last_count, 27);
-        assert_eq!(serial, 28);
-        assert_eq!(observed_sender, Some(sender));
-        assert_eq!(observed_receiver, receiver);
-        assert_eq!(
-            timestamp,
-            TraceTimestampSnapshot::StrictMonotonic { time: 7, unique: 8 }
-        );
-    }
-
-    #[test]
     fn selected_receive_trace_structure_change_rejects_stale_credit_and_retries_exact_recipe() {
         use dreamvm_trace::message::TraceTimestampSnapshot;
 
@@ -15735,157 +16140,6 @@ mod migration_tests {
         assert_eq!(observed_sender, Some(sender));
         assert_eq!(observed_receiver, receiver);
         assert_eq!(timestamp, TraceTimestampSnapshot::Monotonic(9));
-    }
-
-    #[test]
-    fn exit_trace_busy_retry_restores_the_exact_fifo_front() {
-        use dreamvm_trace::message::TraceTimestampSnapshot;
-
-        let mut inbox = Inbox::new();
-        let producer = inbox.producer();
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let tracee = domain.mint_pid(33, 0).expect("fixture tracee");
-        producer
-            .begin_prepared_exit_trace_commit(exit_trace_batch(
-                "retry_reason",
-                tracee.clone(),
-                TraceTimestampSnapshot::Monotonic(44),
-            ))
-            .expect("the open producer admits the trace")
-            .commit();
-        let held = inbox
-            .publication_identity
-            .reserve()
-            .expect("hold the sole destination epoch");
-        let mut drain = producer.begin_guarded_resident_drain();
-        let front = drain.claim_front().expect("one trace is staged");
-        let ResidentStagedFrontPreparation::Retry(front) =
-            inbox.prepare_selected_guarded_staged_publication(nil_word(), front)
-        else {
-            panic!("a busy destination is retryable")
-        };
-        drop(front);
-        drop(drain);
-        drop(held);
-
-        assert_eq!(
-            exit_trace_parts(
-                inbox
-                    .take_staged()
-                    .into_iter()
-                    .next()
-                    .expect("retry restores the trace")
-            ),
-            (
-                "retry_reason".to_owned(),
-                tracee,
-                TraceTimestampSnapshot::Monotonic(44),
-            )
-        );
-    }
-
-    #[test]
-    fn system_task_reply_busy_retry_restores_the_exact_fifo_front() {
-        let mut inbox = Inbox::new();
-        let producer = inbox.producer();
-        let gc = SystemTaskKind::GarbageCollect {
-            mode: crate::GcRequest::Major,
-        };
-        producer
-            .begin_prepared_system_task_reply_commit(system_task_reply_batch(
-                "retry_request",
-                &gc,
-                false,
-            ))
-            .expect("the open producer admits the reply")
-            .commit();
-        producer
-            .begin_prepared_system_task_reply_commit(system_task_reply_batch(
-                "later_request",
-                &gc,
-                false,
-            ))
-            .expect("the open producer admits the suffix")
-            .commit();
-        let held = inbox
-            .publication_identity
-            .reserve()
-            .expect("hold the sole destination epoch");
-        let mut drain = producer.begin_guarded_resident_drain();
-        let front = drain.claim_front().expect("one reply is staged");
-        let ResidentStagedFrontPreparation::Retry(front) =
-            inbox.prepare_selected_guarded_staged_publication(nil_word(), front)
-        else {
-            panic!("a busy destination is retryable")
-        };
-        drop(front);
-        drop(drain);
-        drop(held);
-
-        let observed: Vec<_> = inbox
-            .take_staged()
-            .into_iter()
-            .map(system_task_reply_parts)
-            .collect();
-        assert_eq!(
-            observed,
-            vec![
-                (
-                    "garbage_collect".to_owned(),
-                    "retry_request".to_owned(),
-                    false,
-                ),
-                (
-                    "garbage_collect".to_owned(),
-                    "later_request".to_owned(),
-                    false,
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn system_task_reply_epoch_exhaustion_is_permanent_and_restores_source() {
-        let mut inbox = Inbox::new();
-        let producer = inbox.producer();
-        let gc = SystemTaskKind::GarbageCollect {
-            mode: crate::GcRequest::Major,
-        };
-        producer
-            .begin_prepared_system_task_reply_commit(system_task_reply_batch(
-                "fatal_request",
-                &gc,
-                false,
-            ))
-            .expect("the open producer admits the reply")
-            .commit();
-        inbox
-            .publication_identity
-            .brand
-            .issued_epoch
-            .store(u64::MAX, Ordering::Release);
-        let mut drain = producer.begin_guarded_resident_drain();
-        let front = drain.claim_front().expect("one reply is staged");
-        let ResidentStagedFrontPreparation::Fatal(front) =
-            inbox.prepare_selected_guarded_staged_publication(nil_word(), front)
-        else {
-            panic!("an exhausted publication epoch is permanent")
-        };
-        drop(front);
-        drop(drain);
-
-        let [restored] = inbox
-            .take_staged()
-            .try_into()
-            .unwrap_or_else(|_: Vec<StagedEntry>| panic!("one source is restored"));
-        assert_eq!(
-            system_task_reply_parts(restored),
-            (
-                "garbage_collect".to_owned(),
-                "fatal_request".to_owned(),
-                false,
-            )
-        );
     }
 
     #[test]
@@ -16009,98 +16263,6 @@ mod migration_tests {
     }
 
     #[test]
-    fn guarded_drain_restores_current_and_suffix_before_later_arrivals() {
-        let inbox = Inbox::new();
-        let producer = inbox.producer();
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let first = domain.mint_pid(1, 0).expect("first fixture pid");
-        let second = domain.mint_pid(2, 0).expect("second fixture pid");
-        let later = domain.mint_pid(3, 0).expect("later fixture pid");
-        assert!(producer.stage_relationship_signal(link_signal(first.clone())));
-        assert!(producer.stage_relationship_signal(link_signal(second.clone())));
-
-        let mut drain = producer.begin_guarded_resident_drain();
-        let front = drain.claim_front().expect("the first entry is claimed");
-        drop(front);
-        drop(drain);
-        assert!(producer.stage_relationship_signal(link_signal(later.clone())));
-
-        let observed: Vec<_> = inbox
-            .take_staged()
-            .into_iter()
-            .map(staged_identity_pid)
-            .collect();
-        assert_eq!(observed, vec![first, second, later]);
-    }
-
-    #[test]
-    fn guarded_exit_seal_rejects_late_arrivals_and_retains_the_prefix() {
-        let inbox = Inbox::new();
-        let producer = inbox.producer();
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let first = domain.mint_pid(30, 0).expect("first fixture pid");
-        let second = domain.mint_pid(31, 0).expect("second fixture pid");
-        let late = domain.mint_pid(32, 0).expect("late fixture pid");
-        assert!(producer.stage_relationship_signal(link_signal(first.clone())));
-        assert!(producer.stage_relationship_signal(link_signal(second.clone())));
-
-        let mut drain = producer.begin_guarded_resident_drain();
-        drain.seal_admission();
-        let late_producer = Arc::clone(&producer);
-        let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
-        let late_stage = std::thread::spawn(move || {
-            started_tx
-                .send(())
-                .expect("the owner waits for the late stage attempt");
-            late_producer.stage_relationship_signal(link_signal(late))
-        });
-        started_rx
-            .recv()
-            .expect("the late stager reaches producer admission");
-        drop(drain);
-        assert!(!late_stage.join().expect("the late stager remains defined"));
-
-        let observed: Vec<_> = inbox
-            .take_staged()
-            .into_iter()
-            .map(staged_identity_pid)
-            .collect();
-        assert_eq!(observed, vec![first, second]);
-    }
-
-    #[test]
-    fn guarded_rooted_preparation_drop_restores_the_exact_front() {
-        let mut inbox = Inbox::new();
-        let producer = inbox.producer();
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let source = domain.mint_pid(33, 0).expect("source fixture pid");
-        assert!(producer.stage_relationship_signal(link_signal(source.clone())));
-
-        let mut drain = producer.begin_guarded_resident_drain();
-        let front = drain.claim_front().expect("one staged relationship");
-        match inbox.prepare_selected_guarded_staged_publication(
-            dreamvm_term::execution_word_proof().nil(),
-            front,
-        ) {
-            ResidentStagedFrontPreparation::Prepared(prepared) => drop(prepared),
-            ResidentStagedFrontPreparation::Retry(_) => {
-                panic!("the scalar fixture must not retry preparation")
-            }
-            ResidentStagedFrontPreparation::Fatal(_) => {
-                panic!("one valid identity front prevalidates")
-            }
-        }
-        drop(drain);
-
-        let restored = inbox.take_staged();
-        assert_eq!(restored.len(), 1);
-        assert_eq!(
-            staged_identity_pid(restored.into_iter().next().unwrap()),
-            source
-        );
-    }
-
-    #[test]
     fn selected_exit_relationship_cleanup_is_preflighted_and_exact() {
         let mut inbox = Inbox::new();
         let domain = dreamvm_term::VmIdentityDomain::new();
@@ -16128,171 +16290,6 @@ mod migration_tests {
             remaining[0],
             Signal::SetGroupLeader { new_leader } if new_leader == &leader
         ));
-    }
-
-    #[test]
-    fn guarded_drain_drop_and_unwind_restore_every_unconsumed_entry() {
-        let inbox = Inbox::new();
-        let producer = inbox.producer();
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let first = domain.mint_pid(4, 0).expect("first fixture pid");
-        let second = domain.mint_pid(5, 0).expect("second fixture pid");
-        assert!(producer.stage_relationship_signal(link_signal(first.clone())));
-        assert!(producer.stage_relationship_signal(link_signal(second.clone())));
-
-        let mut inbox = inbox;
-        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut drain = producer.begin_guarded_resident_drain();
-            let front = drain.claim_front().expect("the first entry is claimed");
-            let ResidentRootlessStagedFrontPreparation::Prepared(_publication) =
-                inbox.prepare_selected_rootless_staged_publication(front)
-            else {
-                panic!("the identity source prevalidates")
-            };
-            panic!("exercise unwind after source transit")
-        }));
-        assert!(panic.is_err());
-        let observed: Vec<_> = inbox
-            .take_staged()
-            .into_iter()
-            .map(staged_identity_pid)
-            .collect();
-        assert_eq!(observed, vec![first, second]);
-    }
-
-    #[test]
-    fn guarded_fatal_retirement_drops_the_exact_suffix() {
-        let inbox = Inbox::new();
-        let producer = inbox.producer();
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let first = domain.mint_pid(6, 0).expect("first fixture pid");
-        let second = domain.mint_pid(7, 0).expect("second fixture pid");
-        assert!(producer.stage_relationship_signal(link_signal(first)));
-        assert!(producer.stage_relationship_signal(link_signal(second)));
-
-        let mut drain = producer.begin_guarded_resident_drain();
-        let front = drain
-            .claim_front()
-            .expect("the failed current entry is claimed");
-        let retired = front.seal_admission_and_retire();
-        drop(drain);
-        assert_eq!(retired.len(), 2);
-        assert!(producer.staged.try_lock().is_ok());
-        drop(retired);
-        assert!(inbox.take_staged().is_empty());
-        assert!(!producer.has_staged());
-        let late = domain.mint_pid(8, 0).expect("late fixture pid");
-        assert!(!producer.stage_relationship_signal(link_signal(late)));
-    }
-
-    #[test]
-    fn rootless_native_publication_reserves_validates_and_publishes_once() {
-        let mut inbox = Inbox::new();
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let from = domain.mint_pid(20, 0).expect("fixture pid");
-        let producer = inbox.producer();
-        assert!(producer.stage_relationship_signal(link_signal(from.clone())));
-        let mut drain = producer.begin_guarded_resident_drain();
-        let front = drain.claim_front().expect("one identity signal is staged");
-        let ResidentRootlessStagedFrontPreparation::Prepared(prepared) =
-            inbox.prepare_selected_rootless_staged_publication(front)
-        else {
-            panic!("an identity signal is the native rootless subset")
-        };
-        let Ok(retired) = prepared.publish_into(&mut inbox) else {
-            panic!("the rootless publication commits")
-        };
-        assert!(!retired);
-        drop(drain);
-        let Some(Signal::Link { from: observed }) = inbox.next_signal() else {
-            panic!("the exact rootless signal publishes once")
-        };
-        assert_eq!(observed, from);
-        assert!(inbox.next_signal().is_none());
-    }
-
-    #[test]
-    fn rootless_reservation_failure_keeps_the_guarded_source_intact() {
-        let mut inbox = Inbox::new();
-        let producer = inbox.producer();
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let from = domain.mint_pid(21, 0).expect("fixture pid");
-        assert!(producer.stage_relationship_signal(link_signal(from.clone())));
-        let held = inbox
-            .publication_identity
-            .reserve()
-            .expect("hold the sole publication epoch");
-
-        let mut drain = producer.begin_guarded_resident_drain();
-        let front = drain.claim_front().expect("one identity source is staged");
-        let ResidentRootlessStagedFrontPreparation::Fatal(front) =
-            inbox.prepare_selected_rootless_staged_publication(front)
-        else {
-            panic!("the held epoch rejects a second reservation")
-        };
-        drop(front);
-        drop(drain);
-        drop(held);
-        let [restored] = inbox
-            .take_staged()
-            .try_into()
-            .unwrap_or_else(|_: Vec<StagedEntry>| panic!("one source is restored"));
-        assert_eq!(staged_identity_pid(restored), from);
-    }
-
-    #[test]
-    fn rootless_prevalidation_failure_keeps_the_guarded_source_intact() {
-        let mut inbox = Inbox::new();
-        let producer = inbox.producer();
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let from = domain.mint_pid(22, 0).expect("fixture pid");
-        assert!(producer.stage_relationship_signal(link_signal(from.clone())));
-
-        let mut drain = producer.begin_guarded_resident_drain();
-        let front = drain.claim_front().expect("one identity source is staged");
-        let ResidentRootlessStagedFrontPreparation::Fatal(front) = inbox
-            .prepare_selected_rootless_staged_publication_with(front, |destination| {
-                destination.removals = destination.removals.saturating_add(1);
-            })
-        else {
-            panic!("a changed destination snapshot rejects prevalidation")
-        };
-        drop(front);
-        drop(drain);
-        let [restored] = inbox
-            .take_staged()
-            .try_into()
-            .unwrap_or_else(|_: Vec<StagedEntry>| panic!("one source is restored"));
-        assert_eq!(staged_identity_pid(restored), from);
-    }
-
-    #[test]
-    fn rootless_postcommit_rejection_restores_the_transited_source() {
-        let mut inbox = Inbox::new();
-        let producer = inbox.producer();
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let from = domain.mint_pid(23, 0).expect("fixture pid");
-        assert!(producer.stage_relationship_signal(link_signal(from.clone())));
-
-        let mut drain = producer.begin_guarded_resident_drain();
-        let front = drain.claim_front().expect("one identity source is staged");
-        let ResidentRootlessStagedFrontPreparation::Prepared(mut publication) =
-            inbox.prepare_selected_rootless_staged_publication(front)
-        else {
-            panic!("the identity source prevalidates")
-        };
-        publication.force_postcommit_rejection_for_test();
-        let Err(rejected) = publication.publish_into(&mut inbox) else {
-            panic!("the corrupted postcommit shape is rejected")
-        };
-        drop(rejected);
-        drop(drain);
-        let [restored] = inbox
-            .take_staged()
-            .try_into()
-            .unwrap_or_else(|_: Vec<StagedEntry>| panic!("one source is restored"));
-        assert_eq!(staged_identity_pid(restored), from);
-        assert!(inbox.next_signal().is_none());
     }
 
     #[test]
@@ -16350,36 +16347,6 @@ mod migration_tests {
                 .as_str(),
             "system_limit"
         );
-    }
-
-    #[test]
-    fn native_rootless_preparation_restores_a_recipe_front() {
-        let mut inbox = Inbox::new();
-        let producer = inbox.producer();
-        assert!(
-            producer
-                .stage_detached_signal(StagedSignal::from_resident_recipe(scalar_signal_recipe(),))
-        );
-        let mut drain = producer.begin_guarded_resident_drain();
-        let front = drain.claim_front().expect("one recipe is staged");
-        let ResidentRootlessStagedFrontPreparation::Rooted(front) =
-            inbox.prepare_selected_rootless_staged_publication(front)
-        else {
-            panic!("a recipe remains ordered for a rooted holder")
-        };
-        drop(front);
-        drop(drain);
-        let [entry] = inbox
-            .take_staged()
-            .try_into()
-            .unwrap_or_else(|_: Vec<StagedEntry>| panic!("one recipe is restored"));
-        let StagedEntry::Signal(signal) = entry else {
-            panic!("the restored front remains a signal")
-        };
-        assert!(matches!(
-            signal.into_resident_signal(),
-            ResidentStagedSignal::Recipe(_)
-        ));
     }
 
     fn nil_word() -> ExecutionWord {
@@ -16736,120 +16703,9 @@ mod migration_tests {
         assert!(!inbox.has_unscanned_message());
     }
 
-    #[test]
-    fn migration_relationship_staging_carries_no_resident_or_detached_term() {
-        let inbox = Inbox::new();
-        let producer = inbox.producer();
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let from = domain.mint_pid(1, 0).expect("fixture pid");
-        assert!(producer.stage_relationship_signal(Signal::Link { from }));
-        let staged = inbox.take_staged();
-        assert!(matches!(staged.as_slice(), [StagedEntry::Signal(_)]));
-    }
-
     fn poll_liveness(wait: &mut dreamvm_resources::ProcessLivenessWait) -> std::task::Poll<bool> {
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         std::future::Future::poll(std::pin::Pin::new(wait), &mut context)
-    }
-
-    #[test]
-    fn stable_producer_orders_relationship_before_liveness_reply() {
-        let inbox = Inbox::new();
-        let producer = inbox.producer();
-        let from = dreamvm_term::VmIdentityDomain::new()
-            .mint_pid(1, 0)
-            .expect("fixture pid");
-        assert!(producer.stage_relationship_signal(Signal::Link { from: from.clone() }));
-        let (ack, mut wait) = dreamvm_resources::ProcessLivenessAck::channel();
-        assert!(
-            producer.stage_detached_signal(StagedSignal::from_identity_signal(
-                Signal::ProcessLivenessReply {
-                    fence: ack.into_reply_fence(),
-                },
-            ))
-        );
-
-        let mut staged = inbox.take_staged().into_iter();
-        let Some(StagedEntry::Signal(link)) = staged.next() else {
-            panic!("the relationship keeps the first producer position")
-        };
-        assert!(matches!(
-            link.into_resident_signal(),
-            ResidentStagedSignal::Identity(Signal::Link { from: actual }) if actual == from
-        ));
-        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Pending);
-
-        let Some(StagedEntry::Signal(barrier)) = staged.next() else {
-            panic!("the liveness reply keeps the second producer position")
-        };
-        let ResidentStagedSignal::Identity(Signal::ProcessLivenessReply { mut fence }) =
-            barrier.into_resident_signal()
-        else {
-            panic!("the second producer entry is the rootless reply")
-        };
-        fence.mark_alive();
-        fence.complete();
-        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(true));
-        assert!(staged.next().is_none());
-    }
-
-    #[test]
-    fn resident_message_is_visible_before_a_later_liveness_reply() {
-        let mut inbox = Inbox::new();
-        let message = message_postcommit(&mut inbox, 7, false);
-        assert!(
-            !inbox
-                .prepare_scheduler_resident_inbox_postcommit(message)
-                .publish()
-        );
-
-        let producer = inbox.producer();
-        let (ack, mut wait) = dreamvm_resources::ProcessLivenessAck::channel();
-        assert!(
-            producer.stage_detached_signal(StagedSignal::from_identity_signal(
-                Signal::ProcessLivenessReply {
-                    fence: ack.into_reply_fence(),
-                },
-            ))
-        );
-        let [entry] = inbox
-            .take_staged()
-            .try_into()
-            .unwrap_or_else(|_: Vec<StagedEntry>| panic!("one liveness barrier is staged"));
-        let StagedEntry::Signal(barrier) = entry else {
-            panic!("the sole staged entry is a signal")
-        };
-        let ResidentStagedSignal::Identity(Signal::ProcessLivenessReply { fence }) =
-            barrier.into_resident_signal()
-        else {
-            panic!("the staged entry is the rootless barrier")
-        };
-        inbox.push_signal(Signal::ProcessLivenessReply { fence });
-
-        assert_eq!(inbox.entry_kinds(), vec!['m', 's']);
-        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Pending);
-        let Some(Signal::ProcessLivenessReply { mut fence }) = inbox.next_signal() else {
-            panic!("the signal drain reaches the reply after message visibility")
-        };
-        fence.mark_alive();
-        fence.complete();
-        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(true));
-    }
-
-    #[test]
-    fn closed_producer_rejects_liveness_reply_without_stranding_waiter() {
-        let inbox = Inbox::new();
-        let producer = inbox.producer();
-        drop(inbox.close_and_take_staged());
-        let (ack, mut wait) = dreamvm_resources::ProcessLivenessAck::channel();
-        assert!(
-            !producer.stage_detached_signal(StagedSignal::from_identity_signal(
-                Signal::ProcessLivenessReply {
-                    fence: ack.into_reply_fence(),
-                },
-            ))
-        );
-        assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(false));
     }
 
     #[test]

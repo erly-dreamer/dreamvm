@@ -90,18 +90,28 @@ fn action_lifecycle_is_exact_and_blocks_false_quiescence() {
 
     let kernel = source("crates/dreamvm-sched/src/process_kernel.rs");
     let current = body(&kernel, "fn drain_current_selected_staging(");
-    assert_eq!(
-        current.matches("complete_current_pending_action()").count(),
-        3
-    );
-    assert_eq!(current.matches("has_current_pending_action()").count(), 3);
-    for (prefix, _) in current.match_indices("complete_current_pending_action()") {
-        let guard = &current[prefix.saturating_sub(96)..prefix];
-        assert!(
-            guard.contains("has_current_pending_action()"),
-            "normal exit and fatal containment complete Action only when owned"
-        );
+    for terminal in [
+        "return ActiveSelectedStagingDrain::Drained {\n                preclose_panic: None,",
+        "return ActiveSelectedStagingDrain::Drained { preclose_panic };",
+        "return ActiveSelectedStagingDrain::Fatal(containment);",
+    ] {
+        let terminal = current.find(terminal).expect("selected drain terminal");
+        let prefix = &current[..terminal];
+        let action = prefix
+            .rfind("complete_current_pending_action()")
+            .expect("the selected terminal completes its Action");
+        let guard = prefix[..action]
+            .rfind("has_current_pending_action()")
+            .expect("the selected terminal first checks Action ownership");
+        assert!(guard < action);
     }
+    assert!(
+        current
+            .matches("return ActiveSelectedStagingDrain::Fatal(containment);")
+            .count()
+            >= 2,
+        "preparation and post-build fatal terminals share the guarded Action close law"
+    );
 }
 
 #[test]
@@ -205,18 +215,28 @@ fn visible_send_tails_are_infallible_and_yield_when_ingress_is_retained() {
 #[test]
 fn routed_wake_callback_panics_are_postcommit_incidents_not_refusals() {
     let table = source("crates/dreamvm-process/src/table.rs");
-    let finish = body(&table, "fn finish_prepared_routed_wake(");
+    let finish = body(&table, "fn finish_prepared_arrival_notice(");
     assert!(finish.contains("catch_unwind"));
     assert!(finish.contains(".err()"));
-    let publish = body(&table, "fn commit_selected_resident_message(");
+    let publish = body(&table, "fn commit_selected_routed_publication<");
     let payload = publish
-        .find("message_commit.commit()")
+        .find("let claim = publish(commit)")
         .expect("payload commit");
-    let wake = publish.find("wake_commit.commit()").expect("wake commit");
+    let notice = publish
+        .find("notice_commit.commit()")
+        .expect("arrival notice commit");
+    let activity = notice
+        + publish[notice..]
+            .find("outbox.record_activity()")
+            .expect("source activity commit");
+    let wake = activity
+        + publish[activity..]
+            .find("finish_prepared_arrival_notice(home)")
+            .expect("wake callback");
     let incident = publish
         .find("contain_selected_routed_wake_incident")
         .expect("incident observation");
-    assert!(payload < wake && wake < incident);
+    assert!(payload < notice && notice < activity && activity < wake && wake < incident);
     assert!(!publish[incident..].contains('?'));
 }
 

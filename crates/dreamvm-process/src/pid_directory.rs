@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use dreamvm_term::{Pid, VmIdentityDomain};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::inbox::InboxProducer;
 use crate::inbox_directory::InboxDirectory;
 #[cfg(feature = "test-observability")]
@@ -201,6 +202,7 @@ impl PidDirectory {
 
     /// Prevalidate one exact already-live row for joined scheduler adoption.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn prepare_initial_route(
         &self,
         pid: &Pid,
@@ -210,6 +212,20 @@ impl PidDirectory {
     ) -> Result<PreparedRuntimeInitialRoute<'_>, PidRouteUpdateError> {
         self.live_set
             .prepare_initial_route(pid, generation, home, producer)
+            .map(|prepared| PreparedRuntimeInitialRoute { prepared })
+            .map_err(Into::into)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_initial_route(
+        &self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        home: usize,
+    ) -> Result<PreparedRuntimeInitialRoute<'_>, PidRouteUpdateError> {
+        self.live_set
+            .prepare_initial_route(pid, generation, home)
             .map(|prepared| PreparedRuntimeInitialRoute { prepared })
             .map_err(Into::into)
     }
@@ -228,6 +244,7 @@ impl PidDirectory {
     /// generation, lifecycle phase, producer, or empty-route precondition does
     /// not match.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn seed_initial_route(
         &self,
         pid: &Pid,
@@ -236,6 +253,18 @@ impl PidDirectory {
         producer: Arc<InboxProducer>,
     ) -> Result<(), PidRouteUpdateError> {
         self.prepare_initial_route(pid, generation, home, producer)
+            .map(PreparedRuntimeInitialRoute::publish)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn seed_initial_route(
+        &self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        home: usize,
+    ) -> Result<(), PidRouteUpdateError> {
+        self.prepare_initial_route(pid, generation, home)
             .map(PreparedRuntimeInitialRoute::publish)
     }
 
@@ -689,19 +718,31 @@ impl ResolvedPidRoute {
     }
 
     /// Stable producer selected by the same coherent arrival-cell read.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[must_use]
     pub fn producer(&self) -> &Arc<InboxProducer> {
         self.route.producer()
+    }
+
+    /// Lazily install or retrieve the selected ingress for this still-current route.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn open_arrival_ingress(&self) -> Result<Arc<crate::ArrivalIngress>, PidMigrationError> {
+        self.route.open_arrival_ingress().map_err(Into::into)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn same_arrival_ingress(&self, ingress: &Arc<crate::ArrivalIngress>) -> bool {
+        self.route.same_arrival_ingress(ingress)
     }
 }
 
 impl std::fmt::Debug for ResolvedPidRoute {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ResolvedPidRoute")
-            .field("key", &self.key)
-            .field("state", &self.state)
-            .field("producer", &Arc::as_ptr(self.route.producer()))
-            .finish()
+        let mut debug = f.debug_struct("ResolvedPidRoute");
+        debug.field("key", &self.key).field("state", &self.state);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        debug.field("producer", &Arc::as_ptr(self.route.producer()));
+        debug.finish()
     }
 }
 
@@ -741,6 +782,9 @@ pub enum PidMigrationError {
     HomeOutOfRange,
     /// The route epoch reached its terminal value and cannot advance.
     RouteEpochExhausted,
+    /// Selected movement is excluded once a cross-owner ingress exists.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ArrivalIngressInstalled,
     /// The packed route state failed total validation.
     CorruptState,
 }
@@ -760,6 +804,8 @@ impl From<RouteMigrationError> for PidMigrationError {
             RouteMigrationError::SameDestination => Self::SameDestination,
             RouteMigrationError::HomeOutOfRange => Self::HomeOutOfRange,
             RouteMigrationError::RouteEpochExhausted => Self::RouteEpochExhausted,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            RouteMigrationError::ArrivalIngressInstalled => Self::ArrivalIngressInstalled,
             RouteMigrationError::CorruptState => Self::CorruptState,
         }
     }
@@ -780,6 +826,8 @@ impl std::fmt::Display for PidMigrationError {
             Self::SameDestination => "source and destination homes are identical",
             Self::HomeOutOfRange => "the scheduler home exceeds the u16 route topology",
             Self::RouteEpochExhausted => "the route epoch is exhausted",
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ArrivalIngressInstalled => "selected arrival ingress prevents route movement",
             Self::CorruptState => "the packed route state is invalid",
         };
         f.write_str(message)
@@ -1491,7 +1539,7 @@ impl FreshPidReservation {
 
     pub(crate) fn prepare_publication(
         &mut self,
-        route: Option<(usize, Arc<InboxProducer>)>,
+        route: Option<crate::live_set::DirectoryEntry>,
         phase: PublicationPhase,
     ) -> Result<DirectoryGeneration, PidReserveError> {
         assert!(
@@ -1565,6 +1613,7 @@ mod tests {
         PidDirectory::new(domain, Arc::new(PidGenerator::new()), limit)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn publish_routed(
         directory: &Arc<PidDirectory>,
         home: usize,
@@ -1579,6 +1628,22 @@ mod tests {
             .expect("routed publication");
         reservation.publish();
         (pid, generation, producer)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn publish_routed(
+        directory: &Arc<PidDirectory>,
+        home: usize,
+        phase: PublicationPhase,
+    ) -> (Pid, DirectoryGeneration, ()) {
+        directory.enable_inbox_routes();
+        let mut reservation = directory.reserve_fresh().expect("fresh reservation");
+        let pid = reservation.pid().clone();
+        let generation = reservation
+            .prepare_publication(Some(home), phase)
+            .expect("routed publication");
+        reservation.publish();
+        (pid, generation, ())
     }
 
     #[test]
@@ -1620,6 +1685,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn route_re_resolution_rejects_replacement_generation_and_moving() {
         let replacement = directory(1);
@@ -1717,6 +1783,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn route_re_resolution_rejects_beam_equal_nonlocal_pid_provenance() {
         let directory = directory(1);
@@ -1827,6 +1894,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn exact_movement_advances_epoch_and_preserves_cell_route_and_admission() {
         let directory = directory(1);
@@ -1891,6 +1959,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn exact_source_restoration_retains_incremented_epoch_and_admission() {
         let directory = directory(1);
@@ -1918,6 +1987,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn pending_spawn_movement_preserves_phase_at_destination() {
         let directory = directory(1);
@@ -2092,6 +2162,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn checked_topology_accepts_every_u16_home() {
         let directory = directory(1);
@@ -2113,6 +2184,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config::with_cases(64))]
 
@@ -2238,6 +2310,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn pid_directory_surfaces_corrupt_route_state_as_typed_declines() {
         let directory = directory(1);
@@ -2357,6 +2430,7 @@ mod tests {
         drop(terminal);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn dead_lookup_pin_blocks_key_reuse_without_holding_process_admission() {
         let directory = directory(2);
@@ -2518,7 +2592,10 @@ mod tests {
         assert_eq!(counters.conservation_holds(), Some(true));
     }
 
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(
+        feature = "test-observability",
+        not(feature = "term-heap-kernel-migration")
+    ))]
     #[test]
     fn retained_transfer_reservation_blocks_reuse_and_cannot_release_the_later_generation() {
         let directory = directory(1);
@@ -2694,6 +2771,7 @@ mod tests {
         assert!(directory.remove(&other_pid));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn initial_route_seed_is_generation_bound_and_one_shot() {
         let directory = directory(2);
@@ -2749,6 +2827,7 @@ mod tests {
         assert!(Arc::ptr_eq(&found, &producer));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn initial_route_seed_cannot_create_liveness_or_cross_vm_authority() {
         let directory = directory(1);

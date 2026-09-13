@@ -304,7 +304,7 @@ fn selected_service_retry_is_preallocated_exact_and_post_ingress() {
         .expect("an existing Service claim blocks ordinary action work");
     let consume = local
         .find("drain_selected_resident_staging(&pid)")
-        .expect("the unblocked exact action reaches stable ingress");
+        .expect("the unblocked exact action reaches the arrival-owner drain");
     assert!(owner_exit < service && service < consume);
     let driver = declaration_body(&drain, "pub(super) fn drain_pending_resident_services(");
     assert!(driver.contains("pending_resident_service_due(now)"));
@@ -349,7 +349,7 @@ fn selected_service_retry_is_preallocated_exact_and_post_ingress() {
     let service_at = slot[wake_at..]
         .find("self.drain_pending_resident_services();")
         .map(|offset| wake_at + offset)
-        .expect("due Service drain follows stable ingress");
+        .expect("due Service drain follows arrival Action settlement");
     let dequeue_at = slot[service_at..]
         .find("kernel.drive_next_beam")
         .map(|offset| service_at + offset)
@@ -379,7 +379,7 @@ fn selected_service_invariant_diagnostics_preserve_exact_error_variants() {
 }
 
 #[test]
-fn selected_process_liveness_uses_two_way_stable_ingress() {
+fn selected_process_liveness_uses_transferable_arrival_replies() {
     let bif = source("crates/dreamvm-bif-erlang/src/process.rs");
     let body = declaration_body(&bif, "fn bif_is_process_alive_selected");
     assert!(body.contains("ProcessBifLiveness::Await(wait)"));

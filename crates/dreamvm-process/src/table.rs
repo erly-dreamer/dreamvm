@@ -76,6 +76,8 @@ type CrossSchedSender = CrossSchedSenderT<CrossSchedSignal>;
 
 /// A delivery-wake sender carrying one exact route observation.
 type RoutedCrossSchedSender = CrossSchedSenderT<crate::RoutedPidSignal>;
+#[cfg(feature = "term-heap-kernel-migration")]
+type ArrivalCrossSchedSender = CrossSchedSenderT<crate::ArrivalWakeNotice>;
 
 /// Exact process-alias destination admitted for one selected inbound exit.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3501,14 +3503,22 @@ enum SelectedOwnerExitPublication {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedOwnerExitPublicationRoute {
-    producer: Arc<crate::InboxProducer>,
+    producer: Arc<crate::ArrivalIngress>,
     wake: SelectedOwnerExitWake,
 }
 
 /// Allocation-complete stable destination and wake for one selected delivery.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub struct PreparedResidentDeliveryRoute(SelectedOwnerExitPublicationRoute);
+enum PreparedResidentDeliveryTarget {
+    Routed(SelectedOwnerExitPublicationRoute),
+    OwnerLocal(Pid),
+}
+
+/// Allocation-complete stable destination for one selected delivery.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget);
 
 /// Exact off-VM channel completion reserved for one selected monitor exit.
 ///
@@ -3652,12 +3662,103 @@ enum PreparedResidentDeliveryBatch {
     SeqTraceReceive(crate::inbox::PreparedResidentSeqTraceReceiveBatch),
 }
 
-/// One stable-producer publication paired with its allocation-complete wake.
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentDeliveryBatch {
+    fn into_owner_local(self) -> crate::PreparedOwnerLocalArrivalBatch {
+        let (batch, messages, signals, high_priority_signals, system_task_requests) = match self {
+            Self::Message(prepared) => (
+                prepared
+                    .try_into_batch()
+                    .unwrap_or_else(|_| panic!("one prepared message retains its exact slot")),
+                1,
+                0,
+                0,
+                0,
+            ),
+            Self::Signal(prepared) => {
+                let high_priority = usize::from(prepared.is_high_priority());
+                let system_task = usize::from(prepared.is_system_task_request());
+                (
+                    prepared
+                        .try_into_batch()
+                        .unwrap_or_else(|_| panic!("one prepared signal retains its exact slot")),
+                    0,
+                    1,
+                    high_priority,
+                    system_task,
+                )
+            }
+            Self::SystemTaskReply(prepared) => (
+                prepared.try_into_batch().unwrap_or_else(|_| {
+                    panic!("one prepared system-task reply retains its exact slot")
+                }),
+                1,
+                0,
+                0,
+                0,
+            ),
+            Self::CallTrace(prepared) => (
+                prepared
+                    .try_into_batch()
+                    .unwrap_or_else(|_| panic!("one prepared call trace retains its exact slot")),
+                1,
+                0,
+                0,
+                0,
+            ),
+            Self::SendTrace(prepared) => (
+                prepared
+                    .try_into_batch()
+                    .unwrap_or_else(|_| panic!("one prepared send trace retains its exact slot")),
+                1,
+                0,
+                0,
+                0,
+            ),
+            Self::SeqTraceSend(prepared) => (
+                prepared.try_into_batch().unwrap_or_else(|_| {
+                    panic!("one prepared sequential send retains its exact slot")
+                }),
+                1,
+                0,
+                0,
+                0,
+            ),
+            Self::ExitTrace(prepared) => (
+                prepared
+                    .try_into_batch()
+                    .unwrap_or_else(|_| panic!("one prepared exit trace retains its exact slot")),
+                1,
+                0,
+                0,
+                0,
+            ),
+            Self::SeqTraceReceive(prepared) => (
+                prepared.try_into_batch().unwrap_or_else(|_| {
+                    panic!("one prepared sequential receive retains its exact slot")
+                }),
+                1,
+                0,
+                0,
+                0,
+            ),
+        };
+        crate::PreparedOwnerLocalArrivalBatch::from_batch(
+            batch,
+            messages,
+            signals,
+            high_priority_signals,
+            system_task_requests,
+        )
+    }
+}
+
+/// One selected arrival publication with its allocation-complete destination.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "a prepared resident delivery must commit or retire"]
 pub struct PreparedResidentSignalDelivery {
-    route: SelectedOwnerExitPublicationRoute,
+    route: PreparedResidentDeliveryTarget,
     batch: PreparedResidentDeliveryBatch,
 }
 
@@ -4297,15 +4398,20 @@ enum SelectedOwnerExitRoutePrepareError {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedOwnerExitWake {
-    Local(PreparedResidentPostleaseReconcile),
+    Local {
+        route: ResolvedPidRoute,
+        action: crate::PreparedArrivalOwnerAction,
+    },
     Routed {
         home: usize,
-        batch: PreparedOwnedBatch<crate::RoutedPidSignal>,
+        route: ResolvedPidRoute,
+        action: crate::PreparedArrivalOwnerAction,
+        batch: PreparedOwnedBatch<crate::ArrivalWakeNotice>,
     },
 }
 
 /// Allocation-complete exact-route request for one scheduler-owned resident
-/// reconciliation after a stable publication or lifecycle mutation.
+/// reconciliation after a durable publication or lifecycle mutation.
 ///
 /// The route observation retains the destination's directory generation,
 /// route epoch, and stable ingress cell. The receiving scheduler must
@@ -4324,9 +4430,6 @@ pub struct PreparedResidentPostleaseReconcile {
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub enum ResidentPostleaseReconcileCause {
-    /// Stable ingress became visible and must be folded before membership is
-    /// selected.
-    StableIngress,
     /// Remove one exact exiting resident's suspend hold.
     ReleaseSuspend { suspender: Pid },
     /// Remove one exact distribution-port busy hold.
@@ -4337,13 +4440,6 @@ pub enum ResidentPostleaseReconcileCause {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedResidentPostleaseReconcile {
-    pub fn stable_ingress(route: ResolvedPidRoute) -> Self {
-        Self {
-            route,
-            cause: ResidentPostleaseReconcileCause::StableIngress,
-        }
-    }
-
     pub fn release_suspend(route: ResolvedPidRoute, suspender: Pid) -> Self {
         Self {
             route,
@@ -5292,7 +5388,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
         publication_routes.push(
             owner
                 .state()
-                .prepare_selected_owner_exit_publication_route(target)
+                .prepare_selected_owner_exit_publication_route(target, false)
                 .map_err(|_| SelectedOwnerExitPrepareError::Storage)?,
         );
     }
@@ -5305,9 +5401,11 @@ pub fn prepare_selected_owner_exit<DetachError>(
         system_task_routes.push(
             owner
                 .state()
-                .prepare_selected_owner_exit_publication_route(&task.requester)
+                .prepare_selected_owner_exit_publication_route(&task.requester, false)
                 .map_err(|_| SelectedOwnerExitPrepareError::Storage)?
-                .map(PreparedResidentDeliveryRoute),
+                .map(|route| {
+                    PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::Routed(route))
+                }),
         );
     }
     let mut system_task_routes = system_task_routes.into_iter();
@@ -5316,9 +5414,16 @@ pub fn prepare_selected_owner_exit<DetachError>(
             let (tracer, timestamp) = request.snapshot_parts();
             owner
                 .state()
-                .prepare_selected_owner_exit_publication_route(&tracer)
+                .prepare_selected_owner_exit_publication_route(&tracer, false)
                 .map_err(|_| SelectedOwnerExitPrepareError::Storage)?
-                .map(|route| (PreparedResidentDeliveryRoute(route), timestamp))
+                .map(|route| {
+                    (
+                        PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::Routed(
+                            route,
+                        )),
+                        timestamp,
+                    )
+                })
         }
         None => None,
     };
@@ -6229,7 +6334,7 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
 /// Scheduler-owned ports, sockets, ETS, and resource hooks run first while
 /// borrowing [`PreparedSelectedOwnerExit::external_reason`]. This terminal
 /// then retires process-owned relationship halves, stages every destination
-/// recipe on its stable producer, and consumes the exact close authority.
+/// recipe through its exact arrival route, and consumes the close authority.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 fn retire_caught_incident_contained(payload: Box<dyn std::any::Any + Send>) {
@@ -6569,9 +6674,67 @@ impl ProcessState {
         &self,
         target: &Pid,
     ) -> Result<Option<PreparedResidentDeliveryRoute>, ()> {
-        self.prepare_selected_owner_exit_publication_route(target)
-            .map(|route| route.map(PreparedResidentDeliveryRoute))
-            .map_err(|_| ())
+        match self.pid_directory.resolve_route(target) {
+            Err(crate::PidMigrationError::RoutesDisabled) => {
+                Ok(self.pid_directory.live_set().contains(target).then(|| {
+                    PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::OwnerLocal(
+                        target.clone(),
+                    ))
+                }))
+            }
+            Ok(_) => self
+                .prepare_selected_owner_exit_publication_route(target, false)
+                .map(|route| {
+                    route.map(|route| {
+                        PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::Routed(route))
+                    })
+                })
+                .map_err(|_| ()),
+            Err(
+                crate::PidMigrationError::ForeignPid
+                | crate::PidMigrationError::NotLive
+                | crate::PidMigrationError::StaleGeneration,
+            ) => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+
+    /// Prepare a response which may be committed by another resident owner.
+    ///
+    /// Shared-route runtimes always reserve a typed notice to the destination
+    /// home, including when that home is local to the preparation site. The
+    /// response can therefore cross inside its request without retaining the
+    /// preparation owner's local-commit assumption. A routes-disabled
+    /// single-owner runtime keeps the direct owner-local holder.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_transferable_resident_delivery_route(
+        &self,
+        target: &Pid,
+    ) -> Result<Option<PreparedResidentDeliveryRoute>, ()> {
+        match self.pid_directory.resolve_route(target) {
+            Err(crate::PidMigrationError::RoutesDisabled) => {
+                Ok(self.pid_directory.live_set().contains(target).then(|| {
+                    PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::OwnerLocal(
+                        target.clone(),
+                    ))
+                }))
+            }
+            Ok(_) => self
+                .prepare_selected_owner_exit_publication_route(target, true)
+                .map(|route| {
+                    route.map(|route| {
+                        PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::Routed(route))
+                    })
+                })
+                .map_err(|_| ()),
+            Err(
+                crate::PidMigrationError::ForeignPid
+                | crate::PidMigrationError::NotLive
+                | crate::PidMigrationError::StaleGeneration,
+            ) => Ok(None),
+            Err(_) => Err(()),
+        }
     }
 
     /// Reserve one exact relationship-noproc publication before signal work.
@@ -6750,7 +6913,7 @@ impl ProcessState {
         true
     }
 
-    /// Prepare one selected port exit against the target's stable producer.
+    /// Prepare one selected port exit against the target's arrival authority.
     ///
     /// Route, wake, queue, and owned-reason cohort reservations all precede
     /// the destructive port close. A dead or retrying target leaves the exact
@@ -6787,6 +6950,7 @@ impl ProcessState {
     fn prepare_selected_owner_exit_publication_route(
         &self,
         target: &Pid,
+        transferable: bool,
     ) -> Result<Option<SelectedOwnerExitPublicationRoute>, SelectedOwnerExitRoutePrepareError> {
         let route = match self.pid_directory.resolve_route(target) {
             Ok(route) => route,
@@ -6799,37 +6963,41 @@ impl ProcessState {
             }
             Err(_) => return Err(SelectedOwnerExitRoutePrepareError::Unavailable),
         };
-        let producer = Arc::clone(route.producer());
+        let action = crate::PreparedArrivalOwnerAction::new(route.clone());
         let wake = if let Some(outbox) = self.cross_sched.as_ref() {
             let Some(home) = outbox.prepared_signal_home(&route) else {
                 return Err(SelectedOwnerExitRoutePrepareError::Unavailable);
             };
-            if home == outbox.home {
-                return Ok(Some(SelectedOwnerExitPublicationRoute {
-                    producer,
-                    wake: SelectedOwnerExitWake::Local(
-                        PreparedResidentPostleaseReconcile::stable_ingress(route),
-                    ),
-                }));
+            if home == outbox.home && !transferable {
+                SelectedOwnerExitWake::Local { route, action }
+            } else {
+                if outbox
+                    .arrival_senders
+                    .as_ref()
+                    .and_then(|senders| senders.get(home))
+                    .is_none()
+                {
+                    return Err(SelectedOwnerExitRoutePrepareError::Unavailable);
+                }
+                let batch = PreparedOwnedBatch::try_with_capacity(1)
+                    .map_err(|_| SelectedOwnerExitRoutePrepareError::Storage)?;
+                SelectedOwnerExitWake::Routed {
+                    home,
+                    route,
+                    action,
+                    batch,
+                }
             }
-            if outbox
-                .routed_senders
-                .as_ref()
-                .and_then(|senders| senders.get(home))
-                .is_none()
-            {
-                return Err(SelectedOwnerExitRoutePrepareError::Unavailable);
-            }
-            let target = route.key().pid().clone();
-            let routed = crate::RoutedPidSignal::new(route, CrossSchedSignal::Wake { target })
-                .map_err(|_| SelectedOwnerExitRoutePrepareError::Unavailable)?;
-            let mut batch = PreparedOwnedBatch::try_with_capacity(1)
-                .map_err(|_| SelectedOwnerExitRoutePrepareError::Storage)?;
-            batch.push_prepared(routed);
-            SelectedOwnerExitWake::Routed { home, batch }
         } else {
-            SelectedOwnerExitWake::Local(PreparedResidentPostleaseReconcile::stable_ingress(route))
+            SelectedOwnerExitWake::Local { route, action }
         };
+        let ingress_route = match &wake {
+            SelectedOwnerExitWake::Local { route, .. }
+            | SelectedOwnerExitWake::Routed { route, .. } => route,
+        };
+        let producer = ingress_route
+            .open_arrival_ingress()
+            .map_err(|_| SelectedOwnerExitRoutePrepareError::Unavailable)?;
         Ok(Some(SelectedOwnerExitPublicationRoute { producer, wake }))
     }
 
@@ -6894,6 +7062,22 @@ pub fn commit_prepared_resident_signal_delivery(
     delivery: PreparedResidentSignalDelivery,
 ) -> std::thread::Result<bool> {
     let PreparedResidentSignalDelivery { route, batch } = delivery;
+    let route = match route {
+        PreparedResidentDeliveryTarget::Routed(route) => route,
+        PreparedResidentDeliveryTarget::OwnerLocal(target) => {
+            return match owner.commit_owner_local_arrival(&target, batch.into_owner_local()) {
+                Ok(crate::OwnerLocalArrivalCommit::Accepted) => Ok(true),
+                Ok(crate::OwnerLocalArrivalCommit::Rejected(batch)) => {
+                    let mut first = None;
+                    for entry in batch.into_entries() {
+                        retire_unpublished_selected_signal_entry(owner, entry, &mut first);
+                    }
+                    first.map_or(Ok(false), Err)
+                }
+                Err(incident) => Err(incident),
+            };
+        }
+    };
     match batch {
         PreparedResidentDeliveryBatch::Message(message) => {
             commit_selected_resident_message(owner, route, message)
@@ -6940,65 +7124,118 @@ fn commit_selected_resident_message(
 ) -> std::thread::Result<bool> {
     let SelectedOwnerExitPublicationRoute { producer, wake } = route;
     match wake {
-        SelectedOwnerExitWake::Local(request) => {
-            let Ok(prepared) = owner.prepare_postlease_reconcile(request) else {
-                return Ok(false);
-            };
+        SelectedOwnerExitWake::Local { route, action } => {
             let Some(message_commit) = producer.begin_prepared_resident_message_commit(message)
             else {
-                drop(prepared);
                 return Ok(false);
             };
-            message_commit.commit();
-            owner.commit_postlease_reconcile(prepared);
+            if let Some(claim) = message_commit
+                .commit()
+                .and_then(|claim| claim.claim_local(route, action))
+            {
+                owner.commit_arrival_owner_claim(claim);
+            }
             Ok(true)
         }
-        SelectedOwnerExitWake::Routed { home, batch } => {
-            let Some(message_commit) = producer.begin_prepared_resident_message_commit(message)
-            else {
-                drop(batch);
-                return Ok(false);
-            };
-            let Some(outbox) = owner.state().cross_sched.as_ref() else {
-                drop(message_commit);
-                drop(batch);
-                return Ok(false);
-            };
-            let wake_commit = match outbox.begin_prepared_routed_wake_commit(home, batch) {
-                Ok(wake_commit) => wake_commit,
-                Err(batch) => {
-                    drop(message_commit);
-                    drop(batch);
-                    return Ok(false);
-                }
-            };
-            message_commit.commit();
-            wake_commit.commit();
-            contain_selected_routed_wake_incident(owner, outbox.finish_prepared_routed_wake(home));
-            Ok(true)
-        }
+        SelectedOwnerExitWake::Routed {
+            home,
+            route,
+            action,
+            batch,
+        } => commit_selected_routed_publication(
+            owner,
+            home,
+            route,
+            action,
+            batch,
+            || producer.begin_prepared_resident_message_commit(message),
+            |commit| commit.commit(),
+        ),
     }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 fn commit_selected_local_publication<O, C>(
     owner: &mut O,
-    request: PreparedResidentPostleaseReconcile,
+    route: ResolvedPidRoute,
+    action: crate::PreparedArrivalOwnerAction,
     begin: impl FnOnce() -> Option<C>,
-    publish: impl FnOnce(C),
+    publish: impl FnOnce(C) -> Option<crate::ArrivalWakeClaim>,
 ) -> std::thread::Result<bool>
 where
     O: ResidentOwner,
 {
-    let Ok(prepared) = owner.prepare_postlease_reconcile(request) else {
+    let Some(commit) = begin() else {
         return Ok(false);
+    };
+    let wake = publish(commit);
+    if let Some(claim) = wake.and_then(|claim| claim.claim_local(route, action)) {
+        owner.commit_arrival_owner_claim(claim);
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn commit_selected_routed_publication<O, C>(
+    owner: &mut O,
+    home: usize,
+    route: ResolvedPidRoute,
+    action: crate::PreparedArrivalOwnerAction,
+    batch: PreparedOwnedBatch<crate::ArrivalWakeNotice>,
+    begin: impl FnOnce() -> Option<C>,
+    publish: impl FnOnce(C) -> Option<crate::ArrivalWakeClaim>,
+) -> std::thread::Result<bool>
+where
+    O: ResidentOwner,
+{
+    let Some(sender) = owner
+        .state()
+        .cross_sched
+        .as_ref()
+        .and_then(|outbox| outbox.arrival_sender(home))
+    else {
+        drop(batch);
+        return Ok(false);
+    };
+    let mut notice_commit = match sender.begin_prepared_commit(batch) {
+        Ok(commit) => commit,
+        Err(batch) => {
+            drop(batch);
+            return Ok(false);
+        }
     };
     let Some(commit) = begin() else {
-        drop(prepared);
+        drop(notice_commit);
         return Ok(false);
     };
-    publish(commit);
-    owner.commit_postlease_reconcile(prepared);
+    let claim = publish(commit);
+    let Some(claim) = claim else {
+        drop(notice_commit);
+        if let Some(outbox) = owner.state().cross_sched.as_ref() {
+            outbox.record_activity();
+        }
+        return Ok(true);
+    };
+    let Some(notice) = claim.into_notice(route, action) else {
+        drop(notice_commit);
+        if let Some(outbox) = owner.state().cross_sched.as_ref() {
+            outbox.record_activity();
+        }
+        return Ok(true);
+    };
+    notice_commit
+        .try_push_prepared(notice)
+        .unwrap_or_else(|_| panic!("one prepared arrival notice retains one exact slot"));
+    notice_commit.commit();
+    if let Some(outbox) = owner.state().cross_sched.as_ref() {
+        outbox.record_activity();
+    }
+    let incident = owner
+        .state()
+        .cross_sched
+        .as_ref()
+        .and_then(|outbox| outbox.finish_prepared_arrival_notice(home));
+    contain_selected_routed_wake_incident(owner, incident);
     Ok(true)
 }
 
@@ -7039,18 +7276,10 @@ fn commit_selected_owner_exit_publication(
         return first.map_or(Ok(false), Err);
     };
     match wake {
-        SelectedOwnerExitWake::Local(request) => {
-            let Ok(prepared) = owner.prepare_postlease_reconcile(request) else {
-                let mut first = None;
-                if let Some(entry) = signal.into_uncommitted_entry() {
-                    retire_unpublished_selected_signal_entry(owner, entry, &mut first);
-                }
-                return first.map_or(Ok(false), Err);
-            };
+        SelectedOwnerExitWake::Local { route, action } => {
             let signal_commit = match producer.begin_prepared_resident_signal_commit(signal) {
                 Ok(commit) => commit,
                 Err(signal) => {
-                    drop(prepared);
                     let mut first = None;
                     if let Some(entry) = signal.into_uncommitted_entry() {
                         retire_unpublished_selected_signal_entry(owner, entry, &mut first);
@@ -7058,54 +7287,94 @@ fn commit_selected_owner_exit_publication(
                     return first.map_or(Ok(false), Err);
                 }
             };
-            signal_commit.commit();
-            owner.commit_postlease_reconcile(prepared);
+            if let Some(claim) = signal_commit
+                .commit()
+                .and_then(|claim| claim.claim_local(route, action))
+            {
+                owner.commit_arrival_owner_claim(claim);
+            }
             Ok(true)
         }
-        SelectedOwnerExitWake::Routed { home, batch } => {
-            let signal_commit = match producer.begin_prepared_resident_signal_commit(signal) {
-                Ok(commit) => commit,
-                Err(signal) => {
-                    drop(batch);
-                    let mut first = None;
-                    if let Some(entry) = signal.into_uncommitted_entry() {
-                        retire_unpublished_selected_signal_entry(owner, entry, &mut first);
-                    }
-                    return first.map_or(Ok(false), Err);
-                }
-            };
-            let routed = match owner.state().cross_sched.as_ref() {
-                Some(outbox) => match outbox.begin_prepared_routed_wake_commit(home, batch) {
-                    Ok(wake_commit) => {
-                        signal_commit.commit();
-                        wake_commit.commit();
-                        Ok(outbox.finish_prepared_routed_wake(home))
+        SelectedOwnerExitWake::Routed {
+            home,
+            route,
+            action,
+            batch,
+        } => {
+            let sender = owner
+                .state()
+                .cross_sched
+                .as_ref()
+                .and_then(|outbox| outbox.arrival_sender(home));
+            let incident = match sender {
+                Some(sender) => match sender.begin_prepared_commit(batch) {
+                    Ok(mut notice_commit) => {
+                        let signal_commit =
+                            match producer.begin_prepared_resident_signal_commit(signal) {
+                                Ok(commit) => commit,
+                                Err(signal) => {
+                                    drop(notice_commit);
+                                    let mut first = None;
+                                    if let Some(entry) = signal.into_uncommitted_entry() {
+                                        retire_unpublished_selected_signal_entry(
+                                            owner, entry, &mut first,
+                                        );
+                                    }
+                                    return first.map_or(Ok(false), Err);
+                                }
+                            };
+                        let claim = signal_commit.commit();
+                        match claim {
+                            None => {
+                                drop(notice_commit);
+                                if let Some(outbox) = owner.state().cross_sched.as_ref() {
+                                    outbox.record_activity();
+                                }
+                                None
+                            }
+                            Some(claim) => match claim.into_notice(route, action) {
+                                None => {
+                                    drop(notice_commit);
+                                    if let Some(outbox) = owner.state().cross_sched.as_ref() {
+                                        outbox.record_activity();
+                                    }
+                                    None
+                                }
+                                Some(notice) => {
+                                    notice_commit.try_push_prepared(notice).unwrap_or_else(|_| {
+                                        panic!("one prepared arrival notice retains one exact slot")
+                                    });
+                                    notice_commit.commit();
+                                    if let Some(outbox) = owner.state().cross_sched.as_ref() {
+                                        outbox.record_activity();
+                                    }
+                                    owner.state().cross_sched.as_ref().and_then(|outbox| {
+                                        outbox.finish_prepared_arrival_notice(home)
+                                    })
+                                }
+                            },
+                        }
                     }
                     Err(batch) => {
-                        let entries = signal_commit.abort();
                         drop(batch);
-                        Err(entries)
+                        let mut first = None;
+                        if let Some(entry) = signal.into_uncommitted_entry() {
+                            retire_unpublished_selected_signal_entry(owner, entry, &mut first);
+                        }
+                        return first.map_or(Ok(false), Err);
                     }
                 },
                 None => {
-                    let entries = signal_commit.abort();
                     drop(batch);
-                    Err(entries)
-                }
-            };
-            match routed {
-                Ok(incident) => {
-                    contain_selected_routed_wake_incident(owner, incident);
-                    Ok(true)
-                }
-                Err(entries) => {
                     let mut first = None;
-                    for entry in entries {
+                    if let Some(entry) = signal.into_uncommitted_entry() {
                         retire_unpublished_selected_signal_entry(owner, entry, &mut first);
                     }
-                    first.map_or(Ok(false), Err)
+                    return first.map_or(Ok(false), Err);
                 }
-            }
+            };
+            contain_selected_routed_wake_incident(owner, incident);
+            Ok(true)
         }
     }
 }
@@ -7161,35 +7430,30 @@ fn commit_selected_system_task_reply(
 ) -> std::thread::Result<bool> {
     let SelectedOwnerExitPublicationRoute { producer, wake } = route;
     match wake {
-        SelectedOwnerExitWake::Local(request) => commit_selected_local_publication(
+        SelectedOwnerExitWake::Local {
+            route: request,
+            action,
+        } => commit_selected_local_publication(
             owner,
             request,
+            action,
             || producer.begin_prepared_system_task_reply_commit(reply),
             |commit| commit.commit(),
         ),
-        SelectedOwnerExitWake::Routed { home, batch } => {
-            let Some(reply_commit) = producer.begin_prepared_system_task_reply_commit(reply) else {
-                drop(batch);
-                return Ok(false);
-            };
-            let Some(outbox) = owner.state().cross_sched.as_ref() else {
-                drop(reply_commit);
-                drop(batch);
-                return Ok(false);
-            };
-            let wake_commit = match outbox.begin_prepared_routed_wake_commit(home, batch) {
-                Ok(wake_commit) => wake_commit,
-                Err(batch) => {
-                    drop(reply_commit);
-                    drop(batch);
-                    return Ok(false);
-                }
-            };
-            reply_commit.commit();
-            wake_commit.commit();
-            contain_selected_routed_wake_incident(owner, outbox.finish_prepared_routed_wake(home));
-            Ok(true)
-        }
+        SelectedOwnerExitWake::Routed {
+            home,
+            route,
+            action,
+            batch,
+        } => commit_selected_routed_publication(
+            owner,
+            home,
+            route,
+            action,
+            batch,
+            || producer.begin_prepared_system_task_reply_commit(reply),
+            |commit| commit.commit(),
+        ),
     }
 }
 
@@ -7201,35 +7465,30 @@ fn commit_selected_exit_trace(
 ) -> std::thread::Result<bool> {
     let SelectedOwnerExitPublicationRoute { producer, wake } = route;
     match wake {
-        SelectedOwnerExitWake::Local(request) => commit_selected_local_publication(
+        SelectedOwnerExitWake::Local {
+            route: request,
+            action,
+        } => commit_selected_local_publication(
             owner,
             request,
+            action,
             || producer.begin_prepared_exit_trace_commit(trace),
             |commit| commit.commit(),
         ),
-        SelectedOwnerExitWake::Routed { home, batch } => {
-            let Some(trace_commit) = producer.begin_prepared_exit_trace_commit(trace) else {
-                drop(batch);
-                return Ok(false);
-            };
-            let Some(outbox) = owner.state().cross_sched.as_ref() else {
-                drop(trace_commit);
-                drop(batch);
-                return Ok(false);
-            };
-            let wake_commit = match outbox.begin_prepared_routed_wake_commit(home, batch) {
-                Ok(wake_commit) => wake_commit,
-                Err(batch) => {
-                    drop(trace_commit);
-                    drop(batch);
-                    return Ok(false);
-                }
-            };
-            trace_commit.commit();
-            wake_commit.commit();
-            contain_selected_routed_wake_incident(owner, outbox.finish_prepared_routed_wake(home));
-            Ok(true)
-        }
+        SelectedOwnerExitWake::Routed {
+            home,
+            route,
+            action,
+            batch,
+        } => commit_selected_routed_publication(
+            owner,
+            home,
+            route,
+            action,
+            batch,
+            || producer.begin_prepared_exit_trace_commit(trace),
+            |commit| commit.commit(),
+        ),
     }
 }
 
@@ -7241,35 +7500,30 @@ fn commit_selected_call_trace(
 ) -> std::thread::Result<bool> {
     let SelectedOwnerExitPublicationRoute { producer, wake } = route;
     match wake {
-        SelectedOwnerExitWake::Local(request) => commit_selected_local_publication(
+        SelectedOwnerExitWake::Local {
+            route: request,
+            action,
+        } => commit_selected_local_publication(
             owner,
             request,
+            action,
             || producer.begin_prepared_call_trace_commit(trace),
             |commit| commit.commit(),
         ),
-        SelectedOwnerExitWake::Routed { home, batch } => {
-            let Some(trace_commit) = producer.begin_prepared_call_trace_commit(trace) else {
-                drop(batch);
-                return Ok(false);
-            };
-            let Some(outbox) = owner.state().cross_sched.as_ref() else {
-                drop(trace_commit);
-                drop(batch);
-                return Ok(false);
-            };
-            let wake_commit = match outbox.begin_prepared_routed_wake_commit(home, batch) {
-                Ok(wake_commit) => wake_commit,
-                Err(batch) => {
-                    drop(trace_commit);
-                    drop(batch);
-                    return Ok(false);
-                }
-            };
-            trace_commit.commit();
-            wake_commit.commit();
-            contain_selected_routed_wake_incident(owner, outbox.finish_prepared_routed_wake(home));
-            Ok(true)
-        }
+        SelectedOwnerExitWake::Routed {
+            home,
+            route,
+            action,
+            batch,
+        } => commit_selected_routed_publication(
+            owner,
+            home,
+            route,
+            action,
+            batch,
+            || producer.begin_prepared_call_trace_commit(trace),
+            |commit| commit.commit(),
+        ),
     }
 }
 
@@ -7281,35 +7535,30 @@ fn commit_selected_send_trace(
 ) -> std::thread::Result<bool> {
     let SelectedOwnerExitPublicationRoute { producer, wake } = route;
     match wake {
-        SelectedOwnerExitWake::Local(request) => commit_selected_local_publication(
+        SelectedOwnerExitWake::Local {
+            route: request,
+            action,
+        } => commit_selected_local_publication(
             owner,
             request,
+            action,
             || producer.begin_prepared_send_trace_commit(trace),
             |commit| commit.commit(),
         ),
-        SelectedOwnerExitWake::Routed { home, batch } => {
-            let Some(trace_commit) = producer.begin_prepared_send_trace_commit(trace) else {
-                drop(batch);
-                return Ok(false);
-            };
-            let Some(outbox) = owner.state().cross_sched.as_ref() else {
-                drop(trace_commit);
-                drop(batch);
-                return Ok(false);
-            };
-            let wake_commit = match outbox.begin_prepared_routed_wake_commit(home, batch) {
-                Ok(wake_commit) => wake_commit,
-                Err(batch) => {
-                    drop(trace_commit);
-                    drop(batch);
-                    return Ok(false);
-                }
-            };
-            trace_commit.commit();
-            wake_commit.commit();
-            contain_selected_routed_wake_incident(owner, outbox.finish_prepared_routed_wake(home));
-            Ok(true)
-        }
+        SelectedOwnerExitWake::Routed {
+            home,
+            route,
+            action,
+            batch,
+        } => commit_selected_routed_publication(
+            owner,
+            home,
+            route,
+            action,
+            batch,
+            || producer.begin_prepared_send_trace_commit(trace),
+            |commit| commit.commit(),
+        ),
     }
 }
 
@@ -7321,35 +7570,30 @@ fn commit_selected_seq_trace_send(
 ) -> std::thread::Result<bool> {
     let SelectedOwnerExitPublicationRoute { producer, wake } = route;
     match wake {
-        SelectedOwnerExitWake::Local(request) => commit_selected_local_publication(
+        SelectedOwnerExitWake::Local {
+            route: request,
+            action,
+        } => commit_selected_local_publication(
             owner,
             request,
+            action,
             || producer.begin_prepared_seq_trace_send_commit(trace),
             |commit| commit.commit(),
         ),
-        SelectedOwnerExitWake::Routed { home, batch } => {
-            let Some(trace_commit) = producer.begin_prepared_seq_trace_send_commit(trace) else {
-                drop(batch);
-                return Ok(false);
-            };
-            let Some(outbox) = owner.state().cross_sched.as_ref() else {
-                drop(trace_commit);
-                drop(batch);
-                return Ok(false);
-            };
-            let wake_commit = match outbox.begin_prepared_routed_wake_commit(home, batch) {
-                Ok(wake_commit) => wake_commit,
-                Err(batch) => {
-                    drop(trace_commit);
-                    drop(batch);
-                    return Ok(false);
-                }
-            };
-            trace_commit.commit();
-            wake_commit.commit();
-            contain_selected_routed_wake_incident(owner, outbox.finish_prepared_routed_wake(home));
-            Ok(true)
-        }
+        SelectedOwnerExitWake::Routed {
+            home,
+            route,
+            action,
+            batch,
+        } => commit_selected_routed_publication(
+            owner,
+            home,
+            route,
+            action,
+            batch,
+            || producer.begin_prepared_seq_trace_send_commit(trace),
+            |commit| commit.commit(),
+        ),
     }
 }
 
@@ -7361,35 +7605,30 @@ fn commit_selected_seq_trace_receive(
 ) -> std::thread::Result<bool> {
     let SelectedOwnerExitPublicationRoute { producer, wake } = route;
     match wake {
-        SelectedOwnerExitWake::Local(request) => commit_selected_local_publication(
+        SelectedOwnerExitWake::Local {
+            route: request,
+            action,
+        } => commit_selected_local_publication(
             owner,
             request,
+            action,
             || producer.begin_prepared_seq_trace_receive_commit(trace),
             |commit| commit.commit(),
         ),
-        SelectedOwnerExitWake::Routed { home, batch } => {
-            let Some(trace_commit) = producer.begin_prepared_seq_trace_receive_commit(trace) else {
-                drop(batch);
-                return Ok(false);
-            };
-            let Some(outbox) = owner.state().cross_sched.as_ref() else {
-                drop(trace_commit);
-                drop(batch);
-                return Ok(false);
-            };
-            let wake_commit = match outbox.begin_prepared_routed_wake_commit(home, batch) {
-                Ok(wake_commit) => wake_commit,
-                Err(batch) => {
-                    drop(trace_commit);
-                    drop(batch);
-                    return Ok(false);
-                }
-            };
-            trace_commit.commit();
-            wake_commit.commit();
-            contain_selected_routed_wake_incident(owner, outbox.finish_prepared_routed_wake(home));
-            Ok(true)
-        }
+        SelectedOwnerExitWake::Routed {
+            home,
+            route,
+            action,
+            batch,
+        } => commit_selected_routed_publication(
+            owner,
+            home,
+            route,
+            action,
+            batch,
+            || producer.begin_prepared_seq_trace_receive_commit(trace),
+            |commit| commit.commit(),
+        ),
     }
 }
 
@@ -7907,12 +8146,13 @@ impl ProcessState {
         self.resident_home
     }
 
-    /// Install the shared cross-scheduler inbox directory (the decoupled-delivery
-    /// path). The `Environment` creates ONE `Arc<InboxDirectory>` and installs
-    /// a clone into every sibling state at N>1, so a sender on any scheduler can
-    /// resolve a receiver's `Arc<InboxProducer>` without `&mut` on the owning
-    /// state. Not installed at `+S 1` (the resident path is authoritative; no
-    /// population cost). The directory must use this state's exact live-set
+    /// Install the shared cross-scheduler inbox directory. The `Environment`
+    /// creates one `Arc<InboxDirectory>` and installs a clone into every sibling
+    /// state at N>1. A selected sender resolves the stable arrival cell and its
+    /// lazy ingress without borrowing the owner; the default profile resolves
+    /// its legacy producer. The directory is absent at N=1, where selected
+    /// delivery retains an owner-local claim and the default resident path is
+    /// authoritative. The directory must use this state's exact live-set
     /// backing. Must be called before spawning into this state; scheduler-set
     /// assembly explicitly seeds routes for any process created earlier.
     ///
@@ -8369,11 +8609,18 @@ impl ProcessState {
         {
             return Err(SpawnLimitError);
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let route = self
             .inbox_directory
             .as_ref()
             .map(|_| (resident_home, stored_process(&process).inbox.producer()));
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let route = self.inbox_directory.as_ref().map(|_| resident_home);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let routed_home = route.as_ref().map(|(home, _)| *home);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let routed_home = route;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let producer = route.as_ref().map(|(_, producer)| Arc::clone(producer));
         let route_epoch = route.as_ref().map(|_| RouteEpoch::INITIAL);
         let generation = reservation
@@ -8388,6 +8635,7 @@ impl ProcessState {
             resident_home,
             routed_home,
             route_epoch,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             producer,
             publication_phase: PublicationPhase::Active,
             table_seat_authority: None,
@@ -8428,11 +8676,18 @@ impl ProcessState {
         debug_assert_eq!(stored_process(&process).status, ProcessStatus::Created);
         debug_assert!(stored_process(&process).spawn_intent.is_none());
 
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let route = self
             .inbox_directory
             .as_ref()
             .map(|_| (resident_home, stored_process(&process).inbox.producer()));
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let route = self.inbox_directory.as_ref().map(|_| resident_home);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let routed_home = route.as_ref().map(|(home, _)| *home);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let routed_home = route;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let producer = route.as_ref().map(|(_, producer)| Arc::clone(producer));
         let route_epoch = route.as_ref().map(|_| RouteEpoch::INITIAL);
         let generation = reservation
@@ -8448,6 +8703,7 @@ impl ProcessState {
             resident_home,
             routed_home,
             route_epoch,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             producer,
             publication_phase,
             table_seat_authority: None,
@@ -10128,6 +10384,8 @@ impl ProcessState {
             home,
             senders,
             routed_senders: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            arrival_senders: None,
             placement_home: None,
             home_of,
             wake_home: None,
@@ -10144,11 +10402,13 @@ impl ProcessState {
         self.timers.set_arming_home(home);
     }
 
-    /// Install the exact-route transport used only by staged-delivery wakes.
+    /// Install the exact-route PID-control transport.
     ///
-    /// Scheduler coordination continues to use the raw cross-scheduler lane
-    /// until its later typed cutover. Delivery never falls back to that lane:
-    /// without this matching vector, a resident miss is not admitted.
+    /// Selected delivery uses the separately installed arrival-notice
+    /// transport; this route carries selected suspend-release and autoload-ready
+    /// controls. The default profile also uses it for payload-free delivery
+    /// wakes. Without a matching multi-scheduler vector, a routed operation is
+    /// not admitted.
     #[doc(hidden)]
     pub fn install_routed_cross_sched_outbox(
         &mut self,
@@ -10166,6 +10426,17 @@ impl ProcessState {
         );
         outbox.routed_senders = Some(senders);
         outbox.placement_home = Some(placement_home);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn install_arrival_cross_sched_outbox(&mut self, senders: Vec<ArrivalCrossSchedSender>) {
+        let outbox = self
+            .cross_sched
+            .as_mut()
+            .expect("the scheduler-control outbox must be installed first");
+        assert_eq!(senders.len(), outbox.senders.len());
+        outbox.arrival_senders = Some(senders);
     }
 
     /// Install the VM-wide cross-scheduler activity tracker.
@@ -11216,7 +11487,6 @@ impl crate::ResidentOwner for ProcessTable {
         let (route, cause) = prepared.into_parts();
         let target = route.key().pid().clone();
         match cause {
-            ResidentPostleaseReconcileCause::StableIngress => {}
             ResidentPostleaseReconcileCause::ReleaseSuspend { suspender } => {
                 let _ = release_suspend_of_without_wake(self, &suspender, &target);
             }
@@ -11242,6 +11512,40 @@ impl crate::ResidentOwner for ProcessTable {
                     process.status = ProcessStatus::Runnable;
                 }
             }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_arrival_owner_claim(&mut self, claim: crate::RoutedArrivalOwnerClaim) {
+        let target = claim.route().key().pid().clone();
+        assert_eq!(claim.action().route(), claim.route());
+        assert!(matches!(
+            self.re_resolve_pid_route(claim.route()),
+            crate::PidRouteRelation::Current
+        ));
+        let process = self
+            .get_mut(&target)
+            .expect("an arrival owner claim retains its exact resident");
+        assert!(process.install_arrival_owner_claim(claim));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_owner_local_arrival(
+        &mut self,
+        target: &Pid,
+        batch: crate::PreparedOwnerLocalArrivalBatch,
+    ) -> std::thread::Result<crate::OwnerLocalArrivalCommit> {
+        let Some(process) = self.get_mut(target) else {
+            return Ok(crate::OwnerLocalArrivalCommit::Rejected(batch));
+        };
+        match process.commit_owner_local_arrival(batch) {
+            Ok(_) => {
+                if process.wake_eligible() {
+                    process.status = ProcessStatus::Runnable;
+                }
+                Ok(crate::OwnerLocalArrivalCommit::Accepted)
+            }
+            Err(batch) => Ok(crate::OwnerLocalArrivalCommit::Rejected(batch)),
         }
     }
 
@@ -11518,6 +11822,7 @@ pub struct RuntimeResidentCandidate {
     resident_home: usize,
     routed_home: Option<usize>,
     route_epoch: Option<RouteEpoch>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     producer: Option<Arc<crate::inbox::InboxProducer>>,
 }
 
@@ -11674,11 +11979,13 @@ pub struct RuntimePidPublication {
     resident_home: usize,
     routed_home: Option<usize>,
     route_epoch: Option<RouteEpoch>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     producer: Option<Arc<crate::inbox::InboxProducer>>,
 }
 
 impl RuntimePidPublication {
     fn matches_candidate(&self, candidate: &RuntimeResidentCandidate) -> bool {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let process_producer_matches = match &candidate.producer {
             None => true,
             Some(producer) => Arc::ptr_eq(
@@ -11686,19 +11993,22 @@ impl RuntimePidPublication {
                 &stored_process(&candidate.process).inbox.producer(),
             ),
         };
-        Arc::ptr_eq(&self.directory, &candidate.directory)
+        let matches = Arc::ptr_eq(&self.directory, &candidate.directory)
             && self.pid == stored_process(&candidate.process).pid
             && self.generation == candidate.generation
             && self.phase == candidate.phase
             && self.resident_home == candidate.resident_home
             && self.routed_home == candidate.routed_home
-            && self.route_epoch == candidate.route_epoch
+            && self.route_epoch == candidate.route_epoch;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let matches = matches
             && match (&self.producer, &candidate.producer) {
                 (None, None) => true,
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
                 _ => false,
             }
-            && process_producer_matches
+            && process_producer_matches;
+        matches
     }
 
     #[doc(hidden)]
@@ -11708,10 +12018,17 @@ impl RuntimePidPublication {
         directory: &Arc<PidDirectory>,
         home: usize,
     ) -> bool {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let route_shape_matches = match (self.routed_home, self.route_epoch, self.producer.as_ref())
         {
             (None, None, None) => true,
             (Some(routed), Some(_), Some(_)) => routed == self.resident_home,
+            _ => false,
+        };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let route_shape_matches = match (self.routed_home, self.route_epoch) {
+            (None, None) => true,
+            (Some(routed), Some(_)) => routed == self.resident_home,
             _ => false,
         };
         self.matches_candidate(candidate)
@@ -11841,6 +12158,7 @@ pub struct ReservedProcess {
     resident_home: usize,
     routed_home: Option<usize>,
     route_epoch: Option<RouteEpoch>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     producer: Option<Arc<crate::inbox::InboxProducer>>,
     publication_phase: PublicationPhase,
     table_seat_authority: Option<Arc<ProcessTableSeatAuthority>>,
@@ -12048,6 +12366,7 @@ impl ReservedProcess {
             resident_home,
             routed_home,
             route_epoch,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             producer,
             publication_phase,
             table_seat_authority: _,
@@ -12062,6 +12381,7 @@ impl ReservedProcess {
             resident_home,
             routed_home,
             route_epoch,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             producer: producer.as_ref().map(Arc::clone),
         };
         let publication = RuntimePidPublication {
@@ -12073,6 +12393,7 @@ impl ReservedProcess {
             resident_home,
             routed_home,
             route_epoch,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             producer,
         };
         Ok((candidate, publication))
@@ -12117,7 +12438,8 @@ impl ReservedProcess {
             resident_home: _,
             routed_home: _,
             route_epoch: _,
-            producer: _,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+                producer: _,
             publication_phase,
             table_seat_authority: _,
         } = self;
@@ -12180,10 +12502,15 @@ pub struct CrossSchedOutbox {
     /// this scheduler's own inbox (never used by the routing fast path -- a
     /// self-owned target never enqueues).
     senders: Vec<CrossSchedSender>,
-    /// Exact-route lane for staged-delivery wakes. This is installed with the
-    /// shared PID route directory in production multi-scheduler sets. The raw
-    /// lane above remains temporarily for scheduler coordination only.
+    /// Exact-route PID-control lane, installed with the shared PID directory.
+    ///
+    /// Selected delivery uses `arrival_senders`; this lane retains typed
+    /// controls. The default profile also uses it for delivery wakes.
     routed_senders: Option<Vec<RoutedCrossSchedSender>>,
+    /// Selected delivery notices. Payload-bearing delivery never enters the
+    /// generic routed-signal lane.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    arrival_senders: Option<Vec<ArrivalCrossSchedSender>>,
     /// Static initial-placement override consulted after physical resident
     /// absence while the exact route directory remains authoritative.
     placement_home: Option<PlacementHomeResolver>,
@@ -12228,6 +12555,8 @@ impl CrossSchedOutbox {
             home,
             senders,
             routed_senders,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            arrival_senders,
             placement_home,
             home_of,
             wake_home,
@@ -12238,6 +12567,8 @@ impl CrossSchedOutbox {
         let _: &usize = home;
         let _: &Vec<CrossSchedSender> = senders;
         let _: &Option<Vec<RoutedCrossSchedSender>> = routed_senders;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<Vec<ArrivalCrossSchedSender>> = arrival_senders;
         let _: &Option<PlacementHomeResolver> = placement_home;
         let _: *const Box<dyn Fn(&Pid) -> usize + Send + Sync> = home_of;
         let _: &Option<Box<dyn Fn(usize) + Send + Sync>> = wake_home;
@@ -12254,6 +12585,14 @@ impl CrossSchedOutbox {
         }
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn arrival_sender(&self, home: usize) -> Option<ArrivalCrossSchedSender> {
+        self.arrival_senders
+            .as_ref()
+            .and_then(|senders| senders.get(home))
+            .cloned()
+    }
+
     #[inline]
     fn record_delivery_stage(&self) {
         #[cfg(feature = "test-observability")]
@@ -12261,6 +12600,7 @@ impl CrossSchedOutbox {
     }
 
     #[inline]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn post_routed_wake(&self, home: usize, route: ResolvedPidRoute) -> bool {
         let target = route.key().pid().clone();
         let routed = crate::RoutedPidSignal::new(route, CrossSchedSignal::Wake { target })
@@ -12313,6 +12653,33 @@ impl CrossSchedOutbox {
         self.record_delivery_stage();
         #[cfg(feature = "test-observability")]
         self.authority_observation.record_exact_wake_post();
+        if let Some(wake) = &self.wake_home {
+            return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake(home))).err();
+        }
+        None
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn begin_prepared_arrival_notice_commit(
+        &self,
+        home: usize,
+        batch: PreparedOwnedBatch<crate::ArrivalWakeNotice>,
+    ) -> Result<
+        dreamvm_resources::PreparedSendCommit<'_, crate::ArrivalWakeNotice>,
+        PreparedOwnedBatch<crate::ArrivalWakeNotice>,
+    > {
+        let Some(sender) = self
+            .arrival_senders
+            .as_ref()
+            .and_then(|senders| senders.get(home))
+        else {
+            return Err(batch);
+        };
+        sender.begin_prepared_commit(batch)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn finish_prepared_arrival_notice(&self, home: usize) -> Option<Box<dyn std::any::Any + Send>> {
         if let Some(wake) = &self.wake_home {
             return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake(home))).err();
         }
@@ -12469,6 +12836,8 @@ impl ProcessState {
                 | PidMigrationError::RouteEpochExhausted
                 | PidMigrationError::CorruptState,
             ) => None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Err(PidMigrationError::ArrivalIngressInstalled) => None,
         }
     }
 
@@ -12477,15 +12846,10 @@ impl ProcessState {
         self.route_nonresident_cross_sched(signal).handled()
     }
 
-    /// Stage one ready-link to the exact parent generation observed when a
-    /// native child request was issued.
-    ///
-    /// The scheduler-local resident owner reserves the child's link-set seat
-    /// before calling this state-only half. This method revalidates the pinned
-    /// route, admits the reverse link through that generation's producer, and
-    /// posts the matching routed wake. It returns the exact parent PID only
-    /// after the sibling half is irrevocably admitted.
+    /// Stage one legacy ready-link to the exact parent generation observed when
+    /// a native child request was issued.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn stage_exact_ready_link(
         &self,
         child: &Pid,
@@ -12530,6 +12894,75 @@ impl ProcessState {
             outbox.post_routed_wake(wake_home, current_parent),
             "an admitted ready link lost its exact-route wake lane"
         );
+        Some(parent)
+    }
+
+    /// Stage one ready-link to the exact parent generation observed when a
+    /// native child request was issued.
+    ///
+    /// The scheduler-local resident owner reserves the child's link-set seat
+    /// before calling this state-only half. This method revalidates the pinned
+    /// route, admits the reverse link through that generation's ingress, and
+    /// posts the matching arrival notice. It returns the exact parent PID only
+    /// after the sibling half is irrevocably admitted.
+    #[doc(hidden)]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn stage_exact_ready_link(
+        &self,
+        child: &Pid,
+        observed_parent: ResolvedPidRoute,
+    ) -> Option<Pid> {
+        let parent = observed_parent.key().pid().clone();
+        if child == &parent
+            || child.local_parts(&self.identity_domain).is_none()
+            || parent.local_parts(&self.identity_domain).is_none()
+        {
+            return None;
+        }
+        let current_parent = match self.re_resolve_pid_route(&observed_parent) {
+            crate::PidRouteRelation::Current => observed_parent,
+            crate::PidRouteRelation::Superseded { current } => current,
+            crate::PidRouteRelation::NotLive
+            | crate::PidRouteRelation::StaleGeneration
+            | crate::PidRouteRelation::StaleProducer
+            | crate::PidRouteRelation::FutureEpoch
+            | crate::PidRouteRelation::CorruptTransition
+            | crate::PidRouteRelation::UnexpectedMoving => return None,
+        };
+        if !matches!(current_parent.state(), ResolvedPidRouteState::Active { .. }) {
+            return None;
+        }
+        let outbox = self.cross_sched.as_ref()?;
+        outbox.arrival_senders.as_ref()?;
+        let wake_home = outbox
+            .staged_wake_home(&current_parent)
+            .expect("an exact Active ready-link route has a wake home");
+        let signal = crate::inbox::PreparedResidentSignalBatch::try_identity(Signal::Link {
+            from: child.clone(),
+        })
+        .ok()?;
+        let batch = PreparedOwnedBatch::try_with_capacity(1).ok()?;
+        let action = crate::PreparedArrivalOwnerAction::new(current_parent.clone());
+        let mut notice_commit = outbox
+            .begin_prepared_arrival_notice_commit(wake_home, batch)
+            .ok()?;
+        let ingress = current_parent.open_arrival_ingress().ok()?;
+        let signal_commit = ingress.begin_prepared_resident_signal_commit(signal).ok()?;
+        let claim = signal_commit.commit();
+        if let Some(claim) = claim {
+            let Some(notice) = claim.into_notice(current_parent, action) else {
+                drop(notice_commit);
+                return None;
+            };
+            notice_commit
+                .try_push_prepared(notice)
+                .unwrap_or_else(|_| panic!("one prepared arrival notice retains one exact slot"));
+            notice_commit.commit();
+            outbox.record_activity();
+            let _ = outbox.finish_prepared_arrival_notice(wake_home);
+        } else {
+            outbox.record_activity();
+        }
         Some(parent)
     }
 
@@ -15050,11 +15483,12 @@ impl ProcessTable {
         }
     }
 
-    /// Install the exact-route transport used only by staged-delivery wakes.
+    /// Install the exact-route PID-control transport.
     ///
-    /// Scheduler coordination continues to use the raw cross-scheduler lane
-    /// until its later typed cutover. Delivery never falls back to that lane:
-    /// without this matching vector, a resident miss is not admitted.
+    /// Selected delivery uses the separate arrival-notice vector; this route
+    /// retains typed scheduler controls. The default profile also uses it for
+    /// payload-free delivery wakes. Without matching multi-scheduler vectors,
+    /// a routed operation is not admitted.
     #[doc(hidden)]
     pub fn install_routed_cross_sched_outbox(
         &mut self,
@@ -15074,6 +15508,17 @@ impl ProcessTable {
         outbox.placement_home = Some(placement_home);
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn install_arrival_cross_sched_outbox(&mut self, senders: Vec<ArrivalCrossSchedSender>) {
+        let outbox = self
+            .cross_sched
+            .as_mut()
+            .expect("the scheduler-control outbox must be installed first");
+        assert_eq!(senders.len(), outbox.senders.len());
+        outbox.arrival_senders = Some(senders);
+    }
+
     /// Install the VM-wide cross-scheduler activity tracker.
     ///
     /// Production scheduler-set construction installs one shared tracker in
@@ -15085,12 +15530,12 @@ impl ProcessTable {
         }
     }
 
-    /// Install the shared cross-scheduler inbox directory (the decoupled-delivery
-    /// path). The `Environment` creates ONE `Arc<InboxDirectory>` and installs
-    /// a clone into every sibling table at N>1, so a sender on any scheduler can
-    /// resolve a receiver's `Arc<InboxProducer>` without `&mut` on the owning
-    /// table. Not installed at `+S 1` (the resident path is authoritative; no
-    /// population cost). The directory must use this table's exact live-set
+    /// Install the shared cross-scheduler inbox directory. The `Environment`
+    /// creates one `Arc<InboxDirectory>` and installs a clone into every sibling
+    /// table at N>1. A selected sender resolves the stable arrival cell and its
+    /// lazy ingress without borrowing the owner; the default profile resolves
+    /// its legacy producer. The directory is absent at N=1. The directory must
+    /// use this table's exact live-set
     /// backing. Must be called before spawning into this table; scheduler-set
     /// assembly explicitly seeds routes for any process created earlier.
     ///
@@ -15102,10 +15547,11 @@ impl ProcessTable {
         ProcessState::install_inbox_directory(&mut self.state, directory);
     }
 
-    /// Whether a cross-scheduler inbox directory is installed (N>1). Callers on
-    /// the resident signal-delivery path (the link/unlink/monitor/exit BIFs) use
-    /// this to gate the decoupled-delivery ingest-before-push fold: at `+S 1` no producer is
-    /// ever staged into, so the fold is skipped and the path stays byte-identical.
+    /// Whether a cross-scheduler inbox directory is installed (N>1).
+    ///
+    /// Selected N=1 delivery uses the process's owner-local arrival claim and
+    /// installs neither a route nor an ingress. The default profile uses this
+    /// observation to gate its producer ingest-before-push fold.
     #[inline]
     pub fn inbox_directory_installed(&self) -> bool {
         self.inbox_directory.is_some()
@@ -15861,11 +16307,17 @@ impl ProcessTable {
         );
         assert!(reservation.belongs_to(&self.pid_directory));
         assert_eq!(reservation.pid(), &pid);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let route = self.inbox_directory.as_ref().map(|_| {
             let home = self
                 .cross_sched_home()
                 .expect("an installed inbox directory requires a scheduler home");
             (home, stored_process(&process).inbox.producer())
+        });
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let route = self.inbox_directory.as_ref().map(|_| {
+            self.cross_sched_home()
+                .expect("an installed inbox directory requires a scheduler home")
         });
         reservation
             .prepare_publication(route, PublicationPhase::Active)
@@ -17689,99 +18141,6 @@ impl ProcessTable {
             return false;
         };
         SignalDispatch::link(proc_a, proc_b);
-        true
-    }
-
-    /// Commit one child ready-link through an issuance-time route pin.
-    ///
-    /// The observed route names the exact parent generation requested by the
-    /// child transaction. A sibling-owned parent is admitted directly through
-    /// that generation's stable producer, then paired with a routed wake that
-    /// carries the same observation. Closing either rejects the producer
-    /// admission or folds the admitted link before publishing Dead. A reused
-    /// PID has another cell and producer, so it cannot consume this link.
-    ///
-    /// The child half is reserved before target admission and inserted only
-    /// after admission succeeds. For a same-owner parent, route validation and
-    /// both link mutations run under this table's exclusive owner borrow.
-    #[doc(hidden)]
-    pub fn establish_exact_ready_link(
-        &mut self,
-        child: &Pid,
-        observed_parent: ResolvedPidRoute,
-    ) -> bool {
-        let parent = observed_parent.key().pid().clone();
-        if child == &parent
-            || child.local_parts(&self.identity_domain).is_none()
-            || parent.local_parts(&self.identity_domain).is_none()
-            || !self.contains(child)
-        {
-            return false;
-        }
-
-        let current_parent = match self.re_resolve_pid_route(&observed_parent) {
-            crate::PidRouteRelation::Current => observed_parent,
-            crate::PidRouteRelation::Superseded { current } => current,
-            crate::PidRouteRelation::NotLive
-            | crate::PidRouteRelation::StaleGeneration
-            | crate::PidRouteRelation::StaleProducer
-            | crate::PidRouteRelation::FutureEpoch
-            | crate::PidRouteRelation::CorruptTransition
-            | crate::PidRouteRelation::UnexpectedMoving => return false,
-        };
-        if !matches!(current_parent.state(), ResolvedPidRouteState::Active { .. }) {
-            return false;
-        }
-
-        if self.contains(&parent) {
-            return self.link(child, &parent);
-        }
-
-        {
-            let Some(child_process) = self.get_mut(child) else {
-                return false;
-            };
-            if child_process.rare_mut().links.try_reserve(1).is_err() {
-                return false;
-            }
-        }
-
-        let wake_home = {
-            let Some(outbox) = &self.cross_sched else {
-                return false;
-            };
-            if outbox.routed_senders.is_none() {
-                return false;
-            }
-            outbox
-                .staged_wake_home(&current_parent)
-                .expect("an exact Active ready-link route has a wake home")
-        };
-        if !current_parent
-            .producer()
-            .stage_relationship_signal(Signal::Link {
-                from: child.clone(),
-            })
-        {
-            return false;
-        }
-        self.get_mut(child)
-            .expect("the source owner retains the ready child during admission")
-            .rare_mut()
-            .links
-            .insert(parent);
-        {
-            let outbox = self
-                .cross_sched
-                .as_ref()
-                .expect("an admitted sibling ready link retains its outbox");
-            outbox.record_activity();
-            outbox.record_delivery_stage();
-            assert!(
-                outbox.post_routed_wake(wake_home, current_parent),
-                "an admitted ready link lost its exact-route wake lane"
-            );
-        }
         true
     }
 
@@ -20691,6 +21050,7 @@ pub(crate) fn resolve_pending_introspect_on_exit(owner: &mut impl ResidentOwner,
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod selected_tests {
     use super::*;
+    use crate::{ArrivalIngress, ResidentRootlessStagedFrontPreparation};
     use dreamvm_atom_table::AtomTable;
     use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
     use std::sync::Mutex;
@@ -20702,6 +21062,200 @@ mod selected_tests {
             Arc::new(PendingWorkDefaultsStore::new()),
             crate::ProcessLimit::new(64).expect("the fixture process limit is valid"),
         )
+    }
+
+    #[test]
+    fn transferable_response_routes_reserve_a_notice_even_to_the_preparation_home() {
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(atoms);
+        let raw_pairs: Vec<_> = (0..2).map(|_| Channel::<CrossSchedSignal>::new()).collect();
+        table.install_cross_sched_outbox(
+            0,
+            raw_pairs.iter().map(|(sender, _)| sender.clone()).collect(),
+            Box::new(|_| 0),
+        );
+        let directory = table.pid_directory_handle().enable_inbox_routes();
+        table.install_inbox_directory(directory);
+        let arrival_pairs: Vec<_> = (0..2)
+            .map(|_| Channel::<crate::ArrivalWakeNotice>::new())
+            .collect();
+        table.install_arrival_cross_sched_outbox(
+            arrival_pairs
+                .iter()
+                .map(|(sender, _)| sender.clone())
+                .collect(),
+        );
+        let target = {
+            let reserved = table
+                .reserve_direct_process(SpawnOpts::default())
+                .expect("the routed target reserves one resident seat");
+            let pid = reserved.pid().clone();
+            assert_eq!(reserved.publish(&mut table), pid);
+            pid
+        };
+
+        let immediate = table
+            .state
+            .prepare_resident_delivery_route(&target)
+            .expect("the immediate route prepares")
+            .expect("the target remains live");
+        assert!(matches!(
+            immediate.0,
+            PreparedResidentDeliveryTarget::Routed(SelectedOwnerExitPublicationRoute {
+                wake: SelectedOwnerExitWake::Local { .. },
+                ..
+            })
+        ));
+
+        let transferable = table
+            .state
+            .prepare_transferable_resident_delivery_route(&target)
+            .expect("the transferable route prepares")
+            .expect("the target remains live");
+        assert!(matches!(
+            transferable.0,
+            PreparedResidentDeliveryTarget::Routed(SelectedOwnerExitPublicationRoute {
+                wake: SelectedOwnerExitWake::Routed { home: 0, .. },
+                ..
+            })
+        ));
+
+        let mut single = ProcessTable::new(Arc::new(AtomTable::default()));
+        let target = {
+            let reserved = single
+                .reserve_direct_process(SpawnOpts::default())
+                .expect("the owner-local target reserves one resident seat");
+            let pid = reserved.pid().clone();
+            assert_eq!(reserved.publish(&mut single), pid);
+            pid
+        };
+        let transferable = single
+            .state
+            .prepare_transferable_resident_delivery_route(&target)
+            .expect("the routes-disabled transferable route prepares")
+            .expect("the target remains live");
+        assert!(matches!(
+            transferable.0,
+            PreparedResidentDeliveryTarget::OwnerLocal(pid) if pid == target
+        ));
+    }
+
+    #[test]
+    fn owner_local_liveness_rejection_publishes_the_nested_failure_reply() {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let requester = {
+            let reserved = table
+                .reserve_direct_process(SpawnOpts::default())
+                .expect("the requester reserves one resident seat");
+            let pid = reserved.pid().clone();
+            assert_eq!(reserved.publish(&mut table), pid);
+            pid
+        };
+        let target = {
+            let reserved = table
+                .reserve_direct_process(SpawnOpts::default())
+                .expect("the target reserves one resident seat");
+            let pid = reserved.pid().clone();
+            assert_eq!(reserved.publish(&mut table), pid);
+            pid
+        };
+        let routes = InboxDirectory::new(table.live_set_handle());
+        assert!(routes.is_empty(), "the N=1 table publishes no shared route");
+        assert_eq!(
+            table.pid_directory.resolve_route(&target),
+            Err(crate::PidMigrationError::RoutesDisabled),
+            "the request is prepared through the routes-disabled owner-local lane"
+        );
+
+        let (ack, wait) = dreamvm_resources::ProcessLivenessAck::channel();
+        let reply = table
+            .state
+            .prepare_resident_delivery_route(&requester)
+            .expect("the owner-local requester route resolves")
+            .expect("the requester remains live")
+            .prepare_process_liveness_reply(ack)
+            .expect("the failure reply prepares");
+        let request = table
+            .state
+            .prepare_resident_delivery_route(&target)
+            .expect("the owner-local target route resolves")
+            .expect("the target remains live during preparation")
+            .prepare_process_liveness_request(reply)
+            .expect("the nested liveness request prepares");
+
+        table
+            .get_mut(&target)
+            .expect("the target remains resident")
+            .transition_to_exiting(ExitStatusReason { is_normal: true });
+        assert!(
+            !commit_prepared_resident_signal_delivery(&mut table, request)
+                .expect("rejection retires the source without an incident"),
+            "an exiting target refuses the owner-local request"
+        );
+        assert_eq!(
+            wait.result(),
+            None,
+            "purpose-specific retirement stages the reply instead of dropping its fence"
+        );
+        assert!(
+            !table
+                .get(&target)
+                .expect("the exiting target remains seated for the assertion")
+                .has_staged_arrival(),
+            "the rejected target retains no arrival holder"
+        );
+        assert!(
+            table
+                .get(&requester)
+                .expect("the requester remains resident")
+                .has_staged_arrival(),
+            "the nested false reply reaches the requester's owner-local holder"
+        );
+
+        let owner = table
+            .get_mut(&requester)
+            .expect("the requester remains resident")
+            .take_arrival_owner_claim()
+            .expect("the requester owns the staged reply");
+        let mut drain = ArrivalIngress::begin_guarded_resident_drain(owner);
+        while let Some(front) = drain.claim_front() {
+            let prepared = table
+                .get_mut(&requester)
+                .expect("the requester remains resident")
+                .prepare_running_rootless_resident_inbox(front);
+            let ResidentRootlessStagedFrontPreparation::Prepared(publication) = prepared else {
+                panic!("the liveness failure reply is a rootless publication")
+            };
+            assert!(
+                table
+                    .get_mut(&requester)
+                    .expect("the requester remains resident")
+                    .publish_running_rootless_resident_inbox(publication)
+                    .is_ok(),
+                "the reserved failure reply publishes"
+            );
+        }
+        let Some(Signal::ProcessLivenessReply { fence }) = table
+            .get_mut(&requester)
+            .expect("the requester remains resident")
+            .inbox
+            .next_signal()
+        else {
+            panic!("the requester observes the exact nested failure reply")
+        };
+        fence.complete();
+        assert_eq!(wait.result(), Some(false));
+        assert!(
+            routes.is_empty(),
+            "owner-local retirement installs no route"
+        );
+        assert_eq!(
+            table.pid_directory.resolve_route(&requester),
+            Err(crate::PidMigrationError::RoutesDisabled),
+            "owner-local retirement installs no shared ingress route"
+        );
     }
 
     #[test]

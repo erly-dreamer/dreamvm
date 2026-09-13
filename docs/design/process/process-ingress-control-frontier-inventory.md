@@ -46,6 +46,18 @@ Production has no `Pool`, `PriorityQueue`, task map, raw scheduler
 fixture. Native host and fiber residents remain parked and are exact-leased
 only while their attachment is driven; they never enter BEAM lanes.
 
+Selected arrival is now part of that production boundary. A multi-scheduler
+PID cell lazily owns one `ArrivalIngress`; accepted work, frontiers, and wake
+state share its lock, and one move-only notice becomes the process's
+arrival-owner claim plus resident `Action`. A single-scheduler VM leaves routes
+disabled and retains the same prepared batch in the process's owner-local
+claim, with no shared ingress or notice. Nested response carriers prepare a
+transferable destination route, while ordinary immediate delivery retains its
+exact-owner optimization. Close and scheduler shutdown consume or seal the
+claim, drain or purpose-retire accepted work, and reject late admission. The
+default runtime retains its legacy producer and delivery wake behind the
+opposite feature boundary.
+
 Exit, halt, construction rollback, and owner shutdown use composite terminal
 selection and close. Shutdown recovers an unwind-abandoned body, attempts every
 resident on its owner thread, and retains the first panic until attachment and
@@ -367,6 +379,13 @@ per-PID authority; the non-PID owner remains separate.
   migration-by-home routing, and stale-home forwarding. Replace the remaining
   install/set collection with one VM-owned topology capability whose
   scheduler-control and PID-arrival halves cannot be mixed.
+- **Cut result:** selected multi-scheduler publication installs
+  `ArrivalIngress` lazily under the cell lifecycle lock and transports one
+  typed notice per nonquiet wake generation. N=1 leaves the route and ingress
+  absent and uses the process's owner-local claim. `begin_migration` refuses an
+  installed ingress under the same state lock until movement owns restamping
+  and a consuming transfer fence. The legacy producer route remains
+  default-only.
 - **VM and density risk:** one-scheduler VMs retain the stable lifecycle cell but
   allocate no producer route and do not construct the inbox facade.
   Multi-scheduler storage remains sparse and VM-local; segmentation, sharding,
@@ -445,6 +464,13 @@ per-PID authority; the non-PID owner remains separate.
   ordering with same-lane entries which BEAM orders before it. Signal
   relationship helpers may compute effects, but may not mint a second ingress
   path.
+- **Cut result:** all selected message and signal admissions construct one
+  prepared owned batch. Routed work commits through the cell's
+  `ArrivalIngress`; N=1 work appends to the process's sole owner-local claim.
+  Both forms use `GuardedResidentStagedDrain`, restore the exact front across
+  allocation or GC retry, and retire accepted entries outside the ingress lock
+  on fatal close. Selected `InboxProducer`, its scalar atomics, and its direct
+  drain authority are absent.
 - **VM and density risk:** retain lazy producer allocation, small empty inboxes,
   and O(1) pending counts. Do not add a mandatory mutex, `Arc`, or wake atomic to
   the one-scheduler local-send path.
@@ -515,6 +541,13 @@ per-PID authority; the non-PID owner remains separate.
   cross-scheduler, and native-kernel apply fronts onto typed arrival operations;
   leave only owner-local helpers which require `RunLease` and cannot bypass
   ingress reconciliation.
+- **Cut result:** selected delivery commits one arrival-owner claim and the
+  exact resident `Action` after accepted publication. The owner drain folds
+  message, signal, trace, relationship, and request carriers under the
+  destination's complete root inventory. Park, hibernate, retry, and bounded
+  service refusal restore the claim; close consumes it. The payload-free
+  delivery `Wake`, `StableIngress`, and selected producer drain are deleted.
+  Scheduler-only `ReleaseSuspend` and `AutoloadReady` remain typed controls.
 - **VM and density risk:** keep same-owner send to one local index lookup and no
   shared-line access. Wake-frontier storage belongs to the stable
   multi-scheduler ingress allocation, not every N=1 process row.
@@ -566,6 +599,13 @@ per-PID authority; the non-PID owner remains separate.
   and delivery payload variants retained only as internal construction values.
   A future owner-granted transfer record must be a typed consuming capability,
   not a restored raw migration payload arm.
+- **Cut result:** the selected PID-delivery lane carries only
+  `ArrivalWakeNotice`. Its receiver re-resolves the exact cell and either
+  installs the routed claim or restamps and reposts it. Transferable
+  system-task, liveness, and introspection response routes remain valid when
+  completion occurs on a different owner. Receiver shutdown returns its typed
+  notices for classification rather than dropping them. Raw scheduler control
+  remains distinct, and default delivery records remain cfg-isolated.
 - **VM and density risk:** N=1 retains no sibling channels or reply-route maps.
   Per-request cells remain cold and bounded; no reply cell or channel handle is
   embedded in every resident.
@@ -1117,6 +1157,12 @@ per-PID authority; the non-PID owner remains separate.
   `resume_after_timeout`, `sync_task_priority`, and `set_process_priority` into
   lease-scoped continuation and queue-policy operations over the joined
   resident. Retain notifies as hints only.
+- **Cut result:** selected accepted and observed frontiers now live in the
+  ingress or owner-local batch, and the process-held claim plus resident
+  `Action` is the one owner-side drain authority. Publication becomes visible
+  before source activity advances, and activity advances before the wake
+  callback. This preserves the applied-quiescence marker order while keeping
+  notifications as hints. N=1 allocates no shared route or wake state.
 - **VM and density risk:** same-owner run and wake avoid a shared atomic. Source
   activity cells stay one cache-line-separated vector per scheduler set, not
   per process and not host-global.
@@ -1625,6 +1671,8 @@ per-PID authority; the non-PID owner remains separate.
 - **Evidence:** the named sources;
   `crates/dreamvm-sched/tests/shutdown_drain.rs` and
   `shutdown_live_set.rs`;
+  `crates/dreamvm-sched/tests/cross_sched_bare_receive_wakeup.rs` selected
+  close-and-shutdown arrival retirement;
   `crates/dreamvm-host-runtime/src/scheduler_runtime/shutdown_order_tests.rs`;
   host-runtime lifecycle tests and scheduler-set ownership documentation;
   [ArrivalIngress physical choice](../../perf/runs/arrival-ingress-choice-2026-08-11.md).

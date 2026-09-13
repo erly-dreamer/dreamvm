@@ -200,9 +200,12 @@ fn migration_resident_inbox_terminal_is_one_mandatory_straight_line() {
         "prepare_running_rootless_resident_inbox(front)",
         "ResidentRootlessStagedFrontPreparation::Prepared",
         "publish_running_rootless_resident_inbox(publication)",
+        "retire_selected_introspect_request_and_take_owner()",
+        "retire_selected_system_task_request_and_take_owner()",
+        "front.restore_and_take_owner_claim()",
+        "restore_arrival_owner_claim(owner)",
         "front.seal_admission_and_retire()",
         "publication.seal_admission_and_retire()",
-        "drop(drain)",
         "contain_failed_resident_staged_front(",
     ] {
         assert!(
@@ -236,8 +239,8 @@ fn migration_resident_inbox_terminal_is_one_mandatory_straight_line() {
     );
     assert!(!consumer.contains("ResidentStagedDrainTransaction::Retry"));
     assert!(!consumer.contains("ResidentStagedDrainOutcome::Retry"));
-    assert!(process.contains("pub fn prepare_running_rootless_resident_inbox<'drain, 'producer>("));
-    assert!(process.contains("pub fn publish_running_rootless_resident_inbox<'drain, 'producer>("));
+    assert!(process.contains("pub fn prepare_running_rootless_resident_inbox<'drain>("));
+    assert!(process.contains("pub fn publish_running_rootless_resident_inbox<'drain>("));
     assert_eq!(
         process
             .matches("pub fn prepare_scheduler_resident_inbox_postcommit(")
@@ -340,9 +343,18 @@ fn migration_mailbox_roots_and_io_replies_keep_one_typed_owner_surface() {
             && !table.contains("stage_nonresident_identity_signal("),
         "the process table cannot retain an inactive direct-stage shadow"
     );
-    assert!(inbox.contains("fn stage_relationship_signal("));
+    assert!(rust_source::has_immediate_prefix(
+        &inbox,
+        "pub(crate) fn stage_relationship_signal(",
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    "
+    ));
     let relationship = rust_source::item(&inbox, "fn stage_relationship_signal(");
-    assert!(relationship.contains("StagedSignal::from_identity_signal(signal)"));
+    assert!(relationship.contains("StagedSignal::detach(signal)"));
+    assert_eq!(
+        inbox_code.matches("fn stage_relationship_signal(").count(),
+        1,
+        "the default relationship helper has no selected shadow"
+    );
 
     let prepared = rust_source::item(&inbox, "pub struct PreparedResidentInboxPublication");
     assert!(prepared.contains("source: ResidentStagedMessageSource"));

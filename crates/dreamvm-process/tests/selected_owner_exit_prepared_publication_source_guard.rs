@@ -33,7 +33,7 @@ fn declaration_body<'source>(source: &'source str, declaration: &str) -> &'sourc
 }
 
 #[test]
-fn signal_and_wake_hold_both_admissions_until_durable() {
+fn signal_and_arrival_notice_hold_both_admissions_until_durable() {
     let inbox = source("inbox.rs");
     let owner = source("resident_owner.rs");
     let table = source("table.rs");
@@ -49,31 +49,47 @@ fn signal_and_wake_hold_both_admissions_until_durable() {
     assert!(unlock_at < payload_at);
 
     let commit = declaration_body(&table, "fn commit_selected_owner_exit_publication(");
-    let producer_at = commit
-        .find("begin_prepared_resident_signal_commit")
+    let routed_at = commit
+        .find("SelectedOwnerExitWake::Routed {")
+        .expect("publication retains a routed arm");
+    let routed = &commit[routed_at..];
+    let batch_at = routed
+        .find("sender.begin_prepared_commit(batch)")
+        .expect("publication holds prepared arrival-notice capacity");
+    let signal_prepare_at = routed
+        .find("producer.begin_prepared_resident_signal_commit(signal)")
         .expect("publication holds producer admission");
-    let routed = commit
-        .split_once("SelectedOwnerExitWake::Routed { home, batch }")
-        .expect("publication retains a routed arm")
-        .1;
-    let channel_at = routed
-        .find("begin_prepared_routed_wake_commit")
-        .expect("publication holds channel admission");
+    let rejected = &routed[signal_prepare_at
+        ..routed
+            .find("let claim = signal_commit.commit();")
+            .expect("signal publication remains explicit")];
+    assert!(rejected.contains("Err(signal) =>"));
+    assert!(rejected.contains("signal.into_uncommitted_entry()"));
+    assert!(rejected.contains("retire_unpublished_selected_signal_entry("));
     let signal_at = routed
         .find("signal_commit.commit()")
         .expect("publication commits the signal");
-    let wake_at = routed
-        .find("wake_commit.commit()")
-        .expect("publication commits the paired wake");
+    let notice_conversion_at = routed
+        .find("claim.into_notice(route, action)")
+        .expect("the exact wake claim becomes one arrival notice");
+    let notice_at = routed
+        .find("notice_commit.try_push_prepared(notice)")
+        .expect("the arrival notice consumes prepared capacity");
+    let notice_commit_at = routed
+        .find("notice_commit.commit()")
+        .expect("publication commits the paired arrival notice");
+    let activity_at = notice_commit_at
+        + routed[notice_commit_at..]
+            .find("outbox.record_activity()")
+            .expect("the durable arrival advances source activity");
     let notify_at = routed
-        .find("finish_prepared_routed_wake(home)")
+        .find("finish_prepared_arrival_notice(home)")
         .expect("publication notifies after durable commit");
-    assert!(producer_at < commit.len());
-    assert!(channel_at < signal_at && signal_at < wake_at && wake_at < notify_at);
-    assert!(routed.contains("let entries = signal_commit.abort();"));
-    assert!(routed.contains("retire_unpublished_selected_signal_entry(owner, entry"));
-    assert!(commit.contains("Err(signal)"));
-    assert!(commit.contains("signal.into_uncommitted_entry()"));
+    assert!(batch_at < signal_prepare_at && signal_prepare_at < signal_at);
+    assert!(signal_at < notice_conversion_at && notice_conversion_at < notice_at);
+    assert!(notice_at < notice_commit_at && notice_commit_at < activity_at);
+    assert!(activity_at < notify_at);
+    assert!(!routed.contains("signal_commit.abort()"));
     assert!(!owner.contains("fn stage_resident_signal_recipe("));
     assert!(!owner.contains("fn stage_resident_identity_signal("));
 }

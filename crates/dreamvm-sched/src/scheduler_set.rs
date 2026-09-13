@@ -392,6 +392,9 @@ fn wire_scheduler_refs(
         .collect();
     let routed_senders: Vec<CrossSchedSender<dreamvm_process::RoutedPidSignal>> =
         scheds.iter().map(|s| s.routed_pid_inbox_sender()).collect();
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let arrival_senders: Vec<CrossSchedSender<dreamvm_process::ArrivalWakeNotice>> =
+        scheds.iter().map(|s| s.arrival_inbox_sender()).collect();
     let dist_routes: Vec<_> = scheds
         .iter()
         .map(|scheduler| (scheduler.dist_inbox_sender(), scheduler.dist_inbox_notify()))
@@ -418,10 +421,11 @@ fn wire_scheduler_refs(
         scheduler.install_process_capacity_notifies(notifies.clone());
     }
 
-    // Every scheduler shares one PID directory. Process delivery resolves one
-    // exact cell observation without mutably borrowing the owner, stages through
-    // its stable producer, and posts the paired wake on the typed lane.
-    // Scheduler-control traffic continues to use the raw per-scheduler inboxes.
+    // Every scheduler shares one PID directory. Selected process delivery
+    // resolves one exact cell without mutably borrowing the owner, stages
+    // through its lazy ArrivalIngress, and posts the paired notice on the typed
+    // lane. The default profile retains its producer and delivery wake.
+    // Scheduler-control traffic continues to use its distinct lanes.
     let dist_spawn_cleanup = scheds[0].process_state().dist_spawn_cleanup_registry();
     scheds[0]
         .process_state()
@@ -459,6 +463,8 @@ fn wire_scheduler_refs(
                 routed_senders.clone(),
                 Box::new(move |pid| placement_override.get(pid)),
             );
+            #[cfg(feature = "term-heap-kernel-migration")]
+            sched.install_arrival_cross_sched_outbox(arrival_senders.clone());
             sched
                 .process_state_mut()
                 .install_cross_sched_activity(Arc::clone(&cross_sched_activity));
@@ -567,6 +573,10 @@ mod tests {
     fn n1_set_holds_only_primary_and_leaves_count_at_one() {
         let set = SchedulerSet::build(primary(), 1);
         assert_eq!(set.len(), 1);
+        assert!(
+            !set.primary().process_state().inbox_directory_installed(),
+            "one scheduler must not install the shared arrival directory",
+        );
         // With no siblings, local delivery stays on the direct resident path.
         assert_eq!(
             set.primary().scheduler_count(),

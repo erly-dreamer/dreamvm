@@ -15,7 +15,8 @@
     apply_entry/2,
     apply_target/1,
     tracer/1,
-    install_one/0
+    install_one/0,
+    owner_local_self/0
 ]).
 
 local_call_target(Tracer) ->
@@ -121,6 +122,11 @@ install_one() ->
         [{'_', [], []}],
         [local]
     ).
+
+owner_local_self() ->
+    self() ! selected_call_trace_self_marker,
+    receive selected_call_trace_self_marker -> ok end,
+    owner_local_self_round_trip.
 
 run() ->
     Parent = self(),

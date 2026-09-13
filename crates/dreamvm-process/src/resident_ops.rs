@@ -62,13 +62,13 @@ use crate::{
     GcInfoSnapshot, IntrospectReplyCell, IoReplyCell, MonitorNodesOpts, MonitorRef, NameRegError,
     OutgoingMonitorTarget, PendingDistDemonitor, PendingDistExit, PendingDistLink,
     PendingDistMonitor, PendingDistRelationshipNoproc, PendingDistSpawnRequest, PendingDistUnlink,
-    PortMonitorOut, Process, ProcessPriority, ProcessStatus, RegName, SendError, Signal,
-    SignalDispatch, SpawnOpts,
+    PortMonitorOut, Process, ProcessPriority, ProcessStatus, RegName, Signal, SignalDispatch,
+    SpawnOpts,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::{
     ExitDelivery, ExitReason, FastSend, MailboxAwaitResolution, MailboxAwaitState, MsgToken,
-    PreparedNifSend, SeqTraceToken, SpawnIntent, SpawnLimitError,
+    PreparedNifSend, SendError, SeqTraceToken, SpawnIntent, SpawnLimitError,
 };
 use crate::{FreshPidReservation, LocalPidKey, ProcessTable};
 
@@ -1399,11 +1399,14 @@ impl ResidentSemanticBackend for ProcessTable {
         module: AtomIndex,
     ) -> Result<dreamvm_resources::ProcessLivenessWait, ()> {
         let (ack, wait) = dreamvm_resources::ProcessLivenessAck::channel();
-        let reply = self
-            .prepare_resident_delivery_route(requester)?
-            .ok_or(())?
-            .prepare_process_liveness_reply(ack)?;
-        let request = match self.prepare_resident_delivery_route(target)? {
+        let request_route = self.prepare_resident_delivery_route(target)?;
+        let reply_route = if request_route.is_some() {
+            self.prepare_transferable_resident_delivery_route(requester)?
+        } else {
+            self.prepare_resident_delivery_route(requester)?
+        };
+        let reply = reply_route.ok_or(())?.prepare_process_liveness_reply(ack)?;
+        let request = match request_route {
             Some(route) => route.prepare_internal_system_task_request(
                 crate::SystemTaskKind::CheckProcessCode { module },
                 reply,
@@ -9197,11 +9200,13 @@ impl<'a> ResidentOps<'a> {
         }) else {
             return false;
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if wake {
             let mut wakeups = std::iter::once(target.clone());
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
             self.backend.queue_wakeups(&mut wakeups);
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _ = wake;
         true
     }
 

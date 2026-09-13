@@ -122,6 +122,27 @@ pub trait ResidentOwner {
     #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_postlease_reconcile(&mut self, prepared: Self::PreparedPostleaseReconcile);
 
+    /// Install one exact selected ingress owner claim and its resident Action.
+    ///
+    /// Arrival is already durable when this runs. The claim carries the exact
+    /// route proof backed by the Store's seating-time Action capacity, so the
+    /// destination install is allocation-free and infallible.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_arrival_owner_claim(&mut self, claim: crate::RoutedArrivalOwnerClaim);
+
+    /// Install or extend the sole routes-disabled local arrival holder and
+    /// nominate its resident Action.
+    ///
+    /// The batch is allocation-complete before the target resident is
+    /// withdrawn. Implementations must either commit it under the exact owner
+    /// lease or retire it without publishing a partial arrival.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_owner_local_arrival(
+        &mut self,
+        target: &Pid,
+        batch: crate::PreparedOwnerLocalArrivalBatch,
+    ) -> std::thread::Result<crate::OwnerLocalArrivalCommit>;
+
     /// Observe and double-contain a notification callback panic after an exact
     /// routed record is already durable. The record remains published and is
     /// found by the destination scheduler's bounded poll fallback.
@@ -971,6 +992,7 @@ pub trait ResidentOwner {
                 | PidMigrationError::RouteEpochExhausted
                 | PidMigrationError::CorruptState,
             ) => return Err(()),
+            Err(PidMigrationError::ArrivalIngressInstalled) => return Err(()),
         };
         if matches!(route.state(), ResolvedPidRouteState::Moving { .. }) {
             return Err(());

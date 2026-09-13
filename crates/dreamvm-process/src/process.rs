@@ -753,7 +753,7 @@ pub struct PendingIntrospect {
     ///
     /// The fence defaults to OTP's `undefined` dead-target result. Successful
     /// service replaces it with one move-only `DetachedTerm` immediately
-    /// before publishing through the requester's stable producer.
+    /// before publishing through the requester's transferable arrival route.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub reply: crate::PreparedResidentSignalDelivery,
     /// Target lifecycle class selected for the request snapshot.
@@ -4939,6 +4939,13 @@ pub struct Process {
     /// by construction. See [`crate::inbox::Inbox`].
     pub inbox: Inbox,
 
+    /// Move-only claim for the exact selected arrival generation nominated to
+    /// this resident. The scheduler may take it only under the resident's
+    /// `RunLease` and must restore it unchanged on a retryable destination
+    /// boundary.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    arrival_owner: Option<crate::ArrivalOwnerClaim>,
+
     // The monitor/link cluster (`links`, `priority_links`, `monitors_out`,
     // `priority_monitors_out`, `alias_monitors_out`, `monitors_in`,
     // `name_monitors_in`) plus the suspend / busy_dist_port /
@@ -5645,6 +5652,86 @@ impl PreparedResidentSeqTraceExit {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl Process {
+    /// Install the sole selected owner claim for this resident generation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn install_arrival_owner_claim(&mut self, claim: crate::RoutedArrivalOwnerClaim) -> bool {
+        if self.arrival_owner.is_some() {
+            return false;
+        }
+        self.arrival_owner = Some(claim.into());
+        true
+    }
+
+    /// Append one routes-disabled local arrival to the sole resident holder.
+    ///
+    /// The caller has already reserved its Action seat and withdrawn this
+    /// exact resident. The prepared batch therefore joins the holder without
+    /// allocation; an existing local claim coalesces the Action.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_owner_local_arrival(
+        &mut self,
+        batch: crate::PreparedOwnerLocalArrivalBatch,
+    ) -> Result<bool, crate::PreparedOwnerLocalArrivalBatch> {
+        if matches!(
+            self.status,
+            ProcessStatus::Exiting(_) | ProcessStatus::Exited
+        ) {
+            return Err(batch);
+        }
+        if let Some(owner) = self.arrival_owner.as_mut() {
+            owner.append_owner_local(&self.pid, batch)?;
+            return Ok(false);
+        }
+        self.arrival_owner = Some(crate::ArrivalOwnerClaim::new_owner_local(
+            self.pid.clone(),
+            batch,
+        ));
+        Ok(true)
+    }
+
+    /// Take the exact arrival claim into the current `RunLease` transaction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_arrival_owner_claim(&mut self) -> Option<crate::ArrivalOwnerClaim> {
+        self.arrival_owner.take()
+    }
+
+    /// Restore an unchanged claim after a retryable destination step.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn restore_arrival_owner_claim(&mut self, claim: crate::ArrivalOwnerClaim) {
+        assert!(self.arrival_owner.replace(claim).is_none());
+    }
+
+    /// Observe whether the exact claimed arrival ingress retains staged work.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_staged_arrival(&self) -> bool {
+        self.arrival_owner
+            .as_ref()
+            .is_some_and(crate::ArrivalOwnerClaim::has_staged)
+    }
+
+    /// Observe whether a claimed arrival must run a high-priority signal first.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_staged_arrival_high_priority_signal(&self) -> bool {
+        self.arrival_owner
+            .as_ref()
+            .is_some_and(crate::ArrivalOwnerClaim::has_staged_high_priority_signal)
+    }
+
+    /// Observe whether a claimed arrival contains a resident system task.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_staged_arrival_system_task_request(&self) -> bool {
+        self.arrival_owner
+            .as_ref()
+            .is_some_and(crate::ArrivalOwnerClaim::has_staged_resident_system_task_request)
+    }
+
     /// Count the resident mailbox root words charged beside selected heap use.
     ///
     /// The selected inbox keeps every message payload in the process RegionSet
@@ -5872,36 +5959,38 @@ impl Process {
         }
     }
 
-    /// Reserve and validate one rootless native stable-producer front.
+    /// Reserve and validate one rootless native arrival front.
     #[doc(hidden)]
-    pub fn prepare_running_rootless_resident_inbox<'drain, 'producer>(
+    pub fn prepare_running_rootless_resident_inbox<'drain>(
         &mut self,
-        front: crate::GuardedResidentStagedFront<'drain, 'producer>,
-    ) -> ResidentRootlessStagedFrontPreparation<'drain, 'producer> {
+        front: crate::GuardedResidentStagedFront<'drain>,
+    ) -> ResidentRootlessStagedFrontPreparation<'drain> {
         self.inbox
             .prepare_selected_rootless_staged_publication(front)
     }
 
-    /// Publish one prevalidated rootless native stable-producer front.
+    /// Publish one prevalidated rootless native arrival front.
     #[doc(hidden)]
-    pub fn publish_running_rootless_resident_inbox<'drain, 'producer>(
+    pub fn publish_running_rootless_resident_inbox<'drain>(
         &mut self,
-        publication: crate::GuardedResidentRootlessStagedPublication<'drain, 'producer>,
-    ) -> Result<bool, crate::GuardedResidentRootlessStagedPublication<'drain, 'producer>> {
+        publication: crate::GuardedResidentRootlessStagedPublication<'drain>,
+    ) -> Result<bool, crate::GuardedResidentRootlessStagedPublication<'drain>> {
         publication.publish_into(&mut self.inbox)
     }
 }
 
 impl Process {
-    /// Seal selected stable-producer admission before owner-exit prefix fold.
+    /// Seal selected arrival admission before owner-exit prefix fold.
     ///
     /// The scheduler immediately follows this with its holder-specific guarded
     /// drain. Keeping the operation purpose-bound prevents a caller from
     /// treating admission closure as a generic inbox lifecycle transition.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn seal_running_resident_inbox_admission(&self) {
-        self.inbox.close_admission();
+    pub fn seal_running_resident_inbox_admission(&mut self) {
+        if let Some(claim) = self.arrival_owner.as_mut() {
+            claim.seal_admission();
+        }
     }
 
     /// Preflight rootless queued relationship cleanup before exit census.
@@ -6023,14 +6112,14 @@ impl Process {
         );
     }
 
-    /// Reserve and validate one selected stable-producer front.
+    /// Reserve and validate one selected arrival front.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn prepare_running_resident_inbox<'drain, 'producer>(
+    pub fn prepare_running_resident_inbox<'drain>(
         &mut self,
         placeholder: ExecutionWord,
-        front: crate::GuardedResidentStagedFront<'drain, 'producer>,
-    ) -> crate::ResidentStagedFrontPreparation<'drain, 'producer> {
+        front: crate::GuardedResidentStagedFront<'drain>,
+    ) -> crate::ResidentStagedFrontPreparation<'drain> {
         self.inbox
             .prepare_selected_guarded_staged_publication(placeholder, front)
     }
@@ -6077,6 +6166,7 @@ impl Process {
 
     /// Seal cross-scheduler ingress and take every entry admitted first.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn close_inbox_and_take_staged(&self) -> Vec<crate::StagedEntry> {
         self.inbox.close_and_take_staged()
     }
@@ -7265,15 +7355,26 @@ impl Process {
     /// Every lifecycle path must use this transition rather than assigning the
     /// status directly. Closing first makes an `Exiting` process incapable of
     /// accepting a later relationship operation or Rustler NIF send, including
-    /// through a stale producer clone retained by a sibling scheduler.
+    /// through a stale default producer or selected ingress route retained by a
+    /// sibling scheduler.
     pub fn transition_to_exiting(&mut self, reason: ExitStatusReason) {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.inbox.close_admission();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Some(claim) = self.arrival_owner.as_mut() {
+            claim.seal_admission();
+        }
         self.status = ProcessStatus::Exiting(reason);
     }
 
     /// Complete process exit, preserving the admission-closed invariant.
     pub fn transition_to_exited(&mut self) {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         self.inbox.close_admission();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Some(claim) = self.arrival_owner.as_mut() {
+            claim.seal_admission();
+        }
         self.status = ProcessStatus::Exited;
     }
 
@@ -7616,6 +7717,8 @@ impl Process {
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             heap,
             inbox: Inbox::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            arrival_owner: None,
             unlink_id_counter: AtomicU64::new(1),
             flags: ProcessFlags {
                 min_heap_size: initial_heap,
@@ -7843,19 +7946,43 @@ impl Process {
 
     /// Messages admitted to this process but not yet received by its body.
     ///
-    /// This includes cross-scheduler staging and native process-home bridges.
+    /// This includes default-profile producer staging and native process-home
+    /// bridges. Selected callers observe accepted but not yet folded arrivals
+    /// through the process's arrival-owner claim under its exact lease.
     /// [`Inbox::message_len`] remains the BEAM-compatible mailbox depth.
     pub fn pending_message_len(&self) -> usize {
-        self.inbox.pending_message_len()
+        let resident = self.inbox.pending_message_len();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let resident = resident
+            .checked_add(
+                self.arrival_owner
+                    .as_ref()
+                    .map_or(0, crate::ArrivalOwnerClaim::pending_message_len),
+            )
+            .expect("resident and accepted arrival message counts fit usize");
+        resident
             + self
                 .rare_opt()
                 .and_then(|rare| rare.native_pending_messages.as_ref())
                 .map_or(0, PendingMessageTracker::len)
     }
 
-    /// Signals admitted to this process but not yet folded or handled.
+    /// Signals visible in this process's resident inbox but not yet handled.
+    ///
+    /// The default profile also includes producer staging. Selected callers
+    /// observe accepted but not yet folded signals through the arrival-owner
+    /// claim under the process's exact lease.
     pub fn pending_signal_len(&self) -> usize {
-        self.inbox.pending_signal_len()
+        let resident = self.inbox.pending_signal_len();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let resident = resident
+            .checked_add(
+                self.arrival_owner
+                    .as_ref()
+                    .map_or(0, crate::ArrivalOwnerClaim::pending_signal_len),
+            )
+            .expect("resident and accepted arrival signal counts fit usize");
+        resident
     }
 
     /// Reserve an arrival-ordered inbox slot for a process-heap message build.

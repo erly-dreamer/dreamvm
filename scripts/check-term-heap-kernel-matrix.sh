@@ -207,6 +207,30 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration \
     --test selected_receive_candidate_source_stability
 require_and_run_exact_test \
+    selected_owner_local_self_send \
+    owner_local_self_send_round_trips_without_installing_ingress \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_call_trace_oracle
+require_and_run_exact_test \
+    selected_arrival_cross_scheduler_wake \
+    bare_receive_process_wakes_on_cross_scheduler_send \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test cross_sched_bare_receive_wakeup
+require_and_run_exact_test \
+    selected_arrival_shutdown_retirement \
+    selected_close_and_shutdown_retire_posted_and_claimed_arrivals \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test cross_sched_bare_receive_wakeup
+require_and_run_exact_test \
+    selected_arrival_taskless_pending_limit \
+    selected_taskless_pending_limit_counts_owner_local_claim \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test cross_sched_bare_receive_wakeup
+require_and_run_exact_test \
     selected_name_export_oracle \
     selected_whereis_and_function_exported_match_current_otp_authority \
     cargo test -p dreamvm-sched --no-default-features \

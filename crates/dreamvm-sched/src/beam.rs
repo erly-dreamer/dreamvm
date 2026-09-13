@@ -386,9 +386,9 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv
         }) {
             Ok(published) => published,
             Err(incident) => {
-                // Message publication and its routed wake commit precede the
-                // only fallible callback. The message is accepted even when
-                // waking the destination scheduler reports an incident.
+                // Message and arrival-notice publication precede the only
+                // fallible callback. The message is accepted even when waking
+                // the destination scheduler reports an incident.
                 crate::host_attachment::retire_panic_contained(incident);
                 true
             }
@@ -1375,6 +1375,9 @@ impl Drop for Scheduler {
         // journal before consuming the embedded kernel authority so no later
         // cleanup unwind can make their typed destinations unreachable.
         let mut effects = std::mem::take(&mut self.on_load_terminal_effects);
+
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.retire_arrival_notices_for_shutdown();
 
         {
             let mut shutdown = self.kernel.consume_embedded_shutdown_authority();
@@ -4431,11 +4434,30 @@ impl Scheduler {
     }
 
     /// Publish initial routes for every resident that predates sibling wiring.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn publish_initial_resident_routes(&mut self, home: usize) {
         let directory = self.kernel.state.pid_directory_handle();
         for (pid, generation, producer) in self.kernel.residents.stopped_resident_routes() {
             let directory_route = directory
                 .prepare_initial_route(&pid, generation, home, producer)
+                .expect("scheduler assembly preflights one exact directory route");
+            let resident_route = self
+                .kernel
+                .residents
+                .install_initial_route(&pid, generation, home)
+                .expect("scheduler assembly updates the same exact resident route");
+            directory_route.publish();
+            resident_route.commit();
+        }
+    }
+
+    /// Publish selected arrival-cell routes without eagerly installing ingress.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn publish_initial_resident_routes(&mut self, home: usize) {
+        let directory = self.kernel.state.pid_directory_handle();
+        for (pid, generation) in self.kernel.residents.stopped_resident_routes() {
+            let directory_route = directory
+                .prepare_initial_route(&pid, generation, home)
                 .expect("scheduler assembly preflights one exact directory route");
             let resident_route = self
                 .kernel
@@ -4852,6 +4874,10 @@ impl Scheduler {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    /// Clone the selected bounded external-ingress `HostOp` sender.
+    ///
+    /// Calling this activates the same kernel-owned ingress lane as the
+    /// default sender above, while preserving selected move-only sources.
     pub fn host_op_bounded_sender(&self) -> dreamvm_node_substrate::SelectedBoundedHostOpSender {
         self.kernel.host_op_bounded_sender()
     }
@@ -5035,12 +5061,21 @@ impl Scheduler {
         self.io.sched_inbox_tx.clone()
     }
 
-    /// Clone this scheduler's exact-route staged-delivery wake sender.
+    /// Clone this scheduler's exact-route PID-control sender.
     #[doc(hidden)]
     pub fn routed_pid_inbox_sender(
         &self,
     ) -> dreamvm_resources::cross_sched::Sender<dreamvm_process::RoutedPidSignal> {
         self.io.routed_pid_inbox_tx.clone()
+    }
+
+    /// Clone this scheduler's selected exact-ingress notice sender.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn arrival_inbox_sender(
+        &self,
+    ) -> dreamvm_resources::cross_sched::Sender<dreamvm_process::ArrivalWakeNotice> {
+        self.io.arrival_inbox_tx.clone()
     }
 
     /// Return the scheduler-inbox wake signal.
@@ -5212,9 +5247,34 @@ impl Scheduler {
             .install_routed_cross_sched_outbox(senders, placement_home);
     }
 
+    /// Install the selected exact-ingress notice topology.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn install_arrival_cross_sched_outbox(
+        &mut self,
+        senders: Vec<
+            dreamvm_resources::cross_sched::Sender<dreamvm_process::ArrivalWakeNotice>,
+        >,
+    ) {
+        self.kernel
+            .state_mut()
+            .install_arrival_cross_sched_outbox(senders);
+    }
+
     /// Whether this scheduler's cross-scheduler inbox is currently empty.
     pub fn cross_sched_inbox_is_empty(&self) -> bool {
-        self.io.sched_inbox_rx.is_empty() && self.io.routed_pid_inbox_rx.is_empty()
+        self.io.sched_inbox_rx.is_empty()
+            && self.io.routed_pid_inbox_rx.is_empty()
+            && {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    self.io.arrival_inbox_rx.is_empty()
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    true
+                }
+            }
     }
 
     /// Park the scheduler for up to `max_wait_ms` milliseconds, waking early on

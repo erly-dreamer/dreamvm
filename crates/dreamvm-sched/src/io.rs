@@ -25,6 +25,8 @@ use dreamvm_node_substrate::{
 use dreamvm_port::{PortIdGenerator, PortTable};
 use dreamvm_process::RoutedPidSignal;
 #[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::ArrivalWakeNotice;
+#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::cross_sched::OwnedBatchDrain;
 use dreamvm_resources::cross_sched::{
     Channel, CrossSchedSignal, Receiver as CrossSchedReceiver, Sender as CrossSchedSender,
@@ -509,9 +511,9 @@ pub struct SchedulerIo {
     ///
     /// A sibling scheduler routing a control to this scheduler holds a clone of
     /// this sender (via [`crate::Scheduler::cross_sched_inbox_sender`]) and
-    /// pushes a [`CrossSchedSignal`] onto it. Production staged delivery uses
-    /// the separate exact-route wake lane below. External-completion wakes and
-    /// controls which have not joined exact PID ingress remain here.
+    /// pushes a [`CrossSchedSignal`] onto it. Selected process delivery uses
+    /// the separate arrival-notice lane below. The default profile's delivery
+    /// compatibility and scheduler controls remain here.
     ///
     /// The sender is held so the receiver outlives every sibling; at N=1 nothing
     /// clones it (no sibling exists) and the inbox is always empty, so the drain
@@ -526,14 +528,24 @@ pub struct SchedulerIo {
     /// empty `Vec` when nothing is queued (every slot at N=1).
     pub sched_inbox_rx: CrossSchedReceiver<CrossSchedSignal>,
 
-    /// Exact-route staged-delivery wake lane: producer half.
+    /// Exact-route PID-control lane: producer half.
     ///
-    /// Every record retains the route observation which selected the producer.
-    /// The receiver re-resolves it before any resident action.
+    /// Every record retains the route observation which selected its target.
+    /// Selected delivery uses its `arrival_inbox_tx`; this lane retains
+    /// scheduler controls such as suspend release and autoload readiness. The
+    /// default profile also uses it for its payload-free delivery wake.
     pub routed_pid_inbox_tx: CrossSchedSender<RoutedPidSignal>,
 
-    /// Exact-route staged-delivery wake lane: single-consumer half.
+    /// Exact-route PID-control lane: single-consumer half.
     pub routed_pid_inbox_rx: CrossSchedReceiver<RoutedPidSignal>,
+
+    /// Selected exact-ingress notice lane: producer half.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub arrival_inbox_tx: CrossSchedSender<ArrivalWakeNotice>,
+
+    /// Selected exact-ingress notice lane: VM-owned consumer half.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub arrival_inbox_rx: CrossSchedReceiver<ArrivalWakeNotice>,
 
     /// Wake signal for the daemon's idle select when a cross-scheduler signal
     /// arrives. Mirrors `dist_inbox_notify`: a sibling that enqueues onto
@@ -615,6 +627,7 @@ pub struct SchedulerIo {
     /// it instead of silently keeping the node alive.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub pending_node_termination: Option<OffHeapTerm>,
+    /// Selected owner of the same deferred node-termination result.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub pending_node_termination: Option<OwnedTerm>,
 
@@ -1031,6 +1044,8 @@ impl SchedulerIo {
         let (dist_inbox_tx, dist_inbox_rx) = DistInbox::new_in_domain(identity_domain.clone());
         let (sched_inbox_tx, sched_inbox_rx) = Channel::<CrossSchedSignal>::new();
         let (routed_pid_inbox_tx, routed_pid_inbox_rx) = Channel::<RoutedPidSignal>::new();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let (arrival_inbox_tx, arrival_inbox_rx) = Channel::<ArrivalWakeNotice>::new();
         let (autoload_tx, autoload_rx) = Channel::<AutoloadPrepared>::new();
         let (code_operation_tx, code_operation_rx) = Channel::<CodeOperationPrepared>::new();
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -1060,6 +1075,10 @@ impl SchedulerIo {
             sched_inbox_rx,
             routed_pid_inbox_tx,
             routed_pid_inbox_rx,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            arrival_inbox_tx,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            arrival_inbox_rx,
             sched_inbox_notify: Arc::new(tokio::sync::Notify::new()),
             autoload_tx,
             autoload_rx,

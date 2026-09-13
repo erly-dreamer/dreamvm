@@ -174,6 +174,18 @@ production table-backed `ResidentOps` binds are deleted. The standalone
 `ProcessTable` remains the process-layer reference backend and direct-test
 fixture; it is not scheduler authority.
 
+Selected arrival now joins that resident boundary. Multi-scheduler delivery
+admits one prepared batch to the destination cell's lazy `ArrivalIngress`, then
+transports a move-only notice which revalidates into the process's sole
+arrival-owner claim and resident `Action`. At N=1, routes remain disabled and
+the same claim retains an owner-local batch without an ingress or notice.
+Transferable reply routes keep nested system-task, liveness, and introspection
+responses valid across owner callbacks. Exact close and scheduler shutdown seal
+and drain or purpose-retire every accepted entry. The selected legacy producer,
+delivery wake, and `StableIngress` bridge are deleted; the default runtime stays
+cfg-isolated. Owner-granted movement and its restamp and transfer fence remain
+separate continuation work.
+
 The selected heap composition extends that same resident boundary.
 `ProcessAdmission` carries one `Process` and its `ProcessHeap` together through
 prepublication, and `ResidentStore` retains them in one fixed-home body.

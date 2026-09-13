@@ -398,7 +398,7 @@ pub enum Signal {
     /// VM-private canonical code check used by selected purge orchestration.
     ///
     /// The request carries no process term. Its allocation-complete reply
-    /// route returns the boolean only through the purge caller's stable ingress.
+    /// route returns the boolean only through the purge caller's exact arrival.
     #[cfg(feature = "term-heap-kernel-migration")]
     InternalSystemTask {
         /// Canonical target-owned system task.
@@ -421,7 +421,7 @@ pub enum Signal {
 
     /// Caller-owned completion of one selected ordered liveness request.
     ///
-    /// This signal is admitted through the requester's stable producer. Its
+    /// This signal is admitted through the requester's arrival authority. Its
     /// fold is the only live protocol path that completes the waiting future.
     #[cfg(feature = "term-heap-kernel-migration")]
     ProcessLivenessReply {

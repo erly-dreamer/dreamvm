@@ -437,31 +437,36 @@ wrapping or panicking. Source-erased visible PID fields carry neither the
 directory generation nor the cell pin and therefore grant no lifecycle, route,
 resident, or reuse authority.
 
-A successful production route lookup clones the existing `Arc<ArrivalCell>` as
-its one pin and borrows the producer retained by that cell. It does not clone a
-second producer authority. Closing and PID reuse cannot reclaim or repurpose
-the old cell while that handle or a reservation derived from it exists. On
+A successful selected route lookup clones the existing `Arc<ArrivalCell>` as
+its lookup pin. Opening selected ingress clones the lazily installed
+`Arc<ArrivalIngress>` retained by that cell into the prepared publication and
+its eventual notice or resident claim. Closing and PID reuse cannot reclaim or
+repurpose the old cell while that handle or a reservation derived from it
+exists. On
 resident cleanup, `Dead` replaces the map's strong cell with an exact-generation
 weak tombstone. The `+P` slot is released once after cleanup even when old pins
 remain, while same-key reuse waits for the last pin to erase the tombstone.
 Publishing and claiming `Closing` happens under the exact PID shard and cell
-locks, but producer sealing does not. The writer snapshots the stable producer,
-releases both directory locks, seals and drains admitted reservations, then
-reacquires the locks and revalidates the pinned generation, source phase, and
-claim. This prevents an admitted NIF send whose trace re-enters the same shard
-from forming a lock cycle with close. Route exhaustion follows the same
-two-phase law and accepts only that exact `Closing` state or the same generation
-already advanced to `Dead` by its cleanup owner.
-Admission revalidates generation, close state, and the accepted route epoch at
-its linearization point. The final arrival-reservation protocol must reuse this
-pinning substrate and prove the same no-ABA lifetime rule.
+locks, but ingress sealing does not. The writer snapshots the installed
+ingress, releases both directory locks, seals admission, then reacquires the
+locks and revalidates the pinned generation, source phase, and claim. Posted
+notices and resident claims separately drain or purpose-retire accepted work
+outside those locks. This prevents an admitted NIF send whose trace re-enters
+the same shard from forming a lock cycle with close. Route exhaustion follows
+the same two-phase law and accepts only that exact `Closing` state or the same
+generation already advanced to `Dead` by its cleanup owner. Admission revalidates
+generation, close state, and the accepted route epoch at its linearization
+point. The typed notice retains that pinned cell through owner classification,
+so the selected route cannot cross a PID-reuse ABA boundary.
 
 The current process-private movement precursor can change either visible phase
-to `Moving` only after revalidating that exact pin. It carries the source phase
-through destination publication, explicit source restoration, and abandoned
-precursor drop. Abandonment restores the source and never releases admission;
-the precursor is not exported as resident movement authority. Route-epoch
-exhaustion instead closes producer admission and enters `Closing` with the
+to `Moving` only after revalidating that exact pin. It refuses any installed
+selected ingress under the same lifecycle lock, because movement does not yet
+own a restamp and transfer fence. It carries the source phase through
+destination publication, explicit source restoration, and abandoned precursor
+drop. Abandonment restores the source and never releases admission; the
+precursor is not exported as resident movement authority. Route-epoch
+exhaustion instead closes ingress admission and enters `Closing` with the
 honest source phase retained. A source-erased PID or copied route fields cannot
 mint this precursor.
 
@@ -518,10 +523,12 @@ from unrelated lanes may be staged, drained, or applied in either order unless
 another BEAM rule creates a causal edge. Priority signals retain their separate
 OTP semantics.
 
-A current owner holding `RunLease` may apply an exact-generation local arrival
-directly. It need not drain remote staging from unrelated sender lanes. A route
-or path change cannot let that shortcut overtake an earlier effect from the
-same lane. Before a migrated sender executes from a new owner, and before a
+A current owner holding `RunLease` may admit an exact-generation local arrival
+to the process's owner-local batch. That batch occupies the same arrival-owner
+slot as a routed claim and is drained by the same resident `Action`; it need not
+touch shared route or ingress state. A route or path change cannot let that
+shortcut overtake an earlier effect from the same lane. Before a migrated
+sender executes from a new owner, and before a
 migrated target exposes a path-changing local shortcut, a consuming transfer
 fence proves that causally prior work from each affected sender-target lane is
 visible or terminally classified. The fence orders those lanes, not the whole
@@ -618,9 +625,11 @@ The protocol obeys these ordering rules:
    and reaches `Closed` only after pending entries have their defined
    disposition.
 
-An owner-local direct application under `RunLease` admits and observes the
-entry in one resident-local transition. It does not enter these shared staged
-frontiers. Its path-change fence still reconciles causally prior same-lane work.
+An owner-local admission under an exact resident lease appends to the
+process-owned arrival claim and publishes or coalesces one `Action`. It does
+not enter these shared staged frontiers. The common guarded drain performs the
+destination import and advances its local batch. Its path-change fence still
+must reconcile causally prior same-lane work before movement is enabled.
 
 The safe physical encoding is selected. The route mutex gates lifecycle and
 lazy ingress installation. Once installed, one ingress-state mutex owns the
@@ -644,24 +653,22 @@ lane lock. Only then does the VM drop the root. A terminal old-cell notice is
 inert and drops only its exact pin. A live `Posted` notice cannot be discarded
 as transport cleanup.
 
-The production direct cut remains open. It must join owner take, real mailbox
-fold, drain and park, movement restamping, close and reuse, notice transport,
-and `ResidentStore` and `RunLease` authority in one transition rather than
-replacing `InboxProducer` alone. Production Loom and fault proof must cover
-producer versus drain, clear versus stage, park versus stage, migration versus
-stage, close versus stage, stale route retry, PID reuse, generation exhaustion,
-destination takeover, owner-batch panic recovery, and the PID directory's weak-
-tombstone lifecycle.
+The selected production cut joins owner take, real mailbox fold, drain and
+park, close and reuse, typed notice transport, and `ResidentStore` and
+`RunLease` authority. The default runtime keeps its legacy producer and wake
+behind the opposite feature boundary. A multi-scheduler admission publishes
+its complete entry before the notice, then advances source activity before the
+wake callback. The receiver revalidates the notice into one process-held claim
+and `Action`. Retry restores the exact guarded front; fatal close and scheduler
+shutdown drain or purpose-retire the accepted prefix outside locks. At N=1 the
+same process-held claim owns an allocation-free local batch and no shared route
+or ingress is installed.
 
-ADR 0051 permits the resident, membership, attachment, lease, and
-owner-granted movement authority to switch first while `InboxProducer` remains
-the sole ingress and the routed wake remains only a prompt. Every resident-side
-fold, mutation, and close or transfer preparation then derives from
-`RunLease`. Park, close, or transfer consumes or disarms that lease into the
-exact disposition or quiescence authority before its terminal transaction. The
-later ingress transition still joins every operation named above and deletes
-the old producer and prompt atomically; it cannot replace ingress beside a
-table-owned consumer.
+Owner-granted movement and transfer remain open. The selected precursor refuses
+an installed ingress rather than creating a second restamp or fence authority.
+When movement is implemented, it must consume the existing arrival-owner and
+route generations, preserve sender-target order, and leave no compatibility
+producer or wake selector beside the selected path.
 
 ## Run lease, register publication, and migration
 

@@ -1092,7 +1092,7 @@ impl Scheduler {
         }
     }
 
-    /// Apply the full holder and status wake policy after stable ingress is
+    /// Apply the full holder and status wake policy after arrival is
     /// drained. `false` retains selected system-task roots which need a
     /// purpose-bound service retry rather than an allocating ordinary wake.
     fn finish_drained_resident_signal_wakeup(
@@ -1748,7 +1748,7 @@ impl Scheduler {
     /// Serve an ordered liveness barrier for a process whose continuation must
     /// remain parked.
     ///
-    /// The routed wake has already ingested the target's stable producer. The
+    /// The target's arrival owner has already folded the accepted prefix. The
     /// ordinary signal fold therefore observes every prior message and signal
     /// before the barrier. It neither polls nor cancels a pending trap and it
     /// never enters bytecode. A bounded deferred-message build republishes its
@@ -1983,11 +1983,11 @@ impl Scheduler {
         }
     }
 
-    /// Drain exact staged-delivery wakes, then raw cross-scheduler controls.
+    /// Drain selected arrival notices, exact PID controls, and raw controls.
     ///
-    /// Exact wakes are coherently re-resolved before any resident action. Raw
-    /// records retain the compatibility routing needed by controls and
-    /// external-completion wakes which have not joined exact PID ingress.
+    /// Arrival notices and exact controls are coherently re-resolved before any
+    /// resident action. Raw records retain default compatibility and the
+    /// scheduler controls which intentionally remain outside PID ingress.
     ///
     /// Called at slot entry from [`Self::run_one`], ordered alongside
     /// [`Self::drain_dist_inbox`] / [`Self::drain_host_ops`] and before
@@ -2003,6 +2003,13 @@ impl Scheduler {
     /// `resume_completed_traps` pass has already run by the time they do.
     pub(super) fn drain_scheduler_inbox(&mut self) -> bool {
         let mut applied = false;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Some(notice) = self.io.arrival_inbox_rx.take_front() {
+            applied = true;
+            #[cfg(feature = "test-observability")]
+            self.work_observation.record_cross_home_process_signal();
+            self.apply_arrival_notice(notice);
+        }
         let routed = self.io.routed_pid_inbox_rx.drain();
         for signal in routed {
             applied = true;
@@ -2032,16 +2039,65 @@ impl Scheduler {
         if let Some(signal) = self.io.sched_inbox_rx.take_front() {
             applied = true;
             #[cfg(feature = "test-observability")]
-            if matches!(&signal, CrossSchedSignal::Wake { .. }) {
-                self.authority_observation.record_wake_drain();
-            }
-            #[cfg(feature = "test-observability")]
             if Self::is_forwardable_cross_sched(&signal) {
                 self.work_observation.record_cross_home_process_signal();
             }
             self.apply_cross_sched_signal(signal);
         }
         applied
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn apply_arrival_notice(&mut self, notice: dreamvm_process::ArrivalWakeNotice) {
+        let notice = match self.kernel.state().re_resolve_pid_route(notice.route()) {
+            PidRouteRelation::Current => notice,
+            PidRouteRelation::Superseded { current } => match notice.restamp(current) {
+                Ok(notice) => notice,
+                Err(notice) => {
+                    self.retire_arrival_notice(notice);
+                    return;
+                }
+            },
+            PidRouteRelation::NotLive
+            | PidRouteRelation::StaleGeneration
+            | PidRouteRelation::StaleProducer
+            | PidRouteRelation::FutureEpoch
+            | PidRouteRelation::CorruptTransition
+            | PidRouteRelation::UnexpectedMoving => {
+                self.retire_arrival_notice(notice);
+                return;
+            }
+        };
+        let Some(claim) = notice.into_owner_claim() else {
+            return;
+        };
+        self.kernel.with_resident_owner(|owner| {
+            dreamvm_process::ResidentOwner::commit_arrival_owner_claim(owner, claim)
+        });
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn retire_arrival_notice(&mut self, notice: dreamvm_process::ArrivalWakeNotice) {
+        let retired = notice.retire_for_shutdown();
+        if retired.is_empty() {
+            return;
+        }
+        let mut containment = crate::process_kernel::contain_failed_resident_staged_front(
+            retired, None,
+        );
+        if let Err(incident) = self.kernel.with_resident_owner(|owner| {
+            crate::process_kernel::commit_contained_staged_failures(owner, &mut containment)
+        }) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn retire_arrival_notices_for_shutdown(&mut self) {
+        let notices = self.io.arrival_inbox_rx.close_and_drain_owned();
+        for notice in notices {
+            self.retire_arrival_notice(notice);
+        }
     }
 
     /// Settle scheduler-owned effects from a completed distribution
@@ -2226,6 +2282,22 @@ impl Scheduler {
             dreamvm_process::PendingWorkKind::PendingSignals => process.pending_signal_len(),
         })?;
         (pending as u64 >= limit.get()).then_some(limit)
+    }
+
+    /// Apply the production taskless pending-work observation for selected
+    /// integration evidence without first folding resident arrival work.
+    #[cfg(all(
+        feature = "term-heap-kernel-migration",
+        feature = "test-observability"
+    ))]
+    #[doc(hidden)]
+    pub fn test_taskless_pending_limit_reached(
+        &mut self,
+        pid: &DreamPid,
+        kind: dreamvm_process::PendingWorkKind,
+    ) -> Option<dreamvm_process::PendingWorkLimit> {
+        self.claim_test_resident_home();
+        self.taskless_queue_limit_reached(pid, kind)
     }
 
     /// Build the frame-less fallback reply for a parked introspect request on a
@@ -2818,11 +2890,6 @@ impl Scheduler {
     fn apply_local_routed_pid_signal(&mut self, routed: RoutedPidSignal) {
         let (route, signal) = routed.into_parts();
         match signal {
-            CrossSchedSignal::Wake { target: _ } => {
-                let _ = self.kernel.commit_routed_resident_action(
-                    dreamvm_process::PreparedResidentPostleaseReconcile::stable_ingress(route),
-                );
-            }
             CrossSchedSignal::ReleaseSuspend { target, suspender } => {
                 if self.local_pid_key(&target).is_none() {
                     return;
@@ -2863,25 +2930,18 @@ impl Scheduler {
         }
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn apply_staged_delivery_wake(&mut self, target: DreamPid) {
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            let _ = target;
+        let Some(key) = self.local_pid_key(&target) else {
             return;
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let Some(key) = self.local_pid_key(&target) else {
-                return;
-            };
-            #[cfg(feature = "fault-inject")]
-            dreamvm_resources::fault_inject::point(
-                dreamvm_resources::fault_inject::Point::BeforeWakeIngest,
-            );
-            self.kernel
-                .with_resident_ops(|residents| residents.ingest(&key));
-            self.kernel.queue_wakeup(target);
-        }
+        };
+        #[cfg(feature = "fault-inject")]
+        dreamvm_resources::fault_inject::point(
+            dreamvm_resources::fault_inject::Point::BeforeWakeIngest,
+        );
+        self.kernel
+            .with_resident_ops(|residents| residents.ingest(&key));
+        self.kernel.queue_wakeup(target);
     }
 
     /// Apply one raw scheduler-control or compatibility record.
@@ -2895,8 +2955,16 @@ impl Scheduler {
         // the PID's fixed admission home. A single-scheduler VM has no sibling
         // route, so this guard is inert there.
         if Self::is_forwardable_cross_sched(&signal) {
-            #[cfg(feature = "test-observability")]
+            #[cfg(all(
+                feature = "test-observability",
+                not(feature = "term-heap-kernel-migration")
+            ))]
             let is_wake = matches!(&signal, CrossSchedSignal::Wake { .. });
+            #[cfg(all(
+                feature = "test-observability",
+                feature = "term-heap-kernel-migration"
+            ))]
+            let is_wake = false;
             let target_pid = signal.target();
             if target_pid
                 .local_parts(self.kernel.state().identity_domain())
@@ -3629,6 +3697,7 @@ impl Scheduler {
             // belongs to another fixed owner, so here the target is resident (or a genuinely dead
             // pid, for which `ingest` is a no-op and the wakeup harmlessly finds
             // no process).
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             CrossSchedSignal::Wake { target } => {
                 self.apply_staged_delivery_wake(target);
             }

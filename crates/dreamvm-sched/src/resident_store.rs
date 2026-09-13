@@ -771,7 +771,7 @@ pub(crate) struct PendingResidentServiceRetry {
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingResidentServiceKind {
-    /// Stable ingress or selected parked system work.
+    /// Selected arrival drain or parked system work.
     General,
     /// Same-IP operand-local semantic continuation.
     LexicalSemantic,
@@ -1224,11 +1224,17 @@ pub(crate) struct PreparedPendingResident {
     insert: bool,
 }
 
+impl PreparedPendingResident {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn address(&self) -> ResidentAddress {
+        self.address
+    }
+}
+
 /// Allocation-complete owner-private preparation for one selected resident
 /// transaction.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum PreparedResidentReconcile {
-    StableIngress(PreparedPendingResident),
     Semantic {
         address: ResidentAddress,
         cause: dreamvm_process::ResidentPostleaseReconcileCause,
@@ -3271,27 +3277,8 @@ impl ResidentStore {
         {
             return Err(request);
         }
-        let stable_ingress = matches!(
-            request.cause(),
-            dreamvm_process::ResidentPostleaseReconcileCause::StableIngress
-        );
-        let insert = if stable_ingress {
-            let Ok(insert) = self.pending_action.prepare_insert(address.slot) else {
-                return Err(request);
-            };
-            Some(insert)
-        } else {
-            None
-        };
         let (_, cause) = request.into_parts();
-        Ok(match insert {
-            Some(insert) => PreparedResidentReconcile::StableIngress(PreparedPendingResident {
-                address,
-                kind: PendingResidentKind::Action,
-                insert,
-            }),
-            None => PreparedResidentReconcile::Semantic { address, cause },
-        })
+        Ok(PreparedResidentReconcile::Semantic { address, cause })
     }
 
     /// Nominate a resident for a slot-boundary wake.
@@ -3317,7 +3304,7 @@ impl ResidentStore {
         self.index.len()
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn stopped_resident_routes(
         &self,
     ) -> Vec<(
@@ -3337,6 +3324,20 @@ impl ResidentStore {
                         body.process.inbox.producer(),
                     )
                 })
+            })
+            .collect()
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn stopped_resident_routes(&self) -> Vec<(Pid, DirectoryGeneration)> {
+        self.arena
+            .iter()
+            .filter_map(|slot| {
+                let body = slot.body.as_ref()?;
+                let generation = slot.directory_generation?;
+                slot.route_epoch
+                    .is_none()
+                    .then(|| (body.process.pid.clone(), generation))
             })
             .collect()
     }
@@ -7342,27 +7343,8 @@ impl ActiveBeamResidentScope<'_> {
         {
             return Err(request);
         }
-        let stable_ingress = matches!(
-            request.cause(),
-            dreamvm_process::ResidentPostleaseReconcileCause::StableIngress
-        );
-        let insert = if stable_ingress {
-            let Ok(insert) = self.store.pending_action.prepare_insert(address.slot) else {
-                return Err(request);
-            };
-            Some(insert)
-        } else {
-            None
-        };
         let (_, cause) = request.into_parts();
-        Ok(match insert {
-            Some(insert) => PreparedResidentReconcile::StableIngress(PreparedPendingResident {
-                address,
-                kind: PendingResidentKind::Action,
-                insert,
-            }),
-            None => PreparedResidentReconcile::Semantic { address, cause },
-        })
+        Ok(PreparedResidentReconcile::Semantic { address, cause })
     }
 
     pub(crate) fn commit_pending(&mut self, prepared: PreparedPendingResident) {
@@ -8995,6 +8977,7 @@ mod tests {
         (pid, generation)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn initial_route_adoption_is_store_first_and_rollback_armed() {
         let (mut state, mut store) = runtime_state_and_store(2);
@@ -9052,7 +9035,7 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     #[test]
     fn beam_child_admission_joins_parent_pending_index_and_directory() {
         let (mut state, mut store) = runtime_state_and_store_with_limit(0, 2);

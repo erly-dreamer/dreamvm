@@ -65,7 +65,7 @@ fn taskless_store_proof_has_no_recursive_reborrow_surface() {
 }
 
 #[test]
-fn stable_front_and_deferred_operations_finish_inside_one_scope() {
+fn arrival_front_and_deferred_operations_finish_inside_one_scope() {
     let kernel = include_str!("../src/process_kernel.rs");
     let drain = declaration_body(kernel, "pub(crate) fn drain_selected_resident_staging(");
     let match_marker = "let transaction = match kind {";
@@ -89,6 +89,8 @@ fn stable_front_and_deferred_operations_finish_inside_one_scope() {
     assert!(taskless.contains("install_running_resident_inbox_publication"));
     assert!(taskless.contains("into_postcommit_parts"));
     assert!(taskless.contains("transaction.restore_retry(entry)"));
+    assert!(taskless.contains("transaction.restore_and_take_owner_claim()"));
+    assert!(taskless.contains("transaction.commit_and_take_owner_claim()"));
     assert!(taskless.contains("TasklessResidentStagedDrainStep::Published"));
     let scope = taskless
         .find("with_taskless_action_gc_scope")
@@ -99,10 +101,23 @@ fn stable_front_and_deferred_operations_finish_inside_one_scope() {
     let publish = taskless
         .find("prepare_scheduler_resident_inbox_postcommit")
         .expect("the exact process publishes its postcommit work");
-    let commit = taskless
-        .find("transaction.commit()")
-        .expect("the FIFO claim commits last");
+    let success = taskless
+        .find("Ok((postcommit, obsolete_failure)) => {")
+        .expect("the successful taskless install remains explicit");
+    let commit = success
+        + taskless[success..]
+            .find("transaction.commit_and_take_owner_claim()")
+            .expect("the FIFO front commits while retaining its arrival owner");
+    let restore = commit
+        + taskless[commit..]
+            .find("process.restore_arrival_owner_claim(owner)")
+            .expect("the successful taskless front restores its arrival owner");
+    let published = restore
+        + taskless[restore..]
+            .find("TasklessResidentStagedDrainStep::Published")
+            .expect("the restored owner precedes the published result");
     assert!(scope < install && install < publish && publish < commit);
+    assert!(commit < restore && restore < published);
 
     let after_rooted_match = &drain[inner_match_at + rooted_match.len()..];
     let native_at = after_rooted_match

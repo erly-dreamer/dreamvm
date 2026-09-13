@@ -438,31 +438,29 @@ already enforces. Reservation and shrink policy remain an integrated density
 gate because measured growth left spare geometric capacity.
 
 The [ArrivalIngress physical choice](../perf/runs/arrival-ingress-choice-2026-08-11.md)
-also selects a route mutex plus one lazy ingress-state mutex. The latter owns
-admission, staged work, accepted and observed frontiers, wake state, admitted
-NIF reservations, and begun owner batches. Move-only wake claims and notices
-are coalescible prompts, and a queued-count atomic is only an optimistic hint.
-The packed-atomic challenger is rejected below the two-percent threshold with
-no requested-byte density benefit. No scheduler consumes this design yet.
-Production still must join it to the resident store, real mailbox folding and
-OTP signal effects, owner-batch panic recovery, the directory's weak-tombstone
-lifecycle, movement, park, close, transfer, and nonwrapping generations. The
-ordinary N=1 owner-local path retains zero shared ingress work; once external
-ingress installs the cohort, this layer must reconcile it before park or owner
-change.
+selected the route mutex plus one lazy ingress-state mutex now used by the
+selected runtime. The ingress owns admission, staged work, accepted and
+observed frontiers, wake state, admitted reservations, and begun owner batches.
+Move-only wake claims and notices are coalescible prompts, and a queued-count
+atomic is only an optimistic hint. The packed-atomic challenger was rejected
+below the two-percent threshold with no requested-byte density benefit. A
+notice is revalidated into the process's arrival-owner claim, which the
+resident `Action` consumer drains under `RunLease`. The N=1 path retains its
+batch in the same process-owned claim without installing a shared route,
+ingress, or notice.
 
-Each future queued notice owns an exact old-cell pin plus its route and wake
+Each queued notice owns an exact old-cell pin plus its route and wake
 stamp. Movement holds the episode. Finish installs the destination route and
 rearms the same wake generation under the route and ingress locks. The armed
 claim then captures and posts one current-route replacement before eventual
 resident and runnable publication. Stale stamps cannot target a fresh cell.
 
-The VM first terminalizes every cell. While it retains the sole strong
-transport root, it calls `NoticeTransport::shutdown()`. That call returns typed
-batches for scheduler classification outside lane locks. Only then does the VM
-drop the root. Terminal old-cell notices are inert and release only their own
-pins; no live `Posted` notice may disappear during transport cleanup. These
-laws remain production integration work.
+Scheduler teardown first terminalizes resident and cell admission. While it
+retains the typed arrival receiver, it closes and drains that receiver, then
+classifies returned notices outside lane locks. Terminal old-cell notices are
+inert and release only their own pins; a live `Posted` notice is purpose-retired
+with its accepted entries. Full owner-granted movement and transfer remain
+separate continuation work.
 
 Runtime composition derives `ProcessServices` from `ProcessState` and roots the
 resulting handle beside `ProcessState` and the resident Store. Each production
@@ -1487,7 +1485,7 @@ is:
   source and attempts that reply. It retains the chronological first hostile
   destructor or publication incident, still attempts the later operation, and
   feeds the exact payload into fail-closed owner exit.
-- A retryable stable-ingress or reply preparation failure installs one
+- A retryable arrival-drain or reply preparation failure installs one
   coalesced `Service` nomination beside the resident. Admission reserves the
   service index to the live-resident bound, so accepting work never depends on
   a later index allocation. The scheduler observes this marker without
@@ -1497,7 +1495,8 @@ is:
   deadline. An immediate General nomination resets both backoff fields. Owner
   exit removes the weaker service purpose.
 - The retained marker is the sole retry authority. An unrelated local or
-  routed wake may fold newly admitted ingress and fatal signals, but it cannot
+  routed arrival `Action` may fold newly admitted ingress and fatal signals,
+  but it cannot
   consume accepted system-task roots before the Service deadline. A running
   BEAM resident with that marker parks before user code. The due driver grants
   one completion attempt and removes the marker only after the reply batch is
@@ -1630,16 +1629,21 @@ both transitions.
 A pid's initial placement is resolved from `pid.id() % scheduler_count`. A
 per-VM static override records a resident whose actual admission home differs
 from that base resolver. Delivery does not treat either projection as resident
-authority. It first checks the local physical resident map. On a miss it
-resolves one exact PID route, stages the payload or signal through that route's
-stable producer, and posts a typed wake carrying the same directory generation,
-route epoch, producer, and state observation. The raw `CrossSchedSignal` lane
-remains for scheduler and PID controls which have not yet joined exact ingress.
+authority. In a multi-scheduler VM, a sender resolves one exact PID route,
+admits the complete payload or signal to its lazy `ArrivalIngress`, and commits
+one typed notice when the accepted frontier first becomes nonquiet. The
+receiver re-resolves that notice, installs its exact arrival-owner claim and
+resident `Action`, and folds the claimed batch under `RunLease`. Nested
+system-task, liveness, and introspection replies prepare a transferable route,
+so a reply committed by another owner never relies on the preparing
+scheduler's local shortcut. The raw `CrossSchedSignal` lane remains only for
+scheduler controls such as suspend release and autoload readiness.
 
-The receiving scheduler re-resolves an exact wake before acting. A current
-observation applies only to a physical resident. A superseded observation is
-restamped and reposted before resident mutation. Terminal or corrupt relations
-fail closed. There is no migration request, split-record payload, transit
+With one scheduler, routes remain disabled. Exact resident-address
+revalidation appends the prebuilt batch to the process's same arrival-owner
+slot and coalesces its `Action`; it does not create an `Arc`, ingress, route, or
+notice. Stale or exiting targets return the intact batch to purpose-specific
+retirement. There is no migration request, split-record payload, transit
 buffer, or interval where a route names a destination whose resident has not
 arrived.
 
@@ -2375,13 +2379,13 @@ raw Term root list, an aggregate mailbox root list, or a second RegionSet scan.
 The default collector transition, dynamic native statepoints, remaining
 root-bearing publishers, and final all-holder closure are still open.
 
-The selected stable-producer consumer admits rootless identity signals and
+The selected arrival-owner consumer admits rootless identity signals and
 rooted message or signal recipes for BEAM and taskless destinations. One exact
 resident lease reserves and prevalidates the inbox transition, admits the
 complete destination root inventory, installs every owned role, and publishes
 through the process-owned postcommit terminal. The guarded front stays live
-through publication. A permanent failure closes producer admission, retires
-the current source and staged suffix outside the producer lock, and carries
+through publication. A permanent failure closes ingress admission, retires
+the current source and staged suffix outside the ingress lock, and carries
 scalar `system_limit` into the selected exit authority. Pending-spawn work
 waits for activation. A rooted front for a native fiber or Rust host remains
 parked until that holder gains a complete selected root inventory.
@@ -2405,7 +2409,7 @@ it always runs after the prepared close.
 Representation capacity escalates once to rootless `system_limit`, suppressing
 sequence-trace label fanout so the containment terminal cannot repeat the
 failed rooted detach. Before the relationship snapshot, BEAM and taskless
-preparation seal the stable producer and fold its admitted prefix under the
+preparation seal the arrival-owner claim and fold its admitted prefix under the
 destination holder's complete inventory. Fiber, Rust-host, and pending-spawn
 terminals settle or complete their exact holder before entering fanout retry.
 A ready native or Rust-host terminal first removes its exact external holder
@@ -2416,7 +2420,7 @@ finite deadline, while structural failures retain the prepared close for
 contained physical retirement. Holder and pending-plan destructors are
 contained, and the chronologically first panic is replayed only after physical
 resident close.
-The active BEAM cut now seals and folds its current stable producer under the
+The active BEAM cut now seals and folds its current arrival-owner claim under the
 complete running inventory, then moves the terminal directly into the
 pre-reserved owner-exit FIFO before releasing the outer lease. Off-slot exits
 use the same path. The due claim is the sole authority that may construct the
@@ -2440,8 +2444,9 @@ retry wake. Ready startup runtimes consume no reason; non-ready startup
 and live Rust-host terminals now have named startup, callback, and attachment
 roles in the lower pre-reserved fanout. The scheduler consumes those roles and
 retains the complete prepared close across host deferral. Its final publication
-tail uses allocation-complete inbox, wake, fiber-cancellation, and distribution
-batches, with the signal and routed wake guarded as one durable admission.
+tail uses allocation-complete inbox, arrival, fiber-cancellation, and
+distribution batches, with each signal and arrival notice guarded as one
+durable admission.
 The selected feature always includes the BEAM owner. Its fibers therefore
 complete through the interpreter trap poller and carry the prepared terminal
 through `DrivenBeam` into scheduler cleanup. The direct `ProcessKernel`
@@ -2757,10 +2762,12 @@ stopped-scheduler merges. Classification and action conservation use checked
 sums and return no result after either recorded or merge-time precision loss.
 
 These names are deliberately narrower than the candidate architecture nouns.
-The current runtime has a per-PID route epoch and an exact observation on
-staged-delivery wakes, but no production monotonic arrival-to-drain wake
-sequence. The selected future sequence is not yet installed.
-It also has no scheduler-local dirty register bank copied into a process-owned
+The selected runtime now has a monotonic accepted-to-observed frontier in each
+installed `ArrivalIngress`. One move-only claim covers a nonquiet generation;
+its notice and resident `Action` are prompts, and the process-held owner claim
+is the sole drain authority. The default runtime retains the older routed-wake
+observations behind its feature boundary. The runtime still has no
+scheduler-local dirty register bank copied into a process-owned
 bank at a statepoint. `Task::interp` owns the register file continuously; a
 schedule boundary exposes that resident state. The counters make those current
 facts measurable without inventing the remaining protocol state.

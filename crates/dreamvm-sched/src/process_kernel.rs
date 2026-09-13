@@ -2578,9 +2578,10 @@ fn finish_selected_lease_disposition(
 
 /// Consume the exact lease which folded one selected resident Action.
 ///
-/// Stable ingress either makes a BEAM resident runnable immediately or moves
-/// the remaining native, parked, or semantic work to the pre-sized Service
-/// authority. A retry keeps Action indexed and restores the exact origin.
+/// Selected arrival ownership either makes a BEAM resident runnable
+/// immediately or moves the remaining native, parked, or semantic work to the
+/// pre-sized Service authority. A retry keeps Action indexed and restores the
+/// exact origin.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn finish_selected_staged_action_lease(
     mut lease: RunLease<'_>,
@@ -3595,12 +3596,15 @@ impl ResidentCallbackContext<'_, '_> {
         module: AtomIndex,
     ) -> Result<dreamvm_resources::ProcessLivenessWait, ()> {
         let (ack, wait) = dreamvm_resources::ProcessLivenessAck::channel();
-        let reply = self
-            .state
-            .prepare_resident_delivery_route(requester)?
-            .ok_or(())?
-            .prepare_process_liveness_reply(ack)?;
-        let request = match self.state.prepare_resident_delivery_route(target)? {
+        let request_route = self.state.prepare_resident_delivery_route(target)?;
+        let reply_route = if request_route.is_some() {
+            self.state
+                .prepare_transferable_resident_delivery_route(requester)?
+        } else {
+            self.state.prepare_resident_delivery_route(requester)?
+        };
+        let reply = reply_route.ok_or(())?.prepare_process_liveness_reply(ack)?;
+        let request = match request_route {
             Some(route) => route.prepare_internal_system_task_request(
                 SystemTaskKind::CheckProcessCode { module },
                 reply,
@@ -5408,6 +5412,8 @@ impl ResidentCallbackContext<'_, '_> {
         if fully_clear {
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             self.residents.queue_wakeup(target);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let _ = target;
         }
         Some(total)
     }
@@ -5670,14 +5676,8 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         use dreamvm_process::ResidentPostleaseReconcileCause;
 
         match prepared {
-            PreparedResidentReconcile::StableIngress(prepared) => {
-                self.residents.commit_pending(prepared);
-            }
             PreparedResidentReconcile::Semantic { address, cause } => {
                 let dist_cleanup = match cause {
-                    ResidentPostleaseReconcileCause::StableIngress => {
-                        unreachable!("stable ingress uses the coalesced action index")
-                    }
                     ResidentPostleaseReconcileCause::ReleaseSuspend { suspender } => {
                         self.write_exact_process_by_status(address, |process| {
                             if process
@@ -5725,6 +5725,74 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_arrival_owner_claim(&mut self, claim: dreamvm_process::RoutedArrivalOwnerClaim) {
+        let target = claim.route().key().pid().clone();
+        assert_eq!(
+            claim.action().route(),
+            claim.route(),
+            "an arrival claim retains its exact-route Action proof"
+        );
+        assert!(matches!(
+            self.state.re_resolve_pid_route(claim.route()),
+            dreamvm_process::PidRouteRelation::Current
+        ));
+        let prepared = self
+            .residents
+            .prepare_pending_pid(&target, crate::resident_store::PendingResidentKind::Action)
+            .expect("resident seating reserves one exact arrival Action entry");
+        let installed = self
+            .write_process_by_status(&target, |process| {
+                process.install_arrival_owner_claim(claim)
+            })
+            .expect("an arrival owner claim retains its exact resident");
+        assert!(installed, "one ingress generation installs one owner claim");
+        self.residents.commit_pending(prepared);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_owner_local_arrival(
+        &mut self,
+        target: &DreamPid,
+        batch: dreamvm_process::PreparedOwnerLocalArrivalBatch,
+    ) -> std::thread::Result<dreamvm_process::OwnerLocalArrivalCommit> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let prepared = match self
+                .residents
+                .prepare_pending_pid(target, crate::resident_store::PendingResidentKind::Action)
+            {
+                Ok(prepared) => prepared,
+                Err(_) => {
+                    return dreamvm_process::OwnerLocalArrivalCommit::Rejected(batch);
+                }
+            };
+            let address = prepared.address();
+            let mut batch = Some(batch);
+            let accepted = match self.write_exact_process_by_status(address, |process| {
+                process.commit_owner_local_arrival(
+                    batch
+                        .take()
+                        .expect("one exact local arrival retains its prepared batch"),
+                )
+            }) {
+                Ok(Ok(_new_claim)) => true,
+                Ok(Err(rejected)) => {
+                    batch = Some(rejected);
+                    false
+                }
+                Err(_) => false,
+            };
+            if accepted {
+                self.residents.commit_pending(prepared);
+                dreamvm_process::OwnerLocalArrivalCommit::Accepted
+            } else {
+                dreamvm_process::OwnerLocalArrivalCommit::Rejected(
+                    batch.expect("a refused local arrival returns its exact prepared batch"),
+                )
+            }
+        }))
     }
 
     fn take_monitor_tag(
@@ -7038,7 +7106,7 @@ pub(crate) enum SelectedInboundChannelAliasPublication {
     },
 }
 
-/// Owner-side result of consuming one selected stable-producer front.
+/// Owner-side result of consuming one selected arrival front.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum ResidentStagedDrainOutcome {
     /// The exact resident no longer exists.
@@ -7050,8 +7118,8 @@ pub(crate) enum ResidentStagedDrainOutcome {
     },
     /// One introspection request committed at its exact FIFO position.
     ///
-    /// The guarded producer suffix remains untouched. The owner must service
-    /// the installed request before redriving stable ingress.
+    /// The guarded arrival suffix remains untouched. The owner must service
+    /// the installed request before redriving arrival.
     IntrospectBoundary {
         /// At least one committed prefix source retired a contained owner.
         retirement_incident: bool,
@@ -7156,7 +7224,7 @@ enum ActiveSelectedStagingDrain {
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-fn contain_failed_resident_staged_front(
+pub(crate) fn contain_failed_resident_staged_front(
     retired: Vec<StagedEntry>,
     current_system_task_failure: Option<dreamvm_process::PreparedResidentSignalDelivery>,
 ) -> ResidentRootlessStagedFatalContainment {
@@ -7171,7 +7239,7 @@ fn contain_failed_resident_staged_front(
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-fn commit_contained_staged_failures(
+pub(crate) fn commit_contained_staged_failures(
     owner: &mut impl dreamvm_process::ResidentOwner,
     containment: &mut ResidentRootlessStagedFatalContainment,
 ) -> std::thread::Result<()> {
@@ -7388,7 +7456,7 @@ pub(crate) enum SelectedDistSpawnReplyPublication {
     },
 }
 
-/// Move-only completion of one installed selected stable-producer front.
+/// Move-only completion of one installed selected arrival front.
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 struct InstalledRunningResidentInboxPublication<'roots> {
     postcommit: SchedulerResidentInboxPostcommitPublication,
@@ -7423,7 +7491,7 @@ fn retire_obsolete_system_task_failure(
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(failure)))
 }
 
-/// Install one prepared stable-producer front under exact roots.
+/// Install one prepared arrival front under exact roots.
 ///
 /// The prepared variant owns all message, recipe, and identity-specific
 /// validation. Holder code supplies only its complete inventory. The heap
@@ -11744,7 +11812,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(run(lease, RunningRootInventory::new(scope, plan)))
     }
 
-    /// Fold the sealed stable-producer prefix while the active task still
+    /// Fold the sealed arrival prefix while the active task still
     /// contributes its exact running roots.
     ///
     /// A recoverable install rejection restores the guarded front. The outer
@@ -11774,8 +11842,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let pid = resident.process().pid.clone();
         assert!(!hosts.contains(&pid));
         assert!(!fibers.contains(&pid));
-        let producer = resident.process().inbox.producer();
-        let mut drain = producer.begin_guarded_resident_drain();
+        let Some(owner) = resident.process_mut().take_arrival_owner_claim() else {
+            if resident.has_current_pending_action() {
+                resident.complete_current_pending_action();
+            }
+            return ActiveSelectedStagingDrain::Drained {
+                preclose_panic: None,
+            };
+        };
+        let mut drain = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
         let mut preclose_panic = None;
         loop {
             let Some(front) = drain.claim_front() else {
@@ -11792,7 +11867,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     transaction
                 }
                 dreamvm_process::ResidentStagedFrontPreparation::Retry(front) => {
-                    drop(front);
+                    let owner = front.restore_and_take_owner_claim();
+                    resident.process_mut().restore_arrival_owner_claim(owner);
                     return ActiveSelectedStagingDrain::Parked { preclose_panic };
                 }
                 dreamvm_process::ResidentStagedFrontPreparation::Fatal(front) => {
@@ -11861,6 +11937,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 );
                             }
                             transaction.restore_retry(entry);
+                            let owner = transaction.restore_and_take_owner_claim();
+                            resident.process_mut().restore_arrival_owner_claim(owner);
                             return ActiveSelectedStagingDrain::Parked { preclose_panic };
                         }
                         Err(()) => {
@@ -15236,14 +15314,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         );
                     }
                 };
-                PendingResidentSend::BeamPreparing {
+                return RunningResidentSendSettlement::Retry(PendingResidentSend::BeamPreparing {
                     request,
                     destination,
                     trace_target,
                     operation,
                     routes,
                     ordinary,
-                }
+                });
             }
             PendingResidentSend::BeamPreparing {
                 request,
@@ -25198,11 +25276,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .state
                     .prepare_resident_delivery_route(&task_target)
                     .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
-                let reply_route = self
-                    .context
-                    .state
-                    .prepare_resident_delivery_route(&requester)
-                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                let reply_route = if request_route.is_some() {
+                    self.context
+                        .state
+                        .prepare_transferable_resident_delivery_route(&requester)
+                } else {
+                    self.context
+                        .state
+                        .prepare_resident_delivery_route(&requester)
+                }
+                .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
 
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan =
@@ -25261,20 +25344,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 requester,
                 ack,
             } => {
-                let reply_route = self
-                    .context
-                    .state
-                    .prepare_resident_delivery_route(&requester)
-                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
-                    .ok_or(ResidentStatelessBifFailure::Dispatch)?;
-                let reply = reply_route
-                    .prepare_process_liveness_reply(ack)
-                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 let request_route = self
                     .context
                     .state
                     .prepare_resident_delivery_route(&target)
                     .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                let reply_route = if request_route.is_some() {
+                    self.context
+                        .state
+                        .prepare_transferable_resident_delivery_route(&requester)
+                } else {
+                    self.context
+                        .state
+                        .prepare_resident_delivery_route(&requester)
+                }
+                .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
+                .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                let reply = reply_route
+                    .prepare_process_liveness_reply(ack)
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 match request_route {
                     Some(route) => Ok(PreparedSelectedProcessBifEffect {
                         request: Some(
@@ -25299,20 +25387,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 request,
                 ack,
             } => {
-                let reply_route = self
-                    .context
-                    .state
-                    .prepare_resident_delivery_route(&requester)
-                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
-                    .ok_or(ResidentStatelessBifFailure::Dispatch)?;
-                let reply = reply_route
-                    .prepare_introspect_reply(ack)
-                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 let request_route = self
                     .context
                     .state
                     .prepare_resident_delivery_route(&introspect_target)
                     .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                let reply_route = if request_route.is_some() {
+                    self.context
+                        .state
+                        .prepare_transferable_resident_delivery_route(&requester)
+                } else {
+                    self.context
+                        .state
+                        .prepare_resident_delivery_route(&requester)
+                }
+                .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
+                .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                let reply = reply_route
+                    .prepare_introspect_reply(ack)
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 let items = match request {
                     dreamvm_process::SelectedIntrospectRequest::DefaultList => {
                         dreamvm_resources::IntrospectItems::DefaultList
@@ -28408,6 +28501,7 @@ impl ProcessKernel {
         target: &DreamPid,
         message: Arc<dreamvm_bif_traits::NifCallTermDocument>,
     ) -> bool {
+        scheduler.claim_test_resident_home();
         let mut callback = crate::SchedulerResourceCallbackEnv {
             kernel: &mut scheduler.kernel,
             _scope: std::marker::PhantomData,
@@ -28894,7 +28988,6 @@ impl ProcessKernel {
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         if let Some(PreparedBeamTerminal::Selected(mut selected)) = terminal {
-            let pid = selected.pid().clone();
             if !selected.prepared.selected_prefix_drained {
                 let attempt = 1;
                 let delay = selected_owner_exit_retry_delay_ms(attempt);
@@ -29854,7 +29947,7 @@ impl ProcessKernel {
         prepared.unwrap_or(RustHostExitSourceBuildPass::Fatal)
     }
 
-    /// Consume the selected stable producer under one exact resident owner.
+    /// Consume the selected arrival claim under one exact resident owner.
     ///
     /// BEAM and taskless destinations admit the complete root inventory before
     /// installing rooted messages or signal recipes. Native holders consume
@@ -29909,8 +30002,15 @@ impl ProcessKernel {
                         .with_active_beam(|scope| {
                             let (task, mut heap_scope, mut store_roots, mut resident) =
                                 scope.into_parts();
-                            let producer = resident.process().inbox.producer();
-                            let mut drain = producer.begin_guarded_resident_drain();
+                            let Some(owner) = resident.process_mut().take_arrival_owner_claim() else {
+                                if resident.has_current_pending_action() {
+                                    resident.complete_current_pending_action();
+                                }
+                                return ResidentStagedDrainTransaction::Drained {
+                                    retirement_incident: false,
+                                };
+                            };
+                            let mut drain = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
                             let mut retirement_incident = false;
                             loop {
                                 let Some(front) = drain.claim_front() else {
@@ -29937,7 +30037,8 @@ impl ProcessKernel {
                                     dreamvm_process::ResidentStagedFrontPreparation::Retry(
                                         front,
                                     ) => {
-                                        drop(front);
+                                        let owner = front.restore_and_take_owner_claim();
+                                        resident.process_mut().restore_arrival_owner_claim(owner);
                                         break ResidentStagedDrainTransaction::Parked;
                                     }
                                     dreamvm_process::ResidentStagedFrontPreparation::Fatal(
@@ -29956,7 +30057,8 @@ impl ProcessKernel {
                                 if resident.has_current_pending_action()
                                     && take_test_selected_resident_action_install_retry()
                                 {
-                                    drop(transaction);
+                                    let owner = transaction.restore_and_take_owner_claim();
+                                    resident.process_mut().restore_arrival_owner_claim(owner);
                                     break ResidentStagedDrainTransaction::Parked;
                                 }
                                 let publication = transaction.take_publication();
@@ -29998,17 +30100,19 @@ impl ProcessKernel {
                                             .process_mut()
                                             .prepare_scheduler_resident_inbox_postcommit(postcommit)
                                             .publish();
-                                        transaction.commit();
                                         retirement_incident |= incident;
                                         retirement_incident |= retire_obsolete_system_task_failure(
                                             obsolete_failure,
                                         )
                                         .is_err();
                                         if introspect_boundary {
+                                            let owner = transaction.commit_and_take_owner_claim();
+                                            resident.process_mut().restore_arrival_owner_claim(owner);
                                             break ResidentStagedDrainTransaction::IntrospectBoundary {
                                                 retirement_incident,
                                             };
                                         }
+                                        transaction.commit();
                                     }
                                     Err((failure, system_task_failure)) => {
                                         match recover_running_resident_inbox_front(failure) {
@@ -30019,7 +30123,8 @@ impl ProcessKernel {
                                                     );
                                                 }
                                                 transaction.restore_retry(entry);
-                                                drop(transaction);
+                                                let owner = transaction.restore_and_take_owner_claim();
+                                                resident.process_mut().restore_arrival_owner_claim(owner);
                                                 break ResidentStagedDrainTransaction::Parked;
                                             }
                                             Err(()) => {
@@ -30047,8 +30152,17 @@ impl ProcessKernel {
                             let step = lease
                                 .with_taskless_action_gc_scope(|process, mut heap_scope, store_roots, action| {
                                     let mut action = action;
-                                    let producer = process.inbox.producer();
-                                    let mut drain = producer.begin_guarded_resident_drain();
+                                    let Some(owner) = process.take_arrival_owner_claim() else {
+                                        if let Some(action) = action.take() {
+                                            action.complete();
+                                        }
+                                        return TasklessResidentStagedDrainStep::Terminal(
+                                            ResidentStagedDrainTransaction::Drained {
+                                                retirement_incident: false,
+                                            },
+                                        );
+                                    };
+                                    let mut drain = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
                                     let Some(front) = drain.claim_front() else {
                                         if let Some(action) = action.take() {
                                             action.complete();
@@ -30074,7 +30188,8 @@ impl ProcessKernel {
                                         dreamvm_process::ResidentStagedFrontPreparation::Retry(
                                             front,
                                         ) => {
-                                            drop(front);
+                                            let owner = front.restore_and_take_owner_claim();
+                                            process.restore_arrival_owner_claim(owner);
                                             return TasklessResidentStagedDrainStep::Terminal(
                                                 ResidentStagedDrainTransaction::Parked,
                                             );
@@ -30099,7 +30214,8 @@ impl ProcessKernel {
                                     if action.is_some()
                                         && take_test_selected_resident_action_install_retry()
                                     {
-                                        drop(transaction);
+                                        let owner = transaction.restore_and_take_owner_claim();
+                                        process.restore_arrival_owner_claim(owner);
                                         return TasklessResidentStagedDrainStep::Terminal(
                                             ResidentStagedDrainTransaction::Parked,
                                         );
@@ -30133,7 +30249,8 @@ impl ProcessKernel {
                                                     postcommit,
                                                 )
                                                 .publish();
-                                            transaction.commit();
+                                            let owner = transaction.commit_and_take_owner_claim();
+                                            process.restore_arrival_owner_claim(owner);
                                             TasklessResidentStagedDrainStep::Published {
                                                 retirement_incident: incident
                                                     || retire_obsolete_system_task_failure(
@@ -30152,7 +30269,8 @@ impl ProcessKernel {
                                                         );
                                                     }
                                                     transaction.restore_retry(entry);
-                                                    drop(transaction);
+                                                    let owner = transaction.restore_and_take_owner_claim();
+                                                    process.restore_arrival_owner_claim(owner);
                                                     TasklessResidentStagedDrainStep::Terminal(
                                                         ResidentStagedDrainTransaction::Parked,
                                                     )
@@ -30223,8 +30341,15 @@ impl ProcessKernel {
                     };
                     let transaction = lease.with_exact_resident(|mut resident, _heap_scope| {
                     let mut retirement_incident = false;
-                    let producer = resident.process().inbox.producer();
-                    let mut drain = producer.begin_guarded_resident_drain();
+                    let Some(owner) = resident.process_mut().take_arrival_owner_claim() else {
+                        if resident.has_current_pending_action() {
+                            resident.complete_current_pending_action();
+                        }
+                        return ResidentStagedDrainTransaction::Drained {
+                            retirement_incident: false,
+                        };
+                    };
+                    let mut drain = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
                     loop {
                         let Some(front) = drain.claim_front() else {
                             if resident.has_current_pending_action() {
@@ -30235,8 +30360,9 @@ impl ProcessKernel {
                             };
                         };
                         if front.is_selected_introspect_request() {
-                            match front.retire_selected_introspect_request() {
-                                Ok(retired) => {
+                            match front.retire_selected_introspect_request_and_take_owner() {
+                                Ok((retired, owner)) => {
+                                    resident.process_mut().restore_arrival_owner_claim(owner);
                                     break ResidentStagedDrainTransaction::NativeIntrospectRejected {
                                         retired,
                                     };
@@ -30256,14 +30382,16 @@ impl ProcessKernel {
                             dreamvm_process::ResidentRootlessStagedFrontPreparation::Rooted(
                                 front,
                             ) => {
-                                match front.retire_selected_system_task_request() {
-                                    Ok(retired) => {
+                                match front.retire_selected_system_task_request_and_take_owner() {
+                                    Ok((retired, owner)) => {
+                                        resident.process_mut().restore_arrival_owner_claim(owner);
                                         break ResidentStagedDrainTransaction::NativeSystemTaskRejected {
                                             retired,
                                         };
                                     }
                                     Err(front) => {
-                                        drop(front);
+                                        let owner = front.restore_and_take_owner_claim();
+                                        resident.process_mut().restore_arrival_owner_claim(owner);
                                         break ResidentStagedDrainTransaction::Parked;
                                     }
                                 }
@@ -35557,6 +35685,10 @@ impl ProcessKernel {
             prepared.directory,
             "a selected halt terminal retains its directory generation"
         );
+        let mut arrival_containment = lease.process_mut().take_arrival_owner_claim().map(|owner| {
+            let drain = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
+            contain_failed_resident_staged_front(drain.seal_and_take_staged(), None)
+        });
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 resource_owner_registry.fire_owner_down(&pid);
@@ -35571,16 +35703,25 @@ impl ProcessKernel {
                 &mut first,
             );
         }
-        let retirement = lease.with_exact_resident(|resident, _term_scope| {
+        let (retirement, arrival_incident) = lease.with_exact_resident(|resident, _term_scope| {
             let mut context = ResidentCallbackContext {
                 state,
                 residents: ResidentAccess::Current(resident),
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
             };
-            dreamvm_process::remove_process_halted(&mut context, &pid)
+            let arrival_incident = arrival_containment
+                .as_mut()
+                .map(|containment| commit_contained_staged_failures(&mut context, containment));
+            (
+                dreamvm_process::remove_process_halted(&mut context, &pid),
+                arrival_incident,
+            )
         });
         let retirement = retirement
             .expect("the selected halt resident remains live until the common halted walk");
+        if let Some(incident) = arrival_incident {
+            retain_first_panic(incident, &mut first);
+        }
         retain_first_panic(
             finish_prepared_resident_terminal(
                 lease,
@@ -35682,7 +35823,7 @@ impl ProcessKernel {
                 lease.finish_parked();
                 execution_kind = Some(ResidentExecutionKind::Taskless);
             }
-            self.with_resident(&pid, |process| {
+            self.with_resident_mut(&pid, |process| {
                 process.seal_running_resident_inbox_admission();
             })
             .expect("a selected terminal retains its resident before preparation");
@@ -43080,12 +43221,14 @@ impl ProcessKernel {
                 }
             }
             #[cfg(feature = "term-heap-kernel-migration")]
-            if self.resident_execution_kind(pid) == Some(ResidentExecutionKind::Taskless)
-                && self
-                    .with_resident(pid, |process| {
-                        process.next_signal_is_selected_introspect_request()
-                    })
-                    .unwrap_or(false)
+            if matches!(
+                self.resident_execution_kind(pid),
+                Some(ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless)
+            ) && self
+                .with_resident(pid, |process| {
+                    process.next_signal_is_selected_introspect_request()
+                })
+                .unwrap_or(false)
             {
                 if !allow_selected_system_task_service {
                     break;
@@ -46543,19 +46686,20 @@ impl ProcessKernel {
             .unwrap_or_default()
     }
 
-    /// Whether one selected stable-producer entry awaits this resident.
+    /// Whether one selected arrival entry awaits this resident.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn resident_has_staged_ingress(&self, pid: &DreamPid) -> bool {
-        self.with_resident(pid, |process| process.inbox.producer().has_staged())
+        self.with_resident(pid, dreamvm_process::Process::has_staged_arrival)
             .unwrap_or(false)
     }
 
     /// Whether a staged direct kill must precede a semantic Service barrier.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn resident_has_staged_high_priority_signal(&self, pid: &DreamPid) -> bool {
-        self.with_resident(pid, |process| {
-            process.inbox.producer().has_staged_high_priority_signal()
-        })
+        self.with_resident(
+            pid,
+            dreamvm_process::Process::has_staged_arrival_high_priority_signal,
+        )
         .unwrap_or(false)
     }
 
@@ -46563,12 +46707,10 @@ impl ProcessKernel {
     /// ingress fold.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn resident_has_staged_system_task_request(&self, pid: &DreamPid) -> bool {
-        self.with_resident(pid, |process| {
-            process
-                .inbox
-                .producer()
-                .has_staged_resident_system_task_request()
-        })
+        self.with_resident(
+            pid,
+            dreamvm_process::Process::has_staged_arrival_system_task_request,
+        )
         .unwrap_or(false)
     }
 
@@ -48369,7 +48511,7 @@ mod tests {
         ] {
             assert!(
                 production.contains(required),
-                "the stable-producer join must retain {required}"
+                "the selected arrival join must retain {required}"
             );
         }
         assert!(
@@ -48830,7 +48972,7 @@ mod tests {
 
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     #[test]
-    fn selected_routed_ready_link_drains_through_taskless_stable_producer() {
+    fn selected_routed_ready_link_drains_through_taskless_arrival_claim() {
         use dreamvm_resources::cross_sched::Channel;
 
         let mut kernel = claimed_kernel();
@@ -48845,10 +48987,11 @@ mod tests {
         kernel
             .state_mut()
             .install_cross_sched_outbox(0, vec![raw_sender], Box::new(|_| 0));
-        let (routed_sender, routed_receiver) = Channel::<dreamvm_process::RoutedPidSignal>::new();
+        let (arrival_sender, arrival_receiver) =
+            Channel::<dreamvm_process::ArrivalWakeNotice>::new();
         kernel
             .state_mut()
-            .install_routed_cross_sched_outbox(vec![routed_sender], Box::new(|_| None));
+            .install_arrival_cross_sched_outbox(vec![arrival_sender]);
 
         assert!(
             kernel
@@ -48864,14 +49007,23 @@ mod tests {
                 process.rare_mut().links.insert(parent.clone());
             })
             .expect("the child retains its reserved ready-link half");
-        assert!(matches!(
-            routed_receiver.drain().as_slice(),
-            [routed]
-                if matches!(
-                    routed.signal(),
-                    CrossSchedSignal::Wake { target } if target == &parent
-                )
-        ));
+        let notice = arrival_receiver
+            .take_front()
+            .expect("the first accepted arrival publishes one exact notice");
+        assert!(arrival_receiver.is_empty());
+        assert_eq!(notice.route().key().pid(), &parent);
+        let claim = notice
+            .into_owner_claim()
+            .expect("the exact posted notice becomes one resident owner claim");
+        kernel.with_resident_owner(|owner| {
+            dreamvm_process::ResidentOwner::commit_arrival_owner_claim(owner, claim)
+        });
+        assert!(
+            kernel
+                .residents
+                .resident_has_pending_action(&parent)
+                .expect("the parent retains its reserved Action seat")
+        );
         assert!(kernel.resident_has_staged_ingress(&parent));
         assert_eq!(
             kernel.drain_selected_resident_staging(&parent),

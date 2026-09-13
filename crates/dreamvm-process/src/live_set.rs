@@ -19,6 +19,9 @@ use std::sync::{Arc, OnceLock, RwLock, RwLockWriteGuard, Weak};
 
 use dreamvm_term::{Pid, VmIdentityDomain};
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::inbox::ArrivalIngress;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::inbox::InboxProducer;
 
 /// Shard count for the node-global live-pid set.
@@ -48,7 +51,10 @@ pub(crate) struct LocalLivePidKey {
     serial: u32,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) type DirectoryEntry = (usize, Arc<InboxProducer>);
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) type DirectoryEntry = usize;
 
 /// First route epoch published for a fresh PID-directory generation.
 ///
@@ -354,31 +360,46 @@ impl ArrivalState {
 /// Stable cross-thread identity for one directory generation.
 ///
 /// This cell owns the complete process-layer directory lifecycle and coherent
-/// route projection. Production arrival queues, the final wake frontier, boxed
-/// residents, and scheduler movement adoption remain later C3 packets; none is
-/// mirrored here.
+/// route projection. In selected production it also owns the lazily installed
+/// `ArrivalIngress` and its accepted, observed, and wake frontiers. Boxed
+/// residents and scheduler movement adoption remain separate C3 authorities.
 struct ArrivalCell {
     generation: DirectoryGeneration,
     key: LocalLivePidKey,
     owner: Weak<ProcessPublication>,
     /// Installed once with the first route and retained through pinned `Dead`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     producer: OnceLock<Arc<InboxProducer>>,
+    /// Installed lazily by the first selected cross-owner arrival.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ingress: OnceLock<Arc<ArrivalIngress>>,
     state: RwLock<ArrivalState>,
 }
 
 impl ArrivalCell {
     fn decode(&self, state: &ArrivalState) -> Result<DecodedArrival, ArrivalStateError> {
-        state.decode(self.producer.get().is_some())
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let producer_present = self.producer.get().is_some();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let producer_present = state.control.decode()?.home.is_some();
+        state.decode(producer_present)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn producer(&self) -> Option<&Arc<InboxProducer>> {
         self.producer.get()
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn install_producer(&self, producer: Arc<InboxProducer>) -> Result<(), ArrivalStateError> {
         self.producer
             .set(producer)
             .map_err(|_| ArrivalStateError::ProducerPresence)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn ingress(&self) -> Option<&Arc<ArrivalIngress>> {
+        self.ingress.get()
     }
 }
 
@@ -447,7 +468,10 @@ impl PublicationShard {
         let Self { entries } = self;
         let _: &HashMap<LocalLivePidKey, PublicationEntry> = entries;
         let _: fn(&LocalLivePidKey) = LocalLivePidKey::assert_gc_field_contract;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let _: fn(&InboxProducer) = InboxProducer::assert_detached_root_contract;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: fn(&ArrivalIngress) = ArrivalIngress::assert_detached_root_contract;
     }
 }
 
@@ -535,13 +559,13 @@ struct ProcessPublication {
     /// One-shot fault after the initial-route producer is installed but before
     /// the matching route state becomes visible. The retry test proves that
     /// this otherwise unreachable interruption remains exact and recoverable.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
     fail_after_initial_route_producer: std::sync::atomic::AtomicBool,
     /// One-shot lock-order probe run after `Closing` publication and before
     /// producer sealing. Tests use this to re-enter the same PID shard while a
     /// prepared NIF send is retained; production carries no hook or layout
     /// cost.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
     before_producer_seal: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
@@ -557,9 +581,9 @@ impl ProcessPublication {
             lifecycle_counters: LifecycleCounters::default(),
             #[cfg(test)]
             fail_next_reservation: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
             fail_after_initial_route_producer: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
             before_producer_seal: std::sync::Mutex::new(None),
         }
     }
@@ -575,9 +599,9 @@ impl ProcessPublication {
             lifecycle_counters,
             #[cfg(test)]
             fail_next_reservation,
-            #[cfg(test)]
+            #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
             fail_after_initial_route_producer,
-            #[cfg(test)]
+            #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
             before_producer_seal,
         } = self;
         let _: &VmIdentityDomain = domain;
@@ -589,9 +613,9 @@ impl ProcessPublication {
         let _: &LifecycleCounters = lifecycle_counters;
         #[cfg(test)]
         let _: &std::sync::atomic::AtomicBool = fail_next_reservation;
-        #[cfg(test)]
+        #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
         let _: &std::sync::atomic::AtomicBool = fail_after_initial_route_producer;
-        #[cfg(test)]
+        #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
         let _: &std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = before_producer_seal;
         let _: fn(&PublicationShard) = PublicationShard::assert_detached_root_contract;
     }
@@ -605,6 +629,7 @@ impl ProcessPublication {
     /// new route visibility first; the stable cell pins the producer while the
     /// drain runs outside the directory, and the second read proves which exact
     /// terminal state won the race.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn seal_closing_producer(
         &self,
         key: LocalLivePidKey,
@@ -628,6 +653,50 @@ impl ProcessPublication {
             producer.close_admission();
         }
 
+        let guard = self.shards[shard_of_key(key)]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.entries.get(&key)? {
+            PublicationEntry::Live(current) if Arc::ptr_eq(current, cell) => {
+                let state = cell
+                    .state
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let decoded = cell.decode(&state).ok()?;
+                (matches!(decoded.phase, ArrivalPhase::Closing)
+                    && decoded.source_phase == Some(source_phase))
+                .then_some(ClosingSealState::Closing {
+                    claimed: state.close_claimed,
+                })
+            }
+            PublicationEntry::Dead(dead)
+                if dead.generation == cell.generation
+                    && std::ptr::eq(dead.cell.as_ptr(), Arc::as_ptr(cell)) =>
+            {
+                let state = cell
+                    .state
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let decoded = cell.decode(&state).ok()?;
+                (matches!(decoded.phase, ArrivalPhase::Dead)
+                    && decoded.source_phase == Some(source_phase))
+                .then_some(ClosingSealState::Dead)
+            }
+            PublicationEntry::Live(_) | PublicationEntry::Dead(_) => None,
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn seal_closing_ingress(
+        &self,
+        key: LocalLivePidKey,
+        cell: &Arc<ArrivalCell>,
+        source_phase: PublicationPhase,
+        ingress: Option<Arc<ArrivalIngress>>,
+    ) -> Option<ClosingSealState> {
+        if let Some(ingress) = ingress {
+            ingress.close_admission();
+        }
         let guard = self.shards[shard_of_key(key)]
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -698,7 +767,10 @@ impl ProcessPublication {
             generation,
             key,
             owner: Arc::downgrade(self),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             producer: OnceLock::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            ingress: OnceLock::new(),
             state: RwLock::new(ArrivalState::reserved()),
         });
         let replaced = guard
@@ -763,7 +835,10 @@ impl ProcessPublication {
             }
             ArrivalPhase::Reserved | ArrivalPhase::Closing | ArrivalPhase::Dead => return None,
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let producer = cell.producer().cloned();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let ingress = cell.ingress().cloned();
         drop(state);
         drop(guard);
         let closing = ClosingProcessPublication {
@@ -772,9 +847,11 @@ impl ProcessPublication {
             cell,
             completed: false,
         };
-        if self.seal_closing_producer(key, &closing.cell, source_phase, producer)
-            != Some(ClosingSealState::Closing { claimed: true })
-        {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let seal = self.seal_closing_producer(key, &closing.cell, source_phase, producer);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let seal = self.seal_closing_ingress(key, &closing.cell, source_phase, ingress);
+        if seal != Some(ClosingSealState::Closing { claimed: true }) {
             return None;
         }
         #[cfg(feature = "test-observability")]
@@ -904,6 +981,7 @@ impl ProcessPublication {
             ArrivalPhase::Active => ResolvedRoutePhase::Active {
                 home: decoded.home.ok_or(RouteMigrationError::MissingRoute)?,
             },
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             ArrivalPhase::Moving => ResolvedRoutePhase::Moving {
                 source: decoded.home.ok_or(RouteMigrationError::MissingRoute)?,
                 destination: decoded
@@ -913,10 +991,13 @@ impl ProcessPublication {
                     .source_phase
                     .ok_or(RouteMigrationError::CorruptState)?,
             },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            ArrivalPhase::Moving => return Err(RouteMigrationError::NotActive),
             ArrivalPhase::Reserved | ArrivalPhase::Closing | ArrivalPhase::Dead => {
                 return Err(RouteMigrationError::NotLive);
             }
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         cell.producer().ok_or(RouteMigrationError::MissingRoute)?;
         drop(state);
         #[cfg(feature = "test-observability")]
@@ -967,6 +1048,10 @@ impl ProcessPublication {
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if cell.ingress().is_some() {
+            return Err(RouteMigrationError::ArrivalIngressInstalled);
+        }
         let decoded = cell
             .decode(&state)
             .map_err(|_| RouteMigrationError::CorruptState)?;
@@ -981,14 +1066,21 @@ impl ProcessPublication {
             return Err(RouteMigrationError::StaleSource);
         }
         let Some(epoch) = decoded.epoch.checked_next() else {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             let producer = Arc::clone(cell.producer().ok_or(RouteMigrationError::MissingRoute)?);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let ingress = cell.ingress().cloned();
             state.control = state.control.with_phase(ArrivalPhase::Closing);
             state.source_phase = Some(source_phase);
             state.clear_route();
             state.close_claimed = false;
             drop(state);
             drop(guard);
-            match self.seal_closing_producer(key, &cell, source_phase, Some(producer)) {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            let seal = self.seal_closing_producer(key, &cell, source_phase, Some(producer));
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let seal = self.seal_closing_ingress(key, &cell, source_phase, ingress);
+            match seal {
                 Some(ClosingSealState::Closing { claimed: _ }) | Some(ClosingSealState::Dead) => {}
                 None => return Err(RouteMigrationError::CorruptState),
             }
@@ -1110,6 +1202,7 @@ impl ProcessPublication {
         RouteMigrationAbandonment::RestoredSource
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn prepare_initial_route(
         &self,
         pid: &Pid,
@@ -1167,6 +1260,55 @@ impl ProcessPublication {
             key,
             home,
             producer,
+        })
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_initial_route(
+        &self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        home: usize,
+    ) -> Result<PreparedInitialRoute<'_>, RouteUpdateError> {
+        let key = self.local_key(pid).ok_or(RouteUpdateError::ForeignPid)?;
+        let home = checked_route_home(home)?;
+        let guard = self.shards[shard_of_key(key)]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.routes_enabled.load(Ordering::Acquire) {
+            return Err(RouteUpdateError::RoutesDisabled);
+        }
+        let cell = guard
+            .entries
+            .get(&key)
+            .and_then(PublicationEntry::live)
+            .cloned()
+            .ok_or(RouteUpdateError::NotLive)?;
+        if cell.generation != generation {
+            return Err(RouteUpdateError::StaleGeneration);
+        }
+        let state = cell
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let decoded = cell
+            .decode(&state)
+            .map_err(|_| RouteUpdateError::CorruptState)?;
+        if !matches!(
+            decoded.phase,
+            ArrivalPhase::PendingSpawn | ArrivalPhase::Active
+        ) {
+            return Err(RouteUpdateError::NotLive);
+        }
+        if decoded.home.is_some() {
+            return Err(RouteUpdateError::RouteAlreadyPresent);
+        }
+        drop(state);
+        Ok(PreparedInitialRoute {
+            cell,
+            guard,
+            key,
+            home,
         })
     }
 
@@ -1479,10 +1621,62 @@ impl Drop for ResolvedRoute {
 }
 
 impl ResolvedRoute {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn producer(&self) -> &Arc<InboxProducer> {
         self.cell
             .producer()
             .expect("a resolved route retains its installed producer")
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn open_arrival_ingress(&self) -> Result<Arc<ArrivalIngress>, RouteMigrationError> {
+        let state = self
+            .cell
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.cell.generation != self.generation {
+            return Err(RouteMigrationError::StaleGeneration);
+        }
+        let decoded = self
+            .cell
+            .decode(&state)
+            .map_err(|_| RouteMigrationError::CorruptState)?;
+        if decoded.epoch != self.epoch {
+            return Err(RouteMigrationError::StaleEpoch);
+        }
+        let current_phase = match decoded.phase {
+            ArrivalPhase::PendingSpawn => ResolvedRoutePhase::PendingSpawn {
+                home: decoded.home.ok_or(RouteMigrationError::MissingRoute)?,
+            },
+            ArrivalPhase::Active => ResolvedRoutePhase::Active {
+                home: decoded.home.ok_or(RouteMigrationError::MissingRoute)?,
+            },
+            ArrivalPhase::Moving => return Err(RouteMigrationError::NotActive),
+            ArrivalPhase::Reserved | ArrivalPhase::Closing | ArrivalPhase::Dead => {
+                return Err(RouteMigrationError::NotLive);
+            }
+        };
+        if current_phase != self.phase {
+            return Err(RouteMigrationError::NotActive);
+        }
+        if let Some(ingress) = self.cell.ingress() {
+            return Ok(Arc::clone(ingress));
+        }
+        let ingress = ArrivalIngress::new(false);
+        self.cell
+            .ingress
+            .set(Arc::clone(&ingress))
+            .map_err(|_| RouteMigrationError::CorruptState)?;
+        drop(state);
+        Ok(ingress)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn same_arrival_ingress(&self, ingress: &Arc<ArrivalIngress>) -> bool {
+        self.cell
+            .ingress()
+            .is_some_and(|current| Arc::ptr_eq(current, ingress))
     }
 
     pub(crate) fn same_cell(&self, other: &Self) -> bool {
@@ -1521,6 +1715,8 @@ pub(crate) enum RouteMigrationError {
     SameDestination,
     HomeOutOfRange,
     RouteEpochExhausted,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ArrivalIngressInstalled,
     CorruptState,
 }
 
@@ -1556,6 +1752,7 @@ fn validate_moving_state(
     if decoded.source_phase != Some(migration.source_phase) {
         return Err(RouteMigrationError::CorruptState);
     }
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     cell.producer().ok_or(RouteMigrationError::MissingRoute)?;
     Ok(())
 }
@@ -1581,7 +1778,10 @@ pub(crate) struct PreparedProcessPublication {
     key: LocalLivePidKey,
     cell: Arc<ArrivalCell>,
     phase: Option<PublicationPhase>,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     route: Option<(u16, Arc<InboxProducer>)>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    route: Option<u16>,
     published: bool,
 }
 
@@ -1591,6 +1791,7 @@ pub(crate) struct PreparedInitialRoute<'a> {
     guard: RwLockWriteGuard<'a, PublicationShard>,
     key: LocalLivePidKey,
     home: u16,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     producer: Arc<InboxProducer>,
 }
 
@@ -1639,10 +1840,17 @@ impl PreparedInitialRoute<'_> {
             .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let decoded = state
             .decode(false)
             .expect("a prepared initial route remains structurally valid");
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let decoded = self
+            .cell
+            .decode(&state)
+            .expect("a prepared initial route remains structurally valid");
         assert!(decoded.home.is_none());
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if let Some(existing) = self.cell.producer() {
             assert!(
                 Arc::ptr_eq(existing, &self.producer),
@@ -1653,7 +1861,7 @@ impl PreparedInitialRoute<'_> {
                 .install_producer(self.producer)
                 .expect("a prepared initial route exclusively installs its producer");
         }
-        #[cfg(test)]
+        #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
         if self.cell.owner.upgrade().is_some_and(|owner| {
             owner
                 .fail_after_initial_route_producer
@@ -1736,8 +1944,14 @@ impl PreparedProcessPublication {
         if route.is_some() && !self.owner.routes_enabled.load(Ordering::Acquire) {
             return Err(PublicationReservationError::RoutesDisabled);
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let route = route
             .map(|(home, producer)| checked_route_home(home).map(|home| (home, producer)))
+            .transpose()
+            .map_err(|_| PublicationReservationError::HomeOutOfRange)?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let route = route
+            .map(checked_route_home)
             .transpose()
             .map_err(|_| PublicationReservationError::HomeOutOfRange)?;
         let state = self
@@ -1795,10 +2009,15 @@ impl PreparedProcessPublication {
             PublicationPhase::PendingSpawn => ArrivalPhase::PendingSpawn,
             PublicationPhase::Active => ArrivalPhase::Active,
         };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         if let Some((home, producer)) = self.route.take() {
             if self.cell.install_producer(producer).is_err() {
                 return false;
             }
+            state.install_route(home);
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if let Some(home) = self.route.take() {
             state.install_route(home);
         }
         state.control = state.control.with_phase(phase);
@@ -1947,6 +2166,7 @@ impl LiveSet {
         self.publication.abandon_route_migration(pid, migration)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn prepare_initial_route(
         &self,
         pid: &Pid,
@@ -1956,6 +2176,17 @@ impl LiveSet {
     ) -> Result<PreparedInitialRoute<'_>, RouteUpdateError> {
         self.publication
             .prepare_initial_route(pid, generation, home, producer)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn prepare_initial_route(
+        &self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        home: usize,
+    ) -> Result<PreparedInitialRoute<'_>, RouteUpdateError> {
+        self.publication
+            .prepare_initial_route(pid, generation, home)
     }
 
     pub(crate) fn route_len(&self) -> usize {
@@ -2161,7 +2392,7 @@ impl LiveSet {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn set_before_producer_seal_probe(&self, probe: impl FnOnce() + Send + 'static) {
         let mut slot = self
             .publication
@@ -2522,6 +2753,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn corrupt_arrival_state_fails_closed_across_observation_and_mutation() {
         let domain = VmIdentityDomain::new();
@@ -2729,9 +2961,13 @@ mod tests {
         let decoded = cell.decode(&state).unwrap();
         assert_eq!(decoded.epoch, RouteEpoch::INITIAL);
         assert!(decoded.home.is_none());
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert!(cell.producer().is_none());
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert!(cell.ingress().is_none());
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn interrupted_initial_route_retries_only_with_the_exact_producer() {
         let domain = VmIdentityDomain::new();
@@ -2773,6 +3009,7 @@ mod tests {
         assert!(Arc::ptr_eq(route.producer(), &producer));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn zero_pin_close_reclaims_after_releasing_the_shard() {
         let domain = VmIdentityDomain::new();
@@ -2802,6 +3039,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn lookup_pin_keeps_dead_storage_until_its_cross_thread_drop() {
         let domain = VmIdentityDomain::new();
@@ -2904,6 +3142,7 @@ mod tests {
         assert!(later.inconclusive);
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn pinned_dead_cell_can_outlive_its_vm_owner() {
         let domain = VmIdentityDomain::new();

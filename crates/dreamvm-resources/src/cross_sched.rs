@@ -1051,6 +1051,7 @@ pub enum CrossSchedSignal {
     /// reduction-boundary ingest recovers. It is therefore forwardable one hop
     /// like any process-targeted signal, but as a coordination hint (the
     /// per-scheduler inbox), never re-staged into a producer.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     Wake {
         /// The process to ingest + schedule.
         target: Pid,
@@ -1420,6 +1421,7 @@ impl CrossSchedSignal {
                 let _: &OffHeapTerm = request_id;
                 let _: &CrossSchedSystemTask = task;
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::Wake { target } => {
                 let _: &Pid = target;
             }
@@ -1996,7 +1998,7 @@ impl std::fmt::Debug for ResidentIntrospectReplyAck {
 ///
 /// The fence is born with `undefined`. Target service replaces that scalar
 /// fallback with one detached snapshot immediately before publishing the fence
-/// through the requester's stable producer. Only requester-side signal folding
+/// through the requester's arrival route. Only requester-side signal folding
 /// completes the wait.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -2103,12 +2105,13 @@ impl CrossSchedSignal {
             | CrossSchedSignal::Exit { target, .. }
             | CrossSchedSignal::GroupLeader { target, .. }
             | CrossSchedSignal::SystemTask { target, .. }
-            | CrossSchedSignal::Wake { target, .. }
             | CrossSchedSignal::IntrospectReply { target, .. }
             | CrossSchedSignal::SuspendProcess { target, .. }
             | CrossSchedSignal::ResumeProcess { target, .. }
             | CrossSchedSignal::ReleaseSuspend { target, .. }
             | CrossSchedSignal::SetTraceFlags { target, .. } => target,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            CrossSchedSignal::Wake { target } => target,
             #[cfg(feature = "term-heap-kernel-migration")]
             CrossSchedSignal::AutoloadReady { target } => target,
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -2149,7 +2152,7 @@ fn settle_process_liveness(
 ///
 /// The request carrier cannot complete the caller directly. It must first be
 /// converted into a [`ProcessLivenessReplyFence`], which is admitted through
-/// the requester's stable ingress before completion. Dropping either unique
+/// the requester's exact arrival route before completion. Dropping either unique
 /// half fails closed so retirement cannot strand a caller.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub struct ProcessLivenessAck {
@@ -2172,7 +2175,7 @@ impl ProcessLivenessAck {
         )
     }
 
-    /// Convert the accepted request into its stable-ingress reply fence.
+    /// Convert the accepted request into its arrival reply fence.
     #[must_use]
     pub fn into_reply_fence(mut self) -> ProcessLivenessReplyFence {
         self.armed = false;
@@ -2188,7 +2191,7 @@ impl ProcessLivenessAck {
 ///
 /// The fence is born with the dead-target result. A target that survives the
 /// request prefix marks it alive before publishing this fence through the
-/// requester's stable producer. Only the requester-side signal fold calls
+/// requester's arrival route. Only the requester-side signal fold calls
 /// [`Self::complete`].
 #[cfg(feature = "term-heap-kernel-migration")]
 pub struct ProcessLivenessReplyFence {
@@ -3813,6 +3816,18 @@ pub struct PreparedSendCommit<'sender, T> {
 }
 
 impl<T> PreparedSendCommit<'_, T> {
+    /// Fill one previously reserved batch slot while receiver admission remains held.
+    ///
+    /// This is allocation-free. It lets a caller make a paired source admission
+    /// durable only after the destination transport has proved it cannot close.
+    #[doc(hidden)]
+    pub fn try_push_prepared(&mut self, entry: T) -> Result<(), T> {
+        let Some(batch) = self.batch.as_mut() else {
+            return Err(entry);
+        };
+        batch.try_push_prepared(entry)
+    }
+
     /// Publish the prepared batch and release receiver admission.
     pub fn commit(mut self) {
         let Some(batch) = self.batch.take() else {
@@ -3854,6 +3869,25 @@ impl<T> Receiver<T> {
         let drained = guard.drain();
         self.0.queued.store(0, Ordering::Release);
         drained
+    }
+
+    /// Close receiver admission and return every value already accepted.
+    ///
+    /// VM-owned transports use this terminal instead of relying on `Drop` so
+    /// payload-specific shutdown code can classify each accepted value. A
+    /// concurrent prepared sender either commits before this lock is acquired
+    /// and appears in the returned drain, or observes the closed receiver and
+    /// recovers its unchanged batch.
+    #[doc(hidden)]
+    pub fn close_and_drain_owned(&self) -> OwnedBatchDrain<T> {
+        let mut queue = self
+            .0
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.0.receiver_open.store(false, Ordering::Release);
+        self.0.queued.store(0, Ordering::Release);
+        queue.drain()
     }
 
     /// Withdraw the exact FIFO head for selected scheduler settlement.
@@ -3912,16 +3946,7 @@ impl<T> Receiver<T> {
 
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
-        let drained = {
-            let mut guard = self
-                .0
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.0.receiver_open.store(false, Ordering::Release);
-            self.0.queued.store(0, Ordering::Release);
-            guard.drain()
-        };
+        let drained = self.close_and_drain_owned();
         drop(drained);
     }
 }

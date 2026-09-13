@@ -263,15 +263,26 @@ fn taskless_and_parked_success_settle_after_the_consuming_restore_attempt() {
 }
 
 #[test]
-fn stable_ingress_stops_after_the_committed_request_front() {
+fn arrival_claim_stops_after_the_committed_request_front() {
     let inbox = include_str!("../../dreamvm-process/src/inbox.rs");
     let front = declaration_body(
         inbox,
         "pub fn is_selected_introspect_request(&self) -> bool",
     );
     assert!(front.contains("StagedSignalKind::IntrospectRequest"));
-    let drain_drop = declaration_body(inbox, "impl Drop for GuardedResidentStagedDrain<'_>");
-    assert!(drain_drop.contains("self.staged.restore_front(drain)"));
+    let drain_drop = declaration_body(inbox, "impl Drop for GuardedResidentStagedDrain {");
+    for terminal in [
+        "state.closed = true",
+        "state.batch.take()",
+        "state.queue.drain()",
+        "state.observed = state.accepted",
+        "state.wake = ArrivalWakeState::Terminal(generation)",
+    ] {
+        assert!(
+            drain_drop.contains(terminal),
+            "arrival-drain unwind lost terminal conservation: {terminal}"
+        );
+    }
 
     let kernel = include_str!("../src/process_kernel.rs");
     let drain = declaration_body(kernel, "pub(crate) fn drain_selected_resident_staging(");
@@ -309,9 +320,15 @@ fn stable_ingress_stops_after_the_committed_request_front() {
         let publish = consumer
             .find("prepare_scheduler_resident_inbox_postcommit")
             .unwrap_or_else(|| panic!("{label} publishes the prepared front"));
+        assert!(consumer.contains("front.restore_and_take_owner_claim()"));
+        assert!(consumer.contains("transaction.restore_and_take_owner_claim()"));
         let commit = consumer
-            .find("transaction.commit()")
-            .unwrap_or_else(|| panic!("{label} commits the claimed front"));
+            .find("transaction.commit_and_take_owner_claim()")
+            .unwrap_or_else(|| panic!("{label} commits and retains the arrival owner"));
+        let restore = commit
+            + consumer[commit..]
+                .find("restore_arrival_owner_claim(owner)")
+                .unwrap_or_else(|| panic!("{label} restores the arrival owner after commit"));
         let stop = consumer
             .find("introspect_boundary")
             .and_then(|first| {
@@ -321,7 +338,7 @@ fn stable_ingress_stops_after_the_committed_request_front() {
             })
             .unwrap_or_else(|| panic!("{label} stops at the committed request boundary"));
         assert!(claim < boundary && boundary < prepare);
-        assert!(prepare < publish && publish < commit && commit < stop);
+        assert!(prepare < publish && publish < commit && commit < restore && restore < stop);
     }
     for forbidden in [
         "remaining_direct_kills",
