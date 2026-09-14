@@ -575,8 +575,17 @@ target and, after a loaded export miss, consult the target module's
 enter either callable handler without pushing a return frame and deallocate
 their Y frame only after the reroute is fully prepared. Dynamic
 `erlang:apply(Fun, Args)` keeps local closures on the separate
-`undefined_lambda/3` policy, but its loaded external export-miss branch does
-not yet consume this complete disposition.
+`undefined_lambda/3` policy. In the default composition, a loaded external
+export miss retains the exact admitted generation, MFA, and expanded arguments
+until the caller accepts that carrier, then enters the same handler-disposition
+tail as direct CallFun. Preparation therefore cannot publish an `undef` before
+a custom handler or the target module's stock hook gets its turn. The selected
+composition projects an external fun's MFA and enters the same direct-MFA
+disposition as `apply/3`; local closures stay on CallFun and
+`undefined_lambda/3`. Only a prepublication resident stateless settlement
+restores the original `Fun` and `Args` registers for same-IP replay. A committed
+resident exception keeps the expanded arguments rooted and proceeds directly
+to unwind instead of invoking `apply/2` again.
 
 The default composition can configure the process handler through
 `process_flag(error_handler, Module)`. The selected reroute is implemented

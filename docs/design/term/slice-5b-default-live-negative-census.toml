@@ -54796,6 +54796,14 @@ construct = "Term"
 profile = "default-live"
 category = "owning-term"
 path = "crates/dreamvm-interp/src/lib.rs"
+owner = "dreamvm_interp::enum Apply2Setup[0]"
+ast_path = "variant:ExternalExportMiss/field:expanded/owning-term[0]"
+construct = "Term"
+
+[[debt]]
+profile = "default-live"
+category = "owning-term"
+path = "crates/dreamvm-interp/src/lib.rs"
 owner = "dreamvm_interp::enum DrainOutcome[0]"
 ast_path = "variant:Convert/field:msg/owning-term[0]"
 construct = "Term"
@@ -56134,14 +56142,6 @@ category = "owning-term"
 path = "crates/dreamvm-interp/src/lib.rs"
 owner = "dreamvm_interp::fn vec_to_list_term[0]"
 ast_path = "body/owning-term[1]"
-construct = "Term"
-
-[[debt]]
-profile = "default-live"
-category = "owning-term"
-path = "crates/dreamvm-interp/src/lib.rs"
-owner = "dreamvm_interp::fn with_dynamic_apply_top_frame[0]"
-ast_path = "body/owning-term[0]"
 construct = "Term"
 
 [[debt]]

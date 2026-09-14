@@ -528,16 +528,15 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
-- **Apply the external-function handler disposition to dynamic `apply/2`
-  export misses.** `prepare_apply2_dispatch` correctly keeps a local closure's
-  absent generation on the `undefined_lambda/3` path, and an absent external
-  module reaches the typed `undefined_function/3` policy when its load fails.
-  A loaded external module whose requested export is missing still constructs
-  the MFA `undef` inside preparation, before the caller can dispatch a custom
-  handler or let the stock handler consult the target module's
-  `'$handle_undefined_function'/2`. Carry the external call identity to the
-  caller and consume the same typed disposition used by direct `CallFun`
-  without changing local-fun terminals.
+- **Admit late-current default `apply/2` external targets without a stale
+  process snapshot.** The loaded-export miss now retains its exact current
+  generation and consumes the canonical custom-handler-first disposition. The
+  earlier visibility gate in `prepare_apply2_dispatch` still consults the
+  process module-table snapshot before CodeServer admission. A module activated
+  after that snapshot can therefore enter the autoload retry even though an
+  exact current generation exists. Resolve this precheck through the existing
+  exact-current admission without bypassing native, intercept, BIF, or trap
+  priority, and preserve the original apply registers until any retry commits.
 - **Implement and route selected `process_flag/2` through the process-owned BIF
   table.** The current implementation and registration are compiled only for
   the default term composition. Selected fixed-arity lowering therefore leaves

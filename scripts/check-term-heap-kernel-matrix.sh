@@ -368,6 +368,30 @@ require_and_run_exact_test \
     cargo test -p dreamvm-sched --no-default-features \
     --features term-heap-kernel-migration \
     --test autoload_code_path
+require_and_run_exact_test \
+    selected_apply2_loaded_target_handler \
+    apply_2_loaded_missing_export_uses_current_target_handler_in_both_positions \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test autoload_code_path
+require_and_run_exact_test \
+    selected_apply2_custom_handler \
+    apply_2_loaded_missing_export_prefers_the_custom_process_handler \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test autoload_code_path
+require_and_run_exact_test \
+    selected_apply2_stateless_settlement \
+    apply_2_external_stateless_bif_resumes_its_continuation \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test autoload_code_path
+require_and_run_exact_test \
+    selected_apply2_custom_missing_tail \
+    apply_2_tail_custom_missing_is_exact_undef_without_helper_frame \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test autoload_code_path
 cargo test -p dreamvm-gc --no-default-features \
     --features term-heap-kernel-migration --lib execution_word_proof
 cargo test -p dreamvm-gc --no-default-features \

@@ -1,13 +1,12 @@
 //! End-to-end coverage for on-demand module loading from the code path.
 //!
 //! This is the decisive end-to-end proof of the auto-load hook (DREAM's
-//! `error_handler:undefined_function/3` -> `code:ensure_loaded/1`): a caller
-//! module is the ONLY module registered with the scheduler; the callee it
-//! reaches is NOT registered and lives only as a `.beam` on the code path.
-//! The caller is the only module registered up front. Its callee exists only as
-//! a `.beam` file on the code path, so a successful result proves that the
-//! scheduler parked the caller, loaded the module, and resumed the original
-//! call instruction.
+//! `error_handler:undefined_function/3` -> `code:ensure_loaded/1`). The autoload
+//! cases register only the caller and leave the callee as a `.beam` on the code
+//! path, so a successful result proves that the scheduler parked the caller,
+//! loaded the module, and resumed the original instruction. The loaded-export
+//! miss cases deliberately preload their target and handler before the process
+//! snapshot is created.
 //!
 //! The matrix covers every cross-module dispatch path so a regression on any
 //! one is visible to the suite: plain `CallExt`
@@ -155,6 +154,45 @@ fn erlc_path() -> Option<PathBuf> {
         .executable("erlc")
         .ok()?;
     erlc.is_file().then_some(erlc)
+}
+
+/// Execute one numeric fixture result on the same pinned OTP installation that
+/// produced its BEAM files.
+fn run_pinned_otp_integer(dir: &Path, expression: &str) -> Option<i64> {
+    let erl = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .executable("erl")
+        .ok()?;
+    if !erl.is_file() {
+        return None;
+    }
+    let output = Command::new(erl)
+        .arg("+S")
+        .arg("1:1")
+        .arg("+SDcpu")
+        .arg("1:1")
+        .arg("+SDio")
+        .arg("1")
+        .arg("-pa")
+        .arg(dir)
+        .arg("-noshell")
+        .arg("-eval")
+        .arg(format!(
+            "io:format(\"~B\", [(begin {expression} end)]), halt()."
+        ))
+        .output()
+        .expect("run pinned OTP apply/2 handler oracle");
+    assert!(
+        output.status.success(),
+        "pinned OTP apply/2 handler oracle failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    String::from_utf8(output.stdout)
+        .expect("pinned OTP output is UTF-8")
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// Compile `<name>.erl` (source `src`) to `<dir>/<name>.beam` via `erlc`.
@@ -691,6 +729,30 @@ fn configure_error_handler(sched: &mut Scheduler, entry: &dreamvm_term::Pid, mod
     );
 }
 
+fn assert_apply2_route(
+    owner: &dreamvm_code_server::ActivatedExecutionModule,
+    tail: bool,
+    context: &str,
+) {
+    assert!(
+        owner.module().instructions.iter().any(|instruction| {
+            let dest = match (instruction, tail) {
+                (Instruction::CallExtOnly { arity: 2, dest }, true)
+                | (Instruction::CallExt { arity: 2, dest }, false) => dest,
+                _ => return false,
+            };
+            owner
+                .atom(dest.module)
+                .is_some_and(|module| module.atom().as_str() == "erlang")
+                && owner
+                    .atom(dest.function)
+                    .is_some_and(|function| function.atom().as_str() == "apply")
+        }),
+        "{context} must execute a real {} erlang:apply/2 instruction",
+        if tail { "tail" } else { "non-tail" }
+    );
+}
+
 /// CallExt (non-tail): `run(X) -> d1b_callee:double(X) + 1.` -- the `+ 1` forces
 /// a non-tail call (a return frame is pushed). 21 -> 43.
 #[test]
@@ -945,6 +1007,312 @@ fn apply_3_loaded_missing_export_uses_current_target_handler() {
         sched.code_server().is_loaded(&target),
         "the target handler executes only after exact current activation"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An explicit `erlang:apply(Fun, Args)` over an already-current external-fun
+/// module applies the same target `'$handle_undefined_function'/2` policy as a
+/// direct external-fun call. Both instruction positions execute real BEAM:
+/// the non-tail call resumes its arithmetic suffix, while the tail call
+/// returns the handler value directly. Neither may signal autoload or replace
+/// the exact current target generation.
+#[test]
+fn apply_2_loaded_missing_export_uses_current_target_handler_in_both_positions() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("apply2-current-handler");
+    std::fs::create_dir_all(&dir).unwrap();
+    compile(
+        &erlc,
+        &dir,
+        "d1b_apply2_handler_target",
+        "-module(d1b_apply2_handler_target).\n\
+         -export(['$handle_undefined_function'/2]).\n\
+         '$handle_undefined_function'(missing, [X]) -> X + 10.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_apply2_handler_call",
+        "-module(d1b_apply2_handler_call).\n-export([run/1, invoke/2]).\n\
+         -compile({no_inline, [invoke/2]}).\n\
+         run(X) ->\n\
+         \x20   Fun = fun d1b_apply2_handler_target:missing/1,\n\
+         \x20   invoke(Fun, [X]).\n\
+         invoke(Fun, Args) -> erlang:apply(Fun, Args) + 1.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_apply2_handler_tail",
+        "-module(d1b_apply2_handler_tail).\n-export([run/1, invoke/2]).\n\
+         -compile({no_inline, [invoke/2]}).\n\
+         run(X) ->\n\
+         \x20   Fun = fun d1b_apply2_handler_target:missing/1,\n\
+         \x20   invoke(Fun, [X]).\n\
+         invoke(Fun, Args) -> erlang:apply(Fun, Args).\n",
+    );
+
+    let target =
+        erly_symbols::Atom::from_utf8(b"d1b_apply2_handler_target").expect("target module atom");
+    for (caller, tail, expected) in [
+        ("d1b_apply2_handler_call", false, 72),
+        ("d1b_apply2_handler_tail", true, 71),
+    ] {
+        let (mut sched, entry) = setup_with_preloads(
+            &dir,
+            caller,
+            61,
+            &[],
+            &[(&dir, "d1b_apply2_handler_target")],
+        );
+        let caller_atom = erly_symbols::Atom::from_utf8(caller.as_bytes()).unwrap();
+        let caller_owner = sched
+            .code_server()
+            .acquire_current_for_dispatch(&caller_atom)
+            .expect("apply/2 caller is current");
+        assert_apply2_route(&caller_owner, tail, caller);
+        drop(caller_owner);
+
+        let current_before = sched
+            .code_server()
+            .acquire_current_for_dispatch(&target)
+            .expect("apply/2 target is current before dispatch");
+        let observed = drive_observing_waits(&mut sched, &entry);
+        expect_int(observed.outcome, expected, "apply/2 current target handler");
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        assert_eq!(
+            observed.waiting_slots, 0,
+            "a current missing export must not enter autoload"
+        );
+        let current_after = sched
+            .code_server()
+            .acquire_current_for_dispatch(&target)
+            .expect("apply/2 target remains current after handler dispatch");
+        assert!(
+            std::sync::Arc::ptr_eq(&current_before, &current_after),
+            "handler dispatch must retain the exact current target generation"
+        );
+        if let Some(otp) = run_pinned_otp_integer(
+            &dir,
+            &format!("code:ensure_loaded(d1b_apply2_handler_target), {caller}:run(61)"),
+        ) {
+            assert_eq!(otp, expected, "pinned OTP {caller} result changed");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A dynamic apply/2 whose external fun resolves to an ordinary stateless BIF
+/// must resume at the same non-tail continuation after the selected resident
+/// settlement. This is the sibling of the handler argument-list settlement:
+/// both temporarily restore the original `Fun` and `Args` inputs before the
+/// resident terminal advances the continuation.
+#[test]
+fn apply_2_external_stateless_bif_resumes_its_continuation() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("apply2-stateless");
+    std::fs::create_dir_all(&dir).unwrap();
+    compile(
+        &erlc,
+        &dir,
+        "d1b_apply2_stateless",
+        "-module(d1b_apply2_stateless).\n-export([run/1, invoke/2]).\n\
+         -compile({no_inline, [invoke/2]}).\n\
+         run(X) -> invoke(fun erlang:'+'/2, [X, 1]).\n\
+         invoke(Fun, Args) ->\n\
+         \x20   case erlang:apply(Fun, Args) of\n\
+         \x20       62 -> 93;\n\
+         \x20       _ -> 94\n\
+         \x20   end.\n",
+    );
+
+    let (mut sched, entry) = setup(&dir, "d1b_apply2_stateless", 61);
+    let caller = erly_symbols::Atom::from_utf8(b"d1b_apply2_stateless").unwrap();
+    let caller_owner = sched
+        .code_server()
+        .acquire_current_for_dispatch(&caller)
+        .expect("stateless apply/2 caller is current");
+    assert_apply2_route(&caller_owner, false, "stateless invoke/2");
+    drop(caller_owner);
+    let observed = drive_observing_waits(&mut sched, &entry);
+    expect_int(observed.outcome, 93, "apply/2 stateless BIF continuation");
+    if let Some(otp) = run_pinned_otp_integer(&dir, "d1b_apply2_stateless:run(61)") {
+        assert_eq!(otp, 93, "pinned OTP stateless apply/2 result changed");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A process-specific `undefined_function/3` owns an apply/2 external-export
+/// miss before the stock target hook. The target is already current, so the
+/// result and zero-wait observation distinguish handler precedence from an
+/// autoload retry or target-hook fallback.
+#[test]
+fn apply_2_loaded_missing_export_prefers_the_custom_process_handler() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("apply2-custom-handler");
+    std::fs::create_dir_all(&dir).unwrap();
+    compile(
+        &erlc,
+        &dir,
+        "d1b_apply2_custom_target",
+        "-module(d1b_apply2_custom_target).\n\
+         -export(['$handle_undefined_function'/2]).\n\
+         '$handle_undefined_function'(missing, [X]) -> X + 10.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_apply2_custom_handler",
+        "-module(d1b_apply2_custom_handler).\n-export([undefined_function/3]).\n\
+         undefined_function(d1b_apply2_custom_target, missing, [X]) -> X + 20.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_apply2_custom_caller",
+        "-module(d1b_apply2_custom_caller).\n-export([run/1, invoke/2]).\n\
+         -compile({no_inline, [invoke/2]}).\n\
+         run(X) ->\n\
+         \x20   Fun = fun d1b_apply2_custom_target:missing/1,\n\
+         \x20   invoke(Fun, [X]).\n\
+         invoke(Fun, Args) -> erlang:apply(Fun, Args) + 1.\n",
+    );
+
+    let (mut sched, entry) = setup_with_preloads(
+        &dir,
+        "d1b_apply2_custom_caller",
+        61,
+        &[],
+        &[
+            (&dir, "d1b_apply2_custom_target"),
+            (&dir, "d1b_apply2_custom_handler"),
+        ],
+    );
+    let caller = erly_symbols::Atom::from_utf8(b"d1b_apply2_custom_caller").unwrap();
+    let caller_owner = sched
+        .code_server()
+        .acquire_current_for_dispatch(&caller)
+        .expect("custom-handler apply/2 caller is current");
+    assert_apply2_route(&caller_owner, false, "custom-handler invoke/2");
+    drop(caller_owner);
+    configure_error_handler(&mut sched, &entry, "d1b_apply2_custom_handler");
+    let observed = drive_observing_waits(&mut sched, &entry);
+    expect_int(observed.outcome, 82, "apply/2 custom handler precedence");
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    assert_eq!(
+        observed.waiting_slots, 0,
+        "a current target under a custom handler must not enter autoload"
+    );
+    if let Some(otp) = run_pinned_otp_integer(
+        &dir,
+        "code:ensure_loaded(d1b_apply2_custom_caller), \
+         code:ensure_loaded(d1b_apply2_custom_target), \
+         code:ensure_loaded(d1b_apply2_custom_handler), \
+         process_flag(error_handler, d1b_apply2_custom_handler), \
+         d1b_apply2_custom_caller:run(61)",
+    ) {
+        assert_eq!(otp, 82, "pinned OTP custom-handler result changed");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A configured custom handler without an exported `undefined_function/3` is
+/// terminal for a tail apply/2 miss. The target's stock hook must not run, the
+/// exact target MFA stays at the top of the stack, the tail helper is absent,
+/// and the outer catcher remains.
+#[test]
+fn apply_2_tail_custom_missing_is_exact_undef_without_helper_frame() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("apply2-custom-missing");
+    std::fs::create_dir_all(&dir).unwrap();
+    compile(
+        &erlc,
+        &dir,
+        "d1b_apply2_missing_target",
+        "-module(d1b_apply2_missing_target).\n\
+         -export(['$handle_undefined_function'/2]).\n\
+         '$handle_undefined_function'(_, _) -> erlang:error(stock_hook_ran).\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_apply2_missing_handler",
+        "-module(d1b_apply2_missing_handler).\n-export([marker/0]).\n\
+         marker() -> ok.\n\
+         undefined_function(_, _, _) -> erlang:error(custom_handler_ran).\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_apply2_missing_caller",
+        "-module(d1b_apply2_missing_caller).\n-export([run/1, invoke/2]).\n\
+         -compile({no_inline, [invoke/2]}).\n\
+         run(X) ->\n\
+         \x20   Fun = fun d1b_apply2_missing_target:missing/1,\n\
+         \x20   try invoke(Fun, [X]) of\n\
+         \x20       Value -> erlang:error({unexpected_success, Value})\n\
+         \x20   catch\n\
+         \x20       error:undef:Stack ->\n\
+         \x20           case Stack of\n\
+         \x20               [{d1b_apply2_missing_target, missing, [61], _},\n\
+         \x20                {?MODULE, run, _, _} | _] -> 89;\n\
+         \x20               _ -> erlang:error({bad_undef, Stack})\n\
+         \x20           end\n\
+         \x20   end.\n\
+         invoke(Fun, X) -> erlang:apply(Fun, X).\n",
+    );
+
+    let (mut sched, entry) = setup_with_preloads(
+        &dir,
+        "d1b_apply2_missing_caller",
+        61,
+        &[],
+        &[
+            (&dir, "d1b_apply2_missing_target"),
+            (&dir, "d1b_apply2_missing_handler"),
+        ],
+    );
+    let caller = erly_symbols::Atom::from_utf8(b"d1b_apply2_missing_caller").unwrap();
+    let caller_owner = sched
+        .code_server()
+        .acquire_current_for_dispatch(&caller)
+        .expect("tail apply/2 caller is current");
+    assert_apply2_route(&caller_owner, true, "custom-missing invoke/2");
+    drop(caller_owner);
+    configure_error_handler(&mut sched, &entry, "d1b_apply2_missing_handler");
+    let observed = drive_observing_waits(&mut sched, &entry);
+    expect_int(
+        observed.outcome,
+        89,
+        "tail apply/2 custom-missing exact undef",
+    );
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    assert_eq!(
+        observed.waiting_slots, 0,
+        "custom-missing apply/2 must not enter stock autoload"
+    );
+    if let Some(otp) = run_pinned_otp_integer(
+        &dir,
+        "code:ensure_loaded(d1b_apply2_missing_caller), \
+         code:ensure_loaded(d1b_apply2_missing_target), \
+         code:ensure_loaded(d1b_apply2_missing_handler), \
+         process_flag(error_handler, d1b_apply2_missing_handler), \
+         d1b_apply2_missing_caller:run(61)",
+    ) {
+        assert_eq!(otp, 89, "pinned OTP tail-frame result changed");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

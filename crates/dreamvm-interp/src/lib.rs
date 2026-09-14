@@ -14967,19 +14967,6 @@ fn with_synthetic_mfa_top_frame(
     exc.with_synthetic_top_frame(atom(module_name), atom(func_name), Term::int(arity as i64))
 }
 
-fn with_dynamic_apply_top_frame(
-    exc: Exception,
-    module: &AtomIndex,
-    function: &AtomIndex,
-    args: &[Term],
-) -> Exception {
-    exc.with_synthetic_top_frame(
-        Term::atom_indexed(module.clone()),
-        Term::atom_indexed(function.clone()),
-        args_list_from_slice(args),
-    )
-}
-
 /// OTP's `MAX_ARG`: the maximum number of arguments a function may take, and
 /// the cap `hibernate/3` enforces on its `Args` list before raising
 /// `system_limit` (`erts/emulator/beam/erl_vm.h` `MAX_ARG`,
@@ -46127,19 +46114,10 @@ fn module_is_sticky(ctx: &ProcessBifCtx<'_>, m: &erly_symbols::Atom) -> bool {
 /// whether they push a return frame (CallExt -- non-tail) or tail-call
 /// directly (CallExtOnly).
 ///
-/// ## External-fun BIF priority
-///
-/// For an external fun (`closure.fun_label == u32::MAX`) whose `(module,
-/// function, arity)` maps to a registered native BIF, the native body
-/// wins over the user module's auto-loaded `.beam` body (which for C-BIF
-/// declarations is just an `erlang:nif_error(undef)` stub). The
-/// [`BifResult`](Self::BifResult) variant carries the already-dispatched
-/// BIF result so the call sites can write it into `x_regs[0]` (CallExt)
-/// or tail-return it (CallExtOnly) without ever swapping `cur_module`.
-///
 /// The regular fast path lands in [`UserCall`](Self::UserCall): arguments and
 /// captured values are laid into `process.x_regs`, then the target module and
 /// entry IP are returned to the caller.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum Apply2Setup {
     /// Dispatch into a user-module closure body. The caller swaps
     /// `cur_module` to `target_module`, sets `process.ip = entry_ip`,
@@ -46153,23 +46131,24 @@ enum Apply2Setup {
         /// The bytecode entry IP for the closure body.
         entry_ip: usize,
     },
-    /// External fun targeted a registered native BIF; the BIF has already
-    /// been dispatched against `args` (read from x_regs before being
-    /// overwritten with env). The caller writes `value` into `x_regs[0]`
-    /// and advances IP (CallExt) or tail-returns (CallExtOnly).
-    /// `Err(exc)` means the BIF raised; the caller propagates as
-    /// `InterpError::Exception(exc)`.
+    /// An external fun resolved to an exact current module generation, but
+    /// that generation does not export the requested function. The caller
+    /// keeps the admitted generation and expanded arguments together until
+    /// it applies the process's typed undefined-function-handler policy.
     ///
-    /// `trace_dispatch` is emitted inside `prepare_apply2_dispatch` before
-    /// returning this variant, so the caller needs no MFA fields here.
-    BifResult {
-        /// The BIF's outcome (`NativeOutcome`): a value (`Return`), a raised
-        /// exception (`Except`), a trap future (`Trap`), or an HO-BIF resume
-        /// (`ApplyFunCall`). The NIF-1 outcome protocol folds the raise path
-        /// into `Except`, so this is a bare `NativeOutcome` rather than a
-        /// `Result` (the dynamic-apply top frame is applied to the `Except`
-        /// payload at construction).
-        value: NativeOutcome,
+    /// Preparation leaves the original `erlang:apply/2` registers intact. The
+    /// caller installs `expanded` only after it has accepted this carrier.
+    ExternalExportMiss {
+        /// The callable target module.
+        target_module: AtomIndex,
+        /// The missing exported function.
+        target_function: AtomIndex,
+        /// The effective arity derived from the proper argument list.
+        eff_arity: u32,
+        /// Exact current generation admitted before the export miss.
+        target_owner: ExecutionModuleOwner,
+        /// Arguments to install before entering either handler.
+        expanded: Vec<Term>,
     },
     /// The closure's defining module isn't loaded yet. The caller's
     /// arm signals autoload via `signal_autoload` so the dispatcher's
@@ -46514,7 +46493,9 @@ fn acquire_external_fun_generation(
 /// - external fun's module not loaded -> `Apply2Setup::AutoloadNeeded`
 ///   (the caller signals autoload; if that fails, `error:undef` with the
 ///   `{M, F, Args}` top frame -- OTP semantics, verified on OTP 29)
-/// - external fun's `M:F/A` export missing -> `error:undef`
+/// - external fun's `M:F/A` export missing ->
+///   `Apply2Setup::ExternalExportMiss` (the caller applies the process's
+///   custom-handler-first disposition, then the stock target-module hook)
 /// - local closure whose logical identity is absent from current and old while
 ///   its module is current -> `error:{badfun, Fun}`
 /// - local closure whose module has no current generation -> `AutoloadNeeded`,
@@ -46524,7 +46505,6 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     proc_ctx: Option<&ProcessBifCtx<'_>>,
     cur_module: &ActivatedExecutionModule,
-    bif_table: &dreamvm_bif_erlang::BifTable,
     trace_label: &str,
 ) -> Result<Apply2Setup, Exception> {
     let apply_fun = process.x_regs[0].clone();
@@ -46564,51 +46544,6 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
         ));
     }
 
-    // Iter 39: external-fun -> BIF priority (Phase 0 task #71 BEAM-faithful
-    // BIF rule). If the external fun's M:F/A targets a registered native
-    // BIF, dispatch the BIF here -- BEFORE the module_table lookup that
-    // would otherwise route into the auto-loaded user-module body. For
-    // C-BIF declarations that body is `erlang:nif_error(undef)`, so without
-    // this check `fun erlang:atom_to_list/1` invoked via `erlang:apply/2`
-    // would surface as undef rather than executing the native BIF. The
-    // dispatch consumes `args` BEFORE we overwrite x_regs with env (env is
-    // empty for external funs anyway, but staying disciplined keeps the
-    // shape correct should that change). Returns BifResult so the call
-    // sites skip the cur_module swap and reduction-charge step. Mirrors
-    // the same priority `apply_fun_inner` already does in its external-fun
-    // arm and the regular CallExt / CallExtOnly arms do at top level.
-    if closure.fun_label == u32::MAX
-        && closure.kind == dreamvm_term::FunKind::External
-        && let Some(bif_ref) = bif_table.lookup(
-            closure.module.atom().as_str(),
-            closure.function.atom().as_str(),
-            eff_arity,
-        )
-    {
-        let value = match process.dispatch_bif(bif_table, bif_ref, &expanded) {
-            NativeOutcome::Except(exc) => NativeOutcome::Except(with_dynamic_apply_top_frame(
-                exc,
-                &closure.module,
-                &closure.function,
-                &expanded,
-            )),
-            other => other,
-        };
-        // Trace only when a subscriber has enabled the target+level; the
-        // `as_str()` borrows are free but we gate them here to make the
-        // policy explicit.
-        if tracing::enabled!(target: "dreamvm_interp::dispatch", tracing::Level::TRACE) {
-            trace_dispatch(
-                trace_label,
-                closure.module.atom().as_str(),
-                closure.function.atom().as_str(),
-                eff_arity,
-                DispatchOutcome::Bif,
-            );
-        }
-        return Ok(Apply2Setup::BifResult { value });
-    }
-
     // Resolve the dispatch target BEFORE laying args into x_regs: the
     // AutoloadNeeded return demands a re-run of this CallExt arm with
     // x_regs[0..2] (Fun, Args) intact. Splatting first corrupted the
@@ -46619,8 +46554,9 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
         if closure.fun_label == u32::MAX && closure.kind == dreamvm_term::FunKind::External {
             // External fun (make_fun/3 form): closure.module:closure.function/arity
             // is the callable target -- look it up by name in the module table.
-            // (BIF priority was checked above; reaching here means the MFA is
-            // not a registered native BIF, so it must be a user-module export.)
+            // The caller's shared MFA preflight has already settled native and
+            // interpreter-intercept priority. Reaching here leaves only an
+            // exact user-module export or its undefined-function disposition.
             let target_loaded = proc_ctx
                 .and_then(|ctx| ctx.module_table.as_ref())
                 .is_some_and(|mt| mt.contains_key(&closure.module));
@@ -46651,20 +46587,18 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
             // functions; a private target raises undef, exactly like a remote
             // call (a LOCAL `fun secret/1` capture resolves via the lambda
             // label, not here, so it stays reachable).
-            let entry = owner
+            let Some(entry) = owner
                 .module()
                 .resolve_exported_function(closure.function.atom(), eff_arity)
-                .ok_or_else(|| {
-                    // OTP semantics: `fun M:F/A` invoked when M.F/A doesn't exist
-                    // raises `undef`, not `badfun`. The autoload check above
-                    // already gave the loader a chance to fetch M; reaching here
-                    // means M is loaded but the F/A export is missing.
-                    dreamvm_error::Exception::undef_with_mfa_no_interner(
-                        Term::atom_indexed(closure.module.clone()),
-                        Term::atom_indexed(closure.function.clone()),
-                        args_list_from_slice(&expanded),
-                    )
-                })?;
+            else {
+                return Ok(Apply2Setup::ExternalExportMiss {
+                    target_module: closure.module.clone(),
+                    target_function: closure.function.clone(),
+                    eff_arity,
+                    target_owner: owner,
+                    expanded,
+                });
+            };
             (owner, entry)
         } else {
             // Regular closure: resolve the closure's defining module via
@@ -47173,8 +47107,7 @@ fn scaled_process_bif_cost<P: SchedulingPolicy>(
 /// 2. the exception-wrapping policy -- the *direct* sites raise a BIF/process-BIF
 ///    exception verbatim (the surrounding interpreted frame supplies the top
 ///    stack entry); the *dynamic apply* sites synthesise a `{M, F, Args}` top
-///    frame (`with_dynamic_apply_top_frame`), matching OTP's `EXF_ARGLIST`
-///    behaviour for the apply boundary.
+///    frame, matching OTP's `EXF_ARGLIST` behaviour for the apply boundary.
 ///
 /// The user-module / autoload "Fallback 3" tail is NOT part of the shared
 /// method: each site keeps its own frame-management (push a `ReturnFrame` vs
@@ -47294,6 +47227,10 @@ enum ExternalFunFallthrough {
 enum ExternalFunEntryMode {
     /// An ordinary bytecode CallFun site, including its physical tail operand.
     Opcode { dealloc: Option<u16> },
+    /// An `erlang:apply/2` instruction. Its source-level tail form has no
+    /// inline physical-deallocation operand, but still enters the selected
+    /// target or handler without pushing a return frame.
+    Apply2Opcode { is_tail: bool },
     /// A staged native callback reusing the one installed apply-fun sentinel.
     ExistingApplySentinel { omit_raise_site_frame: bool },
 }
@@ -47301,12 +47238,16 @@ enum ExternalFunEntryMode {
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 impl ExternalFunEntryMode {
     fn is_tail(self) -> bool {
-        matches!(self, Self::Opcode { dealloc: Some(_) })
+        matches!(
+            self,
+            Self::Opcode { dealloc: Some(_) } | Self::Apply2Opcode { is_tail: true }
+        )
     }
 
     fn physical_dealloc(self) -> Option<u16> {
         match self {
             Self::Opcode { dealloc } => dealloc,
+            Self::Apply2Opcode { .. } => None,
             Self::ExistingApplySentinel { .. } => None,
         }
     }
@@ -47314,6 +47255,7 @@ impl ExternalFunEntryMode {
     fn omit_raise_site_frame(self) -> bool {
         match self {
             Self::Opcode { dealloc } => dealloc.is_some(),
+            Self::Apply2Opcode { is_tail } => is_tail,
             Self::ExistingApplySentinel {
                 omit_raise_site_frame,
             } => omit_raise_site_frame,
@@ -49196,6 +49138,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     ExternalFunEntryMode::ExistingApplySentinel {
                         omit_raise_site_frame,
                     },
+                    None,
                 )? {
                     ExternalFunFallthrough::Entered(step) => Ok(step),
                     ExternalFunFallthrough::Autoload => {
@@ -65568,10 +65511,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// autoload failure.
     ///
     /// Shared by op_call_ext (non-tail) and op_call_ext_only (tail). The two
-    /// paths differ only in whether a return frame is pushed (non-tail) and
-    /// how the BifResult arm advances (`ip += 1` vs `tail_return_step()`);
-    /// `is_tail` selects the variant. All validation, arg-list expansion and
-    /// module-or-BIF resolution live in `prepare_apply2_dispatch`.
+    /// paths differ only in whether a return frame is pushed (non-tail) or the
+    /// target returns directly through the caller's continuation (tail).
+    /// External funs project their MFA into the same selected direct-MFA
+    /// disposition as `apply/3`; local closures retain CallFun resolution and
+    /// `undefined_lambda/3`. A resident stateless request is prepublication, so
+    /// that one terminal restores the original `Fun` and `Args` before parking
+    /// for same-IP settlement. A resident exception request is already the
+    /// committed call terminal and proceeds to unwind without replay.
     #[cfg(feature = "term-heap-kernel-migration")]
     fn try_intercept_apply2(
         &mut self,
@@ -65589,13 +65536,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let apply_fun = *self.process.x_regs.first()?;
         let apply_arguments = *self.process.x_regs.get(1)?;
         let terms = self.proc_ctx.as_ref()?.term_context?;
-        let callable_arity = match with_selected_resident_term(terms, apply_fun, |fun| {
-            fun.callable_arity().map_err(|_| ())
+        let metadata = match with_selected_resident_term(terms, apply_fun, |fun| {
+            fun.fun_metadata().map_err(|_| ())
         }) {
-            Ok(arity) => arity,
+            Ok(metadata) => metadata.map(SelectedFunDispatchMetadata::from),
             Err(()) => return Some(Err(InterpError::MalformedLexicalOperand)),
         };
-        let Some(callable_arity) = callable_arity else {
+        let Some(metadata) = metadata else {
             return Some(Err(self
                 .process
                 .request_call_fun_exception_materialization(
@@ -65644,7 +65591,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let fun_register = Register::X(
             u16::try_from(fun_ordinal).expect("selected apply/2 reserves a bounded X coordinate"),
         );
-        if usize::try_from(callable_arity).ok() != Some(argument_count) {
+        if usize::try_from(metadata.arity).ok() != Some(argument_count) {
             return Some(Err(self
                 .process
                 .request_call_fun_exception_materialization(
@@ -65664,9 +65611,24 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             "CallExtApply2"
         };
-        let step = self.dispatch_selected_call_fun(fun_register, argument_count, label, site, None);
+        let step = if metadata.kind == dreamvm_term::FunKind::External {
+            self.dispatch_selected_apply_mfa(
+                metadata.module,
+                metadata.function,
+                argument_count,
+                site,
+                label,
+            )
+        } else {
+            self.dispatch_selected_call_fun(fun_register, argument_count, label, site, None)
+        };
         let activation_pending = matches!(&step, Err(InterpError::ModuleActivationPending { .. }));
+        let stateless_settlement_pending = matches!(
+            &step,
+            Err(InterpError::StatelessBifDispatchRequested { .. })
+        );
         let retry_same_instruction = activation_pending
+            || stateless_settlement_pending
             || matches!(&step, Err(InterpError::CallablePurgePending { .. }))
             || runtime_dispatch_requires_register_restore(&step);
         if activation_pending {
@@ -65703,10 +65665,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // erts_internal whose MFA lives in `dispatch_runtime_bif` --
         // `apply(fun erlang:system_info/1, [K])`, erl_eval's path for the
         // same expression in the shell -- must reach the runtime
-        // dispatcher. `prepare_apply2_dispatch` consults only the static
-        // BifTable, so without this check the call routed into a doomed
+        // dispatcher. Preparation below owns closure and user-module
+        // resolution only, so without this check the call routed into a doomed
         // erlang.beam autoload (mirrors the CallExt path, where
-        // `try_intercept_runtime_bif` runs before the BifTable). A
+        // `try_intercept_runtime_bif` runs before user-module fallback). A
         // malformed args list or an arity mismatch falls through to
         // `prepare_apply2_dispatch`, which owns the badarg/badarity
         // shapes.
@@ -65774,7 +65736,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process,
             self.proc_ctx.as_deref(),
             self.cur_module.activated_module(),
-            self.bif_table,
             trace_label,
         ) {
             Ok(Apply2Setup::UserCall {
@@ -65822,76 +65783,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     resume_ip: self.process.ip,
                 }))
             }
-            Ok(Apply2Setup::BifResult { value }) => {
-                match value {
-                    NativeOutcome::Return(result) => {
-                        self.process.x_regs[0] = result;
-                        if is_tail {
-                            Some(self.tail_return_step())
-                        } else {
-                            self.process.ip += 1;
-                            Some(Ok(DispatchStep::Continue))
-                        }
+            Ok(Apply2Setup::ExternalExportMiss {
+                target_module,
+                target_function,
+                eff_arity,
+                target_owner,
+                expanded,
+            }) => {
+                let _saved = self.install_dynamic_apply_args(&expanded);
+                match self.dispatch_external_fun_after_mfa_fallthrough(
+                    &target_module,
+                    &target_function,
+                    eff_arity,
+                    trace_label,
+                    ExternalFunEntryMode::Apply2Opcode { is_tail },
+                    Some(target_owner),
+                ) {
+                    Ok(ExternalFunFallthrough::Entered(step)) => Some(Ok(step)),
+                    Ok(ExternalFunFallthrough::Autoload) => {
+                        unreachable!("an admitted apply/2 target cannot require autoload")
                     }
-                    NativeOutcome::Yielding(continuation) => {
-                        Some(self.bif_yielding_step(continuation, is_tail))
-                    }
-                    NativeOutcome::Except(exc) => Some(Err(InterpError::Exception(exc))),
-                    NativeOutcome::Trap(future) => {
-                        // BifResult trap in apply_fun closure context.
-                        if is_tail {
-                            Some(Err(InterpError::UnsupportedInstruction {
-                                opcode: 0,
-                                name: "trap_from_apply_closure_tail",
-                            }))
-                        } else {
-                            self.process.ip += 1;
-                            Some(Err(InterpError::Trapped {
-                                resume_ip: self.process.ip,
-                                future: DebugFuture(future),
-                            }))
-                        }
-                    }
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    NativeOutcome::AwaitMailbox(spec) => {
-                        // Mailbox await in apply_fun closure context; mirror the
-                        // Trap arm (tail is the same unsupported top-of-closure
-                        // shape, non-tail parks at the advanced IP).
-                        if is_tail {
-                            Some(Err(InterpError::UnsupportedInstruction {
-                                opcode: 0,
-                                name: "await_from_apply_closure_tail",
-                            }))
-                        } else {
-                            self.process.mailbox_await_parked = true;
-                            self.process.ip += 1;
-                            Some(Err(InterpError::AwaitingMailbox {
-                                resume_ip: self.process.ip,
-                                spec: Box::new(spec),
-                            }))
-                        }
-                    }
-                    #[cfg(feature = "term-heap-kernel-migration")]
-                    NativeOutcome::AwaitMailbox(spec) => {
-                        Some(self.reject_legacy_mailbox_await(spec))
-                    }
-                    NativeOutcome::ApplyFunCall { cont, execution } => {
-                        if is_tail {
-                            Some(Err(InterpError::UnsupportedInstruction {
-                                opcode: 0,
-                                name: "apply_fun_call_from_closure_tail",
-                            }))
-                        } else {
-                            self.process.ip += 1;
-                            Some(Err(InterpError::ApplyFunRequested {
-                                execution,
-                                resume_ip: self.process.ip,
-                                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                                omit_raise_site_frame: false,
-                                cont: Box::new(cont),
-                            }))
-                        }
-                    }
+                    Err(error) => Some(Err(error)),
                 }
             }
             Ok(Apply2Setup::AutoloadNeeded {
@@ -76917,15 +76829,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Enter the user-module or undefined-function-handler tail after the
     /// shared MFA funnel declines an external fun.
     ///
-    /// Both bytecode CallFun and a staged native higher-order callback call
-    /// this exact tail. The latter has already installed its ordered arguments
-    /// and sentinel, so this helper must not decode or stage the callback a
-    /// second time, push another frame, or deallocate the outer stack. Its
-    /// immediate exception uses the omission fact retained by
-    /// `PendingApplyFun`; dispatch itself remains the non-tail native callback
-    /// under the already-settled outer call. An absent module returns
-    /// `Autoload` without changing those roots; the staged caller then converts
-    /// them into the existing unentered autoload carrier.
+    /// Bytecode CallFun, the default dynamic apply/2 loaded-export carrier, and
+    /// a staged native higher-order callback call this exact tail. The staged
+    /// callback has already installed its ordered arguments and sentinel, so
+    /// this helper must not decode or stage it a second time, push another
+    /// frame, or deallocate the outer stack. Its immediate exception uses the
+    /// omission fact retained by `PendingApplyFun`; dispatch itself remains the
+    /// non-tail native callback under the already-settled outer call. An absent
+    /// module returns `Autoload` without changing those roots; the staged caller
+    /// then converts them into the existing unentered autoload carrier.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn dispatch_external_fun_after_mfa_fallthrough(
         &mut self,
@@ -76934,6 +76846,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         label: &'static str,
         entry_mode: ExternalFunEntryMode,
+        admitted_target_owner: Option<ExecutionModuleOwner>,
     ) -> Result<ExternalFunFallthrough, InterpError> {
         let arity_usize = arity as usize;
         let mod_name = module.atom().as_str().to_owned();
@@ -76946,8 +76859,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // exact CodeServer admission cannot depend on that snapshot. The
             // shared MFA funnel has already settled native, intercept, and BIF
             // precedence before reaching this user-module tail.
-            let mut target_owner =
-                acquire_external_fun_generation(module, ctx.code_server.as_deref());
+            let mut target_owner = admitted_target_owner
+                .or_else(|| acquire_external_fun_generation(module, ctx.code_server.as_deref()));
             let entry = target_owner.as_ref().and_then(|owner| {
                 owner
                     .module()
@@ -77010,6 +76923,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                     }
                     ExternalFunEntryMode::Opcode { dealloc: None } => {
+                        let caller = self.cur_module.replace(target_owner);
+                        self.process.call_stack.push(ReturnFrame {
+                            return_ip: self.process.ip + 1,
+                            return_module: Some(caller),
+                            caller_y_top: self.process.y_top,
+                            caller_stack_words: self.process.stack_words,
+                            return_trace: None,
+                        });
+                    }
+                    ExternalFunEntryMode::Apply2Opcode { is_tail: true } => {
+                        self.enter_tail_module(target_owner);
+                    }
+                    ExternalFunEntryMode::Apply2Opcode { is_tail: false } => {
                         let caller = self.cur_module.replace(target_owner);
                         self.process.call_stack.push(ReturnFrame {
                             return_ip: self.process.ip + 1,
@@ -77226,6 +77152,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         arity,
                         label,
                         ExternalFunEntryMode::Opcode { dealloc },
+                        None,
                     )? {
                         ExternalFunFallthrough::Entered(step) => Ok(step),
                         ExternalFunFallthrough::Autoload => self.signal_stock_autoload(

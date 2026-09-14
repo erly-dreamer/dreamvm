@@ -30,7 +30,7 @@ current_debt_loci = 1
 
 [[category]]
 name = "owning-term"
-current_debt_loci = 5763
+current_debt_loci = 5762
 
 [[debt]]
 profile = "selected-beam"
@@ -42558,14 +42558,6 @@ category = "owning-term"
 path = "crates/dreamvm-interp/src/lib.rs"
 owner = "dreamvm_interp::fn vec_to_list_term[0]"
 ast_path = "body/owning-term[1]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-interp/src/lib.rs"
-owner = "dreamvm_interp::fn with_dynamic_apply_top_frame[0]"
-ast_path = "body/owning-term[0]"
 construct = "Term"
 
 [[debt]]

@@ -585,12 +585,14 @@ fn undefined_function_handler_disposition_is_exhaustive_and_stock_only() {
 
     let entry_mode = declaration_body(interp, "enum ExternalFunEntryMode {");
     assert!(entry_mode.contains("Opcode { dealloc: Option<u16> }"));
+    assert!(entry_mode.contains("Apply2Opcode { is_tail: bool }"));
     assert!(entry_mode.contains("ExistingApplySentinel { omit_raise_site_frame: bool }"));
     let entry_methods = declaration_body(interp, "impl ExternalFunEntryMode {");
     assert!(entry_methods.contains("Self::ExistingApplySentinel { .. } => None"));
+    assert!(entry_methods.contains("Self::Apply2Opcode { .. } => None"));
     let omission = declaration_body(entry_methods, "fn omit_raise_site_frame(");
     assert!(omission.contains("Self::ExistingApplySentinel {"));
-    assert_eq!(omission.matches("omit_raise_site_frame").count(), 3);
+    assert!(omission.contains("Self::Apply2Opcode { is_tail } => is_tail"));
     assert!(entry_methods.contains("matches!(self, Self::ExistingApplySentinel { .. })"));
 
     for handler in [
@@ -737,6 +739,35 @@ fn undefined_function_handler_disposition_is_exhaustive_and_stock_only() {
         .into_iter()
         .find(|body| body.contains("prepare_apply2_dispatch("))
         .expect("cfg-default apply/2 intercept body");
+    let selected_apply2 = declaration_bodies(interp, "fn try_intercept_apply2(")
+        .into_iter()
+        .find(|body| body.contains("dispatch_selected_apply_mfa("))
+        .expect("selected apply/2 intercept body");
+    let external = selected_apply2
+        .find("if metadata.kind == dreamvm_term::FunKind::External")
+        .expect("selected apply/2 classifies its projected fun metadata");
+    let shared_mfa = selected_apply2
+        .find("self.dispatch_selected_apply_mfa(")
+        .expect("selected external apply/2 enters the shared MFA disposition");
+    let local_fun = selected_apply2
+        .find("self.dispatch_selected_call_fun(")
+        .expect("selected local apply/2 retains the CallFun disposition");
+    assert!(external < shared_mfa && shared_mfa < local_fun);
+    let stateless_settlement = selected_apply2
+        .find("let stateless_settlement_pending = matches!(")
+        .expect("selected apply/2 classifies every prepublication stateless build");
+    let restore = selected_apply2
+        .find("if retry_same_instruction {")
+        .expect("selected apply/2 restores its original inputs before replay");
+    let retry_window = &selected_apply2[stateless_settlement..restore];
+    assert!(retry_window.contains("InterpError::StatelessBifDispatchRequested { .. }"));
+    assert!(
+        !retry_window.contains("ResidentExceptionMaterializationRequested"),
+        "a committed resident exception must not replay apply/2"
+    );
+    let restore_body = &selected_apply2[restore..];
+    assert!(restore_body.contains("self.process.x_regs[0] = apply_fun"));
+    assert!(restore_body.contains("self.process.x_regs[1] = apply_arguments"));
     assert_eq!(
         apply2
             .matches("f.kind == dreamvm_term::FunKind::External")
@@ -749,9 +780,42 @@ fn undefined_function_handler_disposition_is_exhaustive_and_stock_only() {
         prepare_apply2
             .matches("closure.kind == dreamvm_term::FunKind::External")
             .count(),
-        2,
-        "apply/2 BIF priority and MFA resolution both reject MAX-labelled local funs"
+        1,
+        "apply/2 preparation has one exact external-fun MFA resolution gate"
     );
+    assert!(!prepare_apply2.contains("dispatch_bif("));
+    assert!(!prepare_apply2.contains("BifResult"));
+    let miss = prepare_apply2
+        .find("return Ok(Apply2Setup::ExternalExportMiss {")
+        .expect("loaded apply/2 export miss retains a typed carrier");
+    let miss = &prepare_apply2[miss..];
+    for field in [
+        "target_module: closure.module.clone()",
+        "target_function: closure.function.clone()",
+        "eff_arity",
+        "target_owner: owner",
+        "expanded",
+    ] {
+        assert!(miss.contains(field), "apply/2 miss carrier lost {field}");
+    }
+    assert!(!miss.contains("Exception::undef_with_mfa_no_interner("));
+    let miss_consumer = apply2
+        .find("Ok(Apply2Setup::ExternalExportMiss {")
+        .map(|start| &apply2[start..])
+        .expect("default apply/2 consumes the loaded-export carrier");
+    let install = miss_consumer
+        .find("self.install_dynamic_apply_args(&expanded)")
+        .expect("apply/2 installs retained arguments after accepting the carrier");
+    let shared = miss_consumer
+        .find("self.dispatch_external_fun_after_mfa_fallthrough(")
+        .expect("apply/2 miss enters the canonical external-fun disposition");
+    let mode = miss_consumer
+        .find("ExternalFunEntryMode::Apply2Opcode { is_tail }")
+        .expect("apply/2 pins its ordinary-or-tail entry mode");
+    let owner = miss_consumer
+        .find("Some(target_owner)")
+        .expect("apply/2 forwards its exact admitted target generation");
+    assert!(install < shared && shared < mode && mode < owner);
     let autoload_arm = apply2
         .find("Ok(Apply2Setup::AutoloadNeeded {")
         .map(|start| &apply2[start..])
@@ -807,6 +871,13 @@ fn every_live_undefined_call_producer_propagates_the_holder_request() {
     assert!(default_call_fun.contains("dispatch_external_fun_after_mfa_fallthrough("));
     assert!(default_call_fun.contains("arity,"));
     assert!(default_call_fun.contains("ExternalFunEntryMode::Opcode { dealloc }"));
+    assert_eq!(
+        interp
+            .matches("self.dispatch_external_fun_after_mfa_fallthrough(")
+            .count(),
+        3,
+        "default CallFun, apply/2, and staged higher-order dispatch share one external-fun tail"
+    );
     let default_fallthrough =
         declaration_body(interp, "fn dispatch_external_fun_after_mfa_fallthrough(");
     assert!(default_fallthrough.contains("try_dispatch_error_handler_with_entry("));

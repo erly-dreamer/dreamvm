@@ -353,7 +353,6 @@ fn selected_higher_order_callbacks_bypass_the_default_pending_stack() {
     for signature in [
         "fn ho_tail_apply_fun_call(",
         "fn handle_sentinel_with_pending_apply_fun(",
-        "fn try_intercept_apply2(",
         "fn bif_apply_fun_call_step(",
         "fn finish_ho_bif_step(",
         "fn op_gc_bif1(",

@@ -24,8 +24,9 @@
 //!
 //! `fun lists:'__info__'/1` written literally does NOT reproduce it: the
 //! compiler folds a literal module into the non-`make_fun/3` form, which
-//! resolves down a different path. Neither does `apply(Fun, Args)`, which
-//! routes through the already-correct Apply arm. The module and function
+//! resolves down a different path. Dynamic `apply(Fun, Args)` has its own
+//! handler-disposition oracle in `dreamvm-sched`; using it here would stop this
+//! test from isolating the direct CallFun family. The module and function
 //! therefore arrive here through `list_to_atom/1`, which no compiler can
 //! constant-fold, and the fun is invoked with a direct call.
 //!
