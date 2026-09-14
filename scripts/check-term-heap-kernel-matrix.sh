@@ -213,6 +213,12 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration \
     --test selected_self_gc_oracle
 require_and_run_exact_test \
+    selected_yield_oracle \
+    selected_yield_returns_true_and_reschedules_before_both_continuations \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_yield_oracle
+require_and_run_exact_test \
     selected_receive_candidate_source_stability \
     selected_receive_removal_ignores_an_overwritten_match_register \
     cargo test -p dreamvm-sched --no-default-features \

@@ -180,6 +180,14 @@ scheduler commits the result before the collection becomes visible and ends
 the slot immediately, preserving the caller's frame through the synchronous
 collection required by OTP's preloaded `erlang:garbage_collect/{0,2}` wrappers.
 
+Selected `erlang:yield/0` likewise uses a rootless process-owned effect instead
+of the stateless BIF table. It publishes `true`, advances the exact ordinary
+continuation or arms deferred tail return, charges the call and BIF once, and
+then returns through the ordinary yielded-slot scheduler boundary. The caller
+is requeued at the tail of its priority class before its following instruction
+can run. Dynamic `Apply` and `ApplyLast` targets resolve through the same typed
+ProcessBIF row.
+
 Selected `erts_internal:request_system_task/{3,4}` parses its request through
 lexical `BifArgs`, installs `ok`, and records only a purpose-bound post-call
 effect. The scheduler then projects and detaches the request ID under the

@@ -528,13 +528,6 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
-- **Make selected `erlang:yield/0` force a scheduler boundary.** The default
-  term-dispatch path recognizes this exact MFA after it returns `true` and
-  zeroes the interpreter's `fcalls`, but selected stateless settlement only
-  publishes the scalar terminal. Carry the same MFA-specific scheduling
-  transition through the selected holder, then differentially prove that a
-  real `yield/0` caller surrenders its slot before its following instruction
-  while preserving one callback and one reduction charge.
 - **Apply the external-function handler disposition to dynamic `apply/2`
   export misses.** `prepare_apply2_dispatch` correctly keeps a local closure's
   absent generation on the `undefined_lambda/3` path, and an absent external

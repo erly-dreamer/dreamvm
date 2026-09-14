@@ -1607,6 +1607,12 @@ static SELECTED_PERSISTENT_TERM_HYBRID_DETACH_BEAM: &[u8] =
 // oracle. Source: sources/selected_self_gc_settlement.erl. OTP 29.0.5.
 static SELECTED_SELF_GC_SETTLEMENT_BEAM: &[u8] =
     include_bytes!("../fixtures/selected_self_gc_settlement.beam");
+
+// Selected erlang:yield/0 ordinary/deferred-tail settlement and scheduler
+// boundary oracle. Source: sources/selected_yield_settlement.erl. OTP 29.0.5.
+static SELECTED_YIELD_SETTLEMENT_BEAM: &[u8] =
+    include_bytes!("../fixtures/selected_yield_settlement.beam");
+
 // Selected receive-candidate source-stability oracle. Source:
 // sources/selected_receive_candidate_source_stability.erl. OTP 29.0.5.
 static SELECTED_RECEIVE_CANDIDATE_SOURCE_STABILITY_BEAM: &[u8] =
@@ -2576,6 +2582,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "selected_name_export_observation" => SELECTED_NAME_EXPORT_OBSERVATION_BEAM,
         "selected_persistent_term_hybrid_detach" => SELECTED_PERSISTENT_TERM_HYBRID_DETACH_BEAM,
         "selected_self_gc_settlement" => SELECTED_SELF_GC_SETTLEMENT_BEAM,
+        "selected_yield_settlement" => SELECTED_YIELD_SETTLEMENT_BEAM,
         "selected_receive_candidate_source_stability" => {
             SELECTED_RECEIVE_CANDIDATE_SOURCE_STABILITY_BEAM
         }
@@ -3047,6 +3054,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "selected_process_dictionary",
         "selected_receive_candidate_source_stability",
         "selected_self_gc_settlement",
+        "selected_yield_settlement",
         "self_node_routing",
         "seq_trace_events",
         "sieve",

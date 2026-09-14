@@ -1762,6 +1762,11 @@ pub(crate) enum RunningSelectedProcessBifSettlement {
     Yield {
         resume_ip: usize,
     },
+    /// A synchronous rootless ProcessBIF terminal committed and must reach the
+    /// ordinary yielded-slot epilogue before the process is re-enqueued.
+    DirectProcessBifYield {
+        resume_ip: usize,
+    },
     SelfGcYield {
         resume_ip: usize,
     },
@@ -23241,13 +23246,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             pair => pair,
         };
 
-        // Self-GC has no carrier to prepare or publish. Retain only its scalar
-        // mode until the synchronous return terminal has committed below.
-        let (effect, self_gc) = match effect {
-            Some(dreamvm_process::SelectedProcessBifEffect::SelfGc { mode }) => (None, Some(mode)),
-            effect => (effect, None),
+        // Yield and self-GC have no carrier to prepare or publish. Retain only
+        // their scalar disposition until the synchronous return terminal has
+        // committed below.
+        let (effect, force_yield, self_gc) = match effect {
+            Some(dreamvm_process::SelectedProcessBifEffect::Yield) => (None, true, None),
+            Some(dreamvm_process::SelectedProcessBifEffect::SelfGc { mode }) => {
+                (None, false, Some(mode))
+            }
+            effect => (effect, false, None),
         };
-        if self_gc.is_some()
+        if (force_yield || self_gc.is_some())
             && !matches!(
                 &invocation,
                 ResidentStatelessBifInvocation::Synchronous {
@@ -23545,6 +23554,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         "direct-process-bif",
                     );
                     return Ok(RunningSelectedProcessBifSettlement::SelfGcYield { resume_ip });
+                }
+                if force_yield {
+                    let resume_ip = task.interp.ip;
+                    report_running_resident_stateless_build_retirement(
+                        retirement_incident,
+                        "direct-process-bif",
+                    );
+                    return Ok(RunningSelectedProcessBifSettlement::DirectProcessBifYield {
+                        resume_ip,
+                    });
                 }
                 let settlement =
                     match self.commit_running_selected_process_bif_effect(prepared_publication) {
@@ -25769,7 +25788,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::ResidentStatelessBifFailure;
 
         match effect {
-            dreamvm_process::SelectedProcessBifEffect::SelfGc { .. } => {
+            dreamvm_process::SelectedProcessBifEffect::Yield
+            | dreamvm_process::SelectedProcessBifEffect::SelfGc { .. } => {
                 // The direct settlement path extracts this rootless effect
                 // before any publication preparation.
                 Err(ResidentStatelessBifFailure::Dispatch)

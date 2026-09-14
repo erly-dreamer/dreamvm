@@ -7340,9 +7340,10 @@ mod tests {
     /// Build a module that calls `erlang:yield/0` once, then returns `ok`.
     ///
     /// `Label(1); CallExt erlang:yield/0; Move ok X0; Return`. The `yield/0`
-    /// dispatch zeroes `fcalls`, so the following instruction trips the
-    /// reduction boundary and the process yields the slot -- proving the
-    /// `yield/0` interp-side hookup (A.3).
+    /// default dispatch zeroes `fcalls`, so the following instruction trips the
+    /// reduction boundary and the process yields the slot. This deliberately
+    /// emulates OTP's loader-selected `i_yield` instruction.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn yield_once_module(atom_table: &AtomTable) -> (DreamModule, AtomIndex) {
         make_module_with_atoms(
             atom_table,
@@ -9221,11 +9222,12 @@ mod tests {
     // and exits.
     // -----------------------------------------------------------------------
     //
-    // `yield/0` zeroes `fcalls` at its dispatch site (mirroring OTP `bif.c`
-    // `yield_0`), so the next instruction trips the reduction boundary and the
-    // process surrenders the slot. On the following slot the budget is reset
-    // and the process runs `Move ok` / `Return` to completion.
+    // The default path zeroes `fcalls` at its dispatch site to emulate OTP's
+    // `i_yield` instruction, so the next instruction trips the reduction
+    // boundary and the process surrenders the slot. On the following slot the
+    // budget is reset and the process runs `Move ok` / `Return` to completion.
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn yield_bif_forces_a_yield_then_process_completes() {
         let atom_table = AtomTable::default();

@@ -24,7 +24,9 @@ which process runs next. `dreamvm-sched` supplies a `ProcessBifCtx`, invokes the
 dispatcher, and handles its terminal outcome:
 
 - a value or uncaught exception finishes the process;
-- `Yielded` returns an exhausted reduction slot to the run queue;
+- `Yielded` returns an exhausted or explicitly surrendered slot to the run
+  queue, and selected `erlang:yield/0` reaches that terminal through its
+  ProcessBIF disposition with `fcalls` intact;
 - mailbox and timeout waits park the process until the matching wakeup;
 - `Trapped` lets an asynchronous BIF finish without blocking the scheduler;
 - a CPU-yielding BIF retains its continuation and returns an ordinary

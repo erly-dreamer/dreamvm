@@ -6962,6 +6962,17 @@ impl Scheduler {
                             }) => {
                                 finish_slot!(RunResult::Yielded(erl_pid));
                             }
+                            Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::DirectProcessBifYield {
+                                resume_ip,
+                            }) => {
+                                break (
+                                    Err(InterpError::Yielded { resume_ip }),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
+                            }
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::SelfGcYield {
                                 resume_ip,
                             }) => {
@@ -9296,19 +9307,22 @@ impl Scheduler {
                     RunResult::Waiting(erl_pid)
                 }
                 Err(InterpError::Yielded { resume_ip }) => {
-                    // A.3: the process exhausted its reduction budget (or called
-                    // `erlang:yield/0`) at a reduction boundary. Unlike a receive,
-                    // it stays `Runnable`: re-enqueue it at the tail of its priority
-                    // class so every other runnable process at that priority runs
-                    // before it resumes. This is what prevents a tight loop in one
-                    // process from starving another runnable process.
+                    // A.3: the process exhausted its reduction budget, or selected
+                    // `erlang:yield/0` explicitly surrendered through its direct
+                    // ProcessBIF disposition. Unlike a receive, it stays `Runnable`:
+                    // re-enqueue it at the tail of its priority class, after processes
+                    // already runnable at that priority. This is what prevents a tight
+                    // loop in one process from starving another runnable process.
                     //
                     // `fcalls` is reset to `SLOT_BUDGET` at the top of the next
                     // `run_one` slot that dequeues this PID, so the budget is fresh
                     // on resume.
                     //
-                    // OTP: `erts_schedule` re-adds the process to its run queue when
-                    // `fcalls` goes non-positive (`erl_process.c`).
+                    // OTP reduction exhaustion reaches `erts_schedule` when `fcalls`
+                    // goes non-positive. Loader-selected `i_yield` instead publishes
+                    // `true`, saves the next continuation, and returns to
+                    // `do_schedule` (`emu/ops.tab`, `emu/trace_instrs.tab`). Both
+                    // dispositions place the caller at its priority queue tail.
                     task.interp.ip = resume_ip;
                     if selected_native_fiber_wait {
                         RunResult::Waiting(erl_pid)

@@ -1610,6 +1610,14 @@ return terminal, then writes the mode into the running Process's ordinary
 `gc_request` field and ends the slot. A failed terminal therefore leaves no GC
 request behind.
 
+The selected `erlang:yield/0` effect is likewise a rootless scalar disposition
+paired only with a synchronous return. The scheduler consumes it after `true`
+is installed and the ordinary continuation advances or deferred tail return is
+armed. It then reaches the ordinary yielded-slot epilogue, so accounting and
+signal or GC boundaries finish before the process is requeued at the tail of
+its priority class. No resident word, root, process handle, or default `fcalls`
+mutation travels in this effect.
+
 The same live `ProcessTermContext` has doc-hidden constructors for rootless
 small integers and canonical atoms. Each delegates to the exact
 `ProcessTermScope` already withdrawn for the run slice. The result is an

@@ -1044,6 +1044,16 @@ the existing yielded disposition. That ends the physical slot, so its boundary
 collector consumes the request before the next opcode or deferred tail return;
 any terminal-install failure occurs before the request is visible.
 
+The selected synchronous `erlang:yield/0` effect follows the same rootless
+direct ProcessBIF boundary without requesting collection. Settlement installs
+`true` and advances the saved ordinary continuation or arms deferred tail
+return before returning a purpose-specific disposition to the run loop. That
+disposition reaches the ordinary yielded-slot epilogue, so call and BIF
+accounting, signal service, GC checks, the Runnable transition, and
+same-priority tail requeue all happen before the following instruction. Dynamic
+apply uses the same ProcessBIF row; the selected stateless table has no
+`yield/0` authority.
+
 Selected yielding BIFs resume before ordinary dispatcher replay while the same
 process remains withdrawn under its active resident lease. The scheduler binds
 one `YieldingResumeContext` to a destination that validates the interpreter's

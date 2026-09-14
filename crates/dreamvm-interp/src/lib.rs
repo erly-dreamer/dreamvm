@@ -3236,10 +3236,12 @@ pub enum InterpError {
     /// hit zero -- the yield check fires before the instruction body runs, so
     /// the process resumes by re-fetching and executing that same instruction.
     ///
-    /// OTP: the C BEAM checks `c_p->fcalls` at every function-call boundary; when
-    /// it goes non-positive the process is rescheduled (`erts_schedule` in
-    /// `erl_process.c`). `erlang:yield/0` forces this by setting `c_p->fcalls = 0`
-    /// (`bif.c` `yield_0`).
+    /// OTP checks the process reduction budget at function-call boundaries and
+    /// reschedules when it is exhausted. OTP's loader instead rewrites every
+    /// external `erlang:yield/0` call form to `i_yield`, which publishes `true`,
+    /// saves the next continuation, and returns to the scheduler (`emu/ops.tab`
+    /// and `emu/trace_instrs.tab`). DREAM's default path emulates that boundary
+    /// by exhausting this budget explicitly.
     #[error("process yielded (resume ip: {resume_ip})")]
     Yielded {
         /// Instruction pointer to resume at when the scheduler reschedules the
@@ -69413,8 +69415,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.x_regs[0] = result;
                 #[cfg(feature = "test-observability")]
                 record_native_boundary_event(NativeBoundaryEvent::InterpreterResultInstall);
-                // A.3: erlang:yield/0 forces a reschedule by zeroing fcalls
-                // (fcalls lives here, not in bif-erlang). OTP bif.c yield_0.
+                // The default path emulates OTP's loader-selected `i_yield`
+                // terminal by exhausting the interpreter reduction budget.
+                // The selected path instead carries a typed scheduler effect.
                 if module_name == "erlang" && func_name == "yield" && dest_arity == 0 {
                     self.process.fcalls = 0;
                 }

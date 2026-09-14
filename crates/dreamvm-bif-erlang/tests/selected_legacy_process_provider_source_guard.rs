@@ -251,6 +251,7 @@ fn selected_lexical_replacement_manifest_is_exact() {
         "erlang:process_info/2".to_owned(),
         "erlang:self/0".to_owned(),
         "erlang:whereis/1".to_owned(),
+        "erlang:yield/0".to_owned(),
         "erts_internal:dist_spawn_request/4".to_owned(),
         "erts_internal:garbage_collect/1".to_owned(),
         "erts_internal:request_system_task/3".to_owned(),
@@ -260,10 +261,22 @@ fn selected_lexical_replacement_manifest_is_exact() {
     assert_eq!(selected, expected);
 
     let default = process_provider_mfas(DEFAULT_ONLY);
+    let selected_only = selected
+        .difference(&default)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    assert_eq!(selected_only, BTreeSet::from(["erlang:yield/0".to_owned()]));
+    let default_replacements = selected
+        .difference(&selected_only)
+        .cloned()
+        .collect::<BTreeSet<_>>();
     assert!(
-        selected.is_subset(&default),
-        "every selected lexical row replaces an explicit default provider row"
+        default_replacements.is_subset(&default),
+        "every selected lexical row except yield/0 replaces an explicit default provider row"
     );
+
+    let stdlib = read("crates/dreamvm-bif-erlang/src/stdlib.rs");
+    assert_default_only(&stdlib, "pub fn bif_yield_0()");
 }
 
 #[test]

@@ -703,6 +703,22 @@ fatal exit retires the future before teardown drops the holder, and other
 teardown retires both authorities exactly once. The initial call charges and
 dispatches once; resumption never invokes its BIF row.
 
+Selected synchronous `erlang:yield/0` and self-GC use rootless ProcessBIF
+effects instead of the trap pair. Settlement first publishes the fixed result,
+then advances the ordinary continuation or arms deferred tail return. Self-GC
+records its scalar request before returning the canonical yielded disposition;
+`yield/0` returns a purpose-specific disposition that the run loop converts to
+the same post-slot accounting, signal, GC, Runnable, and priority-tail requeue
+boundary. Neither path can replay its BIF row after becoming runnable.
+
+The process's logical `y_top` is not itself a physical-root boundary under the
+arena collector, which conservatively visits the retained Y-stack allocation.
+Only source-lowered `call_last` and `call_ext_last` carry exact provenance that
+their adjacent `Deallocate` and tail transfer are one BEAM operation. The
+interpreter nils that proven retired physical range before lowering `y_top`;
+standalone deallocation retains its physical values because a catch edge may
+restore them.
+
 The selected local counters MagicRef vertical uses the resident stateless
 holder, not the direct ProcessBIF trap holder. Each of its six rows charges and
 invokes once. A term-building result or decided exception becomes one portable,
@@ -728,13 +744,15 @@ An ordinary stateless or synchronous direct ProcessBIF ProcessRegion build
 also carries any contained old-owner retirement incident past result or
 exception settlement. The ordinary path reports only after its lexical
 terminal is durable. The direct ProcessBIF path additionally commits an
-already-prepared effect or self-GC request before reporting. A post-build
-settlement failure reports the committed retirement while preserving the same
-failure; no incident becomes Retry and no callback is replayed. Direct-port
-builds retain the same incident through request arming and host or monitor
-preparation. Success publishes the lexical terminal and every prepared port or
-monitor effect before reporting. A post-build refusal reports before returning
-the unchanged defined failure, so it cannot replay the port call.
+already-prepared external effect or self-GC request before reporting. A
+rootless `yield/0` effect has no retirement-bearing build or external carrier.
+A post-build settlement failure reports the committed retirement while
+preserving the same failure; no incident becomes Retry and no callback is
+replayed. Direct-port builds retain the same incident through request arming
+and host or monitor preparation. Success publishes the lexical terminal and
+every prepared port or monitor effect before reporting. A post-build refusal
+reports before returning the unchanged defined failure, so it cannot replay
+the port call.
 
 The cases are semantic, not a frozen Rust enum layout. Opaque or thread-affine
 Rust-host and fiber payloads may stay in specialized attachment stores keyed by

@@ -38,6 +38,8 @@ use dreamvm_error::{
     YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::ProcessBifContext;
+#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
 use dreamvm_term::{ReprOwned, ReprView, Term, format_float_scientific};
 use erly_file_host_core::posix::io_error_to_posix;
@@ -2234,23 +2236,66 @@ fn term_to_non_neg_integer(t: &Term) -> Result<i64, Exception> {
     }
 }
 
-/// `erlang:yield/0` -- hint to the scheduler to schedule another process.
+/// `erlang:yield/0` - end the caller's current scheduler slot.
 ///
-/// In OTP, `yield/0` zeroes the calling process's reduction budget (`c_p->fcalls
-/// = 0`) so the scheduler picks the next runnable process at the next reduction
-/// boundary. The BIF itself always returns `true`.
+/// OTP's loader rewrites each external `yield/0` call form to `i_yield`. That
+/// instruction publishes `true`, saves the next continuation, and returns to
+/// the scheduler. The caller is placed last among runnable processes at its
+/// priority; OTP does not promise that another process actually runs.
 ///
 /// DREAM's default term path recognizes this exact MFA after dispatch, sets the
 /// interpreter's reduction budget to zero, and yields at the next boundary.
-/// The selected lexical stateless path currently returns `true` without that
-/// MFA-specific transition, so selected `yield/0` does not by itself surrender
-/// the scheduler slot. This remains a BEAM-compatibility gap.
+/// The selected path uses the process-owned registration below: its rootless
+/// typed effect publishes `true`, advances the exact ordinary continuation or
+/// arms deferred tail return, and then ends the current scheduler slot.
 ///
-/// OTP source: `erts/emulator/beam/bif.c` `yield_0` -- sets `c_p->fcalls = 0`
-/// and returns `am_true`.
+/// OTP source: `erts/emulator/beam/emu/ops.tab` rewrites the external call
+/// forms, while `trace_instrs.tab` defines the result and scheduling terminal.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "yield", arity = 0, cost = 1)]
 pub fn bif_yield_0() -> Result<Term, Exception> {
     Ok(atom_true())
+}
+
+/// Selected lexical `erlang:yield/0` implementation.
+///
+/// The body installs the fixed result before selecting its rootless scheduling
+/// effect. Direct ProcessBIF settlement consumes both once, so returning to the
+/// process resumes after this call rather than invoking it again.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "yield",
+    arity = 0,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_yield_0_selected<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let outcome = match call.return_atom(args, erly_symbols::Atom::known("true")) {
+        Ok(outcome) => outcome,
+        Err(
+            NativeCallInstallRejection::Allocation
+            | NativeCallInstallRejection::Build(RegionSetTermBuildRejection::Allocation),
+        ) => {
+            return call
+                .raise(ExceptionSpec::SystemLimit)
+                .expect("a rejected true build leaves the exception terminal available");
+        }
+        Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("an invalid yield terminal leaves the exception terminal available");
+        }
+    };
+    process
+        .select_yield()
+        .expect("one selected process BIF installs at most one effect");
+    outcome
 }
 
 // ---------------------------------------------------------------------------

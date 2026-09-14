@@ -344,6 +344,8 @@ impl SelectedDistSpawnTicket {
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub enum SelectedProcessBifEffect {
+    /// End the caller's current scheduler slot after publishing `true`.
+    Yield,
     /// Collect the exact caller before its next BEAM instruction executes.
     SelfGc {
         /// Requested generational mode. A major request forces a full sweep.
@@ -673,6 +675,21 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(())
     }
 
+    /// End this caller's slot after its synchronous return terminal commits.
+    ///
+    /// The effect is rootless. The scheduler consumes it only after it advances
+    /// the exact ordinary continuation or arms deferred tail return, so
+    /// `yield/0` cannot replay its callback when the process becomes runnable
+    /// again.
+    #[doc(hidden)]
+    pub fn select_yield(&mut self) -> Result<(), ()> {
+        if self.effect.is_some() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::Yield);
+        Ok(())
+    }
+
     /// Arm one distributed-spawn ticket before the yielding option traversal.
     #[doc(hidden)]
     pub fn select_dist_spawn_request(
@@ -736,7 +753,8 @@ impl<'resident> ProcessBifContext<'resident> {
             (None, _) => true,
             (
                 Some(
-                    SelectedProcessBifEffect::SelfGc { .. }
+                    SelectedProcessBifEffect::Yield
+                    | SelectedProcessBifEffect::SelfGc { .. }
                     | SelectedProcessBifEffect::SystemTask { .. },
                 ),
                 SelectedNativeOutcome::Return(_),
