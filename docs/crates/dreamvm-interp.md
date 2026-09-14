@@ -356,6 +356,14 @@ words plus the request. The retried instruction advances only after its
 reservation fits. The handler does not collect directly because it does not own
 the mailbox and other scheduler-resident roots.
 
+The logical `y_top` watermark and the physical Y-stack allocation are distinct.
+When source `call_last` or `call_ext_last` lowers into `Deallocate` followed by
+a tail call, exact lowering provenance proves that the removed frame cannot be
+restored between those instructions. Both interpreter dispatch paths replace
+only that physical Y range with nil before lowering `y_top`. A standalone
+`Deallocate` keeps its latent slots intact because an outer catch may restore
+the prior watermark.
+
 ### BIF and runtime-call precedence
 
 External calls consult registered BIF and process-BIF tables before executing a

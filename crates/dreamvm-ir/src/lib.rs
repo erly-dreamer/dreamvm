@@ -3790,6 +3790,8 @@ type FunctionIndex = hashbrown::HashMap<(Atom, u32), usize, FxBuildHasher>;
 /// `Deallocate` plus `CallOnly` or `CallExtOnly`. Keeping the source pairing
 /// separate from the executable instructions lets semantic analysis
 /// distinguish that intentional split from an arbitrary hand-written pair.
+/// Consumers also revalidate the recorded adjacent instruction shapes before
+/// treating the deallocation as source-atomic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AtomicTailCallLowering {
     pub(crate) deallocate: usize,
@@ -3817,6 +3819,7 @@ impl LoweringProvenance {
         });
     }
 
+    #[inline]
     pub(crate) fn atomic_tail_call_at(&self, deallocate: usize) -> Option<AtomicTailCallLowering> {
         self.atomic_tail_calls
             .binary_search_by_key(&deallocate, |site| site.deallocate)
@@ -3918,9 +3921,10 @@ pub struct DreamModule {
     pub operand_type_facts: OperandTypeFacts,
     /// Relationships between source BEAM opcodes and their expanded IR.
     ///
-    /// This is loader provenance rather than an execution side table. It is
-    /// retained across relocatable encoding so semantic analysis never has to
-    /// guess whether adjacent instructions originated as one atomic opcode.
+    /// This source/lowering provenance is separate from executable instruction
+    /// payloads. It is retained across relocatable encoding so semantic
+    /// analysis and interpreter physical-slot retirement never have to guess
+    /// whether adjacent instructions originated as one atomic opcode.
     lowering_provenance: LoweringProvenance,
     /// Lazily-built `(name, arity) -> entry_ip` resolution map.
     ///
@@ -4143,6 +4147,31 @@ impl DreamModule {
     pub fn module_name(&self) -> &Atom {
         self.atom(self.name)
             .expect("a constructed module name belongs to its atom image")
+    }
+
+    /// Whether `ip` is the deallocation half of one source BEAM tail call.
+    ///
+    /// `call_last` and `call_ext_last` each lower to two DREAM instructions,
+    /// but their frame deallocation is part of the source call rather than an
+    /// independently resumable `deallocate` opcode. This query exposes only
+    /// that source provenance; consumers never infer the relationship from an
+    /// adjacent `CallOnly` or `CallExtOnly` instruction.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn is_source_atomic_tail_call_deallocation(&self, ip: usize) -> bool {
+        let Some(site) = self.lowering_provenance.atomic_tail_call_at(ip) else {
+            return false;
+        };
+        ip.checked_add(1) == Some(site.tail_call)
+            && matches!(
+                self.instructions.get(ip),
+                Some(Instruction::Deallocate { .. })
+            )
+            && matches!(
+                self.instructions.get(site.tail_call),
+                Some(Instruction::CallOnly { .. } | Instruction::CallExtOnly { .. })
+            )
     }
 
     /// Project the code-server metadata retained for this lowered generation.

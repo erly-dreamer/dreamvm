@@ -22447,6 +22447,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.grow_stack_words(need.saturating_add(1));
     }
 
+    /// Retire Y slots consumed by one source-atomic tail call.
+    ///
+    /// The lowering provenance proves that the following tail call and this
+    /// deallocation are one BEAM opcode. Its arguments have already moved to
+    /// X registers, so the removed frame cannot be restored by a catch or
+    /// return edge. Replacing the physical slots releases cold owners before a
+    /// slot boundary can conservatively inspect the retained Y allocation.
+    fn retire_atomic_tail_y_slots(&mut self, words: usize) {
+        let old_top = self.y_top;
+        let new_top = old_top.saturating_sub(words);
+        let nil = self.nil_value();
+        for slot in &mut self.y_stack[new_top..old_top] {
+            *slot = nil.clone();
+        }
+    }
+
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn nil_value(&self) -> ProcessWord {
         Term::nil()
@@ -50659,7 +50675,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 live,
             } => self.op_allocate_heap_local(stack_need, heap_need, live, ip),
 
-            Instruction::Deallocate { n } => self.op_deallocate_local(n, ip),
+            Instruction::Deallocate { n } => self.op_deallocate_local(n, module, ip),
 
             Instruction::TestHeap { heap_need, live } => {
                 self.op_test_heap_local(heap_need, live, ip)
@@ -53119,7 +53135,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `deallocate` straight-line handler, residency-local variant. Body identical
     /// to [`Self::op_deallocate`] except the advance writes the loop-local `*ip`.
     #[inline(always)]
-    fn op_deallocate_local(&mut self, n: &u16, ip: &mut usize) -> Result<(), DispatchStop> {
+    fn op_deallocate_local(
+        &mut self,
+        n: &u16,
+        module: &DreamModule,
+        ip: &mut usize,
+    ) -> Result<(), DispatchStop> {
+        if module.is_source_atomic_tail_call_deallocation(*ip) {
+            self.process.retire_atomic_tail_y_slots(*n as usize);
+        }
         self.process.y_top = self.process.y_top.saturating_sub(*n as usize);
         self.process
             .shrink_stack_words((*n as usize).saturating_add(1));
@@ -71411,9 +71435,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         n: &u16,
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
-        let _ = module;
-        // Move the watermark down; do NOT truncate y_stack so latent data
-        // above y_top is preserved for outer-catch restoration.
+        // A source-atomic tail call has no intermediate BEAM continuation:
+        // its removed frame is dead before the tail target runs. Retire only
+        // that provenance-proven range. A standalone Deallocate keeps its
+        // latent storage because an outer catch may restore the old watermark.
+        if module.is_source_atomic_tail_call_deallocation(self.process.ip) {
+            self.process.retire_atomic_tail_y_slots(*n as usize);
+        }
         self.process.y_top = self.process.y_top.saturating_sub(*n as usize);
         self.process
             .shrink_stack_words((*n as usize).saturating_add(1));

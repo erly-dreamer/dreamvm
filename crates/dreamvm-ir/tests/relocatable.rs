@@ -815,6 +815,15 @@ fn relocatable_roundtrip_retains_atomic_tail_call_lowering_provenance() {
         .analyze_function(function)
         .expect("source facts analyze");
     assert_eq!(source_facts.unresolved_outcomes().len(), 1);
+    let source_deallocate = match &source_facts.unresolved_outcomes()[0] {
+        dreamvm_ir::UnresolvedOutcomeProof::AtomicTailCallDeallocation {
+            deallocate_instruction,
+            ..
+        } => deallocate_instruction.index(),
+        other => panic!("fixture must retain one atomic tail-call proof, got {other:?}"),
+    };
+    assert!(module.is_source_atomic_tail_call_deallocation(source_deallocate));
+    assert!(!module.is_source_atomic_tail_call_deallocation(source_deallocate + 1));
 
     let payload =
         encode_relocatable_module(&module, &bifs).expect("encode application_controller fixture");
@@ -840,6 +849,7 @@ fn relocatable_roundtrip_retains_atomic_tail_call_lowering_provenance() {
         rebound_facts.unresolved_outcomes(),
         source_facts.unresolved_outcomes()
     );
+    assert!(decoded.is_source_atomic_tail_call_deallocation(source_deallocate));
 }
 
 #[test]

@@ -44,6 +44,13 @@ rewriting. Every cons and boxed slot remains rooted. Reducing the examined
 storage requires an exact liveness source; guessing from a resume instruction
 has caused omitted roots and use-after-free.
 
+Full physical Y-stack scanning does not make a source-proven dead frame live.
+The lowerer records the paired instructions produced by `call_last` and
+`call_ext_last`; as the logical deallocation executes, before any scheduler
+boundary can observe the split pair, the interpreter replaces exactly the
+retired physical slots with nil. Ordinary `Deallocate` has no such proof and
+preserves latent slots for outer-catch restoration.
+
 Root completeness and exclusive process access are safety invariants, not a
 sandbox. DREAM trusts validated bytecode and complete runtime bookkeeping.
 Hostile workloads require a separate process or OS boundary.

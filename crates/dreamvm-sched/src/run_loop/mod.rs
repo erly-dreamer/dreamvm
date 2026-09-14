@@ -8124,6 +8124,11 @@ impl Scheduler {
                         // post-return / post-unwind read dereferences a freed slot.
                         // OTP roots the whole stack region `[p->stop, STACK_START)`;
                         // DREAM does the same here.
+                        // Source-lowered `call_last` and `call_ext_last` are a
+                        // narrower case: their exact lowering provenance lets
+                        // the interpreter nil the retired physical range before
+                        // the split pair can yield. Full-stack scanning then sees
+                        // immediate nils rather than retaining dead cold owners.
                         // Conservatively keeping a latent-but-dead cell alive (a minor
                         // memory over-approximation, like the X-register full-file
                         // scan) is correct against a silent UAF. This pairs with not

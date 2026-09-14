@@ -3,7 +3,9 @@
 //! Both counters backends encode as canonical references. A same-VM decode
 //! recovers the exact live allocation; after the original allocation is
 //! collected, the same bytes decode as an ordinary reference that counters
-//! operations reject.
+//! operations reject. `encode_and_release/1` deliberately uses a source
+//! `call_ext_last`: the dead case also proves that the arena collector does not
+//! retain its deallocated MagicRef through the physical Y-stack allocation.
 
 #![cfg(not(feature = "term-heap-kernel-migration"))]
 
@@ -12,7 +14,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::lower;
+use dreamvm_ir::{Instruction, Operand, Register, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, Scheduler};
 use erly_etf::Term as EtfTerm;
@@ -20,11 +22,54 @@ use erly_symbols::Atom;
 
 const FIXTURE: &str = "counters_magic_ref_etf";
 
+fn assert_release_uses_source_atomic_tail_call(module: &dreamvm_ir::DreamModule) {
+    let function_name = Atom::from_utf8(b"encode_and_release").expect("fixture function atom");
+    let function = module
+        .resolve_function(&function_name, 1)
+        .expect("fixture defines encode_and_release/1");
+    let end = module.instructions[function..]
+        .iter()
+        .position(|instruction| matches!(instruction, Instruction::FuncInfo { .. }))
+        .map_or(module.instructions.len(), |offset| function + offset);
+    let sites = module.instructions[function..end]
+        .windows(3)
+        .enumerate()
+        .filter_map(|(offset, pair)| match pair {
+            [
+                Instruction::Move {
+                    src: Operand::Register(Register::Y(0)),
+                    dst: Register::X(0),
+                },
+                Instruction::Deallocate { n: 1 },
+                Instruction::CallExtOnly { dest, .. },
+            ] if module
+                .atom(dest.module)
+                .is_some_and(|atom| atom.as_str() == "erlang")
+                && module
+                    .atom(dest.function)
+                    .is_some_and(|atom| atom.as_str() == "term_to_binary")
+                && dest.arity == 1
+                && dest.bif_ref().is_some() =>
+            {
+                Some(function + offset + 1)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sites.len(),
+        1,
+        "fixture has one exact Y0 release tail-call window"
+    );
+    assert!(module.is_source_atomic_tail_call_deallocation(sites[0]));
+}
+
 fn run_dream() -> EtfTerm {
     let bifs = BifTable::new();
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
         .expect("parse counters MagicRef ETF fixture");
     let module = lower(&repr, &bifs).expect("lower counters MagicRef ETF fixture");
+    assert_release_uses_source_atomic_tail_call(&module);
     let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
     let module = scheduler
         .activate_portable_module(Arc::new(module))

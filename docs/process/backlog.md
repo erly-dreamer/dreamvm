@@ -566,6 +566,17 @@ first, and then rebuild DREAM against the result.
   inventory retry and collection. Pin success, option and malformed-input
   errors, same-VM live recovery, expired ordinary-reference fallback, and
   cross-owner transfer with a real BEAM differential against OTP 29.0.5.
+- **Retire physical Y slots for the inline tail-call opcodes.** Source
+  `call_last` and `call_ext_last` now carry lowering provenance that lets both
+  interpreter paths nil their retired physical Y range before lowering
+  `y_top`. The inline `CallFunLast`, `CallFun2Last`, and `ApplyLast`
+  instructions still lower only the logical watermark after synchronous BIF or
+  direct settlement, or when a user-module or error-handler entry commits.
+  Autoload, trap, and terminal-error paths retain the frame until their retry or
+  unwind terminal, so physical retirement belongs only at those exact commit
+  points. Under `unsafe-arena`, leaving the committed range populated lets the
+  collector's required full backing-store scan retain otherwise-dead cold
+  owners.
 - **Large-map enumeration order depends on insertion history.** DREAM now
   enumerates a large map in its `imbl` trie order, which is hash-distributed
   and stable for one map value, but `imbl` places an entry inside a node at the

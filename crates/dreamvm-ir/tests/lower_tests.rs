@@ -4046,6 +4046,10 @@ fn adjacent_standalone_deallocate_tail_call_keeps_frame_mismatch_fatal() {
         instructions,
         labels,
     );
+    assert!(
+        !module.is_source_atomic_tail_call_deallocation(2),
+        "synthetic adjacency has no source tail-call provenance"
+    );
     assert!(matches!(
         module.analyze_function(&module.functions[0]),
         Err(AnalysisError::WrongFrameSize {
@@ -4857,7 +4861,7 @@ fn call_last_lowers_as_deallocate_plus_call_only() {
         ],
     );
 
-    let dm = lower(&module, &make_bif_table()).expect("lower must succeed");
+    let mut dm = lower(&module, &make_bif_table()).expect("lower must succeed");
 
     // Expect Deallocate { n: 1 } immediately before CallOnly.
     let instrs: Vec<_> = dm
@@ -4888,6 +4892,65 @@ fn call_last_lowers_as_deallocate_plus_call_only() {
         "second instruction must be CallOnly {{ arity: 1, label: L2 }}, got {:?}",
         instrs[1]
     );
+    let deallocate = dm
+        .instructions
+        .iter()
+        .position(|instruction| matches!(instruction, Instruction::Deallocate { n: 1 }))
+        .expect("call_last deallocation exists");
+    assert!(dm.is_source_atomic_tail_call_deallocation(deallocate));
+    dm.instructions[deallocate + 1] = Instruction::Return;
+    assert!(
+        !dm.is_source_atomic_tail_call_deallocation(deallocate),
+        "stale provenance cannot bless a mutated instruction pair"
+    );
+}
+
+#[test]
+fn call_ext_last_lowers_with_source_atomic_deallocation_provenance() {
+    use std::str::FromStr;
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("call_ext_last", 77, 3),
+                vec![
+                    DisasmOperand::U(1),
+                    DisasmOperand::ExtFunc {
+                        module: Atom::from_str("erlang").unwrap(),
+                        function: Atom::from_str("term_to_binary").unwrap(),
+                        arity: 1,
+                    },
+                    DisasmOperand::U(1),
+                ],
+            ),
+        ],
+    );
+
+    let dm = lower(&module, &make_bif_table()).expect("call_ext_last lowers");
+    let deallocate = dm
+        .instructions
+        .iter()
+        .position(|instruction| matches!(instruction, Instruction::Deallocate { n: 1 }))
+        .expect("call_ext_last deallocation exists");
+    assert!(matches!(
+        dm.instructions.get(deallocate + 1),
+        Some(Instruction::CallExtOnly { arity: 1, .. })
+    ));
+    assert!(dm.is_source_atomic_tail_call_deallocation(deallocate));
 }
 
 // ---------------------------------------------------------------------------
