@@ -163,6 +163,14 @@ require_and_run_exact_test \
     process_migration_callback_backend "$callback_backend_test" \
     cargo test -p dreamvm-process --no-default-features \
     --features term-heap-kernel-migration --lib
+require_and_run_exact_test \
+    default_apply2_late_current_admission \
+    tests::apply2_current_export_ignores_an_empty_process_snapshot \
+    cargo test -p dreamvm-interp --lib
+require_and_run_exact_test \
+    default_apply2_loaded_handler_real_beam_call_tail \
+    apply_2_loaded_missing_export_uses_current_target_handler_in_both_positions \
+    cargo test -p dreamvm-sched --test autoload_code_path
 cargo test -p dreamvm-process --no-default-features \
     --features term-heap-kernel-migration --lib \
     process::tests::process_hot_record_stays_compact -- --exact

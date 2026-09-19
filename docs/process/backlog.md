@@ -533,15 +533,6 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
-- **Admit late-current default `apply/2` external targets without a stale
-  process snapshot.** The loaded-export miss now retains its exact current
-  generation and consumes the canonical custom-handler-first disposition. The
-  earlier visibility gate in `prepare_apply2_dispatch` still consults the
-  process module-table snapshot before CodeServer admission. A module activated
-  after that snapshot can therefore enter the autoload retry even though an
-  exact current generation exists. Resolve this precheck through the existing
-  exact-current admission without bypassing native, intercept, BIF, or trap
-  priority, and preserve the original apply registers until any retry commits.
 - **Retain outer selected dynamic-apply inputs across source-detaching
   settlements.** Module, stateless, callable-purge, call-trace, trace-semantic,
   and runtime-debugger services can replay `apply/2,3` from source-free state or

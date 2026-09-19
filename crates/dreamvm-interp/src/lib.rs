@@ -46576,30 +46576,18 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
     let (target_owner, entry_ip) =
         if closure.fun_label == u32::MAX && closure.kind == dreamvm_term::FunKind::External {
             // External fun (make_fun/3 form): closure.module:closure.function/arity
-            // is the callable target -- look it up by name in the module table.
+            // is the callable target. The code server is the sole authority
+            // for whether an exact current generation exists. A process module
+            // table snapshot may predate activation and cannot hide current code.
             // The caller's shared MFA preflight has already settled native and
             // interpreter-intercept priority. Reaching here leaves only an
             // exact user-module export or its undefined-function disposition.
-            let target_loaded = proc_ctx
-                .and_then(|ctx| ctx.module_table.as_ref())
-                .is_some_and(|mt| mt.contains_key(&closure.module));
-            if !target_loaded {
-                // Iter 54: target module not loaded -- signal autoload to the
-                // caller so the dispatcher's outer loop loads it and re-runs
-                // the CallExt arm.
-                return Ok(Apply2Setup::AutoloadNeeded {
-                    target_module: closure.module.clone(),
-                    target_function: closure.function.clone(),
-                    eff_arity,
-                });
-            };
-            // The table establishes that the module is visible. The code server
-            // independently admits the external fun into its exact latest current
-            // generation.
             let Some(owner) = acquire_external_fun_generation(
                 &closure.module,
                 proc_ctx.and_then(|ctx| ctx.code_server.as_deref()),
             ) else {
+                // No exact current generation exists. Signal autoload while the
+                // original Fun and Args remain installed for same-IP retry.
                 return Ok(Apply2Setup::AutoloadNeeded {
                     target_module: closure.module.clone(),
                     target_function: closure.function.clone(),
@@ -94094,6 +94082,55 @@ mod tests {
         );
         assert_eq!(process.x_regs[0], external_fun);
         assert_eq!(process.x_regs[1], target_args);
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn apply2_current_export_ignores_an_empty_process_snapshot() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+        use std::collections::HashMap;
+
+        let atom_table = Arc::new(make_atom_table());
+        let mut activation = TestCodeActivation::new(Arc::clone(&atom_table));
+        let target = publish_external_mfa_test_module(
+            &mut activation,
+            exported_external_mfa_test_module_at("apply2_late_current", "serve", 1, 3),
+        );
+        let external_fun = external_fun(&atom_table, "apply2_late_current", "serve", 1);
+        let arguments = Term::cons(Term::int(41), Term::nil());
+        let caller = minimal_module(vec![Instruction::Return]);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let mut ctx =
+            ProcessBifCtx::for_test(&mut process_table, &process_bif_table, atom_table.as_ref());
+        ctx.code_server = Some(Arc::clone(&activation.server));
+        ctx.module_table = Some(Arc::new(HashMap::new()));
+
+        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
+        process.x_regs[0] = external_fun;
+        process.x_regs[1] = arguments;
+        let setup = prepare_apply2_dispatch(
+            &mut process,
+            Some(&ctx),
+            caller.as_ref(),
+            "Apply2LateCurrent",
+        )
+        .expect("an exact current external fun is valid");
+
+        let Apply2Setup::UserCall {
+            target_module,
+            entry_ip,
+        } = setup
+        else {
+            panic!("exact current admission must not enter autoload");
+        };
+        assert!(core::ptr::eq(
+            target_module.activated_module(),
+            target.as_ref(),
+        ));
+        assert_eq!(entry_ip, 3);
+        assert_eq!(process.x_regs[0], Term::int(41));
     }
 
     /// An index AT or beyond the logical register count is genuinely out of

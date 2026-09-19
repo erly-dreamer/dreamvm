@@ -586,19 +586,23 @@ their Y frame only after the reroute is fully prepared. Dynamic
 `undefined_lambda/3` policy. In the default composition, a loaded external
 export miss retains the exact admitted generation, MFA, and expanded arguments
 until the caller accepts that carrier, then enters the same handler-disposition
-tail as direct CallFun. Preparation therefore cannot publish an `undef` before
-a custom handler or the target module's stock hook gets its turn. The selected
-composition projects an external fun's MFA and enters the same direct-MFA
-disposition as `apply/3`; local closures stay on CallFun and
-`undefined_lambda/3`. The same source-free or process-owned scheduler services
-restore the original `Fun` and `Args` registers for same-IP replay. A pending
-callable purge first rebases its direct X0 sidecar to the outer fun. A committed
-resident exception keeps the expanded arguments rooted and proceeds directly
-to unwind instead of invoking `apply/2` again. Persistent-term settlement, ETS
-settlement, lexical semantic workspace, root, and service stages, and the
-initial trace-pattern source request still retain expanded target registers as
-their only source until the scheduler transfers them, so dynamic apply does
-not restore over those requests yet.
+tail as direct CallFun. Its external-fun preparation asks the CodeServer for
+the exact current generation without first consulting the process module-table
+snapshot. The CodeServer is the sole loaded/current authority, so an activation
+later than that snapshot executes immediately, while a truly absent current
+generation retains the original `Fun` and `Args` and enters autoload.
+Preparation therefore cannot publish an `undef` before a custom handler or the
+target module's stock hook gets its turn. The selected composition projects an
+external fun's MFA and enters the same direct-MFA disposition as `apply/3`;
+local closures stay on CallFun and `undefined_lambda/3`. The same source-free
+or process-owned scheduler services restore the original `Fun` and `Args`
+registers for same-IP replay. A pending callable purge first rebases its direct
+X0 sidecar to the outer fun. A committed resident exception keeps the expanded
+arguments rooted and proceeds directly to unwind instead of invoking `apply/2`
+again. Persistent-term settlement, ETS settlement, lexical semantic workspace,
+root, and service stages, and the initial trace-pattern source request still
+retain expanded target registers as their only source until the scheduler
+transfers them, so dynamic apply does not restore over those requests yet.
 
 The default composition can configure the process handler through
 `process_flag(error_handler, Module)`. The selected reroute is implemented

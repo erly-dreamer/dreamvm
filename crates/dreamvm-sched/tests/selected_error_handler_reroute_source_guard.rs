@@ -786,6 +786,21 @@ fn undefined_function_handler_disposition_is_exhaustive_and_stock_only() {
     );
     assert!(!prepare_apply2.contains("dispatch_bif("));
     assert!(!prepare_apply2.contains("BifResult"));
+    assert!(
+        !prepare_apply2.contains("target_loaded"),
+        "default apply/2 must not restore the retired snapshot visibility gate"
+    );
+    let external = prepare_apply2
+        .find("if closure.fun_label == u32::MAX && closure.kind == dreamvm_term::FunKind::External")
+        .expect("apply/2 preparation classifies an external fun");
+    let admission = prepare_apply2[external..]
+        .find("let Some(owner) = acquire_external_fun_generation(")
+        .map(|offset| external + offset)
+        .expect("external apply/2 admits the exact current generation");
+    assert!(
+        !prepare_apply2[external..admission].contains("module_table"),
+        "a process module-table snapshot must not gate exact-current apply/2 admission"
+    );
     let miss = prepare_apply2
         .find("return Ok(Apply2Setup::ExternalExportMiss {")
         .expect("loaded apply/2 export miss retains a typed carrier");
