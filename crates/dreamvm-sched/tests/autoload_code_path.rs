@@ -41,6 +41,8 @@ use dreamvm_error::BifVisibility;
 use dreamvm_error::{BifCostModel, BifRegistration, BifVisibility, NativeOutcome};
 use dreamvm_ir::{DreamModule, Instruction, lower};
 use dreamvm_process::SpawnOpts;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::{ProcessPriority, ProcessStatus};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerRunValue};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::BifResolver;
@@ -181,10 +183,10 @@ fn run_pinned_otp_integer(dir: &Path, expression: &str) -> Option<i64> {
             "io:format(\"~B\", [(begin {expression} end)]), halt()."
         ))
         .output()
-        .expect("run pinned OTP apply/2 handler oracle");
+        .expect("run pinned OTP dynamic-apply oracle");
     assert!(
         output.status.success(),
-        "pinned OTP apply/2 handler oracle failed:\nstdout:\n{}\nstderr:\n{}",
+        "pinned OTP dynamic-apply oracle failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
@@ -398,6 +400,7 @@ fn fixture_bif_table() -> BifTable {
     let missing = dreamvm_bif_erlang::CANONICAL_BIFS
         .iter()
         .copied()
+        .filter(|entry| *entry != ("erlang", "apply", 3))
         .filter(|&(module, function, arity)| {
             let module =
                 erly_symbols::Atom::from_utf8(module.as_bytes()).expect("canonical module atom");
@@ -749,6 +752,55 @@ fn assert_apply2_route(
                     .is_some_and(|function| function.atom().as_str() == "apply")
         }),
         "{context} must execute a real {} erlang:apply/2 instruction",
+        if tail { "tail" } else { "non-tail" }
+    );
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn assert_apply3_entry_route(
+    owner: &dreamvm_code_server::ActivatedExecutionModule,
+    function_name: &str,
+    tail: bool,
+    context: &str,
+) {
+    let function = owner
+        .module()
+        .functions
+        .iter()
+        .find(|function| {
+            function.arity == 3
+                && owner
+                    .module()
+                    .atom(function.name)
+                    .is_some_and(|name| name.as_str() == function_name)
+        })
+        .unwrap_or_else(|| panic!("{context} must define {function_name}/3"));
+    let range = owner
+        .module()
+        .function_instruction_range(function)
+        .unwrap_or_else(|| panic!("{context} must retain the {function_name}/3 instruction range"));
+    let matching_routes = owner.module().instructions[range]
+        .iter()
+        .filter(|instruction| {
+            let dest = match (instruction, tail) {
+                (Instruction::CallExtOnly { arity: 3, dest }, true)
+                | (Instruction::CallExt { arity: 3, dest }, false) => dest,
+                _ => return false,
+            };
+            owner
+                .atom(dest.module)
+                .is_some_and(|module| module.atom().as_str() == "erlang")
+                && owner
+                    .atom(dest.function)
+                    .is_some_and(|function| function.atom().as_str() == "apply")
+                && dest.bif_ref().is_none()
+                && dest.process_bif_index().is_none()
+        })
+        .count();
+    assert_eq!(
+        matching_routes,
+        1,
+        "{context} {function_name}/3 must execute exactly one real {} erlang:apply/3 instruction",
         if tail { "tail" } else { "non-tail" }
     );
 }
@@ -1145,6 +1197,247 @@ fn apply_2_external_stateless_bif_resumes_its_continuation() {
     if let Some(otp) = run_pinned_otp_integer(&dir, "d1b_apply2_stateless:run(61)") {
         assert_eq!(otp, 93, "pinned OTP stateless apply/2 result changed");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn run_apply3_stateless_case(tail: bool) {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let kind = if tail { "tail" } else { "call" };
+    let entry_function = if tail { "tail" } else { "invoke" };
+    let module = format!("d1b_apply3_stateless_{kind}");
+    let expected = if tail { 62 } else { 139 };
+    let dir = unique_tmpdir(&format!("apply3-stateless-{kind}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let body = if tail {
+        "run(X) -> tail(erlang, '+', [X, 1]).\n\
+         tail(M, F, Args) -> erlang:apply(erlang, apply, [M, F, Args]).\n"
+    } else {
+        "run(X) -> invoke(erlang, '+', [X, 1]).\n\
+         invoke(M, F, Args) ->\n\
+         \x20   case erlang:apply(erlang, apply, [M, F, Args]) of\n\
+         \x20       62 -> 139;\n\
+         \x20       _ -> 140\n\
+         \x20   end.\n"
+    };
+    compile(
+        &erlc,
+        &dir,
+        &module,
+        &format!(
+            "-module({module}).\n-export([run/1, {entry_function}/3]).\n\
+             -compile({{no_inline, [{entry_function}/3]}}).\n{body}"
+        ),
+    );
+
+    let (mut sched, entry) = setup(&dir, &module, 61);
+    let caller = erly_symbols::Atom::from_utf8(module.as_bytes()).unwrap();
+    let caller_owner = sched
+        .code_server()
+        .acquire_current_for_dispatch(&caller)
+        .expect("apply/3 stateless caller is current");
+    assert_apply3_entry_route(&caller_owner, entry_function, tail, &module);
+    drop(caller_owner);
+
+    let (outcome, dispatches) = capture_dispatches(|| drive(&mut sched, &entry));
+    expect_int(outcome, expected, "apply/3 stateless BIF continuation");
+    let expected_site = if tail {
+        "CallExtOnlyApply3"
+    } else {
+        "CallExtApply3"
+    };
+    assert!(
+        dispatches.iter().any(|dispatch| {
+            dispatch.site.as_deref() == Some(expected_site)
+                && dispatch.module.as_deref() == Some("erlang")
+                && dispatch.function.as_deref() == Some("+")
+                && dispatch.arity == Some(2)
+                && dispatch.outcome.as_deref() == Some("bif")
+        }),
+        "apply/3 must dispatch the real selected stateless target: {dispatches:?}"
+    );
+    if let Some(otp) = run_pinned_otp_integer(&dir, &format!("{module}:run(61)")) {
+        assert_eq!(otp, expected, "pinned OTP {module} result changed");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A non-tail dynamic call into the real `erlang:apply/3` export restores its
+/// `{Module, Function, Args}` inputs while the selected stateless target is
+/// settled, then advances the ordinary continuation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn apply_3_external_stateless_bif_resumes_its_non_tail_continuation() {
+    run_apply3_stateless_case(false);
+}
+
+/// A tail dynamic call into the real `erlang:apply/3` export preserves the
+/// same replay inputs and arms the deferred tail return after settlement.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn apply_3_external_stateless_bif_resumes_its_tail_continuation() {
+    run_apply3_stateless_case(true);
+}
+
+/// A pending old-generation callable reached through
+/// `apply/3 -> apply/3 -> apply/2 -> LocalFun` parks with the inner
+/// direct-call X0 sidecar armed. The outer target has arity three, so it
+/// overwrites all three original Apply3 registers before the wait. Every
+/// dynamic apply intercept then rebases the same sidecar before restoring its
+/// own outer inputs. Aborting the purge must therefore replay the exact
+/// compound Apply3 input rather than letting slot entry replace its module
+/// register with the inner closure argument.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn nested_apply_3_callable_purge_restores_all_outer_inputs() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("SKIP: mise OTP 29.0.5 erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("apply3-callable-purge");
+    std::fs::create_dir_all(&dir).unwrap();
+    compile(
+        &erlc,
+        &dir,
+        "d1b_apply3_purge_source",
+        "-module(d1b_apply3_purge_source).\n-export([make/0]).\n\
+         make() -> fun local/1.\n\
+         local(X) -> X + 1.\n",
+    );
+    compile(
+        &erlc,
+        &dir,
+        "d1b_apply3_purge_caller",
+        "-module(d1b_apply3_purge_caller).\n-export([run/1, invoke/3]).\n\
+         -compile({no_inline, [invoke/3]}).\n\
+         run(F) -> invoke(erlang, apply, [erlang, apply, [F, [41]]]).\n\
+         invoke(M, F, Args) -> erlang:apply(erlang, apply, [M, F, Args]).\n",
+    );
+
+    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
+    sched.code_path_mut().add_pathz(dir.to_path_buf());
+    let old = activate_disk_module(&mut sched, &dir, "d1b_apply3_purge_source");
+    let make = sched.atom_table().intern("make").expect("intern make");
+    let maker = sched.spawn_activated_module(
+        old,
+        EntryPoint {
+            function: make,
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+    let local_fun = match drive(&mut sched, &maker) {
+        Outcome::Exited(value) => value,
+        Outcome::Raised(error) => panic!("local-fun producer raised: {error}"),
+        Outcome::DriveFailed(detail) => panic!("local-fun producer did not finish: {detail}"),
+    };
+
+    compile(
+        &erlc,
+        &dir,
+        "d1b_apply3_purge_source",
+        "-module(d1b_apply3_purge_source).\n-export([make/0]).\n\
+         make() -> fun local/1.\n\
+         local(X) -> X + 100.\n",
+    );
+    let _current = activate_disk_module(&mut sched, &dir, "d1b_apply3_purge_source");
+    let source = erly_symbols::Atom::from_utf8(b"d1b_apply3_purge_source").unwrap();
+    let token = match sched.code_server().prepare_old_callable_purge(&source) {
+        dreamvm_code_server::PrepareCallablePurge::Prepared(token) => token,
+        other => panic!("prepare exact nested-apply callable purge: {other:?}"),
+    };
+
+    let caller = activate_disk_module(&mut sched, &dir, "d1b_apply3_purge_caller");
+    assert_apply3_entry_route(&caller, "invoke", true, "nested callable-purge caller");
+    let run = sched.atom_table().intern("run").expect("intern run");
+    let entry = sched.spawn_activated_module(
+        caller,
+        EntryPoint {
+            function: run,
+            args: vec![local_fun],
+        },
+        SpawnOpts::default(),
+    );
+
+    let mut parked = false;
+    for _ in 0..16 {
+        match sched.run_one() {
+            RunResult::Waiting(pid) if pid == entry => {
+                parked = true;
+                break;
+            }
+            RunResult::ResidentActionWait(_) | RunResult::Drained => sched.park_for_io_public(10),
+            RunResult::Exception(pid, error) if pid == entry => {
+                panic!("nested apply raised before callable purge resolved: {error:?}")
+            }
+            RunResult::Exited(pid, _, value) if pid == entry => {
+                panic!("nested apply bypassed callable purge wait and returned {value:?}")
+            }
+            other => panic!("unexpected nested apply pre-purge outcome: {other:?}"),
+        }
+    }
+    assert!(
+        parked,
+        "nested apply must park on the exact old-generation purge"
+    );
+
+    let process_info_fixture =
+        dreamvm_test_fixtures::fixture_path("process_info_selected_transport");
+    let process_info_dir = process_info_fixture
+        .parent()
+        .expect("committed process-info fixture has one parent directory");
+    let process_info = activate_disk_module(
+        &mut sched,
+        process_info_dir,
+        "process_info_selected_transport",
+    );
+    let gc_requester = sched
+        .atom_table()
+        .intern("gc_requester")
+        .expect("intern committed GC requester");
+    let gc_entry = sched
+        .prepare_selected_direct_entry(gc_requester, &[erly_etf::Term::Pid(entry.to_erly())])
+        .expect("prepare the committed GC requester argument");
+    let collections_before = sched.vm_registries().gc_accounting.totals().0;
+    let collector = sched.spawn_activated_module(
+        process_info,
+        gc_entry,
+        SpawnOpts {
+            priority: Some(ProcessPriority::High),
+            min_heap_size: Some(100_000),
+            ..SpawnOpts::default()
+        },
+    );
+    expect_atom(
+        drive(&mut sched, &collector),
+        "ok",
+        "parked nested-apply major collection",
+    );
+    assert_eq!(
+        sched.vm_registries().gc_accounting.totals().0,
+        collections_before + 1,
+        "the real system task collects the parked apply caller exactly once",
+    );
+    assert_eq!(
+        sched.test_with_resident(&entry, |process| {
+            (process.status.clone(), process.pending_trap.is_some())
+        }),
+        Some((ProcessStatus::TrapWaiting, true)),
+        "the outer Apply3 inputs and callable wait remain parked after collection",
+    );
+
+    sched
+        .code_server()
+        .abort_old_callable_purge(token)
+        .expect("abort the exact nested-apply callable purge");
+    expect_int(
+        drive(&mut sched, &entry),
+        42,
+        "nested apply callable-purge replay",
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

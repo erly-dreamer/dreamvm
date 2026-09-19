@@ -21905,6 +21905,29 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.pending_callable_admission_root = self.x_regs.first().cloned();
     }
 
+    /// Rebase the direct-call X0 sidecar to a dynamic apply instruction's
+    /// outer replay input.
+    ///
+    /// Nested `apply/3 -> apply/2 -> local fun` dispatch can cross this method
+    /// twice while unwinding the same pending admission. Each outer layer
+    /// replaces the inner X0, so the eventual trap placeholder is overwritten
+    /// by the outermost input at slot entry. The other apply inputs remain in
+    /// the ordinary X-register inventory. The retry itself stays armed for
+    /// scheduler trap installation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn rebase_direct_callable_admission_retry_x0(&mut self, replay_x0: ProcessWord) {
+        let pending = self
+            .pending_callable_admission
+            .as_ref()
+            .expect("dynamic apply callable rebase follows an admission wait");
+        assert!(pending.direct, "dynamic apply callable retry is direct");
+        assert!(
+            pending.retry.is_some(),
+            "dynamic apply callable rebase precedes scheduler trap installation"
+        );
+        self.pending_callable_admission_root = Some(replay_x0);
+    }
+
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn park_higher_order_callable_admission(
         &mut self,
@@ -47194,6 +47217,38 @@ fn runtime_dispatch_requires_register_restore(step: &Result<DispatchStep, Interp
     }
 }
 
+/// Whether one selected dynamic-MFA dispatch will re-enter the unchanged
+/// `apply/{2,3}` instruction after a same-instruction scheduler stage.
+///
+/// Every listed request either owns its expanded arguments in a process
+/// holder or is source-free. Call-trace evaluation retains its target
+/// identity, routes, and workspace. Trace-pattern compilation retains its
+/// already detached source or compiled program, and an enable or disable
+/// generation conflict reconstructs its source-free request after replay. A
+/// runtime-debugger send retains its message roots and route in the resident
+/// stateless holder.
+///
+/// Persistent-term and ETS settlements, lexical semantic workspace, root, and
+/// service requests, and the initial trace-pattern source request are
+/// deliberately absent: their schedulers still borrow the expanded X prefix
+/// until settlement, so an outer-register restore would destroy their sole
+/// source authority.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_dynamic_mfa_requires_register_restore(
+    step: &Result<DispatchStep, InterpError>,
+) -> bool {
+    runtime_dispatch_requires_register_restore(step)
+        || matches!(
+            step,
+            Err(InterpError::ModuleActivationPending { .. }
+                | InterpError::StatelessBifDispatchRequested { .. }
+                | InterpError::CallablePurgePending { .. }
+                | InterpError::SelectedCallTraceEmissionRequested { .. }
+                | InterpError::SelectedTraceSemanticService { .. }
+                | InterpError::RuntimeDebuggerSendRequested { .. })
+        )
+}
+
 /// Outcome of [`Dispatcher::dispatch_resolved_mfa`].
 ///
 /// `Handled` means the shared chain claimed the MFA (an intercept fired, or it
@@ -65257,10 +65312,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         let step = self.dispatch_selected_apply_mfa(module, function, argument_count, site, label);
         let activation_pending = matches!(&step, Err(InterpError::ModuleActivationPending { .. }));
+        let callable_pending = matches!(&step, Err(InterpError::CallablePurgePending { .. }));
+        let retry_same_instruction = selected_dynamic_mfa_requires_register_restore(&step);
         if activation_pending {
             self.process.rebase_module_activation_retry_on_registers();
         }
-        if activation_pending || runtime_dispatch_requires_register_restore(&step) {
+        if callable_pending {
+            self.process
+                .rebase_direct_callable_admission_retry_x0(apply_m);
+        }
+        if retry_same_instruction {
             self.process.x_regs[0] = apply_m;
             self.process.x_regs[1] = apply_f;
             self.process.x_regs[2] = apply_a;
@@ -65347,7 +65408,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Splat the expanded target args into x_regs[0..eff_arity] so the shared
         // intercept chain + BIF tail read them like a direct CallExt of the
         // target MFA. The apply/3 register shape (M, F, Args at x0..x2) is
-        // restored on the autoload FallThrough so a post-load re-run re-reads it.
+        // restored only for process-owned or source-free same-IP scheduler
+        // services. Source-detaching services retain the expanded shape until
+        // their owning holder accepts it.
         let _saved = self.install_dynamic_apply_args(&expanded);
         match self.dispatch_resolved_mfa(
             &target_mod_name,
@@ -65515,10 +65578,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// target returns directly through the caller's continuation (tail).
     /// External funs project their MFA into the same selected direct-MFA
     /// disposition as `apply/3`; local closures retain CallFun resolution and
-    /// `undefined_lambda/3`. A resident stateless request is prepublication, so
-    /// that one terminal restores the original `Fun` and `Args` before parking
-    /// for same-IP settlement. A resident exception request is already the
-    /// committed call terminal and proceeds to unwind without replay.
+    /// `undefined_lambda/3`. Source-free and process-owned scheduler services
+    /// restore the original `Fun` and `Args` before same-IP replay. A callable
+    /// purge first rebases its armed direct X0 sidecar to that outer fun. A
+    /// resident exception request is already the committed call terminal and
+    /// proceeds to unwind without replay. Source-detaching requests retain the
+    /// expanded target registers until their scheduler holder accepts them.
     #[cfg(feature = "term-heap-kernel-migration")]
     fn try_intercept_apply2(
         &mut self,
@@ -65623,16 +65688,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.dispatch_selected_call_fun(fun_register, argument_count, label, site, None)
         };
         let activation_pending = matches!(&step, Err(InterpError::ModuleActivationPending { .. }));
-        let stateless_settlement_pending = matches!(
-            &step,
-            Err(InterpError::StatelessBifDispatchRequested { .. })
-        );
-        let retry_same_instruction = activation_pending
-            || stateless_settlement_pending
-            || matches!(&step, Err(InterpError::CallablePurgePending { .. }))
-            || runtime_dispatch_requires_register_restore(&step);
+        let callable_pending = matches!(&step, Err(InterpError::CallablePurgePending { .. }));
+        let retry_same_instruction = selected_dynamic_mfa_requires_register_restore(&step);
         if activation_pending {
             self.process.rebase_module_activation_retry_on_registers();
+        }
+        if callable_pending {
+            self.process
+                .rebase_direct_callable_admission_retry_x0(apply_fun);
         }
         if retry_same_instruction {
             self.process.x_regs[0] = apply_fun;

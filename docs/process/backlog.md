@@ -537,6 +537,17 @@ first, and then rebuild DREAM against the result.
   exact current generation exists. Resolve this precheck through the existing
   exact-current admission without bypassing native, intercept, BIF, or trap
   priority, and preserve the original apply registers until any retry commits.
+- **Retain outer selected dynamic-apply inputs across source-detaching
+  settlements.** Module, stateless, callable-purge, call-trace, trace-semantic,
+  and runtime-debugger services can replay `apply/2,3` from source-free state or
+  a process-owned holder. Persistent-term settlement, ETS settlement, lexical
+  semantic workspace, root, and service stages, and initial trace-pattern
+  source requests instead borrow the expanded target X prefix until their
+  scheduler holder accepts it. Retain
+  `{Fun, Args}` or `{Module, Function, Args}` in each owning settlement, or
+  transfer those outer inputs with the source, before restoring the dynamic
+  instruction. Cover retry, collection, close, and terminal exception without
+  replaying a committed settlement.
 - **Implement and route selected `process_flag/2` through the process-owned BIF
   table.** The current implementation and registration are compiled only for
   the default term composition. Selected fixed-arity lowering therefore leaves

@@ -753,14 +753,15 @@ fn undefined_function_handler_disposition_is_exhaustive_and_stock_only() {
         .find("self.dispatch_selected_call_fun(")
         .expect("selected local apply/2 retains the CallFun disposition");
     assert!(external < shared_mfa && shared_mfa < local_fun);
-    let stateless_settlement = selected_apply2
-        .find("let stateless_settlement_pending = matches!(")
-        .expect("selected apply/2 classifies every prepublication stateless build");
+    let retry_classification = selected_apply2
+        .find("let retry_same_instruction = selected_dynamic_mfa_requires_register_restore(&step);")
+        .expect("selected apply/2 uses the shared dynamic-MFA replay classifier");
     let restore = selected_apply2
         .find("if retry_same_instruction {")
         .expect("selected apply/2 restores its original inputs before replay");
-    let retry_window = &selected_apply2[stateless_settlement..restore];
-    assert!(retry_window.contains("InterpError::StatelessBifDispatchRequested { .. }"));
+    let retry_window = &selected_apply2[retry_classification..restore];
+    assert!(selected_apply2.contains("Err(InterpError::CallablePurgePending { .. })"));
+    assert!(retry_window.contains("rebase_direct_callable_admission_retry_x0(apply_fun)"));
     assert!(
         !retry_window.contains("ResidentExceptionMaterializationRequested"),
         "a committed resident exception must not replay apply/2"

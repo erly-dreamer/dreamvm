@@ -24,6 +24,40 @@ fn dynamic_purge_replays_from_the_existing_register_inventory() {
     let rebase = rust_item(interp, "fn rebase_module_activation_retry_on_registers(");
     assert!(rebase.contains("pending.retry.is_some()"));
     assert!(rebase.contains("pending.original_x0 = None"));
+    let callable_rebase = rust_item(interp, "fn rebase_direct_callable_admission_retry_x0(");
+    assert!(callable_rebase.contains("pending.direct"));
+    assert!(callable_rebase.contains("pending.retry.is_some()"));
+    assert!(callable_rebase.contains("pending_callable_admission_root = Some(replay_x0)"));
+
+    let classifier = rust_item(interp, "fn selected_dynamic_mfa_requires_register_restore(");
+    for replay_safe in [
+        "runtime_dispatch_requires_register_restore(step)",
+        "InterpError::ModuleActivationPending { .. }",
+        "InterpError::StatelessBifDispatchRequested { .. }",
+        "InterpError::CallablePurgePending { .. }",
+        "InterpError::SelectedCallTraceEmissionRequested { .. }",
+        "InterpError::SelectedTraceSemanticService { .. }",
+        "InterpError::RuntimeDebuggerSendRequested { .. }",
+    ] {
+        assert!(
+            classifier.contains(replay_safe),
+            "dynamic-MFA replay classifier lost {replay_safe}"
+        );
+    }
+    for not_replay_safe in [
+        "SelectedTracePatternSourceRequested",
+        "PersistentTermSettlementRequested",
+        "EtsSettlementRequested",
+        "LexicalSemanticWorkspaceRequested",
+        "LexicalSemanticRootRequested",
+        "LexicalSemanticService",
+        "ResidentExceptionMaterializationRequested",
+    ] {
+        assert!(
+            !classifier.contains(not_replay_safe),
+            "dynamic-MFA replay cannot restore over {not_replay_safe}"
+        );
+    }
 
     let purge = rust_item(interp, "fn try_purge_orchestrate(");
     assert!(!purge.contains("direct: bool"));
@@ -33,7 +67,10 @@ fn dynamic_purge_replays_from_the_existing_register_inventory() {
 
     let apply3 = rust_item(interp, "fn try_intercept_apply3(");
     assert!(apply3.contains("Err(InterpError::ModuleActivationPending { .. })"));
+    assert!(apply3.contains("Err(InterpError::CallablePurgePending { .. })"));
+    assert!(apply3.contains("selected_dynamic_mfa_requires_register_restore(&step)"));
     assert!(apply3.contains("rebase_module_activation_retry_on_registers"));
+    assert!(apply3.contains("rebase_direct_callable_admission_retry_x0(apply_m)"));
     for restore in [
         "self.process.x_regs[0] = apply_m",
         "self.process.x_regs[1] = apply_f",
@@ -44,6 +81,11 @@ fn dynamic_purge_replays_from_the_existing_register_inventory() {
     ordered(
         apply3,
         "self.process.rebase_module_activation_retry_on_registers()",
+        "self.process.x_regs[0] = apply_m",
+    );
+    ordered(
+        apply3,
+        ".rebase_direct_callable_admission_retry_x0(apply_m)",
         "self.process.x_regs[0] = apply_m",
     );
     ordered(apply3, "self.process.x_regs[2] = apply_a", "Some(step)");
@@ -86,8 +128,9 @@ fn dynamic_purge_replays_from_the_existing_register_inventory() {
         "let apply_arguments = *self.process.x_regs.get(1)?;",
         "Err(InterpError::ModuleActivationPending { .. })",
         "Err(InterpError::CallablePurgePending { .. })",
-        "runtime_dispatch_requires_register_restore(&step)",
+        "selected_dynamic_mfa_requires_register_restore(&step)",
         "self.process.rebase_module_activation_retry_on_registers();",
+        ".rebase_direct_callable_admission_retry_x0(apply_fun);",
         "self.process.x_regs[0] = apply_fun;",
         "self.process.x_regs[1] = apply_arguments;",
     ] {
@@ -101,6 +144,11 @@ fn dynamic_purge_replays_from_the_existing_register_inventory() {
     ordered(
         selected_apply2,
         "self.process.rebase_module_activation_retry_on_registers();",
+        "self.process.x_regs[0] = apply_fun;",
+    );
+    ordered(
+        selected_apply2,
+        ".rebase_direct_callable_admission_retry_x0(apply_fun);",
         "self.process.x_regs[0] = apply_fun;",
     );
     ordered(

@@ -455,8 +455,16 @@ non-tail form pushes one caller frame. The tail form resolves and stages any
 handler before changing its physical Y/stack state, then deallocates only after
 callee or handler entry commits; retry and terminal unwind retain the original
 frame. The `erlang:apply/3` entry retains expanded target arguments through
-handler selection and restores its outer `{Module, Function, Args}` registers
-only when a genuine module-load retry will re-execute the instruction.
+handler selection. One shared selected replay classification restores its
+outer `{Module, Function, Args}` registers for module load and activation,
+module information, resident stateless settlement, callable-purge admission,
+call-trace emission and semantic work, and runtime-debugger service. Module
+activation rebases its register retry first. Callable admission likewise
+rebases its direct X0 sidecar before the outer registers are restored, so a
+nested `apply/3 -> apply/2 -> LocalFun` purge wait cannot replace the outer
+module with the inner closure when the scheduler resumes it. These services
+are source-free or retain the target inputs in a process-owned holder; a
+committed exception does not replay.
 This current-generation rule also covers a fully-qualified call from old
 same-module code; the local `nif_start` intercept uses its exact module object.
 A named external fun likewise resolves current code and never uses a top-frame
@@ -582,10 +590,15 @@ tail as direct CallFun. Preparation therefore cannot publish an `undef` before
 a custom handler or the target module's stock hook gets its turn. The selected
 composition projects an external fun's MFA and enters the same direct-MFA
 disposition as `apply/3`; local closures stay on CallFun and
-`undefined_lambda/3`. Only a prepublication resident stateless settlement
-restores the original `Fun` and `Args` registers for same-IP replay. A committed
+`undefined_lambda/3`. The same source-free or process-owned scheduler services
+restore the original `Fun` and `Args` registers for same-IP replay. A pending
+callable purge first rebases its direct X0 sidecar to the outer fun. A committed
 resident exception keeps the expanded arguments rooted and proceeds directly
-to unwind instead of invoking `apply/2` again.
+to unwind instead of invoking `apply/2` again. Persistent-term settlement, ETS
+settlement, lexical semantic workspace, root, and service stages, and the
+initial trace-pattern source request still retain expanded target registers as
+their only source until the scheduler transfers them, so dynamic apply does
+not restore over those requests yet.
 
 The default composition can configure the process handler through
 `process_flag(error_handler, Module)`. The selected reroute is implemented

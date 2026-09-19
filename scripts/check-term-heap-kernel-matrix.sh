@@ -387,6 +387,24 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration \
     --test autoload_code_path
 require_and_run_exact_test \
+    selected_apply3_stateless_call_settlement \
+    apply_3_external_stateless_bif_resumes_its_non_tail_continuation \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test autoload_code_path
+require_and_run_exact_test \
+    selected_apply3_stateless_tail_settlement \
+    apply_3_external_stateless_bif_resumes_its_tail_continuation \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test autoload_code_path
+require_and_run_exact_test \
+    selected_apply3_nested_callable_purge_replay \
+    nested_apply_3_callable_purge_restores_all_outer_inputs \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test autoload_code_path
+require_and_run_exact_test \
     selected_apply2_custom_missing_tail \
     apply_2_tail_custom_missing_is_exact_undef_without_helper_frame \
     cargo test -p dreamvm-sched --no-default-features \
