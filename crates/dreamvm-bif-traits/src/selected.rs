@@ -1050,6 +1050,21 @@ impl<'build> NativeBuild<'_, 'build> {
         self.inner.pid(value).map(|inner| NativeBuilt { inner })
     }
 
+    /// Stage one canonical reference identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection when identity storage or recipe allocation
+    /// cannot be prepared for the destination transaction.
+    pub fn reference(
+        &mut self,
+        value: Ref,
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        self.inner
+            .reference(value)
+            .map(|inner| NativeBuilt { inner })
+    }
+
     /// Stage one canonical port identity.
     ///
     /// # Errors

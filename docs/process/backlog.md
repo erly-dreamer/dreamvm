@@ -463,6 +463,11 @@ alone.
     against the available tracer implementation;
   - implement concrete port trace targets and event behavior for the accepted
     `ports`, `running_procs`, `running_ports`, and `scheduler_id` flags;
+  - extend `trace_delivered/1` only when another complete producer and consumer
+    is selected. The current selected barrier covers owner-local process-tracer
+    call and send events across every physical scheduler. Module and IP tracer
+    drains, sequence tracing, profiling, and the default composition remain
+    outside that cutoff and must not inherit its completion claim;
   - join process trace state under one ordered authority before optimizing
     trace-session teardown. `SessionMap` contributions, collapsed PCB flags
     and tracer identity, match-spec `silent` and enable or disable actions,

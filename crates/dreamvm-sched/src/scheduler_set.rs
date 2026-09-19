@@ -401,6 +401,17 @@ fn wire_scheduler_refs(
         .collect();
     let notifies: Vec<Arc<tokio::sync::Notify>> =
         scheds.iter().map(|s| s.scheduler_inbox_notify()).collect();
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let trace_delivered_routes: Arc<[crate::io::SelectedTraceDeliveredRoute]> = Arc::from(
+        scheds
+            .iter()
+            .zip(notifies.iter())
+            .map(|(scheduler, notify)| crate::io::SelectedTraceDeliveredRoute {
+                sender: scheduler.trace_delivered_participant_sender(),
+                notify: Arc::clone(notify),
+            })
+            .collect::<Vec<_>>(),
+    );
     let query_senders: Vec<_> = scheds
         .iter()
         .map(|scheduler| scheduler.substrate_query_sender())
@@ -419,6 +430,8 @@ fn wire_scheduler_refs(
 
     for scheduler in scheds.iter_mut() {
         scheduler.install_process_capacity_notifies(notifies.clone());
+        #[cfg(feature = "term-heap-kernel-migration")]
+        scheduler.install_trace_delivered_routes(Arc::clone(&trace_delivered_routes));
     }
 
     // Every scheduler shares one PID directory. Selected process delivery

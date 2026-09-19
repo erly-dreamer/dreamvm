@@ -5095,6 +5095,7 @@ impl ProcessTermContext<'_> {
             None => None,
         };
         let mut roles = cohort.map(OwnedTermCohort::into_terms);
+        let resident_payload = matches!(&payload, ResidentSendDetachPayload::Resident);
         let payload_message = match payload {
             ResidentSendDetachPayload::Resident => roles
                 .as_mut()
@@ -5109,19 +5110,35 @@ impl ProcessTermContext<'_> {
                 .expect("one bounded send retains its delivery label role");
             crate::OwnedSeqTraceToken::new(label, metadata.clone())
         });
-        ordinary_trace_messages.extend(std::iter::repeat_n(
-            payload_message.clone(),
-            ordinary_trace_count,
-        ));
+        if resident_payload {
+            for _ in 0..ordinary_trace_count {
+                ordinary_trace_messages.push(
+                    roles
+                        .as_mut()
+                        .and_then(Iterator::next)
+                        .expect("one resident send retains every ordinary trace role"),
+                );
+            }
+        } else {
+            ordinary_trace_messages.extend(std::iter::repeat_n(
+                payload_message.clone(),
+                ordinary_trace_count,
+            ));
+        }
         let seq_trace_event = token_parts.map(|(_, metadata)| {
+            let message = if resident_payload {
+                roles
+                    .as_mut()
+                    .and_then(Iterator::next)
+                    .expect("one resident send retains its sequential event message")
+            } else {
+                payload_message.clone()
+            };
             let label = roles
                 .as_mut()
                 .and_then(Iterator::next)
                 .expect("one bounded send retains its sequential event label");
-            (
-                payload_message.clone(),
-                crate::OwnedSeqTraceToken::new(label, metadata),
-            )
+            (message, crate::OwnedSeqTraceToken::new(label, metadata))
         });
         assert!(
             roles.as_mut().is_none_or(|roles| roles.next().is_none()),

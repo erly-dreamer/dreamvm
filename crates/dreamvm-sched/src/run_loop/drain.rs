@@ -12706,6 +12706,196 @@ impl Scheduler {
         }
     }
 
+    /// Advance one bounded selected trace-delivery marker transition.
+    ///
+    /// Barrier fan-out and marker materialization share the origin FIFO but
+    /// never a process heap. The marker route is resolved only after every
+    /// physical scheduler acknowledges, so caller exit retires the completion
+    /// while target exit has no effect on the already validated identity.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn drive_selected_trace_delivered(&mut self) {
+        use crate::io::SelectedTraceDeliveredMarkerState;
+
+        self.io.drive_trace_delivered_fanout();
+        let Some(mut completion) = self.io.trace_delivered_completion_rx.take_front() else {
+            return;
+        };
+        let state = completion
+            .state
+            .take()
+            .expect("one selected trace completion retains its exact stage");
+        match state {
+            SelectedTraceDeliveredMarkerState::Pending(result) => {
+                if result.failed.load(std::sync::atomic::Ordering::Acquire) {
+                    #[cfg(feature = "test-observability")]
+                    {
+                        self.io.trace_delivered_observation.failed_retirements += 1;
+                    }
+                    return;
+                }
+                let route = match self
+                    .kernel
+                    .state()
+                    .prepare_resident_delivery_route(&result.caller)
+                {
+                    Ok(Some(route)) => route,
+                    Ok(None) => {
+                        #[cfg(feature = "test-observability")]
+                        {
+                            self.io
+                                .trace_delivered_observation
+                                .missing_caller_retirements += 1;
+                        }
+                        return;
+                    }
+                    Err(()) => {
+                        completion.state = Some(SelectedTraceDeliveredMarkerState::Pending(result));
+                        self.io
+                            .trace_delivered_completion_rx
+                            .restore_front(completion);
+                        return;
+                    }
+                };
+                completion.state = Some(SelectedTraceDeliveredMarkerState::Source {
+                    route,
+                    source: crate::io::SelectedTraceDeliveredMessage {
+                        target: result.target.clone(),
+                        reference: result.reference.clone(),
+                    },
+                });
+                self.io
+                    .trace_delivered_completion_rx
+                    .restore_front(completion);
+            }
+            SelectedTraceDeliveredMarkerState::Source { route, source } => {
+                match dreamvm_nif::SelectedEncodeRecipe::try_from_owned(source) {
+                    Ok(recipe) => {
+                        let (owned, plan) = recipe.into_parts();
+                        completion.state = Some(SelectedTraceDeliveredMarkerState::Build {
+                            route,
+                            owned,
+                            plan,
+                        });
+                    }
+                    Err(failure) => {
+                        let dreamvm_nif::SelectedEncodeFailure {
+                            source,
+                            owned_roles,
+                            rejection: _,
+                        } = failure;
+                        drop(owned_roles);
+                        completion.state = Some(SelectedTraceDeliveredMarkerState::Source {
+                            route,
+                            source,
+                        });
+                    }
+                }
+                self.io
+                    .trace_delivered_completion_rx
+                    .restore_front(completion);
+            }
+            SelectedTraceDeliveredMarkerState::Build { route, owned, plan } => {
+                match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                    self.kernel.state().term_domain_lease(),
+                    owned,
+                    plan,
+                    |atom: erly_symbols::Atom| {
+                        self.kernel.state().atom_table().intern(atom.as_str())
+                    },
+                ) {
+                    Ok((message, retirement_incident)) => {
+                        if retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::trace_delivered",
+                                "selected trace marker build contained a retirement panic"
+                            );
+                        }
+                        completion.state = Some(SelectedTraceDeliveredMarkerState::Owned {
+                            route,
+                            message,
+                        });
+                        self.io
+                            .trace_delivered_completion_rx
+                            .restore_front(completion);
+                    }
+                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry {
+                        owned,
+                        plan,
+                    }) => {
+                        completion.state = Some(SelectedTraceDeliveredMarkerState::Build {
+                            route,
+                            owned,
+                            plan,
+                        });
+                        self.io
+                            .trace_delivered_completion_rx
+                            .restore_front(completion);
+                    }
+                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                        retirement_incident,
+                    }) => {
+                        if retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::trace_delivered",
+                                "selected trace marker build failed after owner commit"
+                            );
+                        }
+                    }
+                }
+            }
+            SelectedTraceDeliveredMarkerState::Owned { route, message } => {
+                match dreamvm_process::ResidentStagedMessage::try_from_selected_system_payload(
+                    message,
+                ) {
+                    Ok(message) => {
+                        completion.state = Some(SelectedTraceDeliveredMarkerState::Staged {
+                            route,
+                            message,
+                        });
+                    }
+                    Err(message) => {
+                        completion.state = Some(SelectedTraceDeliveredMarkerState::Owned {
+                            route,
+                            message,
+                        });
+                    }
+                }
+                self.io
+                    .trace_delivered_completion_rx
+                    .restore_front(completion);
+            }
+            SelectedTraceDeliveredMarkerState::Staged { route, message } => {
+                completion.state = Some(match route.prepare_user_message_recover(message) {
+                    Ok(publication) => {
+                        SelectedTraceDeliveredMarkerState::Prepared { publication }
+                    }
+                    Err((route, message)) => {
+                        SelectedTraceDeliveredMarkerState::Staged { route, message }
+                    }
+                });
+                self.io
+                    .trace_delivered_completion_rx
+                    .restore_front(completion);
+            }
+            SelectedTraceDeliveredMarkerState::Prepared { publication } => {
+                match self.kernel.with_resident_owner(|owner| {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, publication)
+                }) {
+                    Ok(true) => {
+                        #[cfg(feature = "test-observability")]
+                        {
+                            self.io.trace_delivered_observation.markers_committed += 1;
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(incident) => {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                }
+            }
+        }
+    }
+
     /// Advance one bounded selected OS-signal fan-out transition.
     #[cfg(feature = "term-heap-kernel-migration")]
     fn drive_pending_selected_os_signal(&mut self) {
@@ -13717,6 +13907,8 @@ impl Scheduler {
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         self.drive_pending_selected_os_signal();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.drive_selected_trace_delivered();
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         if self.env.vm_registries.os_signal_inbox.has_pending() {
             for event in self.env.vm_registries.os_signal_inbox.drain() {

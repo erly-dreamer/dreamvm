@@ -1539,6 +1539,13 @@ state setter. `ResidentOps` remains the semantic lookup and request surface
 used by BIF dispatch. Standalone tables carry their own reference state and do
 not add a production installation path.
 
+The selected `trace_delivered/1` effect is rootless: it contains only the
+caller pid, validated `all` or VM-local pid target, and canonical reference.
+The process layer neither owns the scheduler barrier nor stores a marker term.
+The scheduler consumes the effect after the BIF return commits and later uses
+the caller's stable arrival ingress for SYSTEM delivery with sequence-token
+preservation.
+
 Trace-pattern validation uses a separate synchronous function capability in
 the same state and `ResidentOps` boundary. Runtime assembly installs the sole
 `dreamvm-ets` compiler wrapper on the primary scheduler and copies that

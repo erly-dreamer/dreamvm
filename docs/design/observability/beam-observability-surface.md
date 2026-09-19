@@ -74,6 +74,15 @@ answers `true` rather than `false` on a session that has never been narrowed.
 Turning a class off suppresses it for that session while the process flag stays
 set.
 
+In the selected interpreter, `erlang:trace_delivered/1` returns a fresh
+reference before its marker is ready. The marker is a system message and is
+published only after every physical scheduler has crossed a later ingress
+boundary, so current process-tracer call and send events admitted before the
+request cannot be overtaken. `all`, a current local pid, and a former local pid
+are valid targets. Other atoms, non-pids, and foreign-VM pids raise `badarg`.
+This guarantee does not yet include module or IP tracer drains, sequence-trace
+events, or profiling events.
+
 Trace destinations can be:
 
 - a process, which receives ordinary trace messages in its mailbox;

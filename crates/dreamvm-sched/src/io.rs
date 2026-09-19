@@ -15,7 +15,11 @@
 //! `ProcessKernel`. `SchedulerIo` retains only BEAM-engine I/O state.
 
 use std::collections::HashMap;
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::sync::Mutex;
 
 use dreamvm_node_substrate::NativeApplyPending;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -27,7 +31,7 @@ use dreamvm_process::RoutedPidSignal;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::ArrivalWakeNotice;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_resources::cross_sched::OwnedBatchDrain;
+use dreamvm_resources::cross_sched::{OwnedBatchDrain, PreparedOwnedBatch};
 use dreamvm_resources::cross_sched::{
     Channel, CrossSchedSignal, Receiver as CrossSchedReceiver, Sender as CrossSchedSender,
 };
@@ -43,6 +47,181 @@ use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, VmIdentityDomain};
 use crate::NoprocReply;
 use crate::autoload::{AutoloadCompletion, AutoloadPrepared, ModuleLoadIntentId};
 use crate::code_service::CodeOperationPrepared;
+
+/// Semantic selected trace-delivery marker built only after every physical
+/// scheduler has crossed the request's ingress boundary.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct SelectedTraceDeliveredMessage {
+    pub(crate) target: dreamvm_process::SelectedTraceDeliveredTarget,
+    pub(crate) reference: DreamRef,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_nif::Encode for SelectedTraceDeliveredMessage {
+    fn selected_owned_role_count(&self) -> usize {
+        0
+    }
+
+    fn encode_selected<'build>(
+        &self,
+        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        let tag = context.atom(erly_symbols::Atom::known("trace_delivered"))?;
+        let target = match &self.target {
+            dreamvm_process::SelectedTraceDeliveredTarget::All => {
+                context.atom(erly_symbols::Atom::known("all"))?
+            }
+            dreamvm_process::SelectedTraceDeliveredTarget::Process(pid) => {
+                context.pid(pid.clone())?
+            }
+        };
+        let reference = context.reference(self.reference.clone())?;
+        context.tuple(&[tag, target, reference])
+    }
+}
+
+/// One retryable stage after a selected trace barrier completes successfully.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum SelectedTraceDeliveredMarkerState {
+    Pending(Arc<SelectedTraceDeliveredResult>),
+    Source {
+        route: dreamvm_process::PreparedResidentDeliveryRoute,
+        source: SelectedTraceDeliveredMessage,
+    },
+    Build {
+        route: dreamvm_process::PreparedResidentDeliveryRoute,
+        owned: Vec<OwnedTerm>,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    },
+    Owned {
+        route: dreamvm_process::PreparedResidentDeliveryRoute,
+        message: OwnedTerm,
+    },
+    Staged {
+        route: dreamvm_process::PreparedResidentDeliveryRoute,
+        message: dreamvm_process::ResidentStagedMessage,
+    },
+    Prepared {
+        publication: dreamvm_process::PreparedResidentSignalDelivery,
+    },
+}
+
+/// Scheduler-owned completion which retains the exact marker across every
+/// recoverable materialization and stable-ingress publication refusal.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct SelectedTraceDeliveredCompletion {
+    pub(crate) state: Option<SelectedTraceDeliveredMarkerState>,
+}
+
+/// Immutable semantic result shared by participant tokens and the completion.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct SelectedTraceDeliveredResult {
+    pub(crate) failed: AtomicBool,
+    pub(crate) caller: DreamPid,
+    pub(crate) target: dreamvm_process::SelectedTraceDeliveredTarget,
+    pub(crate) reference: DreamRef,
+}
+
+/// Shared countdown for one purpose-specific selected trace barrier.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct SelectedTraceDeliveredBarrier {
+    remaining: AtomicUsize,
+    result: Arc<SelectedTraceDeliveredResult>,
+    completion_tx: CrossSchedSender<SelectedTraceDeliveredCompletion>,
+    completion_notify: Arc<tokio::sync::Notify>,
+    completion: Mutex<Option<PreparedOwnedBatch<SelectedTraceDeliveredCompletion>>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedTraceDeliveredBarrier {
+    fn settle(&self, succeeded: bool) {
+        if !succeeded {
+            self.result.failed.store(true, Ordering::Release);
+        }
+        let previous = self.remaining.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous > 0, "one trace barrier token settles once");
+        if previous != 1 {
+            return;
+        }
+        let batch = self
+            .completion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("the last trace barrier token owns one completion");
+        if self.completion_tx.commit_prepared(batch).is_ok() {
+            self.completion_notify.notify_one();
+        }
+    }
+}
+
+/// Move-only participation authority for one physical scheduler.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct SelectedTraceDeliveredParticipant {
+    barrier: Option<Arc<SelectedTraceDeliveredBarrier>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedTraceDeliveredParticipant {
+    pub(crate) fn acknowledge(mut self) {
+        if let Some(barrier) = self.barrier.take() {
+            barrier.settle(true);
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for SelectedTraceDeliveredParticipant {
+    fn drop(&mut self) {
+        if let Some(barrier) = self.barrier.take() {
+            barrier.settle(false);
+        }
+    }
+}
+
+/// One physical destination for selected trace-barrier participation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+pub(crate) struct SelectedTraceDeliveredRoute {
+    pub(crate) sender: CrossSchedSender<SelectedTraceDeliveredParticipant>,
+    pub(crate) notify: Arc<tokio::sync::Notify>,
+}
+
+/// Origin request retained until one token has been admitted to every route.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct SelectedTraceDeliveredStart {
+    request: Option<dreamvm_process::SelectedTraceDeliveredRequest>,
+    barrier: Option<Arc<SelectedTraceDeliveredBarrier>>,
+    next_route: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedTraceDeliveredStart {
+    pub(crate) fn new(request: dreamvm_process::SelectedTraceDeliveredRequest) -> Self {
+        Self {
+            request: Some(request),
+            barrier: None,
+            next_route: 0,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) type SelectedTraceDeliveredStartBatch =
+    PreparedOwnedBatch<SelectedTraceDeliveredStart>;
+
+/// Test-only causal counts for one scheduler's selected trace barriers.
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SelectedTraceDeliveredObservation {
+    pub barriers_armed: usize,
+    pub participants_admitted: usize,
+    pub participants_acknowledged: usize,
+    pub allocation_retries: usize,
+    pub markers_committed: usize,
+    pub failed_retirements: usize,
+    pub missing_caller_retirements: usize,
+}
 
 /// Semantic `{notify, Signal}` source retained before selected materialization.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -553,6 +732,46 @@ pub struct SchedulerIo {
     /// unblocks and drains. At N=1 nothing signals it.
     pub sched_inbox_notify: Arc<tokio::sync::Notify>,
 
+    /// Allocation-complete selected trace-barrier starts committed only after
+    /// the lexical BIF return becomes visible.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) trace_delivered_start_tx: CrossSchedSender<SelectedTraceDeliveredStart>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) trace_delivered_start_rx: CrossSchedReceiver<SelectedTraceDeliveredStart>,
+
+    /// Purpose-specific participant lane owned by this physical scheduler.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) trace_delivered_participant_tx:
+        CrossSchedSender<SelectedTraceDeliveredParticipant>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) trace_delivered_participant_rx:
+        CrossSchedReceiver<SelectedTraceDeliveredParticipant>,
+
+    /// Successful or failed barrier completions returned to this origin.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) trace_delivered_completion_tx:
+        CrossSchedSender<SelectedTraceDeliveredCompletion>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) trace_delivered_completion_rx:
+        CrossSchedReceiver<SelectedTraceDeliveredCompletion>,
+
+    /// Every physical scheduler route, including self and offline workers.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) trace_delivered_routes: Arc<[SelectedTraceDeliveredRoute]>,
+
+    /// Tokens claimed before ingress and acknowledged after its complete pass.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) active_trace_delivered_participants:
+        Option<OwnedBatchDrain<SelectedTraceDeliveredParticipant>>,
+
+    /// One-shot barriers used only by exact selected scheduler tests.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    pub(crate) delay_trace_delivered_participant_once: bool,
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    pub(crate) refuse_trace_delivered_allocation_once: bool,
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    pub(crate) trace_delivered_observation: SelectedTraceDeliveredObservation,
+
     /// Off-scheduler module preparation results, applied at slot boundaries.
     pub(crate) autoload_tx: CrossSchedSender<AutoloadPrepared>,
 
@@ -1046,6 +1265,21 @@ impl SchedulerIo {
         let (routed_pid_inbox_tx, routed_pid_inbox_rx) = Channel::<RoutedPidSignal>::new();
         #[cfg(feature = "term-heap-kernel-migration")]
         let (arrival_inbox_tx, arrival_inbox_rx) = Channel::<ArrivalWakeNotice>::new();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let (trace_delivered_start_tx, trace_delivered_start_rx) =
+            Channel::<SelectedTraceDeliveredStart>::new();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let (trace_delivered_participant_tx, trace_delivered_participant_rx) =
+            Channel::<SelectedTraceDeliveredParticipant>::new();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let (trace_delivered_completion_tx, trace_delivered_completion_rx) =
+            Channel::<SelectedTraceDeliveredCompletion>::new();
+        let sched_inbox_notify = Arc::new(tokio::sync::Notify::new());
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let trace_delivered_routes = Arc::from([SelectedTraceDeliveredRoute {
+            sender: trace_delivered_participant_tx.clone(),
+            notify: Arc::clone(&sched_inbox_notify),
+        }]);
         let (autoload_tx, autoload_rx) = Channel::<AutoloadPrepared>::new();
         let (code_operation_tx, code_operation_rx) = Channel::<CodeOperationPrepared>::new();
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -1079,7 +1313,29 @@ impl SchedulerIo {
             arrival_inbox_tx,
             #[cfg(feature = "term-heap-kernel-migration")]
             arrival_inbox_rx,
-            sched_inbox_notify: Arc::new(tokio::sync::Notify::new()),
+            sched_inbox_notify,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            trace_delivered_start_tx,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            trace_delivered_start_rx,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            trace_delivered_participant_tx,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            trace_delivered_participant_rx,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            trace_delivered_completion_tx,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            trace_delivered_completion_rx,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            trace_delivered_routes,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            active_trace_delivered_participants: None,
+            #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+            delay_trace_delivered_participant_once: false,
+            #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+            refuse_trace_delivered_allocation_once: false,
+            #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+            trace_delivered_observation: SelectedTraceDeliveredObservation::default(),
             autoload_tx,
             autoload_rx,
             code_operation_tx,
@@ -1120,6 +1376,152 @@ impl SchedulerIo {
             next_module_load_intent: 1,
             module_load_intents: HashMap::new(),
             spawn_module_load_intents: HashMap::new(),
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn trace_delivered_participant_sender(
+        &self,
+    ) -> CrossSchedSender<SelectedTraceDeliveredParticipant> {
+        self.trace_delivered_participant_tx.clone()
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_trace_delivered_routes(
+        &mut self,
+        routes: Arc<[SelectedTraceDeliveredRoute]>,
+    ) {
+        assert!(!routes.is_empty(), "a scheduler set has a physical worker");
+        self.trace_delivered_routes = routes;
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_trace_delivered_start(
+        &self,
+        batch: SelectedTraceDeliveredStartBatch,
+    ) {
+        let _ = self.trace_delivered_start_tx.commit_prepared(batch);
+        self.sched_inbox_notify.notify_one();
+    }
+
+    /// Admit at most one physical participant per pass. Allocation refusal
+    /// restores the exact start, and each admitted participant advances that
+    /// start's route cursor before the receiver advances to another start.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn drive_trace_delivered_fanout(&mut self) {
+        let Some(mut start) = self.trace_delivered_start_rx.take_front() else {
+            return;
+        };
+
+        if start.barrier.is_none() {
+            #[cfg(feature = "test-observability")]
+            if std::mem::take(&mut self.refuse_trace_delivered_allocation_once) {
+                self.trace_delivered_observation.allocation_retries += 1;
+                self.trace_delivered_start_rx.restore_front(start);
+                return;
+            }
+            let mut completion = match PreparedOwnedBatch::try_with_capacity(1) {
+                Ok(completion) => completion,
+                Err(_) => {
+                    self.trace_delivered_start_rx.restore_front(start);
+                    return;
+                }
+            };
+            let request = start
+                .request
+                .take()
+                .expect("an unarmed trace barrier retains its semantic request");
+            let (caller, target, reference) = request.into_parts();
+            let result = Arc::new(SelectedTraceDeliveredResult {
+                failed: AtomicBool::new(false),
+                caller,
+                target,
+                reference,
+            });
+            completion.push_prepared(SelectedTraceDeliveredCompletion {
+                state: Some(SelectedTraceDeliveredMarkerState::Pending(Arc::clone(
+                    &result,
+                ))),
+            });
+            start.barrier = Some(Arc::new(SelectedTraceDeliveredBarrier {
+                remaining: AtomicUsize::new(self.trace_delivered_routes.len()),
+                result,
+                completion_tx: self.trace_delivered_completion_tx.clone(),
+                completion_notify: Arc::clone(&self.sched_inbox_notify),
+                completion: Mutex::new(Some(completion)),
+            }));
+            #[cfg(feature = "test-observability")]
+            {
+                self.trace_delivered_observation.barriers_armed += 1;
+            }
+        }
+
+        #[cfg(feature = "test-observability")]
+        if std::mem::take(&mut self.refuse_trace_delivered_allocation_once) {
+            self.trace_delivered_observation.allocation_retries += 1;
+            self.trace_delivered_start_rx.restore_front(start);
+            return;
+        }
+        let mut token = match PreparedOwnedBatch::try_with_capacity(1) {
+            Ok(token) => token,
+            Err(_) => {
+                self.trace_delivered_start_rx.restore_front(start);
+                return;
+            }
+        };
+        let route = self
+            .trace_delivered_routes
+            .get(start.next_route)
+            .expect("one trace barrier cursor stays inside the physical route census");
+        token.push_prepared(SelectedTraceDeliveredParticipant {
+            barrier: start.barrier.as_ref().map(Arc::clone),
+        });
+        start.next_route += 1;
+        if route.sender.commit_prepared(token).is_ok() {
+            #[cfg(feature = "test-observability")]
+            {
+                self.trace_delivered_observation.participants_admitted += 1;
+            }
+            route.notify.notify_one();
+        }
+        if start.next_route < self.trace_delivered_routes.len() {
+            self.trace_delivered_start_rx.restore_front(start);
+        }
+    }
+
+    /// Claim participant tokens before any ingress producer runs this pass.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn begin_trace_delivered_ingress_pass(&mut self) {
+        if self.active_trace_delivered_participants.is_none() {
+            self.active_trace_delivered_participants =
+                Some(self.trace_delivered_participant_rx.drain_owned());
+        }
+    }
+
+    /// Acknowledge only tokens which observed the complete current ingress
+    /// pass. Tokens arriving after the begin hook remain queued for a later
+    /// slot and can never acknowledge inline with their origin BIF.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn finish_trace_delivered_ingress_pass(&mut self) {
+        let Some(participants) = self.active_trace_delivered_participants.as_ref() else {
+            return;
+        };
+        #[cfg(feature = "test-observability")]
+        if !participants.is_empty()
+            && std::mem::take(&mut self.delay_trace_delivered_participant_once)
+        {
+            return;
+        }
+        let participants = self
+            .active_trace_delivered_participants
+            .take()
+            .expect("the active trace participant batch was observed");
+        for participant in participants {
+            #[cfg(feature = "test-observability")]
+            {
+                self.trace_delivered_observation.participants_acknowledged += 1;
+            }
+            participant.acknowledge();
         }
     }
 }

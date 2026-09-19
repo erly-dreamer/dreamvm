@@ -53,20 +53,20 @@ compatibility backend. Comparison and rollback use repository history.
 | Native code lifetime | ADR 0050 selects one `NativeCodeService` per VM as the sole bounded P3 artifact-store and P4 binding-directory authority. The code server retains generation lifecycle and each exact module/literal owner, while activations and continuations own binding leases. P3 and P4 proof work may precede C1 and C3 while unreachable. Production follows both cutovers and the initial C5 packet; later AOT enters through the same service. | ADRs 0042 and 0044 close the product, ownership, and binding contract. P1, P2, and the bounded P3 store are inactive and production-unreachable. One opaque owner is rooted per exact VM, with separate stores and accounting across VMs. The code-server generation-record and seal half of P4 is implemented and unreachable from native code. The P4 binding directory remains absent. Current default-on `LegacyPerHookBindingV1` and `LegacyOwningAbi12` remain executable until 5b. | Slice 5b first creates an interpreter-only era with a rejection-only legacy tag. Close P4 without opening production. After C1, completed C3, and minimum C5, prove the exact scheduled local-call surface under consumed `RunLease` and switch it on default-off. Route every other form to the interpreter and delete residual legacy lifetime scaffolding. |
 | Evidence | Structural counters are the loaded-host feedback loop. Real fixtures, the independent interpreter, pinned OTP, Loom, fault injection, and density packets close correctness and representation gates. | The selected lower term, ProcessHeap, root, resident, and RunLease authorities now compose. No integrated packet yet spans every holder, default collector, statepoint, producer, literal activation, and binding authority. | Run focused checks and `just gate` per coherent commit, workspace nextest after each production switch, then one final integrated preflight. Continuation begins by recording the first new quiet-host baseline. |
 
-One pre-existing pinned-OTP difference is an immediate blocker to claiming
-multi-scheduler BEAM completeness:
+The selected interpreter now routes `erlang:trace_delivered/1` through a
+purpose-specific barrier over every physical scheduler, including workers
+above the reported online count. The caller receives its fresh reference
+immediately, while the `{trace_delivered, Tracee, Ref}` system marker waits
+behind call and send events admitted before each scheduler's next complete
+ingress pass. Current and former VM-local pids and `all` are accepted; foreign
+or malformed targets retain OTP's `badarg`. Caller exit and participant loss
+retire the unfinished marker without replay or partial publication.
 
-- `erlang:trace_delivered/1` currently sends its marker directly to the caller.
-  The marker can overtake an earlier event routed to a sibling tracer or
-  deferred to a module-tracer or IP-tracer post-slot drain. Pinned OTP 29
-  `trace_delivered_1` schedules auxiliary work on the scheduler set and sends
-  the marker only after every acknowledgement. Its public contract guarantees
-  that trace messages generated up to the tracee's observed point have reached
-  the tracer, including messages sent by a tracer-module callback. Introduce
-  an owner-ordered barrier behind prior tracee work, wait for every relevant
-  scheduler and post-slot delivery lane, and cover `all` across the VM before
-  publishing the marker. Preserve OTP's `badarg` for a tracee other than `all`
-  or a current or former same-node pid.
+This closes the current selected process-tracer call and send consumer, not the
+whole OTP trace-delivery contract. Legacy module and IP tracer drains, selected
+sequence-trace and profile producers, node-wide trace installation, and any
+future producer whose admission occurs after the raw-control ingress cutoff
+still need their own complete authority before they can join this barrier.
 
 The selected boundary closes the former sibling `is_process_alive` blocker.
 Every non-self local query now publishes an owner-routed request behind the

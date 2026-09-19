@@ -3428,6 +3428,9 @@ impl Scheduler {
             .expect("a scheduler run entry keeps its fixed Store home");
 
         loop {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.io.begin_trace_delivered_ingress_pass();
+
             // `port` monitor DOWNs queued by a port that died with its exiting
             // owner. Those are queued by the exit branches at the very END of a
             // slot, after the epilogue flush below has already run and typically
@@ -3707,6 +3710,8 @@ impl Scheduler {
                 self.drain_resident_signal_wakeups();
                 #[cfg(feature = "term-heap-kernel-migration")]
                 self.drain_pending_resident_services();
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.io.finish_trace_delivered_ingress_pass();
 
                 // Store dequeue validates the lane token, resident generation,
                 // and active BEAM execution together. A stale token is therefore
@@ -6876,6 +6881,10 @@ impl Scheduler {
                             effect,
                         ) {
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Continue) => continue,
+                            Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::TraceDelivered(start)) => {
+                                slot.io.commit_trace_delivered_start(start);
+                                continue;
+                            }
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::PostpublicationIncident(
                                 containment,
                             )) => {
@@ -6936,6 +6945,10 @@ impl Scheduler {
                                     .commit_running_selected_process_bif_effect(publication)
                                 {
                                     crate::process_kernel::RunningSelectedProcessBifEffectCommit::Committed => {
+                                        finish_slot!(RunResult::Waiting(erl_pid));
+                                    }
+                                    crate::process_kernel::RunningSelectedProcessBifEffectCommit::TraceDelivered(start) => {
+                                        slot.io.commit_trace_delivered_start(start);
                                         finish_slot!(RunResult::Waiting(erl_pid));
                                     }
                                     crate::process_kernel::RunningSelectedProcessBifEffectCommit::PostpublicationIncident(

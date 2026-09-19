@@ -8,15 +8,22 @@
 
 #![cfg(feature = "term-heap-kernel-migration")]
 
+use core::convert::Infallible;
 use std::process::Command;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_bif_erlang::BifTable;
-use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
+use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall,
+    NativeCallBackend, NativeCallBackendRejection, NativeCallBrand, RegionTermRefPairVisitor,
+    RegionTermRefVisitor, TermScope, TermScopeBackend,
+};
 use dreamvm_error::BifVisibility;
 use dreamvm_ir::{DreamModule, Instruction, lower};
-use dreamvm_process::{GcRequest, SpawnOpts};
+use dreamvm_process::{GcRequest, ProcessBifContext, ProcessTable, ResidentOps, SpawnOpts};
+#[cfg(feature = "test-observability")]
+use dreamvm_sched::SchedulerSet;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerExitReason};
 use dreamvm_term::BifResolver;
 use erly_symbols::Atom;
@@ -28,7 +35,12 @@ const EXPECTED: &str = "all_call_entries_before_body";
 fn selected_target_bif_table() -> BifTable {
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
-    for (module, function, arity) in [("erlang", "self", 0), ("erlang", "process_info", 1)] {
+    for (module, function, arity) in [
+        ("erlang", "self", 0),
+        ("erlang", "is_process_alive", 1),
+        ("erlang", "process_info", 1),
+        ("erlang", "trace_delivered", 1),
+    ] {
         let module_atom =
             Atom::from_utf8(module.as_bytes()).expect("selected process BIF module atom");
         let function_atom =
@@ -198,7 +210,10 @@ fn configured_source_detach_dream() -> (
     (scheduler, owner)
 }
 
-fn configured_runtime_dream(function: &str) -> (Scheduler, dreamvm_term::Pid) {
+fn configured_runtime_module() -> (
+    Scheduler,
+    Arc<dreamvm_code_server::ActivatedExecutionModule>,
+) {
     let target_table = selected_target_bif_table();
     let peer_repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(PEER_FIXTURE))
         .expect("parse selected call-trace peer fixture");
@@ -213,12 +228,20 @@ fn configured_runtime_dream(function: &str) -> (Scheduler, dreamvm_term::Pid) {
     let owner = scheduler
         .activate_portable_module(Arc::new(module))
         .expect("activate exact selected call-trace owner");
+    (scheduler, owner)
+}
+
+fn spawn_fixture_entry(
+    scheduler: &mut Scheduler,
+    owner: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    function: &str,
+) -> dreamvm_term::Pid {
     let function = scheduler
         .atom_table()
         .intern(function)
         .expect("intern selected call-trace entry");
     let entry = scheduler.spawn_activated_module(
-        owner,
+        Arc::clone(owner),
         EntryPoint {
             function,
             args: Vec::new(),
@@ -231,37 +254,611 @@ fn configured_runtime_dream(function: &str) -> (Scheduler, dreamvm_term::Pid) {
         "the real worker/tracer graph starts without a shared arrival route",
     );
 
-    (scheduler, entry)
+    entry
+}
+
+fn register_fixture_name(scheduler: &mut Scheduler, name: &str, pid: &dreamvm_term::Pid) {
+    let name = scheduler
+        .atom_table()
+        .intern(name)
+        .expect("intern selected call-trace fixture name");
+    scheduler
+        .register_name(name, pid.clone())
+        .expect("register selected call-trace fixture process");
 }
 
 fn run_dream() -> String {
-    let (mut scheduler, entry) = configured_runtime_dream("run");
+    let (mut scheduler, owner) = configured_runtime_module();
+    let entry = spawn_fixture_entry(&mut scheduler, &owner, "run");
+    drive_dream_function(&mut scheduler, &entry, "run")
+}
+
+fn run_dream_function(function: &str) -> String {
+    let (mut scheduler, owner) = configured_runtime_module();
+    let entry = spawn_fixture_entry(&mut scheduler, &owner, function);
+    drive_dream_function(&mut scheduler, &entry, function)
+}
+
+fn exception_diagnostic(error: &dreamvm_interp::InterpError) -> String {
+    let (reason, top_frame) = match error {
+        dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+            let head = dreamvm_term::OwnedTermRolePath::root()
+                .cons_head()
+                .expect("stacktrace head path");
+            let roles = exception
+                .stacktrace()
+                .clone()
+                .select_same_backing_roles(
+                    vec![
+                        head.tuple_field(0).expect("stacktrace module path"),
+                        head.tuple_field(1).expect("stacktrace function path"),
+                    ]
+                    .into_boxed_slice(),
+                )
+                .ok()
+                .map(dreamvm_term::OwnedTermRoleSelection::into_roles);
+            let top_frame = roles.as_ref().and_then(|roles| {
+                Some((
+                    roles.first()?.as_portable_atom()?.as_str().to_owned(),
+                    roles.get(1)?.as_portable_atom()?.as_str().to_owned(),
+                ))
+            });
+            (
+                exception
+                    .reason()
+                    .as_portable_atom()
+                    .map(|atom| atom.as_str()),
+                top_frame,
+            )
+        }
+        _ => (None, None),
+    };
+    format!("{reason:?}:{top_frame:?}:{error:?}")
+}
+
+fn drive_dream_function(
+    scheduler: &mut Scheduler,
+    entry: &dreamvm_term::Pid,
+    function: &str,
+) -> String {
     for _ in 0..100_000 {
         match scheduler.run_one() {
-            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
                 return value
                     .as_portable_atom()
                     .map(|atom| atom.as_str().to_owned())
-                    .expect("selected call-trace fixture returns an atom");
+                    .expect("selected trace-delivered fixture returns an atom");
             }
-            RunResult::Exited(pid, reason, _) if pid == entry => {
-                panic!("selected call-trace fixture exited abnormally: {reason:?}")
+            RunResult::Exited(pid, reason, _) if &pid == entry => {
+                return format!("entry_exit:{reason:?}");
             }
-            RunResult::Exception(pid, error) if pid == entry => {
-                panic!("selected call-trace fixture raised: {error:?}")
+            RunResult::Exception(pid, error) if &pid == entry => {
+                return format!("entry_exception:{}", exception_diagnostic(&error));
+            }
+            RunResult::Exception(pid, error) => {
+                return format!("child_exception:{pid:?}:{}", exception_diagnostic(&error));
             }
             RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
-                panic!("node terminated while driving selected call tracing")
+                return "node_terminal".to_owned();
             }
             _ => {}
         }
     }
-    panic!("selected call-trace fixture did not finish")
+    let resident = scheduler.test_with_resident(entry, |process| {
+        (process.status.clone(), process.inbox.message_len())
+    });
+    format!("timeout:{function}:{resident:?}")
+}
+
+fn run_dream_trace_delivered_order() -> String {
+    let (mut scheduler, owner) = configured_runtime_module();
+    let tracer = spawn_fixture_entry(&mut scheduler, &owner, "barrier_mailbox");
+    register_fixture_name(&mut scheduler, "selected_trace_delivered_mailbox", &tracer);
+    let worker = spawn_fixture_entry(&mut scheduler, &owner, "barrier_worker_start");
+    register_fixture_name(&mut scheduler, "selected_trace_delivered_worker", &worker);
+    let entry = spawn_fixture_entry(&mut scheduler, &owner, "trace_delivered_order_host");
+    register_fixture_name(&mut scheduler, "selected_trace_delivered_parent", &entry);
+    let result = drive_dream_function(&mut scheduler, &entry, "trace_delivered_order_host");
+    if result != "trace_delivered_orders_current_call_send" {
+        std::mem::forget(scheduler);
+        panic!("selected trace-delivered fixture failed: {result}");
+    }
+    result
+}
+
+fn run_dream_trace_delivered_former() -> String {
+    let (mut scheduler, owner) = configured_runtime_module();
+    let former = spawn_fixture_entry(&mut scheduler, &owner, "barrier_mailbox");
+    register_fixture_name(&mut scheduler, "selected_trace_delivered_former", &former);
+    let entry = spawn_fixture_entry(&mut scheduler, &owner, "trace_delivered_former_host");
+    drive_dream_function(&mut scheduler, &entry, "trace_delivered_former_host")
+}
+
+fn assert_dream_trace_delivered_badarg(function: &str) {
+    let (mut scheduler, owner) = configured_runtime_module();
+    let entry = spawn_fixture_entry(&mut scheduler, &owner, function);
+    assert_dream_entry_badarg(&mut scheduler, &entry, function);
+}
+
+fn assert_dream_entry_badarg(
+    scheduler: &mut Scheduler,
+    entry: &dreamvm_term::Pid,
+    description: &str,
+) {
+    for _ in 0..100_000 {
+        match scheduler.run_one() {
+            RunResult::Exception(
+                pid,
+                dreamvm_interp::InterpError::OwnedUncaughtException(error),
+            ) if &pid == entry => {
+                assert_eq!(
+                    error.reason().as_portable_atom().map(Atom::as_str),
+                    Some("badarg"),
+                    "{description} must raise badarg",
+                );
+                return;
+            }
+            RunResult::Exited(pid, reason, _) if &pid == entry => {
+                panic!("{description} exited instead of raising badarg: {reason:?}")
+            }
+            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                panic!("node terminated while driving {description}")
+            }
+            _ => {}
+        }
+    }
+    panic!("{description} did not raise badarg")
+}
+
+struct ForeignPidArgument {
+    owner: dreamvm_term::RegionSetOwner,
+    lease: dreamvm_term::SchedulerTermLease,
+    word: dreamvm_term::ExecutionWord,
+}
+
+impl TermScopeBackend for ForeignPidArgument {
+    fn argument_count(&self) -> usize {
+        1
+    }
+
+    fn with_argument(
+        &self,
+        index: usize,
+        visitor: &mut dyn RegionTermRefVisitor,
+    ) -> Result<(), BifArgAccessRejection> {
+        if index != 0 {
+            return Err(BifArgAccessRejection::OutOfRange { index, len: 1 });
+        }
+        self.owner
+            .with_term_ref(&self.lease, self.word, |value| visitor.visit(value))
+            .map_err(BifArgAccessRejection::Resident)
+    }
+
+    fn with_argument_pair(
+        &self,
+        left: usize,
+        right: usize,
+        visitor: &mut dyn RegionTermRefPairVisitor,
+    ) -> Result<(), BifArgAccessRejection> {
+        if left != 0 || right != 0 {
+            return Err(BifArgAccessRejection::OutOfRange {
+                index: left.max(right),
+                len: 1,
+            });
+        }
+        self.owner
+            .with_term_ref(&self.lease, self.word, |left| {
+                self.owner
+                    .with_term_ref(&self.lease, self.word, |right| visitor.visit(left, right))
+                    .expect("the same foreign-pid argument remains resident")
+            })
+            .map_err(BifArgAccessRejection::Resident)
+    }
+
+    fn argument_structural_len(&self, index: usize) -> Result<u32, BifArgAccessRejection> {
+        if index == 0 {
+            Ok(1)
+        } else {
+            Err(BifArgAccessRejection::OutOfRange { index, len: 1 })
+        }
+    }
+}
+
+fn foreign_pid_argument(
+    domain: dreamvm_term::VmIdentityDomain,
+    pid: dreamvm_term::Pid,
+) -> ForeignPidArgument {
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain);
+    let (_domain, lease) = runtime
+        .claim_term_domain_owner()
+        .expect("test owns one term domain");
+    let mut owner = dreamvm_term::RegionSetOwner::new_empty(&lease)
+        .expect("test owns one empty resident region");
+    let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+        assert!(roots.is_empty());
+        let value = builder.pid(pid.clone())?;
+        builder.select_result(value)
+    })
+    .expect("foreign-pid argument build plan")
+    .prepare_same_vm_process_term_build(
+        |atom| Ok::<_, Infallible>(dreamvm_term::atom_registry::intern_atom(&atom)),
+        dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+            .expect("empty root map"),
+    )
+    .expect("foreign-pid argument preparation");
+    let word = owner
+        .install_prepared_term_build(
+            &lease,
+            Box::new([]),
+            dreamvm_term::RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .expect("foreign-pid argument installation")
+        .exported_root;
+    ForeignPidArgument { owner, lease, word }
+}
+
+#[derive(Default)]
+struct TraceDeliveredRecordingCall {
+    return_builds: usize,
+    exception: Option<ExceptionSpec>,
+}
+
+impl NativeCallBackend for TraceDeliveredRecordingCall {
+    fn retain_pin(
+        &mut self,
+        _value: dreamvm_term::RegionSetPinnedTerm,
+    ) -> Result<usize, NativeCallBackendRejection> {
+        Err(NativeCallBackendRejection::Invariant)
+    }
+
+    fn install_return_argument(&mut self, _index: usize) -> bool {
+        false
+    }
+
+    fn install_return_term(&mut self, _value: dreamvm_term::RegionSetPinnedTerm) -> bool {
+        false
+    }
+
+    fn install_return_build(
+        &mut self,
+        _arguments: &[usize],
+        _pins: &[usize],
+        _plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), NativeCallBackendRejection> {
+        self.return_builds += 1;
+        Ok(())
+    }
+
+    fn install_exception(
+        &mut self,
+        exception: ExceptionSpec,
+        _value: Option<dreamvm_term::RegionSetPinnedTerm>,
+    ) -> bool {
+        self.exception = Some(exception);
+        true
+    }
+}
+
+fn assert_foreign_pid_is_rejected_before_reference_or_effect() {
+    let table = ProcessBifTable::new();
+    let index = table
+        .lookup("erlang", "trace_delivered", 1)
+        .and_then(|index| table.selected_index(index))
+        .expect("selected process table links erlang:trace_delivered/1");
+    let mut local = ProcessTable::new(Arc::new(AtomTable::default()));
+    let caller = local
+        .identity_domain()
+        .mint_pid(1, 0)
+        .expect("canonical local caller PID");
+    let foreign_domain = dreamvm_term::VmIdentityDomain::new();
+    let foreign_pid = foreign_domain
+        .mint_pid(1, 0)
+        .expect("canonical foreign PID");
+    let argument = foreign_pid_argument(foreign_domain, foreign_pid);
+    let brand = NativeCallBrand::new();
+    let args = BifArgs::from_scope(TermScope::from_backend(&brand, &argument));
+    let mut terminal = TraceDeliveredRecordingCall::default();
+    let before = dreamvm_term::next_ref_counter();
+    let (outcome, effect) = {
+        let mut ops = ResidentOps::bind(&mut local, None);
+        let mut process = ProcessBifContext::from_resident_ops(&mut ops);
+        let outcome = {
+            let mut call = NativeCall::from_backend(&brand, &mut terminal);
+            table
+                .dispatch_selected(index, &caller, &mut call, args, &mut process)
+                .expect("foreign PID reaches the selected trace_delivered body")
+        };
+        (outcome, process.take_effect())
+    };
+    let after = dreamvm_term::next_ref_counter();
+    assert!(matches!(
+        outcome,
+        dreamvm_bif_traits::NativeOutcome::Except(_)
+    ));
+    assert_eq!(terminal.exception, Some(ExceptionSpec::Badarg));
+    assert_eq!(terminal.return_builds, 0, "badarg precedes return building");
+    assert!(
+        effect.is_none(),
+        "badarg precedes effect and fan-out staging"
+    );
+    assert_eq!(
+        after,
+        before
+            .checked_add(1)
+            .expect("test reference counter advances"),
+        "the rejected foreign PID must not mint a trace-delivery reference",
+    );
+}
+
+#[cfg(feature = "test-observability")]
+fn configured_trace_delivered_topology(
+    function: &str,
+    total: usize,
+    online: usize,
+) -> (Vec<Scheduler>, dreamvm_term::Pid) {
+    let (mut primary, owner) = configured_runtime_module();
+    let entry = spawn_fixture_entry(&mut primary, &owner, function);
+    let schedulers = SchedulerSet::build_with_online(primary, total, online).into_schedulers();
+    (schedulers, entry)
+}
+
+#[cfg(feature = "test-observability")]
+fn drive_until<F>(scheduler: &mut Scheduler, mut reached: F)
+where
+    F: FnMut(&Scheduler) -> bool,
+{
+    for _ in 0..100_000 {
+        if reached(scheduler) {
+            return;
+        }
+        let _ = scheduler.run_one();
+    }
+    panic!("selected trace-delivered scheduler condition did not become true");
+}
+
+#[cfg(feature = "test-observability")]
+fn drive_entry_to_atom(scheduler: &mut Scheduler, entry: &dreamvm_term::Pid, expected: &str) {
+    for _ in 0..100_000 {
+        match scheduler.run_one() {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                assert_eq!(value.as_portable_atom().map(Atom::as_str), Some(expected),);
+                return;
+            }
+            RunResult::Exited(pid, reason, _) if &pid == entry => {
+                panic!("selected trace-delivered entry exited abnormally: {reason:?}")
+            }
+            RunResult::Exception(pid, error) if &pid == entry => {
+                panic!("selected trace-delivered entry raised: {error:?}")
+            }
+            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                panic!("node terminated while driving selected trace-delivered entry")
+            }
+            _ => {}
+        }
+    }
+    panic!("selected trace-delivered entry did not finish");
+}
+
+#[test]
+fn trace_delivered_orders_current_call_and_send_producers_before_marker() {
+    let dream = run_dream_trace_delivered_order();
+    assert_eq!(dream, "trace_delivered_orders_current_call_send");
+
+    let Some(otp) = run_pinned_otp("trace_delivered_order") else {
+        eprintln!("skipping OTP leg: pinned OTP 29.0.5 is unavailable");
+        return;
+    };
+    assert_eq!(otp.trim(), "trace_delivered_orders_current_call_send");
+    assert_eq!(dream, otp.trim());
+}
+
+#[test]
+fn trace_delivered_accepts_all_live_and_invalid_targets() {
+    for (function, expected) in [
+        ("trace_delivered_live", "live"),
+        ("trace_delivered_all", "all"),
+    ] {
+        assert_eq!(run_dream_function(function), expected, "{function}");
+    }
+    assert_dream_trace_delivered_badarg("trace_delivered_invalid_atom");
+    assert_dream_trace_delivered_badarg("trace_delivered_invalid_integer");
+    assert_foreign_pid_is_rejected_before_reference_or_effect();
+}
+
+#[test]
+#[cfg(feature = "test-observability")]
+fn trace_delivered_fans_out_to_total_schedulers_and_retries_without_reminting() {
+    let (mut schedulers, entry) = configured_trace_delivered_topology("trace_delivered_live", 3, 1);
+    schedulers[0].test_refuse_trace_delivered_allocation_once();
+    schedulers[2].test_delay_trace_delivered_participant_once();
+
+    drive_until(&mut schedulers[0], |scheduler| {
+        scheduler
+            .test_trace_delivered_observation()
+            .participants_admitted
+            == 3
+    });
+    drive_until(&mut schedulers[1], |scheduler| {
+        scheduler
+            .test_trace_delivered_observation()
+            .participants_acknowledged
+            == 1
+    });
+    let _ = schedulers[2].run_one();
+    assert_eq!(
+        schedulers[2]
+            .test_trace_delivered_observation()
+            .participants_acknowledged,
+        0,
+        "the delayed physical participant must retain its acknowledgement",
+    );
+    for _ in 0..16 {
+        let result = schedulers[0].run_one();
+        assert!(
+            !matches!(result, RunResult::Exited(ref pid, _, _) if pid == &entry),
+            "the marker cannot complete before the delayed physical worker acknowledges",
+        );
+    }
+    assert_eq!(
+        schedulers[0]
+            .test_trace_delivered_observation()
+            .markers_committed,
+        0,
+    );
+
+    drive_until(&mut schedulers[2], |scheduler| {
+        scheduler
+            .test_trace_delivered_observation()
+            .participants_acknowledged
+            == 1
+    });
+    drive_entry_to_atom(&mut schedulers[0], &entry, "live");
+
+    let origin = schedulers[0].test_trace_delivered_observation();
+    assert_eq!(origin.barriers_armed, 1);
+    assert_eq!(origin.participants_admitted, 3);
+    assert_eq!(origin.participants_acknowledged, 1);
+    assert_eq!(origin.allocation_retries, 1);
+    assert_eq!(origin.markers_committed, 1);
+    assert_eq!(
+        schedulers[1]
+            .test_trace_delivered_observation()
+            .participants_acknowledged,
+        1,
+    );
+    assert_eq!(
+        schedulers[2]
+            .test_trace_delivered_observation()
+            .participants_acknowledged,
+        1,
+    );
+}
+
+#[test]
+#[cfg(feature = "test-observability")]
+fn trace_delivered_single_scheduler_uses_the_same_physical_barrier() {
+    let (mut schedulers, entry) = configured_trace_delivered_topology("trace_delivered_live", 1, 1);
+    drive_entry_to_atom(&mut schedulers[0], &entry, "live");
+    let observation = schedulers[0].test_trace_delivered_observation();
+    assert_eq!(observation.barriers_armed, 1);
+    assert_eq!(observation.participants_admitted, 1);
+    assert_eq!(observation.participants_acknowledged, 1);
+    assert_eq!(observation.markers_committed, 1);
+}
+
+#[test]
+#[cfg(feature = "test-observability")]
+fn trace_delivered_concurrent_requests_preserve_target_reference_association() {
+    let (mut schedulers, entry) = configured_trace_delivered_topology("trace_delivered_pair", 1, 1);
+    drive_entry_to_atom(
+        &mut schedulers[0],
+        &entry,
+        "trace_delivered_pair_association",
+    );
+    let observation = schedulers[0].test_trace_delivered_observation();
+    assert_eq!(observation.barriers_armed, 2);
+    assert_eq!(observation.participants_admitted, 2);
+    assert_eq!(observation.participants_acknowledged, 2);
+    assert_eq!(observation.markers_committed, 2);
+
+    let Some(otp) = run_pinned_otp("trace_delivered_pair") else {
+        eprintln!("skipping OTP leg: pinned OTP 29.0.5 is unavailable");
+        return;
+    };
+    assert_eq!(otp.trim(), "trace_delivered_pair_association");
+}
+
+#[test]
+#[cfg(feature = "test-observability")]
+fn trace_delivered_retires_after_caller_exit() {
+    let (mut schedulers, entry) =
+        configured_trace_delivered_topology("trace_delivered_then_exit", 3, 1);
+    drive_entry_to_atom(&mut schedulers[0], &entry, "caller_exited");
+    drive_until(&mut schedulers[0], |scheduler| {
+        scheduler
+            .test_trace_delivered_observation()
+            .participants_admitted
+            == 3
+    });
+    for scheduler in &mut schedulers {
+        drive_until(scheduler, |scheduler| {
+            scheduler
+                .test_trace_delivered_observation()
+                .participants_acknowledged
+                == 1
+        });
+    }
+    drive_until(&mut schedulers[0], |scheduler| {
+        scheduler
+            .test_trace_delivered_observation()
+            .missing_caller_retirements
+            == 1
+    });
+    assert_eq!(
+        schedulers[0]
+            .test_trace_delivered_observation()
+            .markers_committed,
+        0,
+    );
+}
+
+#[test]
+#[cfg(feature = "test-observability")]
+fn trace_delivered_retires_when_a_physical_participant_is_lost() {
+    let (mut schedulers, entry) = configured_trace_delivered_topology("trace_delivered_live", 3, 1);
+    drive_until(&mut schedulers[0], |scheduler| {
+        scheduler
+            .test_trace_delivered_observation()
+            .participants_admitted
+            == 3
+    });
+    drive_until(&mut schedulers[0], |scheduler| {
+        scheduler
+            .test_trace_delivered_observation()
+            .participants_acknowledged
+            == 1
+    });
+    drive_until(&mut schedulers[1], |scheduler| {
+        scheduler
+            .test_trace_delivered_observation()
+            .participants_acknowledged
+            == 1
+    });
+    drop(schedulers.pop().expect("third physical scheduler"));
+    drive_until(&mut schedulers[0], |scheduler| {
+        scheduler
+            .test_trace_delivered_observation()
+            .failed_retirements
+            == 1
+    });
+    assert_eq!(
+        schedulers[0]
+            .test_trace_delivered_observation()
+            .markers_committed,
+        0,
+    );
+    assert!(
+        schedulers[0].test_contains_resident(&entry),
+        "a failed barrier retires without publishing a partial marker",
+    );
+}
+
+#[test]
+fn trace_delivered_accepts_a_former_local_target() {
+    assert_eq!(run_dream_trace_delivered_former(), "former");
+
+    let Some(otp) = run_pinned_otp("trace_delivered_semantics") else {
+        eprintln!("skipping OTP leg: pinned OTP 29.0.5 is unavailable");
+        return;
+    };
+    assert_eq!(otp.trim(), "trace_delivered_target_semantics");
 }
 
 #[test]
 fn owner_local_self_send_round_trips_without_installing_ingress() {
-    let (mut scheduler, entry) = configured_runtime_dream("owner_local_self");
+    let (mut scheduler, owner) = configured_runtime_module();
+    let entry = spawn_fixture_entry(&mut scheduler, &owner, "owner_local_self");
     assert!(
         !scheduler
             .test_with_resident(&entry, dreamvm_process::Process::has_staged_arrival)

@@ -6,7 +6,10 @@
 -module(selected_call_trace).
 -export([
     run/0,
+    run_with/2,
+    run_host/0,
     worker/1,
+    worker_start/0,
     local_call_target/1,
     local_tail_entry/1,
     local_tail_target/1,
@@ -15,9 +18,172 @@
     apply_entry/2,
     apply_target/1,
     tracer/1,
+    tracer_start/0,
+    barrier_mailbox/0,
+    barrier_exit/0,
+    barrier_worker/1,
+    barrier_worker_start/0,
+    barrier_target/1,
+    trace_delivered_order/0,
+    trace_delivered_order/2,
+    trace_delivered_order_host/0,
+    trace_delivered_semantics/0,
+    trace_delivered_live/0,
+    trace_delivered_all/0,
+    trace_delivered_former/1,
+    trace_delivered_former_host/0,
+    trace_delivered_pair/0,
+    trace_delivered_then_exit/0,
+    trace_delivered_invalid/0,
+    trace_delivered_invalid_atom/0,
+    trace_delivered_invalid_integer/0,
     install_one/0,
     owner_local_self/0
 ]).
+
+barrier_mailbox() ->
+    receive stop -> ok end.
+
+barrier_exit() ->
+    ok.
+
+barrier_target(Tracer) ->
+    Tracer ! barrier_body,
+    ok.
+
+barrier_worker(Tracer) ->
+    receive
+        go ->
+            barrier_worker_go(
+                erlang:whereis(selected_trace_delivered_parent),
+                Tracer
+            ),
+            barrier_worker(Tracer);
+        {go, Parent} ->
+            barrier_worker_go(Parent, Tracer),
+            barrier_worker(Tracer);
+        stop ->
+            ok
+    end.
+
+barrier_worker_go(Parent, Tracer) ->
+    barrier_target(Tracer),
+    Parent ! barrier_ready.
+
+barrier_worker_start() ->
+    barrier_worker(erlang:whereis(selected_trace_delivered_mailbox)).
+
+trace_delivered_order() ->
+    Tracer = spawn(?MODULE, barrier_mailbox, []),
+    Worker = spawn(?MODULE, barrier_worker, [Tracer]),
+    trace_delivered_order(Worker, Tracer).
+
+trace_delivered_order(Worker, Tracer) ->
+    Parent = self(),
+    trace_delivered_order(Worker, Tracer, {go, Parent}).
+
+trace_delivered_order(Worker, Tracer, Go) ->
+    Parent = self(),
+    1 = erlang:trace_pattern(
+        {?MODULE, barrier_target, 1},
+        [{'_', [], []}],
+        [local]
+    ),
+    1 = erlang:trace(Worker, true, [call, arity, send, {tracer, Tracer}]),
+    Worker ! Go,
+    receive barrier_ready -> ok end,
+    Ref = erlang:trace_delivered(Worker),
+    true = erts_internal:garbage_collect(major),
+    receive {trace_delivered, Worker, Ref} -> ok end,
+    {messages, Messages} = erlang:process_info(Tracer, messages),
+    classify_barrier(Messages, Worker, Parent, Tracer).
+
+trace_delivered_order_host() ->
+    trace_delivered_order(
+        erlang:whereis(selected_trace_delivered_worker),
+        erlang:whereis(selected_trace_delivered_mailbox),
+        go
+    ).
+
+classify_barrier([
+    {trace, Worker, call, {?MODULE, barrier_target, 1}},
+    {trace, Worker, send, barrier_body, Tracer},
+    barrier_body,
+    {trace, Worker, send, barrier_ready, Parent}
+], Worker, Parent, Tracer) ->
+    trace_delivered_orders_current_call_send;
+classify_barrier(_, _, _, _) ->
+    wrong_trace_delivered_order.
+
+trace_delivered_semantics() ->
+    live = trace_delivered_live(),
+    all = trace_delivered_all(),
+    Former = spawn(?MODULE, barrier_exit, []),
+    Monitor = erlang:monitor(process, Former),
+    receive {'DOWN', Monitor, process, Former, _} -> ok end,
+    former = trace_delivered_former(Former),
+    invalid = trace_delivered_invalid(),
+    trace_delivered_target_semantics.
+
+trace_delivered_live() ->
+    LiveRef = erlang:trace_delivered(self()),
+    receive {trace_delivered, Self, LiveRef} when Self =:= self() -> ok end,
+    live.
+
+trace_delivered_all() ->
+    AllRef = erlang:trace_delivered(all),
+    receive {trace_delivered, all, AllRef} -> ok end,
+    all.
+
+trace_delivered_former(Former) ->
+    FormerRef = erlang:trace_delivered(Former),
+    receive {trace_delivered, Former, FormerRef} -> ok end,
+    former.
+
+trace_delivered_former_host() ->
+    Former = erlang:whereis(selected_trace_delivered_former),
+    Former ! stop,
+    erlang:yield(),
+    trace_delivered_former(Former).
+
+trace_delivered_pair() ->
+    Self = self(),
+    First = erlang:trace_delivered(all),
+    Second = erlang:trace_delivered(Self),
+    receive
+        {trace_delivered, ObservedTarget1, ObservedRef1} ->
+            receive
+                {trace_delivered, ObservedTarget2, ObservedRef2} ->
+                    case {
+                        ObservedTarget1,
+                        ObservedRef1,
+                        ObservedTarget2,
+                        ObservedRef2
+                    } of
+                        {all, First, Self, Second} -> trace_delivered_pair_association;
+                        {Self, Second, all, First} -> trace_delivered_pair_association;
+                        _ -> wrong_trace_delivered_pair_association
+                    end
+            end
+    end.
+
+trace_delivered_then_exit() ->
+    erlang:trace_delivered(all),
+    caller_exited.
+
+trace_delivered_invalid() ->
+    ok = trace_delivered_badarg(catch erlang:trace_delivered(not_all)),
+    ok = trace_delivered_badarg(catch erlang:trace_delivered(42)),
+    invalid.
+
+trace_delivered_invalid_atom() ->
+    erlang:trace_delivered(not_all).
+
+trace_delivered_invalid_integer() ->
+    erlang:trace_delivered(42).
+
+trace_delivered_badarg({'EXIT', {badarg, _}}) -> ok;
+trace_delivered_badarg({'EXIT', badarg}) -> ok.
 
 local_call_target(Tracer) ->
     Tracer ! {body, local_call},
@@ -48,31 +214,45 @@ apply_target(Tracer) ->
 worker(Tracer) ->
     receive
         go ->
-            local_call_target(Tracer),
-            local_tail_entry(Tracer),
-            LocalFun = fun fun_target/1,
-            LocalFun(Tracer),
-            lists:foreach(fun higher_order_target/1, [Tracer]),
-            apply_entry(?MODULE, Tracer),
-            selected_call_trace_peer:external_target(Tracer),
-            lists:reverse([b, a]),
-            Tracer ! {body, lists_reverse},
-            erlang:put(selected_call_trace_key, selected_call_trace_value),
-            Tracer ! {body, erlang_put},
-            erlang:process_info(self()),
-            Tracer ! {body, process_info},
-            ExternalFun = fun lists:reverse/1,
-            lists:foreach(ExternalFun, [[b, a]]),
-            Tracer ! {body, higher_order_external}
+            worker_go(erlang:whereis(selected_call_trace_parent), Tracer);
+        {go, Parent} ->
+            worker_go(Parent, Tracer)
     end.
+
+worker_go(Parent, Tracer) ->
+    local_call_target(Tracer),
+    local_tail_entry(Tracer),
+    LocalFun = fun fun_target/1,
+    LocalFun(Tracer),
+    lists:foreach(fun higher_order_target/1, [Tracer]),
+    apply_entry(?MODULE, Tracer),
+    selected_call_trace_peer:external_target(Tracer),
+    lists:reverse([b, a]),
+    Tracer ! {body, lists_reverse},
+    erlang:put(selected_call_trace_key, selected_call_trace_value),
+    Tracer ! {body, erlang_put},
+    erlang:process_info(self()),
+    Tracer ! {body, process_info},
+    ExternalFun = fun lists:reverse/1,
+    lists:foreach(ExternalFun, [[b, a]]),
+    Tracer ! {body, higher_order_external},
+    Parent ! {worker_done, self()}.
+
+worker_start() ->
+    worker(erlang:whereis(selected_call_trace_tracer)).
 
 tracer(Messages) ->
     receive
         {result, From, Worker} ->
             From ! classify(lists:reverse(Messages), Worker);
+        stop ->
+            ok;
         Message ->
             tracer([Message | Messages])
     end.
+
+tracer_start() ->
+    tracer([]).
 
 classify([
     {trace, Worker, call, {?MODULE, local_call_target, 1}},
@@ -129,17 +309,32 @@ owner_local_self() ->
     owner_local_self_round_trip.
 
 run() ->
-    Parent = self(),
     Tracer = spawn(?MODULE, tracer, [[]]),
-    install_patterns(),
     Worker = spawn(?MODULE, worker, [Tracer]),
+    run_with(Tracer, Worker).
+
+run_with(Tracer, Worker) ->
+    Parent = self(),
+    run_with(Tracer, Worker, {go, Parent}).
+
+run_with(Tracer, Worker, Go) ->
+    Parent = self(),
+    install_patterns(),
     erlang:trace(Worker, true, [call, arity, {tracer, Tracer}]),
-    Monitor = erlang:monitor(process, Worker),
-    Worker ! go,
+    Worker ! Go,
     receive
-        {'DOWN', Monitor, process, Worker, _} -> ok
+        {worker_done, Worker} -> ok
     end,
     Tracer ! {result, Parent, Worker},
     receive
-        Result -> Result
+        Result ->
+            Tracer ! stop,
+            Result
     end.
+
+run_host() ->
+    run_with(
+        erlang:whereis(selected_call_trace_tracer),
+        erlang:whereis(selected_call_trace_worker),
+        go
+    ).

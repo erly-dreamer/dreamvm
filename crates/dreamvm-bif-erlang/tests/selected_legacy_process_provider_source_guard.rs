@@ -250,6 +250,7 @@ fn selected_lexical_replacement_manifest_is_exact() {
         "erlang:process_info/1".to_owned(),
         "erlang:process_info/2".to_owned(),
         "erlang:self/0".to_owned(),
+        "erlang:trace_delivered/1".to_owned(),
         "erlang:whereis/1".to_owned(),
         "erlang:yield/0".to_owned(),
         "erts_internal:dist_spawn_request/4".to_owned(),

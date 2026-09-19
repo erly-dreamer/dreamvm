@@ -363,6 +363,54 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration \
     --test selected_call_trace_oracle
 require_and_run_exact_test \
+    selected_trace_delivered_order \
+    trace_delivered_orders_current_call_and_send_producers_before_marker \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_call_trace_oracle
+require_and_run_exact_test \
+    selected_trace_delivered_targets \
+    trace_delivered_accepts_all_live_and_invalid_targets \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_call_trace_oracle
+require_and_run_exact_test \
+    selected_trace_delivered_former_pid \
+    trace_delivered_accepts_a_former_local_target \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_call_trace_oracle
+require_and_run_exact_test \
+    selected_trace_delivered_total_fanout \
+    trace_delivered_fans_out_to_total_schedulers_and_retries_without_reminting \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_call_trace_oracle
+require_and_run_exact_test \
+    selected_trace_delivered_single_scheduler \
+    trace_delivered_single_scheduler_uses_the_same_physical_barrier \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_call_trace_oracle
+require_and_run_exact_test \
+    selected_trace_delivered_association \
+    trace_delivered_concurrent_requests_preserve_target_reference_association \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_call_trace_oracle
+require_and_run_exact_test \
+    selected_trace_delivered_caller_retirement \
+    trace_delivered_retires_after_caller_exit \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_call_trace_oracle
+require_and_run_exact_test \
+    selected_trace_delivered_participant_retirement \
+    trace_delivered_retires_when_a_physical_participant_is_lost \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_call_trace_oracle
+require_and_run_exact_test \
     selected_stock_error_handler_retry \
     stock_error_handler_retry_applies_the_newly_current_target \
     cargo test -p dreamvm-sched --no-default-features \

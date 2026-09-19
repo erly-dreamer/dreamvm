@@ -5130,6 +5130,44 @@ impl Scheduler {
         self.io.sched_inbox_tx.clone()
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn trace_delivered_participant_sender(
+        &self,
+    ) -> dreamvm_resources::cross_sched::Sender<crate::io::SelectedTraceDeliveredParticipant> {
+        self.io.trace_delivered_participant_sender()
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn install_trace_delivered_routes(
+        &mut self,
+        routes: Arc<[crate::io::SelectedTraceDeliveredRoute]>,
+    ) {
+        self.io.install_trace_delivered_routes(routes);
+    }
+
+    /// Delay this scheduler's next selected trace-barrier acknowledgement.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_delay_trace_delivered_participant_once(&mut self) {
+        self.io.delay_trace_delivered_participant_once = true;
+    }
+
+    /// Refuse the next selected trace-barrier allocation on this scheduler.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_refuse_trace_delivered_allocation_once(&mut self) {
+        self.io.refuse_trace_delivered_allocation_once = true;
+    }
+
+    /// Snapshot this scheduler's selected trace-barrier causal counts.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_trace_delivered_observation(
+        &self,
+    ) -> crate::io::SelectedTraceDeliveredObservation {
+        self.io.trace_delivered_observation
+    }
+
     /// Clone this scheduler's exact-route PID-control sender.
     #[doc(hidden)]
     pub fn routed_pid_inbox_sender(

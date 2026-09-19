@@ -19,6 +19,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
 use dreamvm_bif_traits::{
     TraceMatchSpecTarget, TraceMatchSpecValidationError, TraceMatchSpecValidator,
 };
@@ -29,7 +31,7 @@ use dreamvm_process::PreparedNifSend;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::{
     ResidentExceptionFromTraceRecipe, ResidentSendTraceOperation, ResidentSendTraceRecipe,
-    ResidentSendTraceTarget,
+    ResidentSendTraceTarget, SelectedTraceDeliveredTarget,
 };
 use dreamvm_term::{ErasedResource, OffHeapTerm, Pid as DreamPid, ReprView, ResourceRef, Term};
 use dreamvm_trace::flags::{self as trace_flags, TRACE_CALLS, TRACE_SEND};
@@ -4202,12 +4204,14 @@ pub fn bif_erlang_trace_info(
 
 /// `erlang:trace_delivered(Tracee) -> Ref`.
 ///
-/// DREAM currently mints a Ref and immediately enqueues
+/// The legacy heap profile mints a Ref and immediately enqueues
 /// `{trace_delivered, Tracee, Ref}` to the caller. This does not wait for trace
 /// events routed to a sibling tracer or deferred to the module-tracer or
 /// IP-tracer post-slot drains, so the marker can overtake earlier trace work.
-/// Pinned OTP sends the marker only after its scheduler delivery barrier has
-/// completed.
+/// It remains the residual implementation for legacy module/IP tracing. The
+/// selected profile uses the scheduler barrier below for its current call/send
+/// producers. Pinned OTP sends the marker only after its scheduler delivery
+/// barrier has completed.
 ///
 /// OTP source: `erlang.erl::trace_delivered/1` (NIF in OTP 27+).
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -4242,6 +4246,91 @@ pub fn bif_trace_delivered(
     table.send(caller, msg);
 
     Ok(ref_term)
+}
+
+/// Selected `erlang:trace_delivered(Tracee) -> Ref`.
+///
+/// `Tracee` is exactly `all` or a current or former PID from this VM. The body
+/// returns one fresh canonical reference and stages a rootless post-call
+/// effect. Only after that return commits does the scheduler fan a barrier
+/// token to every physical scheduler. The eventual SYSTEM marker preserves the
+/// caller's sequential-trace token and uses the same reference returned here.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "trace_delivered",
+    arity = 1,
+    cost = 2,
+    wants_process = true
+)]
+pub fn bif_trace_delivered_selected<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let target = match args.with_term_ref(0, |value| {
+        if let Some(atom) = value.as_atom()? {
+            return Ok((atom.as_str() == "all").then_some(SelectedTraceDeliveredTarget::All));
+        }
+        Ok(value
+            .with_pid(Clone::clone)?
+            .map(SelectedTraceDeliveredTarget::Process))
+    }) {
+        Ok(Ok(Some(target))) => target,
+        Ok(Ok(None)) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("an invalid trace target leaves the exception terminal available");
+        }
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
+        | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        )) => {
+            return call
+                .raise(ExceptionSpec::SystemLimit)
+                .expect("a rejected trace target leaves the exception terminal available");
+        }
+        Ok(Err(_)) | Err(_) => {
+            return call.raise(ExceptionSpec::RustPanic).expect(
+                "an invalid trace target projection leaves the exception terminal available",
+            );
+        }
+    };
+    if let SelectedTraceDeliveredTarget::Process(pid) = &target
+        && !process.is_local_pid(pid)
+    {
+        return call
+            .raise(ExceptionSpec::Badarg)
+            .expect("a foreign trace target leaves the exception terminal available");
+    }
+    let reference = process.mint_trace_delivered_reference();
+    let effect_reference = reference.clone();
+    let outcome = match call.return_built(args, &[], move |builder| {
+        let reference = builder.reference(reference)?;
+        builder.select(reference)
+    }) {
+        Ok(outcome) => outcome,
+        Err(
+            dreamvm_bif_traits::NativeCallInstallRejection::Allocation
+            | dreamvm_bif_traits::NativeCallInstallRejection::Build(
+                dreamvm_term::RegionSetTermBuildRejection::Allocation,
+            ),
+        ) => {
+            return call
+                .raise(ExceptionSpec::SystemLimit)
+                .expect("a rejected trace reference leaves the exception terminal available");
+        }
+        Err(_) => {
+            return call.raise(ExceptionSpec::RustPanic).expect(
+                "an invalid trace reference terminal leaves the exception terminal available",
+            );
+        }
+    };
+    process
+        .select_trace_delivered(target, effect_reference)
+        .expect("one selected process BIF installs at most one effect");
+    outcome
 }
 
 // ---------------------------------------------------------------------------

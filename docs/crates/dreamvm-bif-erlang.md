@@ -403,6 +403,11 @@ OTP's file layout exactly:
   ordering: an intercepted MFA whose `call` event is still owed must not have
   anything else reach a tracer first, because OTP's export-entry breakpoint
   fires before the body.
+  Under the selected feature, `trace_delivered/1` is a process-aware BIF. It
+  validates `all` or an exact current or former VM-local pid, mints the returned
+  reference through the caller's process services, and stages a rootless
+  scheduler effect only after the return term is complete. The inverse feature
+  configuration retains the legacy immediate body as a residual authority.
   `erlang:system_monitor/1,2` and `erts_internal:system_monitor/3` share one
   body, because in OTP the first two funnel through the third. Its two clearing
   paths are easy to miss: `undefined` is a legal *receiver*, and so is an empty

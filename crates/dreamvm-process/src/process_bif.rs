@@ -351,6 +351,9 @@ pub enum SelectedProcessBifEffect {
         /// Requested generational mode. A major request forces a full sweep.
         mode: crate::GcRequest,
     },
+    /// Start one VM-wide selected call/send trace delivery barrier after the
+    /// fresh reference has become visible to the caller.
+    TraceDelivered(SelectedTraceDeliveredRequest),
     /// Detach one arbitrary `pg` group argument and admit the host request only
     /// after the caller's trap is durably installed.
     PgHost {
@@ -399,6 +402,40 @@ pub enum SelectedProcessBifEffect {
     DistSpawnRequest(SelectedDistSpawnTicket),
 }
 
+/// Validated target retained by one selected `trace_delivered/1` request.
+///
+/// A local PID remains valid after exit. The barrier therefore retains the
+/// canonical identity without a liveness claim and never resolves it again.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum SelectedTraceDeliveredTarget {
+    /// Cover selected trace traffic from every current selected tracee.
+    All,
+    /// Cover one current or former process from this VM identity domain.
+    Process(Pid),
+}
+
+/// Rootless semantic authority for one selected trace-delivery barrier.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct SelectedTraceDeliveredRequest {
+    caller: Pid,
+    target: SelectedTraceDeliveredTarget,
+    reference: dreamvm_term::Ref,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedTraceDeliveredRequest {
+    /// Consume the request into the stable caller, semantic target, and exact
+    /// reference returned by the BIF.
+    #[doc(hidden)]
+    pub fn into_parts(self) -> (Pid, SelectedTraceDeliveredTarget, dreamvm_term::Ref) {
+        (self.caller, self.target, self.reference)
+    }
+}
+
 /// Stable dense index of one process-aware BIF registration.
 ///
 /// The raw slot is private to the process dispatch table. Interpreter and
@@ -430,6 +467,7 @@ trait SelectedProcessBifResidents {
     fn local_node(&self) -> erly_symbols::Atom;
     fn current_pid(&self) -> Option<&Pid>;
     fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain;
+    fn mint_ref(&self) -> dreamvm_term::Ref;
     fn is_local_node(&self, node: &erly_symbols::Atom) -> bool;
     fn group_leader(&self, pid: &Pid) -> Option<Pid>;
     fn whereis_name(&self, name: &erly_symbols::Atom) -> Option<crate::RegName>;
@@ -453,6 +491,10 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
 
     fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
         ResidentOps::identity_domain(self)
+    }
+
+    fn mint_ref(&self) -> dreamvm_term::Ref {
+        crate::process_services::mint_ref(ResidentOps::identity_domain(self))
     }
 
     fn is_local_node(&self, node: &erly_symbols::Atom) -> bool {
@@ -675,6 +717,43 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(())
     }
 
+    /// Mint one selected trace-delivery reference in this VM identity domain.
+    #[doc(hidden)]
+    pub fn mint_trace_delivered_reference(&self) -> dreamvm_term::Ref {
+        self.residents.mint_ref()
+    }
+
+    /// Stage one selected trace-delivery barrier.
+    ///
+    /// The target has already passed lexical shape validation. A PID is
+    /// accepted only when it belongs to this VM identity domain, regardless of
+    /// whether its resident is still live. `reference` is the exact canonical
+    /// identity already installed as the lexical return and is never reminted.
+    #[doc(hidden)]
+    pub fn select_trace_delivered(
+        &mut self,
+        target: SelectedTraceDeliveredTarget,
+        reference: dreamvm_term::Ref,
+    ) -> Result<(), ()> {
+        if self.effect.is_some() {
+            return Err(());
+        }
+        if let SelectedTraceDeliveredTarget::Process(pid) = &target
+            && pid.local_parts(self.residents.identity_domain()).is_none()
+        {
+            return Err(());
+        }
+        let caller = self.residents.current_pid().cloned().ok_or(())?;
+        self.effect = Some(SelectedProcessBifEffect::TraceDelivered(
+            SelectedTraceDeliveredRequest {
+                caller,
+                target,
+                reference,
+            },
+        ));
+        Ok(())
+    }
+
     /// End this caller's slot after its synchronous return terminal commits.
     ///
     /// The effect is rootless. The scheduler consumes it only after it advances
@@ -755,6 +834,7 @@ impl<'resident> ProcessBifContext<'resident> {
                 Some(
                     SelectedProcessBifEffect::Yield
                     | SelectedProcessBifEffect::SelfGc { .. }
+                    | SelectedProcessBifEffect::TraceDelivered(_)
                     | SelectedProcessBifEffect::SystemTask { .. },
                 ),
                 SelectedNativeOutcome::Return(_),

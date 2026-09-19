@@ -516,6 +516,16 @@ rootless trace-pending entry coordinate; their arguments and captures remain in
 the task's ordinary X-register inventory. Native higher-order callbacks install
 their sentinel and in-flight one-shot only after the shared preflight succeeds.
 
+Selected `trace_delivered/1` uses a separate purpose-specific barrier rather
+than the trace-pattern code epoch. The origin admits one move-only token to
+every physical normal scheduler, including itself and workers above the online
+count. Each worker claims tokens before ingress and acknowledges them after the
+complete pass. The last acknowledgement returns one retryable completion to
+the origin, which resolves the caller and publishes the SYSTEM marker through
+its stable arrival ingress. Caller exit or a lost participant retires the
+completion; target exit after validation does not. This boundary covers the
+current selected process-tracer call and send producers only.
+
 `dreamvm-process` retains concrete `ResidentOps<'scope>` and
 its private operation table. This crate calls its safe, doc-hidden
 higher-ranked callback constructor with stack-borrowed semantic callbacks

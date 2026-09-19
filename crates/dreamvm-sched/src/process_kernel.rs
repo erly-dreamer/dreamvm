@@ -1725,6 +1725,7 @@ pub(crate) struct PreparedSelectedProcessBifEffect {
         dreamvm_resources::pg_service::SelectedPgRequestProducer,
         Option<dreamvm_term::OwnedTerm>,
     )>,
+    trace_delivered: Option<crate::io::SelectedTraceDeliveredStartBatch>,
 }
 
 /// Prevalidated owner-exit authority held across one visible direct-BIF effect.
@@ -1747,12 +1748,14 @@ pub(crate) struct PreparedSelectedProcessBifPublication {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum RunningSelectedProcessBifEffectCommit {
     Committed,
+    TraceDelivered(crate::io::SelectedTraceDeliveredStartBatch),
     PostpublicationIncident(PreparedRunningProcessBifContainment),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum RunningSelectedProcessBifSettlement {
     Continue,
+    TraceDelivered(crate::io::SelectedTraceDeliveredStartBatch),
     PostpublicationIncident(PreparedRunningProcessBifContainment),
     Trap {
         call: dreamvm_interp::ResidentProcessBifCall,
@@ -23570,6 +23573,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         RunningSelectedProcessBifEffectCommit::Committed => {
                             Ok(RunningSelectedProcessBifSettlement::Continue)
                         }
+                        RunningSelectedProcessBifEffectCommit::TraceDelivered(start) => {
+                            Ok(RunningSelectedProcessBifSettlement::TraceDelivered(start))
+                        }
                         RunningSelectedProcessBifEffectCommit::PostpublicationIncident(
                             containment,
                         ) => Ok(
@@ -25831,6 +25837,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     request: None,
                     failure_reply: None,
                     pg_request: Some((producer, group)),
+                    trace_delivered: None,
+                })
+            }
+            dreamvm_process::SelectedProcessBifEffect::TraceDelivered(request) => {
+                let mut start =
+                    dreamvm_resources::cross_sched::PreparedOwnedBatch::try_with_capacity(1)
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                start.push_prepared(crate::io::SelectedTraceDeliveredStart::new(request));
+                Ok(PreparedSelectedProcessBifEffect {
+                    request: None,
+                    failure_reply: None,
+                    pg_request: None,
+                    trace_delivered: Some(start),
                 })
             }
             dreamvm_process::SelectedProcessBifEffect::SystemTask {
@@ -25905,6 +25924,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     request,
                     failure_reply,
                     pg_request: None,
+                    trace_delivered: None,
                 })
             }
             dreamvm_process::SelectedProcessBifEffect::ProcessLiveness {
@@ -25940,11 +25960,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         ),
                         failure_reply: None,
                         pg_request: None,
+                        trace_delivered: None,
                     }),
                     None => Ok(PreparedSelectedProcessBifEffect {
                         request: None,
                         failure_reply: Some(reply),
                         pg_request: None,
+                        trace_delivered: None,
                     }),
                 }
             }
@@ -26099,11 +26121,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         ),
                         failure_reply: None,
                         pg_request: None,
+                        trace_delivered: None,
                     }),
                     None => Ok(PreparedSelectedProcessBifEffect {
                         request: None,
                         failure_reply: Some(reply),
                         pg_request: None,
+                        trace_delivered: None,
                     }),
                 }
             }
@@ -26121,11 +26145,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     fn commit_prepared_selected_process_bif_effect(
         &mut self,
         effect: PreparedSelectedProcessBifEffect,
-    ) -> Result<(), ()> {
+    ) -> Result<Option<crate::io::SelectedTraceDeliveredStartBatch>, ()> {
         let PreparedSelectedProcessBifEffect {
             request,
             failure_reply,
             pg_request,
+            trace_delivered,
         } = effect;
         if let Some((producer, group)) = pg_request {
             producer.publish(group)?;
@@ -26135,7 +26160,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &mut self.context,
                 request,
             ) {
-                Ok(true) => return Ok(()),
+                Ok(true) => return Ok(trace_delivered),
                 Ok(false) => {}
                 Err(_) => return Err(()),
             }
@@ -26149,7 +26174,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Err(_) => return Err(()),
             }
         }
-        Ok(())
+        Ok(trace_delivered)
     }
 
     /// Publish a prepared direct process-BIF effect after its trap authority is
@@ -26165,7 +26190,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 effect,
                 containment,
             }) => match self.commit_prepared_selected_process_bif_effect(effect) {
-                Ok(()) => RunningSelectedProcessBifEffectCommit::Committed,
+                Ok(Some(start)) => RunningSelectedProcessBifEffectCommit::TraceDelivered(start),
+                Ok(None) => RunningSelectedProcessBifEffectCommit::Committed,
                 Err(()) => {
                     RunningSelectedProcessBifEffectCommit::PostpublicationIncident(containment)
                 }
