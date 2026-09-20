@@ -285,8 +285,31 @@ The selected migration feature instead places the real `RegionSetOwner` in
 `ProcessHeap`, and its `Rootset` receives the scheduler's `ExecutionWord`
 inventory as described above. Earlier conditional algorithm packets do not
 define the current heap, holder, or collection authority. The default snapshot
-and arena collector descriptions in this section remain legacy behavior until
-the full selected holder graph and final collection switch land.
+and arena collector descriptions in this section remain the separate legacy
+composition; they do not describe collection under the selected feature.
+
+The selected RegionSet has distinct physical and BEAM-semantic sizing views.
+Its physical young and old capacities retain the uniform representation of
+every process-owned graph, including an off-heap mailbox. Its parallel
+max-heap limits instead advance after every selected collection from occupancy
+with only the mailbox-exclusive direct graph removed. The same collection
+report separates mailbox-exclusive refcounted-binary payload so the scheduler
+can remove it from the optional `include_shared_binaries` charge. The scheduler
+supplies the collector's verified contiguous message and live
+sequence-trace-label root range for running and taskless or parked minor and
+full collections. A graph also reached by an ordinary root remains charged.
+Hibernate collection starts only after the scheduler proves the mailbox and
+pending signal set empty, so its physical and semantic occupancy coincide
+while the hibernate rule may still compact below `min_heap_size`.
+
+Computing that exclusion is a staged reachability scan, not a detached mailbox
+layout or a per-entry accounting sidecar. The collector first marks ordinary
+roots, snapshots their direct and binary totals, extends the same mark state
+through the mailbox range, and reports the cumulative delta. A minor
+collection adds implicit old-generation roots only after attribution. The
+extra staging is a correctness cost inside the existing complete traversal;
+relocation and candidate validation still use the resulting unified mark
+state.
 
 The slice-taking `gc_minor`, `gc_major`, and `hibernate` methods operate on the
 snapshot model. Runtime code uses the corresponding `*_roots` methods.

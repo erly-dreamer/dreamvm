@@ -604,15 +604,29 @@ root, and service stages, and the initial trace-pattern source request still
 retain expanded target registers as their only source until the scheduler
 transfers them, so dynamic apply does not restore over those requests yet.
 
-The default composition can configure the process handler through
-`process_flag(error_handler, Module)`. The selected reroute is implemented
-once that field is set, but its lexical `process_flag/2` body and fixed-arity
-dispatch are still deferred. Selected integration evidence uses the
-pre-existing membership-preserving `ProcessFlags` test projection to set
-`error_handler`; it does not claim that `process_flag/2` executed. These rules
-follow OTP's external export stub and `call_error_handler` paths in
-`erts/emulator/beam/emu/beam_emu.c` and `beam_common.c`, and the stock handler
-policy in `lib/kernel/src/error_handler.erl`.
+Both compositions configure the process handler through the caller's real
+`process_flag(error_handler, Module)` call. In the selected composition that
+MFA resolves to the lexical process table, settles its exact prior atom, and
+commits the new handler before the next external-fun miss is classified.
+Integration fixtures make that call in the same BEAM caller that later tests
+custom-handler precedence, terminal missing callbacks, autoload suppression,
+and tail-frame omission. No scheduler test projection supplies the selected
+handler state. These rules follow OTP's external export stub and
+`call_error_handler` paths in `erts/emulator/beam/emu/beam_emu.c` and
+`beam_common.c`, and the stock handler policy in
+`lib/kernel/src/error_handler.erl`.
+
+Selected fixed `Bif2` instructions carrying the canonical
+`erlang:process_flag/2` resolver sentinel do not enter the stateless table.
+The interpreter captures their arbitrary X, Y, or literal operands, destination,
+failure label, instruction position, and exact activated owner in the generic
+resident holder. After literal materialization, the same instruction replays
+into the direct process-BIF settlement path. A guard failure branches only when
+the instruction has a real failure label; `NO_FAIL` raises the process-BIF
+exception with its exact MFA frame. The holder remains in the complete running
+root inventory until one return, branch, or exception consumes it. The
+physical `scheduler` process flag is deliberately absent because binding a
+process to a run queue is scheduler authority, not interpreter dispatch.
 
 The same disposition governs external-fun callbacks entered by default native
 higher-order BIFs. The native body first yields a rooted, unentered callback;

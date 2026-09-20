@@ -31,7 +31,7 @@
 %% `erl_message.c:667-686` (off-heap not folded), gc_SUITE.erl:230
 %% (`{'DOWN', _, process, _, killed}`).
 -module(max_heap_size_mailbox_flood).
--export([run/0, victim/1]).
+-export([run/0, selected_victim/0, victim/1]).
 
 run() ->
     Self = self(),
@@ -42,6 +42,7 @@ run() ->
     Big = lists:seq(1, 300),
     Victim = spawn(fun() -> victim(Self) end),
     Ref = erlang:monitor(process, Victim),
+    receive {ready, Victim} -> ok end,
     [Victim ! {m, Big} || _ <- lists:seq(1, 60)],
     Victim ! go,
     receive
@@ -60,6 +61,7 @@ run() ->
 victim(Parent) ->
     process_flag(message_queue_data, on_heap),
     process_flag(max_heap_size, #{size => 4000, kill => true, error_logger => false}),
+    Parent ! {ready, self()},
     receive
         go -> ok
     end,
@@ -68,3 +70,15 @@ victim(Parent) ->
     %% If we are still alive, the fold did not fire -- report survival so the
     %% parent's assertion fails loudly instead of timing out.
     Parent ! {ack, self()}.
+
+%% Harness-spawned selected-runtime twin. The Rust oracle supplies the same
+%% flood through the production stable-ingress route, so this entry needs no
+%% in-VM spawn/1 precursor.
+selected_victim() ->
+    process_flag(message_queue_data, on_heap),
+    process_flag(max_heap_size, #{size => 4000, kill => true, error_logger => false}),
+    receive
+        go -> ok
+    end,
+    true = erts_internal:garbage_collect(major),
+    survived.

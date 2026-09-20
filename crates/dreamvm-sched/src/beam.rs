@@ -4442,6 +4442,17 @@ impl Scheduler {
         self.kernel.test_selected_once_terminal_observation(pid)
     }
 
+    /// Observe only scalar heap state for one selected resident.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_selected_process_heap_observation(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Option<dreamvm_process::ProcessHeapObservation> {
+        self.claim_test_resident_home();
+        self.kernel.test_selected_process_heap_observation(pid)
+    }
+
     /// Make the next committed RegionSet-replacing process term build report
     /// an old-owner retirement incident.
     #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]

@@ -316,7 +316,8 @@ pub use process_bif::{
     SelectedDistSpawnOwnedRoles, SelectedDistSpawnPublication, SelectedDistSpawnReady,
     SelectedDistSpawnTicket, SelectedDistSpawnTicketOutcome, SelectedDistSpawnTicketProducer,
     SelectedIntrospectRequest, SelectedProcessBifEffect, SelectedProcessBifFn,
-    SelectedProcessBifRegistration, SelectedTraceDeliveredRequest, SelectedTraceDeliveredTarget,
+    SelectedProcessBifRegistration, SelectedProcessFlag, SelectedTraceDeliveredRequest,
+    SelectedTraceDeliveredTarget,
 };
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 

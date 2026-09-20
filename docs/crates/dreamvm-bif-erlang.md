@@ -188,6 +188,35 @@ is requeued at the tail of its priority class before its following instruction
 can run. Dynamic `Apply` and `ApplyLast` targets resolve through the same typed
 ProcessBIF row.
 
+Selected `erlang:process_flag/2` is also a lexical process-table row. It
+supports `async_dist`, `error_handler`, `priority`, `trap_exit`,
+`fullsweep_after`, `min_heap_size`, `min_bin_vheap_size`, `max_heap_size`,
+`message_queue_data`, `sensitive`, `monitor_nodes` in its bare and option-tuple
+forms, and `save_calls`. The body validates the complete flag and value before
+selecting one rootless semantic effect. The scheduler constructs and publishes
+the exact prior value before committing that effect, so a bad option, bad
+value, allocation failure, destination rejection, or retry cannot expose a
+partial mutation. Changing `sensitive` always ends the slot immediately;
+changing `save_calls` does so only when recording changes between disabled and
+enabled, matching OTP's cached-dispatch-state boundary.
+
+`max_heap_size` maps require `size`, accept the OTP boolean options, and ignore
+unknown keys. `monitor_nodes` option maps instead reject unknown keys and
+normalize equivalent empty forms to one refcounted subscription identity.
+`save_calls` replaces its ring even when the old and new depths are both
+nonzero. The fixed `Bif2` route recognizes only the canonical process-table
+sentinel, materializes arbitrary X, Y, and literal operands in the resident
+holder, and retains the opcode destination and failure label through
+settlement. External, tail-external, dynamic-apply, and fixed-opcode calls
+therefore share one selected process authority.
+
+The OTP `scheduler` flag remains outside this selected row. Its result and
+effect depend on physical run-queue binding and the online scheduler set, so it
+belongs to the scheduler-ownership continuation rather than a fabricated
+process-only flag. Default builds retain their existing `ResidentOps` process
+BIF implementation; this selected cut does not replace or certify that legacy
+body.
+
 Selected `erts_internal:request_system_task/{3,4}` parses its request through
 lexical `BifArgs`, installs `ok`, and records only a purpose-bound post-call
 effect. The scheduler then projects and detaches the request ID under the

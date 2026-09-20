@@ -1079,6 +1079,16 @@ static KILL_UNCATCHABLE_IN_RECEIVE_BEAM: &[u8] =
 /// OTP `bif.c::process_flag_2` am_error_handler arm; `beam_common.c::call_error_handler`.
 static ERROR_HANDLER_FLAG_BEAM: &[u8] = include_bytes!("../fixtures/error_handler_flag.beam");
 
+// Selected erlang:process_flag/2 lexical CallExt and OTP differential oracle.
+// Source: sources/process_flag_selected.erl. OTP 29.0.5.
+static PROCESS_FLAG_SELECTED_BEAM: &[u8] = include_bytes!("../fixtures/process_flag_selected.beam");
+
+/// Current-consumer coverage for process-owned heap and mailbox flags. The
+/// fixture installs each policy through `erlang:process_flag/2`, then exercises
+/// minor/full GC floors, binary-vheap pressure, and shared-binary max charging.
+static PROCESS_FLAG_HEAP_POLICY_BEAM: &[u8] =
+    include_bytes!("../fixtures/process_flag_heap_policy.beam");
+
 /// Cross-process `process_info(B, current_stacktrace)` snapshot oracle
 /// (ADR 0016). A introspects B parked in a known non-tail call chain; the
 /// reply is served through the process introspection signal.
@@ -2341,6 +2351,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "unlink_kill_sever" => UNLINK_KILL_SEVER_BEAM,
         "kill_uncatchable_in_receive" => KILL_UNCATCHABLE_IN_RECEIVE_BEAM,
         "error_handler_flag" => ERROR_HANDLER_FLAG_BEAM,
+        "process_flag_heap_policy" => PROCESS_FLAG_HEAP_POLICY_BEAM,
+        "process_flag_selected" => PROCESS_FLAG_SELECTED_BEAM,
         "process_info_cross_stacktrace" => PROCESS_INFO_CROSS_STACKTRACE_BEAM,
         "registered_name_monitor_identity" => REGISTERED_NAME_MONITOR_IDENTITY_BEAM,
         "process_info_cross_o4b" => PROCESS_INFO_CROSS_O4B_BEAM,
@@ -3002,6 +3014,8 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ping_pong_bench",
         "portable_hash_sites",
         "proc_info_self_my_info",
+        "process_flag_heap_policy",
+        "process_flag_selected",
         "process_info_cross_list",
         "process_info_cross_o4b",
         "process_info_cross_o4c",

@@ -10625,31 +10625,34 @@ mod native_mailbox_tests {
         lease: &SchedulerTermLease,
     ) {
         let root_count = process.execution_root_counts().total();
+        let min_heap_size = process.flags.min_heap_size;
         heap.with_term_scope(|mut scope| {
-            scope.collect_with_region_root_inventory(
-                lease,
-                dreamvm_term::RegionSetCollectionKind::Full,
-                |admission| {
-                    let mut roots = Rootset::with_capacity(root_count);
-                    let mut rejection = None;
-                    let authority = process.visit_execution_roots_mut(|_, slot| {
-                        if rejection.is_none() {
-                            if let Err(error) = admission.admit(*slot) {
-                                rejection = Some(error);
-                            } else {
-                                roots.push(slot);
+            scope
+                .collect_with_region_root_inventory_and_min_heap_size(
+                    lease,
+                    dreamvm_term::RegionSetCollectionKind::Full,
+                    min_heap_size,
+                    |admission| {
+                        let mut roots = Rootset::with_capacity(root_count);
+                        let mut rejection = None;
+                        let authority = process.visit_execution_roots_mut(|_, slot| {
+                            if rejection.is_none() {
+                                if let Err(error) = admission.admit(*slot) {
+                                    rejection = Some(error);
+                                } else {
+                                    roots.push(slot);
+                                }
                             }
+                        });
+                        authority.retain_selected();
+                        if let Some(rejection) = rejection {
+                            return Err(rejection);
                         }
-                    });
-                    authority.retain_selected();
-                    if let Some(rejection) = rejection {
-                        return Err(rejection);
-                    }
-                    Ok((roots, dreamvm_gc::ProcessRegionPostCollection::none()))
-                },
-            )
-        })
-        .expect("one complete process root inventory collects");
+                        Ok((roots, dreamvm_gc::ProcessRegionPostCollection::none()))
+                    },
+                )
+                .expect("one complete process root inventory collects");
+        });
     }
 
     fn prepare_receive(

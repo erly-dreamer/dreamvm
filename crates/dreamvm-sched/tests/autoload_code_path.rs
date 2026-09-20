@@ -717,21 +717,6 @@ fn activate_disk_module(
         .expect("activate exact module owner")
 }
 
-fn configure_error_handler(sched: &mut Scheduler, entry: &dreamvm_term::Pid, module: &str) {
-    let handler = sched
-        .atom_table()
-        .intern(module)
-        .expect("intern custom error-handler module");
-    assert!(
-        sched
-            .test_with_resident_mut_preserving_membership(entry, |process| {
-                process.flags.error_handler = Some(handler);
-            })
-            .is_some(),
-        "the custom error-handler fixture process remains resident"
-    );
-}
-
 fn assert_apply2_route(
     owner: &dreamvm_code_server::ActivatedExecutionModule,
     tail: bool,
@@ -1475,6 +1460,7 @@ fn apply_2_loaded_missing_export_prefers_the_custom_process_handler() {
         "-module(d1b_apply2_custom_caller).\n-export([run/1, invoke/2]).\n\
          -compile({no_inline, [invoke/2]}).\n\
          run(X) ->\n\
+         \x20   _ = process_flag(error_handler, d1b_apply2_custom_handler),\n\
          \x20   Fun = fun d1b_apply2_custom_target:missing/1,\n\
          \x20   invoke(Fun, [X]).\n\
          invoke(Fun, Args) -> erlang:apply(Fun, Args) + 1.\n",
@@ -1497,7 +1483,6 @@ fn apply_2_loaded_missing_export_prefers_the_custom_process_handler() {
         .expect("custom-handler apply/2 caller is current");
     assert_apply2_route(&caller_owner, false, "custom-handler invoke/2");
     drop(caller_owner);
-    configure_error_handler(&mut sched, &entry, "d1b_apply2_custom_handler");
     let observed = drive_observing_waits(&mut sched, &entry);
     expect_int(observed.outcome, 82, "apply/2 custom handler precedence");
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -1510,7 +1495,6 @@ fn apply_2_loaded_missing_export_prefers_the_custom_process_handler() {
         "code:ensure_loaded(d1b_apply2_custom_caller), \
          code:ensure_loaded(d1b_apply2_custom_target), \
          code:ensure_loaded(d1b_apply2_custom_handler), \
-         process_flag(error_handler, d1b_apply2_custom_handler), \
          d1b_apply2_custom_caller:run(61)",
     ) {
         assert_eq!(otp, 82, "pinned OTP custom-handler result changed");
@@ -1553,6 +1537,7 @@ fn apply_2_tail_custom_missing_is_exact_undef_without_helper_frame() {
         "-module(d1b_apply2_missing_caller).\n-export([run/1, invoke/2]).\n\
          -compile({no_inline, [invoke/2]}).\n\
          run(X) ->\n\
+         \x20   _ = process_flag(error_handler, d1b_apply2_missing_handler),\n\
          \x20   Fun = fun d1b_apply2_missing_target:missing/1,\n\
          \x20   try invoke(Fun, [X]) of\n\
          \x20       Value -> erlang:error({unexpected_success, Value})\n\
@@ -1584,7 +1569,6 @@ fn apply_2_tail_custom_missing_is_exact_undef_without_helper_frame() {
         .expect("tail apply/2 caller is current");
     assert_apply2_route(&caller_owner, true, "custom-missing invoke/2");
     drop(caller_owner);
-    configure_error_handler(&mut sched, &entry, "d1b_apply2_missing_handler");
     let observed = drive_observing_waits(&mut sched, &entry);
     expect_int(
         observed.outcome,
@@ -1601,7 +1585,6 @@ fn apply_2_tail_custom_missing_is_exact_undef_without_helper_frame() {
         "code:ensure_loaded(d1b_apply2_missing_caller), \
          code:ensure_loaded(d1b_apply2_missing_target), \
          code:ensure_loaded(d1b_apply2_missing_handler), \
-         process_flag(error_handler, d1b_apply2_missing_handler), \
          d1b_apply2_missing_caller:run(61)",
     ) {
         assert_eq!(otp, 89, "pinned OTP tail-frame result changed");
@@ -1682,14 +1665,15 @@ fn custom_error_handler_wins_before_target_autoload() {
         "-module(d1b_custom_before_autoload_caller).\n\
          -export([run/1, invoke/2]).\n\
          -compile({no_inline, [invoke/2]}).\n\
-         run(X) -> invoke(fun d1b_handler_target:available/1, X) + 1.\n\
+         run(X) ->\n\
+         \x20   _ = process_flag(error_handler, d1b_custom_before_autoload),\n\
+         \x20   invoke(fun d1b_handler_target:available/1, X) + 1.\n\
          invoke(Fun, X) -> Fun(X).\n",
     );
 
     let target = erly_symbols::Atom::from_utf8(b"d1b_handler_target").unwrap();
     let (mut sched, entry) = setup(&dir, "d1b_custom_before_autoload_caller", 7);
     let _handler = activate_disk_module(&mut sched, &dir, "d1b_custom_before_autoload");
-    configure_error_handler(&mut sched, &entry, "d1b_custom_before_autoload");
     assert!(
         !sched.code_server().is_loaded(&target),
         "the available target must begin unloaded"
@@ -1754,6 +1738,7 @@ fn missing_custom_error_handler_export_is_exact_undef_without_autoload() {
          -export([run/1, invoke/2]).\n\
          -compile({no_inline, [invoke/2]}).\n\
          run(X) ->\n\
+         \x20   _ = process_flag(error_handler, d1b_missing_custom_handler),\n\
          \x20   try invoke(fun d1b_handler_target:missing/1, X) of\n\
          \x20       Value -> erlang:error({unexpected_success, Value})\n\
          \x20   catch\n\
@@ -1778,7 +1763,6 @@ fn missing_custom_error_handler_export_is_exact_undef_without_autoload() {
             .is_some(),
         "the loaded target must expose the stock-handler-only fallback"
     );
-    configure_error_handler(&mut sched, &entry, "d1b_missing_custom_handler");
     assert!(
         sched.code_server().is_loaded(&target),
         "the target-module handler fixture must begin loaded"
@@ -1841,6 +1825,7 @@ fn native_higher_order_callback_dispatches_callable_custom_handler() {
         "d1b_native_ho_caller",
         "-module(d1b_native_ho_caller).\n-export([run/1]).\n\
          run(_) ->\n\
+         \x20   _ = process_flag(error_handler, d1b_native_ho_handler),\n\
          \x20   case lists:sort(fun d1b_native_ho_target:order/2, [2, 1]) of\n\
          \x20       [1, 2] -> 113;\n\
          \x20       Other -> erlang:error({bad_native_ho_result, Other})\n\
@@ -1850,7 +1835,6 @@ fn native_higher_order_callback_dispatches_callable_custom_handler() {
     let target = erly_symbols::Atom::from_utf8(b"d1b_native_ho_target").unwrap();
     let (mut sched, entry) = setup(&dir, "d1b_native_ho_caller", 0);
     let _handler = activate_disk_module(&mut sched, &dir, "d1b_native_ho_handler");
-    configure_error_handler(&mut sched, &entry, "d1b_native_ho_handler");
     assert!(!sched.code_server().is_loaded(&target));
     expect_int(
         drive(&mut sched, &entry),
@@ -1899,6 +1883,7 @@ fn native_higher_order_private_custom_handler_is_exact_undef() {
         "d1b_native_ho_private_caller",
         "-module(d1b_native_ho_private_caller).\n-export([run/1]).\n\
          run(_) ->\n\
+         \x20   _ = process_flag(error_handler, d1b_native_ho_private_handler),\n\
          \x20   try lists:sort(fun d1b_native_ho_target:missing/2, [2, 1]) of\n\
          \x20       Value -> erlang:error({unexpected_native_ho_success, Value})\n\
          \x20   catch\n\
@@ -1914,7 +1899,6 @@ fn native_higher_order_private_custom_handler_is_exact_undef() {
     let (mut sched, entry) = setup(&dir, "d1b_native_ho_private_caller", 0);
     let _handler = activate_disk_module(&mut sched, &dir, "d1b_native_ho_private_handler");
     let _target = activate_disk_module(&mut sched, &dir, "d1b_native_ho_target");
-    configure_error_handler(&mut sched, &entry, "d1b_native_ho_private_handler");
     assert!(sched.code_server().is_loaded(&target));
     expect_int(
         drive(&mut sched, &entry),
@@ -2224,12 +2208,10 @@ fn loaded_external_comparator_missing_export_raises_undef_without_reloading() {
 }
 
 /// A process configured with a custom error handler preserves the tail
-/// position of an external fun miss. The default fixture configures it through
-/// `process_flag(error_handler, Module)`. Selected evidence instead uses the
-/// pre-existing membership-preserving `ProcessFlags` test projection to set
-/// `error_handler`; it does not claim that the selected `process_flag/2` BIF
-/// executed. The handler frame is visible, while the `tail/1` helper is absent
-/// and the outer catcher remains.
+/// position of an external fun miss. The BEAM caller configures it through
+/// `process_flag(error_handler, Module)` before constructing the fun. The
+/// handler frame is visible, while the `tail/1` helper is absent and the outer
+/// catcher remains.
 #[test]
 fn external_fun_tail_miss_preserves_custom_error_handler_tail_position() {
     let Some(erlc) = erlc_path() else {
@@ -2279,7 +2261,9 @@ fn external_fun_tail_miss_preserves_custom_error_handler_tail_position() {
     #[cfg(feature = "term-heap-kernel-migration")]
     let caller_source = "-module(d1b_tail_custom_caller).\n-export([run/1, tail/1]).\n\
          -compile({no_inline, [tail/1]}).\n\
-         run(_) -> catch_tail(fun d1b_tail_absent:missing/1).\n\
+         run(_) ->\n\
+         \x20   _ = process_flag(error_handler, d1b_tail_custom_handler),\n\
+         \x20   catch_tail(fun d1b_tail_absent:missing/1).\n\
          catch_tail(Fun) ->\n\
          \x20   try tail(Fun) of\n\
          \x20       Value -> erlang:error({unexpected_success, Value})\n\
@@ -2302,21 +2286,6 @@ fn external_fun_tail_miss_preserves_custom_error_handler_tail_position() {
     let (mut sched, entry) = setup(&dir, "d1b_tail_custom_caller", 0);
     let _handler = activate_disk_module(&mut sched, &dir, "d1b_tail_custom_handler");
     let _target = activate_disk_module(&mut sched, &dir, "d1b_tail_absent");
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        let handler = sched
-            .atom_table()
-            .intern("d1b_tail_custom_handler")
-            .expect("intern custom error handler");
-        assert!(
-            sched
-                .test_with_resident_mut_preserving_membership(&entry, |process| {
-                    process.flags.error_handler = Some(handler);
-                })
-                .is_some(),
-            "the selected fixture entry remains resident"
-        );
-    }
     expect_int(
         drive(&mut sched, &entry),
         97,
@@ -2359,7 +2328,9 @@ fn external_fun_tail_custom_missing_is_exact_undef_without_raise_site() {
         "d1b_tail_missing_caller",
         "-module(d1b_tail_missing_caller).\n-export([run/1, tail/1]).\n\
          -compile({no_inline, [tail/1]}).\n\
-         run(_) -> catch_tail(fun d1b_tail_missing_target:missing/1).\n\
+         run(_) ->\n\
+         \x20   _ = process_flag(error_handler, d1b_tail_missing_handler),\n\
+         \x20   catch_tail(fun d1b_tail_missing_target:missing/1).\n\
          catch_tail(Fun) ->\n\
          \x20   try tail(Fun) of\n\
          \x20       Value -> erlang:error({unexpected_success, Value})\n\
@@ -2384,7 +2355,6 @@ fn external_fun_tail_custom_missing_is_exact_undef_without_raise_site() {
     let (mut sched, entry) = setup(&dir, "d1b_tail_missing_caller", 0);
     let _handler = activate_disk_module(&mut sched, &dir, "d1b_tail_missing_handler");
     let _target = activate_disk_module(&mut sched, &dir, "d1b_tail_missing_target");
-    configure_error_handler(&mut sched, &entry, "d1b_tail_missing_handler");
     assert!(sched.code_server().is_loaded(&target));
     #[cfg(feature = "term-heap-kernel-migration")]
     let (outcome, dispatches) = capture_dispatches(|| drive(&mut sched, &entry));
@@ -2498,7 +2468,9 @@ fn purged_local_tail_fun_uses_lambda_undef_frame_after_waiting() {
         "d1b_tail_local_caller",
         "-module(d1b_tail_local_caller).\n-export([run/1, tail/1]).\n\
          -compile({no_inline, [tail/1]}).\n\
-         run(F) -> catch_tail(F).\n\
+         run(F) ->\n\
+         \x20   _ = process_flag(error_handler, d1b_missing_local_handler),\n\
+         \x20   catch_tail(F).\n\
          catch_tail(F) ->\n\
          \x20   try tail(F) of\n\
          \x20       Value -> erlang:error({unexpected_success, Value})\n\
@@ -2600,7 +2572,6 @@ fn purged_local_tail_fun_uses_lambda_undef_frame_after_waiting() {
         },
         SpawnOpts::default(),
     );
-    configure_error_handler(&mut sched, &entry, "d1b_missing_local_handler");
     let observed = drive_observing_waits(&mut sched, &entry);
     expect_int(observed.outcome, 89, "purged local tail-fun undef frame");
     assert!(
@@ -2641,6 +2612,7 @@ fn apply_local_fun_ignores_configured_external_handler() {
         "d1b_apply_local_caller",
         "-module(d1b_apply_local_caller).\n-export([run/1]).\n\
          run(F) ->\n\
+         \x20   _ = process_flag(error_handler, d1b_apply_local_handler),\n\
          \x20   try erlang:apply(F, [11, 13]) of\n\
          \x20       Value -> erlang:error({unexpected_success, Value})\n\
          \x20   catch\n\
@@ -2719,7 +2691,6 @@ fn apply_local_fun_ignores_configured_external_handler() {
         },
         SpawnOpts::default(),
     );
-    configure_error_handler(&mut sched, &entry, "d1b_apply_local_handler");
     let observed = drive_observing_waits(&mut sched, &entry);
     expect_int(observed.outcome, 137, "apply/2 local-fun undef frame");
     assert!(

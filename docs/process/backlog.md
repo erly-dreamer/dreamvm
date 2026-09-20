@@ -544,15 +544,18 @@ first, and then rebuild DREAM against the result.
   transfer those outer inputs with the source, before restoring the dynamic
   instruction. Cover retry, collection, close, and terminal exception without
   replaying a committed settlement.
-- **Implement and route selected `process_flag/2` through the process-owned BIF
-  table.** The current implementation and registration are compiled only for
-  the default term composition. Selected fixed-arity lowering therefore leaves
-  `erlang:process_flag/2` on a stateless fixture placeholder in a
-  scheduler-only composition. Add the selected lexical process body and
-  registration, then route `Bif2` through it before stateless dispatch. Tests
-  that need a custom error handler currently set `ProcessFlags::error_handler`
-  through the membership-preserving test projection rather than pretending
-  that the BIF executed.
+- **Implement selected `process_flag(scheduler, N)` at scheduler ownership.**
+  The selected process-owned BIF row handles the current-process flags whose
+  effects live in process and heap state. OTP's `scheduler` flag instead binds
+  the caller to one physical run queue, validates against the online scheduler
+  set, and returns the prior binding. Implement it with the scheduler-home
+  continuation rather than fabricating a process-local field.
+- **Implement selected remote `process_flag/3` through the signal owner.** OTP
+  limits this surface to flags handled by `process_flag_aux` (currently
+  `save_calls`) and executes the mutation in the target process through an RPC
+  signal, returning `badtype` for a non-local-pid shape and `badarg` when the
+  target is exiting. Preserve that target-ordering and reply lifecycle rather
+  than routing it through the current-process `process_flag/2` settlement.
 - **Route selected counters ETF BIFs through the continuation boundary.**
   Counters now use a canonical VM-minted MagicRef shell in both heap
   compositions. Direct ETF encode and decode, plus the selected inbound codec

@@ -223,6 +223,40 @@ defaults and spawn options are inputs to heap construction, while
 `process_flag/2` replaces the heap-owned floor and process-info projects the
 same heap observation.
 
+The selected `process_flag/2` boundary carries one validated rootless
+`SelectedProcessFlag` effect from the lexical BIF body to the active resident
+owner. The scheduler first constructs the old value in the caller's heap and
+commits the effect only after that return is publishable. Scalar flags remain
+in `ProcessFlags`; `min_bin_vheap_size` changes the co-seated `ProcessHeap`;
+`monitor_nodes` retains one normalized delivery option plus its refcount; and
+`save_calls` replaces the lazily allocated recent-call ring. No effect owns a
+term or a second lifecycle record.
+
+Consumers read the committed authority at their natural boundary. Priority is
+used on the process's next run-queue publication. Exit-signal folding reads
+`trap_exit`. External-call dispatch records into the active `save_calls` ring,
+and node topology fanout reads the normalized monitor subscriptions. The
+selected inbox keeps one uniform RegionSet-backed `ExecutionWord`
+representation in both message-queue modes. At each selected collection,
+off-heap max-heap accounting subtracts the direct graph words reachable
+exclusively from the queued message and live sequence-trace-label roots. When
+`include_shared_binaries` is active, it also subtracts their exclusive
+refcounted-binary payload. A graph that is also reachable from an ordinary
+process root remains charged. Physical RegionSet capacity still owns every
+message graph, while allocation reserves against parallel BEAM-semantic young
+and old limits advanced from the post-subtraction direct occupancy. Ordinary
+collection uses the process-local `min_heap_size` floor, binary-vheap policy
+uses the heap-owned minimum, and `include_shared_binaries` therefore adds only
+the remaining process-owned shared-binary virtual-heap words. Hibernate remains
+the OTP exception: it may compact below `min_heap_size`. A sensitive process
+masks trace flags and `save_calls` in the interpreter's slot snapshot instead
+of deleting their stored configuration.
+
+The default process BIF and its legacy `ResidentOps` mutations remain a
+separate composition. The selected row intentionally omits OTP's `scheduler`
+flag: physical run-queue binding and the online-scheduler range belong to the
+scheduler-ownership continuation, not to `ProcessFlags` or `ProcessHeap`.
+
 The interpreter's `ProcessImpl` owns execution registers, control flow,
 higher-order-call continuations, and bounded CPU BIF continuations that resume
 while the process stays runnable.
@@ -1866,11 +1900,14 @@ Without `unsafe-arena`, the crate forbids unsafe Rust.
   opaque user execution state that the collector cannot enumerate, so an
   explicit GC request currently replies `false` rather than asserting that
   state is root-free. Their lack of BEAM frames makes a code check `false`.
-- `async_dist` and `sensitive` process flags are stored and reported but do not
-  yet apply their OTP runtime behavior.
-- `min_heap_size` sets initial capacity and is reported through process flags,
-  but garbage collection does not yet enforce it as a continuing post-GC heap
-  floor.
+- In the default composition, `async_dist` and `sensitive` process flags are
+  stored and reported but do not yet apply their OTP runtime behavior. The
+  selected slot snapshot applies `sensitive`, and selected distribution
+  back-pressure reads `async_dist` before parking a sender on a busy port.
+- In the default composition, `min_heap_size` sets initial capacity and is
+  reported through process flags, but garbage collection does not yet enforce
+  it as a continuing post-GC heap floor. The selected collector does enforce
+  the process-local floor outside hibernation.
 - The in-process runtime is not a hostile-tenant isolation boundary. Process
   ownership and per-VM registries prevent accidental state sharing; they do not
   sandbox native code or malicious bytecode.

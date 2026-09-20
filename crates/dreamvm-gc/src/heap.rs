@@ -659,7 +659,8 @@ use dreamvm_term::{
     PreparedModuleLiteralTermBuild, PreparedModuleLiteralValueBatch, PreparedOwnedTerm,
     PreparedOwnedTermCohort, PreparedOwnedTermImportBatch, PreparedOwnedTermTermBuild,
     PreparedTermBuild, PreparedTermBuildPlan, RegionRootLocus, RegionRootScanIdentity,
-    RegionRootValidationRejection, RegionSetCollectionKind, RegionSetCollectionRejection,
+    RegionRootValidationRejection, RegionSetCollectionExcludedReachability,
+    RegionSetCollectionKind, RegionSetCollectionRejection, RegionSetCollectionRootRange,
     RegionSetDetachedMailboxCohort, RegionSetDetachedMessageCommit,
     RegionSetDetachedTermDetachRejection, RegionSetFragmentDetachCapacityNeed,
     RegionSetFragmentDetachProgress, RegionSetFragmentDetachRejection,
@@ -686,6 +687,8 @@ pub struct RegionSetGcCommit {
     pub stats: GcStats,
     /// An unreachable contained payload panicked while retiring after commit.
     pub retirement_incident: bool,
+    /// Graph reachability attributable only to the caller-selected root range.
+    pub excluded: RegionSetCollectionExcludedReachability,
 }
 
 /// Owned scalar observation of one process heap.
@@ -705,6 +708,13 @@ pub struct ProcessHeapObservation {
     pub min_bin_vheap_size: usize,
     pub minor_gcs: u16,
     pub max_minor_gcs: u16,
+    /// BEAM-visible young heap capacity with selected off-heap mailbox-only
+    /// storage removed from RegionSet's physical capacity history.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub max_heap_young_limit: usize,
+    /// BEAM-visible old heap capacity paired with `max_heap_young_limit`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub max_heap_old_limit: usize,
 }
 
 /// Why one process-owned execution value could not become an immutable owner.
@@ -1327,7 +1337,65 @@ impl ProcessTermScope<'_> {
         >,
     ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
         self.heap
-            .collect_with_region_root_inventory(lease, kind, build)
+            .collect_with_region_root_inventory_and_min_heap_size(
+                lease,
+                kind,
+                INITIAL_HEAP_SIZE,
+                build,
+            )
+    }
+
+    /// Collect with the current process-local ordinary-GC heap floor.
+    ///
+    /// The process flag owner supplies the already OTP-rounded floor. It is an
+    /// input to ordinary collection sizing, not an immediate heap growth when
+    /// the flag changes. Hibernate deliberately uses the floorless entry point
+    /// above because OTP may compact below `min_heap_size` there.
+    #[doc(hidden)]
+    pub fn collect_with_region_root_inventory_and_min_heap_size<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        min_heap_size: usize,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
+            InventoryError,
+        >,
+    ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        self.heap
+            .collect_with_region_root_inventory_and_min_heap_size(lease, kind, min_heap_size, build)
+    }
+
+    /// Collect while preserving the BEAM-semantic capacity history that
+    /// excludes graph reachability private to one selected root range.
+    #[doc(hidden)]
+    pub fn collect_with_region_root_inventory_and_max_heap_semantics<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        min_heap_size: usize,
+        reserved_young_words: usize,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (
+                Rootset<'roots>,
+                ProcessRegionPostCollection<'roots>,
+                Option<RegionSetCollectionRootRange>,
+            ),
+            InventoryError,
+        >,
+    ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        self.heap
+            .collect_with_region_root_inventory_and_max_heap_semantics(
+                lease,
+                kind,
+                min_heap_size,
+                reserved_young_words,
+                build,
+            )
     }
 
     /// Construct the nil immediate in this process scope.
@@ -6607,6 +6675,13 @@ pub struct ProcessHeap {
     young_limit: usize,
     /// Capacity limit for the old generation before triggering a major GC.
     old_limit: usize,
+    /// Parallel BEAM-semantic young capacity used by max-heap accounting.
+    ///
+    /// RegionSet physically contains selected off-heap mailbox graphs. This
+    /// limit follows the same sizing transitions while excluding storage that
+    /// OTP keeps in message fragments.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    max_heap_limits: MaxHeapSizeLimits,
     /// Atomic owner of young/old binary usage, their limits, and their floor.
     binary_vheap_policy: ProcessBinaryVHeapPolicy,
     /// Number of minor GCs performed since the last major GC.
@@ -6642,7 +6717,33 @@ pub struct ProcessHeap {
 }
 
 #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
-const _: [(); 72] = [(); core::mem::size_of::<ProcessHeap>()];
+const _: [(); 88] = [(); core::mem::size_of::<ProcessHeap>()];
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct MaxHeapSizeLimits {
+    young: usize,
+    old: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct MaxHeapCollectionSizing {
+    kind: RegionSetCollectionKind,
+    young_before: usize,
+    young_kept: usize,
+    old_before: usize,
+    young_after: usize,
+    old_after: usize,
+    min_heap_size: usize,
+    reserved_young_words: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct RegionSetCollectionPolicy {
+    kind: RegionSetCollectionKind,
+    min_heap_size: usize,
+    reserved_young_words: usize,
+    excluded_roots: Option<RegionSetCollectionRootRange>,
+}
 
 #[cfg(feature = "unsafe-arena")]
 struct HeapRegions {
@@ -6814,6 +6915,10 @@ impl ProcessHeap {
             min_bin_vheap_size: self.binary_vheap_policy.min_bin_vheap_size,
             minor_gcs: self.minor_gc_count(),
             max_minor_gcs: self.max_minor_gcs(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            max_heap_young_limit: self.max_heap_limits.young,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            max_heap_old_limit: self.max_heap_limits.old,
         }
     }
 
@@ -6961,6 +7066,10 @@ impl ProcessHeap {
             region_set: RegionSetOwner::new_empty(lease)?,
             young_limit: initial_young,
             old_limit: 0,
+            max_heap_limits: MaxHeapSizeLimits {
+                young: initial_young,
+                old: 0,
+            },
             binary_vheap_policy: ProcessBinaryVHeapPolicy::new(min_bin_vheap_size),
             minor_gc_count: 0,
             max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
@@ -6999,10 +7108,16 @@ impl ProcessHeap {
     fn collect_region_set_roots(
         &mut self,
         lease: &SchedulerTermLease,
-        kind: RegionSetCollectionKind,
+        policy: RegionSetCollectionPolicy,
         roots: &mut Rootset<'_>,
         post_collection: ProcessRegionPostCollection<'_>,
     ) -> Result<RegionSetGcCommit, RegionSetCollectionRejection> {
+        let RegionSetCollectionPolicy {
+            kind,
+            min_heap_size,
+            reserved_young_words,
+            excluded_roots,
+        } = policy;
         let started = Instant::now();
         let young_before = self.region_set.young_word_len();
         let old_before = self.region_set.old_word_len();
@@ -7012,14 +7127,33 @@ impl ProcessHeap {
             .try_reserve_exact(roots.len())
             .map_err(|_| RegionSetCollectionRejection::AllocationFailure)?;
         words.extend(roots.iter().copied());
-        let commit = self
-            .region_set
-            .compact_stopped_roots(lease, kind, &mut words)?;
+        let commit = self.region_set.compact_stopped_roots_with_excluded_range(
+            lease,
+            kind,
+            &mut words,
+            excluded_roots,
+        )?;
         for (slot, word) in roots.slots_mut().zip(words.iter().copied()) {
             **slot = word;
         }
         post_collection.run(&self.region_set, lease, &words);
         let report = commit.report;
+        let semantic_young_before = young_before
+            .checked_sub(report.excluded.young_direct_words_before)
+            .expect("exclusive young roots cannot exceed physical young occupancy");
+        let semantic_old_before = old_before
+            .checked_sub(report.excluded.old_direct_words_before)
+            .expect("exclusive old roots cannot exceed physical old occupancy");
+        let semantic_young_after = self
+            .region_set
+            .young_word_len()
+            .checked_sub(report.excluded.young_direct_words_after)
+            .expect("exclusive young roots cannot exceed post-GC young occupancy");
+        let semantic_old_after = self
+            .region_set
+            .old_word_len()
+            .checked_sub(report.excluded.old_direct_words_after)
+            .expect("exclusive old roots cannot exceed post-GC old occupancy");
         match kind {
             RegionSetCollectionKind::Minor => {
                 let old_after = self.region_set.old_word_len();
@@ -7030,6 +7164,7 @@ impl ProcessHeap {
                     report.reachable_young_words,
                     old_before,
                     old_after,
+                    min_heap_size,
                 );
                 self.binary_vheap_policy = self
                     .binary_vheap_policy
@@ -7041,13 +7176,41 @@ impl ProcessHeap {
                 self.young_limit = if kind == RegionSetCollectionKind::Hibernate {
                     hibernate_region_set_young_limit(self.region_set.young_word_len())
                 } else {
-                    adjust_after_fullsweep(self.young_limit, self.region_set.young_word_len())
+                    adjust_after_fullsweep(
+                        self.young_limit,
+                        self.region_set.young_word_len(),
+                        min_heap_size,
+                    )
                 };
                 self.binary_vheap_policy = self
                     .binary_vheap_policy
                     .after_full_sweep(binary_young_before, report.young_binary_words);
                 self.minor_gc_count = 0;
             }
+        }
+        let semantic_young_kept = report
+            .reachable_young_words
+            .checked_sub(report.excluded.young_direct_words_before)
+            .expect("exclusive roots are a subset of reachable young roots");
+        size_max_heap_limits_after_region_collection(
+            &mut self.max_heap_limits,
+            MaxHeapCollectionSizing {
+                kind,
+                young_before: semantic_young_before,
+                young_kept: semantic_young_kept,
+                old_before: semantic_old_before,
+                young_after: semantic_young_after,
+                old_after: semantic_old_after,
+                min_heap_size,
+                reserved_young_words,
+            },
+        );
+        let physical_required = self
+            .region_set
+            .young_word_len()
+            .saturating_add(reserved_young_words);
+        if physical_required > self.young_limit {
+            self.young_limit = grow_to_fit(self.young_limit, physical_required);
         }
         let (old_kept, old_dropped) = if kind == RegionSetCollectionKind::Minor {
             (0, 0)
@@ -7066,6 +7229,7 @@ impl ProcessHeap {
                 elapsed: started.elapsed(),
             },
             retirement_incident: commit.retirement_incident,
+            excluded: report.excluded,
         })
     }
 
@@ -7096,6 +7260,28 @@ impl ProcessHeap {
             InventoryError,
         >,
     ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        self.collect_with_region_root_inventory_and_min_heap_size(
+            lease,
+            kind,
+            INITIAL_HEAP_SIZE,
+            build,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn collect_with_region_root_inventory_and_min_heap_size<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        min_heap_size: usize,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
+            InventoryError,
+        >,
+    ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
         let identity = self
             .region_set
             .root_scan_identity(lease)
@@ -7108,8 +7294,63 @@ impl ProcessHeap {
         let (mut roots, post_collection) =
             build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
         drop(admission);
-        self.collect_region_set_roots(lease, kind, &mut roots, post_collection)
-            .map_err(ProcessRegionCollectionFailure::Collection)
+        self.collect_region_set_roots(
+            lease,
+            RegionSetCollectionPolicy {
+                kind,
+                min_heap_size,
+                reserved_young_words: 0,
+                excluded_roots: None,
+            },
+            &mut roots,
+            post_collection,
+        )
+        .map_err(ProcessRegionCollectionFailure::Collection)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn collect_with_region_root_inventory_and_max_heap_semantics<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        min_heap_size: usize,
+        reserved_young_words: usize,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (
+                Rootset<'roots>,
+                ProcessRegionPostCollection<'roots>,
+                Option<RegionSetCollectionRootRange>,
+            ),
+            InventoryError,
+        >,
+    ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        let identity = self
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionCollectionFailure::TermDomain)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let (mut roots, post_collection, excluded_roots) =
+            build(&mut admission).map_err(ProcessRegionCollectionFailure::Inventory)?;
+        drop(admission);
+        self.collect_region_set_roots(
+            lease,
+            RegionSetCollectionPolicy {
+                kind,
+                min_heap_size,
+                reserved_young_words,
+                excluded_roots,
+            },
+            &mut roots,
+            post_collection,
+        )
+        .map_err(ProcessRegionCollectionFailure::Collection)
     }
 
     /// Run with the safe heap's exclusive temporary family-migration authority.
@@ -7723,6 +7964,7 @@ impl ProcessHeap {
             survivors,
             old_before,
             old_after,
+            INITIAL_HEAP_SIZE,
         );
         self.binary_vheaps_after_minor(promoted_total);
         debug_assert_eq!(
@@ -7821,6 +8063,7 @@ impl ProcessHeap {
             kept,
             old_before,
             self.old.len(),
+            INITIAL_HEAP_SIZE,
         );
 
         self.minor_gc_count = self.minor_gc_count.saturating_add(1);
@@ -7968,7 +8211,11 @@ impl ProcessHeap {
         // Old heap freed (`OLD_HEAP == NULL`): `old_heap_block_size == 0`. Size the
         // young (new) heap to the survivors -- shared with the snapshot major path.
         self.old_limit = 0;
-        self.young_limit = adjust_after_fullsweep(self.young_limit, self.regions.young.word_len());
+        self.young_limit = adjust_after_fullsweep(
+            self.young_limit,
+            self.regions.young.word_len(),
+            INITIAL_HEAP_SIZE,
+        );
         self.binary_vheaps_after_full_sweep(binary_young_before, surviving_binary);
         debug_assert_eq!(
             self.binary_vheap_policy.bin_vheap,
@@ -8065,7 +8312,8 @@ impl ProcessHeap {
         // analogue of the post-fullsweep `HEAP_SIZE`; `young.len()` is the analogue
         // of `need_after`. The grow and shrink branches are mutually exclusive
         // (occupancy is either at/over the limit, or well under it, never both).
-        self.young_limit = adjust_after_fullsweep(self.young_limit, self.young.len());
+        self.young_limit =
+            adjust_after_fullsweep(self.young_limit, self.young.len(), INITIAL_HEAP_SIZE);
 
         // Reset minor GC counter.
         self.minor_gc_count = 0;
@@ -8304,7 +8552,9 @@ fn size_limits_after_minor(
     kept: usize,
     old_before: usize,
     old_after: usize,
+    min_heap_size: usize,
 ) {
+    *young_limit = (*young_limit).max(min_heap_size);
     if kept >= *young_limit {
         *young_limit = grow_to_fit(*young_limit, kept);
     }
@@ -8318,6 +8568,56 @@ fn size_limits_after_minor(
     // escalates to a full sweep.
     if old_before == 0 && old_after > 0 {
         *old_limit = next_heap_size(size_before, 1);
+    }
+}
+
+/// Advance the capacity limits used only for BEAM max-heap accounting after
+/// one RegionSet collection.
+///
+/// The RegionSet physically owns selected off-heap mailbox graphs, while OTP
+/// keeps those graphs in message fragments. Callers therefore pass occupancy
+/// with the mailbox-exclusive reachability removed. The sizing transitions
+/// deliberately remain identical to the physical heap policy; only their
+/// inputs differ. `reserved_young_words` covers the allocation that caused the
+/// collection, so the semantic limit is ready for the instruction to retry.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn size_max_heap_limits_after_region_collection(
+    limits: &mut MaxHeapSizeLimits,
+    sizing: MaxHeapCollectionSizing,
+) {
+    let MaxHeapCollectionSizing {
+        kind,
+        young_before,
+        young_kept,
+        old_before,
+        young_after,
+        old_after,
+        min_heap_size,
+        reserved_young_words,
+    } = sizing;
+    match kind {
+        RegionSetCollectionKind::Minor => size_limits_after_minor(
+            young_before,
+            &mut limits.young,
+            &mut limits.old,
+            young_kept,
+            old_before,
+            old_after,
+            min_heap_size,
+        ),
+        RegionSetCollectionKind::Full => {
+            limits.old = 0;
+            limits.young = adjust_after_fullsweep(limits.young, young_after, min_heap_size);
+        }
+        RegionSetCollectionKind::Hibernate => {
+            limits.old = 0;
+            limits.young = hibernate_region_set_young_limit(young_after);
+        }
+    }
+
+    let required = young_after.saturating_add(reserved_young_words);
+    if required > limits.young {
+        limits.young = grow_to_fit(limits.young, required);
     }
 }
 
@@ -8359,14 +8659,14 @@ fn size_limits_after_minor(
 ///   collector used `4 * need_after` here.) It collapses the young limit back
 ///   after a long-running garbage allocator's fullsweep reclaims its promoted
 ///   garbage.
-fn adjust_after_fullsweep(heap_size: usize, need_after: usize) -> usize {
+fn adjust_after_fullsweep(heap_size: usize, need_after: usize, min_heap_size: usize) -> usize {
     // Saturate rather than wrap. The multipliers are compared against a heap
     // limit, so a saturated product reads as "far larger than the limit" and
     // picks the same branch an infinitely-wide product would; wrapping would
     // read as "far smaller" and shrink the limit below the live survivors.
     let double = need_after.saturating_mul(2);
     let quadruple = need_after.saturating_mul(4);
-    if need_after >= heap_size {
+    let adjusted = if need_after >= heap_size {
         // DEVIATION from OTP, which passes `need_after` undoubled here. DREAM
         // grows with ~2x headroom so a still-growing live set runs minor GCs
         // between fullsweeps instead of escalating to a major almost every slot.
@@ -8375,13 +8675,13 @@ fn adjust_after_fullsweep(heap_size: usize, need_after: usize) -> usize {
         // `grow_to_fit` guarantees the result fits the occupancy and never drops
         // below the current limit.
         grow_to_fit(heap_size, double)
-    } else if quadruple < heap_size && heap_size > INITIAL_HEAP_SIZE {
+    } else if quadruple < heap_size && heap_size > min_heap_size {
         // Survivors need under 25% of capacity: shrink toward `2 * need_after`,
         // snapped to a table entry, floored at the minimum heap size. OTP only
         // commits the shrink when it actually reduces the limit.
         let wanted = double;
-        let shrunk = if wanted < INITIAL_HEAP_SIZE {
-            INITIAL_HEAP_SIZE
+        let shrunk = if wanted < min_heap_size {
+            min_heap_size
         } else {
             next_heap_size(wanted, 0)
         };
@@ -8392,6 +8692,109 @@ fn adjust_after_fullsweep(heap_size: usize, need_after: usize) -> usize {
         }
     } else {
         heap_size
+    };
+    adjusted.max(min_heap_size)
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_max_heap_limit_tests {
+    use super::*;
+
+    #[test]
+    fn semantic_minor_sizes_first_old_heap_from_exclusive_free_occupancy() {
+        let mut limits = MaxHeapSizeLimits {
+            young: INITIAL_HEAP_SIZE,
+            old: 0,
+        };
+
+        size_max_heap_limits_after_region_collection(
+            &mut limits,
+            MaxHeapCollectionSizing {
+                kind: RegionSetCollectionKind::Minor,
+                young_before: 100,
+                young_kept: 2,
+                old_before: 0,
+                young_after: 0,
+                old_after: 2,
+                min_heap_size: INITIAL_HEAP_SIZE,
+                reserved_young_words: 0,
+            },
+        );
+
+        assert_eq!(limits.young, INITIAL_HEAP_SIZE);
+        assert_eq!(limits.old, next_heap_size(100, 1));
+        assert_ne!(
+            limits.old,
+            next_heap_size(1_000, 1),
+            "mailbox-only physical occupancy must not inflate semantic old capacity"
+        );
+    }
+
+    #[test]
+    fn semantic_full_and_hibernate_reset_old_and_follow_live_words() {
+        let mut limits = MaxHeapSizeLimits {
+            young: 2_586,
+            old: 1_598,
+        };
+
+        size_max_heap_limits_after_region_collection(
+            &mut limits,
+            MaxHeapCollectionSizing {
+                kind: RegionSetCollectionKind::Full,
+                young_before: 1_000,
+                young_kept: 1,
+                old_before: 400,
+                young_after: 1,
+                old_after: 0,
+                min_heap_size: INITIAL_HEAP_SIZE,
+                reserved_young_words: 0,
+            },
+        );
+        assert_eq!(limits.young, INITIAL_HEAP_SIZE);
+        assert_eq!(limits.old, 0);
+
+        limits.old = 987;
+        size_max_heap_limits_after_region_collection(
+            &mut limits,
+            MaxHeapCollectionSizing {
+                kind: RegionSetCollectionKind::Hibernate,
+                young_before: 1,
+                young_kept: 400,
+                old_before: 1,
+                young_after: 400,
+                old_after: 0,
+                min_heap_size: INITIAL_HEAP_SIZE,
+                reserved_young_words: 0,
+            },
+        );
+        assert_eq!(limits.young, 401);
+        assert_eq!(limits.old, 0);
+    }
+
+    #[test]
+    fn semantic_limit_reserves_the_allocation_that_triggered_collection() {
+        let mut limits = MaxHeapSizeLimits {
+            young: INITIAL_HEAP_SIZE,
+            old: 0,
+        };
+
+        size_max_heap_limits_after_region_collection(
+            &mut limits,
+            MaxHeapCollectionSizing {
+                kind: RegionSetCollectionKind::Full,
+                young_before: 100,
+                young_kept: 100,
+                old_before: 0,
+                young_after: 100,
+                old_after: 0,
+                min_heap_size: INITIAL_HEAP_SIZE,
+                reserved_young_words: 510,
+            },
+        );
+
+        assert_eq!(limits.young, grow_to_fit(INITIAL_HEAP_SIZE, 610));
+        assert_eq!(limits.old, 0);
+        assert!(limits.young >= 610);
     }
 }
 
@@ -10098,6 +10501,7 @@ mod tests {
             /*kept*/ 2,
             /*old_before*/ 50,
             /*old_after*/ 52,
+            INITIAL_HEAP_SIZE,
         );
         assert_eq!(
             young, INITIAL_HEAP_SIZE,
@@ -10114,8 +10518,13 @@ mod tests {
         let mut young = INITIAL_HEAP_SIZE;
         let mut old = 0; // OTP old heap NULL until the first tenure
         size_limits_after_minor(
-            /*size_before*/ 1000, &mut young, &mut old, /*kept*/ 1000,
-            /*old_before*/ 0, /*old_after*/ 1000,
+            /*size_before*/ 1000,
+            &mut young,
+            &mut old,
+            /*kept*/ 1000,
+            /*old_before*/ 0,
+            /*old_after*/ 1000,
+            INITIAL_HEAP_SIZE,
         );
         assert!(
             young > 1000,
@@ -10142,6 +10551,7 @@ mod tests {
             /*kept*/ 800,
             /*old_before*/ 100,
             /*old_after*/ 900,
+            INITIAL_HEAP_SIZE,
         );
         assert_eq!(
             old, 466,
@@ -10154,19 +10564,25 @@ mod tests {
         // Grow branch: a full heap gets ~2x headroom so a still-growing live
         // structure runs minors between fullsweeps instead of thrashing majors.
         // 1000 survivors at a 987 limit -> snap above 2*1000 = 2000.
-        let grown = adjust_after_fullsweep(987, 1000);
+        let grown = adjust_after_fullsweep(987, 1000, INITIAL_HEAP_SIZE);
         assert!(grown >= 2000, "grow must leave ~2x headroom, got {grown}");
         assert_eq!(grown, next_heap_size(2000, 0));
 
         // Shrink branch: survivors collapse to 1 from a large limit -> floor.
-        let shrunk = adjust_after_fullsweep(2586, 1);
+        let shrunk = adjust_after_fullsweep(2586, 1, INITIAL_HEAP_SIZE);
         assert_eq!(shrunk, INITIAL_HEAP_SIZE, "collapse shrinks to the floor");
 
         // Healthy occupancy (above 25%, below the limit): no change.
-        let same = adjust_after_fullsweep(987, 400);
+        let same = adjust_after_fullsweep(987, 400, INITIAL_HEAP_SIZE);
         assert_eq!(
             same, 987,
             "occupancy in the healthy band leaves the limit alone"
+        );
+
+        let raised_floor = adjust_after_fullsweep(233, 1, 610);
+        assert_eq!(
+            raised_floor, 610,
+            "ordinary fullsweep sizing honors a raised per-process floor"
         );
     }
 
@@ -10184,13 +10600,13 @@ mod tests {
         // the wrapped `2 * need_after` down to the top table entry: the limit
         // collapses to a few hundred words with half the address space live.
         assert_eq!(
-            adjust_after_fullsweep(usize::MAX, usize::MAX / 2),
+            adjust_after_fullsweep(usize::MAX, usize::MAX / 2, INITIAL_HEAP_SIZE),
             usize::MAX,
             "survivors filling half the limit must not trigger a shrink"
         );
         // The grow branch reaches `2 * need_after` for a survivor set already
         // over the limit; saturation keeps it a grow.
-        assert!(adjust_after_fullsweep(1024, usize::MAX / 2) >= 1024);
+        assert!(adjust_after_fullsweep(1024, usize::MAX / 2, INITIAL_HEAP_SIZE) >= 1024);
     }
 
     // ------------------------------------------------------------------

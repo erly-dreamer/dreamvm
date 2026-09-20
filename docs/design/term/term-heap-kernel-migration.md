@@ -193,15 +193,26 @@ represented as flat heap words and traced through exact roots.
 
 ### Message and detached ownership
 
-Cross-scheduler delivery currently detaches a graph into per-node atomic
-owners. On-heap delivery then copies that graph into the receiver's young
-region. Off-heap mailbox mode retains the detached graph and excludes it from
-process collection. The mailbox entry records which case it holds.
+The default compositions distinguish mailbox placement per entry:
+cross-scheduler delivery detaches a graph into per-node atomic owners, on-heap
+delivery copies it into the receiver's young region, and off-heap mode retains
+the detached graph outside process collection. The selected composition does
+not preserve that layout distinction. Its transport carrier is imported into
+one RegionSet-backed `ExecutionWord` mailbox representation in both modes,
+including each live sequence-trace label.
 
-This preserves behavior, but it makes a message graph pay graph-shaped
-ownership and often a second graph copy. A flat immutable fragment is the
-natural owner for that same boundary. It can attach to a receiver, remain
-outside the moving heap while selective receive scans it, and either be
+For selected `message_queue_data = off_heap`, OTP-compatible exclusion is a
+collection result rather than a storage arm. The scheduler identifies the
+verified contiguous message and sequence-label root range. The collector marks
+ordinary roots first, extends the same state through that range, and reports
+only the direct graph and refcounted-binary payload newly reached by it. Graphs
+shared with ordinary roots remain charged. Physical RegionSet sizing retains
+the uniform owner while parallel max-heap limits use the exclusive delta.
+
+The default path preserves behavior, but it makes a message graph pay
+graph-shaped ownership and often a second graph copy. A flat immutable fragment
+is the natural owner for that same boundary. It can attach to a receiver,
+remain outside the moving heap while selective receive scans it, and either be
 retained, adopted, or integrated under an explicit policy.
 
 The fragment packet supplies the missing lifecycle proof. A unique attached
@@ -1956,14 +1967,15 @@ opens `Dynamic` through this same adapter under the production `RunLease`, with
 the descriptor-selected exact count and one mutable enumeration. Native roots
 therefore do not appear by silently changing version 1.
 
-The inventory covers, where live:
+The inventory covers, where applicable:
 
-- the live X-register extent and live Y-stack slots;
+- the full allocated X-register bank and Y stack for a running selected
+  process;
 - process dictionary keys and values;
 - current exception reason, trace, and caught stacktrace;
 - pending apply targets, BIF continuations, and yielding runtime state;
 - deferred term builders, pending dictionary writes, and I/O options;
-- every on-heap mailbox term and any heap-bearing receive marker or token;
+- every selected mailbox term and any heap-bearing receive marker or token;
 - detached distribution and timer payload ownership boundaries;
 - public call root slots and call-fragment result roots;
 - any 5c-selected attached-fragment root words and qualified owner tickets; and
@@ -1976,16 +1988,31 @@ impossible carries an executable assertion. The current lifecycle matrix is:
 
 | Scope | X roots | Y roots | Additional interpreter roots |
 | --- | --- | --- | --- |
-| Running | Selected live extent | Selected live extent | Dictionary, caught stacktrace, exception, pending exception trace, pending apply, yielding BIF |
+| Running | Full allocated X bank | Full allocated Y stack | Dictionary, caught stacktrace, exception, pending exception trace, pending apply, yielding BIF |
 | `hibernate/0` | X0 exactly | Full retained Y stack | Dictionary, caught stacktrace, pending apply |
 | `hibernate/3` | Replacement MFA arity exactly | None | Dictionary and caught stacktrace |
 | Taskless | None by type | None by type | None by type; collection also requires proof that no opaque Rust host or native fiber owns the process |
 
 Every scope then adds the shared process roots: the active sequential-trace
-label, on-heap inbox message and token slots, deferred builders, pending
-dictionary writes, and I/O options. Off-heap inbox fragments, signals,
-distribution queues, monitor tags, and timer payloads remain detached and are
-classified without traversal. `ProcessImpl`, `Task`, `Process`,
+label, selected inbox message and token slots, deferred builders, pending
+dictionary writes, and I/O options. The selected inbox uses those same slots
+for both message-queue modes; its verified message and live label subrange
+drives semantic accounting exclusion without leaving collection. Legacy
+off-heap inbox fragments, signals, distribution queues, monitor tags, and
+timer payloads remain detached and are classified without traversal.
+
+The running selected row is deliberately conservative because RegionSet
+collection moves terms and retires the replaced owner. DREAM cannot currently
+recover an exact live X or latent Y extent at every arbitrary slot boundary.
+Rooting the complete allocated banks may retain dead values for another
+collection, but it prevents any stale execution word from naming the retired
+owner. The default non-selected structural-snapshot collector keeps its
+recorded live-X hint and current-Y-plus-catch extent because it does not move
+these execution words through RegionSet. Narrowing selected roots remains a
+reversible performance lever only after an independent, sound liveness source
+and moving-root evidence replace this conservative contract.
+
+`ProcessImpl`, `Task`, `Process`,
 `ProcessFlags`, `ProcessRareState`, `Inbox`, `ProcessState`, `ResidentBody`,
 `ResidentStore`, and `TimerWheel` all use exhaustive patterns without `..`;
 nested retained record proofs extend that compile-time tripwire to distribution
@@ -2016,13 +2043,14 @@ is enumerated once. The safe compatibility build uses the
 same nonmutating plan because it must predict the snapshots it adds to its
 young vector. If GC trace delivery mutates the collecting process, the safe
 path refreshes the plan before the single mutable enumeration. The inbox
-supplies an exact O(1) on-heap root count packed into its existing
-message-count word, which reserves a large default mailbox once without
-over-reserving for detached off-heap fragments or growing the hot process
-record. Message roots fill that aggregate range from the front and label roots
-from the back; one label-range reversal preserves order without a second inbox
-scan. Neither path clones term owners merely to describe roots. Typed zero
-authorities remain alive beside the slots through collection.
+supplies an exact O(1) selected root count packed into its existing
+message-count word, which reserves a large mailbox once without growing the
+hot process record. Message roots fill that aggregate range from the front and
+label roots from the back; one label-range reversal preserves order without a
+second inbox scan. The complete inventory also verifies that aggregate as the
+contiguous range used for off-heap semantic attribution. Neither path clones
+term owners merely to describe roots. Typed zero authorities remain alive
+beside the slots through collection.
 
 C1 slice 5a establishes the representation-neutral full-scan seal, closed
 category dispositions, and its owner-bound `ExecutionWord` admission. Neither

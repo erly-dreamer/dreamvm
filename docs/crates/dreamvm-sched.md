@@ -2657,11 +2657,15 @@ The scheduler and native process owners enforce these optional resilience
 bounds:
 
 - `max_heap_size` follows the process heap policy and exits the process when the
-  configured action requires it. Matching OTP's check (young usage plus the
-  prospective new heap block), an on-heap mailbox is charged twice: once as
-  live heap words and once by a structural inbox walk that stands in for the
-  prospective-block term, which pins the kill threshold to C BEAM's in the
-  mailbox-dominant regime. Off-heap message fragments contribute zero.
+  configured action requires it. In the default composition, matching OTP's
+  check (young usage plus the prospective new heap block) charges an on-heap
+  mailbox once as live words and once through the structural inbox surrogate;
+  detached off-heap fragments contribute zero. The selected composition keeps
+  both modes in one physical RegionSet representation. After collection it
+  subtracts only graph and binary payload reachable exclusively from the
+  verified message and live sequence-trace-label root range, so ordinary-shared
+  graphs remain charged while an off-heap mailbox contributes zero to the
+  semantic limit.
 - `max_message_queue_len` terminates the owner with
   `{message_queue_overflow, N}` at its next owner boundary.
 - `max_signal_queue_len` terminates the owner with
@@ -2675,6 +2679,13 @@ bridge channels. Enforcement
 never silently drops or reorders messages or signals. Termination follows the
 normal exit cascade so links, monitors, resource ownership, and reporting
 remain consistent.
+
+Running and taskless or parked selected collection pass that contiguous range
+to the RegionSet collector for minor and full sweeps. Hibernate takes the same
+uniform physical representation but starts only after proving the inbox and
+pending signal set empty, so its physical and semantic sizes coincide and its
+hibernate limit may compact below the ordinary minimum. The scheduler does not
+maintain a per-message accounting sidecar or a second off-heap mailbox arm.
 
 ## Shutdown
 

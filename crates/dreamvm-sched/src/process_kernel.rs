@@ -2,6 +2,8 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::collections::VecDeque;
 #[cfg(not(feature = "beam"))]
 use std::future::Future;
 #[cfg(not(feature = "beam"))]
@@ -1726,6 +1728,21 @@ pub(crate) struct PreparedSelectedProcessBifEffect {
         Option<dreamvm_term::OwnedTerm>,
     )>,
     trace_delivered: Option<crate::io::SelectedTraceDeliveredStartBatch>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum PreparedSelectedProcessFlag {
+    Plain(dreamvm_process::SelectedProcessFlag),
+    ErrorHandler(dreamvm_term::AtomIndex),
+    MonitorNodes {
+        enabled: bool,
+        options: dreamvm_process::MonitorNodesOpts,
+        prior: usize,
+    },
+    SaveCalls {
+        depth: usize,
+        calls: VecDeque<(dreamvm_term::AtomIndex, dreamvm_term::AtomIndex, u32)>,
+    },
 }
 
 /// Prevalidated owner-exit authority held across one visible direct-BIF effect.
@@ -22766,6 +22783,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 region_published = true;
             }
 
+            if matches!(
+                request.target(),
+                dreamvm_interp::ResidentBifTarget::ProcessFlag(_)
+            ) {
+                // The purpose-specific holder remains in the complete running
+                // root inventory. Replay of this same Bif2 IP converts it to
+                // the ordinary direct ProcessBifTable call exactly once.
+                return Ok(());
+            }
+
             if process_dictionary {
                 self.settle_running_resident_process_dictionary(task, heap_scope, table, target)?;
                 return Ok(());
@@ -23040,7 +23067,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                         let bif = match request.target() {
                             dreamvm_interp::ResidentBifTarget::Stateless(bif) => bif,
-                            dreamvm_interp::ResidentBifTarget::ProcessDictionary { .. }
+                            dreamvm_interp::ResidentBifTarget::ProcessFlag(_)
+                            | dreamvm_interp::ResidentBifTarget::ProcessDictionary { .. }
                             | dreamvm_interp::ResidentBifTarget::InitGetArgument
                             | dreamvm_interp::ResidentBifTarget::SystemInfoSequentialTracer
                             | dreamvm_interp::ResidentBifTarget::NetKernelStartStopResult
@@ -23211,6 +23239,392 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Settle one already invoked selected process BIF without replaying its
     /// lexical instruction or constructing a shadow stateless request.
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_running_selected_process_flag(
+        &mut self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        flag: dreamvm_process::SelectedProcessFlag,
+    ) -> Result<
+        (
+            dreamvm_interp::ResidentStatelessBifStagedTerminal,
+            Option<PreparedSelectedProcessFlag>,
+            bool,
+        ),
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
+        use dreamvm_interp::{ResidentStatelessBifFailure, ResidentStatelessBifStagedTerminal};
+
+        enum Prior {
+            Atom(erly_symbols::Atom),
+            Unsigned(u64),
+            MaxHeap {
+                size: usize,
+                kill: bool,
+                error_logger: bool,
+                include_shared_binaries: bool,
+            },
+        }
+
+        let defaults = self.context.state.spawn_defaults().get();
+        let heap = heap_scope.observation();
+        let mut force_yield = false;
+        let (prior, prepared) = match flag {
+            dreamvm_process::SelectedProcessFlag::TrapExit(value) => (
+                Prior::Atom(erly_symbols::Atom::known(
+                    if self.process().flags.trap_exit {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                )),
+                PreparedSelectedProcessFlag::Plain(dreamvm_process::SelectedProcessFlag::TrapExit(
+                    value,
+                )),
+            ),
+            dreamvm_process::SelectedProcessFlag::Priority(value) => {
+                let prior = match self.process().flags.priority {
+                    dreamvm_process::ProcessPriority::Max => "max",
+                    dreamvm_process::ProcessPriority::High => "high",
+                    dreamvm_process::ProcessPriority::Normal => "normal",
+                    dreamvm_process::ProcessPriority::Low => "low",
+                };
+                (
+                    Prior::Atom(erly_symbols::Atom::known(prior)),
+                    PreparedSelectedProcessFlag::Plain(
+                        dreamvm_process::SelectedProcessFlag::Priority(value),
+                    ),
+                )
+            }
+            dreamvm_process::SelectedProcessFlag::AsyncDist(value) => (
+                Prior::Atom(erly_symbols::Atom::known(
+                    if self.process().flags.async_dist {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                )),
+                PreparedSelectedProcessFlag::Plain(
+                    dreamvm_process::SelectedProcessFlag::AsyncDist(value),
+                ),
+            ),
+            dreamvm_process::SelectedProcessFlag::ErrorHandler(value) => {
+                let prior = self
+                    .process()
+                    .flags
+                    .error_handler
+                    .as_ref()
+                    .map(|value| value.atom().clone())
+                    .unwrap_or_else(|| erly_symbols::Atom::known("error_handler"));
+                let value = self
+                    .context
+                    .state
+                    .arc_atom_table()
+                    .intern(value.as_str())
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                (
+                    Prior::Atom(prior),
+                    PreparedSelectedProcessFlag::ErrorHandler(value),
+                )
+            }
+            dreamvm_process::SelectedProcessFlag::MinHeapSize(requested) => {
+                let requested = requested.max(defaults.min_heap_size);
+                let value = dreamvm_gc::heap_sizes_slice()
+                    .iter()
+                    .copied()
+                    .find(|size| *size >= requested)
+                    .unwrap_or_else(|| {
+                        *dreamvm_gc::heap_sizes_slice()
+                            .last()
+                            .expect("OTP heap table is nonempty")
+                    });
+                (
+                    Prior::Unsigned(self.process().flags.min_heap_size as u64),
+                    PreparedSelectedProcessFlag::Plain(
+                        dreamvm_process::SelectedProcessFlag::MinHeapSize(value),
+                    ),
+                )
+            }
+            dreamvm_process::SelectedProcessFlag::FullsweepAfter(value) => (
+                Prior::Unsigned(heap.max_minor_gcs as u64),
+                PreparedSelectedProcessFlag::Plain(
+                    dreamvm_process::SelectedProcessFlag::FullsweepAfter(value),
+                ),
+            ),
+            dreamvm_process::SelectedProcessFlag::MinBinVheapSize(requested) => {
+                let value = dreamvm_gc::next_bin_vheap_size_with_floor(
+                    requested,
+                    defaults.min_bin_vheap_size,
+                );
+                (
+                    Prior::Unsigned(heap.min_bin_vheap_size as u64),
+                    PreparedSelectedProcessFlag::Plain(
+                        dreamvm_process::SelectedProcessFlag::MinBinVheapSize(value),
+                    ),
+                )
+            }
+            dreamvm_process::SelectedProcessFlag::MaxHeapSize {
+                size,
+                kill,
+                error_logger,
+                include_shared_binaries,
+            } => {
+                if size.is_some_and(|size| size < self.process().flags.min_heap_size) {
+                    return Ok((
+                        ResidentStatelessBifStagedTerminal::Exception {
+                            spec: dreamvm_bif_traits::ExceptionSpec::Badarg,
+                            value: None,
+                        },
+                        None,
+                        false,
+                    ));
+                }
+                let prior = Prior::MaxHeap {
+                    size: self.process().flags.max_heap_size.unwrap_or(0),
+                    kill: self.process().flags.max_heap_size_kill,
+                    error_logger: self.process().flags.max_heap_size_error_logger,
+                    include_shared_binaries: self
+                        .process()
+                        .flags
+                        .max_heap_size_include_shared_binaries,
+                };
+                let flag = dreamvm_process::SelectedProcessFlag::MaxHeapSize {
+                    size,
+                    kill: Some(kill.unwrap_or(defaults.max_heap_size_kill)),
+                    error_logger: Some(error_logger.unwrap_or(defaults.max_heap_size_error_logger)),
+                    include_shared_binaries: Some(
+                        include_shared_binaries
+                            .unwrap_or(defaults.max_heap_size_include_shared_binaries),
+                    ),
+                };
+                (prior, PreparedSelectedProcessFlag::Plain(flag))
+            }
+            dreamvm_process::SelectedProcessFlag::MessageQueueDataOffHeap(value) => (
+                Prior::Atom(erly_symbols::Atom::known(
+                    if self.process().flags.message_queue_data_off_heap {
+                        "off_heap"
+                    } else {
+                        "on_heap"
+                    },
+                )),
+                PreparedSelectedProcessFlag::Plain(
+                    dreamvm_process::SelectedProcessFlag::MessageQueueDataOffHeap(value),
+                ),
+            ),
+            dreamvm_process::SelectedProcessFlag::Sensitive(value) => {
+                force_yield = true;
+                (
+                    Prior::Atom(erly_symbols::Atom::known(
+                        if self.process().flags.sensitive {
+                            "true"
+                        } else {
+                            "false"
+                        },
+                    )),
+                    PreparedSelectedProcessFlag::Plain(
+                        dreamvm_process::SelectedProcessFlag::Sensitive(value),
+                    ),
+                )
+            }
+            dreamvm_process::SelectedProcessFlag::MonitorNodes { enabled, options } => {
+                let has_refcount = self
+                    .process()
+                    .flags
+                    .monitor_nodes_refcounts
+                    .iter()
+                    .any(|(candidate, _)| *candidate == options);
+                let has_delivery = self
+                    .process()
+                    .flags
+                    .monitor_nodes
+                    .iter()
+                    .any(|candidate| *candidate == options);
+                let prior = self
+                    .process()
+                    .flags
+                    .monitor_nodes_refcounts
+                    .iter()
+                    .find_map(|(candidate, count)| (*candidate == options).then_some(*count))
+                    .unwrap_or_else(|| {
+                        self.process()
+                            .flags
+                            .monitor_nodes
+                            .iter()
+                            .filter(|candidate| **candidate == options)
+                            .count()
+                    });
+                if enabled {
+                    self.process_mut()
+                        .flags
+                        .monitor_nodes_refcounts
+                        .try_reserve(usize::from(!has_refcount))
+                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                    self.process_mut()
+                        .flags
+                        .monitor_nodes
+                        .try_reserve(usize::from(!has_delivery))
+                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                }
+                (
+                    Prior::Unsigned(prior as u64),
+                    PreparedSelectedProcessFlag::MonitorNodes {
+                        enabled,
+                        options,
+                        prior,
+                    },
+                )
+            }
+            dreamvm_process::SelectedProcessFlag::SaveCalls(depth) => {
+                let prior = self.process().flags.save_calls_depth.unwrap_or(0);
+                force_yield = (prior == 0) != (depth == 0);
+                if depth != 0 {
+                    self.process_mut()
+                        .try_prepare_selected_save_calls()
+                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                }
+                let mut calls = VecDeque::new();
+                calls
+                    .try_reserve_exact(depth)
+                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                (
+                    Prior::Unsigned(prior as u64),
+                    PreparedSelectedProcessFlag::SaveCalls { depth, calls },
+                )
+            }
+        };
+
+        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+            if !roots.is_empty() {
+                return Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let value = match prior {
+                Prior::Atom(value) => builder.atom(value)?,
+                Prior::Unsigned(value) => builder.unsigned_integer(value)?,
+                Prior::MaxHeap {
+                    size,
+                    kill,
+                    error_logger,
+                    include_shared_binaries,
+                } => {
+                    let error_logger =
+                        builder.atom(erly_symbols::Atom::known(if error_logger {
+                            "true"
+                        } else {
+                            "false"
+                        }))?;
+                    let include_shared_binaries =
+                        builder.atom(erly_symbols::Atom::known(if include_shared_binaries {
+                            "true"
+                        } else {
+                            "false"
+                        }))?;
+                    let kill = builder.atom(erly_symbols::Atom::known(if kill {
+                        "true"
+                    } else {
+                        "false"
+                    }))?;
+                    let size = builder.unsigned_integer(size as u64)?;
+                    builder.ordered_atom_map(&[
+                        (erly_symbols::Atom::known("error_logger"), error_logger),
+                        (
+                            erly_symbols::Atom::known("include_shared_binaries"),
+                            include_shared_binaries,
+                        ),
+                        (erly_symbols::Atom::known("kill"), kill),
+                        (erly_symbols::Atom::known("size"), size),
+                    ])?
+                }
+            };
+            builder.select_result(value)
+        })
+        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        Ok((
+            ResidentStatelessBifStagedTerminal::ReturnBuild {
+                arguments: Box::new([]),
+                pins: Box::new([]),
+                plan,
+            },
+            Some(prepared),
+            force_yield,
+        ))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_running_selected_process_flag(
+        &mut self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        prepared: PreparedSelectedProcessFlag,
+    ) {
+        use dreamvm_process::SelectedProcessFlag as Flag;
+        match prepared {
+            PreparedSelectedProcessFlag::ErrorHandler(value) => {
+                self.process_mut().flags.error_handler = Some(value);
+            }
+            PreparedSelectedProcessFlag::MonitorNodes {
+                enabled,
+                options,
+                prior,
+            } => {
+                let flags = &mut self.process_mut().flags;
+                flags
+                    .monitor_nodes
+                    .retain(|candidate| *candidate != options);
+                flags
+                    .monitor_nodes_refcounts
+                    .retain(|(candidate, _)| *candidate != options);
+                if enabled {
+                    flags.monitor_nodes.push(options);
+                    flags.monitor_nodes_refcounts.push((options, prior + 1));
+                }
+            }
+            PreparedSelectedProcessFlag::SaveCalls { depth, calls } => {
+                let process = self.process_mut();
+                process.flags.save_calls_depth = (depth != 0).then_some(depth);
+                if depth == 0 {
+                    if let Some(rare) = process.rare_opt_mut() {
+                        rare.last_calls.clear();
+                    }
+                } else {
+                    process.rare_mut().last_calls = calls;
+                }
+            }
+            PreparedSelectedProcessFlag::Plain(flag) => match flag {
+                Flag::TrapExit(value) => self.process_mut().flags.trap_exit = value,
+                Flag::Priority(value) => self.process_mut().flags.priority = value,
+                Flag::AsyncDist(value) => self.process_mut().flags.async_dist = value,
+                Flag::MinHeapSize(value) => self.process_mut().flags.min_heap_size = value,
+                Flag::FullsweepAfter(value) => {
+                    self.process_mut().flags.fullsweep_after = Some(value);
+                    heap_scope.set_max_minor_gcs(value as u16);
+                }
+                Flag::MinBinVheapSize(value) => {
+                    heap_scope.set_min_bin_vheap_size(value);
+                }
+                Flag::MaxHeapSize {
+                    size,
+                    kill: Some(kill),
+                    error_logger: Some(error_logger),
+                    include_shared_binaries: Some(include_shared_binaries),
+                } => {
+                    let flags = &mut self.process_mut().flags;
+                    flags.max_heap_size = size;
+                    flags.max_heap_size_kill = kill;
+                    flags.max_heap_size_error_logger = error_logger;
+                    flags.max_heap_size_include_shared_binaries = include_shared_binaries;
+                }
+                Flag::MessageQueueDataOffHeap(value) => {
+                    self.process_mut().flags.message_queue_data_off_heap = value;
+                }
+                Flag::Sensitive(value) => self.process_mut().flags.sensitive = value,
+                Flag::ErrorHandler(_)
+                | Flag::MonitorNodes { .. }
+                | Flag::SaveCalls(_)
+                | Flag::MaxHeapSize { .. } => {
+                    unreachable!("special selected process flags are prepared separately")
+                }
+            },
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn settle_running_direct_process_bif(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
@@ -23249,6 +23663,33 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             pair => pair,
         };
 
+        let (invocation, effect, process_flag, process_flag_yield) = match effect {
+            Some(dreamvm_process::SelectedProcessBifEffect::ProcessFlag(flag)) => {
+                let ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
+                } = invocation
+                else {
+                    return Err(ResidentStatelessBifFailure::Dispatch);
+                };
+                if atom.as_str() != "ok" || !retained_pins.is_empty() {
+                    return Err(ResidentStatelessBifFailure::Dispatch);
+                }
+                let (terminal, prepared, force_yield) =
+                    self.prepare_running_selected_process_flag(heap_scope, flag)?;
+                (
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal,
+                        retained_pins: Vec::new(),
+                    },
+                    None,
+                    prepared,
+                    force_yield,
+                )
+            }
+            effect => (invocation, effect, None, false),
+        };
+
         // Yield and self-GC have no carrier to prepare or publish. Retain only
         // their scalar disposition until the synchronous return terminal has
         // committed below.
@@ -23257,7 +23698,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             Some(dreamvm_process::SelectedProcessBifEffect::SelfGc { mode }) => {
                 (None, false, Some(mode))
             }
-            effect => (effect, false, None),
+            effect => (effect, process_flag_yield, None),
         };
         if (force_yield || self_gc.is_some())
             && !matches!(
@@ -23548,6 +23989,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         "direct-process-bif",
                     );
                     return Err(failure);
+                }
+                if let Some(process_flag) = process_flag {
+                    self.commit_running_selected_process_flag(heap_scope, process_flag);
                 }
                 if let Some(mode) = self_gc {
                     let resume_ip = task.interp.ip;
@@ -25795,7 +26239,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         match effect {
             dreamvm_process::SelectedProcessBifEffect::Yield
-            | dreamvm_process::SelectedProcessBifEffect::SelfGc { .. } => {
+            | dreamvm_process::SelectedProcessBifEffect::SelfGc { .. }
+            | dreamvm_process::SelectedProcessBifEffect::ProcessFlag(_) => {
                 // The direct settlement path extracts this rootless effect
                 // before any publication preparation.
                 Err(ResidentStatelessBifFailure::Dispatch)
@@ -44446,6 +44891,8 @@ impl ProcessKernel {
                 Some((None, false))
             } else {
                 let mode = process.take_gc_request()?;
+                let min_heap_size = process.flags.min_heap_size;
+                let message_queue_data_off_heap = process.flags.message_queue_data_off_heap;
                 let kind = match mode {
                     dreamvm_process::GcRequest::Minor => {
                         dreamvm_term::RegionSetCollectionKind::Minor
@@ -44468,20 +44915,26 @@ impl ProcessKernel {
                 );
                 let inventory = RunningRootInventory::new(scope, plan);
                 let mut retained_zero_roots = None;
-                let commit = match heap_scope.collect_with_region_root_inventory(
-                    term_lease,
-                    kind,
-                    |admission| {
-                        let inventory = inventory.admit(admission)?;
-                        let (roots, zero_roots, post_collection) =
-                            inventory.into_process_region_collection_parts();
-                        retained_zero_roots = Some(zero_roots);
-                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
-                            roots,
-                            post_collection,
-                        ))
-                    },
-                ) {
+                let commit = match heap_scope
+                    .collect_with_region_root_inventory_and_max_heap_semantics(
+                        term_lease,
+                        kind,
+                        min_heap_size,
+                        0,
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let excluded_roots = message_queue_data_off_heap
+                                .then(|| inventory.selected_mailbox_root_range());
+                            let (roots, zero_roots, post_collection) =
+                                inventory.into_process_region_collection_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                roots,
+                                post_collection,
+                                excluded_roots,
+                            ))
+                        },
+                    ) {
                     Ok(commit) => commit,
                     Err(_) => {
                         process.request_gc(mode);
@@ -45240,6 +45693,13 @@ impl ProcessKernel {
             .with_active_beam(|scope| {
                 let (task, mut heap_scope, store, mut resident) = scope.into_parts();
                 let requested_mode = resident.process_mut().take_gc_request()?;
+                let min_heap_size = resident.process().flags.min_heap_size;
+                let message_queue_data_off_heap =
+                    resident.process().flags.message_queue_data_off_heap;
+                let reserved_young_words = task
+                    .interp
+                    .stack_words
+                    .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
                 debug_assert_eq!(requested_mode, mode);
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan =
@@ -45267,20 +45727,26 @@ impl ProcessKernel {
                     }
                 };
                 let mut retained_zero_roots = None;
-                let commit = match heap_scope.collect_with_region_root_inventory(
-                    term_lease,
-                    kind,
-                    |admission| {
-                        let inventory = inventory.admit(admission)?;
-                        let (roots, zero_roots, post_collection) =
-                            inventory.into_process_region_collection_parts();
-                        retained_zero_roots = Some(zero_roots);
-                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
-                            roots,
-                            post_collection,
-                        ))
-                    },
-                ) {
+                let commit = match heap_scope
+                    .collect_with_region_root_inventory_and_max_heap_semantics(
+                        term_lease,
+                        kind,
+                        min_heap_size,
+                        reserved_young_words,
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let excluded_roots = message_queue_data_off_heap
+                                .then(|| inventory.selected_mailbox_root_range());
+                            let (roots, zero_roots, post_collection) =
+                                inventory.into_process_region_collection_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                roots,
+                                post_collection,
+                                excluded_roots,
+                            ))
+                        },
+                    ) {
                     Ok(commit) => commit,
                     Err(_) => {
                         resident.process_mut().request_gc(requested_mode);
@@ -45801,6 +46267,15 @@ impl ProcessKernel {
             ))
         })
         .flatten()
+    }
+
+    /// Observe only the scalar heap state of one selected resident.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    pub(crate) fn test_selected_process_heap_observation(
+        &self,
+        pid: &DreamPid,
+    ) -> Option<dreamvm_process::ProcessHeapObservation> {
+        self.residents.process_heap_observation(pid).ok().flatten()
     }
 
     /// Take the number of selected resident-build retirement reports emitted

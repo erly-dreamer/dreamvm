@@ -770,6 +770,20 @@ touching the source; after commit, unreachable descriptor payloads and the old
 allocation retire exactly once. The binary-vheap projection uses this one
 traversal law rather than a second binary-only graph walker.
 
+`RegionSetCollectionRootRange` adds exact attribution for one validated
+contiguous subrange of that complete mutable root view. The collector rejects
+an overflowing or out-of-bounds range before withdrawing the owner. It first
+extends one mark state through the ordinary prefix and suffix roots and
+snapshots their young and old direct-word and binary-payload totals. It then
+extends that same state through the selected range and reports the cumulative
+difference. Graphs already marked from ordinary roots are therefore not
+exclusive to the selected range. For a minor collection, implicit old-space
+roots join the same state only after the attribution snapshot, so their
+retention cannot erase an otherwise exclusive old-space delta. The selected
+scheduler uses this contract for the contiguous queued-message and live
+sequence-trace-label roots; the range changes accounting, not physical
+representation or collection reachability.
+
 The exhaustive family table now admits the private resource, MagicRef, and Fun
 descriptors, binary windows over private immutable Ordinary, NativeResource,
 frozen Writable, and Repacked owners, match contexts, and sealed raw `HamtMap`

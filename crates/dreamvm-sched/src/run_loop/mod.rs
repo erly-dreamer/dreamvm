@@ -501,7 +501,13 @@ struct RunningGcSnapshot {
     #[cfg(feature = "term-heap-kernel-migration")]
     max_heap_size_error_logger: bool,
     #[cfg(feature = "term-heap-kernel-migration")]
+    max_heap_size_include_shared_binaries: bool,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    min_heap_size: usize,
+    #[cfg(feature = "term-heap-kernel-migration")]
     mailbox_root_words: usize,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    message_queue_data_off_heap: bool,
 }
 
 /// Clears the snapshot collector's process-local heap-cap state at slot exit.
@@ -536,7 +542,13 @@ impl Default for RunningGcSnapshot {
             #[cfg(feature = "term-heap-kernel-migration")]
             max_heap_size_error_logger: false,
             #[cfg(feature = "term-heap-kernel-migration")]
+            max_heap_size_include_shared_binaries: false,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            min_heap_size: dreamvm_gc::INITIAL_HEAP_SIZE,
+            #[cfg(feature = "term-heap-kernel-migration")]
             mailbox_root_words: 0,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            message_queue_data_off_heap: false,
         }
     }
 }
@@ -3709,7 +3721,17 @@ impl Scheduler {
                 // slot, not before it.
                 self.drain_resident_signal_wakeups();
                 #[cfg(feature = "term-heap-kernel-migration")]
-                self.drain_pending_resident_services();
+                {
+                    self.drain_pending_resident_services();
+                    // A selected resident service can complete a self-introspection
+                    // reply after both earlier trap polls in this slot. Settle that
+                    // completion before Store dequeue, while the direct process-BIF
+                    // continuation still owns the parked caller. Otherwise the same
+                    // CallExtOnly can replay against its awaiting trap holder.
+                    if self.kernel.has_pending_trap_candidates() {
+                        self.resume_completed_traps();
+                    }
+                }
                 #[cfg(feature = "term-heap-kernel-migration")]
                 self.io.finish_trace_delivered_ingress_pass();
 
@@ -3893,7 +3915,11 @@ impl Scheduler {
                 // must see zero effective flags (OTP `all_trace_flags` ->
                 // `F_SENSITIVE`, every event bit clear).
                 task.interp.trace_flags = proc.flags.effective_trace_flags();
-                task.interp.save_calls_depth = proc.flags.save_calls_depth;
+                task.interp.save_calls_depth = if proc.flags.sensitive {
+                    None
+                } else {
+                    proc.flags.save_calls_depth
+                };
             }
             #[cfg(feature = "term-heap-kernel-migration")]
             {
@@ -8068,7 +8094,7 @@ impl Scheduler {
 
                 let (x_root_extent, y_gc_extent): (usize, usize) = {
                         let live_hint = task.interp.take_gc_live_hint();
-                        // The arena collector roots the full allocated X register
+                        // The copying collectors root the full allocated X register
                         // file. An earlier narrowed-root experiment was unsound.
                         //
                         // That experiment narrowed the X rootset to
@@ -8099,17 +8125,24 @@ impl Scheduler {
                         // correctness primitive; it returns only behind a sound,
                         // independently verified live-X source. `live_hint` is still
                         // drained for state hygiene but
-                        // not used as the bound with arena collection.
+                        // not used as the bound with either copying collector.
                         //
                         // The snapshot collector keeps the recorded-hint model below.
-                        #[cfg(feature = "unsafe-arena")]
+                        #[cfg(any(
+                            feature = "unsafe-arena",
+                            feature = "term-heap-kernel-migration"
+                        ))]
                         let effective_hint: Option<u16> = {
                             let _ = live_hint;
+                            #[cfg(feature = "unsafe-arena")]
                             let _ = slot_yielded;
                             // None => `gc_x_root_extent` falls back to the full bank.
                             None::<u16>
                         };
-                        #[cfg(not(feature = "unsafe-arena"))]
+                        #[cfg(all(
+                            not(feature = "unsafe-arena"),
+                            not(feature = "term-heap-kernel-migration")
+                        ))]
                         let effective_hint = live_hint;
                         let (x_capacity, y_capacity) =
                             task.interp.suspended_execution_root_extents();
@@ -8129,9 +8162,15 @@ impl Scheduler {
                             .map(|f| f.y_stack_depth as usize)
                             .max()
                             .unwrap_or(0);
-                        #[cfg_attr(feature = "unsafe-arena", allow(unused_variables))]
+                        #[cfg_attr(
+                            any(
+                                feature = "unsafe-arena",
+                                feature = "term-heap-kernel-migration"
+                            ),
+                            allow(unused_variables)
+                        )]
                         let extent = task.interp.y_top.max(catch_depth);
-                        // The arena collector roots the entire allocated y_stack,
+                        // The copying collectors root the entire allocated y_stack,
                         // not just `[..max(y_top, catch_depth)]`. The `y_top`
                         // watermark tracks the CURRENT frame, but a deep call chain
                         // (proc_lib / gen_server / supervisor -- the inets boot)
@@ -8156,9 +8195,12 @@ impl Scheduler {
                         // Conservatively keeping a latent-but-dead cell alive (a minor
                         // memory over-approximation, like the X-register full-file
                         // scan) is correct against a silent UAF. This pairs with not
-                        // truncating y_stack under the arena collector below. The
+                        // truncating y_stack under the copying collectors below. The
                         // snapshot collector keeps the original extent.
-                        #[cfg(feature = "unsafe-arena")]
+                        #[cfg(any(
+                            feature = "unsafe-arena",
+                            feature = "term-heap-kernel-migration"
+                        ))]
                         let extent = y_capacity;
                         let y_gc_extent = extent.min(y_capacity);
 
@@ -8216,7 +8258,15 @@ impl Scheduler {
                         #[cfg(feature = "term-heap-kernel-migration")]
                         max_heap_size_error_logger: p.flags.max_heap_size_error_logger,
                         #[cfg(feature = "term-heap-kernel-migration")]
+                        max_heap_size_include_shared_binaries: p
+                            .flags
+                            .max_heap_size_include_shared_binaries,
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        min_heap_size: p.flags.min_heap_size,
+                        #[cfg(feature = "term-heap-kernel-migration")]
                         mailbox_root_words: p.selected_mailbox_root_words(),
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        message_queue_data_off_heap: p.flags.message_queue_data_off_heap,
                     })
                     .unwrap_or_default();
 
@@ -8262,7 +8312,9 @@ impl Scheduler {
                 // snapshots it is about to push into its compatibility Vec.
                 #[cfg(feature = "unsafe-arena")]
                 let will_gc = should_collect_at_boundary(
-                    gc_snapshot.heap_before_gc > gc_snapshot.young_limit,
+                    gc_snapshot.heap_before_gc > gc_snapshot.young_limit
+                        || (cfg!(feature = "term-heap-kernel-migration")
+                            && gc_snapshot.minor_escalates),
                     allocation_pressure,
                     gc_snapshot.gc_request.is_some(),
                     heap_capacity_request.is_some(),
@@ -8278,7 +8330,9 @@ impl Scheduler {
                     || heap_capacity_request.is_some()
                     || gc_snapshot.gc_request.is_some()
                     || predicted_heap_full
-                    || gc_snapshot.binary_vheap_full;
+                    || gc_snapshot.binary_vheap_full
+                    || (cfg!(feature = "term-heap-kernel-migration")
+                        && gc_snapshot.minor_escalates);
                 // A fresh OTP process has no old generation or mature young
                 // data. A heap reservation that does not fit takes the full-
                 // sweep resize path, leaving `minor_gcs` at zero and avoiding
@@ -8375,6 +8429,10 @@ impl Scheduler {
                 // the pre-collection high-water -- so the peak is the faithful figure.
                 let gc_peak_cell = std::cell::Cell::new(0usize);
                 let _ = &gc_peak_cell; // (read only under `unsafe-arena`)
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let gc_excluded_cell = std::cell::Cell::new(
+                    dreamvm_term::RegionSetCollectionExcludedReachability::default(),
+                );
                 // system_monitor hook state, populated inside the proc borrow and
                 // consumed after. `gc_elapsed` is nanosecond-precision so the
                 // long_gc threshold comparison works for sub-ms GCs.
@@ -8599,10 +8657,14 @@ impl Scheduler {
                             root_plan,
                             |term_lease, inventory| {
                                 let observation = heap_scope.observation();
-                                let should_gc = observation.young_len >= observation.young_limit
-                                    || explicit_gc.is_some()
-                                    || heap_capacity_request.is_some()
-                                    || observation.bin_vheap > observation.bin_vheap_size;
+                                let should_gc = should_collect_at_boundary(
+                                    observation.young_len >= observation.young_limit
+                                        || gc_snapshot.minor_escalates,
+                                    allocation_pressure,
+                                    explicit_gc.is_some(),
+                                    heap_capacity_request.is_some(),
+                                    observation.bin_vheap > observation.bin_vheap_size,
+                                );
                                 if !should_gc {
                                     drop(inventory);
                                     return false;
@@ -8610,23 +8672,40 @@ impl Scheduler {
                                 gc_peak_cell.set(
                                     observation.young_len.saturating_add(observation.old_len),
                                 );
-                                let kind = if explicit_major || reservation_on_empty_heap {
+                                let kind = if explicit_major
+                                    || reservation_on_empty_heap
+                                    || gc_snapshot.minor_escalates
+                                {
                                     dreamvm_term::RegionSetCollectionKind::Full
                                 } else {
                                     dreamvm_term::RegionSetCollectionKind::Minor
                                 };
+                                let reserved_young_words = heap_capacity_request
+                                    .unwrap_or(0)
+                                    .max(
+                                        current_stack_words.saturating_add(
+                                            dreamvm_gc::STACK_HEAP_RESERVED_WORDS,
+                                        ),
+                                    );
                                 let mut retained_zero_roots = None;
                                 let commit = heap_scope
-                                    .collect_with_region_root_inventory(
+                                    .collect_with_region_root_inventory_and_max_heap_semantics(
                                         term_lease,
                                         kind,
+                                        gc_snapshot.min_heap_size,
+                                        reserved_young_words,
                                         |admission| {
                                             let inventory = inventory.admit(admission)?;
+                                            let excluded_roots = gc_snapshot
+                                                .message_queue_data_off_heap
+                                                .then(|| {
+                                                    inventory.selected_mailbox_root_range()
+                                                });
                                             let (roots, zero_roots, post_collection) =
                                                 inventory.into_process_region_collection_parts();
                                             retained_zero_roots = Some(zero_roots);
                                             Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
-                                                (roots, post_collection),
+                                                (roots, post_collection, excluded_roots),
                                             )
                                         },
                                     )
@@ -8636,6 +8715,7 @@ impl Scheduler {
                                     panic!("running collection retired a contained destructor panic");
                                 }
                                 slot.env.vm_registries.gc_accounting.record(&commit.stats);
+                                gc_excluded_cell.set(commit.excluded);
                                 gc_reds_cell.set(commit.stats.reduction_cost());
                                 did_gc_cell.set(true);
                                 true
@@ -8819,38 +8899,105 @@ impl Scheduler {
 
                         #[cfg(feature = "term-heap-kernel-migration")]
                         if let Some(limit) = gc_snapshot.max_heap_size {
-                            let post_gc_observation = heap_scope.observation();
-                            let post_gc = post_gc_observation
-                                .young_len
-                                .saturating_add(post_gc_observation.old_len);
-                            let reservation_words = heap_capacity_request
-                                .map(|_| {
-                                    post_gc_observation
-                                        .young_limit
-                                        .saturating_add(post_gc_observation.old_len)
-                                })
-                                .unwrap_or(0);
-                            let logical_used_words = post_gc
-                                .max(gc_peak_cell.get())
-                                .saturating_add(task.interp.stack_words)
-                                .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
-                            let heap_words = post_gc
-                                .max(gc_peak_cell.get())
-                                .max(reservation_words)
-                                .max(logical_used_words);
-                            let total = heap_words.saturating_add(gc_snapshot.mailbox_root_words);
-                            if total > limit {
-                                if gc_snapshot.max_heap_size_error_logger {
-                                    tracing::error!(
-                                        total_heap_words = total,
-                                        limit_words = limit,
-                                        kill = gc_snapshot.max_heap_size_kill,
-                                        "max_heap_size limit reached"
-                                    );
-                                }
-                                if gc_snapshot.max_heap_size_kill {
-                                    max_heap_killed =
-                                        max_heap_size_do_kill(proc, limit, &slot.env.atom_table);
+                            // OTP keeps an `off_heap` mailbox in message
+                            // fragments, outside the process heap and binary
+                            // virtual heap. RegionSet keeps the same graphs in
+                            // one physical owner, so use the collection's exact
+                            // exclusive attribution only after a collection has
+                            // established the current root graph. On-heap mode
+                            // retains the existing physical accounting.
+                            if !gc_snapshot.message_queue_data_off_heap
+                                || did_gc_cell.get()
+                            {
+                                let post_gc_observation = heap_scope.observation();
+                                let excluded = gc_excluded_cell.get();
+                                let excluded_before = excluded
+                                    .young_direct_words_before
+                                    .saturating_add(excluded.old_direct_words_before);
+                                let excluded_after = excluded
+                                    .young_direct_words_after
+                                    .saturating_add(excluded.old_direct_words_after);
+                                let physical_post_gc = post_gc_observation
+                                    .young_len
+                                    .saturating_add(post_gc_observation.old_len);
+                                let (post_gc, peak, reservation_words, mailbox_words) = if gc_snapshot
+                                    .message_queue_data_off_heap
+                                {
+                                    (
+                                        physical_post_gc.saturating_sub(excluded_after),
+                                        gc_peak_cell.get().saturating_sub(excluded_before),
+                                        post_gc_observation
+                                            .max_heap_young_limit
+                                            .saturating_add(
+                                                post_gc_observation
+                                                    .old_len
+                                                    .saturating_sub(
+                                                        excluded.old_direct_words_after,
+                                                    ),
+                                            ),
+                                        0,
+                                    )
+                                } else {
+                                    (
+                                        physical_post_gc,
+                                        gc_peak_cell.get(),
+                                        heap_capacity_request
+                                            .map(|_| {
+                                                post_gc_observation
+                                                    .young_limit
+                                                    .saturating_add(post_gc_observation.old_len)
+                                            })
+                                            .unwrap_or(0),
+                                        gc_snapshot.mailbox_root_words,
+                                    )
+                                };
+                                let logical_used_words = post_gc
+                                    .max(peak)
+                                    .saturating_add(task.interp.stack_words)
+                                    .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
+                                let heap_words = post_gc
+                                    .max(peak)
+                                    .max(reservation_words)
+                                    .max(logical_used_words);
+                                let shared_binary_words = if gc_snapshot
+                                    .max_heap_size_include_shared_binaries
+                                {
+                                    let physical = post_gc_observation
+                                        .bin_vheap
+                                        .saturating_add(post_gc_observation.bin_old_vheap);
+                                    if gc_snapshot.message_queue_data_off_heap {
+                                        physical.saturating_sub(
+                                            excluded
+                                                .young_binary_words_after
+                                                .saturating_add(
+                                                    excluded.old_binary_words_after,
+                                                ),
+                                        )
+                                    } else {
+                                        physical
+                                    }
+                                } else {
+                                    0
+                                };
+                                let total = heap_words
+                                    .saturating_add(mailbox_words)
+                                    .saturating_add(shared_binary_words);
+                                if total > limit {
+                                    if gc_snapshot.max_heap_size_error_logger {
+                                        tracing::error!(
+                                            total_heap_words = total,
+                                            limit_words = limit,
+                                            kill = gc_snapshot.max_heap_size_kill,
+                                            "max_heap_size limit reached"
+                                        );
+                                    }
+                                    if gc_snapshot.max_heap_size_kill {
+                                        max_heap_killed = max_heap_size_do_kill(
+                                            proc,
+                                            limit,
+                                            &slot.env.atom_table,
+                                        );
+                                    }
                                 }
                             }
                         }

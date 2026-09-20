@@ -466,6 +466,121 @@ require_and_run_exact_test \
     cargo test -p dreamvm-sched --no-default-features \
     --features term-heap-kernel-migration \
     --test autoload_code_path
+require_and_run_exact_test \
+    selected_process_flag_call_ext \
+    selected_process_flag_matches_supported_otp_surface \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_process_flag_oracle
+
+require_and_run_exact_test \
+    selected_process_flag_exception_resume_pressure \
+    selected_process_flag_caught_exceptions_resume_past_large_frame_pressure \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_process_flag_oracle
+require_and_run_exact_test \
+    selected_process_flag_bif2_operands \
+    selected_process_flag_bif2_preserves_arbitrary_operands_and_guard_failure \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_process_flag_oracle
+require_and_run_exact_test \
+    selected_process_flag_bif2_post_holder_owner_replacement \
+    selected_process_flag_bif2_survives_post_holder_owner_replacement \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_process_flag_oracle
+require_and_run_exact_test \
+    selected_process_flag_holder_owner_guard \
+    process_flag_holder_is_generation_and_live_owner_qualified \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test resident_stateless_bif_source_guard
+require_and_run_exact_test \
+    selected_process_flag_bif2_literal_admission_guard \
+    process_flag_bif2_retries_only_prepublication_literal_admission \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test resident_stateless_bif_source_guard
+require_and_run_exact_test \
+    selected_process_flag_bif2_no_fail \
+    selected_process_flag_bif2_no_fail_owns_exact_badarg_frame \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_process_flag_oracle
+require_and_run_exact_test \
+    selected_process_flag_heap_policy_consumers \
+    selected_process_flag_heap_policies_reach_minor_and_full_gc \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test process_model_flags
+require_and_run_exact_test \
+    selected_process_flag_binary_heap_policy_consumers \
+    selected_process_flag_binary_heap_policies_reach_gc_and_limit_consumers \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test process_model_flags
+require_and_run_exact_test \
+    selected_process_flag_on_heap_mailbox_limit_consumer \
+    max_heap_size_on_heap_mailbox_flood_is_killed \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test process_model_flags
+require_and_run_exact_test \
+    selected_process_flag_off_heap_mailbox_limit_consumer \
+    max_heap_size_off_heap_mailbox_flood_survives \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test process_model_flags
+require_and_run_exact_test \
+    selected_process_flag_off_heap_mailbox_semantic_reservation \
+    selected_off_heap_mailbox_semantic_reservation_ignores_physical_storage \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test process_model_flags
+require_and_run_exact_test \
+    selected_process_flag_off_heap_mailbox_shared_binary \
+    selected_off_heap_mailbox_shared_binary_is_excluded_from_max_heap \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test process_model_flags
+require_and_run_exact_test \
+    selected_process_flag_trap_exit_consumer \
+    selected_process_flag_trap_exit_converts_linked_abnormal_exit \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test signal_propagation_oracle
+require_and_run_exact_test \
+    selected_process_flag_priority_consumer \
+    selected_process_flag_priority_controls_the_next_requeue \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_yield_oracle
+require_and_run_exact_test \
+    selected_process_flag_monitor_nodes_consumer \
+    selected_monitor_nodes_duplicate_registration_fans_out_once \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test kernel_nodes_delivery
+require_and_run_exact_test \
+    selected_process_flag_save_calls_consumer \
+    selected_save_calls_records_real_external_calls_in_process_info \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_process_info_transport_oracle
+require_and_run_exact_test \
+    selected_process_flag_sensitive_consumer \
+    sensitive_list_scrubs_messages_queue_length_and_dictionary_only_together \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_process_info_transport_oracle
+require_and_run_exact_test \
+    selected_process_flag_async_dist_consumer \
+    async_dist_sender_is_not_suspended_by_busy_dist_port \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test busy_dist_port_suspend
 cargo test -p dreamvm-gc --no-default-features \
     --features term-heap-kernel-migration --lib execution_word_proof
 cargo test -p dreamvm-gc --no-default-features \

@@ -351,6 +351,9 @@ pub enum SelectedProcessBifEffect {
         /// Requested generational mode. A major request forces a full sweep.
         mode: crate::GcRequest,
     },
+    /// Apply one fully validated current-process flag transition after its
+    /// exact prior-value terminal has committed.
+    ProcessFlag(SelectedProcessFlag),
     /// Start one VM-wide selected call/send trace delivery barrier after the
     /// fresh reference has become visible to the caller.
     TraceDelivered(SelectedTraceDeliveredRequest),
@@ -400,6 +403,37 @@ pub enum SelectedProcessBifEffect {
     /// Retain one move-only distributed-spawn ticket through a bounded
     /// yielding option traversal and publish it only after completion.
     DistSpawnRequest(SelectedDistSpawnTicket),
+}
+
+/// One fully validated `erlang:process_flag/2` transition.
+///
+/// The lexical BIF owns parsing. The scheduler owns current process and heap
+/// state, prepares the prior-value terminal and any allocation-bearing
+/// resources, then applies exactly this scalar plan after return publication.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedProcessFlag {
+    TrapExit(bool),
+    Priority(crate::ProcessPriority),
+    AsyncDist(bool),
+    ErrorHandler(erly_symbols::Atom),
+    MinHeapSize(usize),
+    FullsweepAfter(u32),
+    MinBinVheapSize(usize),
+    MaxHeapSize {
+        size: Option<usize>,
+        kill: Option<bool>,
+        error_logger: Option<bool>,
+        include_shared_binaries: Option<bool>,
+    },
+    MessageQueueDataOffHeap(bool),
+    Sensitive(bool),
+    MonitorNodes {
+        enabled: bool,
+        options: crate::MonitorNodesOpts,
+    },
+    SaveCalls(usize),
 }
 
 /// Validated target retained by one selected `trace_delivered/1` request.
@@ -717,6 +751,16 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(())
     }
 
+    /// Stage one validated current-process flag transition.
+    #[doc(hidden)]
+    pub fn select_process_flag(&mut self, flag: SelectedProcessFlag) -> Result<(), ()> {
+        if self.effect.is_some() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::ProcessFlag(flag));
+        Ok(())
+    }
+
     /// Mint one selected trace-delivery reference in this VM identity domain.
     #[doc(hidden)]
     pub fn mint_trace_delivered_reference(&self) -> dreamvm_term::Ref {
@@ -834,6 +878,7 @@ impl<'resident> ProcessBifContext<'resident> {
                 Some(
                     SelectedProcessBifEffect::Yield
                     | SelectedProcessBifEffect::SelfGc { .. }
+                    | SelectedProcessBifEffect::ProcessFlag(_)
                     | SelectedProcessBifEffect::TraceDelivered(_)
                     | SelectedProcessBifEffect::SystemTask { .. },
                 ),

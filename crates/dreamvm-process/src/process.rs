@@ -1713,8 +1713,11 @@ pub struct ProcessFlags {
 
     /// Minimum heap size in term slots (BEAM `min_heap_size` process flag).
     ///
-    /// This sets the initial heap capacity but is not yet enforced as a
-    /// continuing live-heap floor after garbage collection.
+    /// This sets the initial heap capacity. In the selected composition it is
+    /// also an input to ordinary minor and full-sweep sizing, so a later
+    /// collection does not shrink below the rounded process-local floor.
+    /// Hibernate retains OTP's separate compaction rule and may shrink below
+    /// this value.
     pub min_heap_size: usize,
 
     /// Process priority (`low | normal | high | max`).
@@ -1770,31 +1773,37 @@ pub struct ProcessFlags {
     /// semantics.
     ///
     /// OTP: the `process_flag_2` `am_monitor_nodes` arm and `MONITOR_NODES`.
-    /// The live `net_kernel:monitor_nodes/{1,2}` subscriptions held by this
-    /// process, as an ordered multiset of option sets.
+    /// The live `net_kernel:monitor_nodes/{1,2}` subscription option sets held
+    /// by this process.
     ///
-    /// OTP tracks each `monitor_nodes(true, Opts)` call as an independent
-    /// nodes-monitor and emits ONE message per live subscription on each
-    /// nodeup/nodedown (`send_nodes_mon_msgs`). OTP delivers two distinct Info
-    /// shapes when a process holds two subscriptions with *different* option
-    /// maps (verified differentially against OTP 29.0.5); an aggregate counter
-    /// cannot distinguish one subscription wanting both keys from two
-    /// subscriptions wanting one key each.
+    /// OTP keeps one monitor and delivery shape per distinct normalized option
+    /// set. Re-enabling the same set increments its refcount without adding a
+    /// second fanout delivery. Different sets remain distinct, so two option
+    /// maps can produce two different Info shapes on one nodeup/nodedown event.
     ///
-    /// Subscribe (`true`) pushes; unsubscribe (`false`) removes the first
-    /// matching entry. The vec is empty for the overwhelming common case (no
-    /// `monitor_nodes` subscription), so the per-process cost is one empty `Vec`.
-    /// Order is subscription order, which OTP preserves in its per-process
-    /// monitor list and which the nodeup/nodedown fan-out replays.
+    /// The default composition retains the legacy ordered-multiset model:
+    /// subscribe pushes and unsubscribe removes the first matching entry. The
+    /// selected composition instead keeps one delivery row per normalized
+    /// option set and stores repeated-enable count in
+    /// `monitor_nodes_refcounts`; disabling removes that unique row and returns
+    /// its exact prior count. Distinct option sets still produce distinct event
+    /// shapes in both compositions.
     ///
     /// `process_flag(monitor_nodes, _)` returns the PRIOR subscription count as
     /// an integer (the count `net_kernel:monitor_nodes/1`'s `is_integer(N)`
-    /// guard requires); that count is `self.monitor_nodes.len()`.
+    /// guard requires). Default derives it from this vector. Selected reads the
+    /// matching normalized-option refcount instead of total vector length.
     ///
     /// OTP: `erts_monitor_nodes` (per-subscription tree) and
     /// `send_nodes_mon_msgs` (per-subscription emit); the `process_flag_2`
     /// `am_monitor_nodes` arm (prior-count return).
     pub monitor_nodes: Vec<MonitorNodesOpts>,
+
+    /// Selected `process_flag/2` refcounts for each normalized node-monitor
+    /// option set. The delivery vector above retains one entry per option set;
+    /// this scalar side table preserves OTP's repeated-enable return values.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub monitor_nodes_refcounts: Vec<(MonitorNodesOpts, usize)>,
 
     /// The kernel-event sources this process has opted into.
     ///
@@ -1884,6 +1893,11 @@ pub struct ProcessFlags {
     /// OTP: `MAX_HEAP_SIZE_LOG` and the `reached_max_heap_size`
     /// `MAX_HEAP_SIZE_LOG` branch.
     pub max_heap_size_error_logger: bool,
+
+    /// Whether shared off-heap binaries participate in the maximum-heap
+    /// policy. The selected scheduler charges both young and old binary virtual
+    /// heap usage when this bit is set, matching OTP's opt-in accounting.
+    pub max_heap_size_include_shared_binaries: bool,
 
     /// `process_flag(fullsweep_after, N)`: major GC after N minor GCs.
     ///
@@ -2569,6 +2583,8 @@ impl Default for ProcessFlags {
             async_dist: false,
             sensitive: false,
             monitor_nodes: Vec::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            monitor_nodes_refcounts: Vec::new(),
             kernel_mask: KernelMask::EMPTY,
             trace_flags: 0,
             tracer: None,
@@ -2576,6 +2592,7 @@ impl Default for ProcessFlags {
             max_heap_size: None,
             max_heap_size_kill: true,
             max_heap_size_error_logger: true,
+            max_heap_size_include_shared_binaries: false,
             fullsweep_after: None,
             message_queue_data_off_heap: false,
             gc_request: None,
@@ -2603,6 +2620,8 @@ impl ProcessFlags {
             async_dist,
             sensitive,
             monitor_nodes,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            monitor_nodes_refcounts,
             kernel_mask,
             trace_flags,
             tracer,
@@ -2610,6 +2629,7 @@ impl ProcessFlags {
             max_heap_size,
             max_heap_size_kill,
             max_heap_size_error_logger,
+            max_heap_size_include_shared_binaries,
             fullsweep_after,
             message_queue_data_off_heap,
             gc_request,
@@ -2626,6 +2646,8 @@ impl ProcessFlags {
         let _: &bool = async_dist;
         let _: &bool = sensitive;
         let _: &Vec<MonitorNodesOpts> = monitor_nodes;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Vec<(MonitorNodesOpts, usize)> = monitor_nodes_refcounts;
         let _: &KernelMask = kernel_mask;
         let _: &u32 = trace_flags;
         let _: &Option<Pid> = tracer;
@@ -2633,6 +2655,7 @@ impl ProcessFlags {
         let _: &Option<usize> = max_heap_size;
         let _: &bool = max_heap_size_kill;
         let _: &bool = max_heap_size_error_logger;
+        let _: &bool = max_heap_size_include_shared_binaries;
         let _: &Option<u32> = fullsweep_after;
         let _: &bool = message_queue_data_off_heap;
         let _: &Option<GcRequest> = gc_request;
@@ -5799,9 +5822,7 @@ impl Process {
             max_heap_size: self.flags.max_heap_size,
             max_heap_size_kill: self.flags.max_heap_size_kill,
             max_heap_size_error_logger: self.flags.max_heap_size_error_logger,
-            // DREAM does not yet charge shared binaries to this bound, matching
-            // the false flag returned by the default process-info authority.
-            max_heap_size_include_shared_binaries: false,
+            max_heap_size_include_shared_binaries: self.flags.max_heap_size_include_shared_binaries,
             error_handler: self.flags.error_handler.clone(),
             initial_call: self.initial_call.clone(),
             monitored_by: rare
@@ -7741,6 +7762,8 @@ impl Process {
                 max_heap_size_error_logger: opts
                     .max_heap_size_error_logger
                     .unwrap_or(defaults.max_heap_size_error_logger),
+                max_heap_size_include_shared_binaries: defaults
+                    .max_heap_size_include_shared_binaries,
                 // Per-spawn message_queue_data: off_heap if explicitly requested.
                 message_queue_data_off_heap: opts.message_queue_data_off_heap.unwrap_or(false),
                 // Per-spawn async_dist: OTP's `SPO_ASYNC_DIST` spawn flag. The
@@ -7823,6 +7846,22 @@ impl Process {
             .dist_spawn_reply_state
             .try_reserve(1)
             .map_err(|_| ())
+    }
+
+    /// Materialize selected cold state before a `save_calls` transition.
+    ///
+    /// Allocation happens before the process-flag return terminal. The later
+    /// commit can therefore replace the prepared ring without a fallible cold
+    /// box allocation after the new flag becomes visible.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_prepare_selected_save_calls(&mut self) -> Result<(), ()> {
+        if self.rare.is_none() {
+            let rare =
+                ProcessRareStateBox::try_new(self.identity_domain.clone()).map_err(|_| ())?;
+            self.rare = Some(rare);
+        }
+        Ok(())
     }
 
     /// Reserve one custom selected monitor tag before publishing its origin.

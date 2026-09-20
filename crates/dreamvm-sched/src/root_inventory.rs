@@ -5015,6 +5015,41 @@ impl<'roots> RootInventory<'roots> {
         self.adapter.rootset_mut()
     }
 
+    /// Return the verified contiguous range containing every queued message
+    /// root and queued sequence-trace label root.
+    ///
+    /// The category seal reserves these two categories as one aggregate and
+    /// verifies every slot before this inventory exists. This projection adds
+    /// no second traversal or independently minted root authority.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn selected_mailbox_root_range(
+        &self,
+    ) -> dreamvm_term::RegionSetCollectionRootRange {
+        let messages = self.ranges.ranges[RootCategory::InboxMessage.index()];
+        let labels = self.ranges.ranges[RootCategory::InboxSeqTraceLabel.index()];
+        let message_end = messages
+            .start
+            .checked_add(messages.len)
+            .expect("verified inbox message range cannot overflow");
+        assert_eq!(
+            message_end, labels.start,
+            "verified inbox message and label ranges remain contiguous"
+        );
+        let len = messages
+            .len
+            .checked_add(labels.len)
+            .expect("verified inbox aggregate range cannot overflow");
+        let end = messages
+            .start
+            .checked_add(len)
+            .expect("verified inbox aggregate range cannot overflow");
+        assert!(
+            end <= self.adapter.roots.len(),
+            "verified inbox aggregate range fits the complete root view"
+        );
+        dreamvm_term::RegionSetCollectionRootRange::new(messages.start, len)
+    }
+
     /// Consume the verified mutable slots while retaining every zero owner.
     ///
     /// The scheduler keeps the second value live beside the one-shot heap

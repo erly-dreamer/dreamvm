@@ -1,0 +1,780 @@
+//! Real-BEAM and pinned-OTP oracle for selected `erlang:process_flag/2`.
+
+#![cfg(feature = "term-heap-kernel-migration")]
+
+use std::process::Command;
+use std::sync::Arc;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
+use dreamvm_error::BifVisibility;
+use dreamvm_ir::{
+    DreamModule, FunctionIr, Instruction, Label, LabelOffsets, ModuleValue, Operand,
+    PortableModuleAtomImage, Register, lower,
+};
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+use dreamvm_term::{
+    BifResolver, OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor, Pid as DreamPid,
+};
+use erly_symbols::Atom;
+
+const FIXTURE: &str = "process_flag_selected";
+const DRIVE_BUDGET: usize = 10_000;
+const EXPECTED_OTP: &str = concat!(
+    "{false,true,normal,high,false,true,error_handler,process_flag_selected,233,233,",
+    "610,65535,4464,46422,46422,75113,#{error_logger => true,include_shared_binaries => false,",
+    "kill => true,size => 0},#{error_logger => false,include_shared_binaries => true,",
+    "kill => false,size => 2000},on_heap,off_heap,false,true,0,1,2,3,0,1,2,0,1,0,2,3}\n",
+    "[{badarg,badopt},{badarg,badopt},badarg,badarg,badarg,badarg,badarg,badarg,",
+    "badarg,badarg,badarg,badarg,badarg,badarg,badarg,badarg,badarg,badarg,",
+    "badarg,badarg,badarg,badarg,badarg,badarg,badarg,badarg,badarg,badarg,",
+    "badarg,badarg,badarg,badarg,badarg,badarg,badarg,badarg,badarg,badarg]\n",
+    "{badarg,false,true,badarg,normal,high,badarg,false,true,badarg,error_handler,",
+    "process_flag_selected,badarg,233,610,badarg,65535,42,badarg,46422,75113,",
+    "badarg,#{error_logger => true,include_shared_binaries => false,kill => true,",
+    "size => 0},#{error_logger => true,include_shared_binaries => false,kill => true,",
+    "size => 2000},badarg,on_heap,off_heap,badarg,false,true,badarg,0,1,badarg,0,2}\n",
+    "false\n",
+);
+
+fn fixture_bif_table() -> BifTable {
+    fn unexpected_fixture_bif<'call>(
+        call: &mut NativeCall<'call>,
+        _args: BifArgs<'call>,
+    ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+        call.raise(ExceptionSpec::Badarg)
+            .expect("the fixture-only selected terminal installs")
+    }
+
+    let mut table = BifTable::new();
+    assert!(
+        table.lookup("erlang", "process_flag", 2).is_none(),
+        "selected process_flag/2 must not retain a stateless dispatch row",
+    );
+    table.extend_process_bif_resolver();
+    let missing = dreamvm_bif_erlang::CANONICAL_BIFS
+        .iter()
+        .copied()
+        .filter(|&(module, function, arity)| {
+            table.lookup(module, function, arity).is_none()
+                && table
+                    .resolve_process_bif_index(&Atom::known(module), &Atom::known(function), arity)
+                    .is_none()
+        })
+        .map(|(module, function, arity)| BifRegistration {
+            module,
+            function,
+            arity,
+            cost_model: BifCostModel::Constant(1),
+            func: unexpected_fixture_bif,
+            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+            capability: None,
+            visibility: BifVisibility::Public,
+            native_impl: env!("CARGO_PKG_NAME"),
+            origin: module_path!(),
+        })
+        .collect::<Vec<_>>();
+    table.extend_entries(missing);
+    table
+}
+
+fn atom(name: &str) -> erly_etf::Term {
+    erly_etf::Term::Atom(Atom::known(name))
+}
+
+fn integer(value: i64) -> erly_etf::Term {
+    match value {
+        0..=255 => erly_etf::Term::SmallInteger(value as u8),
+        value => erly_etf::Term::Integer(
+            i32::try_from(value).expect("constructed process_flag integer fits ETF"),
+        ),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Value {
+    Atom(String),
+    Small(i64),
+    Nil,
+    Tuple(Vec<Self>),
+    Cons(Box<Self>, Box<Self>),
+    Map(Vec<(Self, Self)>),
+}
+
+impl Value {
+    fn atom(name: &str) -> Self {
+        Self::Atom(name.to_owned())
+    }
+
+    fn small(value: i64) -> Self {
+        Self::Small(value)
+    }
+
+    fn tuple(fields: impl IntoIterator<Item = Self>) -> Self {
+        Self::Tuple(fields.into_iter().collect())
+    }
+
+    fn list(fields: impl IntoIterator<Item = Self>) -> Self {
+        fields
+            .into_iter()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .fold(Self::Nil, |tail, head| {
+                Self::Cons(Box::new(head), Box::new(tail))
+            })
+    }
+
+    fn map(fields: impl IntoIterator<Item = (&'static str, Self)>) -> Self {
+        Self::Map(
+            fields
+                .into_iter()
+                .map(|(key, value)| (Self::atom(key), value))
+                .collect(),
+        )
+    }
+}
+
+enum Token {
+    Value(Value),
+    BeginTuple(usize),
+    BeginCons,
+    BeginMap(usize),
+    End,
+}
+
+#[derive(Default)]
+struct TokenVisitor(Vec<Token>);
+
+impl OwnedTermVisitor for TokenVisitor {
+    type Error = &'static str;
+
+    fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
+        self.0.push(match event {
+            OwnedTermVisitEvent::Small(value) => Token::Value(Value::Small(value)),
+            OwnedTermVisitEvent::Atom(value) => {
+                Token::Value(Value::Atom(value.as_str().to_owned()))
+            }
+            OwnedTermVisitEvent::Nil => Token::Value(Value::Nil),
+            OwnedTermVisitEvent::BeginTuple { arity } => Token::BeginTuple(arity),
+            OwnedTermVisitEvent::BeginCons => Token::BeginCons,
+            OwnedTermVisitEvent::BeginMap { pair_count } => Token::BeginMap(pair_count),
+            OwnedTermVisitEvent::End => Token::End,
+            _ => return Err("unexpected process_flag result family"),
+        });
+        Ok(())
+    }
+}
+
+fn decode(value: OwnedTerm) -> Value {
+    let mut visitor = TokenVisitor::default();
+    value
+        .visit_consuming(&mut visitor)
+        .unwrap_or_else(|_| panic!("selected process_flag result is portable"));
+    let mut tokens = visitor.0.into_iter();
+    let value = decode_token(&mut tokens);
+    assert!(
+        tokens.next().is_none(),
+        "process_flag result had trailing events"
+    );
+    value
+}
+
+fn decode_token(tokens: &mut impl Iterator<Item = Token>) -> Value {
+    match tokens
+        .next()
+        .expect("process_flag result ended before its root")
+    {
+        Token::Value(value) => value,
+        Token::BeginTuple(arity) => {
+            let value = Value::Tuple((0..arity).map(|_| decode_token(tokens)).collect());
+            assert!(matches!(tokens.next(), Some(Token::End)));
+            value
+        }
+        Token::BeginCons => {
+            let head = decode_token(tokens);
+            let tail = decode_token(tokens);
+            assert!(matches!(tokens.next(), Some(Token::End)));
+            Value::Cons(Box::new(head), Box::new(tail))
+        }
+        Token::BeginMap(pair_count) => {
+            let value = Value::Map(
+                (0..pair_count)
+                    .map(|_| (decode_token(tokens), decode_token(tokens)))
+                    .collect(),
+            );
+            assert!(matches!(tokens.next(), Some(Token::End)));
+            value
+        }
+        Token::End => panic!("process_flag result began with a container end"),
+    }
+}
+
+struct Scenario {
+    scheduler: Scheduler,
+    owner: Arc<dreamvm_code_server::ActivatedExecutionModule>,
+}
+
+impl Scenario {
+    fn new() -> Self {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
+            .expect("parse process_flag_selected.beam");
+        let table = fixture_bif_table();
+        let module: DreamModule = lower(&repr, &table).expect("lower process_flag fixture");
+        let mut scheduler = Scheduler::new(AtomTable::default(), table);
+        let owner = scheduler
+            .activate_portable_module(Arc::new(module))
+            .expect("activate exact process_flag fixture owner");
+        Self { scheduler, owner }
+    }
+
+    fn run(&mut self, function: &str) -> Value {
+        self.run_args(function, &[])
+    }
+
+    fn run_args(&mut self, function: &str, args: &[erly_etf::Term]) -> Value {
+        let function = self
+            .scheduler
+            .atom_table()
+            .intern(function)
+            .expect("intern process_flag fixture function");
+        let entry = self
+            .scheduler
+            .prepare_selected_direct_entry(function, args)
+            .expect("prepare process_flag fixture arguments");
+        let entry = self.scheduler.spawn_activated_module(
+            Arc::clone(&self.owner),
+            entry,
+            SpawnOpts::default(),
+        );
+        drive_to_exit(&mut self.scheduler, &entry)
+    }
+}
+
+struct ConstructedScenario {
+    scheduler: Scheduler,
+    owner: Arc<dreamvm_code_server::ActivatedExecutionModule>,
+}
+
+impl ConstructedScenario {
+    fn new() -> Self {
+        let table = fixture_bif_table();
+        let process_flag = table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("process_flag"), 2)
+            .expect("selected process_flag resolves to its process sentinel");
+        assert!(
+            table.lookup("erlang", "process_flag", 2).is_none(),
+            "the constructed Bif2 must use the process sentinel, not a stateless row",
+        );
+
+        let names = [
+            "selected_process_flag_bif2",
+            "x_alias",
+            "y_alias",
+            "literal",
+            "fail_branch",
+            "no_fail",
+            "monitor_replay",
+            "max_map",
+            "monitor_nodes",
+            "trap_exit",
+            "true",
+        ];
+        let atoms = names
+            .iter()
+            .map(|name| Atom::from_utf8(name.as_bytes()).expect("constructed atom"))
+            .collect::<Vec<_>>();
+        let atom_image = PortableModuleAtomImage::new(atoms.clone())
+            .expect("constructed process_flag atoms are unique");
+        let loci = atoms
+            .iter()
+            .map(|atom| atom_image.locus_of(atom).expect("constructed atom locus"))
+            .collect::<Vec<_>>();
+        let literal = |ordinal: usize| Operand::Literal(Box::new(ModuleValue::Atom(loci[ordinal])));
+        let small = |value: i64| Operand::Literal(Box::new(ModuleValue::Small(value)));
+
+        let mut instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::Move {
+                src: literal(8),
+                dst: Register::X(0),
+            },
+            Instruction::Move {
+                src: literal(10),
+                dst: Register::X(1),
+            },
+            Instruction::Bif2 {
+                fail: Label::NO_FAIL,
+                bif: process_flag,
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Register(Register::X(1)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 10 },
+            Instruction::Allocate {
+                stack_need: 2,
+                live: 0,
+            },
+            Instruction::Move {
+                src: literal(8),
+                dst: Register::Y(0),
+            },
+            Instruction::Move {
+                src: literal(10),
+                dst: Register::Y(1),
+            },
+            Instruction::Bif2 {
+                fail: Label::NO_FAIL,
+                bif: process_flag,
+                a: Operand::Register(Register::Y(0)),
+                b: Operand::Register(Register::Y(1)),
+                dst: Register::Y(0),
+            },
+            Instruction::Move {
+                src: Operand::Register(Register::Y(0)),
+                dst: Register::X(0),
+            },
+            Instruction::Deallocate { n: 2 },
+            Instruction::Return,
+            Instruction::Label { n: 20 },
+            Instruction::Bif2 {
+                fail: Label::NO_FAIL,
+                bif: process_flag,
+                a: literal(8),
+                b: literal(10),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 30 },
+            Instruction::Move {
+                src: literal(9),
+                dst: Register::X(0),
+            },
+            Instruction::Move {
+                src: small(7),
+                dst: Register::X(1),
+            },
+            Instruction::Move {
+                src: small(99),
+                dst: Register::X(2),
+            },
+            Instruction::Bif2 {
+                fail: Label(31),
+                bif: process_flag,
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Register(Register::X(1)),
+                dst: Register::X(2),
+            },
+            Instruction::Move {
+                src: small(-2),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 31 },
+            Instruction::IsEqExact {
+                fail: Label(32),
+                a: Operand::Register(Register::X(0)),
+                b: literal(9),
+            },
+            Instruction::IsEqExact {
+                fail: Label(32),
+                a: Operand::Register(Register::X(1)),
+                b: small(7),
+            },
+            Instruction::IsEqExact {
+                fail: Label(32),
+                a: Operand::Register(Register::X(2)),
+                b: small(99),
+            },
+            Instruction::Move {
+                src: literal(10),
+                dst: Register::X(1),
+            },
+            Instruction::Bif2 {
+                fail: Label::NO_FAIL,
+                bif: process_flag,
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Register(Register::X(1)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 32 },
+            Instruction::Move {
+                src: small(-1),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 40 },
+            Instruction::Bif2 {
+                fail: Label::NO_FAIL,
+                bif: process_flag,
+                a: literal(9),
+                b: small(7),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 50 },
+        ];
+        for _ in 0..3 {
+            instructions.push(Instruction::Bif2 {
+                fail: Label::NO_FAIL,
+                bif: process_flag,
+                a: literal(8),
+                b: literal(10),
+                dst: Register::X(0),
+            });
+        }
+        instructions.extend([
+            Instruction::Return,
+            Instruction::Label { n: 60 },
+            Instruction::Bif2 {
+                fail: Label::NO_FAIL,
+                bif: process_flag,
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Register(Register::X(1)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ]);
+        let mut label_offsets = LabelOffsets::new();
+        for (index, instruction) in instructions.iter().enumerate() {
+            if let Instruction::Label { n } = instruction {
+                label_offsets.insert(Label(*n), index);
+            }
+        }
+        let functions = [
+            (1, 0, 1),
+            (2, 0, 10),
+            (3, 0, 20),
+            (4, 0, 30),
+            (5, 0, 40),
+            (6, 0, 50),
+            (7, 2, 60),
+        ]
+        .map(|(name, arity, entry)| FunctionIr {
+            name: loci[name],
+            arity,
+            entry: Label(entry),
+        })
+        .into_iter()
+        .collect();
+        let module =
+            DreamModule::with_defaults(atom_image, loci[0], functions, instructions, label_offsets);
+        let mut scheduler = Scheduler::new(AtomTable::default(), table);
+        let owner = scheduler
+            .activate_portable_module(Arc::new(module))
+            .expect("activate constructed Bif2 process_flag owner");
+        Self { scheduler, owner }
+    }
+
+    fn spawn(&mut self, function: &str, args: &[erly_etf::Term]) -> DreamPid {
+        let function = self
+            .scheduler
+            .atom_table()
+            .intern(function)
+            .expect("intern constructed process_flag function");
+        let entry = self
+            .scheduler
+            .prepare_selected_direct_entry(function, args)
+            .expect("prepare constructed process_flag entry");
+        self.scheduler
+            .spawn_activated_module(Arc::clone(&self.owner), entry, SpawnOpts::default())
+    }
+
+    fn run(&mut self, function: &str, args: &[erly_etf::Term]) -> Value {
+        let pid = self.spawn(function, args);
+        drive_to_exit(&mut self.scheduler, &pid)
+    }
+}
+
+fn drive_to_exit(scheduler: &mut Scheduler, entry: &DreamPid) -> Value {
+    for _ in 0..DRIVE_BUDGET {
+        let result = scheduler.run_one();
+        match result {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return decode(value);
+            }
+            RunResult::Exited(pid, reason, _) if &pid == entry => {
+                panic!("process_flag fixture exited abnormally: {reason:?}")
+            }
+            RunResult::Exception(pid, error) if &pid == entry => match error {
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                    let (class, flags, reason, stacktrace) = exception.into_parts();
+                    panic!(
+                        "process_flag fixture raised: class={class:?} flags={flags:?} reason={:?} stacktrace={:?}",
+                        decode(reason),
+                        decode(stacktrace),
+                    )
+                }
+                error => panic!("process_flag fixture raised outside its catcher: {error:?}"),
+            },
+            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                panic!("node terminated while driving process_flag fixture")
+            }
+            RunResult::ResidentActionWait(_) | RunResult::Drained => {
+                scheduler.park_for_io_public(10);
+            }
+            _ => {}
+        }
+    }
+    panic!("process_flag fixture exceeded its scheduler budget")
+}
+
+fn expected_run() -> Value {
+    Value::tuple([
+        Value::atom("false"),
+        Value::atom("true"),
+        Value::atom("normal"),
+        Value::atom("high"),
+        Value::atom("false"),
+        Value::atom("true"),
+        Value::atom("error_handler"),
+        Value::atom("process_flag_selected"),
+        Value::small(233),
+        Value::small(233),
+        Value::small(610),
+        Value::small(65_535),
+        Value::small(4_464),
+        Value::small(46_422),
+        Value::small(46_422),
+        Value::small(75_113),
+        Value::map([
+            ("error_logger", Value::atom("true")),
+            ("include_shared_binaries", Value::atom("false")),
+            ("kill", Value::atom("true")),
+            ("size", Value::small(0)),
+        ]),
+        Value::map([
+            ("error_logger", Value::atom("false")),
+            ("include_shared_binaries", Value::atom("true")),
+            ("kill", Value::atom("false")),
+            ("size", Value::small(2_000)),
+        ]),
+        Value::atom("on_heap"),
+        Value::atom("off_heap"),
+        Value::atom("false"),
+        Value::atom("true"),
+        Value::small(0),
+        Value::small(1),
+        Value::small(2),
+        Value::small(3),
+        Value::small(0),
+        Value::small(1),
+        Value::small(2),
+        Value::small(0),
+        Value::small(1),
+        Value::small(0),
+        Value::small(2),
+        Value::small(3),
+    ])
+}
+
+fn expected_invalid() -> Value {
+    let mut rows = vec![
+        Value::tuple([Value::atom("badarg"), Value::atom("badopt")]),
+        Value::tuple([Value::atom("badarg"), Value::atom("badopt")]),
+    ];
+    rows.extend((0..36).map(|_| Value::atom("badarg")));
+    Value::list(rows)
+}
+
+fn expected_invalid_nonmutation() -> Value {
+    Value::tuple([
+        Value::atom("badarg"),
+        Value::atom("false"),
+        Value::atom("true"),
+        Value::atom("badarg"),
+        Value::atom("normal"),
+        Value::atom("high"),
+        Value::atom("badarg"),
+        Value::atom("false"),
+        Value::atom("true"),
+        Value::atom("badarg"),
+        Value::atom("error_handler"),
+        Value::atom("process_flag_selected"),
+        Value::atom("badarg"),
+        Value::small(233),
+        Value::small(610),
+        Value::atom("badarg"),
+        Value::small(65_535),
+        Value::small(42),
+        Value::atom("badarg"),
+        Value::small(46_422),
+        Value::small(75_113),
+        Value::atom("badarg"),
+        Value::map([
+            ("error_logger", Value::atom("true")),
+            ("include_shared_binaries", Value::atom("false")),
+            ("kill", Value::atom("true")),
+            ("size", Value::small(0)),
+        ]),
+        Value::map([
+            ("error_logger", Value::atom("true")),
+            ("include_shared_binaries", Value::atom("false")),
+            ("kill", Value::atom("true")),
+            ("size", Value::small(2_000)),
+        ]),
+        Value::atom("badarg"),
+        Value::atom("on_heap"),
+        Value::atom("off_heap"),
+        Value::atom("badarg"),
+        Value::atom("false"),
+        Value::atom("true"),
+        Value::atom("badarg"),
+        Value::small(0),
+        Value::small(1),
+        Value::atom("badarg"),
+        Value::small(0),
+        Value::small(2),
+    ])
+}
+
+fn run_pinned_otp() -> Option<String> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,{FIXTURE}}}=code:load_abs(\"{}\"), Parent=self(), \
+         Run=fun(F)->P=spawn(fun()->Parent!{{self(),apply({FIXTURE},F,[])}} end), \
+         receive {{P,V}}->V end end, \
+         io:format(\"~0p~n~0p~n~0p~n~0p~n\",[Run(run),Run(invalid), \
+         Run(invalid_nonmutation),Run(tail)]),halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["+S", "1:1", "-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP process_flag oracle");
+    assert!(
+        output.status.success(),
+        "OTP process_flag oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
+}
+
+#[test]
+fn selected_process_flag_matches_supported_otp_surface() {
+    let mut scenario = Scenario::new();
+    assert_eq!(scenario.run("run"), expected_run());
+    assert_eq!(scenario.run("invalid"), expected_invalid());
+    assert_eq!(
+        scenario.run("invalid_nonmutation"),
+        expected_invalid_nonmutation(),
+    );
+    assert_eq!(scenario.run("tail"), Value::atom("false"));
+
+    let Some(otp) = run_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; process_flag differential excluded precisely");
+        return;
+    };
+    assert_eq!(otp, EXPECTED_OTP);
+}
+
+#[test]
+fn selected_process_flag_caught_exceptions_resume_past_large_frame_pressure() {
+    let mut scenario = Scenario::new();
+    assert_eq!(scenario.run("invalid"), expected_invalid());
+}
+
+#[test]
+fn selected_process_flag_bif2_preserves_arbitrary_operands_and_guard_failure() {
+    let mut scenario = ConstructedScenario::new();
+    assert_eq!(scenario.run("x_alias", &[]), Value::small(0));
+    assert_eq!(scenario.run("y_alias", &[]), Value::small(0));
+    assert_eq!(scenario.run("literal", &[]), Value::small(0));
+    assert_eq!(
+        scenario.run("fail_branch", &[]),
+        Value::atom("false"),
+        "the fail-label route preserves X sources and the destination, then proves the invalid transition did not mutate trap_exit",
+    );
+    assert_eq!(
+        scenario.run("monitor_replay", &[]),
+        Value::small(2),
+        "three same-option enables return 0, 1, 2; same-IP materialization must not replay a body",
+    );
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn selected_process_flag_bif2_survives_post_holder_owner_replacement() {
+    assert_eq!(
+        Scheduler::test_take_selected_resident_build_retirement_reports(),
+        0,
+    );
+    let mut scenario = ConstructedScenario::new();
+    let options = erly_etf::Term::Map(vec![(atom("size"), integer(2_000))]);
+    let pid = scenario.spawn("max_map", &[atom("max_heap_size"), options]);
+    scenario
+        .scheduler
+        .test_arm_process_region_term_build_retirement_incident();
+    let result = drive_to_exit(&mut scenario.scheduler, &pid);
+    assert_eq!(
+        result,
+        Value::map([
+            ("error_logger", Value::atom("true")),
+            ("include_shared_binaries", Value::atom("false")),
+            ("kill", Value::atom("true")),
+            ("size", Value::small(0)),
+        ]),
+    );
+    assert_eq!(
+        Scheduler::test_take_selected_resident_build_retirement_reports(),
+        1,
+        "the prepared prior-map terminal replaces its process-region owner after the boxed ProcessFlag holder is installed",
+    );
+    assert_eq!(
+        Scheduler::test_take_selected_resident_build_retirement_reports(),
+        0,
+        "the one-shot replacement incident is neither replayed nor leaked into a later call",
+    );
+}
+
+#[test]
+fn selected_process_flag_bif2_no_fail_owns_exact_badarg_frame() {
+    let mut scenario = ConstructedScenario::new();
+    let pid = scenario.spawn("no_fail", &[]);
+    let (reason, stacktrace) = (0..DRIVE_BUDGET)
+        .find_map(|_| match scenario.scheduler.run_one() {
+            RunResult::Exception(
+                exited,
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+            ) if exited == pid => {
+                let (_class, _flags, reason, stacktrace) = exception.into_parts();
+                Some((decode(reason), decode(stacktrace)))
+            }
+            RunResult::Exited(exited, reason, _) if exited == pid => {
+                panic!("NO_FAIL process_flag caller exited instead of raising: {reason:?}")
+            }
+            RunResult::Exception(exited, error) if exited == pid => {
+                panic!("NO_FAIL process_flag caller raised a non-owned error: {error:?}")
+            }
+            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                panic!("node terminated while driving NO_FAIL process_flag caller")
+            }
+            _ => None,
+        })
+        .expect("NO_FAIL process_flag caller raises within its scheduler budget");
+    assert_eq!(reason, Value::atom("badarg"));
+    let Value::Cons(frame, _) = stacktrace else {
+        panic!("process_flag badarg stacktrace is a nonempty list")
+    };
+    let Value::Tuple(fields) = *frame else {
+        panic!("process_flag badarg top frame is an MFA tuple")
+    };
+    assert_eq!(fields[0], Value::atom("erlang"));
+    assert_eq!(fields[1], Value::atom("process_flag"));
+    assert_eq!(
+        fields[2],
+        Value::list([Value::atom("trap_exit"), Value::small(7)]),
+    );
+}

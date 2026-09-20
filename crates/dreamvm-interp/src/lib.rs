@@ -6865,6 +6865,9 @@ pub enum ResidentStatelessBifSite {
 pub enum ResidentBifTarget {
     /// Stateless lexical inventory row.
     Stateless(BifRef),
+    /// Selected `erlang:process_flag/2` reached through an inline Bif2 with
+    /// arbitrary X, Y, or literal operands.
+    ProcessFlag(dreamvm_process::ProcessBifIndex),
     /// Process-owned dictionary semantics selected by one registered BIF row.
     ProcessDictionary {
         /// Exact table row retained for reduction accounting.
@@ -8257,6 +8260,7 @@ pub struct ResidentProcessBifCall {
     tail: bool,
     owner: ExecutionModuleDispatchBorrow,
     argument_count: usize,
+    materialized_target: Option<PreparedResidentStatelessBifTarget>,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -8300,6 +8304,7 @@ impl core::fmt::Debug for ResidentProcessBifCall {
             .field("fail", &self.fail)
             .field("tail", &self.tail)
             .field("argument_count", &self.argument_count)
+            .field("materialized_target", &self.materialized_target.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -8331,6 +8336,7 @@ impl ResidentProcessBifCall {
             tail,
             owner,
             argument_count,
+            materialized_target,
             _thread_bound,
         } = self;
         let _: &dreamvm_process::ProcessBifIndex = bif;
@@ -8344,6 +8350,7 @@ impl ResidentProcessBifCall {
         let _: &bool = tail;
         let _: &ExecutionModuleDispatchBorrow = owner;
         let _: &usize = argument_count;
+        let _: &Option<PreparedResidentStatelessBifTarget> = materialized_target;
         let _: &core::marker::PhantomData<std::rc::Rc<()>> = _thread_bound;
     }
 }
@@ -13925,7 +13932,8 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
 
     /// Fast-path cache of `Process.flags.save_calls_depth`, synced at slot entry.
     ///
-    /// `Some(N)` when call recording is enabled; `None` when disabled.
+    /// `Some(N)` when call recording is enabled and the process is not
+    /// sensitive; `None` when disabled or suppressed by `sensitive`.
     /// The `CallExt` / `CallExtOnly` dispatch sites check this field first to
     /// decide whether to push onto the `last_calls` ring buffer.  A `None`
     /// here costs a single `Option::is_none()` check -- zero pointer dereferences
@@ -28250,7 +28258,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 && holder.tail == tail
                 && holder.owner.same_dispatch_owner(&owner)
                 && holder.arguments.len() == arguments.len()
-                && holder.terminal.is_some()
+                && (holder.terminal.is_some()
+                    || (matches!(holder.target, ResidentBifTarget::ProcessFlag(_))
+                        && holder.literals_ready))
             {
                 return Ok(());
             }
@@ -28462,6 +28472,27 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             destination,
             fail,
             tail,
+            owner,
+            operands,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_resident_process_flag_operands(
+        &mut self,
+        bif: dreamvm_process::ProcessBifIndex,
+        destination: Register,
+        fail: Label,
+        owner: ExecutionModuleDispatchBorrow,
+        operands: &[Operand],
+    ) -> Result<(), InterpError> {
+        self.prepare_resident_stateless_operands(
+            ResidentBifTarget::ProcessFlag(bif),
+            ResidentStatelessBifSite::Bif,
+            destination,
+            fail,
+            false,
             owner,
             operands,
         )
@@ -29337,6 +29368,70 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             tail,
             owner,
             argument_count,
+            materialized_target: None,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Convert one fully materialized inline process-flag operand cohort into
+    /// the same direct process-BIF call used by CallExt.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn materialized_process_flag_call(
+        &mut self,
+        bif: dreamvm_process::ProcessBifIndex,
+    ) -> Result<ResidentProcessBifCall, ResidentStatelessBifFailure> {
+        let holder = self
+            .resident_stateless_bif
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.resume_ip != self.ip
+            || holder.target != ResidentBifTarget::ProcessFlag(bif)
+            || holder.site != ResidentStatelessBifSite::Bif
+            || holder.tail
+            || !holder.literals_ready
+            || holder.terminal.is_some()
+            || holder.exception.is_some()
+            || holder.arguments.len() != 2
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let target = PreparedResidentStatelessBifTarget {
+            generation: holder.generation,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let resume_ip = holder.resume_ip;
+        let destination = holder.destination;
+        let fail = holder.fail;
+        let site = holder.site;
+        let owner = holder.owner.shared_dispatch_borrow();
+        let argument_count = holder.arguments.len();
+        let prepared_destination = self
+            .reserve_operand_destination(destination)
+            .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
+        let continuation_ip = resume_ip
+            .checked_add(1)
+            .ok_or(ResidentStatelessBifFailure::DestinationReservation)?;
+        let failure_ip = if fail == Label::NO_FAIL {
+            None
+        } else {
+            Some(
+                resolve_label(&owner, fail)
+                    .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?,
+            )
+        };
+        Ok(ResidentProcessBifCall {
+            bif,
+            resume_ip,
+            continuation_ip: Some(continuation_ip),
+            failure_ip,
+            site,
+            destination,
+            prepared_destination,
+            fail,
+            tail: false,
+            owner,
+            argument_count,
+            materialized_target: Some(target),
             _thread_bound: core::marker::PhantomData,
         })
     }
@@ -37248,7 +37343,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     arguments.extend(0..root_count);
                     (arguments.into_boxed_slice(), plan)
                 }
-                ResidentBifTarget::Stateless(_) | ResidentBifTarget::ProcessDictionary { .. } => {
+                ResidentBifTarget::Stateless(_)
+                | ResidentBifTarget::ProcessDictionary { .. }
+                | ResidentBifTarget::ProcessFlag(_) => {
                     unreachable!("only resident compatibility targets enter this branch")
                 }
             };
@@ -37335,15 +37432,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Invoke one selected process BIF directly at its lexical instruction.
     ///
-    /// Arguments are borrowed from the existing X-register prefix through the
-    /// scheduler's sole [`dreamvm_process::ProcessTermContext`]. The returned
-    /// package owns only terminal recipes, retained pins, and the validated
-    /// post-call effect; no resident word or shadow argument cohort escapes.
+    /// Arguments are borrowed from either the existing X-register prefix or
+    /// the exact purpose-specific resident holder for an inline Bif2 site.
+    /// Both sources remain in the process root inventory through terminal
+    /// publication. The returned package owns only terminal recipes, retained
+    /// pins, and the validated post-call effect.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn invoke_direct_process_bif(
         &mut self,
         call: &ResidentProcessBifCall,
+        current_owner: &ExecutionModuleDispatchBorrow,
         context: &dreamvm_process::ProcessTermContext<'_>,
         table: &dreamvm_bif_erlang::ProcessBifTable,
         caller: &Pid,
@@ -37355,14 +37454,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         ),
         ResidentStatelessBifFailure,
     > {
-        if call.resume_ip != self.ip || self.resident_stateless_bif.is_some() {
-            return Err(ResidentStatelessBifFailure::StaleRequest);
-        }
+        self.validate_direct_process_bif_invocation(call, current_owner)?;
         let mut call_backend = ResidentStatelessBifCallBackend::new(true);
-        let Self { x_regs, fcalls, .. } = self;
-        let arguments = x_regs
-            .get(..call.argument_count)
-            .ok_or(ResidentStatelessBifFailure::ForeignOperand)?;
+        let Self {
+            x_regs,
+            resident_stateless_bif,
+            fcalls,
+            ..
+        } = self;
+        let arguments = match call.materialized_target {
+            Some(target) => resident_stateless_bif
+                .as_ref()
+                .filter(|holder| holder.generation == target.generation)
+                .map(|holder| holder.arguments.as_ref())
+                .ok_or(ResidentStatelessBifFailure::ForeignOperand)?,
+            None => x_regs
+                .get(..call.argument_count)
+                .ok_or(ResidentStatelessBifFailure::ForeignOperand)?,
+        };
         let transaction = (|| {
             let asynchronous = {
                 let term_backend = DirectProcessBifTermBackend { arguments, context };
@@ -37425,13 +37534,54 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn direct_process_bif_state_matches(&self, call: &ResidentProcessBifCall) -> bool {
+        let operands_match = match call.materialized_target {
+            Some(target) => self.resident_stateless_bif.as_ref().is_some_and(|holder| {
+                holder.generation == target.generation
+                    && holder.target == ResidentBifTarget::ProcessFlag(call.bif)
+                    && holder.resume_ip == call.resume_ip
+                    && holder.site == ResidentStatelessBifSite::Bif
+                    && call.site == ResidentStatelessBifSite::Bif
+                    && holder.destination == call.destination
+                    && holder.fail == call.fail
+                    && !holder.tail
+                    && !call.tail
+                    && holder.owner.same_dispatch_owner(&call.owner)
+                    && holder.arguments.len() == 2
+                    && call.argument_count == 2
+                    && holder.literals_ready
+                    && holder.terminal.is_none()
+                    && holder.exception.is_none()
+            }),
+            None => {
+                self.resident_stateless_bif.is_none() && call.argument_count <= self.x_regs.len()
+            }
+        };
+        self.ip == call.resume_ip && operands_match
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn validate_direct_process_bif_invocation(
+        &self,
+        call: &ResidentProcessBifCall,
+        current_owner: &ExecutionModuleDispatchBorrow,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        if self.dispatch_module.is_some()
+            || !self.direct_process_bif_state_matches(call)
+            || !call.owner.same_dispatch_owner(current_owner)
+            || !call.owner.same_activated_generation(current_owner)
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn validate_direct_process_bif_call(
         &self,
         call: &ResidentProcessBifCall,
     ) -> Result<(), ResidentStatelessBifFailure> {
-        if self.ip != call.resume_ip
-            || self.resident_stateless_bif.is_some()
-            || call.argument_count > self.x_regs.len()
+        if !self.direct_process_bif_state_matches(call)
             || !self.dispatch_module.as_ref().is_some_and(|owner| {
                 call.owner.same_owner(owner)
                     && call
@@ -37451,6 +37601,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         index: usize,
     ) -> Result<ProcessWord, ResidentStatelessBifFailure> {
         self.validate_direct_process_bif_call(call)?;
+        if let Some(target) = call.materialized_target {
+            return self
+                .resident_stateless_bif
+                .as_ref()
+                .filter(|holder| holder.generation == target.generation)
+                .and_then(|holder| holder.arguments.get(index))
+                .copied()
+                .ok_or(ResidentStatelessBifFailure::StaleRequest);
+        }
         self.x_regs
             .get(index)
             .copied()
@@ -37830,7 +37989,29 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 self.direct_tail_return_pending = true;
             }
         }
+        self.clear_materialized_process_bif_holder(call)?;
         Ok(self.ip)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn clear_materialized_process_bif_holder(
+        &mut self,
+        call: &ResidentProcessBifCall,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let Some(target) = call.materialized_target else {
+            return Ok(());
+        };
+        let holder = self
+            .resident_stateless_bif
+            .take()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.generation != target.generation
+            || holder.target != ResidentBifTarget::ProcessFlag(call.bif)
+        {
+            self.resident_stateless_bif = Some(holder);
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        Ok(())
     }
 
     /// Clear a prepared direct return continuation when fatal containment wins.
@@ -37916,9 +38097,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         call: ResidentProcessBifCall,
     ) -> Result<(), ResidentStatelessBifFailure> {
         self.validate_direct_process_bif_call(&call)?;
-        self.ip = call
+        let failure_ip = call
             .failure_ip
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        self.clear_materialized_process_bif_holder(&call)?;
+        self.ip = failure_ip;
         Ok(())
     }
 
@@ -37934,6 +38117,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if call.has_failure_branch() {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
+        self.clear_materialized_process_bif_holder(&call)?;
         self.install_resident_exception(exception);
         Ok(())
     }
@@ -69462,6 +69646,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 dreamvm_process::ProcessBifContext::from_resident_ops(&mut ctx.resident_ops);
             self.process.invoke_direct_process_bif(
                 &call,
+                &self.cur_module.owner().dispatch_borrow(),
                 term_context,
                 table,
                 &caller,
@@ -71002,8 +71187,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // The opcode `arity` operand and `dest.arity` are the same value for a
         // well-formed CallExtOnly; `dispatch_resolved_mfa` keys on `dest.arity`.
         debug_assert_eq!(*arity, dest.arity);
-        let module_name: &str = module.atom(dest.module).atom().as_str();
-        let func_name: &str = module.atom(dest.function).atom().as_str();
+        let target_module = module.atom(dest.module);
+        let target_function = module.atom(dest.function);
+        let module_name: &str = target_module.atom().as_str();
+        let func_name: &str = target_function.atom().as_str();
+        if self.process.save_calls_depth.is_some()
+            && let Some(ctx) = self.proc_ctx.as_deref_mut()
+        {
+            let cur_pid = self.process.pid.clone();
+            ctx.resident_ops.record_last_call(
+                &cur_pid,
+                target_module.clone(),
+                target_function.clone(),
+                dest.arity,
+            );
+        }
         // Resolve the MFA through the shared dispatch choke-point (tail
         // site). On `FallThrough` run the CallExtOnly-specific user-module /
         // autoload Fallback 3 below.
@@ -71637,6 +71835,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         dst: &Register,
         _module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
+        let process_index = self.bif_table.process_bif_index(*bif).and_then(|index| {
+            self.proc_ctx.as_deref().and_then(|ctx| {
+                ctx.process_bif_table
+                    .entry_view(index)
+                    .filter(|entry| {
+                        entry.module == "erlang"
+                            && entry.function == "process_flag"
+                            && entry.arity == 2
+                    })
+                    .and_then(|_| ctx.process_bif_table.selected_index(index))
+            })
+        });
+        if let Some(process_index) = process_index {
+            self.process.prepare_resident_process_flag_operands(
+                process_index,
+                *dst,
+                *fail,
+                self.cur_module.owner().dispatch_borrow(),
+                &[a.clone(), b.clone()],
+            )?;
+            let call = self.process.materialized_process_flag_call(process_index)?;
+            return self.dispatch_direct_process_bif(call);
+        }
         self.dispatch_resident_stateless_opcode(*bif, &[a.clone(), b.clone()], *dst, *fail, false)
     }
 

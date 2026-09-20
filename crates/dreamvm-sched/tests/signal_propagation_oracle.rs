@@ -45,14 +45,39 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_code_server::ActivatedExecutionModule;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::BifVisibility;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_ir::lower;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_ir::{
     DreamModule, FunctionIr, Instruction, Label, ModuleValue, Operand, PortableModuleAtomImage,
     Register,
 };
-use dreamvm_process::{ExitReason, ProcessStatus, SpawnOpts};
-use dreamvm_sched::{EntryPoint, InterpError, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, Pid, Ref, ReprView, Term};
+use dreamvm_process::SpawnOpts;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_process::{ExitReason, ProcessStatus};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_sched::InterpError;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_sched::{CrossSchedSignal, SchedulerExitReason};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::BifResolver;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::OwnedTerm;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::Ref;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{AtomIndex, Pid};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{ReprView, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -69,6 +94,7 @@ use dreamvm_term::{AtomIndex, Pid, Ref, ReprView, Term};
 ///            Return
 /// Label(2):  Wait { start: L1 }
 /// ```
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn recv_any_module(
     scheduler: &mut Scheduler,
     mod_suffix: &str,
@@ -129,12 +155,51 @@ fn recv_any_module(
 }
 
 /// Construct a fresh `Scheduler`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn make_sched() -> Scheduler {
     Scheduler::new(AtomTable::default(), BifTable::new())
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_bif_table() -> BifTable {
+    fn unexpected_fixture_bif<'call>(
+        call: &mut NativeCall<'call>,
+        _args: BifArgs<'call>,
+    ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+        call.raise(ExceptionSpec::Badarg)
+            .expect("the fixture-only selected terminal installs")
+    }
+
+    let mut table = BifTable::new();
+    table.extend_process_bif_resolver();
+    let missing = dreamvm_bif_erlang::CANONICAL_BIFS
+        .iter()
+        .copied()
+        .filter(|&(module, function, arity)| {
+            table
+                .resolve_bif(&Atom::known(module), &Atom::known(function), arity)
+                .is_none()
+        })
+        .map(|(module, function, arity)| BifRegistration {
+            module,
+            function,
+            arity,
+            cost_model: BifCostModel::Constant(1),
+            func: unexpected_fixture_bif,
+            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+            capability: None,
+            visibility: BifVisibility::Public,
+            native_impl: env!("CARGO_PKG_NAME"),
+            origin: module_path!(),
+        })
+        .collect::<Vec<_>>();
+    table.extend_entries(missing);
+    table
+}
+
 /// Spawn a receive-any process and run it until it parks (Waiting).
 /// Returns the PID.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn spawn_parked(sched: &mut Scheduler, mod_suffix: &str) -> Pid {
     let (module, func_idx) = recv_any_module(sched, mod_suffix);
     let pid = sched.spawn_activated_module(
@@ -164,12 +229,14 @@ fn spawn_parked(sched: &mut Scheduler, mod_suffix: &str) -> Pid {
 }
 
 /// Mint a fresh reference in the scheduler's VM identity domain.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn make_ref(sched: &Scheduler) -> Ref {
     sched.process_services().mint_ref()
 }
 
 /// Drive the scheduler, returning when `pid` exits. Panics if no exit in
 /// `budget` slots -- guards against infinite loops in broken scenarios.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn drive_to_exit(sched: &mut Scheduler, pid: &Pid, budget: usize) -> RunResult {
     for _ in 0..budget {
         let r = sched.run_one();
@@ -180,6 +247,90 @@ fn drive_to_exit(sched: &mut Scheduler, pid: &Pid, budget: usize) -> RunResult {
         }
     }
     panic!("process {pid:?} did not exit within {budget} slots")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_process_flag_trap_exit_converts_linked_abnormal_exit() {
+    let bifs = selected_bif_table();
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+        "process_flag_selected",
+    ))
+    .expect("parse selected process_flag fixture");
+    let module = lower(&repr, &bifs).expect("lower selected trap_exit fixture");
+    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate selected trap_exit fixture");
+    let function = scheduler
+        .atom_table()
+        .intern("trap_exit_consumer")
+        .expect("intern selected trap_exit entry");
+    let target = scheduler.spawn_activated_module(
+        module,
+        EntryPoint {
+            function,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    loop {
+        match scheduler.run_one() {
+            RunResult::Waiting(pid) if pid == target => break,
+            RunResult::Exception(pid, error) if pid == target => {
+                panic!("selected trap_exit caller raised before flag commitment: {error:?}")
+            }
+            RunResult::Exited(pid, reason, value) if pid == target => {
+                panic!(
+                    "selected trap_exit caller exited before flag commitment: {reason:?} {value:?}"
+                )
+            }
+            RunResult::Drained => panic!("selected trap_exit caller did not commit the flag"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        scheduler.test_with_resident(&target, |process| process.flags.trap_exit),
+        Some(true),
+        "the real process_flag/2 call commits before the linked exit arrives",
+    );
+
+    let source = scheduler.test_admit_resident(SpawnOpts::default());
+    assert!(
+        scheduler.test_with_resident_ops(|residents| residents.link(&target, &source)),
+        "the live source links to the real BEAM target",
+    );
+    scheduler
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::Exit {
+            target: target.clone(),
+            from: source,
+            reason: OwnedTerm::portable_atom(erly_symbols::Atom::known("boom")),
+            link_exit: true,
+            priority: false,
+        });
+
+    let mut terminal = None;
+    for _ in 0..100 {
+        let result = scheduler.run_one();
+        if matches!(
+            &result,
+            RunResult::Exited(pid, ..) | RunResult::Exception(pid, ..) if pid == &target
+        ) {
+            terminal = Some(result);
+            break;
+        }
+    }
+    match terminal.expect("selected trap_exit consumer reaches a terminal") {
+        RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == target => {
+            assert_eq!(
+                value.as_portable_atom().map(|atom| atom.as_str()),
+                Some("trapped"),
+                "the linked abnormal exit becomes the EXIT tuple consumed by BEAM",
+            );
+        }
+        other => panic!("selected trap_exit consumer did not exit normally: {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -195,6 +346,7 @@ fn drive_to_exit(sched: &mut Scheduler, pid: &Pid, budget: usize) -> RunResult {
 //   - Partner stays alive and never receives any EXIT message.
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
 fn linked_normal_exit_is_noop_for_non_trapping() {
     // Two processes: A (receives any msg), B (also parked).
@@ -265,6 +417,7 @@ fn linked_normal_exit_is_noop_for_non_trapping() {
 //   - A then matches and exits normally itself (recv any).
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
 fn linked_normal_exit_delivers_message_when_trapping() {
     let mut sched = make_sched();
@@ -308,6 +461,7 @@ fn linked_normal_exit_delivers_message_when_trapping() {
 //   - A dies with reason `boom` (RunResult::Exception).
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
 fn linked_abnormal_exit_kills_non_trapping_partner() {
     let mut sched = make_sched();
@@ -357,6 +511,7 @@ fn linked_abnormal_exit_kills_non_trapping_partner() {
 //   - A receives {'EXIT', B, crash} in mailbox; matches it; exits normally.
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
 fn linked_abnormal_exit_delivers_message_when_trapping() {
     let mut sched = make_sched();
@@ -400,6 +555,7 @@ fn linked_abnormal_exit_delivers_message_when_trapping() {
 //   - A then matches the DOWN message and exits normally.
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
 fn monitor_down_delivered_when_target_exits() {
     let mut sched = make_sched();
@@ -445,6 +601,7 @@ fn monitor_down_delivered_when_target_exits() {
 //   - A stays parked, mailbox remains empty.
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
 fn demonitor_before_exit_suppresses_down() {
     let mut sched = make_sched();
@@ -512,6 +669,7 @@ fn demonitor_before_exit_suppresses_down() {
 //   - Signal queue is scrubbed; A's mailbox remains empty after draining.
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
 fn demonitor_flush_scrubs_inflight_down() {
     let mut sched = make_sched();
@@ -593,6 +751,7 @@ fn demonitor_flush_scrubs_inflight_down() {
 //     {'EXIT', B, bang} in mailbox -> A receives it -> exits normally.
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
 fn trap_exit_flip_after_link_before_drain() {
     let mut sched = make_sched();
@@ -655,6 +814,7 @@ fn trap_exit_flip_after_link_before_drain() {
 //   - A matches it and exits normally.
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
 fn link_propagated_kill_is_trappable() {
     let mut sched = make_sched();
@@ -699,6 +859,7 @@ fn link_propagated_kill_is_trappable() {
 //   - Both A and C match the DOWN and exit normally.
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
 fn multiple_monitors_all_receive_down() {
     let mut sched = make_sched();
@@ -771,6 +932,7 @@ fn multiple_monitors_all_receive_down() {
 
 /// Build a `DreamModule` whose `run/0` returns the atom `ok` immediately --
 /// no receive, no yield. Models a process body that finishes promptly.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn return_ok_module(
     scheduler: &mut Scheduler,
 ) -> (std::sync::Arc<ActivatedExecutionModule>, AtomIndex) {
@@ -816,6 +978,7 @@ fn return_ok_module(
     (module, func_name)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
 fn self_exit_kill_at_tail_dies_killed_not_normal() {
     use dreamvm_process::Signal;

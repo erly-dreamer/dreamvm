@@ -1542,6 +1542,12 @@ impl Scheduler {
             .with_resident(pid, |process| !process.pending_introspect_is_empty())
             .unwrap_or(false);
         if pending_introspect {
+            let trap_parked_requester = self
+                .kernel
+                .with_resident(pid, |process| {
+                    process.status == ProcessStatus::TrapWaiting && process.pending_trap.is_some()
+                })
+                .unwrap_or(false);
             let resume_target = self
                 .kernel
                 .with_resident(
@@ -1551,12 +1557,12 @@ impl Scheduler {
                 .unwrap_or(false);
             match self.kernel.complete_parked_selected_introspect(pid) {
                 Ok(true) => {
-                    if resume_target {
+                    if resume_target && !trap_parked_requester {
                         self.kernel.with_rescheduled_resident_mut(pid, |process| {
                             process.status = ProcessStatus::Waiting;
                         });
                     }
-                    if resume_target {
+                    if trap_parked_requester {
                         let _ = self.kernel.publish_pending_trap(pid);
                     }
                 }
@@ -2104,9 +2110,8 @@ impl Scheduler {
         if retired.is_empty() {
             return;
         }
-        let mut containment = crate::process_kernel::contain_failed_resident_staged_front(
-            retired, None,
-        );
+        let mut containment =
+            crate::process_kernel::contain_failed_resident_staged_front(retired, None);
         if let Err(incident) = self.kernel.with_resident_owner(|owner| {
             crate::process_kernel::commit_contained_staged_failures(owner, &mut containment)
         }) {
@@ -2308,10 +2313,7 @@ impl Scheduler {
 
     /// Apply the production taskless pending-work observation for selected
     /// integration evidence without first folding resident arrival work.
-    #[cfg(all(
-        feature = "term-heap-kernel-migration",
-        feature = "test-observability"
-    ))]
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
     #[doc(hidden)]
     pub fn test_taskless_pending_limit_reached(
         &mut self,
@@ -2982,10 +2984,7 @@ impl Scheduler {
                 not(feature = "term-heap-kernel-migration")
             ))]
             let is_wake = matches!(&signal, CrossSchedSignal::Wake { .. });
-            #[cfg(all(
-                feature = "test-observability",
-                feature = "term-heap-kernel-migration"
-            ))]
+            #[cfg(all(feature = "test-observability", feature = "term-heap-kernel-migration"))]
             let is_wake = false;
             let target_pid = signal.target();
             if target_pid
@@ -8104,9 +8103,10 @@ impl Scheduler {
         if installed.is_none() {
             return;
         }
-        self.kernel.with_rescheduled_resident_mut(&fiber, |process| {
-            process.status = ProcessStatus::Runnable;
-        });
+        self.kernel
+            .with_rescheduled_resident_mut(&fiber, |process| {
+                process.status = ProcessStatus::Runnable;
+            });
     }
 
     /// Cross one selected resolver request into a private `whereis_name/1`
@@ -8227,9 +8227,10 @@ impl Scheduler {
         if installed.is_none() {
             return;
         }
-        self.kernel.with_rescheduled_resident_mut(&fiber, |process| {
-            process.status = ProcessStatus::Runnable;
-        });
+        self.kernel
+            .with_rescheduled_resident_mut(&fiber, |process| {
+                process.status = ProcessStatus::Runnable;
+            });
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -8444,9 +8445,10 @@ impl Scheduler {
         if installed.is_none() {
             return;
         }
-        self.kernel.with_rescheduled_resident_mut(&fiber, |process| {
-            process.status = ProcessStatus::Runnable;
-        });
+        self.kernel
+            .with_rescheduled_resident_mut(&fiber, |process| {
+                process.status = ProcessStatus::Runnable;
+            });
     }
 
     /// Route a transient applier's raised exception without first collapsing
@@ -12612,8 +12614,7 @@ impl Scheduler {
                 }
             })
             .is_some()
-        {
-        }
+        {}
     }
 
     fn forward_dist_event_to_current_owner(&self, event: &DistEvent) -> bool {
@@ -12771,11 +12772,8 @@ impl Scheduler {
                 match dreamvm_nif::SelectedEncodeRecipe::try_from_owned(source) {
                     Ok(recipe) => {
                         let (owned, plan) = recipe.into_parts();
-                        completion.state = Some(SelectedTraceDeliveredMarkerState::Build {
-                            route,
-                            owned,
-                            plan,
-                        });
+                        completion.state =
+                            Some(SelectedTraceDeliveredMarkerState::Build { route, owned, plan });
                     }
                     Err(failure) => {
                         let dreamvm_nif::SelectedEncodeFailure {
@@ -12784,10 +12782,8 @@ impl Scheduler {
                             rejection: _,
                         } = failure;
                         drop(owned_roles);
-                        completion.state = Some(SelectedTraceDeliveredMarkerState::Source {
-                            route,
-                            source,
-                        });
+                        completion.state =
+                            Some(SelectedTraceDeliveredMarkerState::Source { route, source });
                     }
                 }
                 self.io
@@ -12810,10 +12806,8 @@ impl Scheduler {
                                 "selected trace marker build contained a retirement panic"
                             );
                         }
-                        completion.state = Some(SelectedTraceDeliveredMarkerState::Owned {
-                            route,
-                            message,
-                        });
+                        completion.state =
+                            Some(SelectedTraceDeliveredMarkerState::Owned { route, message });
                         self.io
                             .trace_delivered_completion_rx
                             .restore_front(completion);
@@ -12822,11 +12816,8 @@ impl Scheduler {
                         owned,
                         plan,
                     }) => {
-                        completion.state = Some(SelectedTraceDeliveredMarkerState::Build {
-                            route,
-                            owned,
-                            plan,
-                        });
+                        completion.state =
+                            Some(SelectedTraceDeliveredMarkerState::Build { route, owned, plan });
                         self.io
                             .trace_delivered_completion_rx
                             .restore_front(completion);
@@ -12848,16 +12839,12 @@ impl Scheduler {
                     message,
                 ) {
                     Ok(message) => {
-                        completion.state = Some(SelectedTraceDeliveredMarkerState::Staged {
-                            route,
-                            message,
-                        });
+                        completion.state =
+                            Some(SelectedTraceDeliveredMarkerState::Staged { route, message });
                     }
                     Err(message) => {
-                        completion.state = Some(SelectedTraceDeliveredMarkerState::Owned {
-                            route,
-                            message,
-                        });
+                        completion.state =
+                            Some(SelectedTraceDeliveredMarkerState::Owned { route, message });
                     }
                 }
                 self.io
@@ -12866,9 +12853,7 @@ impl Scheduler {
             }
             SelectedTraceDeliveredMarkerState::Staged { route, message } => {
                 completion.state = Some(match route.prepare_user_message_recover(message) {
-                    Ok(publication) => {
-                        SelectedTraceDeliveredMarkerState::Prepared { publication }
-                    }
+                    Ok(publication) => SelectedTraceDeliveredMarkerState::Prepared { publication },
                     Err((route, message)) => {
                         SelectedTraceDeliveredMarkerState::Staged { route, message }
                     }

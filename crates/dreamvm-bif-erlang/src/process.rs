@@ -37,8 +37,8 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use dreamvm_bif_macro::bif;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
-    BifArgs, BifCostModel as SelectedBifCostModel, ExceptionSpec, NativeCall, TermRef,
-    TermRefListItem, TermRefListVisit,
+    BifArgAccessRejection, BifArgs, BifCostModel as SelectedBifCostModel, ExceptionSpec,
+    NativeCall, TermRef, TermRefListItem, TermRefListVisit,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_bif_traits::{EnvBifFn, EnvBifRegistration, EnvOps};
@@ -59,17 +59,20 @@ use dreamvm_error::{
 // `exit_signal/{2,3}`, `alias/{0,1}`, `unalias/1`) carry explicit submits.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{
-    ExitReason, MonitorNodesOpts, MonitorRef, NameRegError, OutgoingMonitorTarget, ProcessBifFn,
+    ExitReason, MonitorRef, NameRegError, OutgoingMonitorTarget, ProcessBifFn,
     ProcessBifRegistration, ProcessStatus, ResidentOps, SpawnIntent, SpawnLimitError,
 };
-use dreamvm_process::{NodeTypeOpt, ProcessPriority, RegName, SpawnOpts};
+use dreamvm_process::{MonitorNodesOpts, NodeTypeOpt, ProcessPriority, RegName, SpawnOpts};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::{
     ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedDistSpawnTicketProducer,
     SelectedIntrospectRequest, SelectedProcessBifFn, SelectedProcessBifRegistration,
+    SelectedProcessFlag,
 };
 #[cfg(test)]
 use dreamvm_process::{ProcessTable, Signal};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::LexicalTermClass;
 use dreamvm_term::{
     Arena, AtomIndex, LocalTextRefKind, OffHeapTerm, Pid, Port, Ref, ReprOwned, ReprView, Term,
 };
@@ -4612,6 +4615,342 @@ fn bif_erts_internal_flush_monitor_messages(
 // ---------------------------------------------------------------------------
 // erlang:process_flag/2
 // ---------------------------------------------------------------------------
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedProcessFlagParseFailure {
+    Badarg,
+    BadOption,
+    SystemLimit,
+    Invariant,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_process_flag_projection_failure(
+    rejection: dreamvm_term::RegionSetTermProjectionRejection,
+) -> SelectedProcessFlagParseFailure {
+    match rejection {
+        dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
+            SelectedProcessFlagParseFailure::SystemLimit
+        }
+        dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed
+        | dreamvm_term::RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+        | dreamvm_term::RegionSetTermProjectionRejection::TraversalControlMismatch => {
+            SelectedProcessFlagParseFailure::Invariant
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_process_flag_access_failure(
+    rejection: BifArgAccessRejection,
+) -> SelectedProcessFlagParseFailure {
+    match rejection {
+        BifArgAccessRejection::Projection(rejection) => {
+            selected_process_flag_projection_failure(rejection)
+        }
+        BifArgAccessRejection::OutOfRange { .. }
+        | BifArgAccessRejection::Resident(_)
+        | BifArgAccessRejection::BackendInvariant => SelectedProcessFlagParseFailure::Invariant,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_process_flag_bool(value: TermRef<'_>) -> Result<bool, SelectedProcessFlagParseFailure> {
+    match value
+        .as_atom()
+        .map_err(selected_process_flag_projection_failure)?
+        .as_ref()
+        .map(Atom::as_str)
+    {
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        _ => Err(SelectedProcessFlagParseFailure::Badarg),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_process_flag_nonnegative(
+    value: TermRef<'_>,
+) -> Result<usize, SelectedProcessFlagParseFailure> {
+    value
+        .as_small()
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or(SelectedProcessFlagParseFailure::Badarg)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_atom_map_atom(
+    map: TermRef<'_>,
+    key: &'static str,
+    pair_limit: usize,
+) -> Result<Option<Atom>, SelectedProcessFlagParseFailure> {
+    let key = Atom::known(key);
+    match map
+        .atom_map_scalar(&key, pair_limit)
+        .map_err(selected_process_flag_projection_failure)?
+    {
+        None => Ok(None),
+        Some((Some(value), None)) => Ok(Some(value)),
+        Some(_) => Err(SelectedProcessFlagParseFailure::Badarg),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_max_heap_size(
+    value: TermRef<'_>,
+) -> Result<SelectedProcessFlag, SelectedProcessFlagParseFailure> {
+    if let Some(size) = value.as_small() {
+        let size = usize::try_from(size).map_err(|_| SelectedProcessFlagParseFailure::Badarg)?;
+        return Ok(SelectedProcessFlag::MaxHeapSize {
+            size: (size != 0).then_some(size),
+            kill: None,
+            error_logger: None,
+            include_shared_binaries: None,
+        });
+    }
+    let LexicalTermClass::Map { pairs } = value
+        .class()
+        .map_err(selected_process_flag_projection_failure)?
+    else {
+        return Err(SelectedProcessFlagParseFailure::Badarg);
+    };
+    let size = match value
+        .atom_map_scalar(&Atom::known("size"), pairs)
+        .map_err(selected_process_flag_projection_failure)?
+    {
+        Some((None, Some(size))) => {
+            usize::try_from(size).map_err(|_| SelectedProcessFlagParseFailure::Badarg)?
+        }
+        _ => return Err(SelectedProcessFlagParseFailure::Badarg),
+    };
+    let bool_option = |key: &'static str| -> Result<Option<bool>, SelectedProcessFlagParseFailure> {
+        match selected_atom_map_atom(value, key, pairs)? {
+            None => Ok(None),
+            Some(value) if value.as_str() == "true" => Ok(Some(true)),
+            Some(value) if value.as_str() == "false" => Ok(Some(false)),
+            Some(_) => Err(SelectedProcessFlagParseFailure::Badarg),
+        }
+    };
+    Ok(SelectedProcessFlag::MaxHeapSize {
+        size: (size != 0).then_some(size),
+        kill: bool_option("kill")?,
+        error_logger: bool_option("error_logger")?,
+        include_shared_binaries: bool_option("include_shared_binaries")?,
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_monitor_nodes_options(
+    flag: TermRef<'_>,
+) -> Result<Option<MonitorNodesOpts>, SelectedProcessFlagParseFailure> {
+    let class = flag
+        .class()
+        .map_err(selected_process_flag_projection_failure)?;
+    let LexicalTermClass::Tuple { arity } = class else {
+        return Ok(None);
+    };
+    if arity != 2 {
+        return Err(SelectedProcessFlagParseFailure::BadOption);
+    }
+    let tag = flag
+        .with_tuple_element(0, |tag| tag.as_atom())
+        .map_err(selected_process_flag_projection_failure)?
+        .ok_or(SelectedProcessFlagParseFailure::Invariant)?
+        .map_err(selected_process_flag_projection_failure)?
+        .ok_or(SelectedProcessFlagParseFailure::BadOption)?;
+    if tag.as_str() != "monitor_nodes" {
+        return Err(SelectedProcessFlagParseFailure::BadOption);
+    }
+    let options = flag
+        .with_tuple_element(1, |options| {
+            let class = options
+                .class()
+                .map_err(selected_process_flag_projection_failure)?;
+            if matches!(class, LexicalTermClass::Nil) {
+                return Ok(MonitorNodesOpts::BARE);
+            }
+            let LexicalTermClass::Map { pairs } = class else {
+                return Err(SelectedProcessFlagParseFailure::Badarg);
+            };
+            let mut known = 0usize;
+            let option_bool =
+                |key: &'static str| -> Result<Option<bool>, SelectedProcessFlagParseFailure> {
+                    selected_atom_map_atom(options, key, pairs)?.map_or(Ok(None), |value| {
+                        match value.as_str() {
+                            "true" => Ok(Some(true)),
+                            "false" => Ok(Some(false)),
+                            _ => Err(SelectedProcessFlagParseFailure::Badarg),
+                        }
+                    })
+                };
+            let list = match option_bool("list")? {
+                None => false,
+                Some(true) => {
+                    known += 1;
+                    true
+                }
+                Some(false) => return Err(SelectedProcessFlagParseFailure::Badarg),
+            };
+            let conn_id = match option_bool("connection_id")? {
+                None => false,
+                Some(value) => {
+                    known += 1;
+                    value
+                }
+            };
+            let reason = match option_bool("nodedown_reason")? {
+                None => false,
+                Some(value) => {
+                    known += 1;
+                    value
+                }
+            };
+            let node_type = match selected_atom_map_atom(options, "node_type", pairs)? {
+                None => NodeTypeOpt::None,
+                Some(value) => {
+                    known += 1;
+                    match value.as_str() {
+                        "visible" => NodeTypeOpt::Visible,
+                        "hidden" => NodeTypeOpt::Hidden,
+                        "all" => NodeTypeOpt::All,
+                        _ => return Err(SelectedProcessFlagParseFailure::Badarg),
+                    }
+                }
+            };
+            if known != pairs {
+                return Err(SelectedProcessFlagParseFailure::Badarg);
+            }
+            Ok(MonitorNodesOpts {
+                info_map: !list,
+                conn_id,
+                node_type,
+                reason,
+            })
+        })
+        .map_err(selected_process_flag_projection_failure)?
+        .ok_or(SelectedProcessFlagParseFailure::Invariant)??;
+    Ok(Some(options))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_process_flag_plan(
+    args: BifArgs<'_>,
+) -> Result<SelectedProcessFlag, SelectedProcessFlagParseFailure> {
+    args.with_term_ref_pair(0, 1, |flag, value| {
+        if let Some(options) = selected_monitor_nodes_options(flag)? {
+            return Ok(SelectedProcessFlag::MonitorNodes {
+                enabled: selected_process_flag_bool(value)?,
+                options,
+            });
+        }
+        let flag = flag
+            .as_atom()
+            .map_err(selected_process_flag_projection_failure)?
+            .ok_or(SelectedProcessFlagParseFailure::BadOption)?;
+        Ok(match flag.as_str() {
+            "trap_exit" => SelectedProcessFlag::TrapExit(selected_process_flag_bool(value)?),
+            "priority" => {
+                let value = value
+                    .as_atom()
+                    .map_err(selected_process_flag_projection_failure)?
+                    .ok_or(SelectedProcessFlagParseFailure::Badarg)?;
+                SelectedProcessFlag::Priority(match value.as_str() {
+                    "max" => ProcessPriority::Max,
+                    "high" => ProcessPriority::High,
+                    "normal" => ProcessPriority::Normal,
+                    "low" => ProcessPriority::Low,
+                    _ => return Err(SelectedProcessFlagParseFailure::Badarg),
+                })
+            }
+            "async_dist" => SelectedProcessFlag::AsyncDist(selected_process_flag_bool(value)?),
+            "error_handler" => SelectedProcessFlag::ErrorHandler(
+                value
+                    .as_atom()
+                    .map_err(selected_process_flag_projection_failure)?
+                    .ok_or(SelectedProcessFlagParseFailure::Badarg)?,
+            ),
+            "min_heap_size" => {
+                SelectedProcessFlag::MinHeapSize(selected_process_flag_nonnegative(value)?)
+            }
+            "fullsweep_after" => SelectedProcessFlag::FullsweepAfter(
+                selected_process_flag_nonnegative(value)? as u16 as u32,
+            ),
+            "min_bin_vheap_size" => {
+                SelectedProcessFlag::MinBinVheapSize(selected_process_flag_nonnegative(value)?)
+            }
+            "max_heap_size" => return selected_max_heap_size(value),
+            "message_queue_data" => {
+                let value = value
+                    .as_atom()
+                    .map_err(selected_process_flag_projection_failure)?
+                    .ok_or(SelectedProcessFlagParseFailure::Badarg)?;
+                SelectedProcessFlag::MessageQueueDataOffHeap(match value.as_str() {
+                    "on_heap" => false,
+                    "off_heap" => true,
+                    _ => return Err(SelectedProcessFlagParseFailure::Badarg),
+                })
+            }
+            "sensitive" => SelectedProcessFlag::Sensitive(selected_process_flag_bool(value)?),
+            "monitor_nodes" => SelectedProcessFlag::MonitorNodes {
+                enabled: selected_process_flag_bool(value)?,
+                options: MonitorNodesOpts::BARE,
+            },
+            "save_calls" => {
+                let depth = selected_process_flag_nonnegative(value)?;
+                if depth > 10_000 {
+                    return Err(SelectedProcessFlagParseFailure::Badarg);
+                }
+                SelectedProcessFlag::SaveCalls(depth)
+            }
+            _ => return Err(SelectedProcessFlagParseFailure::BadOption),
+        })
+    })
+    .map_err(selected_process_flag_access_failure)?
+}
+
+/// Selected current-process authority for `erlang:process_flag/2`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erlang",
+    name = "process_flag",
+    arity = 2,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_process_flag_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let plan = match selected_process_flag_plan(args) {
+        Ok(plan) => plan,
+        Err(rejection) => {
+            let exception = match rejection {
+                SelectedProcessFlagParseFailure::Badarg => ExceptionSpec::Badarg,
+                SelectedProcessFlagParseFailure::BadOption => ExceptionSpec::BadOption,
+                SelectedProcessFlagParseFailure::SystemLimit => ExceptionSpec::SystemLimit,
+                SelectedProcessFlagParseFailure::Invariant => ExceptionSpec::RustPanic,
+            };
+            return call
+                .raise(exception)
+                .expect("an invalid process flag leaves the exception terminal available");
+        }
+    };
+    let outcome = call
+        .return_atom(args, Atom::known("ok"))
+        .unwrap_or_else(|_| {
+            call.raise(ExceptionSpec::SystemLimit)
+                .expect("a rejected process-flag terminal leaves the exception terminal available")
+        });
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        process
+            .select_process_flag(plan)
+            .expect("one selected process BIF installs at most one effect");
+    }
+    outcome
+}
 
 /// `erlang:process_flag/2` -- set a process flag.
 ///

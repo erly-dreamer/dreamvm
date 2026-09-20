@@ -32,15 +32,20 @@ is in OTP. OTP's `max_heap_size` check charges young usage (queued on-heap
 message words counted once, per `erl_gc.c::young_gen_usage`) plus the
 prospective new heap block the collection would allocate, so C BEAM kills a
 mailbox-flooded process once roughly twice its queued words exceed the limit.
-DREAM matches that observable: on-heap messages are charged as live heap
-words (the arena homes them in the receiver's young region, OTP's
-direct-on-heap shape) plus a structural inbox walk that stands in for the
-prospective-block term, landing within one message of C BEAM's kill point
-(locked by the `dream_max_heap_size_mailbox_diff` differential). Off-heap
-message fragments contribute zero; an off-heap mailbox has no
-`max_heap_size` backstop in either VM. A `max_heap_size` breach follows the
-process flag's `kill` and `error_logger` settings and uses OTP's `killed`
-exit reason when it terminates the process.
+DREAM matches that observable independently of its physical mailbox
+representation. The default arena homes on-heap messages in the receiver's
+young region and adds a structural inbox walk as the prospective-block
+surrogate, landing within one message of C BEAM's kill point (locked by the
+`dream_max_heap_size_mailbox_diff` differential). Its detached off-heap
+fragments contribute zero. The selected runtime instead stores both modes in
+one RegionSet representation. After collection it subtracts the direct graph
+words and refcounted-binary payload reachable exclusively from the verified
+queued-message and live sequence-trace-label roots. A graph also reached from
+an ordinary process root remains charged. Physical capacity still retains the
+uniform graph, while parallel semantic limits exclude the off-heap mailbox.
+Thus the mailbox itself supplies no `max_heap_size` backstop in off-heap mode
+in either VM. A breach follows the process flag's `kill` and `error_logger`
+settings and uses OTP's `killed` exit reason when it terminates the process.
 
 This accounting is intentionally above `dreamvm-mailbox`: the value crate and
 `dreamvm-process::Inbox` do not decide runtime policy.
@@ -106,6 +111,18 @@ The scheduler integration suite covers these behaviors:
 - the same typed overflow reason is observed in BEAM-capable and native-only
   feature modes.
 
-The process-model fixtures separately cover on-heap `max_heap_size` accounting
-and the off-heap exclusion. Configuration tests verify that absent and zero
-values disable the cap and positive values reach the scheduler unchanged.
+Four selected real-fixture tests pin the representation-neutral boundary:
+
+- `max_heap_size_on_heap_mailbox_flood_is_killed` proves that an on-heap flood
+  reaches the configured kill action;
+- `max_heap_size_off_heap_mailbox_flood_survives` proves that the same queued
+  payload is excluded in off-heap mode;
+- `selected_off_heap_mailbox_semantic_reservation_ignores_physical_storage`
+  proves that the next allocation reservation uses semantic rather than
+  RegionSet physical capacity; and
+- `selected_off_heap_mailbox_shared_binary_is_excluded_from_max_heap` proves
+  that `include_shared_binaries` does not re-charge binary payload reachable
+  exclusively from the off-heap mailbox.
+
+Configuration tests verify that absent and zero values disable the cap and
+positive values reach the scheduler unchanged.

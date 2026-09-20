@@ -397,7 +397,12 @@ fn collection_refreshes_the_exact_map_update_workspace_after_root_rewrite() {
     assert_ordered(
         collect,
         &[
-            ".compact_stopped_roots(lease, kind, &mut words)?;",
+            "let commit = self.region_set.compact_stopped_roots_with_excluded_range(",
+            "lease,",
+            "kind,",
+            "&mut words,",
+            "excluded_roots,",
+            ")?;",
             "roots.slots_mut().zip(words.iter().copied())",
             "**slot = word;",
             "post_collection.run(&self.region_set, lease, &words);",

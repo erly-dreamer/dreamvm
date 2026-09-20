@@ -322,6 +322,24 @@ pub enum TermRefWalkVisit {
 }
 
 impl TermRef<'_> {
+    /// Project the BEAM-visible family without exposing resident storage.
+    pub fn class(self) -> Result<dreamvm_term::LexicalTermClass, RegionSetTermProjectionRejection> {
+        self.joined.class()
+    }
+
+    /// Project one exact atom-keyed map value as an atom or small integer.
+    ///
+    /// The nested option distinguishes a missing key from a present value
+    /// outside those scalar families. `pair_limit` bounds the semantic map
+    /// walk before any key is inspected.
+    pub fn atom_map_scalar(
+        self,
+        key: &Atom,
+        pair_limit: usize,
+    ) -> Result<Option<(Option<Atom>, Option<i64>)>, RegionSetTermProjectionRejection> {
+        self.joined.atom_map_scalar(key, pair_limit)
+    }
+
     /// Project a signed small integer.
     #[must_use]
     pub fn as_small(self) -> Option<i64> {

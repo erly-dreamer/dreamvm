@@ -41,8 +41,10 @@ use dreamvm_error::{
     TrapCompletion, TrapFuture,
 };
 use dreamvm_ir::{DreamModule, Instruction, lower};
-use dreamvm_process::{ProcessExecutionRootKind, ProcessPriority, ProcessStatus, SpawnOpts};
-use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason, SchedulerSet};
+#[cfg(feature = "test-observability")]
+use dreamvm_process::ProcessPriority;
+use dreamvm_process::{ProcessExecutionRootKind, ProcessStatus, SpawnOpts};
+use dreamvm_sched::{InterpError, RunResult, Scheduler, SchedulerExitReason, SchedulerSet};
 #[cfg(feature = "test-observability")]
 use dreamvm_term::RegionSetTermBuildRejection;
 use dreamvm_term::{
@@ -1622,5 +1624,83 @@ fn sensitive_list_scrubs_messages_queue_length_and_dictionary_only_together() {
         singleton[3],
         Value::tuple(vec![Value::atom("message_queue_len"), Value::Small(1),]),
         "without a messages item, OTP reports the sensitive target's physical queue length"
+    );
+}
+
+#[test]
+fn selected_save_calls_records_real_external_calls_in_process_info() {
+    let table = fixture_bif_table();
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+        "process_flag_selected",
+    ))
+    .expect("parse selected process_flag fixture");
+    let module = lower(&repr, &table).expect("lower save_calls fixture");
+    let mut scheduler = Scheduler::new(AtomTable::default(), table);
+    let owner = scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate save_calls fixture");
+    let pid = scheduler.spawn_activated_module(
+        owner,
+        dreamvm_sched::EntryPoint {
+            function: scheduler
+                .atom_table()
+                .intern("save_calls_consumer")
+                .expect("intern save_calls entry"),
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+    let value = (0..DRIVE_BUDGET)
+        .find_map(|_| match scheduler.run_one() {
+            RunResult::Exited(exit, SchedulerExitReason::Normal, value) if exit == pid => {
+                Some(value)
+            }
+            RunResult::Exception(exit, InterpError::OwnedUncaughtException(error))
+                if exit == pid =>
+            {
+                let (_, flags, reason, _) = error.into_parts();
+                panic!(
+                    "selected save_calls caller raised: flags={flags:?} reason={:?}",
+                    decode_owned(reason),
+                )
+            }
+            RunResult::Exception(exit, error) if exit == pid => {
+                panic!("selected save_calls caller raised framework error: {error:?}")
+            }
+            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                panic!("node terminated while driving selected save_calls caller")
+            }
+            _ => None,
+        })
+        .expect("selected save_calls caller exits within its scheduler budget");
+    let decoded = decode_owned(value);
+    assert_eq!(
+        decoded,
+        Value::tuple(vec![
+            Value::atom("last_calls"),
+            Value::Cons(
+                Box::new(Value::tuple(vec![
+                    Value::atom("process_flag_selected"),
+                    Value::atom("save_calls_mark"),
+                    Value::Small(1),
+                ])),
+                Box::new(Value::Cons(
+                    Box::new(Value::tuple(vec![
+                        Value::atom("process_flag_selected"),
+                        Value::atom("save_calls_mark"),
+                        Value::Small(1),
+                    ])),
+                    Box::new(Value::Cons(
+                        Box::new(Value::tuple(vec![
+                            Value::atom("erlang"),
+                            Value::atom("process_info"),
+                            Value::Small(2),
+                        ])),
+                        Box::new(Value::Nil),
+                    )),
+                )),
+            ),
+        ]),
+        "process_info(last_calls) reads the ring populated after real process_flag/2",
     );
 }

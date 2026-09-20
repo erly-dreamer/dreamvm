@@ -1922,6 +1922,67 @@ pub struct RegionSetCollectionReport {
     pub young_binary_leases: usize,
     /// Reachable old-generation BinRef-equivalent lease records.
     pub old_binary_leases: usize,
+    /// Exact reachability attributable only to the caller-selected root
+    /// subrange. The values are zero when no subrange was selected.
+    pub excluded: RegionSetCollectionExcludedReachability,
+}
+
+/// One contiguous root subrange whose exclusive graph reachability is
+/// observed during a stopped RegionSet collection.
+///
+/// The collector validates the range against the complete mutable root view
+/// before it withdraws the owner. A range may be empty, including at the end
+/// of the root view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct RegionSetCollectionRootRange {
+    start: usize,
+    len: usize,
+}
+
+impl RegionSetCollectionRootRange {
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn new(start: usize, len: usize) -> Self {
+        Self { start, len }
+    }
+
+    fn checked_end(self, root_count: usize) -> Option<usize> {
+        self.start
+            .checked_add(self.len)
+            .filter(|end| *end <= root_count)
+    }
+}
+
+/// Exact direct-word and binary-payload reachability attributable only to one
+/// selected root subrange.
+///
+/// A graph reachable from both an ordinary root and an excluded root is not
+/// counted here. The `before` fields describe the source generations. The
+/// `after` fields describe the generations after the selected collection
+/// transition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct RegionSetCollectionExcludedReachability {
+    /// Young direct words reached only from the selected roots before GC.
+    pub young_direct_words_before: usize,
+    /// Old direct words reached only from the selected roots before GC.
+    pub old_direct_words_before: usize,
+    /// Young binary payload words reached only from the selected roots before
+    /// GC.
+    pub young_binary_words_before: usize,
+    /// Old binary payload words reached only from the selected roots before
+    /// GC.
+    pub old_binary_words_before: usize,
+    /// Young direct words reached only from the selected roots after GC.
+    pub young_direct_words_after: usize,
+    /// Old direct words reached only from the selected roots after GC.
+    pub old_direct_words_after: usize,
+    /// Young binary payload words reached only from the selected roots after
+    /// GC.
+    pub young_binary_words_after: usize,
+    /// Old binary payload words reached only from the selected roots after GC.
+    pub old_binary_words_after: usize,
 }
 
 /// Irreversible successful RegionSet collection publication.
@@ -1947,6 +2008,15 @@ pub enum RegionSetCollectionRejection {
         index: usize,
         /// Exact shallow owner or word rejection.
         rejection: RegionRootValidationRejection,
+    },
+    /// The selected attribution range does not fit the complete root view.
+    RootRange {
+        /// First requested root ordinal.
+        start: usize,
+        /// Number of roots in the requested range.
+        len: usize,
+        /// Number of roots in the complete mutable view.
+        roots: usize,
     },
     /// Scratch or replacement allocation failed before publication.
     AllocationFailure,
@@ -15091,6 +15161,7 @@ struct B5CollectionReport {
     cold_references_rewritten: usize,
     region_set_allocations_live_before_swap: usize,
     binary_vheap: B5BinaryVHeapScan,
+    excluded: RegionSetCollectionExcludedReachability,
 }
 
 /// Exact reachable BinRef-equivalent totals produced by the live private B5
@@ -15141,6 +15212,7 @@ impl B5BinaryVHeapScan {
     }
 }
 
+#[derive(Clone)]
 struct B5Reachability {
     young_object_starts: Vec<u8>,
     old_object_starts: Vec<u8>,
@@ -18007,6 +18079,31 @@ impl RegionSetOwner {
         kind: RegionSetCollectionKind,
         roots: &mut [ExecutionWord],
     ) -> Result<RegionSetCollectionCommit, RegionSetCollectionRejection> {
+        self.compact_stopped_roots_with_excluded_range(lease, kind, roots, None)
+    }
+
+    /// Compact from one complete root view while attributing graph
+    /// reachability exclusive to one contiguous root subrange.
+    ///
+    /// The range is validated before the owner is withdrawn. It affects only
+    /// the scalar report; every root remains live and is rewritten normally.
+    #[doc(hidden)]
+    pub fn compact_stopped_roots_with_excluded_range(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        roots: &mut [ExecutionWord],
+        excluded: Option<RegionSetCollectionRootRange>,
+    ) -> Result<RegionSetCollectionCommit, RegionSetCollectionRejection> {
+        if let Some(range) = excluded
+            && range.checked_end(roots.len()).is_none()
+        {
+            return Err(RegionSetCollectionRejection::RootRange {
+                start: range.start,
+                len: range.len,
+                roots: roots.len(),
+            });
+        }
         let identity = self
             .root_scan_identity(lease)
             .map_err(RegionSetCollectionRejection::TermDomain)?;
@@ -18032,7 +18129,7 @@ impl RegionSetOwner {
         let owner = Self {
             handle: Some(handle),
         };
-        match owner.collect_stopped_for(lease, input, kind.into()) {
+        match owner.collect_stopped_for(lease, input, kind.into(), excluded) {
             Ok(mut success) => {
                 self.handle = success.owner.handle.take();
                 roots.copy_from_slice(&success.roots);
@@ -18047,6 +18144,7 @@ impl RegionSetOwner {
                     old_binary_words: success.report.binary_vheap.old_words,
                     young_binary_leases: success.report.binary_vheap.young_leases,
                     old_binary_leases: success.report.binary_vheap.old_leases,
+                    excluded: success.report.excluded,
                 };
                 Ok(RegionSetCollectionCommit {
                     report,
@@ -27671,6 +27769,7 @@ impl RegionSetOwner {
             None,
             roots,
             B5CollectionMode::Preserve,
+            None,
             RelocationFaultSelector::default(),
         )
     }
@@ -27680,8 +27779,15 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         roots: Box<[ExecutionWord]>,
         mode: B5CollectionMode,
+        excluded: Option<RegionSetCollectionRootRange>,
     ) -> Result<B5CollectionSuccess, B5CollectionFailure> {
-        self.collect_stopped_inner(Some(lease), roots, mode, RelocationFaultSelector::default())
+        self.collect_stopped_inner(
+            Some(lease),
+            roots,
+            mode,
+            excluded,
+            RelocationFaultSelector::default(),
+        )
     }
 
     #[cfg(test)]
@@ -27694,6 +27800,7 @@ impl RegionSetOwner {
             None,
             roots,
             B5CollectionMode::Preserve,
+            None,
             RelocationFaultSelector::selected(fault),
         )
     }
@@ -27703,6 +27810,7 @@ impl RegionSetOwner {
         lease: Option<&SchedulerTermLease>,
         roots: Box<[ExecutionWord]>,
         mode: B5CollectionMode,
+        excluded: Option<RegionSetCollectionRootRange>,
         faults: RelocationFaultSelector,
     ) -> Result<B5CollectionSuccess, B5CollectionFailure> {
         if self.is_empty() == Ok(true) {
@@ -27723,13 +27831,15 @@ impl RegionSetOwner {
                     cold_references_rewritten: 0,
                     region_set_allocations_live_before_swap: 1,
                     binary_vheap: B5BinaryVHeapScan::default(),
+                    excluded: RegionSetCollectionExcludedReachability::default(),
                 },
                 retirement_incident: None,
             });
         }
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.relocation_attempts += 1);
-        let prepared = match self.prepare_stopped_collection(lease, &roots, mode, &faults) {
+        let prepared = match self.prepare_stopped_collection(lease, &roots, mode, excluded, &faults)
+        {
             Ok(prepared) => prepared,
             Err(rejection) => {
                 return Err(B5CollectionFailure {
@@ -30046,6 +30156,7 @@ impl RegionSetOwner {
         lease: Option<&SchedulerTermLease>,
         roots: &[ExecutionWord],
         mode: B5CollectionMode,
+        excluded_range: Option<RegionSetCollectionRootRange>,
         faults: &RelocationFaultSelector,
     ) -> Result<PreparedB5Collection, B5RelocationRejection> {
         faults.check(RelocationFaultPoint::BeforePlanning)?;
@@ -30066,7 +30177,87 @@ impl RegionSetOwner {
         } else {
             roots
         };
-        let reachability = trace_b5_reachability(&source, traced_roots)?;
+        let (reachability, excluded) = match excluded_range {
+            None => (
+                trace_b5_reachability(&source, traced_roots)?,
+                RegionSetCollectionExcludedReachability::default(),
+            ),
+            Some(range) => {
+                let excluded_end = range
+                    .checked_end(roots.len())
+                    .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+                let (mut reachability, mut pending, mut origins, traversal_bound) =
+                    new_b5_reachability_trace(&source, traced_roots.len())?;
+                let mut cursor = 0_usize;
+
+                // Trace every ordinary root first. A graph shared by an
+                // ordinary root and the selected subrange is marked here and
+                // therefore cannot appear in the later exclusive delta.
+                extend_b5_reachability(
+                    &source,
+                    &mut reachability,
+                    &mut pending,
+                    &mut cursor,
+                    &mut origins,
+                    traversal_bound,
+                    roots[..range.start]
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(index, word)| (word, RelocationWordLocation::Root(index)))
+                        .chain(roots[excluded_end..].iter().copied().enumerate().map(
+                            |(index, word)| {
+                                (word, RelocationWordLocation::Root(excluded_end + index))
+                            },
+                        )),
+                )?;
+                let ordinary = b5_reachability_totals(&source, &reachability)?;
+
+                // Extend the same mark state with the selected roots. The
+                // cumulative difference is exact exclusive reachability,
+                // including graph and binary aliases.
+                extend_b5_reachability(
+                    &source,
+                    &mut reachability,
+                    &mut pending,
+                    &mut cursor,
+                    &mut origins,
+                    traversal_bound,
+                    roots[range.start..excluded_end]
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(index, word)| {
+                            (word, RelocationWordLocation::Root(range.start + index))
+                        }),
+                )?;
+                let with_excluded = b5_reachability_totals(&source, &reachability)?;
+                let exclusive = checked_reachability_difference(with_excluded, ordinary)?;
+
+                // Minor collection keeps every old object alive implicitly.
+                // Add those roots only after attribution so an implicit old
+                // root cannot erase old-space exclusivity.
+                if mode == B5CollectionMode::Minor {
+                    extend_b5_reachability(
+                        &source,
+                        &mut reachability,
+                        &mut pending,
+                        &mut cursor,
+                        &mut origins,
+                        traversal_bound,
+                        traced_roots[roots.len()..].iter().copied().enumerate().map(
+                            |(index, word)| {
+                                (word, RelocationWordLocation::Root(roots.len() + index))
+                            },
+                        ),
+                    )?;
+                }
+                (
+                    reachability,
+                    excluded_reachability_after_collection(exclusive, mode)?,
+                )
+            }
+        };
         let expected_binary_vheap = reachability.binary_vheap.after_collection(mode)?;
         faults.check(RelocationFaultPoint::AfterReachability)?;
         let collection = B5CollectionPlan::prepare(&source, &reachability, mode)?;
@@ -30161,6 +30352,7 @@ impl RegionSetOwner {
                 cold_references_rewritten: work.cold_references_validated,
                 region_set_allocations_live_before_swap: 2,
                 binary_vheap: expected_binary_vheap,
+                excluded,
             },
             retirement: source.retirement_plan(),
         })
@@ -41402,31 +41594,72 @@ fn trace_b5_reachability(
     source: &LiveB5Source<'_>,
     roots: &[ExecutionWord],
 ) -> Result<B5Reachability, B5RelocationRejection> {
-    let traversal_bound = b5_trace_traversal_bound(source, roots.len())?;
+    let (mut reachability, mut pending, mut origin_allocations, traversal_bound) =
+        new_b5_reachability_trace(source, roots.len())?;
+    let mut cursor = 0;
+    extend_b5_reachability(
+        source,
+        &mut reachability,
+        &mut pending,
+        &mut cursor,
+        &mut origin_allocations,
+        traversal_bound,
+        roots
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, word)| (word, RelocationWordLocation::Root(index))),
+    )?;
+    Ok(reachability)
+}
+
+fn new_b5_reachability_trace(
+    source: &LiveB5Source<'_>,
+    root_bound: usize,
+) -> Result<
+    (
+        B5Reachability,
+        Vec<(ExecutionWord, RelocationWordLocation)>,
+        HashSet<OtpHamtAllocationIdentity>,
+        usize,
+    ),
+    B5RelocationRejection,
+> {
+    let traversal_bound = b5_trace_traversal_bound(source, root_bound)?;
     let mut pending = Vec::new();
     pending
         .try_reserve_exact(traversal_bound)
         .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-    for (index, word) in roots.iter().copied().enumerate() {
-        push_b5_trace_work(
-            &mut pending,
-            traversal_bound,
-            (word, RelocationWordLocation::Root(index)),
-        )?;
-    }
-
-    let mut reachability = B5Reachability {
+    let reachability = B5Reachability {
         young_object_starts: zeroed_trace_marks(source.descriptor.young_len)?,
         old_object_starts: zeroed_trace_marks(source.descriptor.old_len)?,
         descriptors: zeroed_trace_marks(source.descriptor.cold_len)?,
         binary_vheap: B5BinaryVHeapScan::default(),
     };
-    let mut origin_allocations = HashSet::<OtpHamtAllocationIdentity>::new();
-    let mut cursor = 0_usize;
+    Ok((
+        reachability,
+        pending,
+        HashSet::<OtpHamtAllocationIdentity>::new(),
+        traversal_bound,
+    ))
+}
 
-    while cursor < pending.len() {
-        let (word, location) = pending[cursor];
-        cursor += 1;
+fn extend_b5_reachability(
+    source: &LiveB5Source<'_>,
+    reachability: &mut B5Reachability,
+    pending: &mut Vec<(ExecutionWord, RelocationWordLocation)>,
+    cursor: &mut usize,
+    origin_allocations: &mut HashSet<OtpHamtAllocationIdentity>,
+    traversal_bound: usize,
+    roots: impl IntoIterator<Item = (ExecutionWord, RelocationWordLocation)>,
+) -> Result<(), B5RelocationRejection> {
+    for (word, location) in roots {
+        push_b5_trace_work(pending, traversal_bound, (word, location))?;
+    }
+
+    while *cursor < pending.len() {
+        let (word, location) = pending[*cursor];
+        *cursor += 1;
         match word
             .decode()
             .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?
@@ -41479,11 +41712,7 @@ fn trace_b5_reachability(
                                     location: field_location,
                                     error,
                                 })?;
-                            push_b5_trace_work(
-                                &mut pending,
-                                traversal_bound,
-                                (child, field_location),
-                            )?;
+                            push_b5_trace_work(pending, traversal_bound, (child, field_location))?;
                         }
                     }
                     DirectKind::Boxed => {
@@ -41557,7 +41786,7 @@ fn trace_b5_reachability(
                                             }
                                         })?;
                                     push_b5_trace_work(
-                                        &mut pending,
+                                        pending,
                                         traversal_bound,
                                         (child, field_location),
                                     )?;
@@ -41655,7 +41884,7 @@ fn trace_b5_reachability(
                             descriptor.children.slots.iter().copied().enumerate()
                         {
                             push_b5_trace_work(
-                                &mut pending,
+                                pending,
                                 traversal_bound,
                                 (
                                     child,
@@ -41676,7 +41905,7 @@ fn trace_b5_reachability(
                             descriptor.children.slots.iter().copied().enumerate()
                         {
                             push_b5_trace_work(
-                                &mut pending,
+                                pending,
                                 traversal_bound,
                                 (
                                     child,
@@ -41770,7 +41999,7 @@ fn trace_b5_reachability(
                                     .enumerate()
                                 {
                                     push_b5_trace_work(
-                                        &mut pending,
+                                        pending,
                                         traversal_bound,
                                         (
                                             child,
@@ -41800,7 +42029,7 @@ fn trace_b5_reachability(
                         };
                         source.validate_match_context_source(descriptor, source_location)?;
                         push_b5_trace_work(
-                            &mut pending,
+                            pending,
                             traversal_bound,
                             (descriptor.source, source_location),
                         )?;
@@ -41814,7 +42043,7 @@ fn trace_b5_reachability(
                             descriptor.children.slots.iter().copied().enumerate()
                         {
                             push_b5_trace_work(
-                                &mut pending,
+                                pending,
                                 traversal_bound,
                                 (
                                     child,
@@ -41830,7 +42059,117 @@ fn trace_b5_reachability(
             }
         }
     }
-    Ok(reachability)
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct B5ReachabilityTotals {
+    young_direct_words: usize,
+    old_direct_words: usize,
+    binary_vheap: B5BinaryVHeapScan,
+}
+
+fn reachable_direct_words(
+    source: &LiveB5Source<'_>,
+    reachability: &B5Reachability,
+    space: DirectSpace,
+) -> Result<usize, B5RelocationRejection> {
+    let mut words = 0_usize;
+    let mut index = 0_usize;
+    let live_len = direct_live_len(source, space);
+    while index < live_len {
+        let end = direct_object_end(source, space, index)?;
+        if reachability.object_marks(space).get(index).copied() == Some(1) {
+            words = words
+                .checked_add(end - index)
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+        }
+        index = end;
+    }
+    Ok(words)
+}
+
+fn b5_reachability_totals(
+    source: &LiveB5Source<'_>,
+    reachability: &B5Reachability,
+) -> Result<B5ReachabilityTotals, B5RelocationRejection> {
+    Ok(B5ReachabilityTotals {
+        young_direct_words: reachable_direct_words(source, reachability, DirectSpace::Young)?,
+        old_direct_words: reachable_direct_words(source, reachability, DirectSpace::Old)?,
+        binary_vheap: reachability.binary_vheap,
+    })
+}
+
+fn checked_reachability_difference(
+    after: B5ReachabilityTotals,
+    before: B5ReachabilityTotals,
+) -> Result<B5ReachabilityTotals, B5RelocationRejection> {
+    Ok(B5ReachabilityTotals {
+        young_direct_words: after
+            .young_direct_words
+            .checked_sub(before.young_direct_words)
+            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
+        old_direct_words: after
+            .old_direct_words
+            .checked_sub(before.old_direct_words)
+            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
+        binary_vheap: B5BinaryVHeapScan {
+            young_words: after
+                .binary_vheap
+                .young_words
+                .checked_sub(before.binary_vheap.young_words)
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
+            old_words: after
+                .binary_vheap
+                .old_words
+                .checked_sub(before.binary_vheap.old_words)
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
+            young_leases: after
+                .binary_vheap
+                .young_leases
+                .checked_sub(before.binary_vheap.young_leases)
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
+            old_leases: after
+                .binary_vheap
+                .old_leases
+                .checked_sub(before.binary_vheap.old_leases)
+                .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
+        },
+    })
+}
+
+fn excluded_reachability_after_collection(
+    before: B5ReachabilityTotals,
+    mode: B5CollectionMode,
+) -> Result<RegionSetCollectionExcludedReachability, B5RelocationRejection> {
+    let after_binary = before.binary_vheap.after_collection(mode)?;
+    let (young_direct_words_after, old_direct_words_after) = match mode {
+        B5CollectionMode::Preserve => (before.young_direct_words, before.old_direct_words),
+        B5CollectionMode::Minor => (
+            0,
+            before
+                .old_direct_words
+                .checked_add(before.young_direct_words)
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
+        ),
+        B5CollectionMode::Full | B5CollectionMode::Hibernate => (
+            before
+                .young_direct_words
+                .checked_add(before.old_direct_words)
+                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
+            0,
+        ),
+    };
+    Ok(RegionSetCollectionExcludedReachability {
+        young_direct_words_before: before.young_direct_words,
+        old_direct_words_before: before.old_direct_words,
+        young_binary_words_before: before.binary_vheap.young_words,
+        old_binary_words_before: before.binary_vheap.old_words,
+        young_direct_words_after,
+        old_direct_words_after,
+        young_binary_words_after: after_binary.young_words,
+        old_binary_words_after: after_binary.old_words,
+    })
 }
 
 fn scan_reachable_binary_leases(
@@ -65874,6 +66213,7 @@ mod tests {
                 cold_references_rewritten: 6,
                 region_set_allocations_live_before_swap: 2,
                 binary_vheap: B5BinaryVHeapScan::default(),
+                excluded: RegionSetCollectionExcludedReachability::default(),
             }
         );
         let snapshot = test_lifecycle();
@@ -66181,7 +66521,7 @@ mod tests {
             let fixture = binary_graph_fixture(&domain);
             let success = fixture
                 .owner
-                .collect_stopped_for(&domain.lease, fixture.roots, mode)
+                .collect_stopped_for(&domain.lease, fixture.roots, mode, None)
                 .unwrap_or_else(|failure| {
                     panic!(
                         "collection mode {mode:?} retains the binary graph: {:?}",
@@ -66267,6 +66607,7 @@ mod tests {
                     &domain.lease,
                     vec![external_word(1), external_word(2)].into_boxed_slice(),
                     mode,
+                    None,
                 )
                 .ok()
                 .expect("nested HAMT owners follow the same generation transition");
@@ -66318,6 +66659,7 @@ mod tests {
                     &domain.lease,
                     vec![nil_word(), ExecutionWord::small(7).unwrap()].into_boxed_slice(),
                     mode,
+                    None,
                 )
                 .ok()
                 .expect("a fully dead source publishes a fresh header-only owner");
@@ -66338,6 +66680,156 @@ mod tests {
             assert_eq!(lifecycle.relocation_commits, 1);
             success.owner.close();
         }
+    }
+
+    #[test]
+    fn collection_exclusion_counts_only_graphs_private_to_the_selected_range_before_minor_old_roots()
+     {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let young = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let old = owner
+            .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Cons)
+            .unwrap();
+        let mut roots = vec![young, young, old];
+
+        let commit = owner
+            .compact_stopped_roots_with_excluded_range(
+                &domain.lease,
+                RegionSetCollectionKind::Minor,
+                &mut roots,
+                Some(RegionSetCollectionRootRange::new(1, 2)),
+            )
+            .unwrap();
+
+        assert_eq!(
+            commit.report.excluded,
+            RegionSetCollectionExcludedReachability {
+                young_direct_words_before: 0,
+                old_direct_words_before: 2,
+                young_binary_words_before: 0,
+                old_binary_words_before: 0,
+                young_direct_words_after: 0,
+                old_direct_words_after: 2,
+                young_binary_words_after: 0,
+                old_binary_words_after: 0,
+            },
+            "the duplicated young graph is shared with an ordinary root, while the old cons remains exclusive even though minor GC later adds implicit old roots"
+        );
+        owner.close();
+    }
+
+    #[test]
+    fn collection_exclusion_tracks_binary_payload_across_a_full_generation_transition() {
+        let domain = Domain::new();
+        let fixture = binary_graph_fixture(&domain);
+        let BinaryGraphFixture {
+            mut owner,
+            payload,
+            old_binary_index,
+            ..
+        } = fixture;
+        let old_binary = owner
+            .direct_execution_word_for_test(DirectSpace::Old, old_binary_index, DirectKind::Boxed)
+            .unwrap();
+        let mut roots = vec![nil_word(), old_binary];
+
+        let commit = owner
+            .compact_stopped_roots_with_excluded_range(
+                &domain.lease,
+                RegionSetCollectionKind::Full,
+                &mut roots,
+                Some(RegionSetCollectionRootRange::new(1, 1)),
+            )
+            .unwrap();
+        let payload_words = payload.len() / BEAM_WORD_BYTES;
+        assert_eq!(commit.report.excluded.old_direct_words_before, 6);
+        assert_eq!(commit.report.excluded.young_direct_words_after, 6);
+        assert_eq!(commit.report.excluded.old_direct_words_after, 0);
+        assert_eq!(
+            (
+                commit.report.excluded.young_binary_words_before,
+                commit.report.excluded.old_binary_words_before,
+                commit.report.excluded.young_binary_words_after,
+                commit.report.excluded.old_binary_words_after,
+            ),
+            (0, payload_words, payload_words, 0)
+        );
+        owner.close();
+    }
+
+    #[test]
+    fn collection_exclusion_does_not_charge_a_binary_shared_with_an_ordinary_root() {
+        let domain = Domain::new();
+        let fixture = binary_graph_fixture(&domain);
+        let BinaryGraphFixture {
+            mut owner,
+            old_binary_index,
+            ..
+        } = fixture;
+        let old_binary = owner
+            .direct_execution_word_for_test(DirectSpace::Old, old_binary_index, DirectKind::Boxed)
+            .unwrap();
+        let mut roots = vec![old_binary, old_binary];
+
+        let commit = owner
+            .compact_stopped_roots_with_excluded_range(
+                &domain.lease,
+                RegionSetCollectionKind::Full,
+                &mut roots,
+                Some(RegionSetCollectionRootRange::new(1, 1)),
+            )
+            .unwrap();
+
+        assert_eq!(
+            commit.report.excluded,
+            RegionSetCollectionExcludedReachability::default(),
+            "a binary graph retained by an ordinary root is not mailbox-exclusive"
+        );
+        owner.close();
+    }
+
+    #[test]
+    fn collection_exclusion_accepts_empty_ranges_and_rejects_invalid_ranges_before_withdrawal() {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let root = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let mut roots = vec![root];
+        let original = roots.clone();
+
+        assert_eq!(
+            owner.compact_stopped_roots_with_excluded_range(
+                &domain.lease,
+                RegionSetCollectionKind::Full,
+                &mut roots,
+                Some(RegionSetCollectionRootRange::new(1, 1)),
+            ),
+            Err(RegionSetCollectionRejection::RootRange {
+                start: 1,
+                len: 1,
+                roots: 1,
+            })
+        );
+        assert_eq!(roots, original, "range rejection cannot rewrite a root");
+
+        let root_count = roots.len();
+        let commit = owner
+            .compact_stopped_roots_with_excluded_range(
+                &domain.lease,
+                RegionSetCollectionKind::Full,
+                &mut roots,
+                Some(RegionSetCollectionRootRange::new(root_count, 0)),
+            )
+            .expect("the same owner remains usable and an end-position empty range is valid");
+        assert_eq!(
+            commit.report.excluded,
+            RegionSetCollectionExcludedReachability::default()
+        );
+        owner.close();
     }
 
     #[test]

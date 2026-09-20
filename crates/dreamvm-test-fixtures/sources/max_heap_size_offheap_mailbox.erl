@@ -23,13 +23,20 @@
 %% `erl_process.h:1650-1652` (`FS_OFF_HEAP_MSGQ`), `erl_gc.c:616` (the fold is
 %% guarded on `FS_ON_HEAP_MSGQ`).
 -module(max_heap_size_offheap_mailbox).
--export([run/0, victim/1]).
+-export([
+    run/0,
+    selected_victim/0,
+    selected_reservation_victim/0,
+    selected_shared_binary_victim/0,
+    victim/1
+]).
 
 run() ->
     Self = self(),
     Big = lists:seq(1, 300),
     Victim = spawn(fun() -> victim(Self) end),
     Ref = erlang:monitor(process, Victim),
+    receive {ready, Victim} -> ok end,
     [Victim ! {m, Big} || _ <- lists:seq(1, 60)],
     Victim ! go,
     receive
@@ -51,8 +58,81 @@ run() ->
 victim(Parent) ->
     process_flag(message_queue_data, off_heap),
     process_flag(max_heap_size, #{size => 4000, kill => true, error_logger => false}),
+    Parent ! {ready, self()},
     receive
         go -> ok
     end,
     erlang:garbage_collect(),
     Parent ! {ack, self()}.
+
+%% Harness-spawned selected-runtime twin. The Rust oracle supplies the same
+%% flood through the production stable-ingress route, so this entry needs no
+%% in-VM spawn/1 precursor.
+selected_victim() ->
+    process_flag(message_queue_data, off_heap),
+    process_flag(max_heap_size, #{size => 4000, kill => true, error_logger => false}),
+    receive
+        go -> ok
+    end,
+    true = erts_internal:garbage_collect(major),
+    survived.
+
+%% After a full collection, the queued off-heap graph occupies RegionSet
+%% storage but not the BEAM-semantic heap. The bytecode's 301-word tuple
+%% reservation remains below this process's 4000-word max even though the
+%% mailbox-inflated physical region has already crossed that limit.
+selected_reservation_victim() ->
+    process_flag(message_queue_data, off_heap),
+    process_flag(max_heap_size, #{size => 4000, kill => true, error_logger => false}),
+    receive
+        go -> ok
+    end,
+    true = erts_internal:garbage_collect(major),
+    {
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok,
+        ok, ok, ok, ok, ok, ok, ok, ok, ok, ok
+    }.
+
+%% A shared binary reachable only from the off-heap inbox remains outside
+%% max_heap_size even when include_shared_binaries is true.
+selected_shared_binary_victim() ->
+    process_flag(message_queue_data, off_heap),
+    process_flag(max_heap_size, #{
+        size => 4000,
+        kill => true,
+        error_logger => false,
+        include_shared_binaries => true
+    }),
+    receive
+        go -> ok
+    end,
+    true = erts_internal:garbage_collect(major),
+    survived.

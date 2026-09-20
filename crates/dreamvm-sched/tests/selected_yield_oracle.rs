@@ -368,3 +368,95 @@ fn selected_yield_returns_true_and_reschedules_before_both_continuations() {
     assert_eq!(lines.next(), Some("true"));
     assert_eq!(lines.next(), None);
 }
+
+#[test]
+fn selected_process_flag_priority_controls_the_next_requeue() {
+    let table = fixture_bif_table();
+    let process_flag = table
+        .resolve_process_bif_index(&Atom::known("erlang"), &Atom::known("process_flag"), 2)
+        .expect("selected process_flag/2 resolves to its process slot");
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+        "process_flag_selected",
+    ))
+    .expect("parse selected process_flag fixture");
+    let module = lower(&repr, &table).expect("lower selected priority fixture");
+    assert!(
+        function_body(&module, "priority_consumer")
+            .iter()
+            .any(|instruction| {
+                let Instruction::CallExt { arity: 2, dest } = instruction else {
+                    return false;
+                };
+                module
+                    .atom(dest.module)
+                    .is_some_and(|atom| atom.as_str() == "erlang")
+                    && module
+                        .atom(dest.function)
+                        .is_some_and(|atom| atom.as_str() == "process_flag")
+                    && dest.process_bif_index() == Some(process_flag)
+            }),
+        "the real BEAM caller retains its selected process_flag/2 external call",
+    );
+
+    let mut scheduler = Scheduler::new(AtomTable::default(), table);
+    let owner = scheduler
+        .activate_portable_module(Arc::new(module))
+        .expect("activate selected priority fixture");
+    let raise = scheduler.spawn_activated_module(
+        Arc::clone(&owner),
+        EntryPoint {
+            function: scheduler
+                .atom_table()
+                .intern("priority_consumer")
+                .expect("intern raise entry"),
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+    let peer = scheduler.spawn_activated_module(
+        owner,
+        EntryPoint {
+            function: scheduler
+                .atom_table()
+                .intern("priority_peer")
+                .expect("intern peer entry"),
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+
+    let mut yielded = false;
+    for _ in 0..DRIVE_BUDGET {
+        match scheduler.run_one() {
+            RunResult::Yielded(pid) if pid == raise => {
+                yielded = true;
+                break;
+            }
+            RunResult::Exited(pid, reason, value) if pid == raise => {
+                panic!("the priority caller exited before its explicit yield: {reason:?} {value:?}")
+            }
+            RunResult::Exception(pid, error) if pid == raise => {
+                panic!("the priority caller raised before its explicit yield: {error:?}")
+            }
+            _ => continue,
+        }
+    }
+    assert!(yielded, "the priority caller reaches its explicit yield");
+    assert_eq!(
+        scheduler.test_with_resident(&raise, |process| process.flags.priority),
+        Some(dreamvm_process::ProcessPriority::High),
+        "the real process_flag call commits high priority before requeue",
+    );
+    let second = scheduler.run_one();
+    let RunResult::Exited(second_pid, SchedulerExitReason::Normal, second_value) = second else {
+        panic!("the high-priority caller must run again before its normal peer: {second:?}")
+    };
+    assert_eq!(second_pid, raise);
+    assert_eq!(decode(second_value), vec![Token::Atom("raised".to_owned())]);
+    let third = scheduler.run_one();
+    let RunResult::Exited(third_pid, SchedulerExitReason::Normal, third_value) = third else {
+        panic!("the normal peer must run after the high-priority caller exits: {third:?}")
+    };
+    assert_eq!(third_pid, peer);
+    assert_eq!(decode(third_value), vec![Token::Atom("peer".to_owned())]);
+}

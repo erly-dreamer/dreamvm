@@ -662,16 +662,17 @@ impl Scheduler {
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         {
-        let wake = crate::CrossSchedSignal::Wake {
-            target: waiter.clone(),
-        };
-        if !self.kernel.try_route_cross_sched(wake) {
-            self.kernel.with_rescheduled_resident_mut(&waiter, |process| {
-                if process.wake_eligible() {
-                    process.status = dreamvm_process::ProcessStatus::Runnable;
-                }
-            });
-        }
+            let wake = crate::CrossSchedSignal::Wake {
+                target: waiter.clone(),
+            };
+            if !self.kernel.try_route_cross_sched(wake) {
+                self.kernel
+                    .with_rescheduled_resident_mut(&waiter, |process| {
+                        if process.wake_eligible() {
+                            process.status = dreamvm_process::ProcessStatus::Runnable;
+                        }
+                    });
+            }
         }
     }
 
@@ -1367,10 +1368,12 @@ mod tests {
             BeginFlight::Leader(_)
         ));
 
-        scheduler.env.autoload.lock().unwrap().discard_waiter_exact(
-            &first_waiter,
-            &later_live,
-        );
+        scheduler
+            .env
+            .autoload
+            .lock()
+            .unwrap()
+            .discard_waiter_exact(&first_waiter, &later_live);
         scheduler.env.autoload.lock().unwrap().complete(
             &module,
             first_flight,
@@ -1396,18 +1399,16 @@ mod tests {
             scheduler.request_module_autoload(&module, &completed_waiter),
             AutoloadRequest::Ready
         ));
-        assert!(scheduler
-            .env
-            .autoload
-            .lock()
-            .unwrap()
-            .take_completion(&completed_waiter)
-            .is_none());
-        let later_completed = scheduler
-            .env
-            .atom_table
-            .intern("later_completed")
-            .unwrap();
+        assert!(
+            scheduler
+                .env
+                .autoload
+                .lock()
+                .unwrap()
+                .take_completion(&completed_waiter)
+                .is_none()
+        );
+        let later_completed = scheduler.env.atom_table.intern("later_completed").unwrap();
         assert!(matches!(
             scheduler
                 .env

@@ -221,3 +221,180 @@ fn lexical_argument_pins_join_live_beam_producers_to_scheduler_terminals() {
     assert!(fixture.contains("erlang:process_info(not_a_pid, status)"));
     assert!(fixture.contains("{Reason, {Module, Function, Arguments}}"));
 }
+
+#[test]
+fn process_flag_holder_is_generation_and_live_owner_qualified() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let materialized = section(
+        interp,
+        "fn materialized_process_flag_call(",
+        "fn prepare_direct_port_call(",
+    );
+    assert!(materialized.contains("holder.target != ResidentBifTarget::ProcessFlag(bif)"));
+    assert!(materialized.contains("generation: holder.generation"));
+
+    let state = section(
+        interp,
+        "fn direct_process_bif_state_matches(",
+        "fn validate_direct_process_bif_invocation(",
+    );
+    assert!(state.contains("holder.generation == target.generation"));
+    assert!(state.contains("holder.target == ResidentBifTarget::ProcessFlag(call.bif)"));
+    assert!(state.contains("holder.owner.same_dispatch_owner(&call.owner)"));
+
+    let invocation = section(
+        interp,
+        "fn validate_direct_process_bif_invocation(",
+        "fn validate_direct_process_bif_call(",
+    );
+    assert!(invocation.contains("!call.owner.same_dispatch_owner(current_owner)"));
+    assert!(invocation.contains("!call.owner.same_activated_generation(current_owner)"));
+    assert!(invocation.contains("ResidentStatelessBifFailure::StaleRequest"));
+
+    let settlement = section(
+        interp,
+        "fn validate_direct_process_bif_call(",
+        "fn direct_process_bif_argument_word(",
+    );
+    assert!(settlement.contains("call.owner.same_owner(owner)"));
+    assert!(settlement.contains("same_activated_generation(&owner.dispatch_borrow())"));
+    assert!(settlement.contains("ResidentStatelessBifFailure::StaleRequest"));
+
+    let clear = section(
+        interp,
+        "fn clear_materialized_process_bif_holder(",
+        "pub fn cancel_direct_process_bif_tail_return(",
+    );
+    assert!(clear.contains("holder.generation != target.generation"));
+    assert!(clear.contains("holder.target != ResidentBifTarget::ProcessFlag(call.bif)"));
+    assert!(clear.contains("self.resident_stateless_bif = Some(holder)"));
+    assert!(clear.contains("ResidentStatelessBifFailure::StaleRequest"));
+
+    let dispatch = section(
+        interp,
+        "fn dispatch_direct_process_bif(\n",
+        "fn finish_resident_stateless_bif_replay(",
+    );
+    assert!(dispatch.contains("&self.cur_module.owner().dispatch_borrow()"));
+    assert!(dispatch.contains("invoke_direct_process_bif("));
+}
+
+#[test]
+fn process_flag_bif2_retries_only_prepublication_literal_admission() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let prepare = section(
+        interp,
+        "fn prepare_resident_stateless_operand_iter<'operand, I>(",
+        "fn prepare_resident_stateless_operands(",
+    );
+    let reserve = section(
+        interp,
+        "fn reserve_resident_stateless_bif(",
+        "fn prepare_resident_stateless_operand_iter<'operand, I>(",
+    );
+
+    let argument_reserve = prepare
+        .find(".try_reserve_exact(operands.len())")
+        .expect("argument storage is reserved before holder publication");
+    let literal_reserve = prepare
+        .rfind(".try_reserve_exact(literal_count)")
+        .expect("literal coordinates are reserved before holder publication");
+    let holder_reserve = prepare
+        .rfind("self.reserve_resident_stateless_bif(")
+        .expect("the complete operand cohort enters one holder");
+    assert!(argument_reserve < holder_reserve);
+    assert!(literal_reserve < holder_reserve);
+
+    let replay_match = reserve
+        .find("if let Some(holder) = self.resident_stateless_bif.as_ref()")
+        .expect("same-IP replay validates the installed holder");
+    let replay_return = reserve[replay_match..]
+        .find("return Ok(())")
+        .map(|offset| replay_match + offset)
+        .expect("an exact ready holder returns without reminting");
+    let generation = reserve
+        .find("let generation = self")
+        .expect("fresh holder generation is minted once");
+    assert!(replay_return < generation);
+    for exact_field in [
+        "holder.resume_ip == resume_ip",
+        "holder.target == target",
+        "holder.site == site",
+        "holder.destination == destination",
+        "holder.fail == fail",
+        "holder.tail == tail",
+        "holder.owner.same_dispatch_owner(&owner)",
+        "holder.arguments.len() == arguments.len()",
+        "holder.literals_ready",
+    ] {
+        assert!(
+            reserve.contains(exact_field),
+            "missing replay key {exact_field}"
+        );
+    }
+    let cohort_capacity = reserve
+        .find("arguments.capacity() != arguments.len()")
+        .expect("all move-only cohort storage is exact before generation mint");
+    let destination = reserve
+        .find("self.reserve_operand_destination(destination)")
+        .expect("destination storage is reserved before generation mint");
+    assert!(cohort_capacity < generation);
+    assert!(destination < generation);
+    let holder_install = reserve
+        .find("self.resident_stateless_bif = Some(ResidentStatelessBifCohort")
+        .expect("generation enters the resident cohort");
+    let request_install = reserve
+        .find("request: ResidentStatelessBifRequest")
+        .expect("the same generation enters the scheduler request");
+    assert!(generation < holder_install && holder_install < request_install);
+    assert!(reserve[holder_install..request_install].contains("generation,"));
+    assert!(reserve[request_install..].contains("generation,"));
+
+    let kernel = include_str!("../src/process_kernel.rs");
+    let install = section(
+        kernel,
+        "pub(crate) fn install_running_resident_stateless_bif",
+        "pub(crate) fn install_running_resident_exception_materialization",
+    );
+    let validate = install
+        .find("prepare_resident_stateless_bif(&request)")
+        .expect("request identity is validated before materialization");
+    let literal_inventory = install
+        .find("prepare_same_vm_module_literal_batch_install")
+        .expect("activated literals enter complete root inventory");
+    let publish = install
+        .find("publish_resident_stateless_bif_literals")
+        .expect("literal cohort is published once");
+    let published = install
+        .find("region_published = true")
+        .expect("publication is recorded after installation");
+    let process_flag_ready = install
+        .find("ResidentBifTarget::ProcessFlag(_)")
+        .expect("process_flag waits for literal publication before replay");
+    assert!(validate < literal_inventory);
+    assert!(literal_inventory < publish && publish < published);
+    assert!(published < process_flag_ready);
+    assert!(install.contains("!region_published"));
+    assert!(install.contains("ResidentStatelessBifFailure::RootInventory"));
+    assert!(install.contains("RunningResidentMaterialization::Retry(request)"));
+
+    let run_loop = include_str!("../src/run_loop/mod.rs");
+    let pending = section(
+        run_loop,
+        "if let Some(pending) = task.pending_resident_materialization.take()",
+        "let mut proc_ctx = ProcessBifCtx",
+    );
+    assert!(pending.contains("PendingResidentMaterialization::StatelessBif(request)"));
+    assert!(pending.contains("RunningResidentMaterialization::Retry(request)"));
+    assert!(pending.contains("task.pending_resident_materialization = Some(request)"));
+    assert!(pending.contains("Err(InterpError::Yielded"));
+
+    let immediate = section(
+        run_loop,
+        "Err(InterpError::StatelessBifDispatchRequested { request }) => {",
+        "Err(InterpError::ProcessBifSettlementReady { completion }) => {",
+    );
+    assert!(immediate.contains("RunningResidentMaterialization::Retry(request)"));
+    assert!(immediate.contains("PendingResidentMaterialization::StatelessBif(request)"));
+    assert!(immediate.contains("Err(InterpError::Yielded"));
+}
