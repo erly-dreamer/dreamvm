@@ -718,7 +718,10 @@ fn check_encode_entry(entry: &Entry) {
                     let prepared = conn
                         .prepare_preencoded_send(PreparedDistSend::new(
                             from.clone(),
-                            PreparedDistSendTarget::RegName(to_name.clone()),
+                            PreparedDistSendTarget::RegName {
+                                name: to_name.clone(),
+                                priority: false,
+                            },
                             trace_token.as_ref().map(encode),
                             encode(message),
                         ))

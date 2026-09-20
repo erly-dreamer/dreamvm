@@ -57,7 +57,10 @@ fn prepared_pid_send_keeps_chunks_and_does_not_advance_atom_cache() {
     let before = sender.atom_cache_stats().expect("default cache");
     let send = PreparedDistSend::new(
         from.clone(),
-        PreparedDistSendTarget::Pid(to.clone()),
+        PreparedDistSendTarget::Pid {
+            pid: to.clone(),
+            priority: false,
+        },
         Some(preencoded(&token, Some(2))),
         preencoded(&message, Some(3)),
     );
@@ -148,7 +151,10 @@ fn prepared_registered_send_round_trips_both_trace_shapes() {
         let frame = sender
             .prepare_preencoded_send(PreparedDistSend::new(
                 from.clone(),
-                PreparedDistSendTarget::RegName(name.clone()),
+                PreparedDistSendTarget::RegName {
+                    name: name.clone(),
+                    priority: false,
+                },
                 trace_token.as_ref().map(|token| preencoded(token, Some(2))),
                 preencoded(&message, Some(3)),
             ))
@@ -229,6 +235,106 @@ fn prepared_priority_alias_uses_altact_and_keeps_trace_token() {
 }
 
 #[test]
+fn prepared_priority_pid_and_registered_name_use_altact() {
+    let node = Atom::known("sender@host");
+    let from = pid(&node, 7);
+    let target_pid = pid(&node, 9);
+    let target_name = Atom::known("registered_server");
+    let message = Term::Tuple(vec![
+        Term::Atom(Atom::known("hello")),
+        Term::SmallInteger(42),
+    ]);
+    let token = Term::Tuple(vec![
+        Term::SmallInteger(3),
+        Term::Atom(Atom::known("label")),
+        Term::SmallInteger(4),
+    ]);
+    let flags = DFlags::default().set(DFlag::AltactSig);
+
+    for (target, expected) in [
+        (
+            PreparedDistSendTarget::Pid {
+                pid: target_pid.clone(),
+                priority: true,
+            },
+            erly_erldist::AltactTarget::Pid(target_pid),
+        ),
+        (
+            PreparedDistSendTarget::RegName {
+                name: target_name.clone(),
+                priority: true,
+            },
+            erly_erldist::AltactTarget::Name(target_name),
+        ),
+    ] {
+        let sender = Connection::establish(flags, 1, 1);
+        let frame = sender
+            .prepare_preencoded_send(PreparedDistSend::new(
+                from.clone(),
+                target,
+                Some(preencoded(&token, Some(2))),
+                preencoded(&message, Some(3)),
+            ))
+            .expect("prepared priority send frames");
+
+        let mut receiver = Connection::establish(flags, 1, 1);
+        let events = receiver.feed_bytes(&frame_bytes(&frame));
+        assert_eq!(events.len(), 1);
+        let DistEvent::Message(decoded) = &events[0] else {
+            panic!("expected prepared altact message, got {:?}", events[0]);
+        };
+        assert_eq!(
+            decoded.as_ref(),
+            &DistMessage::AltactSigSend {
+                from: from.clone(),
+                to: expected,
+                is_exit: false,
+                prio: true,
+                payload: message.clone(),
+                trace_token: Some(token.clone()),
+            }
+        );
+    }
+}
+
+#[test]
+fn prepared_priority_pid_falls_back_without_altact() {
+    let node = Atom::known("sender@host");
+    let from = pid(&node, 7);
+    let to = pid(&node, 9);
+    let message = Term::Atom(Atom::known("payload"));
+    let flags = DFlags::default().clear(DFlag::AltactSig);
+    let sender = Connection::establish(flags, 1, 1);
+    let frame = sender
+        .prepare_preencoded_send(PreparedDistSend::new(
+            from.clone(),
+            PreparedDistSendTarget::Pid {
+                pid: to.clone(),
+                priority: true,
+            },
+            None,
+            preencoded(&message, None),
+        ))
+        .expect("priority send falls back to the negotiated legacy form");
+
+    let mut receiver = Connection::establish(flags, 1, 1);
+    let events = receiver.feed_bytes(&frame_bytes(&frame));
+    assert_eq!(events.len(), 1);
+    let DistEvent::Message(decoded) = &events[0] else {
+        panic!("expected legacy pid message, got {:?}", events[0]);
+    };
+    assert_eq!(
+        decoded.as_ref(),
+        &DistMessage::SendSender {
+            from,
+            to,
+            message,
+            trace_token: None,
+        }
+    );
+}
+
+#[test]
 fn prepared_alias_rejection_returns_the_exact_source() {
     let node = Atom::known("sender@host");
     let from = pid(&node, 7);
@@ -272,7 +378,10 @@ fn prepared_no_header_send_uses_otp_pass_through_shape() {
     let frame = sender
         .prepare_preencoded_send(PreparedDistSend::new(
             from,
-            PreparedDistSendTarget::Pid(to),
+            PreparedDistSendTarget::Pid {
+                pid: to,
+                priority: false,
+            },
             None,
             preencoded(&message, None),
         ))
@@ -290,7 +399,10 @@ fn prepared_budget_is_exact_for_negotiated_frame_shape() {
     let node = Atom::known("sender@host");
     let from = pid(&node, 7);
     let to = pid(&node, 9);
-    let target = PreparedDistSendTarget::Pid(to);
+    let target = PreparedDistSendTarget::Pid {
+        pid: to,
+        priority: false,
+    };
     let sender = Connection::establish(DFlags::default(), 1, 1);
     let budget = sender
         .prepared_send_term_budget(&from, &target, true, 4096)
@@ -312,7 +424,10 @@ fn prepared_budget_is_exact_for_negotiated_frame_shape() {
 fn prepared_registered_budget_is_exact_for_negotiated_frame_shape() {
     let node = Atom::known("sender@host");
     let from = pid(&node, 7);
-    let target = PreparedDistSendTarget::RegName(Atom::known("registered_server"));
+    let target = PreparedDistSendTarget::RegName {
+        name: Atom::known("registered_server"),
+        priority: false,
+    };
     let sender = Connection::establish(DFlags::default(), 1, 1);
     let budget = sender
         .prepared_send_term_budget(&from, &target, true, 4096)

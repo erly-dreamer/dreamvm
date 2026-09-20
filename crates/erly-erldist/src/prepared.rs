@@ -204,9 +204,19 @@ impl WrappedPreencodedEtfTermRejection {
 #[derive(Debug, Clone)]
 pub enum PreparedDistSendTarget {
     /// A remote process identifier.
-    Pid(Pid),
+    Pid {
+        /// Remote process identifier.
+        pid: Pid,
+        /// EEP-76 priority-send request.
+        priority: bool,
+    },
     /// A registered process name on the selected peer connection.
-    RegName(Atom),
+    RegName {
+        /// Registered process name.
+        name: Atom,
+        /// EEP-76 priority-send request.
+        priority: bool,
+    },
     /// A remote process alias.
     Alias {
         /// Remote process alias.
@@ -1136,11 +1146,29 @@ fn control_prefix_len_parts(
     let tuple_and_op = 2 + 2;
     let _ = traced;
     match target {
-        PreparedDistSendTarget::Pid(to) if flags.contains(DFlag::SendSender) => {
+        PreparedDistSendTarget::Pid {
+            pid: to,
+            priority: true,
+        } if flags.contains(DFlag::AltactSig) => {
+            tuple_and_op + 2 + pid_encoded_len(from) + pid_encoded_len(to)
+        }
+        PreparedDistSendTarget::RegName {
+            name,
+            priority: true,
+        } if flags.contains(DFlag::AltactSig) => {
+            tuple_and_op + 2 + pid_encoded_len(from) + atom_encoded_len(name)
+        }
+        PreparedDistSendTarget::Pid {
+            pid: to,
+            priority: _,
+        } if flags.contains(DFlag::SendSender) => {
             tuple_and_op + pid_encoded_len(from) + pid_encoded_len(to)
         }
-        PreparedDistSendTarget::Pid(to) => tuple_and_op + 2 + pid_encoded_len(to),
-        PreparedDistSendTarget::RegName(name) => {
+        PreparedDistSendTarget::Pid {
+            pid: to,
+            priority: _,
+        } => tuple_and_op + 2 + pid_encoded_len(to),
+        PreparedDistSendTarget::RegName { name, priority: _ } => {
             tuple_and_op + pid_encoded_len(from) + 2 + atom_encoded_len(name)
         }
         PreparedDistSendTarget::Alias { alias, .. } if flags.contains(DFlag::AltactSig) => {
@@ -1154,28 +1182,58 @@ fn control_prefix_len_parts(
 
 fn write_control_prefix(flags: DFlags, send: &PreparedDistSend, out: &mut Vec<u8>) {
     let traced = send.trace_token.is_some();
-    let alias_uses_altact = matches!(send.target, PreparedDistSendTarget::Alias { .. })
-        && flags.contains(DFlag::AltactSig);
-    let arity = match (&send.target, alias_uses_altact, traced) {
-        (PreparedDistSendTarget::RegName(_), _, true) => 5,
-        (PreparedDistSendTarget::RegName(_), _, false) => 4,
+    let uses_altact = flags.contains(DFlag::AltactSig)
+        && match &send.target {
+            PreparedDistSendTarget::Pid { priority, .. }
+            | PreparedDistSendTarget::RegName { priority, .. } => *priority,
+            PreparedDistSendTarget::Alias { .. } => true,
+        };
+    let arity = match (&send.target, uses_altact, traced) {
+        (PreparedDistSendTarget::RegName { .. }, false, true) => 5,
+        (PreparedDistSendTarget::RegName { .. }, false, false) => 4,
         (_, true, true) => 5,
         (_, true, false) | (_, false, true) => 4,
         (_, false, false) => 3,
     };
     out.extend_from_slice(&[TAG_SMALL_TUPLE_EXT, arity, TAG_SMALL_INTEGER_EXT]);
     match &send.target {
-        PreparedDistSendTarget::Pid(to) if flags.contains(DFlag::SendSender) => {
+        PreparedDistSendTarget::Pid {
+            pid: to,
+            priority: true,
+        } if flags.contains(DFlag::AltactSig) => {
+            out.push(37);
+            let signal_flags = 0x01 | if traced { 0x02 } else { 0 };
+            out.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, signal_flags]);
+            write_pid(&send.from, out);
+            write_pid(to, out);
+        }
+        PreparedDistSendTarget::RegName {
+            name,
+            priority: true,
+        } if flags.contains(DFlag::AltactSig) => {
+            out.push(37);
+            let signal_flags = 0x01 | 0x08 | if traced { 0x02 } else { 0 };
+            out.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, signal_flags]);
+            write_pid(&send.from, out);
+            write_atom(name, out);
+        }
+        PreparedDistSendTarget::Pid {
+            pid: to,
+            priority: _,
+        } if flags.contains(DFlag::SendSender) => {
             out.push(if traced { 23 } else { 22 });
             write_pid(&send.from, out);
             write_pid(to, out);
         }
-        PreparedDistSendTarget::Pid(to) => {
+        PreparedDistSendTarget::Pid {
+            pid: to,
+            priority: _,
+        } => {
             out.push(if traced { 12 } else { 2 });
             out.extend_from_slice(&[TAG_SMALL_ATOM_UTF8_EXT, 0]);
             write_pid(to, out);
         }
-        PreparedDistSendTarget::RegName(name) => {
+        PreparedDistSendTarget::RegName { name, priority: _ } => {
             out.push(if traced { 16 } else { 6 });
             write_pid(&send.from, out);
             out.extend_from_slice(&[TAG_SMALL_ATOM_UTF8_EXT, 0]);
