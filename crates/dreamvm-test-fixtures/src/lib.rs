@@ -105,6 +105,10 @@ static CRYPTO_NEGATIVE_KEY_INTEGER_BEAM: &[u8] =
 // cipher advertised through crypto:supports/1.
 static CRYPTO_INFO_COMPLETENESS_BEAM: &[u8] =
     include_bytes!("../fixtures/crypto_info_completeness.beam");
+// Public-MFA differential for immutable streaming hash resources, SHAKE
+// defaults/XOF output, iodata validation, and large-input behavior.
+static CRYPTO_STREAMING_ORACLE_BEAM: &[u8] =
+    include_bytes!("../fixtures/crypto_streaming_oracle.beam");
 // Public-MFA differential oracle for crypto.erl wrapper clauses and native
 // provider error taxonomy, including exact structured reasons and stack tops.
 static CRYPTO_WRAPPER_TAXONOMY_BEAM: &[u8] =
@@ -2130,6 +2134,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "rand_max_parity" => RAND_MAX_PARITY_BEAM,
         "crypto_info_completeness" => CRYPTO_INFO_COMPLETENESS_BEAM,
         "crypto_negative_key_integer" => CRYPTO_NEGATIVE_KEY_INTEGER_BEAM,
+        "crypto_streaming_oracle" => CRYPTO_STREAMING_ORACLE_BEAM,
         "crypto_wrapper_taxonomy" => CRYPTO_WRAPPER_TAXONOMY_BEAM,
         "cacerts_vm_isolation_probe" => CACERTS_VM_ISOLATION_PROBE_BEAM,
         "dirty_cpu_schedulers_online" => DIRTY_CPU_SCHEDULERS_ONLINE_BEAM,
@@ -2829,6 +2834,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cross_module_try_caller",
         "crypto_info_completeness",
         "crypto_negative_key_integer",
+        "crypto_streaming_oracle",
         "crypto_wrapper_taxonomy",
         "ct_hooks_cth",
         "ct_util_probe",
