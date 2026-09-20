@@ -26,7 +26,7 @@ current_debt_loci = 3
 
 [[category]]
 name = "mailbox-ownership-flag"
-current_debt_loci = 1
+current_debt_loci = 0
 
 [[category]]
 name = "owning-term"
@@ -1015,14 +1015,6 @@ path = "crates/dreamvm-sched/src/root_inventory.rs"
 owner = "dreamvm_sched::root_inventory::struct RootInventory[0]"
 ast_path = "field:adapter/legacy-rootset[0]"
 construct = "CollectorRootsetAdapter < 'roots >"
-
-[[debt]]
-profile = "selected-beam"
-category = "mailbox-ownership-flag"
-path = "crates/dreamvm-error/src/lib.rs"
-owner = "dreamvm_error::enum DeferredMessageBuildStep[0]"
-ast_path = "variant:Complete/mailbox-ownership-flag[0]"
-construct = '# [doc = " Whether `messages` live in independent off-heap fragments."] off_heap : bool'
 
 [[debt]]
 profile = "selected-beam"

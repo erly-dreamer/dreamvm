@@ -4138,6 +4138,7 @@ pub trait YieldingBifContinuation: 'static {
 /// Unlike [`YieldingBifStep`], completion does not become a BIF return value.
 /// The process signal drain converts the placeholder at its original arrival
 /// position into these messages.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[doc(hidden)]
 pub enum DeferredMessageBuildStep {
     /// More construction remains. The placeholder stays in the inbox and the

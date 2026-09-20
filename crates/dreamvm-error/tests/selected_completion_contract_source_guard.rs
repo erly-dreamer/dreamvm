@@ -213,6 +213,14 @@ fn selected_trap_completion_has_one_resume_arm() {
 }
 
 #[test]
+fn selected_deferred_message_completion_excludes_the_legacy_term_step() {
+    let error = source(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"));
+    assert!(error.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n#[doc(hidden)]\npub enum DeferredMessageBuildStep"
+    ));
+}
+
+#[test]
 fn selected_destination_build_adapters_share_one_consuming_recipe() {
     let resume = source(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/resume.rs"));
 
