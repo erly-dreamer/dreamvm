@@ -13,18 +13,48 @@
 //!
 //! # Example
 //!
-//! [`call_function`] runs one function to completion with no scheduler. It is
-//! useful for focused tests and tooling; application embedding should use `Vm`
-//! from `dreamvm-native`.
+//! [`call_function`] runs one function to completion with no scheduler. It
+//! accepts a VM-activated module generation rather than raw portable IR, so a
+//! focused tool activates its lowered [`dreamvm_ir::DreamModule`] in a
+//! [`dreamvm_code_server::CodeServer`] before dispatch. Application embedding
+//! should use `Vm` from `dreamvm-native`.
 //!
-//! ```no_run
-//! # use dreamvm_ir::DreamModule;
-//! # use dreamvm_term::{AtomIndex, Term};
-//! # use dreamvm_bif_erlang::BifTable;
+//! ```
+//! use std::sync::Arc;
+//!
+//! use dreamvm_atom_table::AtomTable;
+//! use dreamvm_bif_erlang::BifTable;
+//! use dreamvm_code_server::CodeServer;
 //! use dreamvm_interp::call_function;
+//! use dreamvm_ir::DreamModule;
+//! use dreamvm_term::{Term, VmIdentityDomain};
 //!
-//! # fn run(module: &DreamModule, name: AtomIndex, bif_table: &BifTable) -> Result<(), Box<dyn std::error::Error>> {
-//! let result = call_function(module, name, &[Term::int(42)], bif_table)?;
+//! fn run(portable_module: Arc<DreamModule>) -> Result<Term, Box<dyn std::error::Error>> {
+//!     let atoms = Arc::new(AtomTable::default());
+//!     let name = atoms.intern("run")?;
+//!     let module = CodeServer::new(VmIdentityDomain::new(), Arc::clone(&atoms))
+//!         .activate_default_direct(portable_module)?;
+//!     Ok(call_function(&module, name, &[Term::int(42)], &BifTable::new())?)
+//! }
+//! # use dreamvm_ir::{FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage};
+//! # use erly_symbols::Atom;
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! # let module_name = Atom::from_utf8(b"identity")?;
+//! # let function_name = Atom::from_utf8(b"run")?;
+//! # let atom_image = PortableModuleAtomImage::new(vec![module_name.clone(), function_name.clone()])?;
+//! # let module_locus = atom_image.locus_of(&module_name).expect("module atom belongs to its image");
+//! # let function_locus = atom_image.locus_of(&function_name).expect("function atom belongs to its image");
+//! # let entry = Label(1);
+//! # let mut labels = LabelOffsets::new();
+//! # labels.insert(entry, 0);
+//! # let portable_module = Arc::new(DreamModule::with_defaults(
+//! #     atom_image,
+//! #     module_locus,
+//! #     vec![FunctionIr { name: function_locus, arity: 1, entry }],
+//! #     vec![Instruction::Label { n: 1 }, Instruction::Return],
+//! #     labels,
+//! # ));
+//! # assert_eq!(run(portable_module)?, Term::int(42));
 //! # Ok(())
 //! # }
 //! ```

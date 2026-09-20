@@ -538,6 +538,10 @@ mod tests {
             std::fs::read(&dst).expect("read destination"),
             b"scheduler-safe-copy"
         );
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        while accounting.in_flight() != 0 && Instant::now() < drain_deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         assert_eq!(
             accounting.in_flight(),
             0,
