@@ -932,97 +932,6 @@ mod tests {
     }
 }
 
-/// Consume and validate one detached local `send/3` option list.
-///
-/// `noconnect` and `nosuspend` affect remote sends only, so a local port needs
-/// no retained policy bits after validating the exact proper-list shape.
-#[doc(hidden)]
-pub fn validate_owned_port_send_options(source: OwnedTerm) -> Result<(), ResidentPortCallError> {
-    #[derive(Clone, Copy)]
-    struct ConsFrame {
-        next_child: u8,
-    }
-
-    struct SendOptionVisitor {
-        stack: Vec<ConsFrame>,
-        root_complete: bool,
-    }
-
-    impl SendOptionVisitor {
-        fn complete_value(&mut self) -> Result<(), ResidentPortCallError> {
-            if let Some(parent) = self.stack.last_mut() {
-                parent.next_child += 1;
-                if parent.next_child > 2 {
-                    return Err(ResidentPortCallError::Badarg);
-                }
-            } else if self.root_complete {
-                return Err(ResidentPortCallError::Badarg);
-            } else {
-                self.root_complete = true;
-            }
-            Ok(())
-        }
-    }
-
-    impl OwnedTermVisitor for SendOptionVisitor {
-        type Error = ResidentPortCallError;
-
-        fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
-            match event {
-                OwnedTermVisitEvent::BeginCons => {
-                    if matches!(self.stack.last(), Some(ConsFrame { next_child: 0 })) {
-                        return Err(ResidentPortCallError::Badarg);
-                    }
-                    self.stack
-                        .try_reserve(1)
-                        .map_err(|_| ResidentPortCallError::SystemLimit)?;
-                    self.stack.push(ConsFrame { next_child: 0 });
-                    Ok(())
-                }
-                OwnedTermVisitEvent::End => {
-                    let frame = self.stack.pop().ok_or(ResidentPortCallError::Badarg)?;
-                    if frame.next_child != 2 {
-                        return Err(ResidentPortCallError::Badarg);
-                    }
-                    self.complete_value()
-                }
-                OwnedTermVisitEvent::Nil => {
-                    if matches!(self.stack.last(), Some(ConsFrame { next_child: 0 })) {
-                        return Err(ResidentPortCallError::Badarg);
-                    }
-                    self.complete_value()
-                }
-                OwnedTermVisitEvent::Atom(option)
-                    if matches!(self.stack.last(), Some(ConsFrame { next_child: 0 }))
-                        && matches!(option.as_str(), "noconnect" | "nosuspend") =>
-                {
-                    self.complete_value()
-                }
-                _ => Err(ResidentPortCallError::Badarg),
-            }
-        }
-    }
-
-    let mut visitor = SendOptionVisitor {
-        stack: Vec::new(),
-        root_complete: false,
-    };
-    source
-        .visit_consuming(&mut visitor)
-        .map_err(|failure| match failure {
-            OwnedTermVisitFailure::Visitor(error) => error,
-            OwnedTermVisitFailure::Storage => ResidentPortCallError::SystemLimit,
-            OwnedTermVisitFailure::Projection
-            | OwnedTermVisitFailure::Resource
-            | OwnedTermVisitFailure::PrivateTerm
-            | OwnedTermVisitFailure::MagicReferenceSave(_) => ResidentPortCallError::Badarg,
-        })?;
-    if !visitor.root_complete || !visitor.stack.is_empty() {
-        return Err(ResidentPortCallError::Badarg);
-    }
-    Ok(())
-}
-
 /// One supported `port_info/2` selector.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
@@ -1070,6 +979,7 @@ pub struct ResidentPortDemonitorOptions {
 }
 
 /// One allocation-free decoded `Port ! Message` operation.
+#[derive(Clone, Debug)]
 #[doc(hidden)]
 pub enum ResidentPortBang {
     /// `{Connected, {command, Iodata}}`; the upper frame detaches the nested
@@ -1081,15 +991,6 @@ pub enum ResidentPortBang {
     Connect { connected: Pid, new_owner: Pid },
     /// Any other port message, which selects OTP's `badsig` behavior.
     BadSignal,
-}
-
-/// Exact value returned by a selected port-targeted send.
-#[doc(hidden)]
-pub enum ResidentPortSendReturn {
-    /// `send/2` and the send opcode return their lexical message.
-    Message(OwnedTerm),
-    /// `send/3` returns the rootless atom `ok`.
-    Ok,
 }
 
 /// One complete selected lexical port call.
@@ -1135,12 +1036,6 @@ pub enum ResidentPortCall {
     SetData {
         port: Port,
         source: OwnedTerm,
-    },
-    Send {
-        port: Port,
-        sender: Pid,
-        operation: ResidentPortBang,
-        return_value: ResidentPortSendReturn,
     },
     Monitor {
         port: Port,
@@ -1211,12 +1106,6 @@ pub enum ResidentPortEffectPlan {
     SetData {
         port: Port,
         source: OwnedTerm,
-    },
-    Send {
-        port: Port,
-        sender: Pid,
-        operation: ResidentPortBang,
-        return_value: ResidentPortSendReturn,
     },
     Monitor {
         port: Port,
@@ -1353,19 +1242,6 @@ pub fn invoke_resident_port_call(
         )),
         ResidentPortCall::SetData { port, source } => Ok(ResidentPortSettlementPlan::Effect(
             ResidentPortEffectPlan::SetData { port, source },
-        )),
-        ResidentPortCall::Send {
-            port,
-            sender,
-            operation,
-            return_value,
-        } => Ok(ResidentPortSettlementPlan::Effect(
-            ResidentPortEffectPlan::Send {
-                port,
-                sender,
-                operation,
-                return_value,
-            },
         )),
         ResidentPortCall::Monitor {
             port,

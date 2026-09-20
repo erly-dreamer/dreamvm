@@ -146,8 +146,10 @@ fn selected_pg_send_uses_the_prepared_reg_name_fifo() {
         "fn selected_dist_wire_target(",
         "fn selected_dist_i64_wire_len(",
     );
-    assert!(target.contains("DistSendTarget::RegName { name, node }"));
-    assert!(target.contains("PreparedDistSendTarget::RegName(name.atom().clone())"));
+    assert!(target.contains("DistSendTarget::RegName"));
+    assert!(target.contains("priority,"));
+    assert!(target.contains("PreparedDistSendTarget::RegName"));
+    assert!(target.contains("priority: *priority"));
 
     let batch = between(
         driver,
@@ -184,8 +186,10 @@ fn selected_reg_name_retry_retains_one_source_and_never_replays_installation() {
     assert!(no_connection.contains("SelectedDistHeadDrive::Complete"));
 
     let convergence = include_str!("pg_cross_node_convergence.rs");
-    assert!(convergence.contains("PendingDistSendBatch"));
-    assert!(convergence.contains("flush_dist_send_batch"));
+    assert!(convergence.contains("SchedulerCommand::DriveNode"));
+    assert!(convergence.contains("drive_scheduler_boot_once"));
+    assert!(!convergence.contains("PendingDistSendBatch"));
+    assert!(!convergence.contains("flush_dist_send_batch"));
     assert!(!convergence.contains("send_pg_protocol"));
     assert!(!convergence.contains("PgOutbound"));
 }

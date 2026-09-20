@@ -149,6 +149,7 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     }
 
     /// Record the exception this BIF raises.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[inline]
     pub fn set_exception(&mut self, exc: Exception) {
         self.proc.set_exception(exc);

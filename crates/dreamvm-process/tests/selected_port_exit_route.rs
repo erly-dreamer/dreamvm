@@ -25,7 +25,7 @@ fn install_stable_routes(
 }
 
 #[test]
-fn selected_standalone_route_retry_returns_scalar_normal() {
+fn selected_standalone_live_target_uses_owner_local_scalar_route() {
     let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
     let reserved = table
         .reserve_direct_process(SpawnOpts::default())
@@ -37,18 +37,22 @@ fn selected_standalone_route_retry_returns_scalar_normal() {
         .mint_port(17)
         .expect("fixture port identity");
 
-    let PreparedResidentPortExit::Retry = table.prepare_resident_port_exit(
+    let PreparedResidentPortExit::Ready(prepared) = table.prepare_resident_port_exit(
         &target,
         &target,
         &port,
         PreparedResidentPortExitReason::Normal,
     ) else {
-        panic!("a standalone table without routed lanes retries preparation")
+        panic!("a standalone live target prepares its owner-local route")
     };
+    let committed = commit_prepared_resident_port_exit(&mut table, prepared)
+        .expect("one owner-local port exit commits without routed lanes");
+    assert!(committed.published());
+    assert!(committed.must_drain_self());
 }
 
 #[test]
-fn selected_route_retry_returns_the_exact_abnormal_reason() {
+fn selected_missing_route_preserves_the_exact_abnormal_reason() {
     let table = ProcessTable::new(Arc::new(AtomTable::default()));
     let sender = table
         .identity_domain()
@@ -65,13 +69,13 @@ fn selected_route_retry_returns_the_exact_abnormal_reason() {
     let reason_atom = erly_symbols::Atom::known("boom");
     let reason = OwnedTerm::portable_atom(reason_atom.clone());
 
-    let PreparedResidentPortExit::Retry = table.prepare_resident_port_exit(
+    let PreparedResidentPortExit::Missing = table.prepare_resident_port_exit(
         &missing,
         &sender,
         &port,
         PreparedResidentPortExitReason::Abnormal(&reason),
     ) else {
-        panic!("a route rejection returns its exact reason")
+        panic!("a missing route leaves the exact reason at source")
     };
     assert_eq!(reason.as_portable_atom(), Some(&reason_atom));
 }

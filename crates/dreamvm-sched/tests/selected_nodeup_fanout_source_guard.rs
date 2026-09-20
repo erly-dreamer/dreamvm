@@ -226,3 +226,48 @@ fn nodeup_has_real_consumer_and_two_node_differential_evidence() {
         );
     }
 }
+
+#[test]
+fn nodeup_rust_host_publication_uses_direct_roots_and_causal_fifo_evidence() {
+    let kernel = include_str!("../src/process_kernel.rs");
+    let publish = rust_item(kernel, "fn publish_selected_rust_host_mailbox_payload(");
+    for required in [
+        "active_identity(target)",
+        "split_rust_host_gc_owner(target, directory)",
+        "with_rust_host_gc_scope(",
+        "RootCountPlan::rust_host(process)",
+        "RootScope::split_rust_host",
+        "RustHostRootInventory::new",
+        "reserve_message_insertion",
+        "cancel_message_insertion",
+        "publish_reserved_messages",
+        "PeerDisposition::Restore",
+    ] {
+        assert!(
+            publish.contains(required),
+            "missing direct RustHost publication law: {required}",
+        );
+    }
+    assert!(
+        !publish.contains("with_rust_host_action_gc_scope"),
+        "a DistInbox front must not fabricate resident Action authority",
+    );
+
+    let causal = include_str!("selected_rust_host_dist_fifo.rs");
+    for required in [
+        "DistEvent::NodeUp",
+        "DistEvent::RegSend",
+        "test_force_next_selected_rust_host_mailbox_prepublication_refusal",
+        "(Some((peer, Some(host.clone()))), 2, false)",
+        "(None, 1, false)",
+        "(None, 0, false)",
+        "NODEUP_FORWARD_SENTINEL",
+        "regsend_after_nodeup",
+        "neither recovered FIFO entry replays",
+    ] {
+        assert!(
+            causal.contains(required),
+            "missing NodeUp-before-RegSend causal evidence: {required}",
+        );
+    }
+}

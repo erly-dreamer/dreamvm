@@ -2440,6 +2440,85 @@ impl ResidentStore {
         self.current_address(slot).map(Some)
     }
 
+    /// Resolve one resident that may still be withdrawn for an owner write.
+    ///
+    /// A fully validated resident in `Closing` membership has already moved
+    /// its body under the exact close authority. Reciprocal relationship
+    /// cleanup therefore observes it as no longer writable, while every other
+    /// address or membership inconsistency remains a structural error.
+    fn writable_address(&self, pid: &Pid) -> Result<Option<ResidentAddress>, ResidentSeatError> {
+        let Some(key) = ResidentKey::from_pid(&self.identity_domain, pid) else {
+            return Ok(None);
+        };
+        let Some(slot_id) = self.index.get(&key).copied() else {
+            return Ok(None);
+        };
+        let slot = self
+            .arena
+            .get(slot_id.index())
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if slot.key != key {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            if let Some(body) = slot.body.as_ref()
+                && let Some(prepared) = body.pending_owner_exit.as_ref().and_then(
+                    crate::process_kernel::PendingSelectedResidentTerminal::prepared_closing,
+                )
+            {
+                let closing = prepared.closing_resident();
+                if closing.address.slot != slot_id || closing.address.key != key {
+                    return Err(ResidentSeatError::StaleDirectory);
+                }
+                self.prevalidate_closing_installed(
+                    closing.address,
+                    closing,
+                    prepared.closing_owner_exit(),
+                )?;
+                return Ok(None);
+            }
+        }
+        self.current_address(slot_id).map(Some)
+    }
+
+    /// Validate one indexed owner-exit address through its current authority.
+    ///
+    /// Before the directory close claim this is an ordinary live resident.
+    /// After the claim, live PID lookup is deliberately unavailable and the
+    /// retained prepared close is the sole exact validation authority.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prevalidate_pending_owner_exit_address(
+        &self,
+        address: ResidentAddress,
+    ) -> Result<bool, ResidentSeatError> {
+        if !self.pending_owner_exit.members.contains(&address.slot) {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let slot = self
+            .arena
+            .get(address.slot.index())
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        let body = slot
+            .body
+            .as_ref()
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        let pending = body
+            .pending_owner_exit
+            .as_ref()
+            .ok_or(ResidentSeatError::StaleDirectory)?;
+        if let Some(prepared) = pending.prepared_closing() {
+            self.prevalidate_closing_installed(
+                address,
+                prepared.closing_resident(),
+                prepared.closing_owner_exit(),
+            )?;
+            return Ok(true);
+        }
+        self.prevalidate_address(address)?;
+        Ok(false)
+    }
+
     pub(crate) fn matches_local_observation(
         &self,
         pid: &Pid,
@@ -3052,9 +3131,10 @@ impl ResidentStore {
         pid: &Pid,
         visit: impl FnOnce(&mut ResidentBody) -> (R, PeerDisposition),
     ) -> Result<Option<R>, ResidentSeatError> {
-        let Some(mut lease) = self.lease_pid(pid)? else {
+        let Some(address) = self.writable_address(pid)? else {
             return Ok(None);
         };
+        let mut lease = self.lease(address)?;
         let (value, disposition) = visit(lease.body_mut());
         match disposition {
             PeerDisposition::Restore => lease.restore_origin()?,
@@ -3573,7 +3653,8 @@ impl ResidentStore {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn pending_owner_exit_front(&self) -> Option<(Pid, u64)> {
         let address = *self.pending_owner_exit.order.first()?;
-        self.prevalidate_address(address).ok()?;
+        self.prevalidate_pending_owner_exit_address(address)
+            .expect("an indexed owner-exit retry retains its exact authority");
         let body = self.resident_body(address);
         let pending = body
             .pending_owner_exit
@@ -3588,7 +3669,7 @@ impl ResidentStore {
         let Some(address) = self.pending_owner_exit.order.first().copied() else {
             return Ok(false);
         };
-        self.prevalidate_address(address)?;
+        let closing = self.prevalidate_pending_owner_exit_address(address)?;
         let body = self.resident_body(address);
         let Some(prepared) = body
             .pending_owner_exit
@@ -3606,7 +3687,7 @@ impl ResidentStore {
         {
             return Err(ResidentSeatError::StaleDirectory);
         }
-        Ok(true)
+        Ok(closing)
     }
 
     /// Earliest absolute retry deadline retained by the owner-exit index.
@@ -3616,8 +3697,8 @@ impl ResidentStore {
             .order
             .iter()
             .map(|address| {
-                self.prevalidate_address(*address)
-                    .expect("an indexed owner-exit retry retains a live address");
+                self.prevalidate_pending_owner_exit_address(*address)
+                    .expect("an indexed owner-exit retry retains its exact authority");
                 let deadline = self
                     .resident_body(*address)
                     .pending_owner_exit
@@ -3941,11 +4022,19 @@ impl ResidentStore {
     pub(crate) fn claim_pending_owner_exit_front(
         &mut self,
     ) -> Result<Option<(RunLease<'_>, PreparedPendingResident)>, ResidentSeatError> {
+        self.require_home()?;
+        if self.recovery.is_some() {
+            return Err(ResidentSeatError::RecoveryPending);
+        }
         let Some(address) = self.pending_owner_exit.order.first().copied() else {
             return Ok(None);
         };
-        self.prevalidate_address(address)?;
-        let mut lease = self.lease(address)?;
+        self.prevalidate_pending_owner_exit_address(address)?;
+        self.next_lease_generation
+            .0
+            .checked_add(1)
+            .ok_or(ResidentSeatError::LeaseGenerationExhausted)?;
+        let mut lease = self.lease_prevalidated(address);
         let prepared = lease.take_pending_current(PendingResidentKind::OwnerExit);
         Ok(Some((lease, prepared)))
     }
@@ -5177,6 +5266,23 @@ impl<'store> RunLease<'store> {
     /// was seated, so this tail is infallible.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn retain_immediate_general_service(&mut self) {
+        let _ = self.retain_immediate_service(PendingResidentServiceKind::General);
+    }
+
+    /// Retain one immediate selected mailbox-settlement Service disposition
+    /// under this exact withdrawn lease.
+    ///
+    /// A staged reply may have already made a mailbox-aware trap look
+    /// runnable. The holder remains the execution authority, so the Action
+    /// consumer restores `TrapWaiting` and uses this allocation-complete
+    /// purpose instead of publishing the saved bytecode continuation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn retain_immediate_receive_removal_service(&mut self) -> bool {
+        self.retain_immediate_service(PendingResidentServiceKind::ReceiveRemoval)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn retain_immediate_service(&mut self, kind: PendingResidentServiceKind) -> bool {
         if self.body().pending_owner_exit.is_some()
             || self.body().deferred_owner_exit.is_some()
             || matches!(
@@ -5184,7 +5290,7 @@ impl<'store> RunLease<'store> {
                 ProcessStatus::Exiting(_) | ProcessStatus::Exited
             )
         {
-            return;
+            return false;
         }
         let address = self.address;
         let insert = self
@@ -5195,14 +5301,20 @@ impl<'store> RunLease<'store> {
         match self.body_mut().pending_service.as_mut() {
             Some(pending) => {
                 assert!(!insert, "an attached Service retains index membership");
-                pending.kind = PendingResidentServiceKind::General;
+                if pending.kind == PendingResidentServiceKind::General
+                    || kind == PendingResidentServiceKind::General
+                {
+                    pending.kind = PendingResidentServiceKind::General;
+                } else {
+                    pending.kind = kind;
+                }
                 pending.attempt = 0;
                 pending.retry_not_before_ms = 0;
             }
             None => {
                 assert!(insert, "a new Service attachment owns a new index entry");
                 self.body_mut().pending_service = Some(PendingResidentServiceRetry {
-                    kind: PendingResidentServiceKind::General,
+                    kind,
                     attempt: 0,
                     retry_not_before_ms: 0,
                 });
@@ -5213,6 +5325,7 @@ impl<'store> RunLease<'store> {
                 });
             }
         }
+        true
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -5441,6 +5554,7 @@ impl<'store> RunLease<'store> {
                     address,
                     lease_generation,
                     origin,
+                    closing: None,
                     _thread_bound: PhantomData,
                 },
             })
@@ -5588,6 +5702,61 @@ impl<'store> RunLease<'store> {
         }))
     }
 
+    /// Consume one Rust-host GC scope beside its pending Action token, when
+    /// the caller entered through the Action index.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn with_rust_host_action_gc_scope<R>(
+        &mut self,
+        expected: HostAttachmentKey,
+        run: impl for<'scope> FnOnce(
+            &'scope mut Process,
+            ProcessTermScope<'scope>,
+            RustHostResidentStoreRootAuthority<'scope>,
+            Option<CurrentPendingResidentAction<'scope>>,
+        ) -> R,
+    ) -> Result<R, ResidentRootAuthorityBlock> {
+        self.validate_gc_root_authority()?;
+        let ResidentExecution::Active(ActiveExecution::RustHost(installed)) =
+            &self.body().execution
+        else {
+            return Err(ResidentRootAuthorityBlock::Execution(
+                self.body().execution.kind(),
+            ));
+        };
+        if *installed != expected {
+            return Err(ResidentRootAuthorityBlock::Execution(
+                ResidentExecutionKind::RustHost,
+            ));
+        }
+        let address = self.address;
+        let store = self
+            .store
+            .as_deref_mut()
+            .expect("an armed RustHost lease retains its resident store");
+        let action = store
+            .pending_action
+            .members
+            .contains(&address.slot)
+            .then(|| CurrentPendingResidentAction {
+                index: &mut store.pending_action,
+                address,
+            });
+        let body = self
+            .body
+            .as_deref_mut()
+            .expect("an armed RustHost lease owns its body");
+        Ok(body.heap.with_term_scope(|heap_scope| {
+            run(
+                &mut body.process,
+                heap_scope,
+                RustHostResidentStoreRootAuthority {
+                    _scope: PhantomData,
+                },
+                action,
+            )
+        }))
+    }
+
     /// Consume one exact legacy taskless GC scope.
     #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
     pub(crate) fn with_taskless_gc_scope<R>(
@@ -5693,7 +5862,7 @@ impl<'store> RunLease<'store> {
         run: impl for<'scope> FnOnce(ActiveBeamResidentScope<'scope>, ProcessTermScope<'scope>) -> R,
     ) -> R {
         self.prevalidate();
-        self.with_resident_projection(run)
+        self.with_resident_projection(None, run)
     }
 
     /// Project one closing resident after its exact claim join was validated.
@@ -5717,12 +5886,13 @@ impl<'store> RunLease<'store> {
             "a prepared closing projection retains its withdrawn body"
         );
         assert!(slot.body.is_none());
-        self.with_resident_projection(run)
+        self.with_resident_projection(Some(prepared), run)
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
     fn with_resident_projection<R>(
         &mut self,
+        closing: Option<&PreparedClosingLeaseDisposition>,
         run: impl for<'scope> FnOnce(ActiveBeamResidentScope<'scope>, ProcessTermScope<'scope>) -> R,
     ) -> R {
         let execution_kind = self.body().execution.kind();
@@ -5782,6 +5952,7 @@ impl<'store> RunLease<'store> {
                     address,
                     lease_generation,
                     origin,
+                    closing,
                     _thread_bound: PhantomData,
                 },
                 heap_scope,
@@ -6812,6 +6983,8 @@ pub(crate) struct ActiveBeamResidentScope<'scope> {
     address: ResidentAddress,
     lease_generation: LeaseGeneration,
     origin: &'scope mut LeaseOrigin,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    closing: Option<&'scope PreparedClosingLeaseDisposition>,
     _thread_bound: PhantomData<Rc<()>>,
 }
 
@@ -7081,11 +7254,28 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     fn prevalidate(&self) -> Result<(), ResidentSeatError> {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let directory_matches = match self.closing {
+            Some(closing) => {
+                closing.address == self.address
+                    && self
+                        .store
+                        .directory
+                        .directory_generation(&self.process.pid)
+                        .is_none()
+            }
+            None => {
+                self.store.directory.directory_generation(&self.process.pid)
+                    == Some(self.address.directory)
+            }
+        };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let directory_matches = self.store.directory.directory_generation(&self.process.pid)
+            == Some(self.address.directory);
         if self.store.index.get(&self.address.key) != Some(&self.address.slot)
             || ResidentKey::from_pid(&self.store.identity_domain, &self.process.pid)
                 != Some(self.address.key)
-            || self.store.directory.directory_generation(&self.process.pid)
-                != Some(self.address.directory)
+            || !directory_matches
         {
             return Err(ResidentSeatError::StaleDirectory);
         }
@@ -7505,7 +7695,7 @@ impl ActiveBeamResidentScope<'_> {
         if self.addresses_pid(pid) {
             return Err(ResidentSeatError::Duplicate);
         }
-        let Some(peer) = self.address_by_pid(pid)? else {
+        let Some(peer) = self.store.writable_address(pid)? else {
             return Ok(None);
         };
         self.with_peer_process_address_mut(peer, visit).map(Some)

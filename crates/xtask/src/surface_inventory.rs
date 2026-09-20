@@ -108,7 +108,7 @@ pub fn cmd_surface_inventory(write: bool) -> Result<(), String> {
 
     let mut verbs = scan_beam_verbs(&root)?;
     verbs.extend(scan_interp_intercepts(&root)?);
-    verbs.sort();
+    deduplicate_beam_verbs(&mut verbs)?;
     cross_check_against_registry(&verbs)?;
 
     let surface = scan_sdk_surface(&root)?;
@@ -142,6 +142,28 @@ pub fn cmd_surface_inventory(write: bool) -> Result<(), String> {
         "surface-inventory: {PAGE} up to date ({} BEAM verbs, {items} SDK items, every one tiered)",
         verbs.len()
     );
+    Ok(())
+}
+
+/// Collapse cfg-alternative implementations only when every public inventory
+/// field agrees. Conflicting tier or ownership metadata fails loudly.
+fn deduplicate_beam_verbs(verbs: &mut Vec<BeamVerb>) -> Result<(), String> {
+    verbs.sort();
+    if let Some((left, right)) = verbs.windows(2).find_map(|pair| {
+        let [left, right] = pair else { return None };
+        (left.module == right.module
+            && left.function == right.function
+            && left.arity == right.arity
+            && left != right)
+            .then_some((left, right))
+    }) {
+        return Err(format!(
+            "`{}:{}/{}` has conflicting surface metadata: tier `{}` owned by `{}` \
+             versus tier `{}` owned by `{}`",
+            left.module, left.function, left.arity, left.tier, left.home, right.tier, right.home,
+        ));
+    }
+    verbs.dedup();
     Ok(())
 }
 
@@ -852,6 +874,37 @@ mod tests {
             fn f() {}
         };
         assert_eq!(doc_tier(&bif.attrs).as_deref(), Some("experimental"));
+    }
+
+    #[test]
+    fn cfg_alternative_beam_verbs_collapse_only_when_metadata_matches() {
+        fn verb(tier: &str, home: &str) -> BeamVerb {
+            BeamVerb {
+                module: "dreamvm_native".to_owned(),
+                function: "get_state".to_owned(),
+                arity: 1,
+                tier: tier.to_owned(),
+                home: home.to_owned(),
+            }
+        }
+
+        let mut matching = vec![
+            verb("experimental", "dreamvm-bif-erlang"),
+            verb("experimental", "dreamvm-bif-erlang"),
+        ];
+        deduplicate_beam_verbs(&mut matching).expect("matching profile metadata deduplicates");
+        assert_eq!(matching, vec![verb("experimental", "dreamvm-bif-erlang")]);
+
+        for conflict in [
+            verb("candidate", "dreamvm-bif-erlang"),
+            verb("experimental", "dreamvm-other"),
+        ] {
+            let mut conflicting = vec![verb("experimental", "dreamvm-bif-erlang"), conflict];
+            let error = deduplicate_beam_verbs(&mut conflicting)
+                .expect_err("conflicting profile metadata remains visible");
+            assert!(error.contains("dreamvm_native:get_state/1"));
+            assert!(error.contains("conflicting surface metadata"));
+        }
     }
 
     #[test]

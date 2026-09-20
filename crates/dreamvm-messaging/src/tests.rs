@@ -62,6 +62,7 @@ impl MockProc {
 impl BifProcess for MockProc {
     type Ctx<'a> = ();
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn set_exception(&mut self, _exc: Exception) {}
     fn charge_reductions(&mut self, _cost: u32) {}
     fn apply_fun(

@@ -33,7 +33,7 @@ pub enum PidRouteRelation {
     NotLive,
     /// The PID now names another directory generation.
     StaleGeneration,
-    /// A forged or corrupt observation presents another producer for one generation.
+    /// A forged or corrupt observation presents another stable arrival authority.
     StaleProducer,
     /// The observation carries an epoch newer than the directory's current one.
     FutureEpoch,
@@ -148,6 +148,10 @@ pub(crate) fn classify_re_resolution(
     }
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     if !Arc::ptr_eq(observed.producer(), current.producer()) {
+        return PidRouteRelation::StaleProducer;
+    }
+    #[cfg(feature = "term-heap-kernel-migration")]
+    if !observed.same_arrival_cell(&current) {
         return PidRouteRelation::StaleProducer;
     }
     if matches!(observed.state(), ResolvedPidRouteState::Moving { .. })

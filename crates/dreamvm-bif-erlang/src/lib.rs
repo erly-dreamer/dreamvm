@@ -102,6 +102,9 @@
 // contain unsafe code.
 
 mod arith;
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[doc(hidden)]
+pub use arith::test_selected_arithmetic_boundary;
 mod binary_mod;
 mod bitwise;
 pub mod breakpoint;
@@ -190,6 +193,34 @@ pub mod vm_registries;
 mod wcwidth_ffi;
 mod zlib_deflate_ffi;
 mod zlib_mod;
+
+/// Retain every selected stateless provider module in the final executable.
+///
+/// Inventory submissions live in the object file that defines their lexical
+/// callback. A final composition root must therefore reference one callback
+/// from every selected provider module before it walks the distributed
+/// inventory. `black_box` keeps these link-only references observable without
+/// constructing a duplicate dispatch table or calling a BIF body.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use]
+pub fn selected_stateless_bif_link_anchor() -> usize {
+    let providers = [
+        arith::bif_add_selected_shim as *const (),
+        arith::bif_sub_selected_shim as *const (),
+        arith::bif_mul_selected_shim as *const (),
+        binary_mod::bif_binary_longest_common_prefix_1_selected_shim as *const (),
+        checksum::bif_crc32_1_selected_shim as *const (),
+        cmp::bif_eq_selected_shim as *const (),
+        counters::bif_counters_new_selected_shim as *const (),
+        phash2::bif_phash2_1_selected_shim as *const (),
+        stdlib::bif_length_selected_shim as *const (),
+        term_to_binary::bif_term_to_binary_1_selected_shim as *const (),
+        trace::bif_trace_delivered_selected_shim as *const (),
+        type_tests::bif_is_pid_selected_shim as *const (),
+    ];
+    core::hint::black_box(providers).len()
+}
 
 #[doc(hidden)]
 #[cfg(not(feature = "term-heap-kernel-migration"))]

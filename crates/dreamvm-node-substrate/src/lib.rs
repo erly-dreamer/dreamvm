@@ -388,6 +388,7 @@ impl HostEffectLane {
     #[cfg(feature = "term-heap-kernel-migration")]
     fn send_reply_source(
         &self,
+        subject: DreamPid,
         target: dreamvm_messaging::runtime::ReplyTarget,
         source: dreamvm_messaging::SelectedNodeReplySource,
     ) -> Result<
@@ -397,18 +398,19 @@ impl HostEffectLane {
             dreamvm_messaging::SelectedNodeReplySource,
         ),
     > {
-        let Self::Resident(sender) = self else {
-            return Err((target, source));
-        };
-        sender
-            .send_recover(ResidentHostOp::ReplySource { target, source })
-            .map_err(|rejected| {
-                let rejected = rejected.into_op();
-                let ResidentHostOp::ReplySource { target, source } = rejected else {
-                    unreachable!("the selected reply lane returns its exact source")
-                };
-                (target, source)
-            })
+        match self {
+            Self::Trusted(sender) => sender.send_selected_reply_source(subject, target, source),
+            Self::Resident(sender) if sender.pid() == &subject => sender
+                .send_recover(ResidentHostOp::ReplySource { target, source })
+                .map_err(|rejected| {
+                    let rejected = rejected.into_op();
+                    let ResidentHostOp::ReplySource { target, source } = rejected else {
+                        unreachable!("the selected reply lane returns its exact source")
+                    };
+                    (target, source)
+                }),
+            Self::Resident(_) => Err((target, source)),
+        }
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -912,7 +914,7 @@ impl DreamSubstrateTx {
             dreamvm_messaging::runtime::into_unscoped_node_reply_source(reply_to, reply)
                 .map_err(SelectedSubstrateReplyFailure::Prepare)?;
         self.tx
-            .send_reply_source(target, source)
+            .send_reply_source(self.send_from(), target, source)
             .map_err(|(target, source)| SelectedSubstrateReplyFailure::Submit { target, source })
     }
 

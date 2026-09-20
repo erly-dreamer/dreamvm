@@ -681,9 +681,16 @@ RegionSet convergence uses these review boundaries:
   sub-boundary is also complete: its process-owned continuation projects the
   path before trapping, and one rootless retry request atomically settles the
   current-authority warning batch with the return without worker replay.
-  Default `list_dir/1` still stages owning warning terms separately. Remaining
-  generic native, fiber, mailbox, and default-profile holders keep this
-  aggregate item open.
+  The selected `dreamvm_native:get_state/1,2` sub-boundary owns one move-only
+  mailbox recipe and settles message, timeout, interruption, cancellation,
+  process exit, GC, and destination retry without request replay. Selected
+  BEAM `Send` and `erlang:send/2,3` likewise detach the exact authored target,
+  payload, return, ordinary-trace, and sequential-trace roles once across the
+  complete current destination family. Default `list_dir/1` still stages
+  owning warning terms separately; default mailbox await retains its raw
+  callback and owning result, and default send retains its legacy staging.
+  Remaining generic native, fiber, mailbox, and default-profile holders keep
+  this aggregate item open.
 - [ ] Make one safe backend with the identical word and public contract the
   production collector, and delete every incompatible old list, tuple, slab,
   ledger, and arena implementation in the same migration series. A later

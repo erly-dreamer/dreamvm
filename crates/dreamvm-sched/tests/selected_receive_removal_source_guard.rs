@@ -347,11 +347,11 @@ fn gen_call_monitor_and_wait_are_committed_at_the_send_publication_cutoff() {
     let settle = rust_item(&kernel, "fn finish_prepared_selected_send(");
     let monitor = position(
         settle,
-        "commit_selected_native_fiber_send_prepublication(&mut completion)",
+        "self.commit_selected_native_fiber_send_prepublication(task, &mut completion)",
     );
     let ordinary = position(settle, "for event in ordinary");
     let seq = position(settle, "if let Some(event) = seq_trace");
-    let payload = position(settle, "match payload");
+    let payload = seq + position(&settle[seq..], "match payload");
     let wait = position(settle, "finish_selected_native_fiber_send(completion)");
     assert!(monitor < ordinary && ordinary < seq && seq < payload && payload < wait);
     assert!(settle.contains("abort_selected_send_completion"));
@@ -453,7 +453,7 @@ fn cross_home_gen_call_routes_monitor_and_cleanup_before_send_visibility() {
     assert!(
         position(
             settle,
-            "commit_selected_native_fiber_send_prepublication(&mut completion)"
+            "self.commit_selected_native_fiber_send_prepublication(task, &mut completion)"
         ) < position(settle, "for event in ordinary")
     );
     assert!(kernel.contains("PendingNativeFiberSendSuccess::Deliver("));

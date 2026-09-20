@@ -348,7 +348,7 @@ fn busy_dist_suspend_and_resume_use_one_prepared_durable_cursor() {
 #[test]
 fn inbound_pid_exit_reserves_builds_and_publishes_one_signal() {
     let process = include_str!("../../dreamvm-process/src/inbox.rs");
-    let recipe = rust_item(process, "pub fn selected_inbound_dist_exit(");
+    let recipe = rust_item(process, "fn selected_exact_exit(");
     for required in [
         "SelectedInboundDistExitReasonKind::Normal",
         "SelectedInboundDistExitReasonKind::Kill",
@@ -365,6 +365,17 @@ fn inbound_pid_exit_reserves_builds_and_publishes_one_signal() {
     }
     assert!(!recipe.contains("OffHeapTerm"));
     assert!(!recipe.contains("ExecutionWord"));
+
+    let local = rust_item(process, "pub fn selected_local_exit(");
+    assert!(local.contains("Self::selected_exact_exit("));
+    assert!(local.contains("ResidentSignalExitOrigin::LocalSource"));
+    let inbound = rust_item(process, "pub fn selected_inbound_dist_exit(");
+    assert!(inbound.contains("Self::selected_exact_exit("));
+    assert!(inbound.contains("ResidentSignalExitOrigin::ValidatedInboundDistribution"));
+    for wrapper in [local, inbound] {
+        assert!(!wrapper.contains("OffHeapTerm"));
+        assert!(!wrapper.contains("ExecutionWord"));
+    }
 
     let kernel = include_str!("../src/process_kernel.rs");
     let publish = rust_item(kernel, "pub(crate) fn publish_selected_dist_exit(");

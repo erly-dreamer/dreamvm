@@ -612,6 +612,8 @@ impl BifTable {
         cost_overlay: EmbeddedBifCostOverlay,
     ) -> Self {
         cost_overlay.validate();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _stateless_inventory_link_anchor = crate::selected_stateless_bif_link_anchor();
         // Assign `BifRef` indices from the FULL inventory, so every BIF's index
         // is the same regardless of which capabilities are enabled: a module
         // lowered against one VM's table dispatches correctly against another's
@@ -1635,6 +1637,8 @@ impl BifTable {
                     NativeOutcome::Except(_) => ("Except", true),
                     NativeOutcome::TrapFuture(_) => ("TrapFuture", false),
                     NativeOutcome::YieldingBifStart(_) => ("YieldingBifStart", false),
+                    NativeOutcome::MailboxAwaitStart(_) => ("MailboxAwaitStart", false),
+                    NativeOutcome::ExitBuild(_) => ("ExitBuild", false),
                 };
                 let terminal_installed = call.terminal_installed();
                 if synchronous != terminal_installed {
@@ -3171,21 +3175,6 @@ mod selected_tests {
 
     fn panicking_cost(_args: BifArgs<'_>) -> u32 {
         panic!("selected cost panic")
-    }
-
-    inventory::submit! {
-        BifRegistration {
-            module: "erlang",
-            function: "+",
-            arity: 2,
-            cost_model: BifCostModel::Constant(1),
-            func: raises_badarg,
-            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
-            capability: None,
-            visibility: BifVisibility::Public,
-            native_impl: "dreamvm-bif-erlang",
-            origin: "dispatch::selected_tests::plus",
-        }
     }
 
     inventory::submit! {

@@ -44,7 +44,7 @@ use dreamvm_bif_erlang::BifTable;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_distribution::apply_events_to_table;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, normal_result_term};
+use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, selected_normal_completion};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_nif::Bytes;
 use dreamvm_node::DreamNode;
@@ -191,7 +191,11 @@ async fn stuck_peer_does_not_wedge_healthy_peer_delivery() {
     let mut queued = 0u64;
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     for _ in 0..40 {
-        if node.send(&stuck_pid, &big, None, None).await.is_err() {
+        if node
+            .send(&stuck_pid, &big, None, false, None)
+            .await
+            .is_err()
+        {
             // Write-buffer cap reached: residual is unambiguously present.
             queued = node
                 .dist_peer_queue_size(
@@ -221,7 +225,7 @@ async fn stuck_peer_does_not_wedge_healthy_peer_delivery() {
                 fiber
                     .send(stuck_for_fiber, Bytes::from(vec![0x5A; 8 * 1024 * 1024]))
                     .expect("the remote pid must admit one selected fiber send");
-                Ok(normal_result_term())
+                selected_normal_completion()
             },
         )
         .expect("selected send fiber stack must allocate");

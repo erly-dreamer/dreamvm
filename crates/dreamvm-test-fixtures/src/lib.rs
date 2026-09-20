@@ -197,6 +197,14 @@ static FIBER_VIA_REGISTRY_BEAM: &[u8] = include_bytes!("../fixtures/fiber_via_re
 // Rust test runs never discover or invoke an Erlang compiler.
 static NATIVE_GET_STATE_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/native_get_state_probe.beam");
+// Real mailbox-await protocol driver for dreamvm_native:get_state/1,2. The
+// target also serves the pinned-OTP sys:get_state protocol companion.
+static DREAMVM_NATIVE_GET_STATE_MAILBOX_BEAM: &[u8] =
+    include_bytes!("../fixtures/dreamvm_native_get_state_mailbox.beam");
+// Complete selected BEAM send-destination matrix. The fixture drives the
+// `send` opcode and the external erlang:send/2,3 call shapes.
+static SELECTED_SEND_DESTINATIONS_BEAM: &[u8] =
+    include_bytes!("../fixtures/selected_send_destinations.beam");
 // BEAM-to-Rust native-child contract probe. The host-runtime test binary
 // supplies the inventory registration; this bytecode calls the public
 // dreamvm:spawn_native/2,3 BIFs and observes exact failures and name cleanup.
@@ -2143,6 +2151,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "factorial_no_type_opt" => FACTORIAL_NO_TYPE_OPT_BEAM,
         "boot_action_native_fiber" => BOOT_ACTION_NATIVE_FIBER_BEAM,
         "fiber_via_registry" => FIBER_VIA_REGISTRY_BEAM,
+        "dreamvm_native_get_state_mailbox" => DREAMVM_NATIVE_GET_STATE_MAILBOX_BEAM,
+        "selected_send_destinations" => SELECTED_SEND_DESTINATIONS_BEAM,
         "native_get_state_probe" => NATIVE_GET_STATE_PROBE_BEAM,
         "native_spawn_contract" => NATIVE_SPAWN_CONTRACT_BEAM,
         "net_kernel_value_probe" => NET_KERNEL_VALUE_PROBE_BEAM,
@@ -2833,6 +2843,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "dets_probe",
         "dirty_cpu_schedulers_online",
         "dist_monitor_failure_probe",
+        "dreamvm_native_get_state_mailbox",
         "dreamvm_rolling_sentinel",
         // dreamvm_rolling_sentinel_v2 is intentionally absent from list_fixtures().
         // It shares the module name `dreamvm_rolling_sentinel` with the v1 fixture;
@@ -3073,6 +3084,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "selected_process_dictionary",
         "selected_receive_candidate_source_stability",
         "selected_self_gc_settlement",
+        "selected_send_destinations",
         "selected_yield_settlement",
         "self_node_routing",
         "seq_trace_events",

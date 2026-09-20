@@ -1434,6 +1434,17 @@ reach one terminal; no wake can later reuse the taken state. Raw and
 state-returning built-ins use this builder path, and mailbox await itself is not
 disabled.
 
+The current selected production consumer is
+`dreamvm_native:get_state/1,2`. Its `sys` request, reply alias, monitor, timer,
+retained reply, receive trace, and destination return form one terminal: retry
+does not resend or reinvoke, and cancellation or owner exit publishes nothing.
+The selected BEAM send boundary follows the same ownership rule for `Send` and
+`erlang:send/2,3`: authored targets, payload and return roles, ordinary trace,
+and sequential trace are admitted once and retained through destination
+settlement. The default mailbox callback, owning result event, and legacy send
+staging remain outside this selected cut and keep the all-profile deletion gate
+open.
+
 `YieldingBifContinuation` and `DeferredMessageBuilder` remain process-owned,
 non-`Send` resident state, but their root contracts differ. A selected yielding
 continuation retains only scalar or host-owned state and opaque

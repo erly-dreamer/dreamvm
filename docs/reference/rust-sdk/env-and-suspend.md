@@ -141,18 +141,21 @@ It does not run a user predicate in the inbox and does not express a general
 Rust receive loop. A deadline resolves to `timeout`; an observable exit can
 resolve to `interrupted`.
 
-Internal runtime code can attach a single-use continuation with
-`MailboxAwait::resume`. The scheduler invokes it after a watched message,
-deadline, or exit interruption resolves the await. That continuation can
-decode the owned reply, update captured Rust state, release protocol-owned
-routing state, and return either the BIF's final term or an exception. It runs
-on the scheduler thread, so it must remain short and must not block or suspend.
+Internal runtime code can attach one single-use, process-owned completion
+recipe. After a watched message, deadline, or exit interruption resolves the
+await, the scheduler lends that outcome to the recipe under the caller's
+destination context. The recipe can decode the reply, update captured Rust
+state, release protocol-owned routing state, and install either the BIF's final
+term or an exception. It runs on the scheduler thread, so it must remain short
+and must not block or suspend.
 
-The continuation does not turn a BIF into a resumable Rust stack. Local
-variables from the original BIF body are gone unless they were moved into the
-callback, and the callback runs only once. Use a fiber when Rust needs a receive
-loop, several waits, or blocking-looking control flow. `AwaitMailbox` remains
-internal runtime plumbing rather than an application-facing suspension API.
+The recipe does not turn a BIF into a resumable Rust stack. Local
+variables from the original BIF body are gone unless the recipe owns their
+plain-data or detached-resource form. Match, timeout, and interruption consume
+the recipe once; cancellation drops it without invocation. Use a fiber when
+Rust needs a receive loop, several waits, or blocking-looking control flow.
+`AwaitMailbox` remains internal runtime plumbing rather than an
+application-facing suspension API.
 
 ## Fibers resume the Rust body
 

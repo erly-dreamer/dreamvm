@@ -137,6 +137,7 @@ define_root_categories! {
     ResidentGetMapElementsSource => (MutableSlots, "resident_get_map_elements_source"),
     ResidentMapUpdate => (MutableSlots, "resident_map_update"),
     ResidentSendDetach => (MutableSlots, "resident_send_detach"),
+    ResidentSendOptions => (MutableSlots, "resident_send_options"),
     ResidentPersistentTermDetach => (MutableSlots, "resident_persistent_term_detach"),
     ResidentTracePatternDetach => (MutableSlots, "resident_trace_pattern_detach"),
     ResidentLexicalSemantic => (MutableSlots, "resident_lexical_semantic"),
@@ -149,6 +150,7 @@ define_root_categories! {
     ResidentIntrospectSource => (MutableSlots, "resident_introspect_source"),
     ResidentProcessSendDetach => (MutableSlots, "resident_process_send_detach"),
     ResidentNativeMailboxDetach => (MutableSlots, "resident_native_mailbox_detach"),
+    ResidentMailboxAwaitMessage => (MutableSlots, "resident_mailbox_await_message"),
     ResidentSignalFold => (MutableSlots, "resident_signal_fold"),
     ActiveSeqTraceLabel => (MutableSlots, "active_seq_trace_label"),
     InboxMessage => (MutableSlots, "inbox_message"),
@@ -2074,6 +2076,14 @@ impl RootCountPlan {
                 RootCategory::ResidentMapUpdate,
             ),
             (
+                InterpreterExecutionRootRole::ResidentSendDetach,
+                RootCategory::ResidentSendDetach,
+            ),
+            (
+                InterpreterExecutionRootRole::ResidentSendOptions,
+                RootCategory::ResidentSendOptions,
+            ),
+            (
                 InterpreterExecutionRootRole::ResidentPersistentTermDetach,
                 RootCategory::ResidentPersistentTermDetach,
             ),
@@ -2200,6 +2210,10 @@ impl RootCountPlan {
                 (
                     ProcessExecutionRootKind::ResidentNativeMailboxDetach,
                     RootCategory::ResidentNativeMailboxDetach,
+                ),
+                (
+                    ProcessExecutionRootKind::ResidentMailboxAwaitMessage,
+                    RootCategory::ResidentMailboxAwaitMessage,
                 ),
                 (
                     ProcessExecutionRootKind::ResidentSignalFold,
@@ -3151,6 +3165,7 @@ impl<'roots> RustHostRootInventory<'roots> {
                 term_lease,
                 source,
                 ordinary_trace_count,
+                dreamvm_process::ResidentSendSeqTraceEffect::AdvanceAndEmit,
             )
             .map_err(|failure| {
                 let (source, failure) = failure.into_parts();
@@ -4189,6 +4204,7 @@ impl<'roots> RunningRootInventory<'roots> {
         term_lease: &dreamvm_term::SchedulerTermLease,
         request: &dreamvm_interp::SelectedSendRequest,
         ordinary_trace_count: usize,
+        seq_trace_effect: dreamvm_process::ResidentSendSeqTraceEffect,
     ) -> Result<RunningResidentSendDetachOutcome, RunningResidentSendPreparationFailure> {
         let Self { scope, plan } = self;
         let RootScope {
@@ -4219,14 +4235,42 @@ impl<'roots> RunningRootInventory<'roots> {
             let message = interp
                 .selected_send_message_word(request)
                 .map_err(RunningResidentSendPreparationFailure::Request)?;
-            let detach = term_context
-                .start_exact_resident_send_source_detach(
+            let port_target = interp
+                .selected_send_targets_port(request)
+                .map_err(RunningResidentSendPreparationFailure::Request)?;
+            let detach = if port_target {
+                let project_command_data = interp
+                    .selected_port_send_projects_command_data(request)
+                    .map_err(RunningResidentSendPreparationFailure::Request)?;
+                let include_message_return = interp
+                    .selected_port_send_includes_message_return(request)
+                    .map_err(RunningResidentSendPreparationFailure::Request)?;
+                term_context.start_exact_resident_port_send_source_detach(
+                    process,
+                    term_lease,
+                    message,
+                    project_command_data,
+                    include_message_return,
+                    ordinary_trace_count,
+                    seq_trace_effect,
+                )
+            } else {
+                let authored_trace_target = interp
+                    .selected_send_authored_target_word(request)
+                    .map_err(RunningResidentSendPreparationFailure::Request)?
+                    .map(
+                        dreamvm_process::ResidentSendAuthoredTargetSource::from_inventoried_word,
+                    );
+                term_context.start_exact_resident_send_source_detach(
                     process,
                     term_lease,
                     message,
                     ordinary_trace_count,
+                    seq_trace_effect,
+                    authored_trace_target,
                 )
-                .map_err(RunningResidentSendPreparationFailure::Source)?;
+            }
+            .map_err(RunningResidentSendPreparationFailure::Source)?;
             interp
                 .install_selected_send_detach(request, detach)
                 .map_err(RunningResidentSendPreparationFailure::Request)?;
@@ -5349,6 +5393,9 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 InterpreterExecutionRootRole::ResidentSendDetach => {
                     RootCategory::ResidentSendDetach
                 }
+                InterpreterExecutionRootRole::ResidentSendOptions => {
+                    RootCategory::ResidentSendOptions
+                }
                 InterpreterExecutionRootRole::ResidentPersistentTermDetach => {
                     RootCategory::ResidentPersistentTermDetach
                 }
@@ -5577,6 +5624,9 @@ fn visit_process<'roots>(
             }
             ProcessExecutionRootKind::ResidentNativeMailboxDetach => {
                 RootCategory::ResidentNativeMailboxDetach
+            }
+            ProcessExecutionRootKind::ResidentMailboxAwaitMessage => {
+                RootCategory::ResidentMailboxAwaitMessage
             }
             ProcessExecutionRootKind::ResidentSignalFold => RootCategory::ResidentSignalFold,
         };
@@ -5931,7 +5981,7 @@ mod tests {
 
     #[test]
     fn category_table_is_an_exact_ordinal_bijection() {
-        assert_eq!(RootCategory::COUNT, 58);
+        assert_eq!(RootCategory::COUNT, 60);
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         assert_eq!(RootZeroCategorySet::current_contract().len(), 11);
         #[cfg(feature = "term-heap-kernel-migration")]

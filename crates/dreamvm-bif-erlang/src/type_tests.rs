@@ -12,6 +12,8 @@
 //! BIFs always agree. Adding a new `Repr` variant requires updating only the
 //! term-level helper, not both sites.
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
 
@@ -98,6 +100,27 @@ pub fn bif_is_binary(term: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_pid", arity = 1, cost = 1)]
 pub fn bif_is_pid(term: Term) -> Result<Term, Exception> {
     Ok(bool_term(term.is_pid()))
+}
+
+/// Selected lexical `erlang:is_pid/1` implementation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_pid", arity = 1, cost = 1)]
+pub fn bif_is_pid_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let is_pid = match args.with_term_ref(0, |value| value.with_pid(|_| ())) {
+        Ok(Ok(value)) => value.is_some(),
+        Ok(Err(_)) | Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("an invalid lexical type test leaves the exception terminal available");
+        }
+    };
+    call.return_bool(args, is_pid).unwrap_or_else(|_| {
+        call.raise(ExceptionSpec::SystemLimit)
+            .expect("a failed boolean build leaves the exception terminal available")
+    })
 }
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_reference", arity = 1, cost = 1)]

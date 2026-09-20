@@ -1393,9 +1393,19 @@ inside the scheduler's inbox path.
 
 The state keeps a scan watermark and a removal counter. Appending messages can
 continue from the watermark. A removal conservatively restarts the scan because
-physical inbox indices may have shifted. Resolution removes the matching entry,
-cancels or invalidates the timer, clears the await state, and returns the term
-through the normal native continuation path.
+physical inbox indices may have shifted. In the selected composition the state
+also owns one move-only completion recipe plus its reply alias, monitor, and
+timer cleanup authority. Resolution prepares the receive trace, destination
+return, message removal, and cleanup before committing them together. Retry
+retains the same prepared terminal without resending the request or invoking
+the recipe again; cancellation and owner exit retire the timer, remote
+monitor/alias pair, message root, and recipe without publication.
+
+`dreamvm_native:get_state/1,2` is the current complete selected consumer. It
+uses the standard `sys` request shape, softens timeout to `'$busy'`, softens a
+target exit to `undefined`, and rejects a self-call before any mailbox effect.
+The default composition still carries the legacy raw callback and owning-term
+mailbox result path; its deletion remains part of the default C1 cutover.
 
 This shape preserves scheduler ownership and makes cancellation, migration,
 timeouts, and garbage-collection roots explicit.

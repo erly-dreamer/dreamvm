@@ -3995,7 +3995,10 @@ impl DreamNode {
     ///
     /// `erts_dsig_send_msg` selects `DOP_SEND_SENDER_TT` / `DOP_SEND_TT`
     /// (the `_TT` variants) when `have_seqtrace(SEQ_TRACE_TOKEN(sender))` is
-    /// true; otherwise plain `DOP_SEND_SENDER` / `DOP_SEND`.
+    /// true; otherwise plain `DOP_SEND_SENDER` / `DOP_SEND`. When `priority`
+    /// is set and the peer negotiated `DFLAG_ALTACT_SIG`, it selects
+    /// `DOP_ALTACT_SIG_SEND` with the priority flag. An older peer receives the
+    /// compatible ordinary send form.
     ///
     /// # Errors
     ///
@@ -4009,6 +4012,7 @@ impl DreamNode {
         to: &DreamPid,
         msg: &OffHeapTerm,
         from: Option<&DreamPid>,
+        priority: bool,
         trace_token: Option<&OffHeapTerm>,
     ) -> Result<(), NodeCoordError> {
         let peer_name = NodeName::parse(to.node_atom().as_str()).map_err(|error| {
@@ -4025,7 +4029,7 @@ impl DreamNode {
             })?;
 
         peer.conn
-            .send_term(&to.to_erly(), msg, from, trace_token)
+            .send_term(&to.to_erly(), msg, from, priority, trace_token)
             .await
             .map_err(Into::into)
     }
@@ -4067,7 +4071,7 @@ impl DreamNode {
     ) -> Result<usize, NodeCoordError> {
         let mut sent = 0usize;
         for peer in self.pool.values_mut() {
-            peer.conn.send_reg(to_name, from, msg, None).await?;
+            peer.conn.send_reg(to_name, from, msg, false, None).await?;
             sent += 1;
         }
         Ok(sent)
@@ -4087,6 +4091,9 @@ impl DreamNode {
     /// `trace_token` is the sender's active seq_trace token as its detached
     /// 5-tuple, or `None`. It selects `DOP_REG_SEND_TT` (op 16) over
     /// `DOP_REG_SEND` (op 6), the `send_token` branch of `erts_dsig_send_msg`.
+    /// When `priority` is set and the peer negotiated `DFLAG_ALTACT_SIG`, the
+    /// name is instead carried by `DOP_ALTACT_SIG_SEND` with the priority and
+    /// registered-name flags. An older peer receives the ordinary form.
     ///
     /// # Errors
     ///
@@ -4099,6 +4106,7 @@ impl DreamNode {
         to_name: &str,
         msg: &OffHeapTerm,
         from: &DreamPid,
+        priority: bool,
         trace_token: Option<&OffHeapTerm>,
     ) -> Result<(), NodeCoordError> {
         let peer = self
@@ -4108,7 +4116,7 @@ impl DreamNode {
                 peer: peer_node.to_owned(),
             })?;
         peer.conn
-            .send_reg(to_name, from, msg, trace_token)
+            .send_reg(to_name, from, msg, priority, trace_token)
             .await
             .map_err(Into::into)
     }
@@ -5997,1920 +6005,1940 @@ mod tests {
         ));
     }
 
-    fn process_table(at: &Arc<AtomTable>) -> ProcessTable {
-        ProcessTable::new(Arc::clone(at))
-    }
-
-    fn assert_bound_identity_alignment(node: &DreamNode) {
-        let creation = node.node_creation();
-        assert_eq!(
-            node.listener.as_ref().map(|listener| listener.creation()),
-            Some(creation)
-        );
-        assert_eq!(node.dialer.local_creation(), creation);
-        let local = ErlPid::new(Atom::known("nonode@nohost"), 1, 0, 0);
-        let resolved = node
-            .identity_domain
-            .mint_pid(local.id(), local.serial())
-            .expect("bound identity supports local pid minting")
-            .to_erly();
-        assert_eq!(resolved.creation(), creation);
-        assert!(node.acceptor.is_some());
-        assert_eq!(
-            node.identity_domain.wire_identity().node(),
-            &node.local_name
-        );
-        assert_eq!(
-            node.identity_domain.wire_identity().creation(),
-            creation,
-            "the domain commits before the finalized listener is observable"
-        );
-    }
-
-    fn spawn_pid(table: &mut ProcessTable) -> dreamvm_term::Pid {
-        table.spawn(SpawnOpts::default())
-    }
-
-    fn atom(s: &str) -> Atom {
-        s.parse().expect("valid atom")
-    }
-
     fn node_name(name: &str) -> NodeName {
         NodeName::parse(name).expect("valid node name")
     }
 
-    fn remote_pid(node: &str, id: u32) -> ErlPid {
-        ErlPid::new(atom(node), id, 0, 0)
-    }
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    mod default_only {
+        use super::*;
 
-    fn dream_pid(node: &str, id: u32) -> dreamvm_term::Pid {
-        dreamvm_term::Pid::external(remote_pid(node, id))
-    }
-
-    fn dream_ref(node: &str, creation: u32, id: u32) -> dreamvm_term::Ref {
-        dreamvm_term::Ref::external(
-            erly_symbols::Ref::new(atom(node), creation, &[id]).expect("valid test reference"),
-        )
-    }
-
-    // -----------------------------------------------------------------------
-    // DreamNode::start
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn start_with_valid_name_succeeds() {
-        let at = atom_table();
-        let node = dream_node(&at);
-        assert_eq!(node.local_name().as_str(), "dream@localhost");
-    }
-
-    #[test]
-    fn local_name_matches_construction_arg() {
-        let at = atom_table();
-        let node = DreamNode::start(node_name("mynode@myhost"), "cookie", at).unwrap();
-        assert_eq!(node.local_name().as_str(), "mynode@myhost");
-    }
-
-    #[test]
-    fn net_ticktime_builder_updates_the_node() {
-        let node = dream_node(&atom_table()).with_net_ticktime(Duration::from_secs(7));
-        assert_eq!(node.net_ticktime, Duration::from_secs(7));
-    }
-
-    #[test]
-    fn net_ticktime_transition_rounds_and_defers_shortening() {
-        let mut node = DreamNode::start(
-            node_name("dream-tick-short@localhost"),
-            "cookie",
-            atom_table(),
-        )
-        .unwrap();
-        let state = dreamvm_resources::net_ticktime::NetTicktimeState::new(60_000);
-
-        let reply = node.begin_net_ticktime_change(20_001, 1_000, &state);
-        assert_eq!(
-            reply,
-            dreamvm_resources::net_ticktime::NetTicktimeReply::ChangeInitiated
-        );
-        assert_eq!(node.net_ticktime, Duration::from_secs(60));
-        assert_eq!(
-            state.snapshot(),
-            dreamvm_resources::net_ticktime::NetTicktimeSnapshot::ChangingTo(20_004)
-        );
-        assert_eq!(
-            node.begin_net_ticktime_change(8_000, 0, &state),
-            dreamvm_resources::net_ticktime::NetTicktimeReply::OngoingChangeTo(20_004)
-        );
-    }
-
-    #[test]
-    fn zero_period_ticktime_transition_applies_live_value_and_stabilizes() {
-        use dreamvm_resources::DistInbox;
-
-        let mut node = DreamNode::start(
-            node_name("dream-tick-zero@localhost"),
-            "cookie",
-            atom_table(),
-        )
-        .unwrap();
-        let state = dreamvm_resources::net_ticktime::NetTicktimeState::new(60_000);
-        let (inbox, _receiver) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
-
-        assert_eq!(
-            node.begin_net_ticktime_change(20_000, 0, &state),
-            dreamvm_resources::net_ticktime::NetTicktimeReply::ChangeInitiated
-        );
-        assert_eq!(node.net_ticktime, Duration::from_secs(60));
-        node.advance_net_ticktime_change(&state, &inbox);
-        assert_eq!(node.net_ticktime, Duration::from_secs(20));
-        assert_eq!(
-            state.snapshot(),
-            dreamvm_resources::net_ticktime::NetTicktimeSnapshot::Stable(20_000)
-        );
-
-        assert_eq!(
-            node.begin_net_ticktime_change(60_001, 0, &state),
-            dreamvm_resources::net_ticktime::NetTicktimeReply::ChangeInitiated
-        );
-        assert_eq!(node.net_ticktime, Duration::from_millis(60_004));
-    }
-
-    // -----------------------------------------------------------------------
-    // epmd_module (single source of truth for register / port_please routing)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn default_epmd_module_is_erl_epmd_and_not_custom() {
-        let at = atom_table();
-        let node = dream_node(&at);
-        // Mirrors `net_kernel:epmd_module/0`'s `{undefined,undefined} -> erl_epmd`.
-        assert_eq!(node.effective_epmd_module(), "erl_epmd");
-        assert!(!node.uses_custom_epmd_module());
-    }
-
-    #[test]
-    fn with_epmd_module_none_stays_default() {
-        let at = atom_table();
-        let node = dream_node(&at).with_epmd_module(None);
-        assert_eq!(node.effective_epmd_module(), "erl_epmd");
-        assert!(!node.uses_custom_epmd_module());
-    }
-
-    #[test]
-    fn with_epmd_module_erl_epmd_normalises_to_default() {
-        let at = atom_table();
-        // The default named explicitly (and a blank name) must not read as custom
-        // -- "the default" has exactly one internal representation.
-        for name in ["erl_epmd", "", "  "] {
-            let node = dream_node(&at).with_epmd_module(Some(name));
-            assert_eq!(node.effective_epmd_module(), "erl_epmd", "name={name:?}");
-            assert!(!node.uses_custom_epmd_module(), "name={name:?}");
+        fn process_table(at: &Arc<AtomTable>) -> ProcessTable {
+            ProcessTable::new(Arc::clone(at))
         }
-    }
 
-    #[test]
-    fn with_epmd_module_custom_is_recognised() {
-        let at = atom_table();
-        let node = dream_node(&at).with_epmd_module(Some("my_epmd"));
-        assert_eq!(node.effective_epmd_module(), "my_epmd");
-        assert!(node.uses_custom_epmd_module());
-    }
+        fn assert_bound_identity_alignment(node: &DreamNode) {
+            let creation = node.node_creation();
+            assert_eq!(
+                node.listener.as_ref().map(|listener| listener.creation()),
+                Some(creation)
+            );
+            assert_eq!(node.dialer.local_creation(), creation);
+            let local = ErlPid::new(Atom::known("nonode@nohost"), 1, 0, 0);
+            let resolved = node
+                .identity_domain
+                .mint_pid(local.id(), local.serial())
+                .expect("bound identity supports local pid minting")
+                .to_erly();
+            assert_eq!(resolved.creation(), creation);
+            assert!(node.acceptor.is_some());
+            assert_eq!(
+                node.identity_domain.wire_identity().node(),
+                &node.local_name
+            );
+            assert_eq!(
+                node.identity_domain.wire_identity().creation(),
+                creation,
+                "the domain commits before the finalized listener is observable"
+            );
+        }
 
-    #[tokio::test]
-    async fn custom_epmd_module_listen_fails_loud_naming_register_node() {
-        // A custom epmd_module routes registration through `register_node/3`
-        // (`inet_tcp_dist.erl` `fam_listen`), which DREAM does not yet invoke.
-        // `listen` must fail loud naming that callback -- never silently contact
-        // `epmd`. The gate is at the top of `listen`, so no socket is bound.
-        let at = atom_table();
-        let mut node = dream_node(&at).with_epmd_module(Some("my_epmd"));
-        let addr = SocketAddr::from(([127, 0, 0, 1], 0));
-        match node.listen(addr).await {
-            Err(NodeCoordError::CustomEpmdModuleUnsupported { module, callback }) => {
-                assert_eq!(module, "my_epmd");
-                assert_eq!(callback, "register_node/3");
+        fn spawn_pid(table: &mut ProcessTable) -> dreamvm_term::Pid {
+            table.spawn(SpawnOpts::default())
+        }
+
+        fn atom(s: &str) -> Atom {
+            s.parse().expect("valid atom")
+        }
+
+        fn remote_pid(node: &str, id: u32) -> ErlPid {
+            ErlPid::new(atom(node), id, 0, 0)
+        }
+
+        fn dream_pid(node: &str, id: u32) -> dreamvm_term::Pid {
+            dreamvm_term::Pid::external(remote_pid(node, id))
+        }
+
+        fn dream_ref(node: &str, creation: u32, id: u32) -> dreamvm_term::Ref {
+            dreamvm_term::Ref::external(
+                erly_symbols::Ref::new(atom(node), creation, &[id]).expect("valid test reference"),
+            )
+        }
+
+        // -----------------------------------------------------------------------
+        // DreamNode::start
+        // -----------------------------------------------------------------------
+
+        #[test]
+        fn start_with_valid_name_succeeds() {
+            let at = atom_table();
+            let node = dream_node(&at);
+            assert_eq!(node.local_name().as_str(), "dream@localhost");
+        }
+
+        #[test]
+        fn local_name_matches_construction_arg() {
+            let at = atom_table();
+            let node = DreamNode::start(node_name("mynode@myhost"), "cookie", at).unwrap();
+            assert_eq!(node.local_name().as_str(), "mynode@myhost");
+        }
+
+        #[test]
+        fn net_ticktime_builder_updates_the_node() {
+            let node = dream_node(&atom_table()).with_net_ticktime(Duration::from_secs(7));
+            assert_eq!(node.net_ticktime, Duration::from_secs(7));
+        }
+
+        #[test]
+        fn net_ticktime_transition_rounds_and_defers_shortening() {
+            let mut node = DreamNode::start(
+                node_name("dream-tick-short@localhost"),
+                "cookie",
+                atom_table(),
+            )
+            .unwrap();
+            let state = dreamvm_resources::net_ticktime::NetTicktimeState::new(60_000);
+
+            let reply = node.begin_net_ticktime_change(20_001, 1_000, &state);
+            assert_eq!(
+                reply,
+                dreamvm_resources::net_ticktime::NetTicktimeReply::ChangeInitiated
+            );
+            assert_eq!(node.net_ticktime, Duration::from_secs(60));
+            assert_eq!(
+                state.snapshot(),
+                dreamvm_resources::net_ticktime::NetTicktimeSnapshot::ChangingTo(20_004)
+            );
+            assert_eq!(
+                node.begin_net_ticktime_change(8_000, 0, &state),
+                dreamvm_resources::net_ticktime::NetTicktimeReply::OngoingChangeTo(20_004)
+            );
+        }
+
+        #[test]
+        fn zero_period_ticktime_transition_applies_live_value_and_stabilizes() {
+            use dreamvm_resources::DistInbox;
+
+            let mut node = DreamNode::start(
+                node_name("dream-tick-zero@localhost"),
+                "cookie",
+                atom_table(),
+            )
+            .unwrap();
+            let state = dreamvm_resources::net_ticktime::NetTicktimeState::new(60_000);
+            let (inbox, _receiver) =
+                DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
+
+            assert_eq!(
+                node.begin_net_ticktime_change(20_000, 0, &state),
+                dreamvm_resources::net_ticktime::NetTicktimeReply::ChangeInitiated
+            );
+            assert_eq!(node.net_ticktime, Duration::from_secs(60));
+            node.advance_net_ticktime_change(&state, &inbox);
+            assert_eq!(node.net_ticktime, Duration::from_secs(20));
+            assert_eq!(
+                state.snapshot(),
+                dreamvm_resources::net_ticktime::NetTicktimeSnapshot::Stable(20_000)
+            );
+
+            assert_eq!(
+                node.begin_net_ticktime_change(60_001, 0, &state),
+                dreamvm_resources::net_ticktime::NetTicktimeReply::ChangeInitiated
+            );
+            assert_eq!(node.net_ticktime, Duration::from_millis(60_004));
+        }
+
+        // -----------------------------------------------------------------------
+        // epmd_module (single source of truth for register / port_please routing)
+        // -----------------------------------------------------------------------
+
+        #[test]
+        fn default_epmd_module_is_erl_epmd_and_not_custom() {
+            let at = atom_table();
+            let node = dream_node(&at);
+            // Mirrors `net_kernel:epmd_module/0`'s `{undefined,undefined} -> erl_epmd`.
+            assert_eq!(node.effective_epmd_module(), "erl_epmd");
+            assert!(!node.uses_custom_epmd_module());
+        }
+
+        #[test]
+        fn with_epmd_module_none_stays_default() {
+            let at = atom_table();
+            let node = dream_node(&at).with_epmd_module(None);
+            assert_eq!(node.effective_epmd_module(), "erl_epmd");
+            assert!(!node.uses_custom_epmd_module());
+        }
+
+        #[test]
+        fn with_epmd_module_erl_epmd_normalises_to_default() {
+            let at = atom_table();
+            // The default named explicitly (and a blank name) must not read as custom
+            // -- "the default" has exactly one internal representation.
+            for name in ["erl_epmd", "", "  "] {
+                let node = dream_node(&at).with_epmd_module(Some(name));
+                assert_eq!(node.effective_epmd_module(), "erl_epmd", "name={name:?}");
+                assert!(!node.uses_custom_epmd_module(), "name={name:?}");
             }
-            other => panic!("expected CustomEpmdModuleUnsupported, got {other:?}"),
         }
-    }
 
-    #[tokio::test]
-    async fn custom_epmd_module_connect_fails_loud_naming_port_please() {
-        // Outbound dial resolves the peer port via `port_please/2`
-        // (`inet_tcp_dist.erl` `fam_setup`); DREAM does not yet invoke it. The
-        // gate is at the top of `connect`, so no `epmd`/peer contact happens.
-        let at = atom_table();
-        let mut node = dream_node(&at).with_epmd_module(Some("my_epmd"));
-        match node.connect(&node_name("peer@localhost")).await {
-            Err(NodeCoordError::CustomEpmdModuleUnsupported { module, callback }) => {
-                assert_eq!(module, "my_epmd");
-                assert_eq!(callback, "port_please/2");
+        #[test]
+        fn with_epmd_module_custom_is_recognised() {
+            let at = atom_table();
+            let node = dream_node(&at).with_epmd_module(Some("my_epmd"));
+            assert_eq!(node.effective_epmd_module(), "my_epmd");
+            assert!(node.uses_custom_epmd_module());
+        }
+
+        #[tokio::test]
+        async fn custom_epmd_module_listen_fails_loud_naming_register_node() {
+            // A custom epmd_module routes registration through `register_node/3`
+            // (`inet_tcp_dist.erl` `fam_listen`), which DREAM does not yet invoke.
+            // `listen` must fail loud naming that callback -- never silently contact
+            // `epmd`. The gate is at the top of `listen`, so no socket is bound.
+            let at = atom_table();
+            let mut node = dream_node(&at).with_epmd_module(Some("my_epmd"));
+            let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+            match node.listen(addr).await {
+                Err(NodeCoordError::CustomEpmdModuleUnsupported { module, callback }) => {
+                    assert_eq!(module, "my_epmd");
+                    assert_eq!(callback, "register_node/3");
+                }
+                other => panic!("expected CustomEpmdModuleUnsupported, got {other:?}"),
             }
-            other => panic!("expected CustomEpmdModuleUnsupported, got {other:?}"),
         }
-    }
 
-    #[tokio::test]
-    async fn erl_dist_port_takes_precedence_over_custom_epmd_module() {
-        // `ERL_DIST_PORT` is DREAM's own EPMD-less bypass: it never contacts
-        // `epmd`, so no epmd_module callback applies and the custom-module gate
-        // must NOT fire even when a module is also configured. `listen` binds
-        // without `epmd` (ephemeral loopback port) and succeeds.
-        let at = atom_table();
-        let mut node = dream_node(&at)
-            .with_epmd_module(Some("my_epmd"))
-            .with_erl_dist_port(Some(0));
-        let addr = SocketAddr::from(([127, 0, 0, 1], 0));
-        let res = node.listen(addr).await;
-        assert!(
-            !matches!(res, Err(NodeCoordError::CustomEpmdModuleUnsupported { .. })),
-            "ERL_DIST_PORT must bypass the custom-epmd_module gate, got {res:?}"
-        );
-    }
+        #[tokio::test]
+        async fn custom_epmd_module_connect_fails_loud_naming_port_please() {
+            // Outbound dial resolves the peer port via `port_please/2`
+            // (`inet_tcp_dist.erl` `fam_setup`); DREAM does not yet invoke it. The
+            // gate is at the top of `connect`, so no `epmd`/peer contact happens.
+            let at = atom_table();
+            let mut node = dream_node(&at).with_epmd_module(Some("my_epmd"));
+            match node.connect(&node_name("peer@localhost")).await {
+                Err(NodeCoordError::CustomEpmdModuleUnsupported { module, callback }) => {
+                    assert_eq!(module, "my_epmd");
+                    assert_eq!(callback, "port_please/2");
+                }
+                other => panic!("expected CustomEpmdModuleUnsupported, got {other:?}"),
+            }
+        }
 
-    #[tokio::test]
-    async fn fixed_port_listen_finalizes_every_identity_owner_together() {
-        let at = atom_table();
-        let mut node = dream_node(&at).with_erl_dist_port(Some(0));
-        node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .await
-            .expect("fixed-port listener");
+        #[tokio::test]
+        async fn erl_dist_port_takes_precedence_over_custom_epmd_module() {
+            // `ERL_DIST_PORT` is DREAM's own EPMD-less bypass: it never contacts
+            // `epmd`, so no epmd_module callback applies and the custom-module gate
+            // must NOT fire even when a module is also configured. `listen` binds
+            // without `epmd` (ephemeral loopback port) and succeeds.
+            let at = atom_table();
+            let mut node = dream_node(&at)
+                .with_epmd_module(Some("my_epmd"))
+                .with_erl_dist_port(Some(0));
+            let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+            let res = node.listen(addr).await;
+            assert!(
+                !matches!(res, Err(NodeCoordError::CustomEpmdModuleUnsupported { .. })),
+                "ERL_DIST_PORT must bypass the custom-epmd_module gate, got {res:?}"
+            );
+        }
 
-        assert_bound_identity_alignment(&node);
-    }
+        #[tokio::test]
+        async fn fixed_port_listen_finalizes_every_identity_owner_together() {
+            let at = atom_table();
+            let mut node = dream_node(&at).with_erl_dist_port(Some(0));
+            node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .expect("fixed-port listener");
 
-    #[tokio::test]
-    async fn fixed_port_listen_clamps_and_advances_past_a_live_identity() {
-        let at = atom_table();
-        let local_name = node_name("dream_collision@localhost");
-        let blocker = ExternalNodeLease::acquire(local_name.clone(), 4);
-        let mut node = DreamNode::start(local_name, "testcookie", at)
+            assert_bound_identity_alignment(&node);
+        }
+
+        #[tokio::test]
+        async fn fixed_port_listen_clamps_and_advances_past_a_live_identity() {
+            let at = atom_table();
+            let local_name = node_name("dream_collision@localhost");
+            let blocker = ExternalNodeLease::acquire(local_name.clone(), 4);
+            let mut node = DreamNode::start(local_name, "testcookie", at)
+                .unwrap()
+                .with_erl_dist_port(Some(0));
+
+            node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .expect("fixed-port listener");
+
+            assert_eq!(node.node_creation(), 5);
+            assert_bound_identity_alignment(&node);
+            drop(blocker);
+        }
+
+        #[tokio::test]
+        async fn epmd_listen_finalizes_every_identity_owner_together() {
+            let daemon = EpmdGuard::start();
+            let at = atom_table();
+            let mut node = DreamNode::with_epmd(
+                node_name("dream_registered@127.0.0.1"),
+                "testcookie",
+                at,
+                daemon.addr(),
+            )
+            .expect("valid node");
+            node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .expect("EPMD-registered listener");
+
+            assert_bound_identity_alignment(&node);
+        }
+
+        #[tokio::test]
+        async fn relisten_without_peers_completes_the_old_incarnation_first() {
+            let daemon = EpmdGuard::start();
+            let at = atom_table();
+            let mut node = DreamNode::with_epmd(
+                node_name("dream_relisten@127.0.0.1"),
+                "testcookie",
+                at,
+                daemon.addr(),
+            )
+            .expect("valid node");
+            node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .expect("first listener");
+
+            node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .expect("peer-free re-listen performs a complete identity reset");
+            assert_bound_identity_alignment(&node);
+
+            node.stop_listening();
+            node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .expect("explicit listener stop retains enough lifecycle state to reset");
+            assert_bound_identity_alignment(&node);
+        }
+
+        /// `set_node_flag(listen, true)` re-binds the listener a previous
+        /// `set_node_flag(listen, false)` dropped, using the address the node was
+        /// originally told to serve.
+        #[tokio::test]
+        async fn resume_listening_rebinds_the_retained_address() {
+            let daemon = EpmdGuard::start();
+            let at = atom_table();
+            let mut node = DreamNode::with_epmd(
+                node_name("dream_resume@127.0.0.1"),
+                "testcookie",
+                at,
+                daemon.addr(),
+            )
+            .expect("valid node");
+
+            // A node that never listened has no address to resume onto, and must
+            // not invent one.
+            node.resume_listening().await;
+            assert!(node.listener.is_none());
+
+            node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .expect("first listener");
+            node.stop_listening();
+            assert!(node.listener.is_none());
+
+            node.resume_listening().await;
+            assert!(
+                node.listener.is_some(),
+                "re-enabling the listen flag must rebind the distribution listener"
+            );
+            assert_bound_identity_alignment(&node);
+
+            // Already listening: a repeat flag change is a no-op, not a rebind that
+            // would rotate the node's creation out from under connected peers.
+            let creation = node.node_creation();
+            node.resume_listening().await;
+            assert_eq!(node.node_creation(), creation);
+        }
+
+        #[tokio::test]
+        async fn second_coordinator_cannot_reset_an_incumbent_shared_domain() {
+            let at = atom_table();
+            let domain = VmIdentityDomain::new();
+            let reserved = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .expect("reserve incumbent port");
+            let port = reserved.local_addr().unwrap().port();
+            drop(reserved);
+
+            let mut incumbent = DreamNode::with_epmd_in_domain(
+                node_name("incumbent@127.0.0.1"),
+                "testcookie",
+                Arc::clone(&at),
+                SocketAddr::from(([127, 0, 0, 1], 9)),
+                domain.clone(),
+            )
+            .unwrap()
+            .with_erl_dist_port(Some(port));
+            incumbent
+                .listen(SocketAddr::from(([127, 0, 0, 1], port)))
+                .await
+                .expect("incumbent listens");
+            let active = domain.wire_identity();
+            let active_port = incumbent.listen_port();
+
+            let mut challenger = DreamNode::with_epmd_in_domain(
+                node_name("challenger@127.0.0.1"),
+                "testcookie",
+                at,
+                SocketAddr::from(([127, 0, 0, 1], 9)),
+                domain.clone(),
+            )
             .unwrap()
             .with_erl_dist_port(Some(0));
+            assert!(matches!(
+                challenger
+                    .listen(SocketAddr::from(([127, 0, 0, 1], 0)))
+                    .await,
+                Err(NodeCoordError::IdentityLifecycle(
+                    VmIdentityLifecycleError::DistributionIncarnationOwned { .. }
+                ))
+            ));
+            assert_eq!(domain.wire_identity(), active);
+            assert_eq!(incumbent.listen_port(), active_port);
+            let detached = incumbent
+                .detach_acceptor()
+                .expect("incumbent admission remains intact");
+            incumbent
+                .reattach_acceptor(detached)
+                .expect("acceptor returns to the incumbent coordinator");
+        }
 
-        node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .await
-            .expect("fixed-port listener");
+        #[tokio::test]
+        async fn failed_bind_releases_the_unpublished_incarnation_reservation() {
+            let at = atom_table();
+            let domain = VmIdentityDomain::new();
+            let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .expect("reserve occupied port");
+            let port = occupied.local_addr().unwrap().port();
+            let mut node = DreamNode::with_epmd_in_domain(
+                node_name("bind_retry@127.0.0.1"),
+                "testcookie",
+                at,
+                SocketAddr::from(([127, 0, 0, 1], 9)),
+                domain.clone(),
+            )
+            .unwrap()
+            .with_erl_dist_port(Some(port));
 
-        assert_eq!(node.node_creation(), 5);
-        assert_bound_identity_alignment(&node);
-        drop(blocker);
-    }
+            assert!(
+                node.listen(SocketAddr::from(([127, 0, 0, 1], port)))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(domain.wire_identity().node().as_str(), "nonode@nohost");
+            assert_eq!(domain.wire_identity().creation(), 0);
 
-    #[tokio::test]
-    async fn epmd_listen_finalizes_every_identity_owner_together() {
-        let daemon = EpmdGuard::start();
-        let at = atom_table();
-        let mut node = DreamNode::with_epmd(
-            node_name("dream_registered@127.0.0.1"),
-            "testcookie",
-            at,
-            daemon.addr(),
-        )
-        .expect("valid node");
-        node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .await
-            .expect("EPMD-registered listener");
-
-        assert_bound_identity_alignment(&node);
-    }
-
-    #[tokio::test]
-    async fn relisten_without_peers_completes_the_old_incarnation_first() {
-        let daemon = EpmdGuard::start();
-        let at = atom_table();
-        let mut node = DreamNode::with_epmd(
-            node_name("dream_relisten@127.0.0.1"),
-            "testcookie",
-            at,
-            daemon.addr(),
-        )
-        .expect("valid node");
-        node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .await
-            .expect("first listener");
-
-        node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .await
-            .expect("peer-free re-listen performs a complete identity reset");
-        assert_bound_identity_alignment(&node);
-
-        node.stop_listening();
-        node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .await
-            .expect("explicit listener stop retains enough lifecycle state to reset");
-        assert_bound_identity_alignment(&node);
-    }
-
-    /// `set_node_flag(listen, true)` re-binds the listener a previous
-    /// `set_node_flag(listen, false)` dropped, using the address the node was
-    /// originally told to serve.
-    #[tokio::test]
-    async fn resume_listening_rebinds_the_retained_address() {
-        let daemon = EpmdGuard::start();
-        let at = atom_table();
-        let mut node = DreamNode::with_epmd(
-            node_name("dream_resume@127.0.0.1"),
-            "testcookie",
-            at,
-            daemon.addr(),
-        )
-        .expect("valid node");
-
-        // A node that never listened has no address to resume onto, and must
-        // not invent one.
-        node.resume_listening().await;
-        assert!(node.listener.is_none());
-
-        node.listen(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .await
-            .expect("first listener");
-        node.stop_listening();
-        assert!(node.listener.is_none());
-
-        node.resume_listening().await;
-        assert!(
-            node.listener.is_some(),
-            "re-enabling the listen flag must rebind the distribution listener"
-        );
-        assert_bound_identity_alignment(&node);
-
-        // Already listening: a repeat flag change is a no-op, not a rebind that
-        // would rotate the node's creation out from under connected peers.
-        let creation = node.node_creation();
-        node.resume_listening().await;
-        assert_eq!(node.node_creation(), creation);
-    }
-
-    #[tokio::test]
-    async fn second_coordinator_cannot_reset_an_incumbent_shared_domain() {
-        let at = atom_table();
-        let domain = VmIdentityDomain::new();
-        let reserved = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .expect("reserve incumbent port");
-        let port = reserved.local_addr().unwrap().port();
-        drop(reserved);
-
-        let mut incumbent = DreamNode::with_epmd_in_domain(
-            node_name("incumbent@127.0.0.1"),
-            "testcookie",
-            Arc::clone(&at),
-            SocketAddr::from(([127, 0, 0, 1], 9)),
-            domain.clone(),
-        )
-        .unwrap()
-        .with_erl_dist_port(Some(port));
-        incumbent
-            .listen(SocketAddr::from(([127, 0, 0, 1], port)))
-            .await
-            .expect("incumbent listens");
-        let active = domain.wire_identity();
-        let active_port = incumbent.listen_port();
-
-        let mut challenger = DreamNode::with_epmd_in_domain(
-            node_name("challenger@127.0.0.1"),
-            "testcookie",
-            at,
-            SocketAddr::from(([127, 0, 0, 1], 9)),
-            domain.clone(),
-        )
-        .unwrap()
-        .with_erl_dist_port(Some(0));
-        assert!(matches!(
-            challenger
-                .listen(SocketAddr::from(([127, 0, 0, 1], 0)))
-                .await,
-            Err(NodeCoordError::IdentityLifecycle(
-                VmIdentityLifecycleError::DistributionIncarnationOwned { .. }
-            ))
-        ));
-        assert_eq!(domain.wire_identity(), active);
-        assert_eq!(incumbent.listen_port(), active_port);
-        let detached = incumbent
-            .detach_acceptor()
-            .expect("incumbent admission remains intact");
-        incumbent
-            .reattach_acceptor(detached)
-            .expect("acceptor returns to the incumbent coordinator");
-    }
-
-    #[tokio::test]
-    async fn failed_bind_releases_the_unpublished_incarnation_reservation() {
-        let at = atom_table();
-        let domain = VmIdentityDomain::new();
-        let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .expect("reserve occupied port");
-        let port = occupied.local_addr().unwrap().port();
-        let mut node = DreamNode::with_epmd_in_domain(
-            node_name("bind_retry@127.0.0.1"),
-            "testcookie",
-            at,
-            SocketAddr::from(([127, 0, 0, 1], 9)),
-            domain.clone(),
-        )
-        .unwrap()
-        .with_erl_dist_port(Some(port));
-
-        assert!(
+            drop(occupied);
             node.listen(SocketAddr::from(([127, 0, 0, 1], port)))
                 .await
-                .is_err()
-        );
-        assert_eq!(domain.wire_identity().node().as_str(), "nonode@nohost");
-        assert_eq!(domain.wire_identity().creation(), 0);
-
-        drop(occupied);
-        node.listen(SocketAddr::from(([127, 0, 0, 1], port)))
-            .await
-            .expect("failed bind rolls its reservation back for retry");
-        assert_bound_identity_alignment(&node);
-    }
-
-    // -----------------------------------------------------------------------
-    // push_signal
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn push_signal_returns_true_for_live_pid_and_populates_wakeup() {
-        let at = atom_table();
-        let node = dream_node(&at);
-        let mut pt = process_table(&at);
-        let pid = spawn_pid(&mut pt);
-        let from = dream_pid("peer@localhost", 1);
-
-        let ok = node.push_signal(&pid, Signal::Link { from }, &mut pt);
-        assert!(ok, "push_signal must return true for a live pid");
-        assert!(!pt.pending_wakeups.is_empty(), "wakeup must be recorded");
-        assert_eq!(pt.pending_wakeups[0], pid);
-    }
-
-    #[test]
-    fn push_signal_returns_false_for_dead_pid() {
-        let at = atom_table();
-        let node = dream_node(&at);
-        let mut pt = process_table(&at);
-        let dead = dream_pid("nonode@nohost", 42);
-        let from = dream_pid("peer@localhost", 1);
-
-        let ok = node.push_signal(&dead, Signal::Link { from }, &mut pt);
-        assert!(!ok, "push_signal must return false for a dead pid");
-    }
-
-    #[test]
-    fn push_signal_exit_is_drainable() {
-        let at = atom_table();
-        let node = dream_node(&at);
-        let mut pt = process_table(&at);
-        let pid = spawn_pid(&mut pt);
-        let from = dream_pid("peer@localhost", 1);
-
-        node.push_signal(
-            &pid,
-            Signal::Exit {
-                from,
-                reason: ExitReason::Normal,
-                link_exit: false,
-                normal_kills: false,
-                trace_token: None,
-                priority: false,
-            },
-            &mut pt,
-        );
-
-        let proc = pt.get_mut(&pid).unwrap();
-        assert!(proc.has_pending_signals());
-        let sig = proc.next_signal().unwrap();
-        assert!(matches!(
-            sig,
-            Signal::Exit {
-                reason: ExitReason::Normal,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn push_signal_down_is_drainable() {
-        let at = atom_table();
-        let node = dream_node(&at);
-        let mut pt = process_table(&at);
-        let pid = spawn_pid(&mut pt);
-        let monitored = dream_pid("peer@localhost", 2);
-        let ref_id = pt
-            .identity_domain()
-            .classify_ref(
-                {
-                    let node_atom: Atom = "nonode@nohost".parse().unwrap();
-                    erly_symbols::Ref::new(node_atom, 0, &[1]).expect("valid ref")
-                },
-                None,
-            )
-            .expect("valid local ref");
-
-        node.push_signal(
-            &pid,
-            Signal::Down {
-                ref_id: ref_id.clone(),
-                object: dreamvm_process::MonitorObject::Pid(monitored),
-                reason: dreamvm_term::Term::nil(),
-            },
-            &mut pt,
-        );
-
-        let proc = pt.get_mut(&pid).unwrap();
-        let sig = proc.next_signal().unwrap();
-        assert!(matches!(sig, Signal::Down { .. }));
-    }
-
-    // -----------------------------------------------------------------------
-    // exit_local_process (F-0011: exit lifecycle has CI coverage)
-    // -----------------------------------------------------------------------
-
-    /// `exit_local_process` with no peer connections runs the local exit
-    /// sequence and removes the process from the table.  The reverse-send
-    /// walk over zero peers is a no-op.
-    #[tokio::test]
-    async fn exit_local_process_removes_process_with_no_peers() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let mut pt = process_table(&at);
-        let pid = spawn_pid(&mut pt);
-
-        node.exit_local_process(&pid, ExitReason::Normal, &mut pt)
-            .await
-            .expect("exit must succeed with no peers");
-
-        assert!(
-            pt.get(&pid).is_none(),
-            "exited process must be removed from the table"
-        );
-    }
-
-    /// `exit_local_process` propagates the exit to a local linked process via
-    /// the queued `Signal::Exit` (the local half of the exit sequence), even
-    /// when there are no peers to notify.
-    #[tokio::test]
-    async fn exit_local_process_propagates_to_local_link() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let mut pt = process_table(&at);
-        let dying = spawn_pid(&mut pt);
-        let linked = spawn_pid(&mut pt);
-        assert!(pt.link(&dying, &linked), "link must succeed");
-
-        node.exit_local_process(
-            &dying,
-            ExitReason::Abnormal(dreamvm_term::Term::nil()),
-            &mut pt,
-        )
-        .await
-        .expect("exit must succeed");
-
-        let proc = pt.get_mut(&linked).expect("linked process still alive");
-        assert!(
-            proc.has_pending_signals(),
-            "linked process must receive the exit signal"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // connection_count / is_connected (no live peer needed)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn initial_connection_count_is_zero() {
-        let at = atom_table();
-        let node = dream_node(&at);
-        assert_eq!(node.connection_count(), 0);
-    }
-
-    #[test]
-    fn is_connected_false_when_no_connection() {
-        let at = atom_table();
-        let node = dream_node(&at);
-        assert!(!node.is_connected(&node_name("peer@localhost")));
-    }
-
-    // -----------------------------------------------------------------------
-    // send (F-0011: NoConnection error path has coverage)
-    // -----------------------------------------------------------------------
-
-    /// `send` to a peer with no active connection returns `NoConnection` for
-    /// the node that owns the target pid.  (The BIF adapter absorbs this and
-    /// returns the message; the coordinator surfaces it for RPC callers.)
-    #[tokio::test]
-    async fn send_to_unconnected_peer_returns_no_connection() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let to = dream_pid("ghost@elsewhere", 7);
-        let msg = dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1));
-
-        let err = node.send(&to, &msg, None, None).await;
-        match err {
-            Err(NodeCoordError::NoConnection { peer }) => {
-                assert_eq!(peer, node_name("ghost@elsewhere"));
-            }
-            other => panic!("expected NoConnection for an unconnected peer; got {other:?}"),
+                .expect("failed bind rolls its reservation back for retry");
+            assert_bound_identity_alignment(&node);
         }
-    }
 
-    // -----------------------------------------------------------------------
-    // disconnect (F-0011: disconnect removes the pool entry)
-    // -----------------------------------------------------------------------
+        // -----------------------------------------------------------------------
+        // push_signal
+        // -----------------------------------------------------------------------
 
-    /// `disconnect` on a peer that is not in the pool is a no-op and leaves
-    /// the pool empty.  (A connected-then-disconnected assertion needs a live
-    /// peer; that round-trip is covered by the gated `live_node` test.)
-    #[tokio::test]
-    async fn disconnect_unknown_peer_is_noop() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        node.disconnect(&node_name("never_connected@host")).await;
-        assert_eq!(node.connection_count(), 0);
-    }
+        #[test]
+        fn push_signal_returns_true_for_live_pid_and_populates_wakeup() {
+            let at = atom_table();
+            let node = dream_node(&at);
+            let mut pt = process_table(&at);
+            let pid = spawn_pid(&mut pt);
+            let from = dream_pid("peer@localhost", 1);
 
-    #[tokio::test]
-    async fn disconnect_releases_the_peer_identity_owned_by_the_pool_entry() {
-        use erly_erldist_tokio::{
-            AcceptOptions, DFlags, HandshakeIdentity, HandshakeRole, bind_without_epmd,
-        };
+            let ok = node.push_signal(&pid, Signal::Link { from }, &mut pt);
+            assert!(ok, "push_signal must return true for a live pid");
+            assert!(!pt.pending_wakeups.is_empty(), "wakeup must be recorded");
+            assert_eq!(pt.pending_wakeups[0], pid);
+        }
 
-        const COOKIE: &str = "pool-peer-identity";
-        let peer_node = node_name("pool-lease-peer@127.0.0.1");
-        let peer_identity = HandshakeIdentity::new(
-            peer_node.clone(),
-            112,
-            HandshakeRole::Acceptor,
-            DFlags::default(),
-        );
-        let mut listener = bind_without_epmd(
-            &peer_identity,
-            COOKIE,
-            "127.0.0.1:0".parse().unwrap(),
-            AcceptOptions::default(),
-        )
-        .await
-        .unwrap();
-        let port = listener.local_addr().port();
-        let mut node = DreamNode::start(
-            node_name("pool-lease-client@127.0.0.1"),
-            COOKIE,
-            atom_table(),
-        )
-        .unwrap()
-        .with_erl_dist_port(Some(port));
+        #[test]
+        fn push_signal_returns_false_for_dead_pid() {
+            let at = atom_table();
+            let node = dream_node(&at);
+            let mut pt = process_table(&at);
+            let dead = dream_pid("nonode@nohost", 42);
+            let from = dream_pid("peer@localhost", 1);
 
-        let (accepted, connected) = tokio::join!(listener.accept(), node.connect(&peer_node));
-        let peer_connection = accepted.unwrap();
-        connected.unwrap();
-        assert_eq!(node.connection_count(), 1);
-        assert!(NodeIdentityReservation::exact(peer_node.clone(), 112).is_err());
+            let ok = node.push_signal(&dead, Signal::Link { from }, &mut pt);
+            assert!(!ok, "push_signal must return false for a dead pid");
+        }
 
-        node.disconnect(&peer_node).await;
-        assert_eq!(node.connection_count(), 0);
-        assert!(NodeIdentityReservation::exact(peer_node, 112).is_ok());
-        drop(peer_connection);
-    }
+        #[test]
+        fn push_signal_exit_is_drainable() {
+            let at = atom_table();
+            let node = dream_node(&at);
+            let mut pt = process_table(&at);
+            let pid = spawn_pid(&mut pt);
+            let from = dream_pid("peer@localhost", 1);
 
-    #[tokio::test]
-    async fn uncertain_control_failure_retires_relationships_and_enqueues_nodedown() {
-        use dreamvm_resources::{DistEvent, DistInbox, DistInboxNodeDownCause};
+            node.push_signal(
+                &pid,
+                Signal::Exit {
+                    from,
+                    reason: ExitReason::Normal,
+                    link_exit: false,
+                    normal_kills: false,
+                    trace_token: None,
+                    priority: false,
+                },
+                &mut pt,
+            );
 
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let (peer, remote) = attach_test_peer(&mut node, "uncertain-control@127.0.0.1", 113).await;
-        let local = node.identity_domain().mint_pid(41, 0).unwrap();
-        let watched = dreamvm_term::Pid::external(ErlPid::new(
-            "uncertain-control@127.0.0.1".parse().unwrap(),
-            42,
-            0,
-            113,
-        ));
-        let monitor_ref = node.identity_domain().mint_ref([43, 0, 0]).unwrap();
-        assert!(
-            node.send_link(&peer, &local, &watched).await.unwrap(),
-            "the relationship link reaches the exact pooled peer"
-        );
-        assert!(
-            node.send_monitor_p(
-                &local,
-                &dreamvm_process::DistMonitorTarget::Pid(watched.clone()),
-                monitor_ref.clone(),
-            )
-            .await
-            .unwrap(),
-            "the relationship monitor reaches the exact pooled peer"
-        );
-        let (tx, rx) = DistInbox::new_in_domain(node.identity_domain().clone());
+            let proc = pt.get_mut(&pid).unwrap();
+            assert!(proc.has_pending_signals());
+            let sig = proc.next_signal().unwrap();
+            assert!(matches!(
+                sig,
+                Signal::Exit {
+                    reason: ExitReason::Normal,
+                    ..
+                }
+            ));
+        }
 
-        node.fail_uncertain_connection(&peer, &tx);
+        #[test]
+        fn push_signal_down_is_drainable() {
+            let at = atom_table();
+            let node = dream_node(&at);
+            let mut pt = process_table(&at);
+            let pid = spawn_pid(&mut pt);
+            let monitored = dream_pid("peer@localhost", 2);
+            let ref_id = pt
+                .identity_domain()
+                .classify_ref(
+                    {
+                        let node_atom: Atom = "nonode@nohost".parse().unwrap();
+                        erly_symbols::Ref::new(node_atom, 0, &[1]).expect("valid ref")
+                    },
+                    None,
+                )
+                .expect("valid local ref");
 
-        assert_eq!(node.connection_count(), 0);
-        let events = rx.drain();
-        let [
-            DistEvent::NodeDown {
-                node: down,
-                cause: DistInboxNodeDownCause::ConnectionClosed,
-                link_pairs,
-                local_monitors,
-                ..
-            },
-        ] = events.as_slice()
-        else {
-            panic!("uncertain connection must emit one complete NodeDown event: {events:?}");
-        };
-        assert_eq!(down, &peer);
-        assert_eq!(link_pairs, &[(local.clone(), watched.clone())]);
-        assert!(matches!(
-            local_monitors.as_slice(),
-            [(dreamvm_resources::DistMonitorRecipient::Process(watcher), ref_, dreamvm_resources::DistMonitorObject::Pid(object))]
-                if watcher == &local && ref_ == &monitor_ref && object == &watched
-        ));
-        drop(remote);
-    }
+            node.push_signal(
+                &pid,
+                Signal::Down {
+                    ref_id: ref_id.clone(),
+                    object: dreamvm_process::MonitorObject::Pid(monitored),
+                    reason: dreamvm_term::Term::nil(),
+                },
+                &mut pt,
+            );
 
-    #[tokio::test]
-    async fn invalid_control_identity_retires_only_the_carrying_peer() {
-        use dreamvm_resources::{DistEvent, DistInbox, DistInboxNodeDownCause};
-        use erly_erldist::{AsyncAdapter, DistMessage};
+            let proc = pt.get_mut(&pid).unwrap();
+            let sig = proc.next_signal().unwrap();
+            assert!(matches!(sig, Signal::Down { .. }));
+        }
 
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let (bad_peer, mut bad_remote) =
-            attach_test_peer(&mut node, "bad-control@127.0.0.1", 114).await;
-        let (healthy_peer, mut healthy_remote) =
-            attach_test_peer(&mut node, "healthy-control@127.0.0.1", 115).await;
-        let local = node.identity_domain().mint_pid(51, 0).unwrap();
-        let bad_target = dreamvm_term::Pid::external(ErlPid::new(
-            "bad-control@127.0.0.1".parse().unwrap(),
-            52,
-            0,
-            114,
-        ));
-        let monitor_ref = node.identity_domain().mint_ref([53, 0, 0]).unwrap();
-        assert!(
-            node.send_link(&bad_peer, &local, &bad_target)
+        // -----------------------------------------------------------------------
+        // exit_local_process (F-0011: exit lifecycle has CI coverage)
+        // -----------------------------------------------------------------------
+
+        /// `exit_local_process` with no peer connections runs the local exit
+        /// sequence and removes the process from the table.  The reverse-send
+        /// walk over zero peers is a no-op.
+        #[tokio::test]
+        async fn exit_local_process_removes_process_with_no_peers() {
+            let at = atom_table();
+            let mut node = dream_node(&at);
+            let mut pt = process_table(&at);
+            let pid = spawn_pid(&mut pt);
+
+            node.exit_local_process(&pid, ExitReason::Normal, &mut pt)
                 .await
-                .unwrap()
-        );
-        assert!(
-            node.send_monitor_p(
-                &local,
-                &dreamvm_process::DistMonitorTarget::Pid(bad_target.clone()),
-                monitor_ref.clone(),
+                .expect("exit must succeed with no peers");
+
+            assert!(
+                pt.get(&pid).is_none(),
+                "exited process must be removed from the table"
+            );
+        }
+
+        /// `exit_local_process` propagates the exit to a local linked process via
+        /// the queued `Signal::Exit` (the local half of the exit sequence), even
+        /// when there are no peers to notify.
+        #[tokio::test]
+        async fn exit_local_process_propagates_to_local_link() {
+            let at = atom_table();
+            let mut node = dream_node(&at);
+            let mut pt = process_table(&at);
+            let dying = spawn_pid(&mut pt);
+            let linked = spawn_pid(&mut pt);
+            assert!(pt.link(&dying, &linked), "link must succeed");
+
+            node.exit_local_process(
+                &dying,
+                ExitReason::Abnormal(dreamvm_term::Term::nil()),
+                &mut pt,
             )
             .await
+            .expect("exit must succeed");
+
+            let proc = pt.get_mut(&linked).expect("linked process still alive");
+            assert!(
+                proc.has_pending_signals(),
+                "linked process must receive the exit signal"
+            );
+        }
+
+        // -----------------------------------------------------------------------
+        // connection_count / is_connected (no live peer needed)
+        // -----------------------------------------------------------------------
+
+        #[test]
+        fn initial_connection_count_is_zero() {
+            let at = atom_table();
+            let node = dream_node(&at);
+            assert_eq!(node.connection_count(), 0);
+        }
+
+        #[test]
+        fn is_connected_false_when_no_connection() {
+            let at = atom_table();
+            let node = dream_node(&at);
+            assert!(!node.is_connected(&node_name("peer@localhost")));
+        }
+
+        // -----------------------------------------------------------------------
+        // send (F-0011: NoConnection error path has coverage)
+        // -----------------------------------------------------------------------
+
+        /// `send` to a peer with no active connection returns `NoConnection` for
+        /// the node that owns the target pid.  (The BIF adapter absorbs this and
+        /// returns the message; the coordinator surfaces it for RPC callers.)
+        #[tokio::test]
+        async fn send_to_unconnected_peer_returns_no_connection() {
+            let at = atom_table();
+            let mut node = dream_node(&at);
+            let to = dream_pid("ghost@elsewhere", 7);
+            let msg = dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1));
+
+            let err = node.send(&to, &msg, None, false, None).await;
+            match err {
+                Err(NodeCoordError::NoConnection { peer }) => {
+                    assert_eq!(peer, node_name("ghost@elsewhere"));
+                }
+                other => panic!("expected NoConnection for an unconnected peer; got {other:?}"),
+            }
+        }
+
+        // -----------------------------------------------------------------------
+        // disconnect (F-0011: disconnect removes the pool entry)
+        // -----------------------------------------------------------------------
+
+        /// `disconnect` on a peer that is not in the pool is a no-op and leaves
+        /// the pool empty.  (A connected-then-disconnected assertion needs a live
+        /// peer; that round-trip is covered by the gated `live_node` test.)
+        #[tokio::test]
+        async fn disconnect_unknown_peer_is_noop() {
+            let at = atom_table();
+            let mut node = dream_node(&at);
+            node.disconnect(&node_name("never_connected@host")).await;
+            assert_eq!(node.connection_count(), 0);
+        }
+
+        #[tokio::test]
+        async fn disconnect_releases_the_peer_identity_owned_by_the_pool_entry() {
+            use erly_erldist_tokio::{
+                AcceptOptions, DFlags, HandshakeIdentity, HandshakeRole, bind_without_epmd,
+            };
+
+            const COOKIE: &str = "pool-peer-identity";
+            let peer_node = node_name("pool-lease-peer@127.0.0.1");
+            let peer_identity = HandshakeIdentity::new(
+                peer_node.clone(),
+                112,
+                HandshakeRole::Acceptor,
+                DFlags::default(),
+            );
+            let mut listener = bind_without_epmd(
+                &peer_identity,
+                COOKIE,
+                "127.0.0.1:0".parse().unwrap(),
+                AcceptOptions::default(),
+            )
+            .await
+            .unwrap();
+            let port = listener.local_addr().port();
+            let mut node = DreamNode::start(
+                node_name("pool-lease-client@127.0.0.1"),
+                COOKIE,
+                atom_table(),
+            )
             .unwrap()
-        );
+            .with_erl_dist_port(Some(port));
 
-        bad_remote
-            .send(DistMessage::Link {
-                from: ErlPid::new("spoofed@127.0.0.1".parse().unwrap(), 54, 0, 7),
-                to: local.to_erly(),
-            })
-            .await
-            .unwrap();
-        healthy_remote
-            .send(DistMessage::Send {
-                to: local.to_erly(),
-                message: erly_etf::Term::SmallInteger(55),
-                trace_token: None,
-            })
-            .await
-            .unwrap();
+            let (accepted, connected) = tokio::join!(listener.accept(), node.connect(&peer_node));
+            let peer_connection = accepted.unwrap();
+            connected.unwrap();
+            assert_eq!(node.connection_count(), 1);
+            assert!(NodeIdentityReservation::exact(peer_node.clone(), 112).is_err());
 
-        let (tx, rx) = DistInbox::new_in_domain(node.identity_domain().clone());
-        assert_eq!(
-            node.poll_all_with_read_window(&tx, Duration::from_millis(250))
+            node.disconnect(&peer_node).await;
+            assert_eq!(node.connection_count(), 0);
+            assert!(NodeIdentityReservation::exact(peer_node, 112).is_ok());
+            drop(peer_connection);
+        }
+
+        #[tokio::test]
+        async fn uncertain_control_failure_retires_relationships_and_enqueues_nodedown() {
+            use dreamvm_resources::{DistEvent, DistInbox, DistInboxNodeDownCause};
+
+            let at = atom_table();
+            let mut node = dream_node(&at);
+            let (peer, remote) =
+                attach_test_peer(&mut node, "uncertain-control@127.0.0.1", 113).await;
+            let local = node.identity_domain().mint_pid(41, 0).unwrap();
+            let watched = dreamvm_term::Pid::external(ErlPid::new(
+                "uncertain-control@127.0.0.1".parse().unwrap(),
+                42,
+                0,
+                113,
+            ));
+            let monitor_ref = node.identity_domain().mint_ref([43, 0, 0]).unwrap();
+            assert!(
+                node.send_link(&peer, &local, &watched).await.unwrap(),
+                "the relationship link reaches the exact pooled peer"
+            );
+            assert!(
+                node.send_monitor_p(
+                    &local,
+                    &dreamvm_process::DistMonitorTarget::Pid(watched.clone()),
+                    monitor_ref.clone(),
+                )
                 .await
                 .unwrap(),
-            1,
-            "the healthy peer's message remains routed in the bad peer's poll cycle"
-        );
-        assert!(!node.is_connected(&bad_peer));
-        assert!(node.is_connected(&healthy_peer));
+                "the relationship monitor reaches the exact pooled peer"
+            );
+            let (tx, rx) = DistInbox::new_in_domain(node.identity_domain().clone());
 
-        let events = rx.drain();
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, DistEvent::Send { .. }))
-        );
-        let nodedown = events
-            .iter()
-            .find_map(|event| match event {
+            node.fail_uncertain_connection(&peer, &tx);
+
+            assert_eq!(node.connection_count(), 0);
+            let events = rx.drain();
+            let [
                 DistEvent::NodeDown {
-                    node,
-                    cause,
+                    node: down,
+                    cause: DistInboxNodeDownCause::ConnectionClosed,
                     link_pairs,
                     local_monitors,
                     ..
-                } if node == &bad_peer => Some((cause, link_pairs, local_monitors)),
-                _ => None,
-            })
-            .expect("the invalid carrying peer must publish one NodeDown");
-        assert_eq!(nodedown.0, &DistInboxNodeDownCause::BadFrame);
-        assert_eq!(nodedown.1, &vec![(local.clone(), bad_target.clone())]);
-        assert!(matches!(
-            nodedown.2.as_slice(),
-            [(dreamvm_resources::DistMonitorRecipient::Process(watcher), ref_, dreamvm_resources::DistMonitorObject::Pid(object))]
-                if watcher == &local && ref_ == &monitor_ref && object == &bad_target
-        ));
-    }
+                },
+            ] = events.as_slice()
+            else {
+                panic!("uncertain connection must emit one complete NodeDown event: {events:?}");
+            };
+            assert_eq!(down, &peer);
+            assert_eq!(link_pairs, &[(local.clone(), watched.clone())]);
+            assert!(matches!(
+                local_monitors.as_slice(),
+                [(dreamvm_resources::DistMonitorRecipient::Process(watcher), ref_, dreamvm_resources::DistMonitorObject::Pid(object))]
+                    if watcher == &local && ref_ == &monitor_ref && object == &watched
+            ));
+            drop(remote);
+        }
 
-    /// `disconnect_and_fanout` on a peer that is not in the pool is a no-op:
-    /// `disconnect_node/1` returns `false` for an unconnected node, so nothing
-    /// is torn down and no `DistEvent::NodeDown` is emitted onto the inbox.
-    /// (The full disconnect_node fan-out -- `noconnection` EXIT/DOWN to local
-    /// links/monitors + `{nodedown, Node}` -- needs a pooled peer with a live
-    /// connection, so it is proven by the gated 2-daemon differential
-    /// `dreamvm-acceptance/tests/dist_disconnect_node_diff.rs`.)
-    #[tokio::test]
-    async fn disconnect_and_fanout_unknown_peer_is_noop() {
-        use dreamvm_resources::DistInbox;
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
-        node.disconnect_and_fanout(&node_name("never_connected@host"), &tx)
-            .await;
-        assert_eq!(node.connection_count(), 0);
-        assert!(
-            rx.is_empty(),
-            "an unconnected disconnect_node must not emit a NodeDown event"
-        );
-    }
+        #[tokio::test]
+        async fn invalid_control_identity_retires_only_the_carrying_peer() {
+            use dreamvm_resources::{DistEvent, DistInbox, DistInboxNodeDownCause};
+            use erly_erldist::{AsyncAdapter, DistMessage};
 
-    // -----------------------------------------------------------------------
-    // poll_all (no live peers: should return 0)
-    // -----------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn poll_all_with_no_connections_returns_zero() {
-        use dreamvm_resources::DistInbox;
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let (tx, _rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
-        let n = node
-            .poll_all(&tx)
-            .await
-            .expect("poll_all must not error with no connections");
-        assert_eq!(n, 0);
-    }
-
-    // -----------------------------------------------------------------------
-    // Pool enumeration and accepting connections without live peers
-    // -----------------------------------------------------------------------
-
-    /// An empty pool enumerates as no nodes for both `nodes/0` (visible) and
-    /// `nodes(connected)` (visible + hidden).
-    #[test]
-    fn empty_pool_enumerates_no_nodes() {
-        let at = atom_table();
-        let node = dream_node(&at);
-        assert!(node.nodes().is_empty(), "nodes/0 over empty pool is empty");
-        assert!(
-            node.nodes_connected().is_empty(),
-            "nodes(connected) over empty pool is empty"
-        );
-    }
-
-    /// `peer_direction` returns `None` for a peer not in the pool.
-    #[test]
-    fn peer_direction_none_when_unconnected() {
-        let at = atom_table();
-        let node = dream_node(&at);
-        assert_eq!(node.peer_direction(&node_name("ghost@nowhere")), None);
-    }
-
-    /// The connection snapshot projections return empty vecs for an empty
-    /// pool.
-    #[test]
-    fn nodes_with_ids_empty_pool() {
-        let at = atom_table();
-        let node = dream_node(&at);
-        assert!(
-            node.nodes_with_ids().is_empty(),
-            "nodes_with_ids must be empty over an empty pool"
-        );
-        assert!(
-            node.nodes_hidden_with_ids().is_empty(),
-            "nodes_hidden_with_ids must be empty over an empty pool"
-        );
-        assert!(node.nodes_with_ids_and_creations().is_empty());
-        assert!(node.nodes_hidden_with_ids_and_creations().is_empty());
-    }
-
-    /// The connection-ID allocator never issues 0 (0 is reserved for the
-    /// `undefined` self-entry in `nodes/2`).
-    #[test]
-    fn connection_id_allocator_never_zero() {
-        for _ in 0..16 {
-            assert_ne!(
-                super::alloc_connection_id(),
+            let at = atom_table();
+            let mut node = dream_node(&at);
+            let (bad_peer, mut bad_remote) =
+                attach_test_peer(&mut node, "bad-control@127.0.0.1", 114).await;
+            let (healthy_peer, mut healthy_remote) =
+                attach_test_peer(&mut node, "healthy-control@127.0.0.1", 115).await;
+            let local = node.identity_domain().mint_pid(51, 0).unwrap();
+            let bad_target = dreamvm_term::Pid::external(ErlPid::new(
+                "bad-control@127.0.0.1".parse().unwrap(),
+                52,
                 0,
-                "connection_id 0 is reserved; alloc must skip it"
+                114,
+            ));
+            let monitor_ref = node.identity_domain().mint_ref([53, 0, 0]).unwrap();
+            assert!(
+                node.send_link(&bad_peer, &local, &bad_target)
+                    .await
+                    .unwrap()
             );
-        }
-    }
-
-    /// `accept_one` before `listen` is a typed `NotListening`, not a panic --
-    /// the accept side requires a bound listener.
-    #[tokio::test]
-    async fn accept_one_without_listen_returns_not_listening() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        assert!(matches!(
-            node.accept_one().await,
-            Err(NodeCoordError::NotListening)
-        ));
-    }
-
-    /// `accept_loop` before `listen` is `NotListening` too (the loop guards on a
-    /// bound listener up front).
-    #[tokio::test]
-    async fn accept_loop_without_listen_returns_not_listening() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let res = node.accept_loop(Some(1), None).await;
-        assert!(matches!(res, Err(NodeCoordError::NotListening)));
-    }
-
-    /// `broadcast` over an empty pool sends to zero peers and is not an error.
-    #[tokio::test]
-    async fn broadcast_over_empty_pool_sends_to_zero_peers() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let from = spawn_dream_pid();
-        let msg = dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1));
-        let sent = node
-            .broadcast("some_name", &msg, &from)
-            .await
-            .expect("broadcast must not error over an empty pool");
-        assert_eq!(sent, 0);
-    }
-
-    /// `send_reg` to a peer that is not in the pool surfaces `NoConnection`.
-    #[tokio::test]
-    async fn send_reg_to_unconnected_peer_errors_no_connection() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let from = spawn_dream_pid();
-        let msg = dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1));
-        let err = node
-            .send_reg(&node_name("absent@host"), "some_name", &msg, &from, None)
-            .await
-            .expect_err("send_reg to an absent peer must error");
-        assert!(matches!(err, NodeCoordError::NoConnection { .. }));
-    }
-
-    fn spawn_dream_pid() -> dreamvm_term::Pid {
-        dream_pid("dream@localhost", 1)
-    }
-
-    // -----------------------------------------------------------------------
-    // monitor_nodes subscriptions and nodedown fan-out
-    // -----------------------------------------------------------------------
-
-    /// `monitor_nodes` records one `MonitorNodesOpts` entry per call (OTP's
-    /// "one message per net_kernel:monitor_nodes call" model). `demonitor_nodes`
-    /// removes one matching entry. The subscriber-count helper reflects the
-    /// "has at least one live subscription" predicate.
-    #[test]
-    fn monitor_nodes_subscribe_records_one_entry_per_call() {
-        let at = atom_table();
-        let node = dream_node(&at);
-        let mut pt = process_table(&at);
-        let sub = spawn_pid(&mut pt);
-
-        node.monitor_nodes(&sub, false, false, &mut pt);
-        node.monitor_nodes(&sub, false, false, &mut pt); // second call
-        assert_eq!(pt.get(&sub).unwrap().flags.monitor_nodes.len(), 2);
-        assert_eq!(
-            node.count_monitor_nodes_subscribers(&pt),
-            1,
-            "one pid is subscribed (>= 1 live subscription)"
-        );
-
-        // An info subscription with reason records a list-form opts entry.
-        node.monitor_nodes(&sub, true, true, &mut pt);
-        let flags = &pt.get(&sub).unwrap().flags;
-        assert_eq!(flags.monitor_nodes.len(), 3);
-        assert_eq!(
-            flags.monitor_nodes[2],
-            MonitorNodesOpts {
-                info_map: false,
-                conn_id: false,
-                node_type: NodeTypeOpt::None,
-                reason: true,
-            },
-            "with_info + want_reason -> list-form Info subscription carrying reason"
-        );
-
-        node.demonitor_nodes(&sub, false, false, &mut pt);
-        node.demonitor_nodes(&sub, false, false, &mut pt);
-        node.demonitor_nodes(&sub, true, true, &mut pt);
-        assert!(pt.get(&sub).unwrap().flags.monitor_nodes.is_empty());
-        assert_eq!(node.count_monitor_nodes_subscribers(&pt), 0);
-    }
-
-    #[test]
-    fn nodeup_via_inbox_delivers_to_monitor_nodes_subscribers() {
-        // `fold_peer` queues a `{nodeup, NodeAtom}` on the first
-        // successful pool insert; `poll_all` now drains `pending_nodeups`
-        // by pushing `DistEvent::NodeUp` onto the inbox. The scheduler
-        // applies `{nodeup, Node}` deliveries at slot entry via
-        // `apply_nodeup_to_subscribers`.
-        //
-        // This unit test asserts the inbox shape directly: push NodeUp,
-        // drain the inbox, apply events to ProcessTable, verify delivery.
-        use dreamvm_distribution::apply_events_to_table;
-        use dreamvm_resources::{DistEvent, DistInbox};
-
-        let at = atom_table();
-        let mut pt = process_table(&at);
-
-        // Two subscribers (count > 0) + one non-subscriber.
-        let sub_a = spawn_pid(&mut pt);
-        let sub_b = spawn_pid(&mut pt);
-        let other = spawn_pid(&mut pt);
-        pt.get_mut(&sub_a)
-            .unwrap()
-            .flags
-            .monitor_nodes
-            .push(MonitorNodesOpts::BARE);
-        pt.get_mut(&sub_b)
-            .unwrap()
-            .flags
-            .monitor_nodes
-            .push(MonitorNodesOpts::BARE);
-
-        let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
-        tx.push(DistEvent::NodeUp {
-            is_hidden: false,
-            node: node_name("dream2@localhost"),
-            connection_id: None,
-        });
-
-        let events = rx.drain();
-        let outcome = apply_events_to_table(events, &mut pt, &at);
-        // NodeUp delivers to subscribers via mailbox, not signal queue;
-        // `delivered` counts only ProcessTable mutations, not mailbox
-        // deliveries via deliver_external (which is counted separately).
-        // The important assertion is the mailbox state.
-        let _ = outcome;
-
-        assert_eq!(
-            pt.get(&sub_a).unwrap().inbox.message_len(),
-            1,
-            "subscriber A's mailbox must carry the nodeup"
-        );
-        assert_eq!(pt.get(&sub_b).unwrap().inbox.message_len(), 1);
-        assert_eq!(
-            pt.get(&other).unwrap().inbox.message_len(),
-            0,
-            "non-subscriber must not receive a nodeup"
-        );
-    }
-
-    /// `record_local_monitor` returns `false` when the target's node is not in
-    /// the pool (the BIF then resolves the monitor with `noconnection`).
-    #[test]
-    fn record_local_monitor_unknown_peer_returns_false() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let watcher = dream_pid("dream@localhost", 1);
-        let target = dream_pid("ghost@nowhere", 2);
-        let ref_ = dream_ref("dream@localhost", 0, 1);
-        assert!(!node.record_local_monitor(&node_name("ghost@nowhere"), ref_, watcher, target));
-    }
-
-    /// A helper for the nodedown_fanout unit tests: calls `nodedown_fanout`
-    /// (which now pushes a `DistEvent::NodeDown` to the inbox), drains the
-    /// inbox, and applies the events to `proc_table` via `apply_events_to_table`.
-    /// This replicates the scheduler's drain-then-apply path for unit tests
-    /// that don't have a scheduler.
-    fn fanout_and_apply(
-        node: &mut DreamNode,
-        peer: &NodeName,
-        cause: NodeDownCause,
-        pt: &mut ProcessTable,
-        at: &Arc<AtomTable>,
-    ) {
-        use dreamvm_distribution::apply_events_to_table;
-        use dreamvm_resources::DistInbox;
-        let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
-        node.nodedown_fanout(peer, cause, &tx);
-        let events = rx.drain();
-        apply_events_to_table(events, pt, at);
-    }
-
-    /// The nodedown fan-out delivers `{nodedown, Node}` to a plain
-    /// `monitor_nodes(true)` subscriber even when the dead node held no pool
-    /// peer (the subscriber leg is independent of the link/monitor legs).
-    ///
-    /// After chunk 3b: `nodedown_fanout` pushes a `DistEvent::NodeDown` to the
-    /// inbox; the scheduler (or `fanout_and_apply` in tests) delivers the
-    /// subscriber messages.
-    #[test]
-    fn nodedown_fanout_delivers_plain_nodedown_to_subscriber() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let mut pt = process_table(&at);
-        let sub = spawn_pid(&mut pt);
-        node.monitor_nodes(&sub, false, false, &mut pt);
-
-        fanout_and_apply(
-            &mut node,
-            &node_name("peer@elsewhere"),
-            NodeDownCause::ConnectionClosed,
-            &mut pt,
-            &at,
-        );
-
-        let msgs = pt.get(&sub).expect("subscriber alive").inbox.peek_all();
-        assert_eq!(msgs.len(), 1, "exactly one {{nodedown, Node}} message");
-        match msgs[0].view() {
-            ReprView::Tuple(elems) => {
-                assert_eq!(elems.len(), 2, "plain monitor_nodes(true) -> 2-tuple");
-                assert_atom(&elems[0], &at, "nodedown");
-                assert_atom(&elems[1], &at, "peer@elsewhere");
-            }
-            other => panic!("expected {{nodedown, Node}} tuple; got {other:?}"),
-        }
-    }
-
-    /// An option-based subscription with `nodedown_reason` gets the 3-tuple
-    /// `{nodedown, Node, Info}` carrying `{nodedown_reason, Reason}`; a tick
-    /// timeout maps to `net_tick_timeout`.
-    #[test]
-    fn nodedown_fanout_delivers_info_tuple_with_reason() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let mut pt = process_table(&at);
-        let sub = spawn_pid(&mut pt);
-        node.monitor_nodes(&sub, true, true, &mut pt);
-
-        fanout_and_apply(
-            &mut node,
-            &node_name("peer@elsewhere"),
-            NodeDownCause::NetTickTimeout,
-            &mut pt,
-            &at,
-        );
-
-        let msgs = pt.get(&sub).expect("subscriber alive").inbox.peek_all();
-        assert_eq!(msgs.len(), 1);
-        match msgs[0].view() {
-            ReprView::Tuple(elems) => {
-                assert_eq!(elems.len(), 3, "option-based sub -> 3-tuple");
-                assert_atom(&elems[0], &at, "nodedown");
-                assert_atom(&elems[1], &at, "peer@elsewhere");
-                // Info = [{nodedown_reason, net_tick_timeout}].
-                match elems[2].view() {
-                    ReprView::Cons(cell_h, _cell_t) => match cell_h.view() {
-                        ReprView::Tuple(kv) => {
-                            assert_atom(&kv[0], &at, "nodedown_reason");
-                            assert_atom(&kv[1], &at, "net_tick_timeout");
-                        }
-                        other => panic!("expected {{nodedown_reason, _}}; got {other:?}"),
-                    },
-                    other => panic!("expected a non-empty Info list; got {other:?}"),
-                }
-            }
-            other => panic!("expected {{nodedown, Node, Info}} tuple; got {other:?}"),
-        }
-    }
-
-    /// A subscriber that exits before the nodedown is silently skipped --
-    /// the proc-table walk filters by `monitor_nodes_count > 0`, so a
-    /// missing pid contributes nothing. Matches BEAM message semantics.
-    #[test]
-    fn nodedown_fanout_skips_dead_subscriber() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let mut pt = process_table(&at);
-        let sub = spawn_pid(&mut pt);
-        node.monitor_nodes(&sub, false, false, &mut pt);
-        // Drop the subscriber before the nodedown fan-out.
-        pt.exit_process(&sub, ExitReason::Normal);
-
-        // No panic, no error: the subscriber has no flag set on the table,
-        // so the walk skips it.
-        fanout_and_apply(
-            &mut node,
-            &node_name("peer@elsewhere"),
-            NodeDownCause::ConnectionClosed,
-            &mut pt,
-            &at,
-        );
-    }
-
-    fn assert_atom(term: &dreamvm_term::Term, _at: &Arc<AtomTable>, expected: &str) {
-        match term.view() {
-            // Read the canonical name off the AtomIndex (ADR 0004). A by_index
-            // table lookup would return the wrong atom: a term atom's index is
-            // a process-global registry
-            // index, so by_index resolves whatever table atom sits at that slot.
-            ReprView::Atom(idx) => {
-                assert_eq!(idx.atom().as_str(), expected, "atom name mismatch");
-            }
-            other => panic!("expected atom `{expected}`; got {other:?}"),
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Simultaneous-connect tiebreak (OTP MyNode > Node arbitration)
-    // -----------------------------------------------------------------------
-
-    fn named_node(name: &str, at: &Arc<AtomTable>) -> DreamNode {
-        DreamNode::start(node_name(name), "testcookie", Arc::clone(at)).expect("valid node name")
-    }
-
-    /// The greater-named node keeps its OUTBOUND and rejects an incoming
-    /// inbound; the lesser-named node keeps its INBOUND and would drop its own
-    /// outbound. The two ends therefore agree on the surviving physical link
-    /// (greater-node-outbound = lesser-node-inbound).
-    #[test]
-    fn simultaneous_tiebreak_is_symmetric_and_deterministic() {
-        let at = atom_table();
-        // a@h < b@h lexicographically.
-        let a = named_node("a@h", &at);
-        let b = named_node("b@h", &at);
-
-        // Greater node b@h: its OUTBOUND to a@h wins; an incoming INBOUND from
-        // a@h loses.
-        assert!(
-            b.incoming_wins_simultaneous(&node_name("a@h"), PeerDirection::Outbound),
-            "greater node keeps its outbound"
-        );
-        assert!(
-            !b.incoming_wins_simultaneous(&node_name("a@h"), PeerDirection::Inbound),
-            "greater node drops the incoming inbound"
-        );
-
-        // Lesser node a@h: its INBOUND (b dialed it) wins; its own OUTBOUND to
-        // b@h loses.
-        assert!(
-            a.incoming_wins_simultaneous(&node_name("b@h"), PeerDirection::Inbound),
-            "lesser node keeps the inbound the greater node dialed"
-        );
-        assert!(
-            !a.incoming_wins_simultaneous(&node_name("b@h"), PeerDirection::Outbound),
-            "lesser node drops its own outbound"
-        );
-
-        // Cross-check: both ends keep the SAME physical link (b -> a). b keeps
-        // its outbound (b -> a); a keeps its inbound (b -> a). Consistent.
-        let b_keeps_outbound =
-            b.incoming_wins_simultaneous(&node_name("a@h"), PeerDirection::Outbound);
-        let a_keeps_inbound =
-            a.incoming_wins_simultaneous(&node_name("b@h"), PeerDirection::Inbound);
-        assert!(
-            b_keeps_outbound && a_keeps_inbound,
-            "the surviving link is greater-node-outbound = lesser-node-inbound on both ends"
-        );
-    }
-
-    /// The tiebreak never depends on which name is `self` vs `peer` beyond the
-    /// ordering: equal-prefixed names still resolve by the full string compare,
-    /// matching OTP's `MyNode > Node` term order on the node-name atoms.
-    #[test]
-    fn simultaneous_tiebreak_orders_by_full_node_name() {
-        let at = atom_table();
-        let lo = named_node("node1@host", &at);
-        // "node1@host" < "node2@host": lo keeps its inbound from the greater peer.
-        assert!(lo.incoming_wins_simultaneous(&node_name("node2@host"), PeerDirection::Inbound));
-        assert!(!lo.incoming_wins_simultaneous(&node_name("node2@host"), PeerDirection::Outbound));
-    }
-
-    // -----------------------------------------------------------------------
-    // Dist monitor signal path -- unit tests (legs 1-4 infrastructure)
-    // -----------------------------------------------------------------------
-    //
-    // These tests exercise the connection-level tables and the coordinator's
-    // nodedown fan-out directly, without live network connections.  The send
-    // methods (send_monitor_p / send_demonitor_p) require a live socket, so
-    // their round-trip behaviour is covered by the gated `live_node` tests;
-    // here we test the table and signal-delivery legs.
-
-    /// Leg 1 infrastructure: `record_local_monitor` records the outbound monitor
-    /// in the connection's `local_monitors` table when the peer is in the pool.
-    /// Returns `false` when the peer is not in the pool.
-    ///
-    /// OTP: `erts_monitor_dist_insert` records the origin monitor on the
-    /// connection so `erts_do_net_exits` can deliver a local DOWN on disconnect.
-    #[test]
-    fn record_local_monitor_absent_peer_returns_false() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let watcher = dream_pid("dream@localhost", 1);
-        let target = dream_pid("ghost@nowhere", 2);
-        let ref_ = dream_ref("dream@localhost", 0, 7);
-
-        // No pool entry for "ghost@nowhere" -> returns false.
-        assert!(
-            !node.record_local_monitor(&node_name("ghost@nowhere"), ref_, watcher, target),
-            "record_local_monitor must return false when the peer is not in the pool"
-        );
-    }
-
-    /// Leg 2 unit: an inbound `Signal::Down` (from `DOP_MONITOR_P_EXIT`)
-    /// is drainable from the watcher's signal queue with the correct shape.
-    ///
-    /// This mirrors the router-level test in `dreamvm-distribution`, but from
-    /// the node coordinator's `push_signal` surface -- the path the synthesised
-    /// nodedown DOWN takes (leg 4).
-    ///
-    /// OTP: `dist.c case DOP_MONITOR_P_EXIT` -> `erts_proc_sig_send_monitor_down`
-    /// enqueues `ERTS_SIG_Q_OP_MONITOR_DOWN` on the watcher.
-    #[test]
-    fn push_signal_down_delivers_correct_ref_and_pid() {
-        let at = atom_table();
-        let node = dream_node(&at);
-        let mut pt = process_table(&at);
-        let watcher = spawn_pid(&mut pt);
-        let remote_target = dream_pid("peer@localhost", 99);
-        let ref_id = pt
-            .identity_domain()
-            .classify_ref(
-                {
-                    let node_atom: Atom = "nonode@nohost".parse().unwrap();
-                    erly_symbols::Ref::new(node_atom, 0, &[55]).expect("valid ref")
-                },
-                None,
-            )
-            .expect("valid local ref");
-
-        node.push_signal(
-            &watcher,
-            Signal::Down {
-                ref_id: ref_id.clone(),
-                object: dreamvm_process::MonitorObject::Pid(remote_target.clone()),
-                reason: dreamvm_term::Term::nil(),
-            },
-            &mut pt,
-        );
-
-        let proc = pt.get_mut(&watcher).unwrap();
-        match proc.next_signal().unwrap() {
-            Signal::Down {
-                ref_id: r,
-                object: dreamvm_process::MonitorObject::Pid(p),
-                ..
-            } => {
-                assert_eq!(r, ref_id, "DOWN ref must match the monitor ref");
-                assert_eq!(p, remote_target, "DOWN pid must be the remote target");
-            }
-            other => panic!("expected Signal::Down; got {other:?}"),
-        }
-    }
-
-    /// Leg 4 unit: `nodedown_fanout` delivers `Signal::Down { reason:
-    /// noconnection }` to every local watcher of remote pids on the dead peer.
-    ///
-    /// Simulated by directly inserting into the peer's `local_monitors` table
-    /// (bypassing the send path, which requires a live socket) and then calling
-    /// `nodedown_fanout`.
-    ///
-    /// OTP: `dist.c::erts_do_net_exits` walks origin monitors and calls
-    /// `erts_proc_sig_send_monitor_down(..., am_noconnection)`.
-    #[test]
-    fn nodedown_fanout_delivers_down_to_local_watcher() {
-        let at = atom_table();
-        let node = dream_node(&at);
-        let mut pt = process_table(&at);
-
-        // Spawn the local watcher.
-        let watcher = spawn_pid(&mut pt);
-
-        // Build a fake pool entry using a loopback DistClient connection.
-        // We skip the socket entirely: insert a `DistLocalMonitorTable` entry
-        // directly by obtaining a mutable borrow of the pool entry after we
-        // construct one via `record_local_monitor`.
-        //
-        // Strategy: use `record_local_monitor` which inserts into the table
-        // when the peer is in the pool.  The peer must already be present, so
-        // we inject a fake peer entry first.
-        //
-        // Since we cannot construct a `PeerConnection` without a live socket,
-        // we test the nodedown fan-out by:
-        // 1. Building a fake DreamNode with a manually-injected pool peer
-        //    record.  This requires accessing `pool` which is private.
-        // 2. Instead, use the `record_local_monitor` + `nodedown_fanout`
-        //    combination via an alternate path that exercises `nodedown_fanout`
-        //    directly (which reads `local_monitors` from the pool's peer).
-        //
-        // Since `pool` is private we exercise the leg at the component
-        // boundary: verify that `nodedown_fanout` correctly reads
-        // `local_monitors.entries_on_nodedown()` and pushes the DOWN.  The
-        // `nodedown_fanout` test below does this via a peer not-in-pool path
-        // (empty pool) and the subscriber path.  The integration test that
-        // exercises the full leg 4 round-trip against a real peer is in the
-        // gated `live_node` acceptance suite.
-        //
-        // Here we test the signal shape pushed by `push_signal` (which
-        // `nodedown_fanout` calls) via a direct `push_signal` call.
-        let remote_target = remote_pid("peer@elsewhere", 5);
-        let ref_id = pt
-            .identity_domain()
-            .classify_ref(
-                {
-                    let na: Atom = "nonode@nohost".parse().unwrap();
-                    erly_symbols::Ref::new(na, 0, &[77]).unwrap()
-                },
-                None,
-            )
-            .expect("valid local ref");
-
-        // Deliver the DOWN directly (as nodedown_fanout would).
-        let noconnection_idx = at.intern("noconnection").unwrap();
-        node.push_signal(
-            &watcher,
-            Signal::Down {
-                ref_id: ref_id.clone(),
-                object: dreamvm_process::MonitorObject::Pid(dream_pid(
-                    remote_target.node().as_str(),
-                    remote_target.id(),
-                )),
-                reason: dreamvm_term::Term::atom_indexed(noconnection_idx),
-            },
-            &mut pt,
-        );
-
-        let proc = pt.get_mut(&watcher).unwrap();
-        let sig = proc.next_signal().unwrap();
-        match sig {
-            Signal::Down { ref_id: r, .. } => {
-                assert_eq!(r, ref_id, "nodedown DOWN must carry the monitor ref");
-            }
-            other => panic!("expected Signal::Down from nodedown; got {other:?}"),
-        }
-    }
-
-    /// Leg 4 subscriber: `nodedown_fanout` delivers `{nodedown, Node}` to
-    /// `monitor_nodes` subscribers and `Signal::Down` to local-origin
-    /// monitor watchers independently -- the subscriber leg does not require a
-    /// pool entry for the dead node.
-    #[test]
-    fn nodedown_fanout_subscriber_and_monitor_watcher_are_independent() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let mut pt = process_table(&at);
-        let sub = spawn_pid(&mut pt);
-
-        // Subscribe to node events (plain monitor_nodes(true)).
-        node.monitor_nodes(&sub, false, false, &mut pt);
-
-        // Fan-out for a node not in the pool (no links, no local_monitors).
-        fanout_and_apply(
-            &mut node,
-            &node_name("peer@elsewhere"),
-            NodeDownCause::ConnectionClosed,
-            &mut pt,
-            &at,
-        );
-
-        // Subscriber receives {nodedown, peer@elsewhere}.
-        let msgs = pt.get(&sub).unwrap().inbox.peek_all();
-        assert_eq!(msgs.len(), 1);
-        match msgs[0].view() {
-            ReprView::Tuple(elems) => {
-                assert_eq!(elems.len(), 2);
-                assert_atom(&elems[0], &at, "nodedown");
-                assert_atom(&elems[1], &at, "peer@elsewhere");
-            }
-            other => panic!("expected {{nodedown, Node}}; got {other:?}"),
-        }
-    }
-
-    /// Watcher-exit cleanup infrastructure: `DistLocalMonitorTable::drain_by_watcher`
-    /// removes all entries for the dying watcher, leaving other watchers intact.
-    /// This models what `exit_local_process` must do for each pool peer.
-    ///
-    /// OTP: `erts_proc_exit_handle_monitor` drains the origin-monitor set of the
-    /// dying process and sends `DOP_DEMONITOR_P` for each remote entry.
-    #[test]
-    fn dist_local_monitor_table_drain_by_watcher_is_correct() {
-        use dreamvm_distribution::DistLocalMonitorTable;
-
-        let mut t = DistLocalMonitorTable::new();
-        let watcher1 = dream_pid("dream@localhost", 1);
-        let watcher2 = dream_pid("dream@localhost", 2);
-        let target = dream_pid("peer@elsewhere", 9);
-        let ref1 = dream_ref("nonode@nohost", 0, 1);
-        let ref2 = dream_ref("nonode@nohost", 0, 2);
-        let ref3 = dream_ref("nonode@nohost", 0, 3);
-
-        t.insert(ref1.clone(), watcher1.clone(), target.clone());
-        t.insert(ref2.clone(), watcher1.clone(), target.clone());
-        t.insert(ref3.clone(), watcher2.clone(), target.clone());
-
-        // Drain watcher1's monitors (models the dying-watcher exit path).
-        let drained = t.drain_by_watcher(&watcher1);
-        assert_eq!(drained.len(), 2, "both watcher1 monitors must be drained");
-        assert!(drained.iter().any(|(r, _)| r == &ref1));
-        assert!(drained.iter().any(|(r, _)| r == &ref2));
-
-        // watcher2's entry is untouched.
-        assert_eq!(t.len(), 1);
-        assert!(t.contains(&ref3));
-
-        // A second drain for watcher1 returns nothing (idempotent).
-        let drained2 = t.drain_by_watcher(&watcher1);
-        assert!(drained2.is_empty(), "second drain must be empty");
-    }
-
-    // -----------------------------------------------------------------------
-    // Cross-node creation tracking (peer-restart detection)
-    // -----------------------------------------------------------------------
-    //
-    // These tests exercise `check_peer_restart` directly (accessible because
-    // tests live in the same module) and the `pending_restart_fanouts` drain
-    // path in `poll_all`.  No live sockets are needed: `check_peer_restart`
-    // is factored out of `fold_peer` precisely to be unit-testable.
-    //
-    // OTP reference: `lib/kernel/src/net_kernel.erl` `handle_nodedown` and
-    // the `creation` field in the `connection` record;
-    // `erts/emulator/beam/dist.c::erts_do_net_exits` for stale-pid cleanup.
-
-    /// First connection to a peer: `peer_creations` is populated with the
-    /// observed creation; `pending_restart_fanouts` stays empty because there
-    /// is no prior incarnation to clean up.
-    #[test]
-    fn check_peer_restart_first_connection_records_creation_no_fanout() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-
-        assert!(
-            node.peer_creations.is_empty(),
-            "no prior connections; peer_creations must start empty"
-        );
-
-        node.check_peer_restart(&node_name("peer@host"), 42);
-
-        assert_eq!(
-            node.peer_creations.get(&node_name("peer@host")).copied(),
-            Some(42),
-            "first connection must record the creation"
-        );
-        assert!(
-            node.pending_restart_fanouts.is_empty(),
-            "first connection must not queue any restart fanout"
-        );
-    }
-
-    /// Reconnect with the SAME creation (transient drop, peer did not restart):
-    /// `peer_creations` stays at the recorded value; no fanout is queued.
-    ///
-    /// OTP: a transient TCP drop followed by a reconnect with the same creation
-    /// is semantically a connection reset on the same incarnation -- no
-    /// `{nodedown, Node}` / EXIT / DOWN is synthesised for a same-creation
-    /// reconnect.
-    #[test]
-    fn check_peer_restart_same_creation_no_fanout() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-
-        // Simulate a prior connection.
-        node.peer_creations.insert(node_name("peer@host"), 7);
-
-        // Reconnect with the same creation.
-        node.check_peer_restart(&node_name("peer@host"), 7);
-
-        assert_eq!(
-            node.peer_creations.get(&node_name("peer@host")).copied(),
-            Some(7),
-            "same-creation reconnect must not change the recorded creation"
-        );
-        assert!(
-            node.pending_restart_fanouts.is_empty(),
-            "same-creation reconnect must not queue a restart fanout"
-        );
-    }
-
-    /// Reconnect with a DIFFERENT creation (peer restarted): `peer_creations`
-    /// is updated to the new creation and a `PendingRestartFanout` is queued
-    /// IF the old pool entry carries stale link/monitor data.  When the pool
-    /// entry is absent (old connection already removed by a nodedown_fanout),
-    /// no fanout is queued because there is nothing to clean up.
-    ///
-    /// OTP: a peer with a different creation means the remote node restarted;
-    /// `erts_do_net_exits` walks the dying connection's link/monitor sets and
-    /// delivers noconnection EXIT/DOWN to each affected local process.
-    #[test]
-    fn check_peer_restart_different_creation_no_pool_entry_no_fanout() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-
-        // Simulate a prior connection whose pool entry was already cleaned up
-        // (the peer dropped cleanly and nodedown_fanout already removed it).
-        node.peer_creations.insert(node_name("peer@host"), 5);
-        // No pool entry for "peer@host".
-
-        node.check_peer_restart(&node_name("peer@host"), 6);
-
-        assert_eq!(
-            node.peer_creations.get(&node_name("peer@host")).copied(),
-            Some(6),
-            "creation must be updated to the new value"
-        );
-        assert!(
-            node.pending_restart_fanouts.is_empty(),
-            "no pool entry means no stale data to clean up; fanout queue stays empty"
-        );
-    }
-
-    /// A same-incarnation physical replacement still retires connection-owned
-    /// links and monitors, but does not publish a node lifecycle transition.
-    ///
-    /// OTP: `lib/kernel/src/net_kernel.erl::handle_nodedown` + `dist.c::
-    /// erts_do_net_exits`: on connection loss ERTS walks the dying connection's
-    /// link set (EXIT, reason `noconnection`) and origin-monitor set (DOWN,
-    /// reason `noconnection`) for every local process holding a reference to
-    /// the old incarnation.
-    #[test]
-    fn same_incarnation_replacement_cleans_state_without_node_events() {
-        use dreamvm_distribution::DistLinkTable;
-        use dreamvm_distribution::DistLocalMonitorTable;
-
-        let at = atom_table();
-        let mut node = dream_node(&at);
-
-        // Simulate a prior connection with stale link data.
-        node.peer_creations.insert(node_name("peer@host"), 1);
-
-        // Inject stale link/monitor data directly into pending_restart_fanouts
-        // as if an old pool entry had carried it. We can't construct a live
-        // PooledPeer (requires a socket), so we test `check_peer_restart` with
-        // a manually-built DistLinkTable in the same way existing tests verify
-        // link/monitor table behaviour.
-        //
-        // Strategy: build the expected fanout payload, push it to the queue
-        // directly, then verify poll_all drains it correctly.  This decouples
-        // the queue-drain behaviour from the pool-injection path (which requires
-        // a live socket).
-        let mut pt = ProcessTable::new_in_domain(Arc::clone(&at), node.identity_domain().clone());
-        let local = pt.spawn(SpawnOpts::default());
-        let remote_target = remote_pid("peer@host", 9);
-        let monitor_target = dreamvm_term::Pid::external(remote_target.clone());
-        let ref_ = pt.mint_ref();
-
-        let mut link_table = DistLinkTable::new();
-        link_table.insert(local.clone(), remote_target.clone());
-
-        let mut monitor_table = DistLocalMonitorTable::new();
-        monitor_table.insert(ref_.clone(), local.clone(), monitor_target);
-
-        // Inject what check_peer_restart would extract from the old pool entry.
-        node.pending_restart_fanouts
-            .push_back(PendingRestartFanout {
-                node: node_name("peer@host"),
-                link_pairs: link_table.links_on_nodedown(),
-                local_monitors: monitor_table.entries_on_nodedown(),
-                old_is_hidden: false,
-                incarnation_changed: false,
-            });
-
-        // poll_all Phase-0 drains pending_restart_fanouts and pushes NodeDown.
-        // We exercise it via a synchronous inbox drain (no live peers needed).
-        {
-            use dreamvm_distribution::apply_events_to_table;
-            use dreamvm_resources::DistInbox;
-
-            let watcher = pt.spawn(SpawnOpts::default());
+            assert!(
+                node.send_monitor_p(
+                    &local,
+                    &dreamvm_process::DistMonitorTarget::Pid(bad_target.clone()),
+                    monitor_ref.clone(),
+                )
+                .await
+                .unwrap()
+            );
+
+            bad_remote
+                .send(DistMessage::Link {
+                    from: ErlPid::new("spoofed@127.0.0.1".parse().unwrap(), 54, 0, 7),
+                    to: local.to_erly(),
+                })
+                .await
+                .unwrap();
+            healthy_remote
+                .send(DistMessage::Send {
+                    to: local.to_erly(),
+                    message: erly_etf::Term::SmallInteger(55),
+                    trace_token: None,
+                })
+                .await
+                .unwrap();
 
             let (tx, rx) = DistInbox::new_in_domain(node.identity_domain().clone());
+            assert_eq!(
+                node.poll_all_with_read_window(&tx, Duration::from_millis(250))
+                    .await
+                    .unwrap(),
+                1,
+                "the healthy peer's message remains routed in the bad peer's poll cycle"
+            );
+            assert!(!node.is_connected(&bad_peer));
+            assert!(node.is_connected(&healthy_peer));
+
+            let events = rx.drain();
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, DistEvent::Send { .. }))
+            );
+            let nodedown = events
+                .iter()
+                .find_map(|event| match event {
+                    DistEvent::NodeDown {
+                        node,
+                        cause,
+                        link_pairs,
+                        local_monitors,
+                        ..
+                    } if node == &bad_peer => Some((cause, link_pairs, local_monitors)),
+                    _ => None,
+                })
+                .expect("the invalid carrying peer must publish one NodeDown");
+            assert_eq!(nodedown.0, &DistInboxNodeDownCause::BadFrame);
+            assert_eq!(nodedown.1, &vec![(local.clone(), bad_target.clone())]);
+            assert!(matches!(
+                nodedown.2.as_slice(),
+                [(dreamvm_resources::DistMonitorRecipient::Process(watcher), ref_, dreamvm_resources::DistMonitorObject::Pid(object))]
+                    if watcher == &local && ref_ == &monitor_ref && object == &bad_target
+            ));
+        }
+
+        /// `disconnect_and_fanout` on a peer that is not in the pool is a no-op:
+        /// `disconnect_node/1` returns `false` for an unconnected node, so nothing
+        /// is torn down and no `DistEvent::NodeDown` is emitted onto the inbox.
+        /// (The full disconnect_node fan-out -- `noconnection` EXIT/DOWN to local
+        /// links/monitors + `{nodedown, Node}` -- needs a pooled peer with a live
+        /// connection, so it is proven by the gated 2-daemon differential
+        /// `dreamvm-acceptance/tests/dist_disconnect_node_diff.rs`.)
+        #[tokio::test]
+        async fn disconnect_and_fanout_unknown_peer_is_noop() {
+            use dreamvm_resources::DistInbox;
+            let at = atom_table();
+            let mut node = dream_node(&at);
+            let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
+            node.disconnect_and_fanout(&node_name("never_connected@host"), &tx)
+                .await;
+            assert_eq!(node.connection_count(), 0);
+            assert!(
+                rx.is_empty(),
+                "an unconnected disconnect_node must not emit a NodeDown event"
+            );
+        }
+
+        // -----------------------------------------------------------------------
+        // poll_all (no live peers: should return 0)
+        // -----------------------------------------------------------------------
+
+        #[tokio::test]
+        async fn poll_all_with_no_connections_returns_zero() {
+            use dreamvm_resources::DistInbox;
+            let at = atom_table();
+            let mut node = dream_node(&at);
+            let (tx, _rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
+            let n = node
+                .poll_all(&tx)
+                .await
+                .expect("poll_all must not error with no connections");
+            assert_eq!(n, 0);
+        }
+
+        // -----------------------------------------------------------------------
+        // Pool enumeration and accepting connections without live peers
+        // -----------------------------------------------------------------------
+
+        /// An empty pool enumerates as no nodes for both `nodes/0` (visible) and
+        /// `nodes(connected)` (visible + hidden).
+        #[test]
+        fn empty_pool_enumerates_no_nodes() {
+            let at = atom_table();
+            let node = dream_node(&at);
+            assert!(node.nodes().is_empty(), "nodes/0 over empty pool is empty");
+            assert!(
+                node.nodes_connected().is_empty(),
+                "nodes(connected) over empty pool is empty"
+            );
+        }
+
+        /// `peer_direction` returns `None` for a peer not in the pool.
+        #[test]
+        fn peer_direction_none_when_unconnected() {
+            let at = atom_table();
+            let node = dream_node(&at);
+            assert_eq!(node.peer_direction(&node_name("ghost@nowhere")), None);
+        }
+
+        /// The connection snapshot projections return empty vecs for an empty
+        /// pool.
+        #[test]
+        fn nodes_with_ids_empty_pool() {
+            let at = atom_table();
+            let node = dream_node(&at);
+            assert!(
+                node.nodes_with_ids().is_empty(),
+                "nodes_with_ids must be empty over an empty pool"
+            );
+            assert!(
+                node.nodes_hidden_with_ids().is_empty(),
+                "nodes_hidden_with_ids must be empty over an empty pool"
+            );
+            assert!(node.nodes_with_ids_and_creations().is_empty());
+            assert!(node.nodes_hidden_with_ids_and_creations().is_empty());
+        }
+
+        /// The connection-ID allocator never issues 0 (0 is reserved for the
+        /// `undefined` self-entry in `nodes/2`).
+        #[test]
+        fn connection_id_allocator_never_zero() {
+            for _ in 0..16 {
+                assert_ne!(
+                    crate::node::alloc_connection_id(),
+                    0,
+                    "connection_id 0 is reserved; alloc must skip it"
+                );
+            }
+        }
+
+        /// `accept_one` before `listen` is a typed `NotListening`, not a panic --
+        /// the accept side requires a bound listener.
+        #[tokio::test]
+        async fn accept_one_without_listen_returns_not_listening() {
+            let at = atom_table();
+            let mut node = dream_node(&at);
+            assert!(matches!(
+                node.accept_one().await,
+                Err(NodeCoordError::NotListening)
+            ));
+        }
+
+        /// `accept_loop` before `listen` is `NotListening` too (the loop guards on a
+        /// bound listener up front).
+        #[tokio::test]
+        async fn accept_loop_without_listen_returns_not_listening() {
+            let at = atom_table();
+            let mut node = dream_node(&at);
+            let res = node.accept_loop(Some(1), None).await;
+            assert!(matches!(res, Err(NodeCoordError::NotListening)));
+        }
+
+        /// `broadcast` over an empty pool sends to zero peers and is not an error.
+        #[tokio::test]
+        async fn broadcast_over_empty_pool_sends_to_zero_peers() {
+            let at = atom_table();
+            let mut node = dream_node(&at);
+            let from = spawn_dream_pid();
+            let msg = dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1));
+            let sent = node
+                .broadcast("some_name", &msg, &from)
+                .await
+                .expect("broadcast must not error over an empty pool");
+            assert_eq!(sent, 0);
+        }
+
+        /// `send_reg` to a peer that is not in the pool surfaces `NoConnection`.
+        #[tokio::test]
+        async fn send_reg_to_unconnected_peer_errors_no_connection() {
+            let at = atom_table();
+            let mut node = dream_node(&at);
+            let from = spawn_dream_pid();
+            let msg = dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1));
+            let err = node
+                .send_reg(
+                    &node_name("absent@host"),
+                    "some_name",
+                    &msg,
+                    &from,
+                    false,
+                    None,
+                )
+                .await
+                .expect_err("send_reg to an absent peer must error");
+            assert!(matches!(err, NodeCoordError::NoConnection { .. }));
+        }
+
+        fn spawn_dream_pid() -> dreamvm_term::Pid {
+            dream_pid("dream@localhost", 1)
+        }
+
+        // -----------------------------------------------------------------------
+        // monitor_nodes subscriptions and nodedown fan-out
+        // -----------------------------------------------------------------------
+
+        /// `monitor_nodes` records one `MonitorNodesOpts` entry per call (OTP's
+        /// "one message per net_kernel:monitor_nodes call" model). `demonitor_nodes`
+        /// removes one matching entry. The subscriber-count helper reflects the
+        /// "has at least one live subscription" predicate.
+        #[test]
+        fn monitor_nodes_subscribe_records_one_entry_per_call() {
+            let at = atom_table();
+            let node = dream_node(&at);
+            let mut pt = process_table(&at);
+            let sub = spawn_pid(&mut pt);
+
+            node.monitor_nodes(&sub, false, false, &mut pt);
+            node.monitor_nodes(&sub, false, false, &mut pt); // second call
+            assert_eq!(pt.get(&sub).unwrap().flags.monitor_nodes.len(), 2);
+            assert_eq!(
+                node.count_monitor_nodes_subscribers(&pt),
+                1,
+                "one pid is subscribed (>= 1 live subscription)"
+            );
+
+            // An info subscription with reason records a list-form opts entry.
+            node.monitor_nodes(&sub, true, true, &mut pt);
+            let flags = &pt.get(&sub).unwrap().flags;
+            assert_eq!(flags.monitor_nodes.len(), 3);
+            assert_eq!(
+                flags.monitor_nodes[2],
+                MonitorNodesOpts {
+                    info_map: false,
+                    conn_id: false,
+                    node_type: NodeTypeOpt::None,
+                    reason: true,
+                },
+                "with_info + want_reason -> list-form Info subscription carrying reason"
+            );
+
+            node.demonitor_nodes(&sub, false, false, &mut pt);
+            node.demonitor_nodes(&sub, false, false, &mut pt);
+            node.demonitor_nodes(&sub, true, true, &mut pt);
+            assert!(pt.get(&sub).unwrap().flags.monitor_nodes.is_empty());
+            assert_eq!(node.count_monitor_nodes_subscribers(&pt), 0);
+        }
+
+        #[test]
+        fn nodeup_via_inbox_delivers_to_monitor_nodes_subscribers() {
+            // `fold_peer` queues a `{nodeup, NodeAtom}` on the first
+            // successful pool insert; `poll_all` now drains `pending_nodeups`
+            // by pushing `DistEvent::NodeUp` onto the inbox. The scheduler
+            // applies `{nodeup, Node}` deliveries at slot entry via
+            // `apply_nodeup_to_subscribers`.
+            //
+            // This unit test asserts the inbox shape directly: push NodeUp,
+            // drain the inbox, apply events to ProcessTable, verify delivery.
+            use dreamvm_distribution::apply_events_to_table;
+            use dreamvm_resources::{DistEvent, DistInbox};
+
+            let at = atom_table();
+            let mut pt = process_table(&at);
+
+            // Two subscribers (count > 0) + one non-subscriber.
+            let sub_a = spawn_pid(&mut pt);
+            let sub_b = spawn_pid(&mut pt);
+            let other = spawn_pid(&mut pt);
+            pt.get_mut(&sub_a)
+                .unwrap()
+                .flags
+                .monitor_nodes
+                .push(MonitorNodesOpts::BARE);
+            pt.get_mut(&sub_b)
+                .unwrap()
+                .flags
+                .monitor_nodes
+                .push(MonitorNodesOpts::BARE);
+
+            let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
+            tx.push(DistEvent::NodeUp {
+                is_hidden: false,
+                node: node_name("dream2@localhost"),
+                connection_id: None,
+            });
+
+            let events = rx.drain();
+            let outcome = apply_events_to_table(events, &mut pt, &at);
+            // NodeUp delivers to subscribers via mailbox, not signal queue;
+            // `delivered` counts only ProcessTable mutations, not mailbox
+            // deliveries via deliver_external (which is counted separately).
+            // The important assertion is the mailbox state.
+            let _ = outcome;
+
+            assert_eq!(
+                pt.get(&sub_a).unwrap().inbox.message_len(),
+                1,
+                "subscriber A's mailbox must carry the nodeup"
+            );
+            assert_eq!(pt.get(&sub_b).unwrap().inbox.message_len(), 1);
+            assert_eq!(
+                pt.get(&other).unwrap().inbox.message_len(),
+                0,
+                "non-subscriber must not receive a nodeup"
+            );
+        }
+
+        /// `record_local_monitor` returns `false` when the target's node is not in
+        /// the pool (the BIF then resolves the monitor with `noconnection`).
+        #[test]
+        fn record_local_monitor_unknown_peer_returns_false() {
+            let at = atom_table();
+            let mut node = dream_node(&at);
+            let watcher = dream_pid("dream@localhost", 1);
+            let target = dream_pid("ghost@nowhere", 2);
+            let ref_ = dream_ref("dream@localhost", 0, 1);
+            assert!(!node.record_local_monitor(&node_name("ghost@nowhere"), ref_, watcher, target));
+        }
+
+        /// A helper for the nodedown_fanout unit tests: calls `nodedown_fanout`
+        /// (which now pushes a `DistEvent::NodeDown` to the inbox), drains the
+        /// inbox, and applies the events to `proc_table` via `apply_events_to_table`.
+        /// This replicates the scheduler's drain-then-apply path for unit tests
+        /// that don't have a scheduler.
+        fn fanout_and_apply(
+            node: &mut DreamNode,
+            peer: &NodeName,
+            cause: NodeDownCause,
+            pt: &mut ProcessTable,
+            at: &Arc<AtomTable>,
+        ) {
+            use dreamvm_distribution::apply_events_to_table;
+            use dreamvm_resources::DistInbox;
+            let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
+            node.nodedown_fanout(peer, cause, &tx);
+            let events = rx.drain();
+            apply_events_to_table(events, pt, at);
+        }
+
+        /// The nodedown fan-out delivers `{nodedown, Node}` to a plain
+        /// `monitor_nodes(true)` subscriber even when the dead node held no pool
+        /// peer (the subscriber leg is independent of the link/monitor legs).
+        ///
+        /// After chunk 3b: `nodedown_fanout` pushes a `DistEvent::NodeDown` to the
+        /// inbox; the scheduler (or `fanout_and_apply` in tests) delivers the
+        /// subscriber messages.
+        #[test]
+        fn nodedown_fanout_delivers_plain_nodedown_to_subscriber() {
+            let at = atom_table();
+            let mut node = dream_node(&at);
+            let mut pt = process_table(&at);
+            let sub = spawn_pid(&mut pt);
+            node.monitor_nodes(&sub, false, false, &mut pt);
+
+            fanout_and_apply(
+                &mut node,
+                &node_name("peer@elsewhere"),
+                NodeDownCause::ConnectionClosed,
+                &mut pt,
+                &at,
+            );
+
+            let msgs = pt.get(&sub).expect("subscriber alive").inbox.peek_all();
+            assert_eq!(msgs.len(), 1, "exactly one {{nodedown, Node}} message");
+            match msgs[0].view() {
+                ReprView::Tuple(elems) => {
+                    assert_eq!(elems.len(), 2, "plain monitor_nodes(true) -> 2-tuple");
+                    assert_atom(&elems[0], &at, "nodedown");
+                    assert_atom(&elems[1], &at, "peer@elsewhere");
+                }
+                other => panic!("expected {{nodedown, Node}} tuple; got {other:?}"),
+            }
+        }
+
+        /// An option-based subscription with `nodedown_reason` gets the 3-tuple
+        /// `{nodedown, Node, Info}` carrying `{nodedown_reason, Reason}`; a tick
+        /// timeout maps to `net_tick_timeout`.
+        #[test]
+        fn nodedown_fanout_delivers_info_tuple_with_reason() {
+            let at = atom_table();
+            let mut node = dream_node(&at);
+            let mut pt = process_table(&at);
+            let sub = spawn_pid(&mut pt);
+            node.monitor_nodes(&sub, true, true, &mut pt);
+
+            fanout_and_apply(
+                &mut node,
+                &node_name("peer@elsewhere"),
+                NodeDownCause::NetTickTimeout,
+                &mut pt,
+                &at,
+            );
+
+            let msgs = pt.get(&sub).expect("subscriber alive").inbox.peek_all();
+            assert_eq!(msgs.len(), 1);
+            match msgs[0].view() {
+                ReprView::Tuple(elems) => {
+                    assert_eq!(elems.len(), 3, "option-based sub -> 3-tuple");
+                    assert_atom(&elems[0], &at, "nodedown");
+                    assert_atom(&elems[1], &at, "peer@elsewhere");
+                    // Info = [{nodedown_reason, net_tick_timeout}].
+                    match elems[2].view() {
+                        ReprView::Cons(cell_h, _cell_t) => match cell_h.view() {
+                            ReprView::Tuple(kv) => {
+                                assert_atom(&kv[0], &at, "nodedown_reason");
+                                assert_atom(&kv[1], &at, "net_tick_timeout");
+                            }
+                            other => panic!("expected {{nodedown_reason, _}}; got {other:?}"),
+                        },
+                        other => panic!("expected a non-empty Info list; got {other:?}"),
+                    }
+                }
+                other => panic!("expected {{nodedown, Node, Info}} tuple; got {other:?}"),
+            }
+        }
+
+        /// A subscriber that exits before the nodedown is silently skipped --
+        /// the proc-table walk filters by `monitor_nodes_count > 0`, so a
+        /// missing pid contributes nothing. Matches BEAM message semantics.
+        #[test]
+        fn nodedown_fanout_skips_dead_subscriber() {
+            let at = atom_table();
+            let mut node = dream_node(&at);
+            let mut pt = process_table(&at);
+            let sub = spawn_pid(&mut pt);
+            node.monitor_nodes(&sub, false, false, &mut pt);
+            // Drop the subscriber before the nodedown fan-out.
+            pt.exit_process(&sub, ExitReason::Normal);
+
+            // No panic, no error: the subscriber has no flag set on the table,
+            // so the walk skips it.
+            fanout_and_apply(
+                &mut node,
+                &node_name("peer@elsewhere"),
+                NodeDownCause::ConnectionClosed,
+                &mut pt,
+                &at,
+            );
+        }
+
+        fn assert_atom(term: &dreamvm_term::Term, _at: &Arc<AtomTable>, expected: &str) {
+            match term.view() {
+                // Read the canonical name off the AtomIndex (ADR 0004). A by_index
+                // table lookup would return the wrong atom: a term atom's index is
+                // a process-global registry
+                // index, so by_index resolves whatever table atom sits at that slot.
+                ReprView::Atom(idx) => {
+                    assert_eq!(idx.atom().as_str(), expected, "atom name mismatch");
+                }
+                other => panic!("expected atom `{expected}`; got {other:?}"),
+            }
+        }
+
+        // -----------------------------------------------------------------------
+        // Simultaneous-connect tiebreak (OTP MyNode > Node arbitration)
+        // -----------------------------------------------------------------------
+
+        fn named_node(name: &str, at: &Arc<AtomTable>) -> DreamNode {
+            DreamNode::start(node_name(name), "testcookie", Arc::clone(at))
+                .expect("valid node name")
+        }
+
+        /// The greater-named node keeps its OUTBOUND and rejects an incoming
+        /// inbound; the lesser-named node keeps its INBOUND and would drop its own
+        /// outbound. The two ends therefore agree on the surviving physical link
+        /// (greater-node-outbound = lesser-node-inbound).
+        #[test]
+        fn simultaneous_tiebreak_is_symmetric_and_deterministic() {
+            let at = atom_table();
+            // a@h < b@h lexicographically.
+            let a = named_node("a@h", &at);
+            let b = named_node("b@h", &at);
+
+            // Greater node b@h: its OUTBOUND to a@h wins; an incoming INBOUND from
+            // a@h loses.
+            assert!(
+                b.incoming_wins_simultaneous(&node_name("a@h"), PeerDirection::Outbound),
+                "greater node keeps its outbound"
+            );
+            assert!(
+                !b.incoming_wins_simultaneous(&node_name("a@h"), PeerDirection::Inbound),
+                "greater node drops the incoming inbound"
+            );
+
+            // Lesser node a@h: its INBOUND (b dialed it) wins; its own OUTBOUND to
+            // b@h loses.
+            assert!(
+                a.incoming_wins_simultaneous(&node_name("b@h"), PeerDirection::Inbound),
+                "lesser node keeps the inbound the greater node dialed"
+            );
+            assert!(
+                !a.incoming_wins_simultaneous(&node_name("b@h"), PeerDirection::Outbound),
+                "lesser node drops its own outbound"
+            );
+
+            // Cross-check: both ends keep the SAME physical link (b -> a). b keeps
+            // its outbound (b -> a); a keeps its inbound (b -> a). Consistent.
+            let b_keeps_outbound =
+                b.incoming_wins_simultaneous(&node_name("a@h"), PeerDirection::Outbound);
+            let a_keeps_inbound =
+                a.incoming_wins_simultaneous(&node_name("b@h"), PeerDirection::Inbound);
+            assert!(
+                b_keeps_outbound && a_keeps_inbound,
+                "the surviving link is greater-node-outbound = lesser-node-inbound on both ends"
+            );
+        }
+
+        /// The tiebreak never depends on which name is `self` vs `peer` beyond the
+        /// ordering: equal-prefixed names still resolve by the full string compare,
+        /// matching OTP's `MyNode > Node` term order on the node-name atoms.
+        #[test]
+        fn simultaneous_tiebreak_orders_by_full_node_name() {
+            let at = atom_table();
+            let lo = named_node("node1@host", &at);
+            // "node1@host" < "node2@host": lo keeps its inbound from the greater peer.
+            assert!(
+                lo.incoming_wins_simultaneous(&node_name("node2@host"), PeerDirection::Inbound)
+            );
+            assert!(
+                !lo.incoming_wins_simultaneous(&node_name("node2@host"), PeerDirection::Outbound)
+            );
+        }
+
+        // -----------------------------------------------------------------------
+        // Dist monitor signal path -- unit tests (legs 1-4 infrastructure)
+        // -----------------------------------------------------------------------
+        //
+        // These tests exercise the connection-level tables and the coordinator's
+        // nodedown fan-out directly, without live network connections.  The send
+        // methods (send_monitor_p / send_demonitor_p) require a live socket, so
+        // their round-trip behaviour is covered by the gated `live_node` tests;
+        // here we test the table and signal-delivery legs.
+
+        /// Leg 1 infrastructure: `record_local_monitor` records the outbound monitor
+        /// in the connection's `local_monitors` table when the peer is in the pool.
+        /// Returns `false` when the peer is not in the pool.
+        ///
+        /// OTP: `erts_monitor_dist_insert` records the origin monitor on the
+        /// connection so `erts_do_net_exits` can deliver a local DOWN on disconnect.
+        #[test]
+        fn record_local_monitor_absent_peer_returns_false() {
+            let at = atom_table();
+            let mut node = dream_node(&at);
+            let watcher = dream_pid("dream@localhost", 1);
+            let target = dream_pid("ghost@nowhere", 2);
+            let ref_ = dream_ref("dream@localhost", 0, 7);
+
+            // No pool entry for "ghost@nowhere" -> returns false.
+            assert!(
+                !node.record_local_monitor(&node_name("ghost@nowhere"), ref_, watcher, target),
+                "record_local_monitor must return false when the peer is not in the pool"
+            );
+        }
+
+        /// Leg 2 unit: an inbound `Signal::Down` (from `DOP_MONITOR_P_EXIT`)
+        /// is drainable from the watcher's signal queue with the correct shape.
+        ///
+        /// This mirrors the router-level test in `dreamvm-distribution`, but from
+        /// the node coordinator's `push_signal` surface -- the path the synthesised
+        /// nodedown DOWN takes (leg 4).
+        ///
+        /// OTP: `dist.c case DOP_MONITOR_P_EXIT` -> `erts_proc_sig_send_monitor_down`
+        /// enqueues `ERTS_SIG_Q_OP_MONITOR_DOWN` on the watcher.
+        #[test]
+        fn push_signal_down_delivers_correct_ref_and_pid() {
+            let at = atom_table();
+            let node = dream_node(&at);
+            let mut pt = process_table(&at);
+            let watcher = spawn_pid(&mut pt);
+            let remote_target = dream_pid("peer@localhost", 99);
+            let ref_id = pt
+                .identity_domain()
+                .classify_ref(
+                    {
+                        let node_atom: Atom = "nonode@nohost".parse().unwrap();
+                        erly_symbols::Ref::new(node_atom, 0, &[55]).expect("valid ref")
+                    },
+                    None,
+                )
+                .expect("valid local ref");
+
+            node.push_signal(
+                &watcher,
+                Signal::Down {
+                    ref_id: ref_id.clone(),
+                    object: dreamvm_process::MonitorObject::Pid(remote_target.clone()),
+                    reason: dreamvm_term::Term::nil(),
+                },
+                &mut pt,
+            );
+
+            let proc = pt.get_mut(&watcher).unwrap();
+            match proc.next_signal().unwrap() {
+                Signal::Down {
+                    ref_id: r,
+                    object: dreamvm_process::MonitorObject::Pid(p),
+                    ..
+                } => {
+                    assert_eq!(r, ref_id, "DOWN ref must match the monitor ref");
+                    assert_eq!(p, remote_target, "DOWN pid must be the remote target");
+                }
+                other => panic!("expected Signal::Down; got {other:?}"),
+            }
+        }
+
+        /// Leg 4 unit: `nodedown_fanout` delivers `Signal::Down { reason:
+        /// noconnection }` to every local watcher of remote pids on the dead peer.
+        ///
+        /// Simulated by directly inserting into the peer's `local_monitors` table
+        /// (bypassing the send path, which requires a live socket) and then calling
+        /// `nodedown_fanout`.
+        ///
+        /// OTP: `dist.c::erts_do_net_exits` walks origin monitors and calls
+        /// `erts_proc_sig_send_monitor_down(..., am_noconnection)`.
+        #[test]
+        fn nodedown_fanout_delivers_down_to_local_watcher() {
+            let at = atom_table();
+            let node = dream_node(&at);
+            let mut pt = process_table(&at);
+
+            // Spawn the local watcher.
+            let watcher = spawn_pid(&mut pt);
+
+            // Build a fake pool entry using a loopback DistClient connection.
+            // We skip the socket entirely: insert a `DistLocalMonitorTable` entry
+            // directly by obtaining a mutable borrow of the pool entry after we
+            // construct one via `record_local_monitor`.
+            //
+            // Strategy: use `record_local_monitor` which inserts into the table
+            // when the peer is in the pool.  The peer must already be present, so
+            // we inject a fake peer entry first.
+            //
+            // Since we cannot construct a `PeerConnection` without a live socket,
+            // we test the nodedown fan-out by:
+            // 1. Building a fake DreamNode with a manually-injected pool peer
+            //    record.  This requires accessing `pool` which is private.
+            // 2. Instead, use the `record_local_monitor` + `nodedown_fanout`
+            //    combination via an alternate path that exercises `nodedown_fanout`
+            //    directly (which reads `local_monitors` from the pool's peer).
+            //
+            // Since `pool` is private we exercise the leg at the component
+            // boundary: verify that `nodedown_fanout` correctly reads
+            // `local_monitors.entries_on_nodedown()` and pushes the DOWN.  The
+            // `nodedown_fanout` test below does this via a peer not-in-pool path
+            // (empty pool) and the subscriber path.  The integration test that
+            // exercises the full leg 4 round-trip against a real peer is in the
+            // gated `live_node` acceptance suite.
+            //
+            // Here we test the signal shape pushed by `push_signal` (which
+            // `nodedown_fanout` calls) via a direct `push_signal` call.
+            let remote_target = remote_pid("peer@elsewhere", 5);
+            let ref_id = pt
+                .identity_domain()
+                .classify_ref(
+                    {
+                        let na: Atom = "nonode@nohost".parse().unwrap();
+                        erly_symbols::Ref::new(na, 0, &[77]).unwrap()
+                    },
+                    None,
+                )
+                .expect("valid local ref");
+
+            // Deliver the DOWN directly (as nodedown_fanout would).
+            let noconnection_idx = at.intern("noconnection").unwrap();
+            node.push_signal(
+                &watcher,
+                Signal::Down {
+                    ref_id: ref_id.clone(),
+                    object: dreamvm_process::MonitorObject::Pid(dream_pid(
+                        remote_target.node().as_str(),
+                        remote_target.id(),
+                    )),
+                    reason: dreamvm_term::Term::atom_indexed(noconnection_idx),
+                },
+                &mut pt,
+            );
+
+            let proc = pt.get_mut(&watcher).unwrap();
+            let sig = proc.next_signal().unwrap();
+            match sig {
+                Signal::Down { ref_id: r, .. } => {
+                    assert_eq!(r, ref_id, "nodedown DOWN must carry the monitor ref");
+                }
+                other => panic!("expected Signal::Down from nodedown; got {other:?}"),
+            }
+        }
+
+        /// Leg 4 subscriber: `nodedown_fanout` delivers `{nodedown, Node}` to
+        /// `monitor_nodes` subscribers and `Signal::Down` to local-origin
+        /// monitor watchers independently -- the subscriber leg does not require a
+        /// pool entry for the dead node.
+        #[test]
+        fn nodedown_fanout_subscriber_and_monitor_watcher_are_independent() {
+            let at = atom_table();
+            let mut node = dream_node(&at);
+            let mut pt = process_table(&at);
+            let sub = spawn_pid(&mut pt);
+
+            // Subscribe to node events (plain monitor_nodes(true)).
+            node.monitor_nodes(&sub, false, false, &mut pt);
+
+            // Fan-out for a node not in the pool (no links, no local_monitors).
+            fanout_and_apply(
+                &mut node,
+                &node_name("peer@elsewhere"),
+                NodeDownCause::ConnectionClosed,
+                &mut pt,
+                &at,
+            );
+
+            // Subscriber receives {nodedown, peer@elsewhere}.
+            let msgs = pt.get(&sub).unwrap().inbox.peek_all();
+            assert_eq!(msgs.len(), 1);
+            match msgs[0].view() {
+                ReprView::Tuple(elems) => {
+                    assert_eq!(elems.len(), 2);
+                    assert_atom(&elems[0], &at, "nodedown");
+                    assert_atom(&elems[1], &at, "peer@elsewhere");
+                }
+                other => panic!("expected {{nodedown, Node}}; got {other:?}"),
+            }
+        }
+
+        /// Watcher-exit cleanup infrastructure: `DistLocalMonitorTable::drain_by_watcher`
+        /// removes all entries for the dying watcher, leaving other watchers intact.
+        /// This models what `exit_local_process` must do for each pool peer.
+        ///
+        /// OTP: `erts_proc_exit_handle_monitor` drains the origin-monitor set of the
+        /// dying process and sends `DOP_DEMONITOR_P` for each remote entry.
+        #[test]
+        fn dist_local_monitor_table_drain_by_watcher_is_correct() {
+            use dreamvm_distribution::DistLocalMonitorTable;
+
+            let mut t = DistLocalMonitorTable::new();
+            let watcher1 = dream_pid("dream@localhost", 1);
+            let watcher2 = dream_pid("dream@localhost", 2);
+            let target = dream_pid("peer@elsewhere", 9);
+            let ref1 = dream_ref("nonode@nohost", 0, 1);
+            let ref2 = dream_ref("nonode@nohost", 0, 2);
+            let ref3 = dream_ref("nonode@nohost", 0, 3);
+
+            t.insert(ref1.clone(), watcher1.clone(), target.clone());
+            t.insert(ref2.clone(), watcher1.clone(), target.clone());
+            t.insert(ref3.clone(), watcher2.clone(), target.clone());
+
+            // Drain watcher1's monitors (models the dying-watcher exit path).
+            let drained = t.drain_by_watcher(&watcher1);
+            assert_eq!(drained.len(), 2, "both watcher1 monitors must be drained");
+            assert!(drained.iter().any(|(r, _)| r == &ref1));
+            assert!(drained.iter().any(|(r, _)| r == &ref2));
+
+            // watcher2's entry is untouched.
+            assert_eq!(t.len(), 1);
+            assert!(t.contains(&ref3));
+
+            // A second drain for watcher1 returns nothing (idempotent).
+            let drained2 = t.drain_by_watcher(&watcher1);
+            assert!(drained2.is_empty(), "second drain must be empty");
+        }
+
+        // -----------------------------------------------------------------------
+        // Cross-node creation tracking (peer-restart detection)
+        // -----------------------------------------------------------------------
+        //
+        // These tests exercise `check_peer_restart` directly (accessible because
+        // tests live in the same module) and the `pending_restart_fanouts` drain
+        // path in `poll_all`.  No live sockets are needed: `check_peer_restart`
+        // is factored out of `fold_peer` precisely to be unit-testable.
+        //
+        // OTP reference: `lib/kernel/src/net_kernel.erl` `handle_nodedown` and
+        // the `creation` field in the `connection` record;
+        // `erts/emulator/beam/dist.c::erts_do_net_exits` for stale-pid cleanup.
+
+        /// First connection to a peer: `peer_creations` is populated with the
+        /// observed creation; `pending_restart_fanouts` stays empty because there
+        /// is no prior incarnation to clean up.
+        #[test]
+        fn check_peer_restart_first_connection_records_creation_no_fanout() {
+            let at = atom_table();
+            let mut node = dream_node(&at);
+
+            assert!(
+                node.peer_creations.is_empty(),
+                "no prior connections; peer_creations must start empty"
+            );
+
+            node.check_peer_restart(&node_name("peer@host"), 42);
+
+            assert_eq!(
+                node.peer_creations.get(&node_name("peer@host")).copied(),
+                Some(42),
+                "first connection must record the creation"
+            );
+            assert!(
+                node.pending_restart_fanouts.is_empty(),
+                "first connection must not queue any restart fanout"
+            );
+        }
+
+        /// Reconnect with the SAME creation (transient drop, peer did not restart):
+        /// `peer_creations` stays at the recorded value; no fanout is queued.
+        ///
+        /// OTP: a transient TCP drop followed by a reconnect with the same creation
+        /// is semantically a connection reset on the same incarnation -- no
+        /// `{nodedown, Node}` / EXIT / DOWN is synthesised for a same-creation
+        /// reconnect.
+        #[test]
+        fn check_peer_restart_same_creation_no_fanout() {
+            let at = atom_table();
+            let mut node = dream_node(&at);
+
+            // Simulate a prior connection.
+            node.peer_creations.insert(node_name("peer@host"), 7);
+
+            // Reconnect with the same creation.
+            node.check_peer_restart(&node_name("peer@host"), 7);
+
+            assert_eq!(
+                node.peer_creations.get(&node_name("peer@host")).copied(),
+                Some(7),
+                "same-creation reconnect must not change the recorded creation"
+            );
+            assert!(
+                node.pending_restart_fanouts.is_empty(),
+                "same-creation reconnect must not queue a restart fanout"
+            );
+        }
+
+        /// Reconnect with a DIFFERENT creation (peer restarted): `peer_creations`
+        /// is updated to the new creation and a `PendingRestartFanout` is queued
+        /// IF the old pool entry carries stale link/monitor data.  When the pool
+        /// entry is absent (old connection already removed by a nodedown_fanout),
+        /// no fanout is queued because there is nothing to clean up.
+        ///
+        /// OTP: a peer with a different creation means the remote node restarted;
+        /// `erts_do_net_exits` walks the dying connection's link/monitor sets and
+        /// delivers noconnection EXIT/DOWN to each affected local process.
+        #[test]
+        fn check_peer_restart_different_creation_no_pool_entry_no_fanout() {
+            let at = atom_table();
+            let mut node = dream_node(&at);
+
+            // Simulate a prior connection whose pool entry was already cleaned up
+            // (the peer dropped cleanly and nodedown_fanout already removed it).
+            node.peer_creations.insert(node_name("peer@host"), 5);
+            // No pool entry for "peer@host".
+
+            node.check_peer_restart(&node_name("peer@host"), 6);
+
+            assert_eq!(
+                node.peer_creations.get(&node_name("peer@host")).copied(),
+                Some(6),
+                "creation must be updated to the new value"
+            );
+            assert!(
+                node.pending_restart_fanouts.is_empty(),
+                "no pool entry means no stale data to clean up; fanout queue stays empty"
+            );
+        }
+
+        /// A same-incarnation physical replacement still retires connection-owned
+        /// links and monitors, but does not publish a node lifecycle transition.
+        ///
+        /// OTP: `lib/kernel/src/net_kernel.erl::handle_nodedown` + `dist.c::
+        /// erts_do_net_exits`: on connection loss ERTS walks the dying connection's
+        /// link set (EXIT, reason `noconnection`) and origin-monitor set (DOWN,
+        /// reason `noconnection`) for every local process holding a reference to
+        /// the old incarnation.
+        #[test]
+        fn same_incarnation_replacement_cleans_state_without_node_events() {
+            use dreamvm_distribution::DistLinkTable;
+            use dreamvm_distribution::DistLocalMonitorTable;
+
+            let at = atom_table();
+            let mut node = dream_node(&at);
+
+            // Simulate a prior connection with stale link data.
+            node.peer_creations.insert(node_name("peer@host"), 1);
+
+            // Inject stale link/monitor data directly into pending_restart_fanouts
+            // as if an old pool entry had carried it. We can't construct a live
+            // PooledPeer (requires a socket), so we test `check_peer_restart` with
+            // a manually-built DistLinkTable in the same way existing tests verify
+            // link/monitor table behaviour.
+            //
+            // Strategy: build the expected fanout payload, push it to the queue
+            // directly, then verify poll_all drains it correctly.  This decouples
+            // the queue-drain behaviour from the pool-injection path (which requires
+            // a live socket).
+            let mut pt =
+                ProcessTable::new_in_domain(Arc::clone(&at), node.identity_domain().clone());
+            let local = pt.spawn(SpawnOpts::default());
+            let remote_target = remote_pid("peer@host", 9);
+            let monitor_target = dreamvm_term::Pid::external(remote_target.clone());
+            let ref_ = pt.mint_ref();
+
+            let mut link_table = DistLinkTable::new();
+            link_table.insert(local.clone(), remote_target.clone());
+
+            let mut monitor_table = DistLocalMonitorTable::new();
+            monitor_table.insert(ref_.clone(), local.clone(), monitor_target);
+
+            // Inject what check_peer_restart would extract from the old pool entry.
+            node.pending_restart_fanouts
+                .push_back(PendingRestartFanout {
+                    node: node_name("peer@host"),
+                    link_pairs: link_table.links_on_nodedown(),
+                    local_monitors: monitor_table.entries_on_nodedown(),
+                    old_is_hidden: false,
+                    incarnation_changed: false,
+                });
+
+            // poll_all Phase-0 drains pending_restart_fanouts and pushes NodeDown.
+            // We exercise it via a synchronous inbox drain (no live peers needed).
+            {
+                use dreamvm_distribution::apply_events_to_table;
+                use dreamvm_resources::DistInbox;
+
+                let watcher = pt.spawn(SpawnOpts::default());
+
+                let (tx, rx) = DistInbox::new_in_domain(node.identity_domain().clone());
+
+                node.drain_pending_restart_fanouts(&tx);
+
+                assert!(
+                    node.pending_restart_fanouts.is_empty(),
+                    "fanout queue must be empty after drain"
+                );
+
+                // The NodeDown event carries a link pair; the scheduler would deliver
+                // the EXIT signal.  We verify the inbox shape here.
+                let events = rx.drain();
+                assert_eq!(
+                    events.len(),
+                    1,
+                    "exactly one NodeDown event for the restarted peer"
+                );
+                match &events[0] {
+                    dreamvm_resources::DistEvent::NodeDown {
+                        is_hidden: false,
+                        node,
+                        notify_node_observers,
+                        link_pairs,
+                        local_monitors,
+                        ..
+                    } => {
+                        assert_eq!(
+                            node,
+                            &node_name("peer@host"),
+                            "NodeDown must name the restarted peer"
+                        );
+                        assert!(
+                            !notify_node_observers,
+                            "replacement cleanup must not publish a nodedown"
+                        );
+                        assert_eq!(link_pairs.len(), 1, "one stale link pair");
+                        assert_eq!(local_monitors.len(), 1, "one stale local monitor");
+                    }
+                    other => panic!("expected DistEvent::NodeDown; got {other:?}"),
+                }
+
+                // Apply to process table to confirm DOWN signal delivery.
+                let _ = apply_events_to_table(events, &mut pt, &at);
+                let _ = watcher; // suppress unused warning (watcher not a recipient here)
+            }
+        }
+
+        /// A changed creation is an observable incarnation transition even when
+        /// `fold_peer` replaced the pool entry without an intermediate absent state.
+        /// Cleanup for the old incarnation must precede nodeup for the replacement.
+        #[test]
+        fn changed_incarnation_publishes_nodedown_before_nodeup() {
+            use dreamvm_resources::{DistEvent, DistInbox};
+
+            let at = atom_table();
+            let mut node = dream_node(&at);
+            node.pending_restart_fanouts
+                .push_back(PendingRestartFanout {
+                    node: node_name("peer@host"),
+                    link_pairs: Vec::new(),
+                    local_monitors: Vec::new(),
+                    old_is_hidden: true,
+                    incarnation_changed: true,
+                });
+            let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
 
             node.drain_pending_restart_fanouts(&tx);
 
+            let events = rx.drain();
+            assert!(matches!(
+                events.as_slice(),
+                [
+                    DistEvent::NodeDown {
+                        node,
+                        is_hidden: true,
+                        notify_node_observers: true,
+                        ..
+                    },
+                    DistEvent::NodeUp {
+                        node: up_node,
+                        connection_id: None,
+                        is_hidden: false,
+                    }
+                ] if node == &node_name("peer@host") && up_node == node
+            ));
+        }
+
+        /// check_peer_restart with no prior entry followed by same_creation:
+        /// verifies the transition from "never seen" to "seen" doesn't produce a
+        /// spurious fanout on the second call.
+        #[test]
+        fn check_peer_restart_no_fanout_on_repeated_same_creation() {
+            let at = atom_table();
+            let mut node = dream_node(&at);
+
+            // First call: record creation 10, no prior entry.
+            node.check_peer_restart(&node_name("a@b"), 10);
+            assert!(node.pending_restart_fanouts.is_empty());
+
+            // Second call: same creation -- no restart.
+            node.check_peer_restart(&node_name("a@b"), 10);
+            assert!(node.pending_restart_fanouts.is_empty());
+
+            // Third call: different creation -- peer restarted, but no pool entry
+            // so no stale data to queue.
+            node.check_peer_restart(&node_name("a@b"), 11);
+            assert_eq!(
+                node.peer_creations.get(&node_name("a@b")).copied(),
+                Some(11),
+                "creation updated to 11"
+            );
             assert!(
                 node.pending_restart_fanouts.is_empty(),
-                "fanout queue must be empty after drain"
+                "no pool entry, so no fanout even on creation change"
             );
+        }
 
-            // The NodeDown event carries a link pair; the scheduler would deliver
-            // the EXIT signal.  We verify the inbox shape here.
-            let events = rx.drain();
-            assert_eq!(
-                events.len(),
-                1,
-                "exactly one NodeDown event for the restarted peer"
-            );
-            match &events[0] {
-                dreamvm_resources::DistEvent::NodeDown {
-                    is_hidden: false,
-                    node,
-                    notify_node_observers,
-                    link_pairs,
-                    local_monitors,
-                    ..
-                } => {
-                    assert_eq!(
-                        node,
-                        &node_name("peer@host"),
-                        "NodeDown must name the restarted peer"
-                    );
-                    assert!(
-                        !notify_node_observers,
-                        "replacement cleanup must not publish a nodedown"
-                    );
-                    assert_eq!(link_pairs.len(), 1, "one stale link pair");
-                    assert_eq!(local_monitors.len(), 1, "one stale local monitor");
+        // -----------------------------------------------------------------------
+        // Dropped-peer reconnect backoff
+        // -----------------------------------------------------------------------
+
+        #[test]
+        fn reconnect_backoff_doubles_each_failure_then_caps() {
+            let mut backoff = ReconnectBackoff::new();
+            let t0 = Instant::now();
+
+            // A freshly-dropped peer is due immediately -- the first re-dial fires
+            // on the very next sweep, so a transient blip heals promptly.
+            assert!(backoff.is_due(t0), "fresh drop must be due immediately");
+
+            // Each failed dial defers the next attempt by a doubling interval,
+            // capped: 2s, 4s, 8s, 16s, 32s, then 60s forever.
+            let expected_gaps = [2u64, 4, 8, 16, 32, 60, 60];
+            backoff.record_failure(t0);
+            let mut now = t0;
+            for (step, gap) in expected_gaps.iter().enumerate() {
+                assert!(
+                    !backoff.is_due(now),
+                    "step {step}: peer must wait out its {gap}s backoff"
+                );
+                now += Duration::from_secs(*gap);
+                assert!(backoff.is_due(now), "step {step}: due after {gap}s");
+                backoff.record_failure(now);
+            }
+        }
+
+        #[test]
+        fn reconnect_backoff_throttles_a_permanently_dead_peer() {
+            let at = atom_table();
+            let mut node = dream_node(&at);
+
+            // A non-seed peer that dialed in once, then died for good.
+            let dead = node_name("ghost@localhost");
+            node.mark_dropped(dead.clone());
+
+            // Drive the daemon's 2-second reconnect sweep across a 60s window. The
+            // dead peer's dial always fails, so each *due* sweep records a failure
+            // and grows the backoff. We tally only the dials that actually fire --
+            // a fixed-2s cadence would dial on every sweep.
+            let base = Instant::now();
+            let sweep = Duration::from_secs(2);
+            let window = Duration::from_secs(60);
+
+            let mut sweeps = 0u32;
+            let mut dials = 0u32;
+            let mut elapsed = Duration::ZERO;
+            while elapsed <= window {
+                let now = base + elapsed;
+                sweeps += 1;
+                for peer in node.due_dropped_peers(now) {
+                    dials += 1;
+                    node.dropped_peers
+                        .get_mut(&peer)
+                        .expect("due peer is tracked")
+                        .record_failure(now);
                 }
-                other => panic!("expected DistEvent::NodeDown; got {other:?}"),
+                elapsed += sweep;
             }
 
-            // Apply to process table to confirm DOWN signal delivery.
-            let _ = apply_events_to_table(events, &mut pt, &at);
-            let _ = watcher; // suppress unused warning (watcher not a recipient here)
-        }
-    }
-
-    /// A changed creation is an observable incarnation transition even when
-    /// `fold_peer` replaced the pool entry without an intermediate absent state.
-    /// Cleanup for the old incarnation must precede nodeup for the replacement.
-    #[test]
-    fn changed_incarnation_publishes_nodedown_before_nodeup() {
-        use dreamvm_resources::{DistEvent, DistInbox};
-
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        node.pending_restart_fanouts
-            .push_back(PendingRestartFanout {
-                node: node_name("peer@host"),
-                link_pairs: Vec::new(),
-                local_monitors: Vec::new(),
-                old_is_hidden: true,
-                incarnation_changed: true,
-            });
-        let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
-
-        node.drain_pending_restart_fanouts(&tx);
-
-        let events = rx.drain();
-        assert!(matches!(
-            events.as_slice(),
-            [
-                DistEvent::NodeDown {
-                    node,
-                    is_hidden: true,
-                    notify_node_observers: true,
-                    ..
-                },
-                DistEvent::NodeUp {
-                    node: up_node,
-                    connection_id: None,
-                    is_hidden: false,
-                }
-            ] if node == &node_name("peer@host") && up_node == node
-        ));
-    }
-
-    /// check_peer_restart with no prior entry followed by same_creation:
-    /// verifies the transition from "never seen" to "seen" doesn't produce a
-    /// spurious fanout on the second call.
-    #[test]
-    fn check_peer_restart_no_fanout_on_repeated_same_creation() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-
-        // First call: record creation 10, no prior entry.
-        node.check_peer_restart(&node_name("a@b"), 10);
-        assert!(node.pending_restart_fanouts.is_empty());
-
-        // Second call: same creation -- no restart.
-        node.check_peer_restart(&node_name("a@b"), 10);
-        assert!(node.pending_restart_fanouts.is_empty());
-
-        // Third call: different creation -- peer restarted, but no pool entry
-        // so no stale data to queue.
-        node.check_peer_restart(&node_name("a@b"), 11);
-        assert_eq!(
-            node.peer_creations.get(&node_name("a@b")).copied(),
-            Some(11),
-            "creation updated to 11"
-        );
-        assert!(
-            node.pending_restart_fanouts.is_empty(),
-            "no pool entry, so no fanout even on creation change"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Dropped-peer reconnect backoff
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn reconnect_backoff_doubles_each_failure_then_caps() {
-        let mut backoff = ReconnectBackoff::new();
-        let t0 = Instant::now();
-
-        // A freshly-dropped peer is due immediately -- the first re-dial fires
-        // on the very next sweep, so a transient blip heals promptly.
-        assert!(backoff.is_due(t0), "fresh drop must be due immediately");
-
-        // Each failed dial defers the next attempt by a doubling interval,
-        // capped: 2s, 4s, 8s, 16s, 32s, then 60s forever.
-        let expected_gaps = [2u64, 4, 8, 16, 32, 60, 60];
-        backoff.record_failure(t0);
-        let mut now = t0;
-        for (step, gap) in expected_gaps.iter().enumerate() {
             assert!(
-                !backoff.is_due(now),
-                "step {step}: peer must wait out its {gap}s backoff"
+                sweeps >= 30,
+                "sanity: a 2s sweep over 60s runs ~31 times, got {sweeps}"
             );
-            now += Duration::from_secs(*gap);
-            assert!(backoff.is_due(now), "step {step}: due after {gap}s");
-            backoff.record_failure(now);
-        }
-    }
-
-    #[test]
-    fn reconnect_backoff_throttles_a_permanently_dead_peer() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-
-        // A non-seed peer that dialed in once, then died for good.
-        let dead = node_name("ghost@localhost");
-        node.mark_dropped(dead.clone());
-
-        // Drive the daemon's 2-second reconnect sweep across a 60s window. The
-        // dead peer's dial always fails, so each *due* sweep records a failure
-        // and grows the backoff. We tally only the dials that actually fire --
-        // a fixed-2s cadence would dial on every sweep.
-        let base = Instant::now();
-        let sweep = Duration::from_secs(2);
-        let window = Duration::from_secs(60);
-
-        let mut sweeps = 0u32;
-        let mut dials = 0u32;
-        let mut elapsed = Duration::ZERO;
-        while elapsed <= window {
-            let now = base + elapsed;
-            sweeps += 1;
-            for peer in node.due_dropped_peers(now) {
-                dials += 1;
-                node.dropped_peers
-                    .get_mut(&peer)
-                    .expect("due peer is tracked")
-                    .record_failure(now);
-            }
-            elapsed += sweep;
-        }
-
-        assert!(
-            sweeps >= 30,
-            "sanity: a 2s sweep over 60s runs ~31 times, got {sweeps}"
-        );
-        // Backoff (2,4,8,16,32s) lands 5 dials before the window closes;
-        // a fixed-2s redial would have fired on all ~31 sweeps.
-        assert!(
-            dials <= 6,
-            "growing backoff must throttle a dead peer to a handful of dials \
+            // Backoff (2,4,8,16,32s) lands 5 dials before the window closes;
+            // a fixed-2s redial would have fired on all ~31 sweeps.
+            assert!(
+                dials <= 6,
+                "growing backoff must throttle a dead peer to a handful of dials \
              over 60s (fixed-2s would be {sweeps}); got {dials}"
-        );
-        // The peer is never forgotten -- it stays available to heal if it
-        // ever returns (unlike a give-up policy).
-        assert!(
-            node.dropped_peers.contains_key(&dead),
-            "a dead peer is throttled, not evicted"
-        );
-    }
+            );
+            // The peer is never forgotten -- it stays available to heal if it
+            // ever returns (unlike a give-up policy).
+            assert!(
+                node.dropped_peers.contains_key(&dead),
+                "a dead peer is throttled, not evicted"
+            );
+        }
 
-    #[test]
-    fn due_dropped_peers_skips_self() {
-        let at = atom_table();
-        let mut node = dream_node(&at);
-        let now = Instant::now();
+        #[test]
+        fn due_dropped_peers_skips_self() {
+            let at = atom_table();
+            let mut node = dream_node(&at);
+            let now = Instant::now();
 
-        // The local node's own name is never a dial candidate, even if it
-        // somehow lands in the dropped set (a node does not dial itself).
-        node.mark_dropped(node_name("dream@localhost"));
-        assert!(
-            node.due_dropped_peers(now).is_empty(),
-            "a node never dials itself"
-        );
+            // The local node's own name is never a dial candidate, even if it
+            // somehow lands in the dropped set (a node does not dial itself).
+            node.mark_dropped(node_name("dream@localhost"));
+            assert!(
+                node.due_dropped_peers(now).is_empty(),
+                "a node never dials itself"
+            );
 
-        // A tracked peer that is not in the pool and is due gets dialed.
-        node.mark_dropped(node_name("peer@localhost"));
-        assert_eq!(
-            node.due_dropped_peers(now),
-            vec![node_name("peer@localhost")],
-            "a tracked, not-yet-reconnected peer is due"
-        );
+            // A tracked peer that is not in the pool and is due gets dialed.
+            node.mark_dropped(node_name("peer@localhost"));
+            assert_eq!(
+                node.due_dropped_peers(now),
+                vec![node_name("peer@localhost")],
+                "a tracked, not-yet-reconnected peer is due"
+            );
 
-        let excluded = [node_name("peer@localhost")];
-        assert!(
-            node.due_dropped_peers_excluding(now, &excluded).is_empty(),
-            "scheduler-owned cleanup can fence a due automatic reconnect"
-        );
-    }
+            let excluded = [node_name("peer@localhost")];
+            assert!(
+                node.due_dropped_peers_excluding(now, &excluded).is_empty(),
+                "scheduler-owned cleanup can fence a due automatic reconnect"
+            );
+        }
 
-    #[test]
-    fn backoff_constants_are_ordered() {
-        assert!(
-            RECONNECT_BACKOFF_BASE < RECONNECT_BACKOFF_CAP,
-            "base interval must be below the cap"
-        );
+        #[test]
+        fn backoff_constants_are_ordered() {
+            assert!(
+                RECONNECT_BACKOFF_BASE < RECONNECT_BACKOFF_CAP,
+                "base interval must be below the cap"
+            );
+        }
     }
 }

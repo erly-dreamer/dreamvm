@@ -42,6 +42,7 @@ pub trait EnvOps: NifExternalTermDecoder {
     /// See [`Env::charge`].
     fn charge(&mut self, reductions: u32);
     /// See [`Env::set_exception`].
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn set_exception(&mut self, exc: Exception);
     /// See [`Env::should_yield`].
     fn should_yield(&self) -> bool;
@@ -235,6 +236,7 @@ impl<Proc: BifProcess, S: Pole> EnvOps for Env<'_, '_, Proc, S> {
         Env::charge(self, reductions);
     }
     #[inline]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn set_exception(&mut self, exc: Exception) {
         Env::set_exception(self, exc);
     }

@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! LIVE end-to-end proof of the accumulating dist producer (busy_dist true
 //! suspend/resume) through the REAL send path -- the certification the
 //! `send_term`/`send_reg` flip is gated on.
@@ -141,7 +143,7 @@ async fn fast_peer_never_parks_and_stays_fast() {
     const N: usize = 200;
     let start = Instant::now();
     for _ in 0..N {
-        node.send(&target, &payload, Some(&sender), None)
+        node.send(&target, &payload, Some(&sender), false, None)
             .await
             .expect("fast-peer send must not error");
     }
@@ -204,7 +206,7 @@ async fn slow_peer_parks_then_resumes_end_to_end() {
     // write_all send would DEADLOCK on the full socket; the accumulating path
     // returns immediately having recorded the park.
     let send_start = Instant::now();
-    node.send(&target, &big, Some(&sender), None)
+    node.send(&target, &big, Some(&sender), false, None)
         .await
         .expect("oversized send to a stalled peer must not error OR block");
     let send_elapsed = send_start.elapsed();

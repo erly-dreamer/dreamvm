@@ -73,6 +73,22 @@ mod selected;
 #[doc(hidden)]
 pub use selected::ZSTD_LEAF_COUNT;
 
+/// Retain the selected Zstd lexical provider in the final binary.
+///
+/// Referencing an executable callback, rather than only a scalar constant,
+/// keeps the object containing the generated inventory submissions linked.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use]
+pub fn selected_stateless_bif_link_anchor() -> usize {
+    let providers = [
+        selected::init_compress_nif_selected_shim as *const (),
+        selected::get_frame_header_nif_selected_shim as *const (),
+    ];
+    debug_assert_eq!(ZSTD_LEAF_COUNT, 24);
+    core::hint::black_box(providers).len()
+}
+
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dispatch::{BIF_REGISTRY, BifEntry};
 

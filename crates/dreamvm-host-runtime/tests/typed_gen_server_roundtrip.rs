@@ -58,10 +58,16 @@ fn runtime() -> Runtime {
 fn load_get_state_probe(sched: &mut Scheduler) {
     let bytes = dreamvm_test_fixtures::fixture_bytes("native_get_state_probe");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse probe fixture");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower probe");
+    let module: DreamModule = lower(&repr, &get_state_bif_table()).expect("lower probe");
     sched
         .activate_portable_module(Arc::new(module))
         .expect("activate get-state probe through the canonical module owner");
+}
+
+fn get_state_bif_table() -> BifTable {
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    bifs
 }
 
 // ===========================================================================
@@ -1486,7 +1492,7 @@ fn sys_get_state_returns_the_inspect_rendered_state() {
 #[test]
 fn dreamvm_native_get_state_returns_the_rendered_state() {
     let rt = runtime();
-    let bifs = BifTable::new();
+    let bifs = get_state_bif_table();
     assert!(
         dreamvm_bif_erlang::process::ProcessBifTable::new()
             .lookup("dreamvm_native", "get_state", 1)
@@ -1541,9 +1547,46 @@ fn dreamvm_native_get_state_returns_the_rendered_state() {
 }
 
 #[test]
+fn dreamvm_native_get_state_keeps_non_inspectable_host_state_opaque() {
+    let rt = runtime();
+    let bifs = get_state_bif_table();
+    let mut sched = common::scheduler_on_node(AtomTable::default(), bifs, Some(NODE));
+    load_get_state_probe(&mut sched);
+
+    let pid = spawn_typed_gen_server(
+        &mut sched,
+        atom("opaque_state"),
+        EchoOwnedService,
+        rt.handle(),
+    )
+    .expect("spawn non-inspectable service");
+
+    let vm = SchedulerRuntime::spawn_with_handle(sched, rt.handle().clone())
+        .expect("scheduler runtime starts");
+    let process = vm
+        .node()
+        .try_assume_pid_scope(pid.to_erly())
+        .expect("spawned process PID belongs to this VM");
+    let state: Atom = vm
+        .node()
+        .eval_blocking(
+            "native_get_state_probe",
+            "get_state",
+            &[process],
+            Duration::from_secs(2),
+        )
+        .expect("opaque get_state succeeds");
+    assert_eq!(
+        state.as_str(),
+        "$opaque",
+        "a typed host opts into state rendering explicitly"
+    );
+}
+
+#[test]
 fn dreamvm_native_get_state_softens_timeout_to_busy() {
     let rt = runtime();
-    let bifs = BifTable::new();
+    let bifs = get_state_bif_table();
     let mut sched = common::scheduler_on_node(AtomTable::default(), bifs, Some(NODE));
     load_get_state_probe(&mut sched);
     let silent = sched.test_admit_resident(SpawnOpts::default());
@@ -1569,7 +1612,7 @@ fn dreamvm_native_get_state_softens_timeout_to_busy() {
 #[test]
 fn dreamvm_native_get_state_returns_undefined_for_a_dead_process() {
     let rt = runtime();
-    let bifs = BifTable::new();
+    let bifs = get_state_bif_table();
     let mut sched = common::scheduler_on_node(AtomTable::default(), bifs, Some(NODE));
     load_get_state_probe(&mut sched);
     let dead = sched.test_admit_resident(SpawnOpts::default());

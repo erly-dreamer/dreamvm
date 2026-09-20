@@ -66,6 +66,7 @@ fn rust_sources_below(root: &Path, out: &mut Vec<PathBuf>) {
 fn legacy_interpreter_mailbox_authorities_are_default_only() {
     let root = workspace_root();
     let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
+    let error = read(root.join("crates/dreamvm-error/src/lib.rs"));
 
     for marker in [
         "MailboxAwaitContinue,",
@@ -99,6 +100,28 @@ fn legacy_interpreter_mailbox_authorities_are_default_only() {
     assert!(selected_remove.contains("ResidentReceiveRemovalRequested"));
     assert!(!selected_remove.contains("consume_current_message_state"));
     assert!(!selected_remove.contains("MsgToken"));
+
+    for marker in [
+        "AwaitMailbox(MailboxAwait),",
+        "pub struct MailboxAwait {",
+        "pub enum MailboxAwaitEvent {",
+        "pub type MailboxAwaitContinuation =",
+        "pub enum MailboxAwaitResult {",
+    ] {
+        assert!(
+            cfg_prefix(&error, marker).contains("not(feature = \"term-heap-kernel-migration\")"),
+            "legacy raw mailbox protocol must remain default-only: {marker}",
+        );
+    }
+    for forbidden in [
+        "fn reject_legacy_mailbox_await(",
+        "selected native dispatch reached the retired mailbox-await authority",
+    ] {
+        assert!(
+            !interp.contains(forbidden),
+            "selected interpreter must not retain a fail-closed raw mailbox shadow: {forbidden}",
+        );
+    }
 }
 
 #[test]

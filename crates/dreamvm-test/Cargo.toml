@@ -14,7 +14,6 @@ unsafe-arena = [
     "dreamvm/unsafe-arena",
     "dreamvm-test-harness/unsafe-arena",
 ]
-
 [dependencies]
 dreamvm = { path = "../dreamvm", default-features = false }
 dreamvm-code-server = { path = "../dreamvm-code-server" }

@@ -862,6 +862,40 @@ pub fn prepare_unconditional_selected_send_event(
     ))
 }
 
+/// Convert one unconditional selected send route whose authored target was
+/// detached from the running process as an owned source role.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn prepare_unconditional_selected_send_event_with_owned_target(
+    route: SelectedMessageTraceRoute,
+    message: dreamvm_term::OwnedTerm,
+    tracee: &DreamPid,
+    target: dreamvm_term::OwnedTerm,
+    operation: ResidentSendTraceOperation,
+) -> Result<
+    (DreamPid, ResidentSendTraceRecipe),
+    (
+        SelectedMessageTraceRoute,
+        dreamvm_term::OwnedTerm,
+        dreamvm_term::OwnedTerm,
+    ),
+> {
+    if route.program.is_some() {
+        return Err((route, message, target));
+    }
+    let timestamp = dreamvm_trace::message::snapshot_timestamp(trace_flags::ts_type(route.flags));
+    Ok((
+        route.tracer,
+        ResidentSendTraceRecipe::with_owned_target(
+            message,
+            tracee.clone(),
+            target,
+            operation,
+            timestamp,
+        ),
+    ))
+}
+
 /// Call-entry snapshot required to emit one later selected `exception_from`.
 ///
 /// The mark is rootless and move-only. It freezes the exact provider

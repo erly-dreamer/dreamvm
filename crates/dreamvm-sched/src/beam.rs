@@ -4515,6 +4515,44 @@ impl Scheduler {
         ProcessKernel::test_take_prim_file_list_dir_resume_observation()
     }
 
+    /// Refuse one fully prepared selected mailbox-await terminal before its
+    /// receive trace, mailbox removal, cleanup, or return publication.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_force_next_selected_mailbox_await_prepublication_refusal(&mut self) {
+        self.claim_test_resident_home();
+        ProcessKernel::test_force_next_selected_mailbox_await_prepublication_refusal();
+    }
+
+    /// Take selected mailbox-await terminal attempts and committed returns
+    /// from the current scheduler test thread.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_take_selected_mailbox_await_terminal_observation(&mut self) -> (usize, usize) {
+        self.claim_test_resident_home();
+        ProcessKernel::test_take_selected_mailbox_await_terminal_observation()
+    }
+
+    /// Observe the selected node-up retry cursor, retained FIFO depth, and
+    /// whether the named Rust host incorrectly acquired an Action.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_selected_nodeup_rust_host_retry_observation(
+        &self,
+        target: &DreamPid,
+    ) -> (Option<(erly_symbols::NodeName, Option<DreamPid>)>, usize, bool) {
+        let pending = self
+            .io
+            .pending_selected_nodeup
+            .as_ref()
+            .map(|pending| (pending.node.clone(), pending.net_kernel.clone()));
+        (
+            pending,
+            self.io.dist_inbox_rx.depth(),
+            self.kernel.test_resident_has_pending_action(target),
+        )
+    }
+
     /// Exercise the lower recovering trap-seat transaction without arming an
     /// interpreter continuation. Real fixture tests cover the paired lane.
     #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]

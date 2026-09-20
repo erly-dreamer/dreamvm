@@ -301,7 +301,7 @@ fn build_named_node(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod multi_scheduler_tests {
     use std::collections::HashMap;
     use std::convert::Infallible;

@@ -11,12 +11,19 @@ default = []
 test-observability = ["dreamvm-process/test-observability"]
 term-heap-kernel-migration = [
     "dreamvm-bif-erlang/term-heap-kernel-migration",
+    "dreamvm-bif-traits/term-heap-kernel-migration",
+    "dreamvm-code-server/term-heap-kernel-migration",
+    "dreamvm-bif-pg/term-heap-kernel-migration",
     "dreamvm-distribution/term-heap-kernel-migration",
     "dreamvm-error/term-heap-kernel-migration",
+    "dreamvm-etf/term-heap-kernel-migration",
     "dreamvm-host-runtime/term-heap-kernel-migration",
+    "dreamvm-fiber/term-heap-kernel-migration",
+    "dreamvm-nif/term-heap-kernel-migration",
     "dreamvm-node-substrate/term-heap-kernel-migration",
     "dreamvm-process/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",
+    "dreamvm-rust-process/term-heap-kernel-migration",
     "dreamvm-sched/term-heap-kernel-migration",
     "dreamvm-term/term-heap-kernel-migration",
 ]
@@ -66,6 +73,9 @@ tracing = { workspace = true }
 futures-util = { workspace = true }
 
 [dev-dependencies]
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-code-server = { path = "../dreamvm-code-server" }
+dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 # Shared private-EPMD test harness (EpmdGuard + initiator helpers); replaces
 # the per-crate `tests/common/mod.rs` duplicate that lived alongside this one
@@ -83,9 +93,6 @@ dreamvm-rust-process = { path = "../dreamvm-rust-process" }
 # listen/connect while pumping the scheduler so callbacks resolve on the VM.
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-loader = { path = "../dreamvm-loader" }
-# Hosts the OTP compiler for the custom epmd_module test. Compiler output is
-# setup here; callback dispatch and distribution behavior are the subject.
-dreamvm-test = { path = "../dreamvm-test", default-features = false }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 # The selected stuck-peer real-socket harness originates its large remote
 # message through the public Fiber::send surface before the node driver claims

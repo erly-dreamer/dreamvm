@@ -130,11 +130,71 @@ fn rust_host_scope_is_exact_keyed_and_receive_trace_gated() {
     assert!(lease.contains("if *installed != expected"));
     assert!(lease.contains("ProcessTermScope<'scope>"));
 
+    let action_lease = item_body(
+        &resident_store,
+        "pub(crate) fn with_rust_host_action_gc_scope<R>(",
+    );
+    for required in [
+        "self.validate_gc_root_authority()?",
+        "ActiveExecution::RustHost(installed)",
+        "if *installed != expected",
+        "Option<CurrentPendingResidentAction<'scope>>",
+        ".pending_action",
+        ".contains(&address.slot)",
+        "RustHostResidentStoreRootAuthority",
+    ] {
+        assert!(
+            action_lease.contains(required),
+            "the action-qualified Rust-host scope lost {required}"
+        );
+    }
+
     let split = item_body(&kernel, "fn split_rust_host_gc_owner<'scope>(");
     assert!(split.contains("if fibers.contains(pid)"));
     assert!(split.contains(".exact_active_root_authority(pid, directory)"));
     assert!(split.contains("RustHostGcBlock::MissingAttachment"));
     assert!(!split.contains("split_resident_gc_owner"));
+
+    let drain = item_body(&kernel, "pub(crate) fn drain_selected_resident_staging(");
+    let rust_host = drain
+        .find("ResidentExecutionKind::RustHost =>")
+        .expect("the staged drain has a Rust-host branch");
+    let fiber = drain[rust_host..]
+        .find("ResidentExecutionKind::Fiber =>")
+        .map(|offset| rust_host + offset)
+        .expect("the rootless Fiber branch follows the Rust-host branch");
+    let rust_host = &drain[rust_host..fiber];
+    assert!(
+        rust_host
+            .contains("let Some((directory, key)) = self.host_attachments.active_identity(target)")
+    );
+    assert!(rust_host.contains("return ResidentStagedDrainOutcome::Parked;"));
+    let mut cursor = 0usize;
+    for required in [
+        "self.split_rust_host_gc_owner(target, directory)",
+        ".with_rust_host_action_gc_scope(",
+        "RootCountPlan::rust_host(process)",
+        "RootScope::split_rust_host(",
+        "RustHostRootInventory::new(scope, plan)",
+        "install_running_resident_inbox_publication(",
+        "prepare_scheduler_resident_inbox_postcommit(",
+        "transaction.commit_and_take_owner_claim()",
+        "process.restore_arrival_owner_claim(owner)",
+    ] {
+        let found = rust_host[cursor..]
+            .find(required)
+            .map(|offset| cursor + offset)
+            .unwrap_or_else(|| panic!("the rooted Rust-host drain lost {required}"));
+        cursor = found + required.len();
+    }
+    assert!(rust_host.contains("take_test_selected_resident_action_install_retry()"));
+    assert!(rust_host.contains("transaction.restore_and_take_owner_claim()"));
+    assert!(!rust_host.contains("prepare_running_rootless_resident_inbox"));
+
+    let fiber = &drain[fiber..];
+    assert!(fiber.contains("prepare_running_rootless_resident_inbox"));
+    assert!(!fiber.contains("RustHostRootInventory"));
+    assert!(!fiber.contains("with_rust_host_action_gc_scope"));
 }
 
 #[test]
@@ -198,9 +258,23 @@ fn node_host_op_carries_only_a_send_semantic_reply_source() {
         "pub fn reply_term<T: dreamvm_messaging::runtime::Encode + Send + 'static>(",
     );
     assert!(reply.contains("into_unscoped_node_reply_source(reply_to, reply)"));
-    assert!(reply.contains(".send_reply_source(target, source)"));
+    assert!(reply.contains(".send_reply_source(self.send_from(), target, source)"));
     assert!(!reply.contains("into_unscoped_reply_term"));
     assert!(!reply.contains("SelectedEncodeRecipe"));
+
+    let trusted_reply = item_body(&host_ops, "pub fn send_selected_reply_source(");
+    for required in [
+        "directory.directory_generation(&subject)",
+        "op: ResidentHostOp::ReplySource { target, source }",
+        "self.send_recover(wrapped)",
+        "ResidentHostOp::ReplySource { target, source }",
+    ] {
+        assert!(
+            trusted_reply.contains(required),
+            "trusted reply lane lost exact-generation recovery: {required}"
+        );
+    }
+    assert!(!trusted_reply.contains("Term"));
 
     let recover = item_body(
         &host_ops,

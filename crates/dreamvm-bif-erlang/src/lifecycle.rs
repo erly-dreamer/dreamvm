@@ -362,9 +362,7 @@ pub fn connected_peers_snapshot() -> ConnectedPeers {
 /// scheduler thread outside a dispatch slot (where `CURRENT_VM` is not
 /// installed). Mirrors the `get_system_monitor_snapshot_on` /
 /// `msacc::is_enabled_on` pattern for post-slot per-VM reads.
-pub fn connected_peers_snapshot_on(
-    vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
-) -> ConnectedPeers {
+pub fn connected_peers_snapshot_on(vm: &crate::vm_registries::VmRegistries) -> ConnectedPeers {
     let guard = vm.node_pool.read().unwrap_or_else(|e| e.into_inner());
     ConnectedPeers {
         visible: guard.visible.clone(),

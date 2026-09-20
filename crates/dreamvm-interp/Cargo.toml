@@ -16,6 +16,7 @@ unsafe-arena = [
 # sees the selected family boundary and safe ProcessHeap through one additive
 # build feature; it does not branch per opcode or process.
 term-heap-kernel-migration = [
+    "dreamvm/term-heap-kernel-migration",
     "dreamvm-bif-erlang/term-heap-kernel-migration",
     "dreamvm-bif-file/term-heap-kernel-migration",
     "dreamvm-bif-crypto/term-heap-kernel-migration",
@@ -36,6 +37,8 @@ term-heap-kernel-migration = [
     "dreamvm-term/term-heap-kernel-migration",
     "dreamvm-gc/term-heap-kernel-migration",
     "dreamvm-process/term-heap-kernel-migration",
+    "dreamvm-test-harness/term-heap-kernel-migration",
+    "rustler/term-heap-kernel-migration",
 ]
 # Expose the interpreter-to-JIT inversion point. `dreamvm-jit-cranelift`
 # depends on this crate and implements the hook; the top-level runtime registers
@@ -193,9 +196,9 @@ tempfile = { workspace = true }
 # dev-dependencies (crates/xtask/src/main.rs), and dreamvm-test-harness already
 # pulls dreamvm in transitively as an interp dev-dep -- this adds no new
 # runtime edge.
-dreamvm = { path = "../dreamvm" }
+dreamvm = { path = "../dreamvm", default-features = false }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false }
 # Dev-only pinned C BEAM discovery for ADR 0008 differential tests. This adds
 # no interpreter production dependency or runtime toolchain lookup.
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }

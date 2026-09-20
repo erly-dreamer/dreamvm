@@ -2341,6 +2341,11 @@ impl PeerConnection {
     /// `DOP_SEND_SENDER_TT` opcode and install the token on the receiving
     /// process via `ERL_MESSAGE_TOKEN`.
     ///
+    /// When `priority` is set, a sender pid is available, and the peer
+    /// negotiated `DFLAG_ALTACT_SIG`, the same payload uses
+    /// `DOP_ALTACT_SIG_SEND` with its priority flag. Without that negotiated
+    /// capability the payload uses the compatible ordinary send opcode.
+    ///
     /// Local identities retain their VM domain and project its current node and
     /// creation during ETF conversion. No node-text rewrite participates in
     /// encoding.
@@ -2357,6 +2362,7 @@ impl PeerConnection {
         to: &ErlPid,
         msg: &OffHeapTerm,
         from: Option<&DreamPid>,
+        priority: bool,
         trace_token: Option<&OffHeapTerm>,
     ) -> Result<(), DistError> {
         let etf_msg = dream_to_etf(msg.as_term())?;
@@ -2374,7 +2380,7 @@ impl PeerConnection {
             .map(|token| dream_to_etf(token.as_term()))
             .transpose()?;
 
-        self.send_preencoded_term(to, etf_msg, from, etf_token)
+        self.send_preencoded_term(to, etf_msg, from, priority, etf_token)
             .await
     }
 
@@ -2386,9 +2392,22 @@ impl PeerConnection {
         to: &ErlPid,
         message: EtfTerm,
         from: Option<&DreamPid>,
+        priority: bool,
         trace_token: Option<EtfTerm>,
     ) -> Result<(), DistError> {
-        let dist_msg = if self.negotiated_flags.contains(DFlag::SendSender)
+        let dist_msg = if priority
+            && self.negotiated_flags.contains(DFlag::AltactSig)
+            && let Some(from_pid) = from
+        {
+            DistMessage::AltactSigSend {
+                from: from_pid.to_erly(),
+                to: erly_erldist::AltactTarget::Pid(to.clone()),
+                is_exit: false,
+                prio: true,
+                payload: message,
+                trace_token,
+            }
+        } else if self.negotiated_flags.contains(DFlag::SendSender)
             && let Some(from_pid) = from
         {
             DistMessage::SendSender {
@@ -2517,6 +2536,11 @@ impl PeerConnection {
     /// (op 6) opcode is used.  The erly encoder picks the opcode automatically
     /// based on whether `trace_token` is `Some`.
     ///
+    /// When `priority` is set and the peer negotiated `DFLAG_ALTACT_SIG`, the
+    /// registered name is carried by `DOP_ALTACT_SIG_SEND` with the priority
+    /// and name flags. Without that negotiated capability the ordinary
+    /// registered-send opcode remains in use.
+    ///
     /// # Errors
     ///
     /// Returns `Err` if `to_name` is not a valid atom, ETF encoding fails, or
@@ -2527,6 +2551,7 @@ impl PeerConnection {
         to_name: &str,
         from: &DreamPid,
         msg: &OffHeapTerm,
+        priority: bool,
         trace_token: Option<&OffHeapTerm>,
     ) -> Result<(), DistError> {
         let etf_msg = dream_to_etf(msg)?;
@@ -2551,11 +2576,22 @@ impl PeerConnection {
         // `+zdbbl` back-pressure on the registered-name send path: same model as
         // `send_term`, accumulating producer for plaintext (park on the busy
         // up-crossing) and synchronous flush for TLS.
-        let reg_send = DistMessage::RegSend {
-            from: from.to_erly(),
-            to_name: name_atom,
-            message: etf_msg,
-            trace_token: etf_token,
+        let reg_send = if priority && self.negotiated_flags.contains(DFlag::AltactSig) {
+            DistMessage::AltactSigSend {
+                from: from.to_erly(),
+                to: erly_erldist::AltactTarget::Name(name_atom),
+                is_exit: false,
+                prio: true,
+                payload: etf_msg,
+                trace_token: etf_token,
+            }
+        } else {
+            DistMessage::RegSend {
+                from: from.to_erly(),
+                to_name: name_atom,
+                message: etf_msg,
+                trace_token: etf_token,
+            }
         };
         self.dispatch_with_backpressure(reg_send, Some(from)).await
     }
@@ -3579,7 +3615,7 @@ impl DistClient {
             .get_mut(&node)
             .ok_or_else(|| DistError::NoConnection { node: node.clone() })?;
 
-        peer.send_term(to, msg, from, None).await
+        peer.send_term(to, msg, from, false, None).await
     }
 
     /// Poll all active connections for incoming messages and route them.
@@ -3754,7 +3790,7 @@ mod tests {
         for _ in 0..64 {
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             {
-                peer.send_term(&remote, &payload, None, None)
+                peer.send_term(&remote, &payload, None, false, None)
                     .await
                     .expect("the accumulating data path must not fail on a stalled peer");
             }
@@ -3776,7 +3812,10 @@ mod tests {
                 let frame = peer
                     .prepare_selected_preencoded_send(PreparedDistSend::new(
                         local.clone(),
-                        PreparedDistSendTarget::Pid(remote.clone()),
+                        PreparedDistSendTarget::Pid {
+                            pid: remote.clone(),
+                            priority: false,
+                        },
                         None,
                         payload,
                     ))
@@ -3836,7 +3875,10 @@ mod tests {
             let frame = peer
                 .prepare_selected_preencoded_send(PreparedDistSend::new(
                     local,
-                    PreparedDistSendTarget::Pid(remote),
+                    PreparedDistSendTarget::Pid {
+                        pid: remote,
+                        priority: false,
+                    },
                     None,
                     payload,
                 ))
@@ -5326,6 +5368,7 @@ mod tests {
             &wire_target,
             &OffHeapTerm::detach(&Term::reference(canonical_ref.clone())),
             None,
+            false,
             None,
         )
         .await

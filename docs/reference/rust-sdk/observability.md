@@ -229,6 +229,12 @@ a short-lived reply alias, so a reply that arrives after a timeout is dropped
 instead of being left in the caller's mailbox. `sys:get_state/1` remains
 available when OTP's exit-on-timeout behavior is desired.
 
+Calling either arity on the caller itself exits with
+`{calling_self, {dreamvm_native, get_state, Args}}`, where `Args` is the exact
+original argument list. A reply that wins against a simultaneous process exit
+is returned; an exit that wins returns `undefined`. Messages unrelated to the
+request retain their mailbox order across the wait.
+
 ## Trace messages across the boundary
 
 Receive tracing works across every public native process home:

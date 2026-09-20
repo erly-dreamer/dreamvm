@@ -353,8 +353,8 @@ fn arrival_claim_stops_after_the_committed_request_front() {
     }
     let after_rooted_match = &drain[inner_match_at + rooted_match.len()..];
     let native_at = after_rooted_match
-        .find("ResidentExecutionKind::Fiber | ResidentExecutionKind::RustHost =>")
-        .expect("the native transaction follows rooted settlement");
+        .find("ResidentExecutionKind::RustHost =>")
+        .expect("the Rust-host transaction follows rooted settlement");
     let rooted_settlement = &after_rooted_match[..native_at];
     let finish = rooted_settlement
         .find("finish_selected_staged_action_lease")

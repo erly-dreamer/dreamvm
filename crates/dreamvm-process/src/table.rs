@@ -627,7 +627,12 @@ pub enum RegName {
 #[derive(Debug, Clone)]
 pub enum DistSendTarget {
     /// A remote process pid: route via `DreamNode::send`.
-    Pid(Pid),
+    Pid {
+        /// Remote process identifier.
+        pid: Pid,
+        /// Whether the `[priority]` send option (EEP-76) was passed.
+        priority: bool,
+    },
     /// `{Name, Node}` tuple-target: route via `DreamNode::send_reg`.
     ///
     /// `name` and `node` are atom indices in the shared `AtomTable`. The
@@ -637,6 +642,8 @@ pub enum DistSendTarget {
         name: AtomIndex,
         /// The remote node name.
         node: AtomIndex,
+        /// Whether the `[priority]` send option (EEP-76) was passed.
+        priority: bool,
     },
     /// A remote process alias ref: route via `DreamNode::send_alias`.
     ///
@@ -669,12 +676,18 @@ pub enum DistSendTarget {
 impl DistSendTarget {
     fn assert_detached_root_contract(&self) {
         match self {
-            Self::Pid(pid) => {
+            Self::Pid { pid, priority } => {
                 let _: &Pid = pid;
+                let _: &bool = priority;
             }
-            Self::RegName { name, node } => {
+            Self::RegName {
+                name,
+                node,
+                priority,
+            } => {
                 let _: &AtomIndex = name;
                 let _: &AtomIndex = node;
+                let _: &bool = priority;
             }
             Self::AliasRef { alias, priority } => {
                 let _: &DreamRef = alias;
@@ -737,9 +750,9 @@ fn pending_gen_call_matches(
     reply_ref: &DreamRef,
 ) -> bool {
     let target_matches = match (&send.target, server) {
-        (DistSendTarget::Pid(pid), FiberCallTarget::Pid(server)) => pid == server,
+        (DistSendTarget::Pid { pid, .. }, FiberCallTarget::Pid(server)) => pid == server,
         (
-            DistSendTarget::RegName { name, node },
+            DistSendTarget::RegName { name, node, .. },
             FiberCallTarget::RemoteName {
                 name: server_name,
                 node: server_node,
@@ -3488,15 +3501,15 @@ enum SelectedOwnerExitDestination {
 #[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedOwnerExitPublication {
     FixedRecipe(
-        Option<SelectedOwnerExitPublicationRoute>,
+        Option<PreparedResidentDeliveryRoute>,
         crate::inbox::PreparedResidentSignalBatch,
     ),
     OwnerReasonRecipe(
-        Option<SelectedOwnerExitPublicationRoute>,
+        Option<PreparedResidentDeliveryRoute>,
         crate::inbox::PreparedResidentSignalBatch,
     ),
     Identity(
-        Option<SelectedOwnerExitPublicationRoute>,
+        Option<PreparedResidentDeliveryRoute>,
         crate::inbox::PreparedResidentSignalBatch,
     ),
 }
@@ -4506,6 +4519,7 @@ struct SelectedOwnerExitSnapshot {
     pending_dist_spawn_request_refs: Vec<DreamRef>,
     dist_spawn_replies: Vec<SelectedOwnerExitDistSpawnReplySnapshot>,
     selected_monitor_tag_refs: Vec<DreamRef>,
+    mailbox_await_cleanup: Option<crate::SelectedMailboxAwaitCleanupSnapshot>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -4780,6 +4794,7 @@ pub struct PreparedSelectedOwnerExit {
     dist_demonitors: PreparedOwnedBatch<PendingDistDemonitor>,
     dist_wire_identity: Option<VmWireIdentity>,
     monitors_out: Vec<(DreamRef, OutgoingMonitorTarget)>,
+    mailbox_await_cleanup: Option<crate::SelectedMailboxAwaitCleanupSnapshot>,
     port_monitors_out: Vec<(DreamRef, PortMonitorOut)>,
     suspended_by: Vec<Pid>,
     suspend_releases: Vec<SelectedOwnerExitSuspendRelease>,
@@ -5327,6 +5342,9 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 pending_dist_spawn_request_refs,
                 dist_spawn_replies,
                 selected_monitor_tag_refs,
+                mailbox_await_cleanup: process.selected_mailbox_await_status().and_then(
+                    |(generation, _)| process.selected_mailbox_await_cleanup_snapshot(generation),
+                ),
             })
         })
         .expect("the exact selected resident remains present during preflight");
@@ -5388,7 +5406,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
         publication_routes.push(
             owner
                 .state()
-                .prepare_selected_owner_exit_publication_route(target, false)
+                .prepare_resident_delivery_route(target)
                 .map_err(|_| SelectedOwnerExitPrepareError::Storage)?,
         );
     }
@@ -5401,11 +5419,8 @@ pub fn prepare_selected_owner_exit<DetachError>(
         system_task_routes.push(
             owner
                 .state()
-                .prepare_selected_owner_exit_publication_route(&task.requester, false)
-                .map_err(|_| SelectedOwnerExitPrepareError::Storage)?
-                .map(|route| {
-                    PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::Routed(route))
-                }),
+                .prepare_resident_delivery_route(&task.requester)
+                .map_err(|_| SelectedOwnerExitPrepareError::Storage)?,
         );
     }
     let mut system_task_routes = system_task_routes.into_iter();
@@ -5414,16 +5429,9 @@ pub fn prepare_selected_owner_exit<DetachError>(
             let (tracer, timestamp) = request.snapshot_parts();
             owner
                 .state()
-                .prepare_selected_owner_exit_publication_route(&tracer, false)
+                .prepare_resident_delivery_route(&tracer)
                 .map_err(|_| SelectedOwnerExitPrepareError::Storage)?
-                .map(|route| {
-                    (
-                        PreparedResidentDeliveryRoute(PreparedResidentDeliveryTarget::Routed(
-                            route,
-                        )),
-                        timestamp,
-                    )
-                })
+                .map(|route| (route, timestamp))
         }
         None => None,
     };
@@ -6137,6 +6145,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
         dist_demonitors: detached.dist_demonitors,
         dist_wire_identity,
         monitors_out: snapshot.monitors_out,
+        mailbox_await_cleanup: snapshot.mailbox_await_cleanup,
         port_monitors_out: snapshot.port_monitors_out,
         suspended_by: snapshot.suspended_by,
         suspend_releases,
@@ -6387,6 +6396,7 @@ pub fn commit_selected_owner_exit(
         mut dist_demonitors,
         dist_wire_identity,
         monitors_out,
+        mailbox_await_cleanup,
         port_monitors_out: _,
         suspended_by,
         suspend_releases,
@@ -6422,6 +6432,7 @@ pub fn commit_selected_owner_exit(
             owner,
             &pid,
             &monitors_out,
+            mailbox_await_cleanup,
             suspended_by,
             suspend_releases,
             dist_busy_ports,
@@ -6498,7 +6509,7 @@ pub fn commit_selected_owner_exit(
             SelectedOwnerExitPublication::FixedRecipe(route, signal)
             | SelectedOwnerExitPublication::OwnerReasonRecipe(route, signal)
             | SelectedOwnerExitPublication::Identity(route, signal) => {
-                commit_selected_owner_exit_publication(owner, route, signal)
+                commit_prepared_selected_owner_exit_publication(owner, route, signal)
             }
         };
         retain_first_selected_incident(published, &mut incident);
@@ -6553,6 +6564,7 @@ fn cleanup_prepared_selected_owner_exit_metadata(
     owner: &mut impl ResidentOwner,
     pid: &Pid,
     monitors_out: &[(DreamRef, OutgoingMonitorTarget)],
+    mailbox_await_cleanup: Option<crate::SelectedMailboxAwaitCleanupSnapshot>,
     suspended_by: Vec<Pid>,
     suspend_releases: Vec<SelectedOwnerExitSuspendRelease>,
     dist_busy_ports: Vec<DreamPort>,
@@ -6567,6 +6579,31 @@ fn cleanup_prepared_selected_owner_exit_metadata(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .retain(|_, target| target != pid);
 
+    let mut incident = None;
+    let mut cancelled_mailbox_monitor = None;
+    if let Some(cleanup) = mailbox_await_cleanup {
+        if let Some(timer) = cleanup.timeout_ref.as_ref() {
+            owner.state_mut().cancel_receive_timer_ref(timer);
+        }
+        if cleanup
+            .target
+            .local_parts(&owner.state().identity_domain)
+            .is_none()
+            && let Some(send) = owner.state_mut().cancel_pending_owned_mailbox_await(
+                pid,
+                &cleanup.target,
+                &cleanup.monitor,
+                &cleanup.reply_alias,
+            )
+        {
+            cancelled_mailbox_monitor = Some(cleanup.monitor);
+            retain_first_selected_incident(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(send))),
+                &mut incident,
+            );
+        }
+    }
+
     for (reference, target) in monitors_out {
         if let Some(target_pid) = target.process_pid() {
             owner.with_resident_mut(target_pid, |process| {
@@ -6578,6 +6615,9 @@ fn cleanup_prepared_selected_owner_exit_metadata(
             .process_pid()
             .is_some_and(|target| target.local_parts(&owner.state().identity_domain).is_some())
         {
+            continue;
+        }
+        if cancelled_mailbox_monitor.as_ref() == Some(reference) {
             continue;
         }
         let target = match target {
@@ -6602,7 +6642,6 @@ fn cleanup_prepared_selected_owner_exit_metadata(
         }
     }
 
-    let mut incident = None;
     for release in suspend_releases {
         let released = commit_selected_owner_exit_suspend_release(owner, pid, release);
         retain_first_selected_incident(released, &mut incident);
@@ -7052,6 +7091,32 @@ impl ProcessState {
             batch,
         }))
     }
+}
+
+/// Commit one prepared owner-exit carrier through either the routed arrival
+/// authority or the routes-disabled owner-local authority selected at
+/// preflight. A destination which became unavailable retires the uncommitted
+/// carrier without replaying owner-exit preparation.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn commit_prepared_selected_owner_exit_publication(
+    owner: &mut impl ResidentOwner,
+    route: Option<PreparedResidentDeliveryRoute>,
+    signal: crate::inbox::PreparedResidentSignalBatch,
+) -> std::thread::Result<bool> {
+    let Some(PreparedResidentDeliveryRoute(route)) = route else {
+        let mut first = None;
+        if let Some(entry) = signal.into_uncommitted_entry() {
+            retire_unpublished_selected_signal_entry(owner, entry, &mut first);
+        }
+        return first.map_or(Ok(false), Err);
+    };
+    commit_prepared_resident_signal_delivery(
+        owner,
+        PreparedResidentSignalDelivery {
+            route,
+            batch: PreparedResidentDeliveryBatch::Signal(signal),
+        },
+    )
 }
 
 /// Commit one stable selected delivery and its wake as one admission unit.
@@ -9541,11 +9606,14 @@ impl ProcessState {
         });
         let send_index = self.pending_owned_dist_sends.iter().position(|send| {
             let target_matches = match (&send.target, server) {
-                (DistSendTarget::Pid(target), FiberCallTarget::Pid(pid)) => target == pid,
+                (DistSendTarget::Pid { pid: target, .. }, FiberCallTarget::Pid(pid)) => {
+                    target == pid
+                }
                 (
                     DistSendTarget::RegName {
                         name: target_name,
                         node: target_node,
+                        ..
                     },
                     FiberCallTarget::RemoteName { name, node },
                 ) => target_name == name && target_node == node,
@@ -9558,6 +9626,42 @@ impl ProcessState {
                 }) if send_ref == reply_ref
             );
             send.from == *caller && target_matches && purpose_matches
+        });
+        let (Some(monitor_index), Some(send_index)) = (monitor_index, send_index) else {
+            return None;
+        };
+        self.pending_dist_monitors.remove(monitor_index);
+        Some(self.pending_owned_dist_sends.remove(send_index))
+    }
+
+    /// Cancel one selected mailbox-await request while its distinct monitor
+    /// and reply-alias identities are both still unpublished.
+    ///
+    /// `dreamvm_native:get_state` deliberately uses separate references for
+    /// the process monitor and the reply alias. Both queue positions are found
+    /// before either is removed, so refusal leaves the exact pair intact.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn cancel_pending_owned_mailbox_await(
+        &mut self,
+        caller: &Pid,
+        target: &Pid,
+        monitor_ref: &DreamRef,
+        reply_alias: &DreamRef,
+    ) -> Option<PendingOwnedDistSend> {
+        let monitor_index = self.pending_dist_monitors.iter().position(|monitor| {
+            monitor.watcher == *caller
+                && monitor.target == DistMonitorTarget::Pid(target.clone())
+                && monitor.ref_ == *monitor_ref
+        });
+        let send_index = self.pending_owned_dist_sends.iter().position(|send| {
+            send.from == *caller
+                && matches!(&send.target, DistSendTarget::Pid { pid, .. } if pid == target)
+                && matches!(
+                    &send.purpose,
+                    Some(PendingOwnedDistSendPurpose::FiberGenCall { reply_ref })
+                        if reply_ref == reply_alias
+                )
         });
         let (Some(monitor_index), Some(send_index)) = (monitor_index, send_index) else {
             return None;
@@ -9879,6 +9983,20 @@ impl ProcessState {
         alias: &DreamRef,
     ) -> Result<Option<crate::SelectedChannelAliasReservation>, ()> {
         crate::reserve_selected_channel_alias(&self.alias_table, alias)
+    }
+
+    /// Reserve one fresh process alias without making it visible to sends.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn reserve_selected_process_alias(
+        &self,
+        alias: DreamRef,
+        owner: Pid,
+    ) -> Result<
+        crate::SelectedProcessAliasReservation,
+        crate::SelectedProcessAliasReservationRejection,
+    > {
+        crate::reserve_selected_process_alias(&self.alias_table, alias, owner)
     }
 
     /// Reserve one exact off-VM monitor completion before building its reason.
@@ -14819,12 +14937,10 @@ impl ProcessTable {
     }
 
     /// Priority-aware form of [`Self::deliver_send`] (EEP-76). `priority` carries
-    /// the `erlang:send/3 [priority]` option down to the resolver. It takes effect
-    /// only in the alias (`Repr::Ref`) arm, and only when the ref resolves to an
-    /// active *priority alias* -- matching OTP, where "both the priority alias and
-    /// the `priority` option need to be passed" for a message to be accepted as a
-    /// priority message (a `[priority]` send to a pid / plain alias is an ordinary
-    /// message). Every other arm ignores it.
+    /// the `erlang:send/3 [priority]` option down to the resolver. Direct process
+    /// and registered-process sends use the priority lane whenever it is set.
+    /// An alias send additionally requires an active priority alias on the owning
+    /// node; the receiver performs that check for a remote alias.
     ///
     /// # Errors
     ///
@@ -14883,13 +14999,14 @@ impl ProcessTable {
                         msg,
                         MsgToken::from_user_send(sender_token),
                         wake_target_on_success,
-                        // A `[priority]` send to a *pid* is an ordinary message:
-                        // priority requires an active priority alias (OTP).
-                        false,
+                        priority,
                     ))
                 } else {
                     self.pending_dist_sends.push(PendingDistSend::new(
-                        DistSendTarget::Pid(p.clone()),
+                        DistSendTarget::Pid {
+                            pid: p.clone(),
+                            priority,
+                        },
                         sender_dream_pid.clone(),
                         detach_remote_msg(msg),
                         sender_token,
@@ -14912,7 +15029,7 @@ impl ProcessTable {
                         msg,
                         MsgToken::from_user_send(sender_token),
                         wake_target_on_success,
-                        false,
+                        priority,
                     ));
                 }
                 Ok(None)
@@ -14937,7 +15054,7 @@ impl ProcessTable {
                             msg,
                             MsgToken::from_user_send(sender_token),
                             wake_target_on_success,
-                            false,
+                            priority,
                         ));
                     }
                 } else {
@@ -14962,7 +15079,11 @@ impl ProcessTable {
                     let name = self.intern_for_dist(name_idx);
                     let node = self.intern_for_dist(node_idx);
                     self.pending_dist_sends.push(PendingDistSend::new(
-                        DistSendTarget::RegName { name, node },
+                        DistSendTarget::RegName {
+                            name,
+                            node,
+                            priority,
+                        },
                         sender_dream_pid.clone(),
                         detach_remote_msg(msg),
                         sender_token,
@@ -21259,6 +21380,93 @@ mod selected_tests {
     }
 
     #[test]
+    fn routes_disabled_owner_exit_publishes_one_monitor_down_without_retry() {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let observer = {
+            let reserved = table
+                .reserve_direct_process(SpawnOpts::default())
+                .expect("the observer reserves one resident seat");
+            let pid = reserved.pid().clone();
+            assert_eq!(reserved.publish(&mut table), pid);
+            pid
+        };
+        let target = {
+            let reserved = table
+                .reserve_direct_process(SpawnOpts::default())
+                .expect("the target reserves one resident seat");
+            let pid = reserved.pid().clone();
+            assert_eq!(reserved.publish(&mut table), pid);
+            pid
+        };
+        let monitor = table
+            .identity_domain()
+            .mint_ref([73, 0, 0])
+            .expect("the monitor reference is local");
+        table
+            .monitor(&observer, &target, monitor)
+            .expect("the observer records one monitor");
+        assert_eq!(
+            table.pid_directory.resolve_route(&observer),
+            Err(crate::PidMigrationError::RoutesDisabled),
+            "the monitor DOWN has no routed ingress at one scheduler"
+        );
+
+        let generation = table
+            .pid_directory
+            .directory_generation(&target)
+            .expect("the target retains one live directory generation");
+        let mut exit_trace = None;
+        let mut replacement = None;
+        let mut prepared = None;
+        assert!(
+            prepare_selected_owner_exit(
+                &mut table,
+                &target,
+                &ExitReason::Normal,
+                generation,
+                SelectedOwnerExitSupplementalRoles::default(),
+                &mut exit_trace,
+                &mut replacement,
+                None,
+                |_, _| -> Result<SelectedOwnerExitDetachedTerms, core::convert::Infallible> {
+                    unreachable!("a scalar untraced owner exit has no detach roles")
+                },
+                |exit| prepared = Some(exit),
+            )
+            .expect("the routes-disabled owner exit prepares once"),
+            "the exact resident remains present"
+        );
+        let mut prepared = prepared.expect("preparation hands off one terminal");
+        commit_prepared_selected_owner_exit_lifecycle(&mut table, &mut prepared)
+            .expect("the lifecycle commit completes");
+        let (retirement, publication) = commit_selected_owner_exit(&mut table, prepared);
+        publication.expect("the owner-local DOWN publishes without retry");
+        table.complete_resident_retirement(retirement);
+
+        assert!(
+            !table.contains(&target),
+            "one committed owner exit retires the target exactly once"
+        );
+        let observer = table
+            .get_mut(&observer)
+            .expect("the observer remains resident");
+        let claim = observer
+            .take_arrival_owner_claim()
+            .expect("the monitor DOWN owns one local arrival claim");
+        assert_eq!(claim.pending_signal_len(), 1);
+        assert_eq!(claim.pending_message_len(), 0);
+        let staged = ArrivalIngress::begin_guarded_resident_drain(claim).seal_and_take_staged();
+        assert_eq!(staged.len(), 1, "the prepared owner exit cannot replay");
+        let Some(crate::StagedEntry::Signal(signal)) = staged.into_iter().next() else {
+            panic!("the sole owner-local carrier remains one monitor signal")
+        };
+        assert!(matches!(
+            signal.into_resident_signal(),
+            crate::inbox::ResidentStagedSignal::Recipe(_)
+        ));
+    }
+
+    #[test]
     fn selected_resident_close_retries_before_directory_retirement() {
         let mut state = process_state();
         let directory = state.pid_directory_handle();
@@ -21656,6 +21864,7 @@ mod selected_tests {
                     DistSendTarget::RegName {
                         name: name.clone(),
                         node: node.clone(),
+                        priority: false,
                     },
                     watcher.clone(),
                     reference.clone(),
@@ -21686,6 +21895,173 @@ mod selected_tests {
 
     #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
+    fn selected_mailbox_await_cancellation_uses_distinct_monitor_and_alias_refs() {
+        let mut state = process_state();
+        let caller = state
+            .identity_domain()
+            .mint_pid(19, 0)
+            .expect("the local caller is valid");
+        let monitor_ref = state
+            .identity_domain()
+            .mint_ref([19, 0, 0])
+            .expect("the monitor reference is local");
+        let reply_alias = state
+            .identity_domain()
+            .mint_ref([20, 0, 0])
+            .expect("the reply alias is local");
+        let survivor_ref = state
+            .identity_domain()
+            .mint_ref([21, 0, 0])
+            .expect("the survivor reference is local");
+        let target = Pid::external(ErlPid::new(Atom::known("peer@host"), 91, 0, 0));
+
+        for (monitor, reply) in [(&monitor_ref, &reply_alias), (&survivor_ref, &survivor_ref)] {
+            let admission = state
+                .prepare_selected_dist_monitor(PendingDistMonitor {
+                    watcher: caller.clone(),
+                    target: DistMonitorTarget::Pid(target.clone()),
+                    ref_: monitor.clone(),
+                })
+                .expect("one monitor reserves one exact queue seat");
+            state.commit_selected_dist_monitor(admission);
+            let admission = state
+                .prepare_owned_dist_gen_call_send(
+                    DistSendTarget::Pid {
+                        pid: target.clone(),
+                        priority: false,
+                    },
+                    caller.clone(),
+                    reply.clone(),
+                )
+                .expect("one request reserves one exact queue seat");
+            state.commit_owned_dist_send(
+                admission,
+                crate::ResidentOwnedSendPayload::new(
+                    OwnedTerm::portable_atom(Atom::known("request")),
+                    None,
+                ),
+            );
+        }
+
+        assert!(
+            state
+                .cancel_pending_owned_dist_gen_call(
+                    &caller,
+                    &FiberCallTarget::Pid(target.clone()),
+                    &reply_alias,
+                )
+                .is_none(),
+            "the single-reference gen-call helper cannot conflate monitor and alias identity"
+        );
+        drop(
+            state
+                .cancel_pending_owned_mailbox_await(&caller, &target, &monitor_ref, &reply_alias)
+                .expect("the exact mailbox-await monitor and request cancel together"),
+        );
+        assert_eq!(state.pending_dist_monitors.len(), 1);
+        assert_eq!(state.pending_dist_monitors[0].ref_, survivor_ref);
+        assert_eq!(state.pending_owned_dist_sends.len(), 1);
+        assert!(matches!(
+            &state.pending_owned_dist_sends[0].purpose,
+            Some(PendingOwnedDistSendPurpose::FiberGenCall { reply_ref })
+                if reply_ref == &survivor_ref
+        ));
+    }
+
+    #[test]
+    fn selected_owner_exit_cancels_mailbox_await_timer_and_unpublished_remote_pair() {
+        let mut owner = ProcessTable::new(Arc::new(AtomTable::default()));
+        let caller = owner
+            .identity_domain()
+            .mint_pid(29, 0)
+            .expect("the local caller is valid");
+        let target = Pid::external(ErlPid::new(Atom::known("peer@host"), 92, 0, 0));
+        let monitor_ref = owner
+            .identity_domain()
+            .mint_ref([29, 0, 0])
+            .expect("the monitor reference is local");
+        let reply_alias = owner
+            .identity_domain()
+            .mint_ref([30, 0, 0])
+            .expect("the reply alias is local");
+        let timeout_ref = owner.state.reserve_selected_timer_ref();
+
+        let monitor = owner
+            .state
+            .prepare_selected_dist_monitor(PendingDistMonitor {
+                watcher: caller.clone(),
+                target: DistMonitorTarget::Pid(target.clone()),
+                ref_: monitor_ref.clone(),
+            })
+            .expect("one monitor reserves one exact queue seat");
+        owner.state.commit_selected_dist_monitor(monitor);
+        let send = owner
+            .state
+            .prepare_owned_dist_gen_call_send(
+                DistSendTarget::Pid {
+                    pid: target.clone(),
+                    priority: false,
+                },
+                caller.clone(),
+                reply_alias.clone(),
+            )
+            .expect("one request reserves one exact queue seat");
+        owner.state.commit_owned_dist_send(
+            send,
+            crate::ResidentOwnedSendPayload::new(
+                OwnedTerm::portable_atom(Atom::known("request")),
+                None,
+            ),
+        );
+        owner
+            .state
+            .reserve_selected_timer_insertion()
+            .expect("the timer wheel reserves one exact entry");
+        owner
+            .state
+            .timers_mut()
+            .commit_selected_resident_deadline(
+                timeout_ref.clone(),
+                dreamvm_timer::now_ms().saturating_add(60_000),
+                caller.clone(),
+                dreamvm_timer::DeliveryKind::AwaitTimeout,
+            )
+            .expect("the timeout publishes after reservation");
+
+        let cleanup = crate::SelectedMailboxAwaitCleanupSnapshot {
+            reply_alias,
+            monitor: monitor_ref.clone(),
+            target: target.clone(),
+            timeout_ref: Some(timeout_ref.clone()),
+        };
+        let mut demonitors = PreparedOwnedBatch::try_with_capacity(1)
+            .expect("the demonitor batch reserves one exact seat");
+        cleanup_prepared_selected_owner_exit_metadata(
+            &mut owner,
+            &caller,
+            &[(monitor_ref, OutgoingMonitorTarget::Pid(target))],
+            Some(cleanup),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            PreparedOwnedBatch::try_with_capacity(0)
+                .expect("the empty fiber-cancel batch is allocation complete"),
+            &mut demonitors,
+        )
+        .expect("mailbox-await owner-exit cleanup is contained");
+
+        assert!(owner.state.pending_dist_monitors.is_empty());
+        assert!(owner.state.pending_owned_dist_sends.is_empty());
+        assert!(demonitors.is_empty());
+        assert_eq!(
+            owner.state.access_native_timer(&timeout_ref, false),
+            None,
+            "owner exit cancels the exact mailbox-await deadline"
+        );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
     fn selected_off_vm_call_cancellation_retires_exact_uninstalled_request() {
         let mut state = process_state();
         let alias = state
@@ -21698,7 +22074,14 @@ mod selected_tests {
             .expect("the synthetic caller is local");
         let remote = Pid::external(ErlPid::new(Atom::known("peer@host"), 81, 0, 0));
         let admission = state
-            .prepare_owned_dist_off_vm_call_send(DistSendTarget::Pid(remote), from, alias.clone())
+            .prepare_owned_dist_off_vm_call_send(
+                DistSendTarget::Pid {
+                    pid: remote,
+                    priority: false,
+                },
+                from,
+                alias.clone(),
+            )
             .expect("one request reserves one exact queue seat");
         state.commit_owned_dist_send(
             admission,
@@ -21990,7 +22373,10 @@ mod tests {
             1,
         ));
         let send = PendingDistSend::new(
-            DistSendTarget::Pid(remote),
+            DistSendTarget::Pid {
+                pid: remote,
+                priority: false,
+            },
             from,
             dreamvm_term::OffHeapTerm::detach(&Term::int(9)),
             Some(SeqTraceToken {
@@ -23765,6 +24151,71 @@ mod tests {
             }
             other => panic!("expected AliasRef, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn deliver_send_prio_remote_pid_and_name_carry_priority_bit() {
+        let mut t = table();
+        let caller = t.spawn(SpawnOpts::default());
+        let remote_node = "peer@host".parse::<Atom>().expect("valid atom");
+        let remote_pid = Pid::external(ErlPid::new(remote_node.clone(), 7, 0, 1));
+
+        t.deliver_send_prio(
+            &caller,
+            &Term::pid(remote_pid.clone()),
+            &Term::from(10i64),
+            false,
+            true,
+        )
+        .expect("remote pid is a valid target");
+
+        let name = t.atom_table().intern("server").expect("name atom");
+        let node = t
+            .atom_table()
+            .intern(remote_node.as_str())
+            .expect("node atom");
+        let name_target = Term::tuple(vec![
+            Term::atom_indexed(name.clone()),
+            Term::atom_indexed(node.clone()),
+        ]);
+        t.deliver_send_prio(&caller, &name_target, &Term::from(11i64), false, true)
+            .expect("remote registered name is a valid target");
+
+        let pending = t.take_pending_dist_sends();
+        assert!(matches!(
+            &pending[0].target,
+            DistSendTarget::Pid { pid, priority: true } if pid == &remote_pid
+        ));
+        assert!(matches!(
+            &pending[1].target,
+            DistSendTarget::RegName {
+                name: pending_name,
+                node: pending_node,
+                priority: true,
+            } if pending_name == &name && pending_node == &node
+        ));
+    }
+
+    #[test]
+    fn deliver_send_prio_direct_pid_uses_the_priority_prefix() {
+        let mut t = table();
+        let caller = t.spawn(SpawnOpts::default());
+        let receiver = t.spawn(SpawnOpts::default());
+        assert!(t.send(&receiver, Term::from(1i64)));
+
+        t.deliver_send_prio(
+            &caller,
+            &Term::pid(receiver.clone()),
+            &Term::from(99i64),
+            false,
+            true,
+        )
+        .expect("direct pid is a valid target");
+
+        assert_eq!(
+            t.get(&receiver).expect("receiver").inbox.peek_all(),
+            vec![Term::from(99i64), Term::from(1i64)],
+        );
     }
 
     /// A `seq_trace`d send to a remote alias carries the sender's active token
@@ -29802,7 +30253,10 @@ mod tests {
         );
 
         t.pending_dist_sends.push(PendingDistSend::new(
-            DistSendTarget::Pid(remote.clone()),
+            DistSendTarget::Pid {
+                pid: remote.clone(),
+                priority: false,
+            },
             local.clone(),
             off(Term::int(1)),
             None,
@@ -29970,7 +30424,10 @@ mod tests {
         let local = |id| domain.mint_pid(id, 0).expect("valid local pid");
         let remote = |id| Pid::external(ErlPid::new(Atom::known("n@h"), id, 0, 1));
         t.pending_dist_sends.push(PendingDistSend::new(
-            DistSendTarget::Pid(remote(1)),
+            DistSendTarget::Pid {
+                pid: remote(1),
+                priority: false,
+            },
             local(2),
             off(msg.clone()),
             None,
@@ -30036,7 +30493,10 @@ mod tests {
         let target = Pid::external(ErlPid::new(Atom::known("peer@host"), 2, 0, 1));
         let message = Term::cons(Term::int(41), Term::nil());
         state.pending_dist_sends.push(PendingDistSend::new(
-            DistSendTarget::Pid(target),
+            DistSendTarget::Pid {
+                pid: target,
+                priority: false,
+            },
             from,
             off(message.clone()),
             None,

@@ -734,6 +734,11 @@ impl ResolvedPidRoute {
     pub(crate) fn same_arrival_ingress(&self, ingress: &Arc<crate::ArrivalIngress>) -> bool {
         self.route.same_arrival_ingress(ingress)
     }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn same_arrival_cell(&self, other: &Self) -> bool {
+        self.route.same_cell(&other.route)
+    }
 }
 
 impl std::fmt::Debug for ResolvedPidRoute {

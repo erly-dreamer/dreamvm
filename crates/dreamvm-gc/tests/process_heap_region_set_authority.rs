@@ -1304,7 +1304,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                     "crates/dreamvm-resources/src/socket_delivery.rs".to_owned(),
                     1,
                 ),
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 15),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 16),
                 ("crates/dreamvm-sched/src/root_inventory.rs".to_owned(), 1),
                 (
                     "crates/dreamvm-sched/tests/selected_apply_badarg_source_guard.rs".to_owned(),
@@ -1321,11 +1321,12 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                     1,
                 ),
             ]),
-            "only purpose-bound selected transactions and focused proofs consume the direct builder",
+            "only purpose-bound selected transactions, including send/3 badopt materialization, and focused proofs consume the direct builder",
         ),
         (
             concat!("builder.", "existing("),
             BTreeMap::from([
+                ("crates/dreamvm-bif-erlang/src/dreamvm_mod.rs".to_owned(), 1),
                 ("crates/dreamvm-bif-erlang/src/io_format.rs".to_owned(), 1),
                 ("crates/dreamvm-bif-erlang/src/process.rs".to_owned(), 4),
                 ("crates/dreamvm-bif-erlang/src/stdlib.rs".to_owned(), 1),
@@ -1349,11 +1350,15 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                         .to_owned(),
                     2,
                 ),
-                ("crates/dreamvm-interp/src/lib.rs".to_owned(), 49),
+                ("crates/dreamvm-interp/src/lib.rs".to_owned(), 50),
                 ("crates/dreamvm-nif/src/selected.rs".to_owned(), 1),
                 ("crates/dreamvm-port/src/selected.rs".to_owned(), 1),
-                ("crates/dreamvm-process/src/inbox.rs".to_owned(), 8),
+                ("crates/dreamvm-process/src/inbox.rs".to_owned(), 9),
                 ("crates/dreamvm-process/src/process.rs".to_owned(), 5),
+                (
+                    "crates/dreamvm-process/tests/selected_send_trace_source_guard.rs".to_owned(),
+                    1,
+                ),
                 (
                     "crates/dreamvm-resources/src/http_delivery.rs".to_owned(),
                     3,
@@ -1362,7 +1367,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                     "crates/dreamvm-resources/src/socket_delivery.rs".to_owned(),
                     14,
                 ),
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 21),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 24),
                 ("crates/dreamvm-sched/src/root_inventory.rs".to_owned(), 8),
                 ("crates/dreamvm-sched/src/run_loop/drain.rs".to_owned(), 4),
                 (
@@ -1380,7 +1385,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                     23,
                 ),
             ]),
-            "resident builder edges, including the rooted selected lambda-undef fun and argument rebuilds, originate only from typed local-root inventories",
+            "resident builder edges, including get_state invalid replies, send badarg terms, mailbox-await returns, port payloads, authored trace targets, and focused guards, originate only from typed local-root inventories",
         ),
         (
             concat!("prepare_same_vm_process_cohort_", "install"),
@@ -1534,9 +1539,9 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                     "crates/dreamvm-gc/tests/process_heap_region_set_authority.rs".to_owned(),
                     2,
                 ),
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 1),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 2),
             ]),
-            "only the complete-inventory ProcessHeap definition and focused proof prepare a multi-source import",
+            "only the complete-inventory ProcessHeap definition, focused proof, and atomic mailbox payload plus sequence-label importer prepare a multi-source import",
         ),
         (
             concat!("pub fn install_", "import_batch("),
@@ -1552,7 +1557,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                     2,
                 ),
                 ("crates/dreamvm-process/src/inbox.rs".to_owned(), 3),
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 1),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 2),
                 ("crates/dreamvm-sched/src/run_loop/mod.rs".to_owned(), 3),
                 (
                     "crates/dreamvm-sched/tests/selected_fiber_eval_source_guard.rs".to_owned(),
@@ -1563,7 +1568,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                     1,
                 ),
             ]),
-            "only ProcessHeap, Inbox, scheduler terminals, and focused proofs consume the multi-source terminal",
+            "only ProcessHeap, Inbox, scheduler terminals including the atomic mailbox payload plus sequence-label importer, and focused proofs consume the multi-source terminal",
         ),
         (
             concat!("prepared.into_", "import_parts()"),
@@ -2001,7 +2006,12 @@ fn trap_resume_capabilities_are_pinned_before_scheduler_publication() {
             concat!("publish_parked_trap_", "return_build("),
             BTreeMap::from([
                 ("crates/dreamvm-interp/src/lib.rs".to_owned(), 1),
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 3),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 4),
+                (
+                    "crates/dreamvm-sched/tests/selected_mailbox_await_terminal_source_guard.rs"
+                        .to_owned(),
+                    1,
+                ),
                 (
                     "crates/dreamvm-sched/tests/selected_pg_provider_source_guard.rs".to_owned(),
                     1,
@@ -2012,7 +2022,7 @@ fn trap_resume_capabilities_are_pinned_before_scheduler_publication() {
                     1,
                 ),
             ]),
-            "one holder-aware interpreter publisher owns every selected trap return",
+            "one holder-aware interpreter publisher owns every selected trap return, including the mailbox-await terminal and its focused guard",
         ),
         (
             concat!("install_parked_trap_", "return("),

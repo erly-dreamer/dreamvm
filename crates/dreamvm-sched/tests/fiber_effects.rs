@@ -1531,7 +1531,8 @@ fn fiber_remote_send_uses_the_distribution_queue() {
     assert_eq!(pending.len(), 1, "one remote send must be queued");
     assert_eq!(pending[0].from, local_pid(&sched, &fiber_pid));
     assert!(
-        matches!(&pending[0].target, DistSendTarget::Pid(pid) if pid == &remote),
+        matches!(&pending[0].target,
+            DistSendTarget::Pid { pid, priority: false } if pid == &remote),
         "the distribution target must preserve the remote pid"
     );
     assert!(matches!(pending[0].msg.view(), ReprView::Int(42)));
@@ -1574,7 +1575,7 @@ fn fiber_remote_registered_send_uses_the_distribution_queue() {
     assert_eq!(pending[0].from, local_pid(&sched, &fiber_pid));
     assert!(
         matches!(&pending[0].target,
-            DistSendTarget::RegName { name, node }
+            DistSendTarget::RegName { name, node, priority: false }
                 if name.atom() == &service && node.atom().as_str() == remote_node.as_str()),
         "the distribution target must preserve the registered name and node"
     );
@@ -1621,7 +1622,7 @@ fn fiber_remote_registered_call_uses_name_monitor_and_reg_send() {
 
     assert!(matches!(
         &send.target,
-        DistSendTarget::RegName { name, node }
+        DistSendTarget::RegName { name, node, priority: false }
             if name.atom() == &service && node.atom().as_str() == remote_node.as_str()
     ));
 
@@ -1829,7 +1830,8 @@ fn fiber_remote_call_uses_distribution_monitor_and_send_queues() {
     );
     assert_eq!(sends[0].from, local_pid(&sched, &fiber_pid));
     assert!(
-        matches!(&sends[0].target, DistSendTarget::Pid(pid) if pid == &remote),
+        matches!(&sends[0].target,
+            DistSendTarget::Pid { pid, priority: false } if pid == &remote),
         "the request must target the monitored remote pid"
     );
 

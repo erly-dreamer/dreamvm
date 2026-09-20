@@ -1043,6 +1043,18 @@ impl<'build> NativeBuild<'_, 'build> {
         self.inner.bigint(value).map(|inner| NativeBuilt { inner })
     }
 
+    /// Stage one finite floating-point value.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection for a non-finite value or allocation failure.
+    pub fn float(
+        &mut self,
+        value: f64,
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        self.inner.float(value).map(|inner| NativeBuilt { inner })
+    }
+
     /// Stage one canonical atom.
     ///
     /// # Errors
@@ -1718,6 +1730,15 @@ pub struct InstalledException<'call> {
     _brand: PhantomData<fn(&'call mut ()) -> &'call mut ()>,
 }
 
+/// Process-owned selected exception construction that requires the exact
+/// lexical call arguments at scheduler settlement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum NativeExitBuild {
+    /// Exit with `{calling_self, {Module, Function, Args}}`.
+    CallingSelf,
+}
+
 /// Selected native outcome protocol.
 ///
 /// Synchronous arms contain only installation proofs. Every value-bearing
@@ -1736,6 +1757,10 @@ pub enum NativeOutcome<'call> {
     TrapFuture(TrapFuture),
     /// Process-owned yielding admission recipe.
     YieldingBifStart(YieldingBifStart),
+    /// Rootless selected native mailbox-await admission.
+    MailboxAwaitStart(dreamvm_error::MailboxAwaitStart),
+    /// Purpose-built exit construction over the exact lexical call roots.
+    ExitBuild(NativeExitBuild),
 }
 
 impl core::fmt::Debug for NativeOutcome<'_> {
@@ -1746,6 +1771,8 @@ impl core::fmt::Debug for NativeOutcome<'_> {
             Self::Except(value) => formatter.debug_tuple("Except").field(value).finish(),
             Self::TrapFuture(_) => formatter.write_str("TrapFuture(<future>)"),
             Self::YieldingBifStart(_) => formatter.write_str("YieldingBifStart(<start>)"),
+            Self::MailboxAwaitStart(_) => formatter.write_str("MailboxAwaitStart(<start>)"),
+            Self::ExitBuild(build) => formatter.debug_tuple("ExitBuild").field(build).finish(),
         }
     }
 }

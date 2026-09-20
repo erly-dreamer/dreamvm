@@ -116,6 +116,429 @@ pub trait ResumeRecipe: Send + 'static {
     ) -> Result<ResumeDisposition, ResumeFailure>;
 }
 
+/// One root-relative tuple path inside a selected mailbox reply.
+///
+/// The path is scalar, fixed-capacity metadata. It can cross a scheduler
+/// boundary without carrying a resident word, term view, owner, or heap
+/// capability. The empty path names the complete matched message root.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MailboxMessagePath {
+    indices: [usize; 4],
+    len: u8,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl MailboxMessagePath {
+    /// Name the complete matched message.
+    #[must_use]
+    pub const fn root() -> Self {
+        Self {
+            indices: [0; 4],
+            len: 0,
+        }
+    }
+
+    /// Name one direct tuple field of the matched message.
+    #[must_use]
+    pub const fn tuple(index: usize) -> Self {
+        Self {
+            indices: [index, 0, 0, 0],
+            len: 1,
+        }
+    }
+
+    /// Name one tuple field nested below another tuple field.
+    #[must_use]
+    pub const fn tuple2(outer: usize, inner: usize) -> Self {
+        Self {
+            indices: [outer, inner, 0, 0],
+            len: 2,
+        }
+    }
+
+    /// Borrow the tuple ordinals without exposing a resident value.
+    #[must_use]
+    pub fn as_slice(&self) -> &[usize] {
+        &self.indices[..usize::from(self.len)]
+    }
+}
+
+/// One destination-independent mailbox return builder.
+///
+/// A function pointer, rather than a closure, keeps the retained terminal
+/// rootless. The scheduler supplies either zero roots or the exact
+/// root-relative message role named by [`MailboxResumeTerminal`].
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub type MailboxResumeBuild =
+    for<'build> fn(
+        &mut dreamvm_term::TermBuilder<'build>,
+        dreamvm_term::TermBuildRootCohort<'build>,
+    ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>;
+
+/// Frozen return selected by one consumed mailbox recipe.
+///
+/// A destination retry retains this scalar recipe and repeats only the
+/// destination transaction. It never re-enters the native recipe, rescans the
+/// inbox, or reprojects the matched message.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum MailboxResumeTerminal {
+    /// Return one exact role projected from the matched message.
+    MessageRole(MailboxMessagePath),
+    /// Build around one exact role projected from the matched message.
+    MessageRoleBuild {
+        /// Root-relative role supplied as build root zero.
+        path: MailboxMessagePath,
+        /// Destination-independent builder invoked afresh per attempt.
+        build: MailboxResumeBuild,
+    },
+    /// Build one rootless return value.
+    RootlessBuild {
+        /// Destination-independent builder invoked afresh per attempt.
+        build: MailboxResumeBuild,
+    },
+}
+
+/// One consumed mailbox recipe plus its already selected terminal.
+///
+/// The recipe is retained only as an opaque retirement resource. No retry may
+/// invoke it again. The request contains no `Term`, `ExecutionWord`, resident
+/// root identifier, or VM capability.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a mailbox resume request must publish, retry, or retire"]
+pub struct MailboxResumeRequest {
+    retirement: Box<dyn MailboxResumeRecipe + Send>,
+    terminal: MailboxResumeTerminal,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl MailboxResumeRequest {
+    fn new(
+        retirement: Box<dyn MailboxResumeRecipe + Send>,
+        terminal: MailboxResumeTerminal,
+    ) -> Self {
+        Self {
+            retirement,
+            terminal,
+        }
+    }
+
+    /// Borrow the frozen terminal for one destination attempt.
+    #[must_use]
+    pub const fn terminal(&self) -> &MailboxResumeTerminal {
+        &self.terminal
+    }
+
+    /// Consume the request after its destination reaches a terminal.
+    #[must_use]
+    pub fn into_parts(self) -> (Box<dyn MailboxResumeRecipe + Send>, MailboxResumeTerminal) {
+        (self.retirement, self.terminal)
+    }
+}
+
+/// Prepublication rejection from one selected mailbox return attempt.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a mailbox return rejection must retry or settle"]
+pub enum MailboxResumeRejection {
+    /// A transient refusal retains the exact frozen terminal request.
+    Retry(MailboxResumeRequest),
+    /// The request reached a final typed failure and has retired.
+    Failed(ResumeFailure),
+}
+
+/// Scheduler-owned operations for one selected mailbox resume.
+///
+/// Implementations bind these verbs to the sole resident matched-message root
+/// and the exact parked call destination. Structural observations never lend
+/// a term view outside the call.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub trait MailboxResumeDestination {
+    /// Observe tuple arity at one root-relative path.
+    fn tuple_arity(&mut self, path: MailboxMessagePath) -> Result<Option<usize>, ResumeFailure>;
+
+    /// Observe canonical atom identity at one root-relative path.
+    fn atom_identity(
+        &mut self,
+        path: MailboxMessagePath,
+    ) -> Result<Option<erly_symbols::Atom>, ResumeFailure>;
+
+    /// Attempt the already selected mailbox terminal atomically with cleanup.
+    fn install_mailbox_return(
+        &mut self,
+        request: MailboxResumeRequest,
+    ) -> Result<(), MailboxResumeRejection>;
+}
+
+/// Single-use outcome from one consumed selected mailbox recipe.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a mailbox resume disposition must be observed"]
+pub struct MailboxResumeDisposition {
+    retry: Option<MailboxResumeRequest>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl MailboxResumeDisposition {
+    fn committed() -> Self {
+        Self { retry: None }
+    }
+
+    fn retry(request: MailboxResumeRequest) -> Self {
+        Self {
+            retry: Some(request),
+        }
+    }
+
+    /// Whether the destination committed the selected return.
+    #[must_use]
+    pub fn returned(&self) -> bool {
+        self.retry.is_none()
+    }
+
+    /// Whether the exact frozen terminal must be retried.
+    #[must_use]
+    pub fn retrying(&self) -> bool {
+        self.retry.is_some()
+    }
+
+    /// Consume the disposition into its optional retry request.
+    #[must_use]
+    pub fn into_retry(self) -> Option<MailboxResumeRequest> {
+        self.retry
+    }
+}
+
+/// Nonescaping structural view and terminal selector for one matched message.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct MailboxMessageResumeContext<'resume> {
+    destination: &'resume mut dyn MailboxResumeDestination,
+    terminal: ResumeContextTerminal,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<'resume> MailboxMessageResumeContext<'resume> {
+    /// Bind one exact matched-message destination.
+    #[must_use]
+    pub fn new(destination: &'resume mut dyn MailboxResumeDestination) -> Self {
+        Self {
+            destination,
+            terminal: ResumeContextTerminal::Unattempted,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+
+    /// Observe tuple arity without exposing the matched resident value.
+    pub fn tuple_arity(
+        &mut self,
+        path: MailboxMessagePath,
+    ) -> Result<Option<usize>, ResumeFailure> {
+        self.destination.tuple_arity(path)
+    }
+
+    /// Observe atom identity without exposing the matched resident value.
+    pub fn atom_identity(
+        &mut self,
+        path: MailboxMessagePath,
+    ) -> Result<Option<erly_symbols::Atom>, ResumeFailure> {
+        self.destination.atom_identity(path)
+    }
+
+    fn install(
+        &mut self,
+        retirement: Box<dyn MailboxResumeRecipe + Send>,
+        terminal: MailboxResumeTerminal,
+    ) -> Result<MailboxResumeDisposition, ResumeFailure> {
+        if self.terminal != ResumeContextTerminal::Unattempted {
+            return Err(ResumeFailure::new(ResumeFailureKind::Build, false));
+        }
+        self.terminal = ResumeContextTerminal::Failed;
+        match self
+            .destination
+            .install_mailbox_return(MailboxResumeRequest::new(retirement, terminal))
+        {
+            Ok(()) => {
+                self.terminal = ResumeContextTerminal::Returned;
+                Ok(MailboxResumeDisposition::committed())
+            }
+            Err(MailboxResumeRejection::Retry(request)) => {
+                self.terminal = ResumeContextTerminal::Unattempted;
+                Ok(MailboxResumeDisposition::retry(request))
+            }
+            Err(MailboxResumeRejection::Failed(failure)) => Err(failure),
+        }
+    }
+
+    /// Return one exact role of the matched message.
+    pub fn return_message_role(
+        &mut self,
+        retirement: Box<dyn MailboxResumeRecipe + Send>,
+        path: MailboxMessagePath,
+    ) -> Result<MailboxResumeDisposition, ResumeFailure> {
+        self.install(retirement, MailboxResumeTerminal::MessageRole(path))
+    }
+
+    /// Build one result around an exact role of the matched message.
+    pub fn return_message_role_build(
+        &mut self,
+        retirement: Box<dyn MailboxResumeRecipe + Send>,
+        path: MailboxMessagePath,
+        build: MailboxResumeBuild,
+    ) -> Result<MailboxResumeDisposition, ResumeFailure> {
+        self.install(
+            retirement,
+            MailboxResumeTerminal::MessageRoleBuild { path, build },
+        )
+    }
+
+    /// Return a rootless result after matching the current message.
+    pub fn return_rootless(
+        &mut self,
+        retirement: Box<dyn MailboxResumeRecipe + Send>,
+        build: MailboxResumeBuild,
+    ) -> Result<MailboxResumeDisposition, ResumeFailure> {
+        self.install(retirement, MailboxResumeTerminal::RootlessBuild { build })
+    }
+
+    /// Consume the context into its scheduler-observed terminal latch.
+    #[must_use]
+    pub fn into_terminal(self) -> ResumeContextTerminal {
+        self.terminal
+    }
+}
+
+/// Single-use terminal selector for timeout or interruption.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct MailboxResumeContext<'resume> {
+    destination: &'resume mut dyn MailboxResumeDestination,
+    terminal: ResumeContextTerminal,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<'resume> MailboxResumeContext<'resume> {
+    /// Bind one exact parked mailbox destination.
+    #[must_use]
+    pub fn new(destination: &'resume mut dyn MailboxResumeDestination) -> Self {
+        Self {
+            destination,
+            terminal: ResumeContextTerminal::Unattempted,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+
+    /// Return a rootless timeout or interruption result.
+    pub fn return_rootless(
+        &mut self,
+        retirement: Box<dyn MailboxResumeRecipe + Send>,
+        build: MailboxResumeBuild,
+    ) -> Result<MailboxResumeDisposition, ResumeFailure> {
+        self.resume_request(MailboxResumeRequest::new(
+            retirement,
+            MailboxResumeTerminal::RootlessBuild { build },
+        ))
+    }
+
+    /// Retry one already selected terminal without invoking its recipe again.
+    pub fn resume_request(
+        &mut self,
+        request: MailboxResumeRequest,
+    ) -> Result<MailboxResumeDisposition, ResumeFailure> {
+        if self.terminal != ResumeContextTerminal::Unattempted {
+            return Err(ResumeFailure::new(ResumeFailureKind::Build, false));
+        }
+        self.terminal = ResumeContextTerminal::Failed;
+        match self.destination.install_mailbox_return(request) {
+            Ok(()) => {
+                self.terminal = ResumeContextTerminal::Returned;
+                Ok(MailboxResumeDisposition::committed())
+            }
+            Err(MailboxResumeRejection::Retry(request)) => {
+                self.terminal = ResumeContextTerminal::Unattempted;
+                Ok(MailboxResumeDisposition::retry(request))
+            }
+            Err(MailboxResumeRejection::Failed(failure)) => Err(failure),
+        }
+    }
+
+    /// Consume the context into its scheduler-observed terminal latch.
+    #[must_use]
+    pub fn into_terminal(self) -> ResumeContextTerminal {
+        self.terminal
+    }
+}
+
+/// Move-only selected mailbox continuation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub trait MailboxResumeRecipe: Send + 'static {
+    /// Consume one matched message through nonescaping structural verbs.
+    fn resume_message(
+        self: Box<Self>,
+        context: &mut MailboxMessageResumeContext<'_>,
+    ) -> Result<MailboxResumeDisposition, ResumeFailure>;
+
+    /// Consume one exact timeout terminal.
+    fn resume_timed_out(
+        self: Box<Self>,
+        context: &mut MailboxResumeContext<'_>,
+    ) -> Result<MailboxResumeDisposition, ResumeFailure>;
+
+    /// Consume one explicit nonfatal interruption terminal.
+    fn resume_interrupted(
+        self: Box<Self>,
+        context: &mut MailboxResumeContext<'_>,
+    ) -> Result<MailboxResumeDisposition, ResumeFailure>;
+}
+
+/// Rootless start of one selected native mailbox await.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a mailbox await start must install or retire"]
+pub struct MailboxAwaitStart {
+    target: dreamvm_term::Pid,
+    timeout_ms: Option<u64>,
+    recipe: Box<dyn MailboxResumeRecipe + Send>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl MailboxAwaitStart {
+    /// Form one rootless mailbox await before any alias or monitor is minted.
+    #[must_use]
+    pub fn new(
+        target: dreamvm_term::Pid,
+        timeout_ms: Option<u64>,
+        recipe: Box<dyn MailboxResumeRecipe + Send>,
+    ) -> Self {
+        Self {
+            target,
+            timeout_ms,
+            recipe,
+        }
+    }
+
+    /// Consume the start into scheduler-owned scalar admission fields.
+    #[must_use]
+    pub fn into_parts(
+        self,
+    ) -> (
+        dreamvm_term::Pid,
+        Option<u64>,
+        Box<dyn MailboxResumeRecipe + Send>,
+    ) {
+        (self.target, self.timeout_ms, self.recipe)
+    }
+}
+
 /// Host-only data for one `prim_file:list_dir/1` filename warning.
 ///
 /// The detached trap retains the stable caller identity and raw filename
@@ -1084,10 +1507,117 @@ mod resume_context_tests {
         assert_eq!(preparations.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
+    struct TestMailboxRecipe(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl MailboxResumeRecipe for TestMailboxRecipe {
+        fn resume_message(
+            self: Box<Self>,
+            context: &mut MailboxMessageResumeContext<'_>,
+        ) -> Result<MailboxResumeDisposition, ResumeFailure> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(context.tuple_arity(MailboxMessagePath::root())?, Some(2));
+            context.return_message_role(self, MailboxMessagePath::tuple(1))
+        }
+
+        fn resume_timed_out(
+            self: Box<Self>,
+            context: &mut MailboxResumeContext<'_>,
+        ) -> Result<MailboxResumeDisposition, ResumeFailure> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            context.return_rootless(self, test_mailbox_atom)
+        }
+
+        fn resume_interrupted(
+            self: Box<Self>,
+            context: &mut MailboxResumeContext<'_>,
+        ) -> Result<MailboxResumeDisposition, ResumeFailure> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            context.return_rootless(self, test_mailbox_atom)
+        }
+    }
+
+    fn test_mailbox_atom<'build>(
+        builder: &mut dreamvm_term::TermBuilder<'build>,
+        roots: dreamvm_term::TermBuildRootCohort<'build>,
+    ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+        assert!(roots.is_empty());
+        let ready = builder.atom(Atom::known("ready"))?;
+        builder.select_result(ready)
+    }
+
+    #[derive(Default)]
+    struct TestMailboxDestination {
+        attempts: usize,
+        retry_once: bool,
+    }
+
+    impl MailboxResumeDestination for TestMailboxDestination {
+        fn tuple_arity(
+            &mut self,
+            path: MailboxMessagePath,
+        ) -> Result<Option<usize>, ResumeFailure> {
+            assert_eq!(path, MailboxMessagePath::root());
+            Ok(Some(2))
+        }
+
+        fn atom_identity(
+            &mut self,
+            _path: MailboxMessagePath,
+        ) -> Result<Option<Atom>, ResumeFailure> {
+            Ok(None)
+        }
+
+        fn install_mailbox_return(
+            &mut self,
+            request: MailboxResumeRequest,
+        ) -> Result<(), MailboxResumeRejection> {
+            self.attempts += 1;
+            assert!(matches!(
+                request.terminal(),
+                MailboxResumeTerminal::MessageRole(path)
+                    if *path == MailboxMessagePath::tuple(1)
+            ));
+            if core::mem::take(&mut self.retry_once) {
+                return Err(MailboxResumeRejection::Retry(request));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mailbox_retry_reuses_the_frozen_terminal_without_reinvoking_recipe() {
+        let invocations = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut destination = TestMailboxDestination {
+            retry_once: true,
+            ..TestMailboxDestination::default()
+        };
+        let recipe: Box<dyn MailboxResumeRecipe + Send> =
+            Box::new(TestMailboxRecipe(std::sync::Arc::clone(&invocations)));
+        let mut context = MailboxMessageResumeContext::new(&mut destination);
+        let disposition = recipe
+            .resume_message(&mut context)
+            .expect("the first destination attempt retains its exact request");
+        assert!(disposition.retrying());
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Unattempted);
+        assert_eq!(invocations.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        let request = disposition.into_retry().expect("retry owns one request");
+        let mut context = MailboxResumeContext::new(&mut destination);
+        let disposition = context
+            .resume_request(request)
+            .expect("the frozen terminal reaches one commit");
+        assert!(disposition.returned());
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Returned);
+        assert_eq!(invocations.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(destination.attempts, 2);
+    }
+
     #[test]
     fn resume_context_is_thread_bound() {
         require_not_impl!(ResumeContext<'static>, Send);
         require_not_impl!(ResumeContext<'static>, Sync);
+        require_not_impl!(MailboxResumeContext<'static>, Send);
+        require_not_impl!(MailboxMessageResumeContext<'static>, Send);
     }
 }
 
@@ -1894,6 +2424,7 @@ pub enum NativeOutcome {
     /// `Send + 'static` trap future cannot borrow the process's `Inbox` (owned
     /// by the table, polled under a `&mut proc` borrow), so the outer `Trap`
     /// sketch cannot be literal for a mailbox scan.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     AwaitMailbox(MailboxAwait),
 }
 
@@ -3757,6 +4288,7 @@ pub trait DeferredMessageBuilder: 'static {
 /// reference equality at fixed tuple positions; no user predicate runs in the
 /// scheduler's inbox path. Most protocols watch one or two refs, so those cases
 /// stay inline. Larger sets are supported and spill to the heap.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Debug)]
 pub struct MailboxAwait {
     /// The refs to watch at the fixed tuple positions. A `SmallVec` keeps up to
@@ -3773,6 +4305,7 @@ pub struct MailboxAwait {
 }
 
 /// Runtime-owned cleanup attached to a native mailbox protocol.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum MailboxAwaitCleanup {
@@ -3783,6 +4316,7 @@ pub enum MailboxAwaitCleanup {
 }
 
 /// Process-monitor routing state owned by an internal mailbox protocol.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct MailboxAwaitMonitorCleanup {
@@ -3795,6 +4329,7 @@ pub struct MailboxAwaitMonitorCleanup {
 }
 
 /// Why a native mailbox continuation resumed.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum MailboxAwaitEvent {
@@ -3809,10 +4344,12 @@ pub enum MailboxAwaitEvent {
 
 /// A single-use continuation for an internal native mailbox protocol.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub type MailboxAwaitContinuation =
     Box<dyn FnOnce(MailboxAwaitEvent) -> Result<dreamvm_term::Term, Exception> + Send + 'static>;
 
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub enum MailboxAwaitResult {
     /// Return `{ok, Message}` on a match and `timeout` at the deadline.
     Raw,
@@ -3824,6 +4361,7 @@ pub enum MailboxAwaitResult {
     Resume(MailboxAwaitContinuation),
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl std::fmt::Debug for MailboxAwaitResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -3834,6 +4372,7 @@ impl std::fmt::Debug for MailboxAwaitResult {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl MailboxAwait {
     /// Build a mailbox-await request watching `refs` with an optional relative
     /// `deadline_ms` timeout. Convenience for native bodies and tests.
@@ -3953,6 +4492,7 @@ impl std::fmt::Debug for NativeOutcome {
                 .field("cont", cont)
                 .field("execution", execution)
                 .finish(),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             NativeOutcome::AwaitMailbox(spec) => f.debug_tuple("AwaitMailbox").field(spec).finish(),
         }
     }
@@ -4020,6 +4560,7 @@ impl NativeOutcome {
             NativeOutcome::ApplyFunCall { .. } => {
                 panic!("NativeOutcome::into_sync_result called on an ApplyFunCall (HO) outcome")
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             NativeOutcome::AwaitMailbox(_) => {
                 panic!(
                     "NativeOutcome::into_sync_result called on an AwaitMailbox (parking) outcome"

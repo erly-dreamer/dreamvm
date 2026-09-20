@@ -244,6 +244,8 @@ fn selected_provider_test_graph_does_not_enable_the_legacy_arena() {
 #[test]
 fn selected_lexical_replacement_manifest_is_exact() {
     let expected = BTreeSet::from([
+        "dreamvm_native:get_state/1".to_owned(),
+        "dreamvm_native:get_state/2".to_owned(),
         "erlang:function_exported/3".to_owned(),
         "erlang:is_process_alive/1".to_owned(),
         "erlang:node/0".to_owned(),

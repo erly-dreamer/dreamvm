@@ -375,7 +375,7 @@ fn selected_service_invariant_diagnostics_preserve_exact_error_variants() {
     }
 
     let service = declaration_body(&drain, "pub(super) fn drain_pending_resident_services(");
-    assert_eq!(service.matches("{error:?}").count(), 2);
+    assert_eq!(service.matches("{error:?}").count(), 5);
 }
 
 #[test]

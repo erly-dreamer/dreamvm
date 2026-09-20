@@ -603,7 +603,7 @@ pub fn prepare_selected_receive_event(
 #[doc(hidden)]
 pub fn prepare_selected_send_event(
     vm: &VmRegistries,
-    receiver: dreamvm_process::ResidentSendTraceTarget,
+    receiver: dreamvm_process::ResidentSeqTraceSendReceiver,
     message: OwnedTerm,
     token: OwnedSeqTraceToken,
 ) -> Result<Option<(Pid, ResidentSeqTraceSendRecipe)>, (OwnedTerm, OwnedSeqTraceToken)> {

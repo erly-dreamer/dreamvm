@@ -13,7 +13,16 @@
 use dreamvm_bif_traits::EnvOps;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_bif_traits::NativeSpawnError;
-use dreamvm_error::{Exception, MailboxAwait, NativeOutcome};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeExitBuild, NativeOutcome};
+use dreamvm_error::Exception;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::{MailboxAwait, NativeOutcome};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{
+    MailboxAwaitStart, MailboxMessagePath, MailboxMessageResumeContext, MailboxResumeContext,
+    MailboxResumeDisposition, MailboxResumeRecipe, ResumeFailure as MailboxResumeFailure,
+};
 #[cfg(test)]
 use dreamvm_process::ProcessTable;
 use dreamvm_resources::{
@@ -35,6 +44,133 @@ fn atom(name: &str) -> Term {
 /// hashes have no business in the atom table.
 fn binary(s: &str) -> Term {
     Term::binary(s.as_bytes().to_vec())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_get_state_target(args: BifArgs<'_>) -> Result<Pid, ()> {
+    args.with_term_ref(0, |target| target.with_pid(Clone::clone))
+        .map_err(|_| ())?
+        .map_err(|_| ())?
+        .ok_or(())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_get_state_timeout(args: BifArgs<'_>) -> Result<Option<u64>, ()> {
+    args.with_term_ref(1, |timeout| {
+        if let Some(milliseconds) = timeout.as_small() {
+            return u64::try_from(milliseconds).map(Some).map_err(|_| ());
+        }
+        match timeout.as_atom().map_err(|_| ())? {
+            Some(value) if value.as_str() == "infinity" => Ok(None),
+            Some(_) | None => Err(()),
+        }
+    })
+    .map_err(|_| ())?
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_selected_get_state_undefined<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    roots: dreamvm_term::TermBuildRootCohort<'build>,
+) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+    if !roots.is_empty() {
+        return Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm);
+    }
+    let value = builder.atom(Atom::known("undefined"))?;
+    builder.select_result(value)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_selected_get_state_busy<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    roots: dreamvm_term::TermBuildRootCohort<'build>,
+) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+    if !roots.is_empty() {
+        return Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm);
+    }
+    let value = builder.atom(Atom::known("$busy"))?;
+    builder.select_result(value)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_selected_get_state_interrupted<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    roots: dreamvm_term::TermBuildRootCohort<'build>,
+) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+    if !roots.is_empty() {
+        return Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm);
+    }
+    let value = builder.atom(Atom::known("interrupted"))?;
+    builder.select_result(value)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_selected_get_state_invalid_reply<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    roots: dreamvm_term::TermBuildRootCohort<'build>,
+) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+    let message = builder.existing(
+        roots
+            .get(0)
+            .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+    )?;
+    if roots.get(1).is_some() {
+        return Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm);
+    }
+    let error = builder.atom(Atom::known("error"))?;
+    let invalid_reply = builder.atom(Atom::known("invalid_reply"))?;
+    let reason = builder.tuple(&[invalid_reply, message])?;
+    let result = builder.tuple(&[error, reason])?;
+    builder.select_result(result)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedGetStateMailboxRecipe;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl MailboxResumeRecipe for SelectedGetStateMailboxRecipe {
+    fn resume_message(
+        self: Box<Self>,
+        context: &mut MailboxMessageResumeContext<'_>,
+    ) -> Result<MailboxResumeDisposition, MailboxResumeFailure> {
+        if context.tuple_arity(MailboxMessagePath::root())? == Some(5)
+            && context.atom_identity(MailboxMessagePath::tuple(0))? == Some(Atom::known("DOWN"))
+        {
+            return context.return_rootless(self, build_selected_get_state_undefined);
+        }
+        if context.tuple_arity(MailboxMessagePath::root())? == Some(2)
+            && context.tuple_arity(MailboxMessagePath::tuple(1))? == Some(2)
+        {
+            match context.atom_identity(MailboxMessagePath::tuple2(1, 0))? {
+                Some(tag) if tag.as_str() == "ok" => {
+                    return context.return_message_role(self, MailboxMessagePath::tuple2(1, 1));
+                }
+                Some(tag) if tag.as_str() == "error" => {
+                    return context.return_message_role(self, MailboxMessagePath::tuple(1));
+                }
+                Some(_) | None => {}
+            }
+        }
+        context.return_message_role_build(
+            self,
+            MailboxMessagePath::root(),
+            build_selected_get_state_invalid_reply,
+        )
+    }
+
+    fn resume_timed_out(
+        self: Box<Self>,
+        context: &mut MailboxResumeContext<'_>,
+    ) -> Result<MailboxResumeDisposition, MailboxResumeFailure> {
+        context.return_rootless(self, build_selected_get_state_busy)
+    }
+
+    fn resume_interrupted(
+        self: Box<Self>,
+        context: &mut MailboxResumeContext<'_>,
+    ) -> Result<MailboxResumeDisposition, MailboxResumeFailure> {
+        context.return_rootless(self, build_selected_get_state_interrupted)
+    }
 }
 
 /// `dreamvm_native:get_state/1` -- inspect a native process without turning a
@@ -64,7 +200,48 @@ pub fn bif_dreamvm_native_get_state_1(
     target: Term,
     table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
-    get_state(caller, target, Some(5_000), table)
+    let original_args = vec![target.clone()];
+    get_state(caller, target, Some(5_000), original_args, table)
+}
+
+/// Selected resident implementation of `dreamvm_native:get_state/1`.
+///
+/// stability: experimental
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "dreamvm_native",
+    name = "get_state",
+    arity = 1,
+    cost = 3,
+    wants_process = true
+)]
+pub fn bif_dreamvm_native_get_state_1_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    if process.current_pid() != Some(caller) {
+        return call
+            .raise(ExceptionSpec::RustPanic)
+            .expect("a mismatched get_state caller leaves the exception terminal available");
+    }
+    let target = match selected_get_state_target(args) {
+        Ok(target) => target,
+        Err(()) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("an invalid get_state target leaves the exception terminal available");
+        }
+    };
+    if target == *caller {
+        return NativeOutcome::ExitBuild(NativeExitBuild::CallingSelf);
+    }
+    NativeOutcome::MailboxAwaitStart(MailboxAwaitStart::new(
+        target,
+        Some(5_000),
+        Box::new(SelectedGetStateMailboxRecipe),
+    ))
 }
 
 /// `dreamvm_native:get_state/2` -- [`bif_dreamvm_native_get_state_1`] with an
@@ -85,12 +262,61 @@ pub fn bif_dreamvm_native_get_state_2(
     timeout: Term,
     table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
+    let original_args = vec![target.clone(), timeout.clone()];
     let timeout = match timeout.view() {
         ReprView::Int(milliseconds) if milliseconds >= 0 => Some(milliseconds as u64),
         ReprView::Atom(value) if value.atom().as_str() == "infinity" => None,
         _ => return Err(Exception::badarg_no_interner()),
     };
-    get_state(caller, target, timeout, table)
+    get_state(caller, target, timeout, original_args, table)
+}
+
+/// Selected resident implementation of `dreamvm_native:get_state/2`.
+///
+/// stability: experimental
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "dreamvm_native",
+    name = "get_state",
+    arity = 2,
+    cost = 3,
+    wants_process = true
+)]
+pub fn bif_dreamvm_native_get_state_2_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    if process.current_pid() != Some(caller) {
+        return call
+            .raise(ExceptionSpec::RustPanic)
+            .expect("a mismatched get_state caller leaves the exception terminal available");
+    }
+    let target = match selected_get_state_target(args) {
+        Ok(target) => target,
+        Err(()) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("an invalid get_state target leaves the exception terminal available");
+        }
+    };
+    let timeout = match selected_get_state_timeout(args) {
+        Ok(timeout) => timeout,
+        Err(()) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("an invalid get_state timeout leaves the exception terminal available");
+        }
+    };
+    if target == *caller {
+        return NativeOutcome::ExitBuild(NativeExitBuild::CallingSelf);
+    }
+    NativeOutcome::MailboxAwaitStart(MailboxAwaitStart::new(
+        target,
+        timeout,
+        Box::new(SelectedGetStateMailboxRecipe),
+    ))
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -98,12 +324,21 @@ fn get_state(
     caller: &Pid,
     target: Term,
     timeout: Option<u64>,
+    original_args: Vec<Term>,
     table: &mut dreamvm_process::ResidentOps<'_>,
 ) -> Result<NativeOutcome, Exception> {
     let target_pid = target
         .as_pid()
         .ok_or_else(Exception::badarg_no_interner)?
         .clone();
+    if target_pid == *caller {
+        let mut args = Term::nil();
+        for argument in original_args.into_iter().rev() {
+            args = Term::cons(argument, args);
+        }
+        let mfa = Term::tuple(vec![atom("dreamvm_native"), atom("get_state"), args]);
+        return Err(Exception::exit(Term::tuple2(atom("calling_self"), mfa)));
+    }
     let monitor =
         crate::process::monitor_setup(caller, atom("process"), target.clone(), None, table)?;
     let ReprView::Ref(monitor) = monitor.view() else {

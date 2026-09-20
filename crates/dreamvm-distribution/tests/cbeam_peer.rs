@@ -311,7 +311,7 @@ async fn dream_connects_to_real_cbeam_and_round_trips() {
         Term::int(7),
     ]);
     let whoami_payload = dreamvm_term::OffHeapTerm::detach(&whoami_payload);
-    peer.send_reg("echo", &from, &whoami_payload, None)
+    peer.send_reg("echo", &from, &whoami_payload, false, None)
         .await
         .expect("whoami REG_SEND must flush");
     let whoami_reply = poll_reply(&mut peer)
@@ -354,7 +354,7 @@ async fn dream_connects_to_real_cbeam_and_round_trips() {
         Term::int(99),
     ]);
     let deliver_payload = dreamvm_term::OffHeapTerm::detach(&deliver_payload);
-    peer.send_reg("echo", &from, &deliver_payload, None)
+    peer.send_reg("echo", &from, &deliver_payload, false, None)
         .await
         .expect("deliver REG_SEND must flush");
     let delivered = poll_reply(&mut peer)
@@ -516,9 +516,10 @@ async fn dream_connects_to_real_cbeam_and_round_trips() {
         let frame = peer
             .prepare_selected_preencoded_send(PreparedDistSend::new(
                 reply_pid.clone(),
-                PreparedDistSendTarget::RegName(
-                    erly_symbols::Atom::from_utf8(b"echo").expect("registered name atom"),
-                ),
+                PreparedDistSendTarget::RegName {
+                    name: erly_symbols::Atom::from_utf8(b"echo").expect("registered name atom"),
+                    priority: false,
+                },
                 None,
                 preencoded(&payload),
             ))
@@ -555,7 +556,7 @@ async fn echo_round_trip(
         msg,
     ]);
     let payload = dreamvm_term::OffHeapTerm::detach(&payload);
-    peer.send_reg("echo", from, &payload, None)
+    peer.send_reg("echo", from, &payload, false, None)
         .await
         .expect("REG_SEND to the C-BEAM echo process must flush");
     poll_reply(peer).await

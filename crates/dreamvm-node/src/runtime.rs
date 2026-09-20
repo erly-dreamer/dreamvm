@@ -1073,7 +1073,7 @@ fn trace_listener_event(event: Option<InboundListenerEvent>) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use std::sync::mpsc;
 

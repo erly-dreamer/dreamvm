@@ -130,6 +130,7 @@ impl Drop for ProcessCapacityReleaseWakeGuard {
 #[cfg(feature = "term-heap-kernel-migration")]
 enum PendingResidentMaterializationAttempt {
     Installed,
+    MailboxAwaitStarted,
     BeamYield,
     RustlerNifComplete,
     NativeFiber(crate::task::PendingNativeFiberSendSuccess),
@@ -3862,6 +3863,15 @@ impl Scheduler {
                 macro_rules! finish_slot {
                     ($result:expr) => {{
                         let result = $result;
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        if active_kernel.has_selected_terminal() {
+                            // A receive candidate can request post-slot
+                            // removal before the same iteration selects this
+                            // resident's terminal. The terminal owns the
+                            // resident from here on, so no later Service may
+                            // re-lease its closing directory generation.
+                            selected_receive_removal_retry.replace(None);
+                        }
                         if active_kernel.has_selected_terminal()
                             && let Some(effect) = task.take_on_load_terminal_effect(
                                 if on_load_returned {
@@ -4856,10 +4866,34 @@ impl Scheduler {
                                 }
                             }
                         }
+                        PendingResidentMaterialization::MailboxAwaitStart(pending) => {
+                            match active_kernel
+                                .prepare_running_selected_mailbox_await_start(pending)
+                            {
+                                crate::process_kernel::RunningResidentMailboxAwaitStartSettlement::Send(
+                                    pending,
+                                ) => PendingResidentMaterializationAttempt::Retry(
+                                    PendingResidentMaterialization::Send(pending),
+                                ),
+                                crate::process_kernel::RunningResidentMailboxAwaitStartSettlement::Retry(
+                                    pending,
+                                ) => PendingResidentMaterializationAttempt::Retry(
+                                    PendingResidentMaterialization::MailboxAwaitStart(pending),
+                                ),
+                                crate::process_kernel::RunningResidentMailboxAwaitStartSettlement::Fatal => {
+                                    PendingResidentMaterializationAttempt::Fatal(
+                                        InterpError::SelectedSendFailed(
+                                            dreamvm_interp::SelectedSendFailure::Detach,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
                         PendingResidentMaterialization::Send(pending) => {
                             match active_kernel.settle_running_selected_send(
                                 task,
                                 &mut heap_scope,
+                                &mut slot.io.port_table,
                                 pending,
                             ) {
                                 crate::process_kernel::RunningResidentSendSettlement::Installed(
@@ -4896,6 +4930,9 @@ impl Scheduler {
                                 ) => PendingResidentMaterializationAttempt::Retry(
                                     PendingResidentMaterialization::InetControl(*pending),
                                 ),
+                                crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                    crate::task::PendingResidentSendOutcome::MailboxAwaitStarted,
+                                ) => PendingResidentMaterializationAttempt::MailboxAwaitStarted,
                                 crate::process_kernel::RunningResidentSendSettlement::Retry(
                                     pending,
                                 ) => {
@@ -5109,6 +5146,9 @@ impl Scheduler {
                     }
                     match attempt {
                         PendingResidentMaterializationAttempt::Installed => continue,
+                        PendingResidentMaterializationAttempt::MailboxAwaitStarted => {
+                            finish_slot!(RunResult::Waiting(erl_pid));
+                        }
                         PendingResidentMaterializationAttempt::BeamYield => {
                             break (
                                 Err(InterpError::Yielded {
@@ -6673,6 +6713,7 @@ impl Scheduler {
                         match active_kernel.settle_running_selected_send(
                             task,
                             &mut heap_scope,
+                            &mut slot.io.port_table,
                             pending,
                         ) {
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
@@ -6695,6 +6736,11 @@ impl Scheduler {
                                 crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
                             ) => unreachable!(
                                 "a BEAM send request cannot settle a runtime debugger send"
+                            ),
+                            crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                crate::task::PendingResidentSendOutcome::MailboxAwaitStarted,
+                            ) => unreachable!(
+                                "a BEAM send request cannot settle a mailbox-await start"
                             ),
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::NativeFiber(_),
@@ -6753,6 +6799,7 @@ impl Scheduler {
                         match active_kernel.settle_running_selected_send(
                             task,
                             &mut heap_scope,
+                            &mut slot.io.port_table,
                             pending,
                         ) {
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
@@ -6767,6 +6814,11 @@ impl Scheduler {
                                 crate::task::PendingResidentSendOutcome::BeamYield,
                             ) => unreachable!(
                                 "a runtime debugger send cannot settle a BEAM send"
+                            ),
+                            crate::process_kernel::RunningResidentSendSettlement::Installed(
+                                crate::task::PendingResidentSendOutcome::MailboxAwaitStarted,
+                            ) => unreachable!(
+                                "a runtime debugger send cannot settle a mailbox-await start"
                             ),
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
                                 crate::task::PendingResidentSendOutcome::NativeFiber(_),
@@ -7051,6 +7103,25 @@ impl Scheduler {
                                         finish_slot!(RunResult::Waiting(erl_pid));
                                     }
                                 }
+                            }
+                            Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::MailboxAwait {
+                                call,
+                                start,
+                            }) => {
+                                let pending = active_kernel
+                                    .seed_running_selected_mailbox_await_start(call, start);
+                                task.pending_resident_materialization = Some(
+                                    PendingResidentMaterialization::MailboxAwaitStart(pending),
+                                );
+                                break (
+                                    Err(InterpError::Yielded {
+                                        resume_ip: task.interp.ip,
+                                    }),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
                             }
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::Yield {
                                 resume_ip: _,
@@ -7451,6 +7522,13 @@ impl Scheduler {
                     iteration_deleted_modules,
                     iteration_elapsed,
                 );
+            };
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let result = match result {
+                Err(InterpError::SelectedSendOptionsPending { resume_ip }) => {
+                    Err(InterpError::Yielded { resume_ip })
+                }
+                result => result,
             };
             #[cfg(feature = "test-observability")]
             {
@@ -10238,6 +10316,16 @@ impl Scheduler {
                     );
                 }
             };
+                #[cfg(feature = "term-heap-kernel-migration")]
+                if active_kernel.has_selected_terminal() {
+                    // Some selected terminal paths finish through the common
+                    // slot tail instead of `finish_slot!`. A receive candidate
+                    // sampled earlier in this same slot cannot outlive that
+                    // terminal selection: post-slot Service nomination would
+                    // otherwise try to re-lease the resident after its directory
+                    // generation has entered Closing.
+                    selected_receive_removal_retry.replace(None);
+                }
                 if active_kernel.has_selected_terminal()
                     && let Some(effect) = task.take_on_load_terminal_effect(
                         if on_load_returned {

@@ -925,7 +925,7 @@ async fn dream_emits_seq_trace_token_on_remote_send() {
     let message = dreamvm_term::OffHeapTerm::detach(&dreamvm_term::Term::int(1234));
 
     dream_peer
-        .send_term(&target, &message, Some(&from), Some(&token))
+        .send_term(&target, &message, Some(&from), false, Some(&token))
         .await
         .expect("DREAM send_term with a seq_trace token must flush");
 
@@ -1592,7 +1592,10 @@ async fn selected_acceptor_emits_prepared_pid_and_alias_trace_sends() {
     let pid_frame = dream_peer
         .prepare_selected_preencoded_send(PreparedDistSend::new(
             from.clone(),
-            PreparedDistSendTarget::Pid(target.clone()),
+            PreparedDistSendTarget::Pid {
+                pid: target.clone(),
+                priority: false,
+            },
             Some(preencoded(&token)),
             preencoded(&EtfTerm::Integer(1234)),
         ))

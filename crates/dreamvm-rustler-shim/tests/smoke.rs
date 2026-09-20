@@ -612,6 +612,7 @@ fn normal_scheduler_query_tracks_only_attributed_generated_dispatch_and_cleans_u
     impl BifProcess for Process {
         type Ctx<'a> = ();
 
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         fn set_exception(&mut self, _exc: Exception) {}
         fn charge_reductions(&mut self, _cost: u32) {}
         fn apply_fun(

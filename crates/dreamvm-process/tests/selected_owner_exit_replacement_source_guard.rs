@@ -115,7 +115,7 @@ fn containment_releases_metadata_and_publishes_peer_retirement() {
     let contain = declaration_body(&table, "pub fn contain_prepared_selected_owner_exit(");
     assert!(commit.contains("cleanup_prepared_selected_owner_exit_metadata("));
     assert!(commit.contains("catch_unwind"));
-    assert!(commit.contains("commit_selected_owner_exit_publication"));
+    assert!(commit.contains("commit_prepared_selected_owner_exit_publication"));
     assert!(commit.contains("commit_selected_owner_exit_dist_link_exits"));
     assert!(commit.contains("commit_selected_owner_exit_dist_demonitors"));
     assert!(contain.contains("drop(prepared.lifecycle.take())"));

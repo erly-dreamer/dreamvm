@@ -2747,6 +2747,74 @@ pub struct SelectedSendRequest {
     _thread_bound: core::marker::PhantomData<std::cell::Cell<()>>,
 }
 
+/// Scalar policy frozen by one selected `erlang:send/3` options scan.
+///
+/// The parser retains its resident cursor separately. Once complete, this
+/// rootless value follows the already-classified destination through every
+/// scheduler retry, so neither options nor the target are read twice.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct SelectedSendPolicy {
+    pub noconnect: bool,
+    pub nosuspend: bool,
+    pub priority: bool,
+}
+
+/// Rootless destination identity frozen by one selected BEAM `send` opcode.
+///
+/// Registered names are resolved exactly once in the lexical instruction
+/// slot. The scheduler may retry destination admission, source detachment,
+/// tracing, or publication without consulting the mutable name registry
+/// again. No resident word, borrowed view, or VM capability enters this
+/// carrier.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub enum SelectedSendTarget {
+    /// Direct local or external process identity.
+    Pid(Pid),
+    /// Direct ordinary or magic-reference alias identity.
+    Alias(dreamvm_term::Ref),
+    /// Bare local registered process name and the exact resolved process.
+    Registered { name: Atom, target: Pid },
+    /// Authored local `{Name, Node}` target and its frozen process resolution.
+    ///
+    /// `None` retains OTP's silent drop for a missing local tuple name.
+    LocalRegistered {
+        name: Atom,
+        node: Atom,
+        target: Option<Pid>,
+    },
+    /// Authored remote `{Name, Node}` target.
+    RemoteRegistered { name: Atom, node: Atom },
+    /// Missing bare registered name. OTP traces this authored atom before
+    /// raising `badarg`; the scheduler therefore settles it as a trace-only
+    /// terminal rather than rejecting it during lexical classification.
+    MissingRegistered { name: Atom },
+    /// Arbitrary non-tuple target. OTP traces the exact authored value before
+    /// raising `badarg`, so the holder retains only this named X0 role while
+    /// the complete running inventory keeps the resident word authoritative.
+    InvalidTraceable {
+        role: SelectedSendAuthoredTargetRole,
+    },
+    /// One resolved local port plus the authored trace identity and decoded
+    /// port signal. The mutable name registry is never consulted again.
+    Port {
+        port: dreamvm_term::Port,
+        authored: dreamvm_process::ResidentSendTraceTarget,
+        operation: dreamvm_port::ResidentPortBang,
+    },
+}
+
+/// Named resident role used only by the invalid-target send terminal.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedSendAuthoredTargetRole {
+    TargetArgument,
+}
+
 /// Move-only request for one selected runtime debugger delivery.
 ///
 /// The debugger envelope remains in the resident stateless-BIF holder until
@@ -3109,6 +3177,15 @@ pub enum InterpError {
     SelectedSendRequested {
         /// Exact same-IP request.
         request: SelectedSendRequest,
+    },
+
+    /// One bounded `erlang:send/3` options slice retained its exact cursor.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("selected send options yielded at ip {resume_ip}")]
+    SelectedSendOptionsPending {
+        /// Exact external-call instruction retried on the next run slice.
+        resume_ip: usize,
     },
 
     /// One runtime debugger event must publish before its result can return.
@@ -4694,6 +4771,8 @@ pub enum InterpreterExecutionRootRole {
     ResidentMapUpdate,
     /// Source graph retained by one bounded selected send detach.
     ResidentSendDetach,
+    /// List cursor retained by one bounded `erlang:send/3` options scan.
+    ResidentSendOptions,
     /// Ordered arguments retained by one bounded persistent-term detach.
     ResidentPersistentTermDetach,
     /// Source retained by one bounded selected trace-pattern detach.
@@ -6387,6 +6466,33 @@ enum ResidentExceptionUnwindTarget {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn resident_catch_handler_builds_value(
+    instructions: &[Instruction],
+    handler_ip: usize,
+) -> Option<bool> {
+    instructions
+        .get(handler_ip..)?
+        .iter()
+        .find(|instruction| {
+            !matches!(
+                instruction,
+                Instruction::Label { .. } | Instruction::Line { .. }
+            )
+        })
+        .map(|instruction| matches!(instruction, Instruction::CatchEnd { .. }))
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[doc(hidden)]
+#[must_use]
+pub fn test_resident_catch_handler_builds_value(
+    instructions: &[Instruction],
+    handler_ip: usize,
+) -> Option<bool> {
+    resident_catch_handler_builds_value(instructions, handler_ip)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 impl core::fmt::Debug for ResidentExceptionUnwindRequest {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
@@ -6666,10 +6772,78 @@ struct SelectedCallTraceEvaluationHolder {
 struct SelectedSendHolder {
     generation: core::num::NonZeroU64,
     resume_ip: usize,
+    site: SelectedSendSite,
     provider_generation: u64,
-    target: Pid,
+    target: SelectedSendTarget,
     routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
     detach: Option<dreamvm_process::ResidentSendSourceDetachSession>,
+    badarg_prepared: bool,
+    policy: SelectedSendPolicy,
+}
+
+/// The one selected-send authority owned by the interpreter.
+///
+/// `Options` and `Ready` are mutually exclusive. Finishing the bounded list
+/// scan replaces the former with the latter in one lexical callback before
+/// target classification can become visible to the scheduler.
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedSendState {
+    Options(SelectedSendOptionsHolder),
+    Ready(SelectedSendHolder),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedSendState {
+    fn ready(&self) -> Option<&SelectedSendHolder> {
+        match self {
+            Self::Ready(holder) => Some(holder),
+            Self::Options(_) => None,
+        }
+    }
+
+    fn ready_mut(&mut self) -> Option<&mut SelectedSendHolder> {
+        match self {
+            Self::Ready(holder) => Some(holder),
+            Self::Options(_) => None,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedSendOptionsHolder {
+    resume_ip: usize,
+    site: SelectedSendSite,
+    cursor: ExecutionWord,
+    policy: SelectedSendPolicy,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedSendOptionsStep {
+    Pending,
+    Ready(SelectedSendPolicy),
+    Badopt,
+}
+
+/// Rootless lexical continuation for one selected send transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectedSendSite {
+    /// The dedicated BEAM `send` instruction returns its message and advances.
+    Opcode,
+    /// An `erlang:send/2,3` intercept preserves the external-call continuation.
+    External {
+        tail: bool,
+        return_role: SelectedSendReturnRole,
+        arity: u8,
+    },
+}
+
+/// Rootless result selected before one selected send becomes visible.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectedSendReturnRole {
+    Message,
+    Ok,
 }
 
 /// Failure to preserve one selected Rustler module-init transaction.
@@ -8005,6 +8179,10 @@ pub enum ResidentStatelessBifInvocation {
     Trap(dreamvm_error::TrapFuture),
     /// Process-owned yielding admission recipe.
     Yielding(dreamvm_error::YieldingBifStart),
+    /// Process-owned native mailbox-await admission recipe.
+    MailboxAwait(dreamvm_error::MailboxAwaitStart),
+    /// Purpose-built process exception requiring the exact lexical arguments.
+    ExitBuild(dreamvm_bif_traits::NativeExitBuild),
 }
 
 /// Owned result of exactly one lexical selected process-BIF invocation.
@@ -8077,15 +8255,6 @@ pub enum ResidentPortCallRecipe {
     Exit {
         port: dreamvm_term::Port,
         reason_argument: usize,
-    },
-    /// A port-targeted send whose return value is the lexical message.
-    SendMessage {
-        target: ResidentPortTarget,
-        sender: Pid,
-        operation: dreamvm_port::ResidentPortBang,
-        message_argument: usize,
-        options_argument: Option<usize>,
-        return_role: dreamvm_port::ResidentPortReturnRole,
     },
     /// `monitor(port, PortOrName)`, retaining only the decoded target role.
     Monitor {
@@ -11630,7 +11799,7 @@ fn assert_yielding_build_capabilities_are_move_only_and_thread_bound() {
 impl InterpreterExecutionRootRole {
     /// Every role in exact ordinal order.
     #[doc(hidden)]
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::XRegister,
         Self::YStack,
         Self::ProcessDictionaryKey,
@@ -11648,6 +11817,7 @@ impl InterpreterExecutionRootRole {
         Self::ResidentGetMapElementsSource,
         Self::ResidentMapUpdate,
         Self::ResidentSendDetach,
+        Self::ResidentSendOptions,
         Self::ResidentPersistentTermDetach,
         Self::ResidentTracePatternDetach,
         Self::ResidentNifInit,
@@ -13780,7 +13950,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     #[cfg(feature = "term-heap-kernel-migration")]
     selected_call_trace: Option<SelectedCallTraceEvaluationHolder>,
     #[cfg(feature = "term-heap-kernel-migration")]
-    selected_send: Option<SelectedSendHolder>,
+    selected_send: Option<SelectedSendState>,
 
     /// Next nonwrapping selected trace compiler generation.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -14772,6 +14942,11 @@ fn contain_inline_apply_control<P: SchedulingPolicy>(
             if process.abort_selected_send(&request).is_err() {
                 panic!("inline selected-send request rejected its exact abort")
             }
+            suspended()
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        InterpError::SelectedSendOptionsPending { .. } => {
+            process.selected_send = None;
             suspended()
         }
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -20740,6 +20915,113 @@ fn decode_selected_pid(
     word: ExecutionWord,
 ) -> Result<Pid, ()> {
     with_selected_resident_term(context, word, |value| selected_resident_pid(&value))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug)]
+enum SelectedSendDesignator {
+    Process(SelectedSendTarget),
+    Port {
+        target: dreamvm_term::Port,
+        authored: dreamvm_process::ResidentSendTraceTarget,
+    },
+    MalformedTuple,
+    InvalidTraceable,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn decode_selected_send_designator(
+    context: &dreamvm_process::ProcessTermContext<'_>,
+    services: &ProcessServices,
+    word: ExecutionWord,
+) -> Result<SelectedSendDesignator, ()> {
+    with_selected_resident_term(context, word, |value| {
+        if let Some(pid) = value.with_pid(Clone::clone).map_err(|_| ())? {
+            return Ok(SelectedSendDesignator::Process(SelectedSendTarget::Pid(
+                pid,
+            )));
+        }
+        if let Some(port) = value.as_port().map_err(|_| ())? {
+            return Ok(SelectedSendDesignator::Port {
+                target: port.clone(),
+                authored: dreamvm_process::ResidentSendTraceTarget::Port(port),
+            });
+        }
+        if let Some(reference) = value.with_ordinary_ref(Clone::clone).map_err(|_| ())? {
+            return Ok(SelectedSendDesignator::Process(SelectedSendTarget::Alias(
+                reference,
+            )));
+        }
+        if let Some(reference) = value
+            .with_magic_ref(|reference, _payload| reference.clone())
+            .map_err(|_| ())?
+        {
+            return Ok(SelectedSendDesignator::Process(SelectedSendTarget::Alias(
+                reference,
+            )));
+        }
+        if let Some(name) = value.as_atom().map_err(|_| ())? {
+            let lookup = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
+            return Ok(match services.whereis_name(&lookup) {
+                Some(dreamvm_process::RegName::Pid(target)) => {
+                    SelectedSendDesignator::Process(SelectedSendTarget::Registered { name, target })
+                }
+                Some(dreamvm_process::RegName::Port(target)) => SelectedSendDesignator::Port {
+                    target: target.clone(),
+                    authored: dreamvm_process::ResidentSendTraceTarget::Port(target),
+                },
+                None => {
+                    SelectedSendDesignator::Process(SelectedSendTarget::MissingRegistered { name })
+                }
+            });
+        }
+
+        let Some(arity) = value.tuple_arity().map_err(|_| ())? else {
+            return Ok(SelectedSendDesignator::InvalidTraceable);
+        };
+        if arity != 2 {
+            return Ok(SelectedSendDesignator::MalformedTuple);
+        }
+        let name = match value.with_tuple_element(0, |field| field.as_atom()) {
+            Ok(Some(Ok(Some(name)))) => name,
+            Ok(Some(Ok(None)) | Some(Err(_)) | None) | Err(_) => {
+                return Ok(SelectedSendDesignator::MalformedTuple);
+            }
+        };
+        let node = match value.with_tuple_element(1, |field| field.as_atom()) {
+            Ok(Some(Ok(Some(node)))) => node,
+            Ok(Some(Ok(None)) | Some(Err(_)) | None) | Err(_) => {
+                return Ok(SelectedSendDesignator::MalformedTuple);
+            }
+        };
+        if services.is_local_node(&node) {
+            let lookup = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
+            return Ok(match services.whereis_name(&lookup) {
+                Some(dreamvm_process::RegName::Pid(target)) => {
+                    SelectedSendDesignator::Process(SelectedSendTarget::LocalRegistered {
+                        name,
+                        node,
+                        target: Some(target),
+                    })
+                }
+                Some(dreamvm_process::RegName::Port(target)) => SelectedSendDesignator::Port {
+                    target,
+                    authored: dreamvm_process::ResidentSendTraceTarget::RegisteredAtNode {
+                        name,
+                        node,
+                    },
+                },
+                None => SelectedSendDesignator::Process(SelectedSendTarget::LocalRegistered {
+                    name,
+                    node,
+                    target: None,
+                }),
+            });
+        }
+        Ok(SelectedSendDesignator::Process(
+            SelectedSendTarget::RemoteRegistered { name, node },
+        ))
+    })
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -36763,6 +37045,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let holder = self
             .selected_send
             .as_ref()
+            .and_then(SelectedSendState::ready)
             .ok_or(SelectedSendFailure::StaleRequest)?;
         if holder.generation != request.generation
             || holder.resume_ip != request.resume_ip
@@ -36780,8 +37063,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &self,
         request: &SelectedSendRequest,
         current_provider_generation: u64,
-    ) -> Result<(Pid, Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>), SelectedSendFailure>
-    {
+    ) -> Result<
+        (
+            SelectedSendTarget,
+            Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
+            SelectedSendPolicy,
+        ),
+        SelectedSendFailure,
+    > {
         let holder = self.validate_selected_send_request(request)?;
         if holder.provider_generation != current_provider_generation {
             return Err(SelectedSendFailure::ProgramGeneration);
@@ -36789,7 +37078,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if holder.routes.iter().any(|route| route.program.is_some()) {
             return Err(SelectedSendFailure::UnsupportedPattern);
         }
-        Ok((holder.target.clone(), holder.routes.clone()))
+        Ok((holder.target.clone(), holder.routes.clone(), holder.policy))
     }
 
     /// Revalidate one prepared send against the exact provider generation.
@@ -36816,13 +37105,79 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         current_provider_generation: u64,
     ) -> Result<(), SelectedSendFailure> {
         self.validate_selected_send_provider(request, current_provider_generation)?;
+        let holder = self.validate_selected_send_request(request)?;
         self.x_regs
             .get(1)
             .ok_or(SelectedSendFailure::StaleRequest)?;
-        self.ip
-            .checked_add(1)
-            .ok_or(SelectedSendFailure::StaleRequest)?;
+        match holder.site {
+            SelectedSendSite::Opcode | SelectedSendSite::External { tail: false, .. } => {
+                self.ip
+                    .checked_add(1)
+                    .ok_or(SelectedSendFailure::StaleRequest)?;
+            }
+            SelectedSendSite::External { tail: true, .. } => {
+                if self.direct_tail_return_pending || self.direct_tail_return_after_yielding {
+                    return Err(SelectedSendFailure::StaleRequest);
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Prepare the exact selected send result before any trace or payload is
+    /// published. The returned word is borrowed only until the uninterrupted
+    /// completion commit and is never retained by the send holder.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_send_completion(
+        &self,
+        request: &SelectedSendRequest,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        atom_table: &dreamvm_atom_table::AtomTable,
+    ) -> Result<ExecutionWord, SelectedSendFailure> {
+        let holder = self.validate_selected_send_request(request)?;
+        let role = match holder.site {
+            SelectedSendSite::Opcode => SelectedSendReturnRole::Message,
+            SelectedSendSite::External { return_role, .. } => return_role,
+        };
+        match role {
+            SelectedSendReturnRole::Message => self
+                .x_regs
+                .get(1)
+                .copied()
+                .ok_or(SelectedSendFailure::StaleRequest),
+            SelectedSendReturnRole::Ok => {
+                let atom = atom_table
+                    .existing("ok")
+                    .ok_or(SelectedSendFailure::StaleRequest)?;
+                terms
+                    .atom_word(&atom)
+                    .map_err(|_| SelectedSendFailure::StaleRequest)
+            }
+        }
+    }
+
+    /// Prepare one options-selected atom result for a send that performs no
+    /// trace, sequential-trace, or payload publication.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_send_atom_completion(
+        &self,
+        request: &SelectedSendRequest,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        atom_table: &dreamvm_atom_table::AtomTable,
+        name: &str,
+    ) -> Result<ExecutionWord, SelectedSendFailure> {
+        let holder = self.validate_selected_send_request(request)?;
+        if !matches!(holder.site, SelectedSendSite::External { arity: 3, .. }) {
+            return Err(SelectedSendFailure::StaleRequest);
+        }
+        let atom = atom_table
+            .existing(name)
+            .ok_or(SelectedSendFailure::StaleRequest)?;
+        terms
+            .atom_word(&atom)
+            .map_err(|_| SelectedSendFailure::StaleRequest)
     }
 
     /// Lend the still-rooted message argument to the scheduler terminal.
@@ -36837,6 +37192,129 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .get(1)
             .copied()
             .ok_or(SelectedSendFailure::StaleRequest)
+    }
+
+    /// Whether one exact selected send targets the local port terminal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_send_targets_port(
+        &self,
+        request: &SelectedSendRequest,
+    ) -> Result<bool, SelectedSendFailure> {
+        Ok(matches!(
+            self.validate_selected_send_request(request)?.target,
+            SelectedSendTarget::Port { .. }
+        ))
+    }
+
+    /// Whether the port source cohort must retain the whole message result.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_port_send_includes_message_return(
+        &self,
+        request: &SelectedSendRequest,
+    ) -> Result<bool, SelectedSendFailure> {
+        let holder = self.validate_selected_send_request(request)?;
+        if !matches!(holder.target, SelectedSendTarget::Port { .. }) {
+            return Err(SelectedSendFailure::StaleRequest);
+        }
+        Ok(matches!(
+            holder.site,
+            SelectedSendSite::Opcode | SelectedSendSite::External { arity: 2, .. }
+        ))
+    }
+
+    /// Whether the exact port source cohort projects nested command data.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_port_send_projects_command_data(
+        &self,
+        request: &SelectedSendRequest,
+    ) -> Result<bool, SelectedSendFailure> {
+        let holder = self.validate_selected_send_request(request)?;
+        let SelectedSendTarget::Port { operation, .. } = &holder.target else {
+            return Err(SelectedSendFailure::StaleRequest);
+        };
+        Ok(matches!(
+            operation,
+            dreamvm_port::ResidentPortBang::Command { .. }
+        ))
+    }
+
+    /// Lend the exact inventoried authored-target role for an invalid send.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_send_authored_target_word(
+        &self,
+        request: &SelectedSendRequest,
+    ) -> Result<Option<ExecutionWord>, SelectedSendFailure> {
+        let holder = self.validate_selected_send_request(request)?;
+        match holder.target {
+            SelectedSendTarget::InvalidTraceable {
+                role: SelectedSendAuthoredTargetRole::TargetArgument,
+            } => self
+                .x_regs
+                .first()
+                .copied()
+                .map(Some)
+                .ok_or(SelectedSendFailure::StaleRequest),
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether this send must install the public `erlang:send/2` badarg.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_send_requires_badarg(
+        &self,
+        request: &SelectedSendRequest,
+    ) -> Result<bool, SelectedSendFailure> {
+        Ok(matches!(
+            self.validate_selected_send_request(request)?.target,
+            SelectedSendTarget::MissingRegistered { .. }
+                | SelectedSendTarget::InvalidTraceable { .. }
+        ))
+    }
+
+    /// Whether the retry-safe synthetic badarg is already resident.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_send_badarg_prepared(
+        &self,
+        request: &SelectedSendRequest,
+    ) -> Result<bool, SelectedSendFailure> {
+        let holder = self.validate_selected_send_request(request)?;
+        Ok(holder.badarg_prepared)
+    }
+
+    /// Atomically install and mark the synthetic badarg before any trace
+    /// publication.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn install_selected_send_badarg(
+        &mut self,
+        request: &SelectedSendRequest,
+        exception: ResidentException,
+    ) -> Result<(), SelectedSendFailure> {
+        let holder = self.validate_selected_send_request(request)?;
+        if holder.badarg_prepared
+            || self.exception.is_some()
+            || !matches!(
+                holder.target,
+                SelectedSendTarget::MissingRegistered { .. }
+                    | SelectedSendTarget::InvalidTraceable { .. }
+            )
+        {
+            return Err(SelectedSendFailure::StaleRequest);
+        }
+        let holder = self
+            .selected_send
+            .as_mut()
+            .and_then(SelectedSendState::ready_mut)
+            .ok_or(SelectedSendFailure::StaleRequest)?;
+        self.exception = Some(exception);
+        holder.badarg_prepared = true;
+        Ok(())
     }
 
     /// Whether the exact send holder already owns its bounded detach session.
@@ -36864,6 +37342,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let holder = self
             .selected_send
             .as_mut()
+            .and_then(SelectedSendState::ready_mut)
             .ok_or(SelectedSendFailure::StaleRequest)?;
         if holder.detach.is_some() {
             return Err(SelectedSendFailure::StaleRequest);
@@ -36884,6 +37363,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let detach = self
             .selected_send
             .as_mut()
+            .and_then(SelectedSendState::ready_mut)
             .and_then(|holder| holder.detach.as_mut())
             .ok_or(SelectedSendFailure::StaleRequest)?;
         Ok(use_detach(detach))
@@ -36899,6 +37379,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.validate_selected_send_request(request)?;
         self.selected_send
             .as_mut()
+            .and_then(SelectedSendState::ready_mut)
             .and_then(|holder| holder.detach.take())
             .ok_or(SelectedSendFailure::StaleRequest)
     }
@@ -36922,21 +37403,81 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// this commit.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn complete_selected_send(&mut self, request: SelectedSendRequest) {
+    pub fn complete_selected_send(&mut self, request: SelectedSendRequest, result: ExecutionWord) {
         self.validate_selected_send_request(&request)
             .expect("a published selected send retains its prevalidated holder");
-        let message = self
-            .x_regs
-            .get(1)
-            .copied()
-            .expect("a published selected send retains its prevalidated message register");
-        let next_ip = self
-            .ip
-            .checked_add(1)
-            .expect("a published selected send retains its prevalidated next instruction");
-        self.x_regs[0] = message;
-        self.charge_raw_reductions(dreamvm_bif_erlang::SEND_COST);
-        self.ip = next_ip;
+        let site = self
+            .selected_send
+            .as_ref()
+            .and_then(SelectedSendState::ready)
+            .expect("a validated selected send retains its holder")
+            .site;
+        self.x_regs[0] = result;
+        self.charge_raw_reductions(match site {
+            SelectedSendSite::External { arity: 3, .. } => dreamvm_bif_erlang::SEND3_COST,
+            _ => dreamvm_bif_erlang::SEND_COST,
+        });
+        match site {
+            SelectedSendSite::Opcode | SelectedSendSite::External { tail: false, .. } => {
+                self.ip = self
+                    .ip
+                    .checked_add(1)
+                    .expect("a published selected send retains its next instruction");
+            }
+            SelectedSendSite::External { tail: true, .. } => {
+                assert!(!self.direct_tail_return_pending);
+                assert!(!self.direct_tail_return_after_yielding);
+                self.direct_tail_return_pending = true;
+            }
+        }
+        self.selected_send = None;
+    }
+
+    /// Consume one selected send after its destination-scoped trap is seated.
+    ///
+    /// The trap owns the eventual result, so this commit advances only the
+    /// lexical continuation and reduction charge. A tail call retains the
+    /// same direct-return credit used by the existing selected port terminal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn complete_selected_send_trap(&mut self, request: SelectedSendRequest) {
+        self.validate_selected_send_request(&request)
+            .expect("a trapped selected send retains its prevalidated holder");
+        let site = self
+            .selected_send
+            .as_ref()
+            .and_then(SelectedSendState::ready)
+            .expect("a validated trapped send retains its holder")
+            .site;
+        self.charge_raw_reductions(match site {
+            SelectedSendSite::External { arity: 3, .. } => dreamvm_bif_erlang::SEND3_COST,
+            _ => dreamvm_bif_erlang::SEND_COST,
+        });
+        match site {
+            SelectedSendSite::Opcode | SelectedSendSite::External { tail: false, .. } => {
+                self.ip = self
+                    .ip
+                    .checked_add(1)
+                    .expect("a trapped selected send retains its next instruction");
+            }
+            SelectedSendSite::External { tail: true, .. } => {
+                assert!(!self.direct_tail_return_pending);
+                assert!(!self.direct_tail_return_after_yielding);
+                self.direct_tail_return_pending = true;
+            }
+        }
+        self.selected_send = None;
+    }
+
+    /// Retire a traced invalid send after its preinstalled badarg is visible.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn complete_selected_send_badarg(&mut self, request: SelectedSendRequest) {
+        let holder = self
+            .validate_selected_send_request(&request)
+            .expect("a published invalid send retains its exact holder");
+        assert!(holder.badarg_prepared);
+        assert!(self.exception.is_some());
         self.selected_send = None;
     }
 
@@ -37507,6 +38048,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             Ok(SelectedNativeOutcome::YieldingBifStart(start)) => {
                 Some(ResidentStatelessBifInvocation::Yielding(start))
             }
+            Ok(SelectedNativeOutcome::MailboxAwaitStart(_))
+            | Ok(SelectedNativeOutcome::ExitBuild(_)) => {
+                return Err(ResidentStatelessBifFailure::Dispatch);
+            }
             Err(_) => {
                 drop(call);
                 let extra = dreamvm_error::extra_reductions::take_extra_reductions();
@@ -37615,6 +38160,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }
                     SelectedNativeOutcome::YieldingBifStart(start) => {
                         Some(ResidentStatelessBifInvocation::Yielding(start))
+                    }
+                    SelectedNativeOutcome::MailboxAwaitStart(start) => {
+                        Some(ResidentStatelessBifInvocation::MailboxAwait(start))
+                    }
+                    SelectedNativeOutcome::ExitBuild(build) => {
+                        Some(ResidentStatelessBifInvocation::ExitBuild(build))
                     }
                 }
             };
@@ -38421,6 +38972,35 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 Terminal::Returned
             ) | (ParkedResidentProcessBifTrapStage::Raised, Terminal::Raised)
         ) {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        Ok(true)
+    }
+
+    /// Validate the exact unpublished direct destination for one trap return.
+    ///
+    /// A purpose-specific trap destination must validate while the holder is
+    /// still `Awaiting`: result publication is the operation that advances it
+    /// to `Returned`. The generic resume validator intentionally accepts a
+    /// successful return only after that publication and therefore cannot be
+    /// used at this prepublication boundary.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn validate_parked_direct_process_bif_return_prepublication(
+        &self,
+    ) -> Result<bool, ResidentStatelessBifFailure> {
+        let Some(holder) = self.parked_direct_process_bif_trap.as_ref() else {
+            return Ok(false);
+        };
+        if holder.stage != ParkedResidentProcessBifTrapStage::Awaiting
+            || self.validate_direct_process_bif_call(&holder.call).is_err()
+            || !self.prepared_operand_destination_matches(
+                holder.call.destination,
+                holder.call.prepared_destination,
+            )
+            || self.direct_tail_return_pending
+            || self.direct_tail_return_after_yielding
+        {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
         Ok(true)
@@ -39401,6 +39981,52 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn request_bif_badopt_materialization(
+        &mut self,
+        module: &'static str,
+        function: &'static str,
+        arity: usize,
+    ) -> Result<InterpError, ResidentExceptionMaterializationFailure> {
+        if arity > self.x_regs.len() {
+            return Err(ResidentExceptionMaterializationFailure::StaleRequest);
+        }
+        let plan = PreparedTermBuildPlan::build(arity, move |builder, roots| {
+            let mut args = builder.nil()?;
+            for ordinal in (0..arity).rev() {
+                let value = builder.existing(
+                    roots
+                        .get(ordinal)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                args = builder.cons(value, args)?;
+            }
+            let reason = builder.atom(Atom::known("badarg"))?;
+            let module = builder.atom(
+                Atom::from_utf8(module.as_bytes())
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let function = builder.atom(
+                Atom::from_utf8(function.as_bytes())
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let cause = builder.atom(Atom::known("badopt"))?;
+            let error_module = builder.atom(Atom::known("erl_erts_errors"))?;
+            let error_info = builder.ordered_atom_map(&[
+                (Atom::known("cause"), cause),
+                (Atom::known("module"), error_module),
+            ])?;
+            let roles = builder.tuple(&[reason, module, function, args, error_info])?;
+            builder.select_result(roles)
+        })
+        .map_err(|_| ResidentExceptionMaterializationFailure::BuildPlan)?;
+        self.request_resident_exception_materialization(
+            ResidentExceptionRootSelection::x_prefix(arity),
+            plan,
+            ResidentExceptionInstallMetadata::bif_badopt_with_synthetic_frame(),
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn request_bif_atom_materialization(
         &mut self,
         reason: &'static str,
@@ -39940,57 +40566,57 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let catch_frame = (!exception.is_panic())
             .then(|| self.catch_stack.last().cloned())
             .flatten();
-        let (target, trace_start, builds_catch_value, pending_handler_ip) =
-            if let Some(frame) = catch_frame {
-                let target_call_depth = frame.stack_depth as usize;
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let abandoned_apply_fun = self
-                    .call_stack
-                    .iter()
-                    .skip(target_call_depth)
-                    .filter(|frame| frame.return_ip == APPLY_FUN_RETURN_SENTINEL)
-                    .count();
-                #[cfg(feature = "term-heap-kernel-migration")]
-                let abandoned_apply_fun = 0;
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let pending_apply_fun_empty = self.pending_apply_fun.is_empty();
-                #[cfg(feature = "term-heap-kernel-migration")]
-                let pending_apply_fun_empty = true;
-                if abandoned_apply_fun > 0 && pending_apply_fun_empty {
-                    (ResidentExceptionUnwindTarget::Uncaught, 0, false, None)
-                } else {
-                    let handler_owner = self
-                        .module_catch_stack
-                        .last()
-                        .filter(|handler| !handler.same_owner(current_owner))
-                        .map(ExecutionModuleCatchOwner::execution_owner);
-                    let handler_module = handler_owner
-                        .as_ref()
-                        .map(ExecutionModuleOwner::module)
-                        .unwrap_or(current);
-                    let handler_ip = resolve_label(handler_module, Label(frame.label))
-                        .map_err(|_| ResidentExceptionUnwindFailure::BuildPlan)?;
-                    let builds_catch_value = matches!(
-                        handler_module.instructions.get(handler_ip),
-                        Some(Instruction::CatchEnd { .. })
-                    );
-                    (
-                        ResidentExceptionUnwindTarget::Caught {
-                            handler_ip,
-                            handler_owner,
-                            target_call_depth,
-                            target_y_depth: frame.y_stack_depth as usize,
-                            target_stack_words: frame.stack_words as usize,
-                            abandoned_apply_fun,
-                        },
-                        target_call_depth,
-                        builds_catch_value,
-                        Some(handler_ip),
-                    )
-                }
-            } else {
+        let (target, trace_start, builds_catch_value, pending_handler_ip) = if let Some(frame) =
+            catch_frame
+        {
+            let target_call_depth = frame.stack_depth as usize;
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            let abandoned_apply_fun = self
+                .call_stack
+                .iter()
+                .skip(target_call_depth)
+                .filter(|frame| frame.return_ip == APPLY_FUN_RETURN_SENTINEL)
+                .count();
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let abandoned_apply_fun = 0;
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            let pending_apply_fun_empty = self.pending_apply_fun.is_empty();
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let pending_apply_fun_empty = true;
+            if abandoned_apply_fun > 0 && pending_apply_fun_empty {
                 (ResidentExceptionUnwindTarget::Uncaught, 0, false, None)
-            };
+            } else {
+                let handler_owner = self
+                    .module_catch_stack
+                    .last()
+                    .filter(|handler| !handler.same_owner(current_owner))
+                    .map(ExecutionModuleCatchOwner::execution_owner);
+                let handler_module = handler_owner
+                    .as_ref()
+                    .map(ExecutionModuleOwner::module)
+                    .unwrap_or(current);
+                let handler_ip = resolve_label(handler_module, Label(frame.label))
+                    .map_err(|_| ResidentExceptionUnwindFailure::BuildPlan)?;
+                let builds_catch_value =
+                    resident_catch_handler_builds_value(&handler_module.instructions, handler_ip)
+                        .ok_or(ResidentExceptionUnwindFailure::BuildPlan)?;
+                (
+                    ResidentExceptionUnwindTarget::Caught {
+                        handler_ip,
+                        handler_owner,
+                        target_call_depth,
+                        target_y_depth: frame.y_stack_depth as usize,
+                        target_stack_words: frame.stack_words as usize,
+                        abandoned_apply_fun,
+                    },
+                    target_call_depth,
+                    builds_catch_value,
+                    Some(handler_ip),
+                )
+            }
+        } else {
+            (ResidentExceptionUnwindTarget::Uncaught, 0, false, None)
+        };
         if let ResidentExceptionUnwindTarget::Caught { target_y_depth, .. } = &target
             && (self.x_regs.len() < 4 || self.y_stack.len() < *target_y_depth)
         {
@@ -43883,14 +44509,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     );
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
-                if let Some(detach) = self
-                    .selected_send
-                    .as_mut()
-                    .and_then(|holder| holder.detach.as_mut())
-                {
-                    detach.visit_roots_mut(|root| {
-                        visit(InterpreterExecutionRootRole::ResidentSendDetach, root);
-                    });
+                if let Some(send) = self.selected_send.as_mut() {
+                    match send {
+                        SelectedSendState::Options(holder) => visit(
+                            InterpreterExecutionRootRole::ResidentSendOptions,
+                            &mut holder.cursor,
+                        ),
+                        SelectedSendState::Ready(holder) => {
+                            if let Some(detach) = holder.detach.as_mut() {
+                                detach.visit_roots_mut(|root| {
+                                    visit(InterpreterExecutionRootRole::ResidentSendDetach, root);
+                                });
+                            }
+                        }
+                    }
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
                 if let Some(ResidentPersistentTermStage::Detaching(detach)) = self
@@ -44249,6 +44881,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 .and_then(|count| count.checked_add(1))
                                 .expect("resident map-update root count fits usize")
                         });
+                    if let Some(send) = self.selected_send.as_ref() {
+                        match send {
+                            SelectedSendState::Options(_) => {
+                                counts
+                                    [InterpreterExecutionRootRole::ResidentSendOptions as usize] =
+                                    1;
+                            }
+                            SelectedSendState::Ready(holder) => {
+                                counts[InterpreterExecutionRootRole::ResidentSendDetach as usize] =
+                                    holder.detach.as_ref().map_or(
+                                        0,
+                                        dreamvm_process::ResidentSendSourceDetachSession::root_count,
+                                    );
+                            }
+                        }
+                    }
                     counts[InterpreterExecutionRootRole::ResidentPersistentTermDetach as usize] =
                         self.resident_persistent_term.as_ref().map_or(0, |holder| {
                             match &holder.stage {
@@ -44872,12 +45520,13 @@ mod application_env_tests {
 impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     type Ctx<'a> = ProcessBifCtx<'a>;
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn set_exception(&mut self, exc: Exception) {
-        self.set_exception(exc);
+        ProcessImpl::set_exception(self, exc);
     }
 
     fn charge_reductions(&mut self, cost: u32) {
-        self.charge_reductions(cost);
+        ProcessImpl::charge_reductions(self, cost);
     }
 
     /// Invoke a fun term with the given args, returning its result or the
@@ -63234,6 +63883,70 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// resident term lender. The message and options remain lexical argument
     /// ordinals until the scheduler detaches their exact owned sources.
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn advance_selected_send_options(
+        &mut self,
+        site: SelectedSendSite,
+    ) -> Result<SelectedSendOptionsStep, InterpError> {
+        const OPTIONS_PER_SLICE: usize = 32;
+
+        let state = self
+            .process
+            .selected_send
+            .take()
+            .ok_or(SelectedSendFailure::StaleRequest)?;
+        let SelectedSendState::Options(mut holder) = state else {
+            self.process.selected_send = Some(state);
+            return Err(SelectedSendFailure::StaleRequest.into());
+        };
+        if holder.resume_ip != self.process.ip || holder.site != site {
+            return Err(SelectedSendFailure::StaleRequest.into());
+        }
+        let context = self
+            .proc_ctx
+            .as_deref()
+            .and_then(|ctx| ctx.term_context)
+            .ok_or(SelectedSendFailure::StaleRequest)?;
+        let mut work = 0_u32;
+        for _ in 0..OPTIONS_PER_SLICE {
+            let mut head = self.process.nil_word;
+            let shape = context
+                .project_list_cell_into(&mut holder.cursor, &mut head)
+                .map_err(|_| SelectedSendFailure::StaleRequest)?;
+            match shape {
+                dreamvm_term::RegionSetResidentListCell::Nil => {
+                    self.process.charge_raw_reductions(work);
+                    return Ok(SelectedSendOptionsStep::Ready(holder.policy));
+                }
+                dreamvm_term::RegionSetResidentListCell::Improper => {
+                    self.process.charge_raw_reductions(work);
+                    return Ok(SelectedSendOptionsStep::Badopt);
+                }
+                dreamvm_term::RegionSetResidentListCell::Cons => {}
+            }
+            work = work.saturating_add(1);
+            let option =
+                with_selected_resident_term(context, head, |term| term.as_atom().map_err(|_| ()))
+                    .map_err(|_| SelectedSendFailure::StaleRequest)?;
+            let Some(option) = option else {
+                self.process.charge_raw_reductions(work);
+                return Ok(SelectedSendOptionsStep::Badopt);
+            };
+            match option.as_str() {
+                "noconnect" => holder.policy.noconnect = true,
+                "nosuspend" => holder.policy.nosuspend = true,
+                "priority" => holder.policy.priority = true,
+                _ => {
+                    self.process.charge_raw_reductions(work);
+                    return Ok(SelectedSendOptionsStep::Badopt);
+                }
+            }
+        }
+        self.process.charge_raw_reductions(work);
+        self.process.selected_send = Some(SelectedSendState::Options(holder));
+        Ok(SelectedSendOptionsStep::Pending)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn try_intercept_send(
         &mut self,
         module_name: &str,
@@ -63246,13 +63959,62 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if module_name != "erlang" || func_name != "send" || !(arity == 2 || arity == 3) {
             return None;
         }
+        let site = SelectedSendSite::External {
+            tail: is_tail,
+            return_role: if arity == 3 {
+                SelectedSendReturnRole::Ok
+            } else {
+                SelectedSendReturnRole::Message
+            },
+            arity: u8::try_from(arity).expect("send arity is two or three"),
+        };
+        let policy = if arity == 3 {
+            if matches!(
+                self.process.selected_send,
+                Some(SelectedSendState::Ready(_))
+            ) {
+                return Some(self.selected_process_send_opcode(None, site, None));
+            }
+            if self.process.selected_send.is_none() {
+                let cursor = match self.process.x_regs.get(2).copied() {
+                    Some(cursor) => cursor,
+                    None => return Some(Err(SelectedSendFailure::StaleRequest.into())),
+                };
+                self.process.selected_send =
+                    Some(SelectedSendState::Options(SelectedSendOptionsHolder {
+                        resume_ip: self.process.ip,
+                        site,
+                        cursor,
+                        policy: SelectedSendPolicy::default(),
+                    }));
+            }
+            match self.advance_selected_send_options(site) {
+                Ok(SelectedSendOptionsStep::Pending) => {
+                    return Some(Err(InterpError::SelectedSendOptionsPending {
+                        resume_ip: self.process.ip,
+                    }));
+                }
+                Ok(SelectedSendOptionsStep::Ready(policy)) => policy,
+                Ok(SelectedSendOptionsStep::Badopt) => {
+                    return Some(Err(self
+                        .process
+                        .request_bif_badopt_materialization("erlang", "send", 3)
+                        .unwrap_or_else(
+                            InterpError::ResidentExceptionMaterializationFailed,
+                        )));
+                }
+                Err(error) => return Some(Err(error)),
+            }
+        } else {
+            if self.process.selected_send.is_some() {
+                return Some(self.selected_process_send_opcode(None, site, None));
+            }
+            SelectedSendPolicy::default()
+        };
         let decoded = (|| {
             let ctx = self
                 .proc_ctx
                 .as_deref()
-                .ok_or(ResidentStatelessBifFailure::Dispatch)?;
-            ctx.port_table
-                .as_ref()
                 .ok_or(ResidentStatelessBifFailure::Dispatch)?;
             let context = ctx
                 .term_context
@@ -63265,31 +64027,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let backend = DirectProcessBifTermBackend { arguments, context };
             let brand = NativeCallBrand::new();
             let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
-            let target = args
-                .with_term_ref(0, |value| {
-                    if let Ok(Some(port)) = value.as_port() {
-                        Some(ResidentPortTarget::Port(port))
-                    } else if let Ok(Some(atom)) = value.as_atom() {
-                        Some(ResidentPortTarget::Registered(atom))
-                    } else {
-                        None
-                    }
-                })
-                .map_err(|_| ResidentStatelessBifFailure::ForeignOperand)?
-                .ok_or(ResidentStatelessBifFailure::Dispatch)?;
-            if let ResidentPortTarget::Registered(atom) = &target {
-                let name = dreamvm_term::AtomIndex::pack(atom.clone(), 0, 0);
-                if !matches!(
-                    ctx.services.whereis_name(&name),
-                    Some(dreamvm_process::RegName::Port(_))
-                ) {
-                    return Err(ResidentStatelessBifFailure::Dispatch);
-                }
-            }
-            let operation = selected_port_bang_operation(args, 1)?;
-            Ok::<_, ResidentStatelessBifFailure>((target, operation))
+            let target_word = arguments
+                .first()
+                .copied()
+                .ok_or(ResidentStatelessBifFailure::ForeignOperand)?;
+            let designator = decode_selected_send_designator(context, &ctx.services, target_word)
+                .map_err(|()| ResidentStatelessBifFailure::ForeignOperand)?;
+            let operation = matches!(designator, SelectedSendDesignator::Port { .. })
+                .then(|| selected_port_bang_operation(args, 1))
+                .transpose()?;
+            Ok::<_, ResidentStatelessBifFailure>((designator, operation))
         })();
-        let (target, operation) = match decoded {
+        let (designator, operation) = match decoded {
             Ok(decoded) => decoded,
             Err(ResidentStatelessBifFailure::Dispatch) => return None,
             Err(failure) => {
@@ -63298,40 +64047,38 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }));
             }
         };
-        self.process.charge_raw_reductions(if arity == 3 {
-            dreamvm_bif_erlang::SEND3_COST
-        } else {
-            dreamvm_bif_erlang::SEND_COST
-        });
-        let recipe = ResidentPortCallRecipe::SendMessage {
+        let SelectedSendDesignator::Port {
             target,
-            sender: self.process.pid.clone(),
-            operation,
-            message_argument: 1,
-            options_argument: (arity == 3).then_some(2),
-            return_role: if arity == 3 {
-                dreamvm_port::ResidentPortReturnRole::Atom
-            } else {
-                dreamvm_port::ResidentPortReturnRole::Argument(1)
-            },
+            authored: ordinary_trace_target,
+        } = designator
+        else {
+            return Some(match designator {
+                SelectedSendDesignator::Process(target) => {
+                    self.selected_process_send_opcode(Some(target), site, Some(policy))
+                }
+                SelectedSendDesignator::MalformedTuple => Err(self
+                    .process
+                    .request_bif_badarg_materialization("erlang", "send", arity as usize)
+                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)),
+                SelectedSendDesignator::InvalidTraceable => self.selected_process_send_opcode(
+                    Some(SelectedSendTarget::InvalidTraceable {
+                        role: SelectedSendAuthoredTargetRole::TargetArgument,
+                    }),
+                    site,
+                    Some(policy),
+                ),
+                SelectedSendDesignator::Port { .. } => unreachable!(),
+            });
         };
-        let request = match self.process.prepare_direct_port_call(
-            Register::X(0),
-            is_tail,
-            self.cur_module.owner().dispatch_borrow(),
-            arity as usize,
-            recipe,
-        ) {
-            Ok(request) => request,
-            Err(failure) => {
-                return Some(Err(InterpError::ResidentPortPrepublicationFailed {
-                    failure,
-                }));
-            }
-        };
-        Some(Err(InterpError::ResidentPortSettlementRequested {
-            request,
-        }))
+        Some(self.selected_process_send_opcode(
+            Some(SelectedSendTarget::Port {
+                port: target,
+                authored: ordinary_trace_target,
+                operation: operation.expect("one selected port designator prepares its operation"),
+            }),
+            site,
+            Some(policy),
+        ))
     }
 
     /// Intercept `erlang:unlink(Port)`, `erlang:exit(Port, Reason)` and
@@ -70858,24 +71605,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn bif_await_mailbox_step(
-        &mut self,
-        spec: dreamvm_error::MailboxAwait,
-        _is_tail: bool,
-    ) -> Result<DispatchStep, InterpError> {
-        self.reject_legacy_mailbox_await(spec)
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn reject_legacy_mailbox_await(
-        &mut self,
-        spec: dreamvm_error::MailboxAwait,
-    ) -> Result<DispatchStep, InterpError> {
-        contain_inline_owned_drop(spec);
-        panic!("selected native dispatch reached the retired mailbox-await authority")
-    }
-
     /// `AwaitMailbox` tail-called with an EMPTY call stack: the top-level-tail
     /// termination shape (mirrors [`Self::trap_terminating_top_level`]). On
     /// resolution the slot-entry scan writes `{ok, Msg}` / `timeout` into
@@ -70926,12 +71655,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             resume_ip: self.process.ip + 1,
             spec: Box::new(spec),
         }
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn await_mailbox_nontail(&mut self, spec: dreamvm_error::MailboxAwait) -> InterpError {
-        contain_inline_owned_drop(spec);
-        panic!("selected native dispatch reached the retired mailbox-await authority")
     }
 
     /// Finalize a higher-order BIF dispatch result (lists / maps / ETS-fold).
@@ -75017,80 +75740,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
-    /// Claim one selected port-targeted send opcode before the ordinary
-    /// process-send path needs to inspect either resident operand.
-    ///
-    /// The operation and target identity are decoded in the lexical read. The
-    /// message remains argument 1 until the scheduler detaches exactly the
-    /// roles required by command or trap settlement. Returning `None` leaves a
-    /// non-port target for the selected process-send authority.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn try_selected_port_send_opcode(&mut self) -> Option<Result<DispatchStep, InterpError>> {
-        let decoded = (|| {
-            let ctx = self.proc_ctx.as_deref()?;
-            ctx.port_table.as_ref()?;
-            let context = ctx.term_context?;
-            let arguments = self.process.x_regs.get(..2)?;
-            let backend = DirectProcessBifTermBackend { arguments, context };
-            let brand = NativeCallBrand::new();
-            let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
-            let target = args
-                .with_term_ref(0, |value| {
-                    if let Ok(Some(port)) = value.as_port() {
-                        Some(ResidentPortTarget::Port(port))
-                    } else if let Ok(Some(atom)) = value.as_atom() {
-                        Some(ResidentPortTarget::Registered(atom))
-                    } else {
-                        None
-                    }
-                })
-                .ok()??;
-            if let ResidentPortTarget::Registered(atom) = &target {
-                let name = dreamvm_term::AtomIndex::pack(atom.clone(), 0, 0);
-                if !matches!(
-                    ctx.services.whereis_name(&name),
-                    Some(dreamvm_process::RegName::Port(_))
-                ) {
-                    return None;
-                }
-            }
-            let operation = selected_port_bang_operation(args, 1).ok()?;
-            Some((target, operation))
-        })()?;
-        self.process
-            .charge_raw_reductions(dreamvm_bif_erlang::SEND_COST);
-        let request = match self.process.prepare_direct_port_call(
-            Register::X(0),
-            false,
-            self.cur_module.owner().dispatch_borrow(),
-            2,
-            ResidentPortCallRecipe::SendMessage {
-                target: decoded.0,
-                sender: self.process.pid.clone(),
-                operation: decoded.1,
-                message_argument: 1,
-                options_argument: None,
-                return_role: dreamvm_port::ResidentPortReturnRole::Argument(1),
-            },
-        ) {
-            Ok(request) => request,
-            Err(failure) => {
-                return Some(Err(InterpError::ResidentPortPrepublicationFailed {
-                    failure,
-                }));
-            }
-        };
-        Some(Err(InterpError::ResidentPortSettlementRequested {
-            request,
-        }))
-    }
-
     /// Start or replay one exact selected process send without moving either
     /// register before the scheduler has published every trace phase.
     #[cfg(feature = "term-heap-kernel-migration")]
-    fn selected_process_send_opcode(&mut self) -> Result<DispatchStep, InterpError> {
-        if let Some(holder) = self.process.selected_send.as_ref() {
-            if holder.resume_ip != self.process.ip {
+    fn selected_process_send_opcode(
+        &mut self,
+        target: Option<SelectedSendTarget>,
+        site: SelectedSendSite,
+        policy: Option<SelectedSendPolicy>,
+    ) -> Result<DispatchStep, InterpError> {
+        if let Some(holder) = self
+            .process
+            .selected_send
+            .as_ref()
+            .and_then(SelectedSendState::ready)
+        {
+            if holder.resume_ip != self.process.ip || holder.site != site {
                 self.process.selected_send = None;
                 return Err(SelectedSendFailure::StaleRequest.into());
             }
@@ -75106,18 +75771,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let Some(ctx) = self.proc_ctx.as_deref() else {
             return Err(SelectedSendFailure::StaleRequest.into());
         };
-        let (Some(vm), Some(terms)) = (ctx.vm_registries, ctx.term_context) else {
+        let Some(vm) = ctx.vm_registries else {
             return Err(SelectedSendFailure::StaleRequest.into());
         };
-        let target = match decode_selected_pid(terms, self.process.x_regs[0]) {
-            Ok(target) => target,
-            Err(()) => {
-                return Err(self
-                    .process
-                    .request_bif_badarg_materialization("erlang", "send", 2)
-                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
-            }
-        };
+        let target = target.ok_or(SelectedSendFailure::StaleRequest)?;
+        let policy = policy.ok_or(SelectedSendFailure::StaleRequest)?;
         let (pcb_flags, pcb_tracer) = ctx
             .resident_ops
             .raw_process_trace_pair(&self.process.pid)
@@ -75147,14 +75805,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .get()
             .checked_add(1)
             .and_then(core::num::NonZeroU64::new);
-        self.process.selected_send = Some(SelectedSendHolder {
+        self.process.selected_send = Some(SelectedSendState::Ready(SelectedSendHolder {
             generation,
             resume_ip: self.process.ip,
+            site,
             provider_generation,
             target,
             routes,
             detach: None,
-        });
+            badarg_prepared: false,
+            policy,
+        }));
         Err(InterpError::SelectedSendRequested {
             request: SelectedSendRequest {
                 generation,
@@ -75172,10 +75833,71 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     #[cfg(feature = "term-heap-kernel-migration")]
     fn op_send(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        if let Some(port) = self.try_selected_port_send_opcode() {
-            return port;
+        if self.process.selected_send.is_some() {
+            return self.selected_process_send_opcode(None, SelectedSendSite::Opcode, None);
         }
-        self.selected_process_send_opcode()
+        let designator = {
+            let ctx = self
+                .proc_ctx
+                .as_deref()
+                .ok_or(SelectedSendFailure::StaleRequest)?;
+            let terms = ctx.term_context.ok_or(SelectedSendFailure::StaleRequest)?;
+            let target = self
+                .process
+                .x_regs
+                .first()
+                .copied()
+                .ok_or(SelectedSendFailure::StaleRequest)?;
+            decode_selected_send_designator(terms, &ctx.services, target)
+                .map_err(|()| SelectedSendFailure::StaleRequest)?
+        };
+        match designator {
+            SelectedSendDesignator::Process(target) => self.selected_process_send_opcode(
+                Some(target),
+                SelectedSendSite::Opcode,
+                Some(SelectedSendPolicy::default()),
+            ),
+            SelectedSendDesignator::Port { target, authored } => {
+                let operation = {
+                    let context = self
+                        .proc_ctx
+                        .as_deref()
+                        .and_then(|ctx| ctx.term_context)
+                        .ok_or(SelectedSendFailure::StaleRequest)?;
+                    let arguments = self
+                        .process
+                        .x_regs
+                        .get(..2)
+                        .ok_or(SelectedSendFailure::StaleRequest)?;
+                    let backend = DirectProcessBifTermBackend { arguments, context };
+                    let brand = NativeCallBrand::new();
+                    let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
+                    selected_port_bang_operation(args, 1).map_err(|failure| {
+                        InterpError::ResidentPortPrepublicationFailed { failure }
+                    })?
+                };
+                self.selected_process_send_opcode(
+                    Some(SelectedSendTarget::Port {
+                        port: target,
+                        authored,
+                        operation,
+                    }),
+                    SelectedSendSite::Opcode,
+                    Some(SelectedSendPolicy::default()),
+                )
+            }
+            SelectedSendDesignator::MalformedTuple => Err(self
+                .process
+                .request_bif_badarg_materialization("erlang", "send", 2)
+                .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)),
+            SelectedSendDesignator::InvalidTraceable => self.selected_process_send_opcode(
+                Some(SelectedSendTarget::InvalidTraceable {
+                    role: SelectedSendAuthoredTargetRole::TargetArgument,
+                }),
+                SelectedSendSite::Opcode,
+                Some(SelectedSendPolicy::default()),
+            ),
+        }
     }
 
     /// Default-runtime `send` opcode backed by the legacy raw-term mailbox
@@ -89534,7 +90256,7 @@ mod tests {
         assert!(
             queued
                 .iter()
-                .any(|s| matches!(&s.target, DistSendTarget::Pid(_))),
+                .any(|s| matches!(&s.target, DistSendTarget::Pid { .. })),
             "the remote pid send routes as a Pid dist target"
         );
     }
@@ -97221,6 +97943,7 @@ mod tests {
     /// `Dispatcher::run` consumes it at slot entry via `process.exception.take()`
     /// before executing any instruction. This test verifies the basic store path
     /// without a running dispatcher.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn set_exception_populates_field() {
         let mut process = make_process();
@@ -97245,6 +97968,7 @@ mod tests {
     ///
     /// With no catch frame, an uncaught exception propagates out of `run()` as
     /// `InterpError::Exception`. The `Return` instruction at ip=0 is never reached.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn dispatcher_drains_pending_exception_at_slot_entry() {
         let bif_table = BifTable::new();

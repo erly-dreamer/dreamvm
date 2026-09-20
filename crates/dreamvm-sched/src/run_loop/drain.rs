@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use dreamvm_error::{Class as ExceptionClass, Exception, MailboxAwait};
+use dreamvm_error::{Class as ExceptionClass, Exception};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::MailboxAwait;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
     ResumeContext, ResumeContextTerminal, ResumeDestination, ResumeDisposition, ResumeFailure,
@@ -779,6 +781,13 @@ fn selected_spawn_terminal_plan(
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedMailboxAwaitServiceOutcome {
+    Complete,
+    Progress,
+    Retry,
+}
+
 impl Scheduler {
     /// Enforce queue backstops for fiber process homes before their poller can
     /// consume a delivery. Fibers do not pass through the ordinary bytecode
@@ -1066,7 +1075,8 @@ impl Scheduler {
             {
                 break;
             }
-            match self.kernel.drain_selected_resident_staging(&pid) {
+            let outcome = self.kernel.drain_selected_resident_staging(&pid);
+            match outcome {
                 crate::process_kernel::ResidentStagedDrainOutcome::Missing => {}
                 crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
                 | crate::process_kernel::ResidentStagedDrainOutcome::Parked => {
@@ -1164,6 +1174,18 @@ impl Scheduler {
         // `Runnable`; restore the fiber's authoritative `TrapWaiting`
         // state before publishing it.
         if self.route_fiber_trap_wake(pid) {
+            return true;
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if status == ProcessStatus::TrapWaiting
+            && self
+                .kernel
+                .with_resident(pid, |process| {
+                    process.selected_mailbox_await_status().is_some()
+                })
+                .unwrap_or(false)
+        {
+            self.nominate_selected_receive_removal_service(pid, 0);
             return true;
         }
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -1442,7 +1464,11 @@ impl Scheduler {
         pid: &DreamPid,
         attempt: u8,
     ) {
-        let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(attempt);
+        let delay = if attempt == 0 {
+            0
+        } else {
+            crate::process_kernel::selected_owner_exit_retry_delay_ms(attempt)
+        };
         let deadline = dreamvm_timer::now_ms().saturating_add(delay);
         match self
             .kernel
@@ -1496,6 +1522,88 @@ impl Scheduler {
             | ProcessStatus::TrapWaiting
             | ProcessStatus::Hibernated
             | ProcessStatus::Suspended => false,
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn service_selected_mailbox_await(
+        &mut self,
+        pid: &DreamPid,
+    ) -> SelectedMailboxAwaitServiceOutcome {
+        if self.kernel.resident_has_pending_owner_exit(pid) {
+            return SelectedMailboxAwaitServiceOutcome::Complete;
+        }
+        match self.fold_parked_signals(pid) {
+            ParkedFoldOutcome::Terminated => {
+                return SelectedMailboxAwaitServiceOutcome::Complete;
+            }
+            ParkedFoldOutcome::Yielded => return SelectedMailboxAwaitServiceOutcome::Retry,
+            ParkedFoldOutcome::Drained => {}
+        }
+        if self.kernel.resident_has_pending_owner_exit(pid) {
+            return SelectedMailboxAwaitServiceOutcome::Complete;
+        }
+        if self
+            .kernel
+            .with_resident(
+                pid,
+                dreamvm_process::Process::has_pending_selected_system_tasks,
+            )
+            .unwrap_or(false)
+            && !self.service_selected_parked_system_tasks(pid)
+        {
+            return SelectedMailboxAwaitServiceOutcome::Retry;
+        }
+        if self.kernel.resident_has_pending_owner_exit(pid) {
+            return SelectedMailboxAwaitServiceOutcome::Complete;
+        }
+        let mailbox_holder = self
+            .kernel
+            .with_resident(pid, |process| {
+                process.selected_mailbox_await_status().is_some()
+                    && process.trap_wants_mailbox
+                    && process.pending_trap.is_none()
+                    && matches!(
+                        process.status,
+                        ProcessStatus::TrapWaiting | ProcessStatus::Runnable
+                    )
+            })
+            .unwrap_or(false);
+        if !mailbox_holder {
+            return SelectedMailboxAwaitServiceOutcome::Complete;
+        }
+        self.kernel.with_rescheduled_resident_mut(pid, |process| {
+            process.status = ProcessStatus::TrapWaiting;
+        });
+        match self.kernel.drive_selected_mailbox_await_for(pid) {
+            crate::process_kernel::SelectedMailboxAwaitDrive::Absent
+            | crate::process_kernel::SelectedMailboxAwaitDrive::Parked => {
+                SelectedMailboxAwaitServiceOutcome::Complete
+            }
+            crate::process_kernel::SelectedMailboxAwaitDrive::Progress => {
+                SelectedMailboxAwaitServiceOutcome::Progress
+            }
+            crate::process_kernel::SelectedMailboxAwaitDrive::Retry => {
+                SelectedMailboxAwaitServiceOutcome::Retry
+            }
+            crate::process_kernel::SelectedMailboxAwaitDrive::Installed => {
+                let _ = self.kernel.ensure_beam_queued(pid, false);
+                SelectedMailboxAwaitServiceOutcome::Complete
+            }
+            crate::process_kernel::SelectedMailboxAwaitDrive::Fatal { incident: None } => {
+                self.terminate_process_immediately(pid, ExitReason::SystemLimit);
+                SelectedMailboxAwaitServiceOutcome::Complete
+            }
+            crate::process_kernel::SelectedMailboxAwaitDrive::Fatal {
+                incident: Some(incident),
+            } => {
+                self.terminate_process_immediately_with_incident(
+                    pid,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
+                SelectedMailboxAwaitServiceOutcome::Complete
+            }
         }
     }
 
@@ -1616,6 +1724,41 @@ impl Scheduler {
                 break;
             };
             let pid = observed.pid().clone();
+            if observed.retry.kind
+                == crate::resident_store::PendingResidentServiceKind::ReceiveRemoval
+                && self
+                    .kernel
+                    .with_resident(&pid, |process| {
+                        process.selected_mailbox_await_status().is_some()
+                    })
+                    .unwrap_or(false)
+            {
+                let (next_attempt, delay) = match self.service_selected_mailbox_await(&pid) {
+                    SelectedMailboxAwaitServiceOutcome::Complete => {
+                        let _ = self.kernel.complete_pending_resident_service(&observed);
+                        continue;
+                    }
+                    SelectedMailboxAwaitServiceOutcome::Progress => (0, 0),
+                    SelectedMailboxAwaitServiceOutcome::Retry => {
+                        let next_attempt = observed.retry.attempt.saturating_add(1);
+                        let delay =
+                            crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
+                        (next_attempt, delay)
+                    }
+                };
+                let deadline = now.saturating_add(delay);
+                match self
+                    .kernel
+                    .renew_pending_resident_service(&observed, next_attempt, deadline)
+                {
+                    Ok(()) | Err(crate::resident_store::ResidentSeatError::StaleDirectory) => {}
+                    Err(error) => {
+                        panic!("a mailbox-await Service retained Store authority: {error:?}")
+                    }
+                }
+                self.schedule_timer_wake(delay);
+                continue;
+            }
             if matches!(
                 observed.retry.kind,
                 crate::resident_store::PendingResidentServiceKind::LexicalSemantic
@@ -1624,6 +1767,7 @@ impl Scheduler {
                 || self.kernel.resident_has_staged_system_task_request(&pid))
             {
                 if self.wake_lexical_semantic_service(&pid) {
+                    let _ = self.kernel.complete_pending_resident_service(&observed);
                     continue;
                 }
                 let next_attempt = observed.retry.attempt.saturating_add(1);
@@ -1659,7 +1803,37 @@ impl Scheduler {
                             "resident service committed after contained owner retirement panic"
                         );
                     }
-                    self.finish_drained_resident_signal_wakeup(&pid, true)
+                    if self
+                        .kernel
+                        .with_resident(&pid, |process| {
+                            process.selected_mailbox_await_status().is_some()
+                        })
+                        .unwrap_or(false)
+                    {
+                        match self.service_selected_mailbox_await(&pid) {
+                            SelectedMailboxAwaitServiceOutcome::Complete => true,
+                            SelectedMailboxAwaitServiceOutcome::Retry => false,
+                            SelectedMailboxAwaitServiceOutcome::Progress => {
+                                match self.kernel.renew_pending_resident_service(
+                                    &observed,
+                                    0,
+                                    now,
+                                ) {
+                                    Ok(())
+                                    | Err(
+                                        crate::resident_store::ResidentSeatError::StaleDirectory,
+                                    ) => {}
+                                    Err(error) => panic!(
+                                        "a progressing mailbox-await Service retained Store authority: {error:?}"
+                                    ),
+                                }
+                                self.schedule_timer_wake(0);
+                                continue;
+                            }
+                        }
+                    } else {
+                        self.finish_drained_resident_signal_wakeup(&pid, true)
+                    }
                 }
                 crate::process_kernel::ResidentStagedDrainOutcome::IntrospectBoundary {
                     retirement_incident,
@@ -1670,7 +1844,37 @@ impl Scheduler {
                             "resident introspection prefix committed after contained owner retirement panic"
                         );
                     }
-                    self.finish_drained_resident_signal_wakeup(&pid, true)
+                    if self
+                        .kernel
+                        .with_resident(&pid, |process| {
+                            process.selected_mailbox_await_status().is_some()
+                        })
+                        .unwrap_or(false)
+                    {
+                        match self.service_selected_mailbox_await(&pid) {
+                            SelectedMailboxAwaitServiceOutcome::Complete => true,
+                            SelectedMailboxAwaitServiceOutcome::Retry => false,
+                            SelectedMailboxAwaitServiceOutcome::Progress => {
+                                match self.kernel.renew_pending_resident_service(
+                                    &observed,
+                                    0,
+                                    now,
+                                ) {
+                                    Ok(())
+                                    | Err(
+                                        crate::resident_store::ResidentSeatError::StaleDirectory,
+                                    ) => {}
+                                    Err(error) => panic!(
+                                        "a progressing mailbox-await Service retained Store authority: {error:?}"
+                                    ),
+                                }
+                                self.schedule_timer_wake(0);
+                                continue;
+                            }
+                        }
+                    } else {
+                        self.finish_drained_resident_signal_wakeup(&pid, true)
+                    }
                 }
             };
 
@@ -4301,7 +4505,6 @@ impl Scheduler {
         if self.kernel.native_drivers_are_empty() {
             return;
         }
-
         let pending_work_defaults = self.kernel.state().pending_work_defaults().get();
         let queue_checks_armed =
             !pending_work_defaults.is_empty() || self.kernel.has_pending_work_limited_residents();
@@ -8859,7 +9062,10 @@ impl Scheduler {
                     .state_mut()
                     .pending_dist_sends
                     .push(PendingDistSend::new(
-                        DistSendTarget::Pid(target),
+                        DistSendTarget::Pid {
+                            pid: target,
+                            priority: false,
+                        },
                         from,
                         msg,
                         None,
@@ -8875,7 +9081,11 @@ impl Scheduler {
                     .state_mut()
                     .pending_dist_sends
                     .push(PendingDistSend::new(
-                        DistSendTarget::RegName { name, node },
+                        DistSendTarget::RegName {
+                            name,
+                            node,
+                            priority: false,
+                        },
                         from,
                         msg,
                         None,

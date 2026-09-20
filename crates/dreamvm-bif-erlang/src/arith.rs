@@ -21,7 +21,14 @@
 //! `rem/2`'s result sign follows the dividend (same as Rust `i64 %` and
 //! `BigInt %`).
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
+    NativeOutcome, TermNumber,
+};
 use dreamvm_error::Exception;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
 use dreamvm_term::{ReprView, Term, bigint_to_f64};
 use num_bigint::BigInt as NumBigInt;
 
@@ -215,6 +222,454 @@ pub fn bif_sub(a: Term, b: Term) -> Result<Term, Exception> {
                 Err(Exception::badarith_no_interner())
             }
         }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedBinaryArithmetic {
+    Add,
+    Subtract,
+    Multiply,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn apply_selected_binary_arithmetic(
+    left: Option<TermNumber>,
+    right: Option<TermNumber>,
+    operation: SelectedBinaryArithmetic,
+) -> Result<TermNumber, ExceptionSpec> {
+    let (Some(left), Some(right)) = (left, right) else {
+        return Err(ExceptionSpec::Badarith);
+    };
+    let result = match (left, right) {
+        (TermNumber::Integer(left), TermNumber::Integer(right)) => {
+            TermNumber::Integer(match operation {
+                SelectedBinaryArithmetic::Add => left + right,
+                SelectedBinaryArithmetic::Subtract => left - right,
+                SelectedBinaryArithmetic::Multiply => left * right,
+            })
+        }
+        (left, right) => {
+            let left = match left {
+                TermNumber::Integer(value) => int_to_f64(&value),
+                TermNumber::Float(value) => value,
+            };
+            let right = match right {
+                TermNumber::Integer(value) => int_to_f64(&value),
+                TermNumber::Float(value) => value,
+            };
+            TermNumber::Float(match operation {
+                SelectedBinaryArithmetic::Add => left + right,
+                SelectedBinaryArithmetic::Subtract => left - right,
+                SelectedBinaryArithmetic::Multiply => left * right,
+            })
+        }
+    };
+    if matches!(result, TermNumber::Float(value) if !value.is_finite()) {
+        Err(ExceptionSpec::Badarith)
+    } else {
+        Ok(result)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_projection_exception(rejection: RegionSetTermProjectionRejection) -> ExceptionSpec {
+    match rejection {
+        RegionSetTermProjectionRejection::Allocation => ExceptionSpec::SystemLimit,
+        RegionSetTermProjectionRejection::OwnerStorageMalformed
+        | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+        | RegionSetTermProjectionRejection::TraversalControlMismatch => ExceptionSpec::RustPanic,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_access_exception(rejection: BifArgAccessRejection) -> ExceptionSpec {
+    match rejection {
+        BifArgAccessRejection::Projection(rejection) => selected_projection_exception(rejection),
+        BifArgAccessRejection::OutOfRange { .. }
+        | BifArgAccessRejection::Resident(_)
+        | BifArgAccessRejection::BackendInvariant => ExceptionSpec::RustPanic,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_install_exception(rejection: NativeCallInstallRejection) -> ExceptionSpec {
+    match rejection {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_binary_arithmetic<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    operation: SelectedBinaryArithmetic,
+) -> NativeOutcome<'call> {
+    let operands = args.with_term_ref_pair(0, 1, |left, right| {
+        Ok::<_, RegionSetTermProjectionRejection>((left.as_number()?, right.as_number()?))
+    });
+    let result = match operands {
+        Ok(Ok((left, right))) => apply_selected_binary_arithmetic(left, right, operation),
+        Ok(Err(rejection)) => Err(selected_projection_exception(rejection)),
+        Err(rejection) => Err(selected_access_exception(rejection)),
+    };
+    let result = match result {
+        Ok(result) => result,
+        Err(exception) => {
+            return call.raise(exception).expect(
+                "a rejected arithmetic projection leaves the exception terminal available",
+            );
+        }
+    };
+    match call.return_built(args, &[], move |builder| {
+        let value = match result {
+            TermNumber::Integer(value) => builder.bigint(value)?,
+            TermNumber::Float(value) => builder.float(value)?,
+        };
+        builder.select(value)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(selected_install_exception(rejection))
+            .expect("a rejected arithmetic build leaves the exception terminal available"),
+    }
+}
+
+/// Selected lexical `erlang:+/2` implementation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "+", arity = 2, cost = 2)]
+pub fn bif_add_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    selected_binary_arithmetic(call, args, SelectedBinaryArithmetic::Add)
+}
+
+/// Selected lexical `erlang:-/2` implementation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "-", arity = 2, cost = 2)]
+pub fn bif_sub_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    selected_binary_arithmetic(call, args, SelectedBinaryArithmetic::Subtract)
+}
+
+/// Selected lexical `erlang:*/2` implementation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "*", arity = 2, cost = 2)]
+pub fn bif_mul_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    selected_binary_arithmetic(call, args, SelectedBinaryArithmetic::Multiply)
+}
+
+/// Exercise selected arithmetic semantics and typed terminal-failure mapping.
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[doc(hidden)]
+pub fn test_selected_arithmetic_boundary() {
+    selected_test_support::exercise_selected_arithmetic_boundary();
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+mod selected_test_support {
+    use super::*;
+    use dreamvm_bif_traits::{
+        NativeCallBackend, NativeCallBackendRejection, NativeCallBrand, RegionTermRefPairVisitor,
+        RegionTermRefVisitor, TermScope, TermScopeBackend,
+    };
+    use dreamvm_term::{
+        ExecutionWord, PreparedTermBuildPlan, RegionSetOwner, RegionSetPinnedTerm,
+        SchedulerTermLease, VmIdentityDomain, VmIdentityRuntimeOwner, execution_word_proof,
+    };
+
+    struct RejectingArgs(BifArgAccessRejection);
+
+    impl TermScopeBackend for RejectingArgs {
+        fn argument_count(&self) -> usize {
+            2
+        }
+
+        fn with_argument(
+            &self,
+            _index: usize,
+            _visitor: &mut dyn RegionTermRefVisitor,
+        ) -> Result<(), BifArgAccessRejection> {
+            Err(self.0.clone())
+        }
+
+        fn with_argument_pair(
+            &self,
+            _left: usize,
+            _right: usize,
+            _visitor: &mut dyn RegionTermRefPairVisitor,
+        ) -> Result<(), BifArgAccessRejection> {
+            Err(self.0.clone())
+        }
+
+        fn argument_structural_len(&self, _index: usize) -> Result<u32, BifArgAccessRejection> {
+            Err(self.0.clone())
+        }
+    }
+
+    struct ResidentArgs {
+        owner: RegionSetOwner,
+        lease: SchedulerTermLease,
+        words: [ExecutionWord; 2],
+    }
+
+    impl TermScopeBackend for ResidentArgs {
+        fn argument_count(&self) -> usize {
+            self.words.len()
+        }
+
+        fn with_argument(
+            &self,
+            index: usize,
+            visitor: &mut dyn RegionTermRefVisitor,
+        ) -> Result<(), BifArgAccessRejection> {
+            let word = *self
+                .words
+                .get(index)
+                .ok_or(BifArgAccessRejection::OutOfRange {
+                    index,
+                    len: self.words.len(),
+                })?;
+            self.owner
+                .with_term_ref(&self.lease, word, |value| visitor.visit(value))
+                .map_err(BifArgAccessRejection::Resident)
+        }
+
+        fn with_argument_pair(
+            &self,
+            left: usize,
+            right: usize,
+            visitor: &mut dyn RegionTermRefPairVisitor,
+        ) -> Result<(), BifArgAccessRejection> {
+            let left_word = *self
+                .words
+                .get(left)
+                .ok_or(BifArgAccessRejection::OutOfRange {
+                    index: left,
+                    len: self.words.len(),
+                })?;
+            let right_word = *self
+                .words
+                .get(right)
+                .ok_or(BifArgAccessRejection::OutOfRange {
+                    index: right,
+                    len: self.words.len(),
+                })?;
+            self.owner
+                .with_term_ref(&self.lease, left_word, |left_value| {
+                    self.owner
+                        .with_term_ref(&self.lease, right_word, |right_value| {
+                            visitor.visit(left_value, right_value)
+                        })
+                        .expect("the paired right arithmetic argument remains resident")
+                })
+                .map_err(BifArgAccessRejection::Resident)
+        }
+
+        fn argument_structural_len(&self, index: usize) -> Result<u32, BifArgAccessRejection> {
+            if index < self.words.len() {
+                Ok(1)
+            } else {
+                Err(BifArgAccessRejection::OutOfRange {
+                    index,
+                    len: self.words.len(),
+                })
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum BuildDisposition {
+        Accept,
+        Allocation,
+        Invariant,
+    }
+
+    struct RecordingCall {
+        build_disposition: BuildDisposition,
+        build_attempts: usize,
+        exception: Option<ExceptionSpec>,
+    }
+
+    impl NativeCallBackend for RecordingCall {
+        fn retain_pin(
+            &mut self,
+            _value: RegionSetPinnedTerm,
+        ) -> Result<usize, NativeCallBackendRejection> {
+            Err(NativeCallBackendRejection::Invariant)
+        }
+
+        fn install_return_argument(&mut self, _index: usize) -> bool {
+            false
+        }
+
+        fn install_return_term(&mut self, _value: RegionSetPinnedTerm) -> bool {
+            false
+        }
+
+        fn install_return_build(
+            &mut self,
+            _arguments: &[usize],
+            _pins: &[usize],
+            _plan: PreparedTermBuildPlan,
+        ) -> Result<(), NativeCallBackendRejection> {
+            self.build_attempts += 1;
+            match self.build_disposition {
+                BuildDisposition::Accept => Ok(()),
+                BuildDisposition::Allocation => Err(NativeCallBackendRejection::Allocation),
+                BuildDisposition::Invariant => Err(NativeCallBackendRejection::Invariant),
+            }
+        }
+
+        fn install_exception(
+            &mut self,
+            exception: ExceptionSpec,
+            _value: Option<RegionSetPinnedTerm>,
+        ) -> bool {
+            self.exception = Some(exception);
+            true
+        }
+    }
+
+    fn resident_small_args(left: i64, right: i64) -> ResidentArgs {
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let owner = RegionSetOwner::new_empty(&lease).unwrap();
+        let proof = execution_word_proof();
+        ResidentArgs {
+            owner,
+            lease,
+            words: [proof.small(left).unwrap(), proof.small(right).unwrap()],
+        }
+    }
+
+    fn run_selected_add(
+        arguments: &dyn TermScopeBackend,
+        build_disposition: BuildDisposition,
+    ) -> (bool, RecordingCall) {
+        let brand = NativeCallBrand::new();
+        let scope = TermScope::from_backend(&brand, arguments);
+        let args = BifArgs::from_scope(scope);
+        let mut backend = RecordingCall {
+            build_disposition,
+            build_attempts: 0,
+            exception: None,
+        };
+        let mut call = NativeCall::from_backend(&brand, &mut backend);
+        let returned = matches!(
+            bif_add_selected_inner(&mut call, args),
+            NativeOutcome::Return(_)
+        );
+        drop(call);
+        (returned, backend)
+    }
+
+    pub(super) fn exercise_selected_arithmetic_boundary() {
+        let max = NumBigInt::from(i64::MAX);
+        assert_eq!(
+            apply_selected_binary_arithmetic(
+                Some(TermNumber::Integer(max.clone())),
+                Some(TermNumber::Integer(NumBigInt::from(1))),
+                SelectedBinaryArithmetic::Add,
+            ),
+            Ok(TermNumber::Integer(max.clone() + 1)),
+        );
+        assert_eq!(
+            apply_selected_binary_arithmetic(
+                Some(TermNumber::Integer(NumBigInt::from(i64::MIN))),
+                Some(TermNumber::Integer(NumBigInt::from(1))),
+                SelectedBinaryArithmetic::Subtract,
+            ),
+            Ok(TermNumber::Integer(NumBigInt::from(i64::MIN) - 1)),
+        );
+        assert_eq!(
+            apply_selected_binary_arithmetic(
+                Some(TermNumber::Integer(max.clone())),
+                Some(TermNumber::Integer(NumBigInt::from(2))),
+                SelectedBinaryArithmetic::Multiply,
+            ),
+            Ok(TermNumber::Integer(max * 2)),
+        );
+        assert_eq!(
+            apply_selected_binary_arithmetic(
+                Some(TermNumber::Float(1.5)),
+                Some(TermNumber::Integer(NumBigInt::from(2))),
+                SelectedBinaryArithmetic::Add,
+            ),
+            Ok(TermNumber::Float(3.5)),
+        );
+        assert_eq!(
+            apply_selected_binary_arithmetic(
+                None,
+                Some(TermNumber::Integer(NumBigInt::from(1))),
+                SelectedBinaryArithmetic::Add,
+            ),
+            Err(ExceptionSpec::Badarith),
+        );
+        assert_eq!(
+            apply_selected_binary_arithmetic(
+                Some(TermNumber::Float(f64::MAX)),
+                Some(TermNumber::Float(2.0)),
+                SelectedBinaryArithmetic::Multiply,
+            ),
+            Err(ExceptionSpec::Badarith),
+        );
+
+        let allocation = RejectingArgs(BifArgAccessRejection::Projection(
+            RegionSetTermProjectionRejection::Allocation,
+        ));
+        let (_, backend) = run_selected_add(&allocation, BuildDisposition::Accept);
+        assert_eq!(backend.exception, Some(ExceptionSpec::SystemLimit));
+        assert_eq!(backend.build_attempts, 0);
+
+        let malformed = RejectingArgs(BifArgAccessRejection::Projection(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed,
+        ));
+        let (_, backend) = run_selected_add(&malformed, BuildDisposition::Accept);
+        assert_eq!(backend.exception, Some(ExceptionSpec::RustPanic));
+        assert_eq!(backend.build_attempts, 0);
+
+        let arguments = resident_small_args(40, 2);
+        let (_, refused) = run_selected_add(&arguments, BuildDisposition::Allocation);
+        assert_eq!(refused.build_attempts, 1);
+        assert_eq!(refused.exception, Some(ExceptionSpec::SystemLimit));
+
+        let (returned, accepted) = run_selected_add(&arguments, BuildDisposition::Accept);
+        assert!(returned);
+        assert_eq!(accepted.build_attempts, 1);
+        assert_eq!(accepted.exception, None);
+
+        let (_, invalid) = run_selected_add(&arguments, BuildDisposition::Invariant);
+        assert_eq!(invalid.build_attempts, 1);
+        assert_eq!(invalid.exception, Some(ExceptionSpec::RustPanic));
+
+        assert_eq!(
+            selected_install_exception(NativeCallInstallRejection::Build(
+                RegionSetTermBuildRejection::Capacity,
+            )),
+            ExceptionSpec::SystemLimit,
+        );
+        assert_eq!(
+            selected_install_exception(NativeCallInstallRejection::Build(
+                RegionSetTermBuildRejection::InvalidBuiltTerm,
+            )),
+            ExceptionSpec::RustPanic,
+        );
     }
 }
 

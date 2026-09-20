@@ -96,7 +96,10 @@ fn debugger_send_uses_nif_trace_law_and_preflights_before_detach() {
     );
     let detach = position(prepare, ".detach_owned_term_cohort(lease, &roots)");
     assert!(reserve_roots < detach && reserve_trace < detach);
-    assert!(prepare.contains("ResidentOwnedSendPayload::new(payload, None)"));
+    assert!(
+        prepare.contains("ResidentSendFinishedPayload::Process(ResidentOwnedSendPayload::new(")
+    );
+    assert!(prepare.contains("payload, None"));
     assert!(prepare.contains("seq_trace_event: None"));
     assert!(!prepare.contains("seq_trace_token"));
 
@@ -127,7 +130,7 @@ fn debugger_send_revalidates_then_commits_trace_payload_and_result() {
         "prepare_running_process_bif_postpublication_containment()",
     );
     let ordinary = position(finish, "for event in ordinary");
-    let payload = position(finish, "match payload");
+    let payload = ordinary + position(&finish[ordinary..], "match payload");
     let result = position(finish, "complete_runtime_debugger_send(");
     assert!(holder_check < result_prepare && result_prepare < containment);
     assert!(containment < ordinary && ordinary < payload && payload < result);

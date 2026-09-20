@@ -619,7 +619,6 @@ fn selected_lexical_call_and_settlement_are_word_free_and_complete() {
         "Info",
         "GetData",
         "SetData",
-        "Send",
         "Monitor",
         "Demonitor",
         "Unlink",
@@ -635,7 +634,6 @@ fn selected_lexical_call_and_settlement_are_word_free_and_complete() {
     }
     assert!(call.contains("source: OwnedTerm"));
     assert!(call.contains("reason: OwnedTerm"));
-    assert!(call.contains("return_value: ResidentPortSendReturn"));
     assert!(call.contains("target: ResidentPortOpen"));
     assert!(call.contains("registered_name: Option<AtomIndex>"));
 
@@ -648,10 +646,6 @@ fn selected_lexical_call_and_settlement_are_word_free_and_complete() {
     }
     assert!(!open.contains("Term"));
     assert!(!open.contains("OffHeapTerm"));
-
-    let send_return = declaration_body(SELECTED_SOURCE, "pub enum ResidentPortSendReturn");
-    assert!(send_return.contains("Message(OwnedTerm)"));
-    assert!(send_return.contains("Ok"));
 
     let settlement = declaration_body(SELECTED_SOURCE, "pub enum ResidentPortSettlementPlan");
     for terminal in [

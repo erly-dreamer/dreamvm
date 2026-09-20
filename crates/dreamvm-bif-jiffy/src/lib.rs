@@ -133,6 +133,23 @@ pub use encode::ENCODE_COST;
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use selected::{DECODE_COST, ENCODE_COST};
 
+/// Retain the selected Jiffy lexical provider in the final binary.
+///
+/// The facade calls this link-only anchor before collecting distributed
+/// inventory. No dispatch table or continuation is constructed here.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use]
+pub fn selected_stateless_bif_link_anchor() -> usize {
+    let providers = [
+        selected::bif_encode_selected_shim as *const (),
+        selected::bif_encode2_selected_shim as *const (),
+        selected::bif_decode_selected_shim as *const (),
+        selected::bif_decode2_selected_shim as *const (),
+    ];
+    core::hint::black_box(providers).len()
+}
+
 // ---------------------------------------------------------------------------
 // BIF entry point: jiffy:encode/1
 // ---------------------------------------------------------------------------

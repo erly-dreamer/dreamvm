@@ -1929,6 +1929,16 @@ exit, and either resumes or re-parks. Matching remains ref-based at the tuple
 positions defined by ADR 0031; arbitrary user predicates do not run in the
 scheduler's mailbox path.
 
+The selected terminal takes the complete await state and consumes its
+process-owned recipe once. It prepares the receive trace and destination
+result before atomically removing the matched message, reply alias, monitor,
+and timer. A destination refusal restores the same prepared terminal and does
+not resend the system request; caller cancellation and shutdown retire every
+part without invoking the recipe. `dreamvm_native:get_state/1,2` exercises
+message, timeout, target-exit, disconnected-remote, cancellation, and retained
+root paths through this terminal. The default composition retains its legacy
+raw callback and owning-term result authority.
+
 Selected typed delivery and Eval decoding remain on the suspended fiber stack.
 Each bounded decoder slice may request `DecodeYield`; the scheduler records
 only a source-free `EffectDone` park and republishes the trap for one later
@@ -2204,6 +2214,19 @@ publication state, retains the complete running or taskless root inventory
 while importing an owner or building a closed native recipe, and wakes through
 the existing resident disposition. Default drains retain the legacy
 detached-term ABI.
+
+Selected BEAM sends use one destination transaction for the `Send` opcode and
+`erlang:send/2,3`. It retains the authored target for ordinary tracing while
+sequential tracing names the resolved receiver, and admits the payload, return
+value, trace message, and token update before any visible effect. Dead local
+pids alone emit the `send_to_non_existing_process` operation. Missing names,
+inactive aliases, remote references, tuple ports, and invalid targets preserve
+OTP's distinct drop, distribution, port, trace, and `badarg` laws. Invalid
+options and an unconnected `[noconnect]` return stop before trace, token, or
+distribution publication. Priority survives local pid, registered name, or
+eligible alias settlement and the corresponding remote target families. The
+default composition retains the legacy staging path and its explicit
+pre-effect divergences.
 
 Selected inbound distribution uses the same destination terminal. The
 scheduler withdraws exactly one durable distribution-inbox head, resolves a

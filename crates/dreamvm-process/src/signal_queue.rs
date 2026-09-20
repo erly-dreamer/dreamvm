@@ -168,6 +168,23 @@ impl SystemTaskKind {
 // Signal
 // ---------------------------------------------------------------------------
 
+/// Authority class retained by one selected process-exit signal.
+///
+/// Local producers must prove that the source PID belongs to the current VM
+/// when the signal is folded. Distribution ingress validates its remote
+/// source against the connection before publication and retains that distinct
+/// qualification here, so the later owner-local fold does not mistake a
+/// legitimate external PID for an unvalidated local source.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ResidentSignalExitOrigin {
+    /// A VM-local producer whose source PID must validate against this VM.
+    LocalSource,
+    /// An external source already validated by distribution ingress.
+    ValidatedInboundDistribution,
+}
+
 /// A typed process signal queued for preemptive delivery.
 ///
 /// Signals are drained at `LoopRec` boundaries by the interpreter before
@@ -205,6 +222,10 @@ pub enum Signal {
     Exit {
         /// The PID that sent or originated the exit signal.
         from: Pid,
+        /// The authority which qualified `from` before this signal entered the
+        /// destination-owned queue.
+        #[cfg(feature = "term-heap-kernel-migration")]
+        origin: ResidentSignalExitOrigin,
         /// The exit reason.
         reason: ExitReason,
         /// Whether this signal originated from link propagation (true) or a
@@ -566,6 +587,8 @@ impl Signal {
         match self {
             Self::Exit {
                 from,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                origin,
                 reason,
                 link_exit,
                 normal_kills,
@@ -573,6 +596,8 @@ impl Signal {
                 priority,
             } => {
                 let _: &Pid = from;
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let _: &ResidentSignalExitOrigin = origin;
                 let _: &ExitReason = reason;
                 let _: &bool = link_exit;
                 let _: &bool = normal_kills;

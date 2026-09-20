@@ -4274,6 +4274,58 @@ pub enum ResidentFiberReceivePreparation {
     },
 }
 
+/// Why one selected native mailbox-await candidate could not advance.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ResidentMailboxAwaitPreparationFailure {
+    /// The independent mailbox coordinate or removal generation changed.
+    Candidate(crate::ResidentReceiveCandidateRejection),
+    /// The process owner rejected the lexical candidate projection.
+    Term(RegionSetTermRefRejection),
+    /// The candidate graph was malformed for the exact process owner.
+    Projection(RegionSetTermProjectionRejection),
+}
+
+/// One bounded step of the selected native mailbox-await scan.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ResidentMailboxAwaitPreparation {
+    /// Neither priority nor ordinary lane has another message.
+    Empty,
+    /// One unrelated message was inspected and the independent cursor advanced.
+    Advanced,
+    /// One watched reference matched and its message moved into the named
+    /// process-owned temporary root.
+    Matched {
+        /// Ordinal of the matching watched reference.
+        watched_index: usize,
+    },
+}
+
+/// Why one selected mailbox-await message projection could not be performed.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ResidentMailboxAwaitProjectionFailure {
+    /// The requested await generation or phase no longer owns a message root.
+    State,
+    /// The process owner rejected the lexical message root.
+    Term(RegionSetTermRefRejection),
+}
+
+/// Why one matched mailbox-await receive trace could not be prepared.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ResidentMailboxAwaitReceiveTracePreparationFailure {
+    /// The exact matched holder or inbox coordinate changed.
+    Candidate(crate::ResidentReceiveCandidateRejection),
+    /// The message and live trace label could not detach as one cohort.
+    Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure),
+}
+
 /// Why one selected classic-inet mailbox candidate could not be prepared.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
@@ -4330,6 +4382,10 @@ pub enum ResidentSendSourcePreparationFailure {
     Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure),
     /// The detached roles violated their one-backing or exact-arity contract.
     Cohort(dreamvm_term::OwnedTermCohortRejection),
+    /// The exact resident port-command tuple could not project its data role.
+    Projection(RegionSetTermProjectionRejection),
+    /// The already classified resident port-command tuple changed shape.
+    ShapeChanged,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -4383,6 +4439,52 @@ pub struct ResidentSendSourceDetachRequest {
     pub(crate) generation: core::num::NonZeroU64,
 }
 
+/// One named, already-inventoried authored send target source.
+///
+/// The selected scheduler may construct this value only from the exact source
+/// role retained by its running root inventory. The lower detach transaction
+/// consumes the word together with the message roots, so an arbitrary invalid
+/// send target can be reported by ordinary tracing before `badarg` without
+/// retaining an untracked resident word.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub struct ResidentSendAuthoredTargetSource {
+    word: ExecutionWord,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSendAuthoredTargetSource {
+    /// Bind the word selected by the scheduler's named target-argument role.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn from_inventoried_word(word: ExecutionWord) -> Self {
+        Self { word }
+    }
+}
+
+/// Whether one selected send attempt advances and emits sequential trace.
+///
+/// OTP applies this at the lower delivery boundary rather than deriving it
+/// from ordinary destination liveness. An expired alias still advances and
+/// emits SEND even though receiver-side validation drops the payload. A dead
+/// direct PID and a missing local `{Name, Node}` stop before the lower send and
+/// therefore suppress both token advancement and sequential output.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ResidentSendSeqTraceEffect {
+    AdvanceAndEmit,
+    SuppressBeforeDelivery,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSendSeqTraceEffect {
+    fn advances(self) -> bool {
+        matches!(self, Self::AdvanceAndEmit)
+    }
+}
+
 /// Move-only ordinary-send source transaction retained across scheduler turns.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -4392,12 +4494,18 @@ pub struct ResidentSendSourceDetachSession {
     prepared_token: Option<crate::process::PreparedResidentSeqTraceSend>,
     ordinary_trace_messages: Vec<OwnedTerm>,
     ordinary_trace_count: usize,
+    authored_trace_target_count: usize,
+    authored_trace_targets: Vec<OwnedTerm>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 enum ResidentSendDetachPayload {
     Resident,
     Owned(OwnedTerm),
+    Port {
+        project_command_data: bool,
+        include_message_return: bool,
+    },
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -4445,9 +4553,18 @@ impl ResidentOwnedSendSourcePreparationFailure {
 #[doc(hidden)]
 #[must_use = "a selected send source must publish or retire"]
 pub struct ResidentSendSources {
-    pub(crate) payload: ResidentOwnedSendPayload,
+    payload: ResidentSendFinishedPayload,
+    port_return_message: Option<OwnedTerm>,
     pub(crate) ordinary_trace_messages: Vec<OwnedTerm>,
     pub(crate) seq_trace_event: Option<(OwnedTerm, crate::OwnedSeqTraceToken)>,
+    pub(crate) authored_trace_targets: Vec<OwnedTerm>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+enum ResidentSendFinishedPayload {
+    Process(ResidentOwnedSendPayload),
+    Port(Option<OwnedTerm>),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -4460,11 +4577,63 @@ impl ResidentSendSources {
         ResidentOwnedSendPayload,
         Vec<OwnedTerm>,
         Option<(OwnedTerm, crate::OwnedSeqTraceToken)>,
+        Vec<OwnedTerm>,
     ) {
+        let Self {
+            payload,
+            port_return_message,
+            ordinary_trace_messages,
+            seq_trace_event,
+            authored_trace_targets,
+        } = self;
+        let ResidentSendFinishedPayload::Process(payload) = payload else {
+            panic!("a port-send source must use its purpose-specific terminal")
+        };
+        assert!(
+            port_return_message.is_none(),
+            "an ordinary send cannot retain a port return role"
+        );
         (
-            self.payload,
-            self.ordinary_trace_messages,
-            self.seq_trace_event,
+            payload,
+            ordinary_trace_messages,
+            seq_trace_event,
+            authored_trace_targets,
+        )
+    }
+
+    /// Split one exact port-command cohort without exposing a resident word.
+    ///
+    /// The command data is the sole port-effect source. The optional whole
+    /// message is present only when the lexical call returns that message.
+    /// Ordinary and sequential trace roles follow in their published order.
+    #[doc(hidden)]
+    pub fn into_port_parts(
+        self,
+    ) -> (
+        Option<OwnedTerm>,
+        Option<OwnedTerm>,
+        Vec<OwnedTerm>,
+        Option<(OwnedTerm, crate::OwnedSeqTraceToken)>,
+    ) {
+        let Self {
+            payload,
+            port_return_message,
+            ordinary_trace_messages,
+            seq_trace_event,
+            authored_trace_targets,
+        } = self;
+        let ResidentSendFinishedPayload::Port(command) = payload else {
+            panic!("an ordinary-send source must use its ordinary terminal")
+        };
+        assert!(
+            authored_trace_targets.is_empty(),
+            "a port send carries rootless authored trace identities"
+        );
+        (
+            command,
+            port_return_message,
+            ordinary_trace_messages,
+            seq_trace_event,
         )
     }
 }
@@ -4534,6 +4703,45 @@ fn commit_prepared_resident_receive_payload_from(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn commit_selected_mailbox_await_token(
+    process: &mut Process,
+    token: ResidentInboxMsgToken,
+    live_token: bool,
+    monitor: &DreamRef,
+) {
+    if let Some(delivered_monitor) = token.monitor_down_ref() {
+        assert_eq!(
+            delivered_monitor, monitor,
+            "a selected mailbox await commits only its exact monitor DOWN"
+        );
+    }
+    let token = token.into_seq_trace_token();
+    match token {
+        ResidentInboxMsgToken::Undefined => assert!(!live_token),
+        ResidentInboxMsgToken::Nil => {
+            assert!(!live_token);
+            process.flags.seq_trace_token = None;
+        }
+        ResidentInboxMsgToken::Token(token) => {
+            assert!(live_token);
+            let arriving_serial = ResidentSeqTraceMetadata::snapshot(&token).arriving_serial();
+            let rare = process
+                .rare
+                .as_deref_mut()
+                .expect("one selected mailbox await retains its cold state");
+            rare.seq_trace_lastcnt = arriving_serial;
+            if arriving_serial > rare.seq_trace_clock {
+                rare.seq_trace_clock = arriving_serial;
+            }
+            process.flags.seq_trace_token = Some(token);
+        }
+        ResidentInboxMsgToken::MonitorDown(_) => {
+            unreachable!("monitor-DOWN metadata was unwrapped")
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 fn commit_prepared_resident_receive_removal_from(
     process: &mut Process,
     prepared: PreparedResidentReceiveRemoval,
@@ -4561,7 +4769,7 @@ fn commit_prepared_resident_fiber_receive_removal_from(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn resident_fiber_ref_ordinal(
+fn resident_mailbox_ref_ordinal(
     value: RegionSetTermRef<'_>,
     refs: &[DreamRef],
 ) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
@@ -4605,7 +4813,7 @@ fn resident_fiber_receive_match(
     };
     let watched_index = message
         .with_tuple_element(reference_index, |reference| {
-            resident_fiber_ref_ordinal(reference, refs)
+            resident_mailbox_ref_ordinal(reference, refs)
         })?
         .transpose()?
         .flatten();
@@ -4629,6 +4837,27 @@ fn resident_fiber_receive_match(
         ResidentFiberReceiveMatchKind::Other
     };
     Ok(Some((watched_index, kind)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn resident_mailbox_await_match(
+    message: RegionSetTermRef<'_>,
+    refs: &[DreamRef],
+) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+    let Some(arity) = message.tuple_arity()? else {
+        return Ok(None);
+    };
+    let reference_index = match arity {
+        2 => 0,
+        3.. => 1,
+        _ => return Ok(None),
+    };
+    message
+        .with_tuple_element(reference_index, |reference| {
+            resident_mailbox_ref_ordinal(reference, refs)
+        })?
+        .transpose()
+        .map(Option::flatten)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -4858,6 +5087,128 @@ impl ProcessTermContext<'_> {
         })
     }
 
+    /// Inspect one bounded step of an independently cursor-selected native
+    /// mailbox await.
+    ///
+    /// A nonmatch advances only the purpose cursor. A match atomically moves
+    /// the payload into the process's one named mailbox-await root and leaves
+    /// a nil placeholder at the exact inbox coordinate. The trace token and
+    /// its label remain in that inbox entry until terminal commit.
+    #[doc(hidden)]
+    pub fn prepare_next_selected_mailbox_await(
+        &self,
+        process: &mut Process,
+        generation: core::num::NonZeroU64,
+        watched: &[DreamRef],
+    ) -> Result<ResidentMailboxAwaitPreparation, ResidentMailboxAwaitPreparationFailure> {
+        let Some(candidate) = process
+            .next_selected_mailbox_await_candidate(generation)
+            .map_err(ResidentMailboxAwaitPreparationFailure::Candidate)?
+        else {
+            return Ok(ResidentMailboxAwaitPreparation::Empty);
+        };
+        let classified = process
+            .inbox
+            .with_resident_mailbox_await_candidate_words(&candidate, |payload, live_trace| {
+                let mut matched = None;
+                self.with_term_ref(payload, &mut |message| {
+                    matched = Some(resident_mailbox_await_match(message, watched));
+                })
+                .map_err(ResidentMailboxAwaitPreparationFailure::Term)?;
+                let watched_index = matched
+                    .expect("one successful mailbox-await lend invokes its reader")
+                    .map_err(ResidentMailboxAwaitPreparationFailure::Projection)?;
+                Ok::<_, ResidentMailboxAwaitPreparationFailure>((
+                    watched_index,
+                    live_trace.is_some(),
+                ))
+            })
+            .map_err(ResidentMailboxAwaitPreparationFailure::Candidate)??;
+        let (Some(watched_index), live_token) = classified else {
+            process
+                .advance_selected_mailbox_await_candidate(generation, &candidate)
+                .map_err(ResidentMailboxAwaitPreparationFailure::Candidate)?;
+            return Ok(ResidentMailboxAwaitPreparation::Advanced);
+        };
+        process
+            .claim_selected_mailbox_await_candidate(generation, candidate, live_token)
+            .map_err(ResidentMailboxAwaitPreparationFailure::Candidate)?;
+        Ok(ResidentMailboxAwaitPreparation::Matched { watched_index })
+    }
+
+    /// Lend the exact matched-message root through one lexical owner borrow.
+    /// The callback cannot retain the resident view or any nested projection.
+    #[doc(hidden)]
+    pub fn with_selected_mailbox_await_message<R>(
+        &self,
+        process: &Process,
+        generation: core::num::NonZeroU64,
+        read: impl for<'term> FnOnce(RegionSetTermRef<'term>) -> R,
+    ) -> Result<R, ResidentMailboxAwaitProjectionFailure> {
+        let word = process
+            .selected_mailbox_await_message_word(generation)
+            .ok_or(ResidentMailboxAwaitProjectionFailure::State)?;
+        let mut read = Some(read);
+        let mut output = None;
+        self.with_term_ref(word, &mut |message| {
+            output =
+                Some(read.take().expect(
+                    "the mailbox-await lender invokes one lexical callback",
+                )(message));
+        })
+        .map_err(ResidentMailboxAwaitProjectionFailure::Term)?;
+        Ok(output.expect("one successful mailbox-await lend invokes its callback"))
+    }
+
+    /// Prepare the sole receive-trace source for one matched mailbox await.
+    ///
+    /// A live token detaches the process-owned message root and its private
+    /// inbox label as one immutable cohort. The message stays in its named
+    /// process root and the token stays behind the exact removal proof until
+    /// terminal commit. Successful preparation, including the no-trace case,
+    /// closes this one-shot boundary so destination retries retain the
+    /// returned owners instead of reprojecting or replaying the event.
+    #[doc(hidden)]
+    pub fn prepare_selected_mailbox_await_receive_trace(
+        &self,
+        process: &mut Process,
+        lease: &SchedulerTermLease,
+        generation: core::num::NonZeroU64,
+    ) -> Result<
+        Option<(OwnedTerm, crate::OwnedSeqTraceToken)>,
+        ResidentMailboxAwaitReceiveTracePreparationFailure,
+    > {
+        let trace = process
+            .with_selected_mailbox_await_receive_trace_words(generation, |message, live_trace| {
+                let Some((label, metadata)) = live_trace else {
+                    return Ok(None);
+                };
+                let cohort = self
+                    .detach_owned_term_cohort(lease, &[message, label])
+                    .map_err(ResidentMailboxAwaitReceiveTracePreparationFailure::Detach)?;
+                let mut roles = cohort.into_terms();
+                let message = roles
+                    .next()
+                    .expect("a mailbox-await trace cohort retains its message");
+                let label = roles
+                    .next()
+                    .expect("a mailbox-await trace cohort retains its live label");
+                assert!(
+                    roles.next().is_none(),
+                    "a mailbox-await trace cohort consumes every declared role"
+                );
+                Ok(Some((
+                    message,
+                    crate::OwnedSeqTraceToken::new(label, metadata),
+                )))
+            })
+            .map_err(ResidentMailboxAwaitReceiveTracePreparationFailure::Candidate)??;
+        process
+            .mark_selected_mailbox_await_receive_trace_prepared(generation)
+            .map_err(ResidentMailboxAwaitReceiveTracePreparationFailure::Candidate)?;
+        Ok(trace)
+    }
+
     /// Detach every role required by one selected ordinary send exactly once.
     ///
     /// The message root is deliberately repeated for payload publication,
@@ -4873,9 +5224,20 @@ impl ProcessTermContext<'_> {
         lease: &SchedulerTermLease,
         message: ExecutionWord,
         ordinary_trace_count: usize,
+        seq_trace_effect: ResidentSendSeqTraceEffect,
+        authored_trace_target: Option<ResidentSendAuthoredTargetSource>,
     ) -> Result<ResidentSendSourceDetachSession, ResidentSendSourcePreparationFailure> {
+        let include_seq_trace = seq_trace_effect.advances();
+        let sequential_roles = if include_seq_trace { 3 } else { 0 };
+        let authored_trace_target_count = if authored_trace_target.is_some() {
+            ordinary_trace_count
+        } else {
+            0
+        };
         let max_roles = ordinary_trace_count
-            .checked_add(4)
+            .checked_add(1)
+            .and_then(|count| count.checked_add(sequential_roles))
+            .and_then(|count| count.checked_add(authored_trace_target_count))
             .ok_or(ResidentSendSourcePreparationFailure::Storage)?;
         let mut roots = Vec::new();
         roots
@@ -4886,7 +5248,13 @@ impl ProcessTermContext<'_> {
         ordinary_trace_messages
             .try_reserve_exact(ordinary_trace_count)
             .map_err(|_| ResidentSendSourcePreparationFailure::Storage)?;
-        let prepared_token = process.prepare_resident_seq_trace_for_bounded_send();
+        let mut authored_trace_targets = Vec::new();
+        authored_trace_targets
+            .try_reserve_exact(authored_trace_target_count)
+            .map_err(|_| ResidentSendSourcePreparationFailure::Storage)?;
+        let prepared_token = include_seq_trace
+            .then(|| process.prepare_resident_seq_trace_for_bounded_send())
+            .flatten();
         roots.push(message);
         if let Some(prepared) = &prepared_token {
             roots.push(prepared.fanout_parts().0);
@@ -4895,6 +5263,12 @@ impl ProcessTermContext<'_> {
         if let Some(prepared) = &prepared_token {
             roots.push(message);
             roots.push(prepared.fanout_parts().0);
+        }
+        if let Some(target) = authored_trace_target {
+            roots.extend(std::iter::repeat_n(
+                target.word,
+                authored_trace_target_count,
+            ));
         }
         let detach = self
             .start_owned_term_cohort_detach(lease, &roots)
@@ -4905,6 +5279,95 @@ impl ProcessTermContext<'_> {
             prepared_token,
             ordinary_trace_messages,
             ordinary_trace_count,
+            authored_trace_target_count,
+            authored_trace_targets,
+        })
+    }
+
+    /// Detach every role required by one selected port send exactly once.
+    ///
+    /// A command's lexical message has shape `{Sender, {command, Data}}`, and
+    /// only `Data` enters that port effect. Close, connect, and bad-signal
+    /// operations have no command-data role. The whole lexical message is
+    /// repeated for its optional send/2 return, every ordinary trace route,
+    /// and the single sequential SEND event. No delivery token is attached to
+    /// a port operation.
+    #[doc(hidden)]
+    pub fn start_exact_resident_port_send_source_detach(
+        &self,
+        process: &Process,
+        lease: &SchedulerTermLease,
+        message: ExecutionWord,
+        project_command_data: bool,
+        include_message_return: bool,
+        ordinary_trace_count: usize,
+        seq_trace_effect: ResidentSendSeqTraceEffect,
+    ) -> Result<ResidentSendSourceDetachSession, ResidentSendSourcePreparationFailure> {
+        let command_data = if project_command_data {
+            let mut command = self.nil();
+            if !self
+                .project_tuple_element_into(message, 1, &mut command)
+                .map_err(ResidentSendSourcePreparationFailure::Projection)?
+            {
+                return Err(ResidentSendSourcePreparationFailure::ShapeChanged);
+            }
+            let mut data = self.nil();
+            if !self
+                .project_tuple_element_into(command, 1, &mut data)
+                .map_err(ResidentSendSourcePreparationFailure::Projection)?
+            {
+                return Err(ResidentSendSourcePreparationFailure::ShapeChanged);
+            }
+            Some(data)
+        } else {
+            None
+        };
+
+        let prepared_token = seq_trace_effect
+            .advances()
+            .then(|| process.prepare_resident_seq_trace_for_bounded_send())
+            .flatten();
+        let sequential_roles = if prepared_token.is_some() { 2 } else { 0 };
+        let role_count = ordinary_trace_count
+            .checked_add(usize::from(project_command_data))
+            .and_then(|count| count.checked_add(usize::from(include_message_return)))
+            .and_then(|count| count.checked_add(sequential_roles))
+            .ok_or(ResidentSendSourcePreparationFailure::Storage)?;
+        let mut roots = Vec::new();
+        roots
+            .try_reserve_exact(role_count)
+            .map_err(|_| ResidentSendSourcePreparationFailure::Storage)?;
+        let mut ordinary_trace_messages = Vec::new();
+        ordinary_trace_messages
+            .try_reserve_exact(ordinary_trace_count)
+            .map_err(|_| ResidentSendSourcePreparationFailure::Storage)?;
+
+        if let Some(data) = command_data {
+            roots.push(data);
+        }
+        if include_message_return {
+            roots.push(message);
+        }
+        roots.extend(std::iter::repeat_n(message, ordinary_trace_count));
+        if let Some(prepared) = &prepared_token {
+            roots.push(message);
+            roots.push(prepared.fanout_parts().0);
+        }
+        debug_assert_eq!(roots.len(), role_count);
+        let detach = self
+            .start_owned_term_cohort_detach(lease, &roots)
+            .map_err(ResidentSendSourcePreparationFailure::Detach)?;
+        Ok(ResidentSendSourceDetachSession {
+            detach: Some(detach),
+            payload: ResidentSendDetachPayload::Port {
+                project_command_data,
+                include_message_return,
+            },
+            prepared_token,
+            ordinary_trace_messages,
+            ordinary_trace_count,
+            authored_trace_target_count: 0,
+            authored_trace_targets: Vec::new(),
         })
     }
 
@@ -4922,6 +5385,7 @@ impl ProcessTermContext<'_> {
         lease: &SchedulerTermLease,
         source: OwnedTerm,
         ordinary_trace_count: usize,
+        seq_trace_effect: ResidentSendSeqTraceEffect,
     ) -> Result<ResidentSendSourceDetachSession, ResidentOwnedSendSourcePreparationFailure> {
         let fail = |source, failure| ResidentOwnedSendSourcePreparationFailure { source, failure };
         let mut ordinary_trace_messages = Vec::new();
@@ -4931,7 +5395,10 @@ impl ProcessTermContext<'_> {
         {
             return Err(fail(source, ResidentSendSourcePreparationFailure::Storage));
         }
-        let prepared_token = process.prepare_resident_seq_trace_for_bounded_send();
+        let prepared_token = seq_trace_effect
+            .advances()
+            .then(|| process.prepare_resident_seq_trace_for_bounded_send())
+            .flatten();
         let detach = if let Some(prepared) = &prepared_token {
             let label = prepared.fanout_parts().0;
             let roots = [label, label];
@@ -4953,6 +5420,8 @@ impl ProcessTermContext<'_> {
             prepared_token,
             ordinary_trace_messages,
             ordinary_trace_count,
+            authored_trace_target_count: 0,
+            authored_trace_targets: Vec::new(),
         })
     }
 
@@ -5083,6 +5552,8 @@ impl ProcessTermContext<'_> {
             prepared_token,
             mut ordinary_trace_messages,
             ordinary_trace_count,
+            authored_trace_target_count,
+            mut authored_trace_targets,
         } = session;
         let token_parts = prepared_token
             .as_ref()
@@ -5095,6 +5566,65 @@ impl ProcessTermContext<'_> {
             None => None,
         };
         let mut roles = cohort.map(OwnedTermCohort::into_terms);
+        if let ResidentSendDetachPayload::Port {
+            project_command_data,
+            include_message_return,
+        } = &payload
+        {
+            let command_data = project_command_data.then(|| {
+                roles
+                    .as_mut()
+                    .and_then(Iterator::next)
+                    .expect("one port command retains its command-data role")
+            });
+            let port_return_message = (*include_message_return).then(|| {
+                roles
+                    .as_mut()
+                    .and_then(Iterator::next)
+                    .expect("one returning port send retains its lexical message")
+            });
+            for _ in 0..ordinary_trace_count {
+                ordinary_trace_messages.push(
+                    roles
+                        .as_mut()
+                        .and_then(Iterator::next)
+                        .expect("one port send retains every ordinary trace role"),
+                );
+            }
+            let seq_trace_event = token_parts.map(|(_, metadata)| {
+                let message = roles
+                    .as_mut()
+                    .and_then(Iterator::next)
+                    .expect("one port send retains its sequential event message");
+                let label = roles
+                    .as_mut()
+                    .and_then(Iterator::next)
+                    .expect("one port send retains its sequential event label");
+                (message, crate::OwnedSeqTraceToken::new(label, metadata))
+            });
+            assert_eq!(
+                authored_trace_target_count, 0,
+                "a port send has no resident authored target source"
+            );
+            assert!(
+                authored_trace_targets.is_empty(),
+                "a port send has no detached authored target"
+            );
+            assert!(
+                roles.as_mut().is_none_or(|roles| roles.next().is_none()),
+                "one port send consumes every declared source role"
+            );
+            if let Some(prepared_token) = prepared_token {
+                process.commit_resident_seq_trace_for_bounded_send(prepared_token);
+            }
+            return Ok(ResidentSendSources {
+                payload: ResidentSendFinishedPayload::Port(command_data),
+                port_return_message,
+                ordinary_trace_messages,
+                seq_trace_event,
+                authored_trace_targets,
+            });
+        }
         let resident_payload = matches!(&payload, ResidentSendDetachPayload::Resident);
         let payload_message = match payload {
             ResidentSendDetachPayload::Resident => roles
@@ -5102,6 +5632,9 @@ impl ProcessTermContext<'_> {
                 .and_then(Iterator::next)
                 .expect("one resident send retains its payload role"),
             ResidentSendDetachPayload::Owned(source) => source,
+            ResidentSendDetachPayload::Port { .. } => {
+                unreachable!("the port-send source returned through its purpose terminal")
+            }
         };
         let delivery_token = token_parts.as_ref().map(|(_, metadata)| {
             let label = roles
@@ -5140,6 +5673,14 @@ impl ProcessTermContext<'_> {
                 .expect("one bounded send retains its sequential event label");
             (message, crate::OwnedSeqTraceToken::new(label, metadata))
         });
+        for _ in 0..authored_trace_target_count {
+            authored_trace_targets.push(
+                roles
+                    .as_mut()
+                    .and_then(Iterator::next)
+                    .expect("each authored send trace retains its exact target role"),
+            );
+        }
         assert!(
             roles.as_mut().is_none_or(|roles| roles.next().is_none()),
             "one bounded send consumes every declared source role"
@@ -5148,9 +5689,14 @@ impl ProcessTermContext<'_> {
             process.commit_resident_seq_trace_for_bounded_send(prepared_token);
         }
         Ok(ResidentSendSources {
-            payload: ResidentOwnedSendPayload::new(payload_message, delivery_token),
+            payload: ResidentSendFinishedPayload::Process(ResidentOwnedSendPayload::new(
+                payload_message,
+                delivery_token,
+            )),
+            port_return_message: None,
             ordinary_trace_messages,
             seq_trace_event,
+            authored_trace_targets,
         })
     }
 
@@ -5233,9 +5779,14 @@ impl ProcessTermContext<'_> {
                 "one selected send consumes every declared source role"
             );
             Ok(ResidentSendSources {
-                payload: ResidentOwnedSendPayload::new(payload_message, delivery_token),
+                payload: ResidentSendFinishedPayload::Process(ResidentOwnedSendPayload::new(
+                    payload_message,
+                    delivery_token,
+                )),
+                port_return_message: None,
                 ordinary_trace_messages: std::mem::take(&mut ordinary_trace_messages),
                 seq_trace_event,
+                authored_trace_targets: Vec::new(),
             })
         })
     }
@@ -5286,9 +5837,13 @@ impl ProcessTermContext<'_> {
             "one runtime NIF send consumes every declared ordinary trace role"
         );
         Ok(ResidentSendSources {
-            payload: ResidentOwnedSendPayload::new(payload, None),
+            payload: ResidentSendFinishedPayload::Process(ResidentOwnedSendPayload::new(
+                payload, None,
+            )),
+            port_return_message: None,
             ordinary_trace_messages,
             seq_trace_event: None,
+            authored_trace_targets: Vec::new(),
         })
     }
 
@@ -5368,9 +5923,14 @@ impl ProcessTermContext<'_> {
                 _ => unreachable!("one live send token detaches exactly two label roles"),
             };
             Ok(ResidentSendSources {
-                payload: ResidentOwnedSendPayload::new(source, delivery_token),
+                payload: ResidentSendFinishedPayload::Process(ResidentOwnedSendPayload::new(
+                    source,
+                    delivery_token,
+                )),
+                port_return_message: None,
                 ordinary_trace_messages: std::mem::take(&mut ordinary_trace_messages),
                 seq_trace_event,
+                authored_trace_targets: Vec::new(),
             })
         })
     }
@@ -5399,9 +5959,13 @@ impl ProcessTermContext<'_> {
         }
         ordinary_trace_messages.extend(std::iter::repeat_n(source.clone(), ordinary_trace_count));
         Ok(ResidentSendSources {
-            payload: ResidentOwnedSendPayload::new(source, None),
+            payload: ResidentSendFinishedPayload::Process(ResidentOwnedSendPayload::new(
+                source, None,
+            )),
+            port_return_message: None,
             ordinary_trace_messages,
             seq_trace_event: None,
+            authored_trace_targets: Vec::new(),
         })
     }
 
@@ -6967,6 +7531,35 @@ impl<'a> ResidentOps<'a> {
         self.write_process(pid, |process| {
             let process = process.expect("the exact current resident remains installed");
             commit_prepared_resident_fiber_receive_removal_from(process, prepared)
+        })
+    }
+
+    /// Commit the exact selected mailbox-await terminal after its return,
+    /// cleanup, and optional receive tracing have been prepared.
+    ///
+    /// This removes the nil placeholder, applies the retained sequential-trace
+    /// token, clears the process holder, and returns only rootless cleanup
+    /// identities. It performs no allocation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_exact_current_selected_mailbox_await(
+        &mut self,
+        pid: &Pid,
+        generation: core::num::NonZeroU64,
+    ) -> Option<crate::SelectedMailboxAwaitCleanup> {
+        assert!(
+            self.addresses_current(pid),
+            "a selected mailbox-await commit remains bound to the exact resident"
+        );
+        self.write_process(pid, |process| {
+            let process = process.expect("the exact mailbox-await resident remains installed");
+            let (cleanup, token) = process
+                .commit_selected_mailbox_await_terminal(generation)
+                .expect("one selected mailbox terminal remains exact through commit");
+            if let Some((token, live_token)) = token {
+                commit_selected_mailbox_await_token(process, token, live_token, &cleanup.monitor);
+            }
+            Some(cleanup)
         })
     }
 
@@ -9270,6 +9863,8 @@ impl<'a> ResidentOps<'a> {
             };
             process.push_signal(crate::Signal::Exit {
                 from,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                origin: crate::ResidentSignalExitOrigin::LocalSource,
                 reason,
                 link_exit: false,
                 normal_kills,
@@ -9685,6 +10280,7 @@ impl<'a> ResidentOps<'a> {
     }
 
     /// Finish and release one deferred-message builder.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn finish_deferred_message_builder(&mut self, pid: &Pid, id: u64) {
         self.write_process(pid, |process| {
             if let Some(process) = process {
@@ -9878,7 +10474,7 @@ mod tests {
     }
 
     pub(super) fn table_callbacks() -> ResidentCallbacks<ProcessTable> {
-        ResidentCallbacks::new(
+        let callbacks = ResidentCallbacks::new(
             visit_table_process,
             visit_table_process_mut,
             visit_table_process_by_key,
@@ -9891,12 +10487,14 @@ mod tests {
             ProcessTable::trace_code_barrier,
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             ProcessTable::native_spawner,
-            #[cfg(feature = "test-observability")]
-            ProcessTable::record_selective_receive_scan,
-            #[cfg(feature = "test-observability")]
-            ProcessTable::record_selective_receive_removal,
             ResidentSemanticCallbacks::for_process_table_test(),
-        )
+        );
+        #[cfg(feature = "test-observability")]
+        let callbacks = callbacks.observing_selective_receive(
+            ProcessTable::record_selective_receive_scan,
+            ProcessTable::record_selective_receive_removal,
+        );
+        callbacks
     }
 
     #[test]
@@ -10167,6 +10765,7 @@ mod selected_term_context_tests {
     use super::*;
     use core::convert::Infallible;
     use dreamvm_atom_table::AtomTable;
+    use dreamvm_term::OwnedTermCohort;
 
     fn install_plan(
         heap: &mut dreamvm_gc::ProcessHeap,
@@ -10308,11 +10907,224 @@ mod selected_term_context_tests {
             assert_eq!(observed, [1, 2, 3]);
         });
     }
+
+    #[test]
+    fn port_send_detach_keeps_command_return_and_trace_roles_in_one_cohort() {
+        let table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let identity_domain = table.identity_domain().clone();
+        let pid = identity_domain
+            .mint_pid(72, 0)
+            .expect("fixture pid belongs to the process domain");
+        let admission = Process::new_in_term_domain(
+            identity_domain,
+            pid,
+            SpawnOpts::default(),
+            table.term_domain_lease(),
+        )
+        .expect("fixture process allocation");
+        let (mut process, mut heap) = admission.into_parts();
+        let message = install_plan(
+            &mut heap,
+            table.term_domain_lease(),
+            dreamvm_term::PreparedTermBuildPlan::build(0, |builder, roots| {
+                assert!(roots.is_empty());
+                let sender = builder.small(11)?;
+                let command = builder.atom(erly_symbols::Atom::known("command"))?;
+                let data = builder.small(73)?;
+                let operation = builder.tuple(&[command, data])?;
+                let message = builder.tuple(&[sender, operation])?;
+                builder.select_result(message)
+            })
+            .expect("port fixture build plan"),
+        );
+        let proof = dreamvm_term::execution_word_proof();
+        process.flags.seq_trace_token = Some(crate::inbox::ResidentSeqTraceToken::fixture(
+            proof.small(29).expect("small label"),
+            7,
+            11,
+        ));
+        {
+            let rare = process.rare_mut();
+            rare.seq_trace_clock = 20;
+            rare.seq_trace_lastcnt = 5;
+        }
+
+        let mut session = heap.with_term_scope(|mut scope| {
+            ProcessTermContext::new(&mut scope)
+                .start_exact_resident_port_send_source_detach(
+                    &process,
+                    table.term_domain_lease(),
+                    message,
+                    true,
+                    true,
+                    2,
+                    ResidentSendSeqTraceEffect::AdvanceAndEmit,
+                )
+                .expect("one port command starts its bounded detach")
+        });
+        assert_eq!(session.root_count(), 6);
+        for _ in 0..64 {
+            let progress = heap.with_term_scope(|mut scope| {
+                ProcessTermContext::new(&mut scope)
+                    .advance_exact_resident_send_source_detach(
+                        table.term_domain_lease(),
+                        &mut session,
+                    )
+                    .expect("one port cohort advances")
+            });
+            match progress {
+                ResidentSendSourceDetachProgress::Pending { .. }
+                | ResidentSendSourceDetachProgress::NeedEntryAllocation { .. } => {}
+                ResidentSendSourceDetachProgress::NeedCapacity { need, .. } => {
+                    heap.with_term_scope(|mut scope| {
+                        ProcessTermContext::new(&mut scope)
+                            .reserve_exact_resident_send_source_detach_capacity(&mut session, need)
+                            .expect("the port cohort reserves the requested capacity")
+                    });
+                }
+                ResidentSendSourceDetachProgress::NeedResidentSemanticRoot {
+                    need,
+                    placeholder_prepared,
+                    ..
+                } => {
+                    heap.with_term_scope(|mut scope| {
+                        let context = ProcessTermContext::new(&mut scope);
+                        if placeholder_prepared {
+                            context.fulfill_exact_resident_send_source_detach_semantic_root(
+                                table.term_domain_lease(),
+                                &mut session,
+                                &need,
+                            )
+                        } else {
+                            context.prepare_exact_resident_send_source_detach_semantic_root(
+                                &mut session,
+                                &need,
+                            )
+                        }
+                        .expect("the port cohort settles its semantic-root need")
+                    });
+                }
+                ResidentSendSourceDetachProgress::Ready { .. } => break,
+            }
+        }
+        let sources = heap.with_term_scope(|mut scope| {
+            ProcessTermContext::new(&mut scope)
+                .finish_exact_resident_send_source_detach(
+                    &mut process,
+                    table.term_domain_lease(),
+                    session,
+                )
+                .expect("one ready port cohort finishes")
+        });
+        let (command_data, message_return, ordinary, seq) = sources.into_port_parts();
+        assert_eq!(
+            command_data.and_then(|data| data.as_portable_small()),
+            Some(73)
+        );
+        assert_eq!(ordinary.len(), 2);
+        let (seq_message, _seq_token) = seq.expect("the live token emits one SEND source");
+        let mut message_roles = Vec::with_capacity(4);
+        message_roles.push(message_return.expect("send/2 retains its exact message"));
+        message_roles.extend(ordinary);
+        message_roles.push(seq_message);
+        assert_eq!(
+            OwnedTermCohort::new(message_roles)
+                .expect("all whole-message roles share one immutable backing")
+                .len(),
+            4
+        );
+        let rare = process
+            .rare_opt()
+            .expect("seq counters remain materialised");
+        assert_eq!(rare.seq_trace_clock, 21);
+        assert_eq!(rare.seq_trace_lastcnt, 5);
+    }
+
+    #[test]
+    fn noncommand_port_send_detach_has_no_command_or_send3_return_role() {
+        let table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let identity_domain = table.identity_domain().clone();
+        let pid = identity_domain
+            .mint_pid(73, 0)
+            .expect("fixture pid belongs to the process domain");
+        let admission = Process::new_in_term_domain(
+            identity_domain,
+            pid,
+            SpawnOpts::default(),
+            table.term_domain_lease(),
+        )
+        .expect("fixture process allocation");
+        let (mut process, mut heap) = admission.into_parts();
+        let message = install_plan(
+            &mut heap,
+            table.term_domain_lease(),
+            dreamvm_term::PreparedTermBuildPlan::build(0, |builder, roots| {
+                assert!(roots.is_empty());
+                let sender = builder.small(11)?;
+                let close = builder.atom(erly_symbols::Atom::known("close"))?;
+                let message = builder.tuple(&[sender, close])?;
+                builder.select_result(message)
+            })
+            .expect("port close fixture build plan"),
+        );
+        let mut session = heap.with_term_scope(|mut scope| {
+            ProcessTermContext::new(&mut scope)
+                .start_exact_resident_port_send_source_detach(
+                    &process,
+                    table.term_domain_lease(),
+                    message,
+                    false,
+                    false,
+                    1,
+                    ResidentSendSeqTraceEffect::SuppressBeforeDelivery,
+                )
+                .expect("one noncommand port send starts its bounded detach")
+        });
+        assert_eq!(
+            session.root_count(),
+            2,
+            "one compound trace role retains its source and bounded work root"
+        );
+        loop {
+            let progress = heap.with_term_scope(|mut scope| {
+                ProcessTermContext::new(&mut scope)
+                    .advance_exact_resident_send_source_detach(
+                        table.term_domain_lease(),
+                        &mut session,
+                    )
+                    .expect("one noncommand port cohort advances")
+            });
+            match progress {
+                ResidentSendSourceDetachProgress::Pending { .. }
+                | ResidentSendSourceDetachProgress::NeedEntryAllocation { .. } => {}
+                ResidentSendSourceDetachProgress::Ready { .. } => break,
+                ResidentSendSourceDetachProgress::NeedCapacity { .. }
+                | ResidentSendSourceDetachProgress::NeedResidentSemanticRoot { .. } => {
+                    panic!("the single close trace role is already allocation-complete")
+                }
+            }
+        }
+        let sources = heap.with_term_scope(|mut scope| {
+            ProcessTermContext::new(&mut scope)
+                .finish_exact_resident_send_source_detach(
+                    &mut process,
+                    table.term_domain_lease(),
+                    session,
+                )
+                .expect("one ready noncommand port cohort finishes")
+        });
+        let (command_data, message_return, ordinary, seq) = sources.into_port_parts();
+        assert!(command_data.is_none());
+        assert!(message_return.is_none());
+        assert_eq!(ordinary.len(), 1);
+        assert!(seq.is_none());
+    }
 }
 
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod native_mailbox_tests {
     use core::convert::Infallible;
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::inbox::{
@@ -10322,6 +11134,62 @@ mod native_mailbox_tests {
     use dreamvm_atom_table::AtomTable;
     use dreamvm_gc::{ProcessHeap, Rootset};
     use dreamvm_term::{PreparedTermBuildPlan, TermBuildRootMap};
+
+    struct NeverResume;
+
+    impl dreamvm_error::MailboxResumeRecipe for NeverResume {
+        fn resume_message(
+            self: Box<Self>,
+            _context: &mut dreamvm_error::MailboxMessageResumeContext<'_>,
+        ) -> Result<dreamvm_error::MailboxResumeDisposition, dreamvm_error::ResumeFailure> {
+            panic!("the foundation test consumes but never invokes its recipe")
+        }
+
+        fn resume_timed_out(
+            self: Box<Self>,
+            _context: &mut dreamvm_error::MailboxResumeContext<'_>,
+        ) -> Result<dreamvm_error::MailboxResumeDisposition, dreamvm_error::ResumeFailure> {
+            panic!("the foundation test consumes but never invokes its recipe")
+        }
+
+        fn resume_interrupted(
+            self: Box<Self>,
+            _context: &mut dreamvm_error::MailboxResumeContext<'_>,
+        ) -> Result<dreamvm_error::MailboxResumeDisposition, dreamvm_error::ResumeFailure> {
+            panic!("the foundation test consumes but never invokes its recipe")
+        }
+    }
+
+    struct DropCanaryRecipe(Arc<AtomicUsize>);
+
+    impl Drop for DropCanaryRecipe {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl dreamvm_error::MailboxResumeRecipe for DropCanaryRecipe {
+        fn resume_message(
+            self: Box<Self>,
+            _context: &mut dreamvm_error::MailboxMessageResumeContext<'_>,
+        ) -> Result<dreamvm_error::MailboxResumeDisposition, dreamvm_error::ResumeFailure> {
+            panic!("an admission refusal cannot invoke its retained recipe")
+        }
+
+        fn resume_timed_out(
+            self: Box<Self>,
+            _context: &mut dreamvm_error::MailboxResumeContext<'_>,
+        ) -> Result<dreamvm_error::MailboxResumeDisposition, dreamvm_error::ResumeFailure> {
+            panic!("an admission refusal cannot invoke its retained recipe")
+        }
+
+        fn resume_interrupted(
+            self: Box<Self>,
+            _context: &mut dreamvm_error::MailboxResumeContext<'_>,
+        ) -> Result<dreamvm_error::MailboxResumeDisposition, dreamvm_error::ResumeFailure> {
+            panic!("an admission refusal cannot invoke its retained recipe")
+        }
+    }
 
     struct ForwardAllInetSource {
         socket: dreamvm_term::ResourceRef,
@@ -10383,6 +11251,368 @@ mod native_mailbox_tests {
         .expect("fixture process allocation");
         let (process, heap) = admission.into_parts();
         (process, heap, table)
+    }
+
+    #[test]
+    fn selected_mailbox_await_moves_one_exact_root_and_commits_its_placeholder() {
+        let (mut process, mut heap, table) = fixture_process();
+        let proof = dreamvm_term::execution_word_proof();
+        let label = proof.small(84).expect("fixture trace label");
+        let domain = table.identity_domain();
+        let reply_alias = domain.mint_ref([81, 0, 0]).expect("fixture reply alias");
+        let monitor = domain.mint_ref([82, 0, 0]).expect("fixture monitor");
+        let target = domain.mint_pid(72, 0).expect("fixture target");
+        let timeout_ref = domain.mint_ref([83, 0, 0]).expect("fixture timer");
+        let admission = process
+            .prepare_selected_mailbox_await(
+                reply_alias.clone(),
+                monitor.clone(),
+                target.clone(),
+                Some(timeout_ref.clone()),
+                Box::new(NeverResume),
+            )
+            .expect("the fresh process reserves one mailbox await");
+        let generation = process.commit_selected_mailbox_await(admission);
+        let reply = install_fiber_reply(
+            &mut heap,
+            table.term_domain_lease(),
+            reply_alias.clone(),
+            true,
+        );
+        publish_message(
+            &mut process,
+            reply,
+            Some(label),
+            InboxMessageTokenPurpose::Install(InboxSeqTraceTokenMetadata::new(
+                17, 19, true, true, false, false, false, false, None,
+            )),
+            false,
+        );
+
+        heap.with_term_scope(|mut scope| {
+            let context = ProcessTermContext::new(&mut scope);
+            assert_eq!(
+                context
+                    .prepare_next_selected_mailbox_await(
+                        &mut process,
+                        generation,
+                        &[reply_alias.clone(), monitor.clone()],
+                    )
+                    .expect("the reply candidate projects"),
+                ResidentMailboxAwaitPreparation::Matched { watched_index: 0 }
+            );
+            assert_eq!(
+                process
+                    .execution_root_counts()
+                    .get(crate::ProcessExecutionRootKind::ResidentMailboxAwaitMessage),
+                1
+            );
+            let arity = context
+                .with_selected_mailbox_await_message(&process, generation, |message| {
+                    message.tuple_arity()
+                })
+                .expect("the matched root remains exact")
+                .expect("the matched graph projects");
+            assert_eq!(arity, Some(2));
+        });
+        collect_process_roots(&mut process, &mut heap, table.term_domain_lease());
+
+        let foreign = ProcessTable::new(Arc::new(AtomTable::default()));
+        let receive_trace = heap.with_term_scope(|mut scope| {
+            let context = ProcessTermContext::new(&mut scope);
+            let arity = context
+                .with_selected_mailbox_await_message(&process, generation, |message| {
+                    message.tuple_arity()
+                })
+                .expect("the collected matched root remains exact")
+                .expect("the collected matched graph projects");
+            assert_eq!(arity, Some(2));
+            assert!(matches!(
+                context.prepare_selected_mailbox_await_receive_trace(
+                    &mut process,
+                    foreign.term_domain_lease(),
+                    generation,
+                ),
+                Err(ResidentMailboxAwaitReceiveTracePreparationFailure::Detach(
+                    _
+                ))
+            ));
+            assert_eq!(
+                process.selected_mailbox_await_status(),
+                Some((generation, crate::SelectedMailboxAwaitPhase::Matched))
+            );
+            assert!(
+                process
+                    .take_selected_mailbox_await_recipe(
+                        generation,
+                        crate::SelectedMailboxAwaitResumeEvent::Message,
+                    )
+                    .is_none(),
+                "terminal selection stays closed until receive-trace preparation succeeds"
+            );
+            context
+                .prepare_selected_mailbox_await_receive_trace(
+                    &mut process,
+                    table.term_domain_lease(),
+                    generation,
+                )
+                .expect("the exact receive trace detaches once")
+        });
+        assert!(receive_trace.is_some());
+        heap.with_term_scope(|mut scope| {
+            assert!(matches!(
+                ProcessTermContext::new(&mut scope).prepare_selected_mailbox_await_receive_trace(
+                    &mut process,
+                    table.term_domain_lease(),
+                    generation,
+                ),
+                Err(ResidentMailboxAwaitReceiveTracePreparationFailure::Candidate(_))
+            ));
+        });
+        let mut roles = Vec::new();
+        process.visit_execution_roots_mut(|kind, _| roles.push(kind));
+        assert_eq!(
+            roles
+                .into_iter()
+                .filter(|kind| {
+                    *kind == crate::ProcessExecutionRootKind::ResidentMailboxAwaitMessage
+                })
+                .count(),
+            1
+        );
+        let cleanup_snapshot = process
+            .selected_mailbox_await_cleanup_snapshot(generation)
+            .expect("terminal preflight observes rootless cleanup identities");
+        assert_eq!(cleanup_snapshot.reply_alias, reply_alias);
+        assert_eq!(cleanup_snapshot.monitor, monitor);
+        assert_eq!(cleanup_snapshot.target, target);
+        assert_eq!(cleanup_snapshot.timeout_ref, Some(timeout_ref.clone()));
+
+        let recipe = process
+            .take_selected_mailbox_await_recipe(
+                generation,
+                crate::SelectedMailboxAwaitResumeEvent::Message,
+            )
+            .expect("the message recipe is consumed once");
+        drop(recipe);
+        let (cleanup, token) = process
+            .commit_selected_mailbox_await_terminal(generation)
+            .expect("the selected terminal remains exact");
+        let (token, live_token) = token.expect("a message terminal has one token");
+        commit_selected_mailbox_await_token(&mut process, token, live_token, &cleanup.monitor);
+        assert_eq!(cleanup.reply_alias, reply_alias);
+        assert_eq!(cleanup.target, target);
+        assert_eq!(cleanup.timeout_ref, Some(timeout_ref));
+        assert_eq!(
+            process
+                .flags
+                .seq_trace_token
+                .as_ref()
+                .expect("terminal commit applies the exact live token")
+                .label,
+            label
+        );
+        assert_eq!(
+            process
+                .execution_root_counts()
+                .get(crate::ProcessExecutionRootKind::ResidentMailboxAwaitMessage),
+            0
+        );
+        assert_eq!(process.inbox.pending_message_len(), 0);
+    }
+
+    #[test]
+    fn selected_mailbox_await_down_after_timeout_commits_exact_monitor_and_token() {
+        let (mut process, mut heap, table) = fixture_process();
+        let proof = dreamvm_term::execution_word_proof();
+        let label = proof.small(184).expect("fixture trace label");
+        let domain = table.identity_domain();
+        let reply_alias = domain.mint_ref([181, 0, 0]).expect("fixture reply alias");
+        let monitor = domain.mint_ref([182, 0, 0]).expect("fixture monitor");
+        let target = domain.mint_pid(82, 0).expect("fixture target");
+        let timeout_ref = domain.mint_ref([183, 0, 0]).expect("fixture timer");
+        let admission = process
+            .prepare_selected_mailbox_await(
+                reply_alias.clone(),
+                monitor.clone(),
+                target.clone(),
+                Some(timeout_ref.clone()),
+                Box::new(NeverResume),
+            )
+            .expect("the fresh process reserves one mailbox await");
+        let generation = process.commit_selected_mailbox_await(admission);
+        assert!(process.mark_selected_mailbox_await_timed_out(generation, &timeout_ref));
+
+        let down = install_fiber_down(
+            &mut heap,
+            table.term_domain_lease(),
+            monitor.clone(),
+            target.clone(),
+        );
+        publish_monitor_down_message(
+            &mut process,
+            monitor.clone(),
+            down,
+            Some(label),
+            InboxMessageTokenPurpose::Install(InboxSeqTraceTokenMetadata::new(
+                27, 29, true, true, false, false, false, false, None,
+            )),
+            false,
+        );
+
+        let receive_trace = heap.with_term_scope(|mut scope| {
+            let context = ProcessTermContext::new(&mut scope);
+            assert_eq!(
+                context
+                    .prepare_next_selected_mailbox_await(
+                        &mut process,
+                        generation,
+                        &[reply_alias, monitor.clone()],
+                    )
+                    .expect("the DOWN candidate projects after timeout"),
+                ResidentMailboxAwaitPreparation::Matched { watched_index: 1 }
+            );
+            assert_eq!(
+                process
+                    .execution_root_counts()
+                    .get(crate::ProcessExecutionRootKind::ResidentMailboxAwaitMessage),
+                1
+            );
+            context
+                .prepare_selected_mailbox_await_receive_trace(
+                    &mut process,
+                    table.term_domain_lease(),
+                    generation,
+                )
+                .expect("the exact DOWN trace detaches once")
+        });
+        assert!(receive_trace.is_some());
+
+        let recipe = process
+            .take_selected_mailbox_await_recipe(
+                generation,
+                crate::SelectedMailboxAwaitResumeEvent::Message,
+            )
+            .expect("the matched DOWN wins terminal selection");
+        drop(recipe);
+        let (cleanup, token) = process
+            .commit_selected_mailbox_await_terminal(generation)
+            .expect("the matched DOWN terminal remains exact");
+        let (token, live_token) = token.expect("the DOWN terminal has one token");
+        commit_selected_mailbox_await_token(&mut process, token, live_token, &cleanup.monitor);
+
+        assert_eq!(cleanup.monitor, monitor);
+        assert_eq!(cleanup.target, target);
+        assert_eq!(cleanup.timeout_ref, Some(timeout_ref));
+        assert_eq!(
+            process
+                .flags
+                .seq_trace_token
+                .as_ref()
+                .expect("the DOWN commit applies the wrapped live token")
+                .label,
+            label
+        );
+        assert_eq!(
+            process
+                .execution_root_counts()
+                .get(crate::ProcessExecutionRootKind::ResidentMailboxAwaitMessage),
+            0
+        );
+        assert_eq!(process.inbox.pending_message_len(), 0);
+        assert_eq!(process.selected_mailbox_await_status(), None);
+    }
+
+    #[test]
+    fn selected_mailbox_await_timeout_and_cleanup_are_generation_exact() {
+        let (mut process, _heap, table) = fixture_process();
+        let domain = table.identity_domain();
+        let reply_alias = domain.mint_ref([91, 0, 0]).expect("fixture reply alias");
+        let monitor = domain.mint_ref([92, 0, 0]).expect("fixture monitor");
+        let target = domain.mint_pid(73, 0).expect("fixture target");
+        let timeout_ref = domain.mint_ref([93, 0, 0]).expect("fixture timer");
+        let wrong_timer = domain.mint_ref([94, 0, 0]).expect("stale fixture timer");
+        let admission = process
+            .prepare_selected_mailbox_await(
+                reply_alias.clone(),
+                monitor.clone(),
+                target.clone(),
+                Some(timeout_ref.clone()),
+                Box::new(NeverResume),
+            )
+            .expect("the fresh process reserves one mailbox await");
+        let generation = process.commit_selected_mailbox_await(admission);
+        assert!(!process.mark_selected_mailbox_await_timed_out(generation, &wrong_timer));
+        assert!(process.mark_selected_mailbox_await_timed_out(generation, &timeout_ref));
+        let recipe = process
+            .take_selected_mailbox_await_recipe(
+                generation,
+                crate::SelectedMailboxAwaitResumeEvent::TimedOut,
+            )
+            .expect("the exact timeout consumes its recipe");
+        drop(recipe);
+        let cleanup = process
+            .take_selected_mailbox_await_cleanup(generation)
+            .expect("the exact rootless terminal releases cleanup identities");
+        assert_eq!(cleanup.reply_alias, reply_alias);
+        assert_eq!(cleanup.monitor, monitor);
+        assert_eq!(cleanup.target, target);
+        assert_eq!(cleanup.timeout_ref, Some(timeout_ref));
+        assert_eq!(process.selected_mailbox_await_status(), None);
+
+        let next = process
+            .prepare_selected_mailbox_await(
+                domain.mint_ref([95, 0, 0]).expect("next alias"),
+                domain.mint_ref([96, 0, 0]).expect("next monitor"),
+                domain.mint_pid(74, 0).expect("next target"),
+                None,
+                Box::new(NeverResume),
+            )
+            .expect("the retired slot admits one later generation");
+        let next_generation = process.commit_selected_mailbox_await(next);
+        assert!(next_generation > generation);
+        assert!(!process.mark_selected_mailbox_await_timed_out(generation, &wrong_timer));
+    }
+
+    #[test]
+    fn selected_mailbox_await_admission_refusal_returns_the_exact_recipe() {
+        let (mut process, _heap, table) = fixture_process();
+        let domain = table.identity_domain();
+        let admission = process
+            .prepare_selected_mailbox_await(
+                domain.mint_ref([101, 0, 0]).expect("installed alias"),
+                domain.mint_ref([102, 0, 0]).expect("installed monitor"),
+                domain.mint_pid(75, 0).expect("installed target"),
+                None,
+                Box::new(NeverResume),
+            )
+            .expect("the first mailbox await is admitted");
+        let generation = process.commit_selected_mailbox_await(admission);
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let failure = match process.prepare_selected_mailbox_await(
+            domain.mint_ref([103, 0, 0]).expect("retry alias"),
+            domain.mint_ref([104, 0, 0]).expect("retry monitor"),
+            domain.mint_pid(76, 0).expect("retry target"),
+            None,
+            Box::new(DropCanaryRecipe(Arc::clone(&dropped))),
+        ) {
+            Ok(_) => panic!("the occupied slot cannot admit a second mailbox await"),
+            Err(failure) => failure,
+        };
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        let (reason, recipe) = failure.into_parts();
+        assert!(matches!(
+            reason,
+            crate::SelectedMailboxAwaitAdmissionFailureReason::Busy
+        ));
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            process.selected_mailbox_await_status(),
+            Some((generation, crate::SelectedMailboxAwaitPhase::Scanning))
+        );
+        drop(recipe);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -10519,6 +11749,30 @@ mod native_mailbox_tests {
             .inbox
             .reserve_message_insertion(token, priority, root_count)
             .expect("fixture mailbox slot");
+        let mut roots = Vec::new();
+        roots.try_reserve_exact(root_count).expect("fixture roots");
+        roots.push(payload);
+        if let Some(label) = label {
+            roots.push(label);
+        }
+        process
+            .inbox
+            .publish_reserved_messages(reservation, roots.into_boxed_slice(), None);
+    }
+
+    fn publish_monitor_down_message(
+        process: &mut Process,
+        monitor: DreamRef,
+        payload: ExecutionWord,
+        label: Option<ExecutionWord>,
+        token: InboxMessageTokenPurpose,
+        priority: bool,
+    ) {
+        let root_count = 1 + usize::from(label.is_some());
+        let reservation = process
+            .inbox
+            .reserve_monitor_down_message_insertion(monitor, token, priority, root_count)
+            .expect("fixture monitor DOWN slot");
         let mut roots = Vec::new();
         roots.try_reserve_exact(root_count).expect("fixture roots");
         roots.push(payload);

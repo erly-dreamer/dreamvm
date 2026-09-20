@@ -411,6 +411,7 @@ impl Scheduler {
                         .with_rescheduled_resident_mut(pid, |process| {
                             process.push_signal(Signal::Exit {
                                 from: pid.clone(),
+                                origin: dreamvm_process::ResidentSignalExitOrigin::LocalSource,
                                 reason: ExitReason::Kill,
                                 link_exit: false,
                                 normal_kills: false,

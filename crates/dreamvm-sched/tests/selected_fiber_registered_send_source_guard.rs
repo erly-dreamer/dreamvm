@@ -30,14 +30,16 @@ fn registered_send_retains_trace_name_and_exact_route_target() {
     assert!(target.contains("reply_ref: Option<dreamvm_term::Ref>"));
 
     let trace = task
-        .split("pub(crate) fn trace_target(&self)")
+        .split("pub(crate) fn ordinary_trace_target(&self)")
         .nth(1)
-        .and_then(|body| body.split("/// Allocation-complete").next())
+        .and_then(|body| body.split("pub(crate) fn seq_trace_receiver(").next())
         .expect("selected send trace target projection");
     assert!(trace.contains("Self::Registered { name, .. }"));
     assert!(trace.contains("ResidentSendTraceTarget::Registered(name.clone())"));
-    assert!(trace.contains("Self::RemoteRegistered { name, .. }"));
-    assert!(trace.contains("ResidentSendTraceTarget::Registered(name.atom().clone())"));
+    assert!(trace.contains("Self::RemoteRegistered { name, node, .. }"));
+    assert!(trace.contains("ResidentSendTraceTarget::RegisteredAtNode"));
+    assert!(trace.contains("name: name.atom().clone()"));
+    assert!(trace.contains("node: node.atom().clone()"));
 
     let kernel = source("crates/dreamvm-sched/src/process_kernel.rs");
     let preflight = kernel

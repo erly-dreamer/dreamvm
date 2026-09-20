@@ -332,7 +332,7 @@ async fn tls_mutual_auth_roundtrip() {
     // retained collect/apply path a plaintext peer uses.
     let msg = Term::int(4242);
     let msg = dreamvm_term::OffHeapTerm::detach(&msg);
-    peer.send_term(&target_pid.to_erly(), &msg, None, None)
+    peer.send_term(&target_pid.to_erly(), &msg, None, false, None)
         .await
         .expect("initiator TLS SEND must flush");
 
@@ -452,7 +452,10 @@ async fn tls_mutual_auth_roundtrip() {
     let frame = peer
         .prepare_selected_preencoded_send(PreparedDistSend::new(
             from,
-            PreparedDistSendTarget::Pid(target_pid.to_erly()),
+            PreparedDistSendTarget::Pid {
+                pid: target_pid.to_erly(),
+                priority: false,
+            },
             None,
             preencoded(&EtfTerm::Integer(4242)),
         ))
@@ -743,7 +746,7 @@ async fn tls_busy_dist_port_parks_then_resumes() {
     // send (`write_all`) would DEADLOCK on the full socket; the accumulating
     // rustls path returns immediately having recorded the park.
     let send_start = Instant::now();
-    peer.send_term(&target, &big, Some(&sender), None)
+    peer.send_term(&target, &big, Some(&sender), false, None)
         .await
         .expect("oversized TLS send to a stalled peer must not error OR block");
     let send_elapsed = send_start.elapsed();
@@ -872,7 +875,10 @@ async fn tls_busy_dist_port_parks_then_resumes() {
     let frame = peer
         .prepare_selected_preencoded_send(PreparedDistSend::new(
             sender.to_erly(),
-            PreparedDistSendTarget::Pid(target),
+            PreparedDistSendTarget::Pid {
+                pid: target,
+                priority: false,
+            },
             None,
             preencoded(&EtfTerm::Binary(vec![0xC3; 4 * 1024 * 1024])),
         ))

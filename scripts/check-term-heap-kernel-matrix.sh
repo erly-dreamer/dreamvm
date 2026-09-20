@@ -357,6 +357,34 @@ require_and_run_exact_test \
     warning_ignore_and_error_modes_match_pinned_otp_exactly \
     cargo test -p dreamvm-sched --no-default-features \
     --test prim_file_list_dir_warning_oracle
+cargo test -p dreamvm-sched --no-default-features \
+    --test dreamvm_native_get_state_mailbox_oracle
+cargo test -p dreamvm-sched --no-default-features \
+    --test selected_send_destination_oracle
+require_and_run_exact_test \
+    default_native_get_state_inspect_consumer \
+    dreamvm_native_get_state_returns_the_rendered_state \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features beam \
+    --test typed_gen_server_roundtrip
+require_and_run_exact_test \
+    default_native_get_state_opaque_consumer \
+    dreamvm_native_get_state_keeps_non_inspectable_host_state_opaque \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features beam \
+    --test typed_gen_server_roundtrip
+require_and_run_exact_test \
+    default_native_get_state_timeout_consumer \
+    dreamvm_native_get_state_softens_timeout_to_busy \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features beam \
+    --test typed_gen_server_roundtrip
+require_and_run_exact_test \
+    default_native_get_state_dead_consumer \
+    dreamvm_native_get_state_returns_undefined_for_a_dead_process \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features beam \
+    --test typed_gen_server_roundtrip
 cargo test -p dreamvm-bif-erlang --no-default-features \
     --features term-heap-kernel-migration \
     --test selected_yielding_continuation_source_guard
@@ -468,6 +496,93 @@ require_and_run_exact_test \
     cargo test -p dreamvm-sched --no-default-features \
     --features term-heap-kernel-migration,test-observability \
     --test selected_trap_resume_terminal_source_guard
+cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test dreamvm_native_get_state_mailbox_oracle
+cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_send_destination_oracle
+require_and_run_exact_test \
+    selected_send_busy_port_nosuspend \
+    table::tests::selected_command_policy_samples_busy_once_and_preserves_nosuspend \
+    cargo test -p dreamvm-port --no-default-features \
+    --features term-heap-kernel-migration \
+    --lib
+cargo test -p dreamvm-process --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_mailbox_await_source_guard
+require_and_run_exact_test \
+    selected_native_get_state_owner_exit_cleanup \
+    table::selected_tests::selected_owner_exit_cancels_mailbox_await_timer_and_unpublished_remote_pair \
+    cargo test -p dreamvm-process --no-default-features \
+    --features term-heap-kernel-migration \
+    --lib
+require_and_run_exact_test \
+    selected_send_pid_reserved_alias_invisible \
+    alias_registry::tests::selected_process_alias_is_invisible_until_allocation_free_commit \
+    cargo test -p dreamvm-process --no-default-features \
+    --features term-heap-kernel-migration \
+    --lib
+require_and_run_exact_test \
+    selected_send_no_delivery_suppresses_seq \
+    process::migration_tests::no_delivery_send_detach_neither_advances_nor_emits_seq_trace \
+    cargo test -p dreamvm-process --no-default-features \
+    --features term-heap-kernel-migration \
+    --lib
+require_and_run_exact_test \
+    selected_send_dropped_alias_advances_seq \
+    process::migration_tests::receiver_dropped_alias_effect_still_advances_and_emits_seq_trace \
+    cargo test -p dreamvm-process --no-default-features \
+    --features term-heap-kernel-migration \
+    --lib
+require_and_run_exact_test \
+    selected_send_detach_rejection_preserves_token \
+    process::migration_tests::rejected_resident_message_detach_preserves_seq_trace_token_and_counters \
+    cargo test -p dreamvm-process --no-default-features \
+    --features term-heap-kernel-migration \
+    --lib
+require_and_run_exact_test \
+    selected_send_invalid_target_is_inventoried \
+    process::migration_tests::invalid_send_target_detaches_as_one_named_authored_source \
+    cargo test -p dreamvm-process --no-default-features \
+    --features term-heap-kernel-migration \
+    --lib
+cargo test -p dreamvm-process --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_send_trace_source_guard
+cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_send_opcode_cutover_source_guard
+cargo test -p dreamvm-interp --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_mailbox_authority_source_guard
+cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_mailbox_await_terminal_source_guard
+require_and_run_exact_test \
+    selected_native_get_state_inspect_consumer \
+    dreamvm_native_get_state_returns_the_rendered_state \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_dreamvm_native_get_state_consumer
+require_and_run_exact_test \
+    selected_native_get_state_opaque_consumer \
+    dreamvm_native_get_state_keeps_non_inspectable_host_state_opaque \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_dreamvm_native_get_state_consumer
+require_and_run_exact_test \
+    selected_native_get_state_timeout_consumer \
+    dreamvm_native_get_state_softens_timeout_to_busy \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_dreamvm_native_get_state_consumer
+require_and_run_exact_test \
+    selected_native_get_state_dead_consumer \
+    dreamvm_native_get_state_returns_undefined_for_a_dead_process \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_dreamvm_native_get_state_consumer
 require_and_run_exact_test \
     selected_list_dir_warning_attribution \
     yielding_continuation_resume_has_one_unwind_safe_process_attribution \

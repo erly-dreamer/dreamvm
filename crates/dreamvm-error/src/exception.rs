@@ -574,6 +574,41 @@ impl ResidentExceptionInstallMetadata {
         }
     }
 
+    /// Prepare one selected BIF `badarg` with an exact synthetic frame and
+    /// EEP-54 `badopt` extended information.
+    #[must_use]
+    pub fn bif_badopt_with_synthetic_frame() -> Self {
+        let flags = ExceptionFlags::generic_error()
+            .with_reason_code(3)
+            .with_bits(ExceptionFlags::FLAG_HAS_EXT_INFO);
+        Self {
+            class: Class::Error,
+            flags,
+            stack_trace: StackTrace::empty(),
+            omit_raise_site_frame: false,
+            layout: OwnedExceptionTermLayout::new(false, true, false, false, true, false)
+                .expect("a synthetic badopt frame cannot conflict with extended information"),
+        }
+    }
+
+    /// Prepare one `exit` terminal with an exact synthetic BIF frame.
+    ///
+    /// The atomic transaction supplies the reason, synthetic module,
+    /// function, and original argument list. This is the resident form used
+    /// when a process-aware BIF rejects a call before entering any callee
+    /// frame, such as the `calling_self` system-request boundary.
+    #[must_use]
+    pub fn bif_exit_with_synthetic_frame() -> Self {
+        Self {
+            class: Class::Exit,
+            flags: ExceptionFlags::new().with_bits(ExceptionFlags::FLAG_SAVETRACE),
+            stack_trace: StackTrace::empty(),
+            omit_raise_site_frame: false,
+            layout: OwnedExceptionTermLayout::new(false, true, false, false, false, false)
+                .expect("an exit synthetic MFA frame cannot conflict"),
+        }
+    }
+
     /// Prepare OTP `error:undef` with one synthetic missing-MFA frame.
     ///
     /// The atomic transaction supplies the reason, module, function, and

@@ -301,7 +301,7 @@ async fn registered_local_pid_resolves_on_wire() {
     #[cfg(feature = "term-heap-kernel-migration")]
     let msg = EtfTerm::Integer(4242);
     #[cfg(not(feature = "term-heap-kernel-migration"))]
-    node.send_reg(&peer_key, "peer_proc", &msg, &from, None)
+    node.send_reg(&peer_key, "peer_proc", &msg, &from, false, None)
         .await
         .expect("DREAM REG_SEND must flush");
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -435,7 +435,7 @@ async fn registered_payload_nested_pids_resolve_on_wire() {
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     let payload = dreamvm_term::OffHeapTerm::detach(&payload);
     #[cfg(not(feature = "term-heap-kernel-migration"))]
-    node.send_reg(&peer_key, "peer_proc", &payload, &from, None)
+    node.send_reg(&peer_key, "peer_proc", &payload, &from, false, None)
         .await
         .expect("DREAM REG_SEND must flush");
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -566,7 +566,7 @@ async fn pre_registration_local_pid_stays_nonode() {
     #[cfg(feature = "term-heap-kernel-migration")]
     let msg = EtfTerm::Integer(99);
     #[cfg(not(feature = "term-heap-kernel-migration"))]
-    node.send_reg(&peer, "peer_proc", &msg, &from, None)
+    node.send_reg(&peer, "peer_proc", &msg, &from, false, None)
         .await
         .expect("DREAM REG_SEND must flush");
     #[cfg(feature = "term-heap-kernel-migration")]

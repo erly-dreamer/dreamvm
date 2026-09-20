@@ -320,7 +320,7 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     let outbound_msg = dreamvm_term::OffHeapTerm::detach(&Term::int(42));
     #[cfg(not(feature = "term-heap-kernel-migration"))]
-    node.send(&out_target, &outbound_msg, None, None)
+    node.send(&out_target, &outbound_msg, None, false, None)
         .await
         .expect("DREAM must send to the outbound peer");
     #[cfg(feature = "term-heap-kernel-migration")]

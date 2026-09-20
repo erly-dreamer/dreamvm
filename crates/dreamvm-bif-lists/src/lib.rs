@@ -87,6 +87,19 @@ pub use higher_order::{
     resume_lists_zipwith3, start_resumable_sort,
 };
 
+/// Retain the selected lexical list-provider modules for inventory discovery.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use]
+pub fn selected_stateless_bif_link_anchor() -> usize {
+    let providers = [
+        construction::bif_reverse_1_selected_shim as *const (),
+        search::bif_member_2_selected_shim as *const (),
+        sequence::bif_seq_2_selected_shim as *const (),
+    ];
+    core::hint::black_box(providers).len()
+}
+
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod selected_registration_tests {
     use std::collections::BTreeSet;

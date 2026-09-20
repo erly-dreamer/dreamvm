@@ -12137,6 +12137,18 @@ pub static SELECTED_PROCESS_BIF_REGISTRY: LazyLock<Vec<SelectedProcessBifRegistr
             .collect()
     });
 
+/// Link and initialize the selected process-BIF inventory without constructing
+/// a duplicate dispatch table.
+///
+/// Final composition calls this before building the lexical resolver. The
+/// returned count makes the inventory reference observable to the linker; the
+/// later [`ProcessBifTable`] reuses this same `LazyLock` allocation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[must_use]
+pub fn selected_process_bif_link_anchor() -> usize {
+    SELECTED_PROCESS_BIF_REGISTRY.len()
+}
+
 // ---------------------------------------------------------------------------
 // Hand-written process-BIF registrations
 // ---------------------------------------------------------------------------
@@ -12602,6 +12614,8 @@ impl ProcessBifTable {
             dreamvm_bif_traits::NativeOutcome::Except(_) => ("Except", true),
             dreamvm_bif_traits::NativeOutcome::TrapFuture(_) => ("TrapFuture", false),
             dreamvm_bif_traits::NativeOutcome::YieldingBifStart(_) => ("YieldingBifStart", false),
+            dreamvm_bif_traits::NativeOutcome::MailboxAwaitStart(_) => ("MailboxAwaitStart", false),
+            dreamvm_bif_traits::NativeOutcome::ExitBuild(_) => ("ExitBuild", false),
         };
         let terminal_installed = call.terminal_installed();
         if synchronous != terminal_installed {
@@ -14485,8 +14499,9 @@ mod tests {
         let pending = pt.take_pending_dist_sends();
         assert_eq!(pending.len(), 1, "remote pid must enqueue a dist send");
         match &pending[0].target {
-            dreamvm_process::DistSendTarget::Pid(p) => {
-                assert_eq!(p.to_erly(), remote_pid)
+            dreamvm_process::DistSendTarget::Pid { pid: p, priority } => {
+                assert_eq!(p.to_erly(), remote_pid);
+                assert!(!priority);
             }
             other => panic!("expected Pid target, got {other:?}"),
         }
@@ -14523,9 +14538,14 @@ mod tests {
         let pending = pt.take_pending_dist_sends();
         assert_eq!(pending.len(), 1, "{{Name, Node}} must enqueue a dist send");
         match &pending[0].target {
-            dreamvm_process::DistSendTarget::RegName { name, node } => {
+            dreamvm_process::DistSendTarget::RegName {
+                name,
+                node,
+                priority,
+            } => {
                 assert_eq!(name, &name_idx);
                 assert_eq!(node, &node_idx);
+                assert!(!priority);
             }
             other => panic!("expected RegName target, got {other:?}"),
         }

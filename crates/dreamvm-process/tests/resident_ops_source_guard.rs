@@ -189,13 +189,29 @@ fn migration_resident_inbox_terminal_is_one_mandatory_straight_line() {
 
     assert!(inbox.contains("pub fn into_identity_staged_entry("));
     let consumer = function_body(&scheduler, "pub(crate) fn drain_selected_resident_staging(");
-    let native = consumer
-        .split_once("ResidentExecutionKind::Fiber | ResidentExecutionKind::RustHost =>")
-        .expect("the native rootless holder branch remains explicit")
+    let rust_host = consumer
+        .split_once("ResidentExecutionKind::RustHost =>")
+        .expect("the RustHost rooted holder branch remains explicit")
         .1
-        .split_once("ResidentExecutionKind::PendingSpawn => unreachable!()")
-        .expect("the native holder branch precedes pending spawn")
+        .split_once("ResidentExecutionKind::Fiber =>")
+        .expect("the RustHost rooted branch precedes the Fiber branch")
         .0;
+    for required in [
+        "with_rust_host_action_gc_scope(",
+        "RootCountPlan::rust_host(process)",
+        "RootScope::split_rust_host(",
+        "RustHostRootInventory::new(scope, plan)",
+        "install_running_resident_inbox_publication(",
+    ] {
+        assert!(
+            rust_host.contains(required),
+            "the rooted RustHost consumer lost its exact authority step: {required}"
+        );
+    }
+    let native = consumer
+        .split_once("ResidentExecutionKind::Fiber =>")
+        .expect("the Fiber rootless holder branch remains explicit")
+        .1;
     for required in [
         "prepare_running_rootless_resident_inbox(front)",
         "ResidentRootlessStagedFrontPreparation::Prepared",

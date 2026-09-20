@@ -188,7 +188,13 @@ fn visible_send_tails_are_infallible_and_yield_when_ingress_is_retained() {
     let interp = source("crates/dreamvm-interp/src/lib.rs");
     let validate = body(&interp, "pub fn validate_selected_send_completion(");
     assert!(validate.contains(".x_regs\n            .get(1)"));
-    assert!(validate.contains(".ip\n            .checked_add(1)"));
+    assert!(
+        validate
+            .contains("SelectedSendSite::Opcode | SelectedSendSite::External { tail: false, .. }")
+    );
+    assert!(validate.contains(".checked_add(1)"));
+    assert!(validate.contains("SelectedSendSite::External { tail: true, .. }"));
+    assert!(validate.contains("self.direct_tail_return_pending"));
     let complete = body(&interp, "pub fn complete_selected_send(");
     assert!(!complete.contains("Result<"));
 

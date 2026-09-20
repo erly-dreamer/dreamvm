@@ -155,8 +155,6 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
 /// (such as the `dreamvm_test` veneer). A test-capability VM passes its
 /// construction-time capability set.
 pub fn build_bif_table_with_capabilities(capabilities: &[&str]) -> dreamvm_bif_erlang::BifTable {
-    #[cfg(feature = "term-heap-kernel-migration")]
-    let _zstd_inventory_link_anchor = dreamvm_bif_zstd::ZSTD_LEAF_COUNT;
     build_bif_table_with_capabilities_and_cost_overlay(capabilities, EMBEDDED_BIF_COST_OVERLAY)
 }
 
@@ -164,6 +162,20 @@ fn build_bif_table_with_capabilities_and_cost_overlay(
     capabilities: &[&str],
     cost_overlay: dreamvm_error::EmbeddedBifCostOverlay,
 ) -> dreamvm_bif_erlang::BifTable {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let _process_inventory_link_anchor =
+        dreamvm_bif_erlang::process::selected_process_bif_link_anchor();
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let _stateless_inventory_link_anchors = (
+        dreamvm_bif_asn1::selected_stateless_bif_link_anchor(),
+        dreamvm_bif_erlang::selected_stateless_bif_link_anchor(),
+        dreamvm_bif_file::selected_stateless_bif_link_anchor(),
+        dreamvm_bif_jiffy::selected_stateless_bif_link_anchor(),
+        dreamvm_bif_lists::selected_stateless_bif_link_anchor(),
+        dreamvm_bif_zstd::selected_stateless_bif_link_anchor(),
+        dreamvm_persistent_term::BIF_REGISTRY.len(),
+    );
+
     // BifTable::with_capabilities walks inventory::iter() to collect erlang:*
     // BIFs and all other BIFs submitted by #[bif] in linked crates (filtered to
     // the enabled capability set). `extend_entries` silently skips any admitted

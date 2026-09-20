@@ -45,8 +45,7 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{PgHostHandle, PgSchedulerWiring};
-use dreamvm_node::{DreamNode, PendingDistSendBatch};
-use dreamvm_resources::{DistEvent, DistInbox, DistInboxReceiver, DistInboxSender};
+use dreamvm_node::{DreamNode, NodeCoordError};
 use dreamvm_sched::{RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, Pid as DreamPid, VmIdentityDomain};
 use erly_etf::Term as EtfTerm;
@@ -72,9 +71,10 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 enum SchedulerCommand {
-    ApplyDistAndTake(
-        Vec<DistEvent>,
-        std::sync::mpsc::SyncSender<PendingDistSendBatch>,
+    DriveNode(
+        Box<DreamNode>,
+        tokio::runtime::Handle,
+        std::sync::mpsc::SyncSender<(DreamNode, Result<usize, NodeCoordError>)>,
     ),
     AdmitResident(std::sync::mpsc::SyncSender<DreamPid>),
     NameIsBound(AtomIndex, std::sync::mpsc::SyncSender<bool>),
@@ -130,9 +130,11 @@ impl PumpedScheduler {
                 loop {
                     while let Ok(command) = commands.try_recv() {
                         match command {
-                            SchedulerCommand::ApplyDistAndTake(events, reply) => {
-                                scheduler.apply_dist_events(events);
-                                let _ = reply.send(PendingDistSendBatch::take_from(&mut scheduler));
+                            SchedulerCommand::DriveNode(node, runtime, reply) => {
+                                let mut node = *node;
+                                let result = runtime
+                                    .block_on(node.drive_scheduler_boot_once(&mut scheduler));
+                                let _ = reply.send((node, result));
                             }
                             SchedulerCommand::AdmitResident(reply) => {
                                 let pid = scheduler
@@ -181,14 +183,16 @@ impl PumpedScheduler {
         Arc::clone(&self.atom_table)
     }
 
-    fn apply_dist_and_take(&self, events: Vec<DistEvent>) -> PendingDistSendBatch {
+    fn drive_node_once(&self, node: DreamNode, runtime: tokio::runtime::Handle) -> DreamNode {
         let (reply, reply_rx) = sync_channel(0);
         self.command
-            .send(SchedulerCommand::ApplyDistAndTake(events, reply))
+            .send(SchedulerCommand::DriveNode(Box::new(node), runtime, reply))
             .expect("pg scheduler command lane remains open");
-        reply_rx
+        let (node, result) = reply_rx
             .recv()
-            .expect("pg scheduler returns its detached dist batch")
+            .expect("pg scheduler returns its node authority");
+        let _routed = result.expect("production scheduler-node drive completes");
+        node
     }
 
     fn admit_resident(&self) -> DreamPid {
@@ -222,37 +226,29 @@ impl Drop for PumpedScheduler {
 /// drives each scope's resident process), and the host handle (for `join` /
 /// `get_members`).
 struct PgNode {
-    node: DreamNode,
+    node: Option<DreamNode>,
     sched: PumpedScheduler,
     handle: PgHostHandle,
     runtime: tokio::runtime::Handle,
-    // Shared inbox sender/receiver for chunk-3b inbox-based routing.
-    dist_tx: DistInboxSender,
-    dist_rx: DistInboxReceiver,
 }
 
 impl PgNode {
-    /// One cluster service cycle: drive the wire, route inbound REG_SENDs into
-    /// the scope process's mailbox, and flush the scope's own outbound sends.
+    /// One production scheduler-node cycle, run on the scheduler owner thread.
     ///
-    /// The scheduler pump drains the mailbox into `handle_peer_message`. The
-    /// outbound leg needs the explicit flush: a scope's `discover` /
-    /// `local_data` / `update` is a `HostOp::Send` with a remote `SendDest`,
-    /// so it parks in the owner-local distribution outbox exactly like a BEAM
-    /// `!` to a remote pid, and nothing moves it to the wire until someone
-    /// drains that outbox. Production drains it inside
-    /// `DreamNode::drive_scheduler_once`; this hand-rolled pump reaches the
-    /// same routing through `PendingDistSendBatch` + `flush_dist_send_batch`.
-    /// The scheduler owner claims the batch before the wire write, so the
-    /// background pump thread never waits on a socket.
+    /// This uses the same bounded distribution FIFO driver as the runtime. In
+    /// the selected build, installing a batch is only the durable first step;
+    /// the canonical driver must advance that source before any wire effect.
     async fn pump(&mut self) {
-        let _ = self
-            .node
-            .poll_all(&self.dist_tx)
-            .await
-            .expect("poll_all drives every peer");
-        let outbound = self.sched.apply_dist_and_take(self.dist_rx.drain());
-        self.node.flush_dist_send_batch(outbound).await;
+        let node = self.node.take().expect("pg node authority is present");
+        self.node = Some(self.sched.drive_node_once(node, self.runtime.clone()));
+    }
+
+    fn node(&self) -> &DreamNode {
+        self.node.as_ref().expect("pg node authority is present")
+    }
+
+    fn node_mut(&mut self) -> &mut DreamNode {
+        self.node.as_mut().expect("pg node authority is present")
     }
 
     fn members(&self) -> Vec<ErlPid> {
@@ -324,14 +320,11 @@ fn build_pg_node(node_name: &str, epmd_addr: SocketAddr, rt: &tokio::runtime::Ha
     node.attach_pg_host(handle.clone())
         .expect("pg host shares the node's exact identity");
 
-    let (dist_tx, dist_rx) = DistInbox::new_in_domain(identity_domain);
     PgNode {
-        node,
+        node: Some(node),
         sched,
         handle,
         runtime: rt.clone(),
-        dist_tx,
-        dist_rx,
     }
 }
 
@@ -365,19 +358,21 @@ fn two_dream_nodes_converge_pg_membership_over_the_wire() {
     // to exact active incarnations; A dials B while B accepts concurrently.
     rt.block_on(async {
         let node_b = NodeName::parse(node_b_name).unwrap();
-        let connect_a = a.node.connect(&node_b);
-        let accept_b = b.node.accept_one();
+        let connect_a = a.node_mut().connect(&node_b);
+        let accept_b = b.node_mut().accept_one();
         let (ca, ab) = tokio::join!(connect_a, accept_b);
         ca.expect("A dials B via EPMD");
         let accepted = ab.expect("B accepts A");
         assert_eq!(accepted.as_str(), node_a_name, "B accepted A");
     });
     assert!(
-        a.node.is_connected(&NodeName::parse(node_b_name).unwrap()),
+        a.node()
+            .is_connected(&NodeName::parse(node_b_name).unwrap()),
         "A holds B in its pool"
     );
     assert!(
-        b.node.is_connected(&NodeName::parse(node_a_name).unwrap()),
+        b.node()
+            .is_connected(&NodeName::parse(node_a_name).unwrap()),
         "B holds A in its pool"
     );
 
@@ -520,14 +515,14 @@ fn two_dream_nodes_converge_pg_membership_over_the_wire() {
 
     // Clean teardown.
     rt.block_on(async {
-        a.node
+        a.node_mut()
             .disconnect(&NodeName::parse(node_b_name).unwrap())
             .await;
-        b.node
+        b.node_mut()
             .disconnect(&NodeName::parse(node_a_name).unwrap())
             .await;
     });
-    b.node.stop_listening();
+    b.node_mut().stop_listening();
     a.handle.shutdown();
     b.handle.shutdown();
 }

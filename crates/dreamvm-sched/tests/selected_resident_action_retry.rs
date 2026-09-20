@@ -7,6 +7,7 @@
 ))]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
@@ -16,8 +17,11 @@ use dreamvm_bif_traits::{
 };
 use dreamvm_error::BifVisibility;
 use dreamvm_process::SpawnOpts;
-use dreamvm_sched::{EntryPoint, ProcessKernel, RunResult, Scheduler, SchedulerSet};
-use dreamvm_term::{DecodedExecutionWord, execution_word_proof};
+use dreamvm_rust_process::RustProcess;
+use dreamvm_sched::{
+    EntryPoint, ProcessKernel, RootRustHostConfig, RunResult, Scheduler, SchedulerSet,
+};
+use dreamvm_term::{DecodedExecutionWord, OwnedTerm, execution_word_proof};
 use erly_symbols::Atom;
 
 #[test]
@@ -187,5 +191,102 @@ fn resident_action_retry_retains_one_exact_front_until_next_run() {
     assert!(
         drained,
         "the unmatched-message cursor settles after the completed Action"
+    );
+}
+
+#[test]
+fn rust_host_action_retry_retains_rooted_front_until_exact_inventory_install() {
+    fn fixture_bif<'call>(
+        call: &mut NativeCall<'call>,
+        _args: BifArgs<'call>,
+    ) -> NativeOutcome<'call> {
+        call.raise(ExceptionSpec::Badarg)
+            .expect("the fixture-only selected terminal installs")
+    }
+
+    struct RecordingHost(Arc<AtomicUsize>);
+
+    impl RustProcess for RecordingHost {
+        fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        }
+    }
+
+    let mut bif_table = BifTable::new();
+    bif_table.extend_entries(dreamvm_bif_erlang::CANONICAL_BIFS.iter().map(
+        |&(module, function, arity)| BifRegistration {
+            module,
+            function,
+            arity,
+            cost_model: BifCostModel::Constant(1),
+            func: fixture_bif,
+            cost_metadata: dreamvm_error::BifCostMetadata::legacy(),
+            capability: None,
+            visibility: BifVisibility::Public,
+            native_impl: env!("CARGO_PKG_NAME"),
+            origin: module_path!(),
+        },
+    ));
+    let primary = Scheduler::new(AtomTable::default(), bif_table);
+    let set = SchedulerSet::build(primary, 2);
+    let mut schedulers = set.into_schedulers();
+    let mut sender = schedulers.remove(0);
+    let mut receiver = schedulers.remove(0);
+    let deliveries = Arc::new(AtomicUsize::new(0));
+    let target = receiver
+        .admit_root_rust_host(
+            RecordingHost(Arc::clone(&deliveries)),
+            RootRustHostConfig::new(SpawnOpts::default(), "rooted-action-retry"),
+        )
+        .expect("the selected Rust host admits under resident authority");
+
+    assert!(ProcessKernel::test_selected_nif_callback_send(
+        &mut sender,
+        &target,
+        Arc::new(NifCallTermDocument::Atom(Atom::known(
+            "rust_host_rooted_front",
+        ))),
+    ));
+    ProcessKernel::test_force_next_selected_resident_action_install_retry();
+
+    let first = receiver.run_one();
+    assert!(
+        matches!(first, RunResult::ResidentActionWait(ref waiting) if waiting == &target),
+        "one refused RustHost install retains the exact Action: {first:?}"
+    );
+    assert_eq!(deliveries.load(Ordering::SeqCst), 0);
+    receiver
+        .test_with_resident(&target, |process| {
+            assert!(process.has_staged_arrival());
+            assert_eq!(process.inbox.message_len(), 0);
+        })
+        .expect("the refused Rust host retains its staged source");
+
+    for _ in 0..8 {
+        let _ = receiver.run_one();
+        if deliveries.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+    }
+    assert_eq!(
+        deliveries.load(Ordering::SeqCst),
+        1,
+        "the released RustHost inventory installs and dispatches exactly once"
+    );
+    receiver
+        .test_with_resident(&target, |process| {
+            assert!(!process.has_staged_arrival());
+            assert_eq!(process.inbox.message_len(), 0);
+        })
+        .expect("the live Rust host consumed the installed message");
+
+    for _ in 0..4 {
+        let _ = receiver.run_one();
+    }
+    assert_eq!(
+        deliveries.load(Ordering::SeqCst),
+        1,
+        "a completed RustHost Action cannot replay its rooted source"
     );
 }

@@ -171,7 +171,7 @@ fn selected_driver_routes_only_owned_exit_carriers() {
     let dynamic = between(
         runtime,
         "async fn flush_dynamic_worker_ops(",
-        "#[cfg(test)]\nmod tests",
+        "#[cfg(all(test, not(feature = \"term-heap-kernel-migration\")))]\nmod tests",
     );
     for drive in [worker, dynamic] {
         let exit = between(
@@ -205,7 +205,7 @@ fn selected_driver_routes_only_owned_exit_carriers() {
     let spawn_link = between(
         driver,
         "async fn flush_dist_spawn_link(",
-        "#[cfg(test)]\nmod tests",
+        "#[cfg(all(test, feature = \"term-heap-kernel-migration\"))]\nmod selected_tests",
     );
     let default_spawn_link = between(
         spawn_link,

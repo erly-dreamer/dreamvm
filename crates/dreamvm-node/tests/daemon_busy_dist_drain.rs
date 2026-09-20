@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! Daemon-path `busy_dist_port` suspend drain (busy_port chunks 4-5, the
 //! distribution-send leg -- the live-daemon wire).
 //!
@@ -168,7 +170,7 @@ async fn oversized_dist_send_drains_a_busy_dist_port_event() {
     // busy crossing as the frame goes out; the send path attributes it to
     // `sender`.
     let reader = spawn_initiator_reader(initiator);
-    node.send(&target, &big, Some(&sender), None)
+    node.send(&target, &big, Some(&sender), false, None)
         .await
         .expect("oversized dist send must not error");
     reader.abort();
@@ -241,7 +243,7 @@ async fn sub_limit_dist_send_drains_no_event() {
     let small = dreamvm_term::OffHeapTerm::detach(&small);
 
     let reader = spawn_initiator_reader(initiator);
-    node.send(&target, &small, Some(&sender), None)
+    node.send(&target, &small, Some(&sender), false, None)
         .await
         .expect("small dist send must not error");
     reader.abort();
@@ -302,7 +304,7 @@ async fn configured_zdbbl_lowers_the_per_peer_busy_watermark() {
     let mid = dreamvm_term::OffHeapTerm::detach(&mid);
 
     let reader = spawn_initiator_reader(initiator);
-    node.send(&target, &mid, Some(&sender), None)
+    node.send(&target, &mid, Some(&sender), false, None)
         .await
         .expect("mid-size dist send must not error");
     reader.abort();

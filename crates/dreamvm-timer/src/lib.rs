@@ -754,6 +754,48 @@ impl TimerWheel {
         Ok(())
     }
 
+    /// Install one already-minted payload-free resident deadline after the
+    /// scheduler reserved its exact wheel storage.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_resident_deadline(
+        &mut self,
+        timer_ref: Ref,
+        deadline: u64,
+        resident: Pid,
+        kind: DeliveryKind,
+    ) -> Result<(), (Ref, Pid)> {
+        if timer_ref.local_parts(&self.identity_domain).is_none()
+            || !matches!(
+                kind,
+                DeliveryKind::ReceiveTimeout | DeliveryKind::AwaitTimeout | DeliveryKind::FiberWake
+            )
+            || self.entries.capacity() == self.entries.len()
+            || self.heap.capacity() == self.heap.len()
+            || self.seq == u64::MAX
+        {
+            return Err((timer_ref, resident));
+        }
+        let seq = self.seq;
+        self.seq += 1;
+        self.entries.insert(
+            timer_ref.clone(),
+            LiveTimer {
+                destination: SelectedTimerDestination::Pid(resident),
+                payload: None,
+                deadline,
+                kind,
+                seq,
+            },
+        );
+        self.heap.push(Reverse(HeapSlot {
+            deadline,
+            seq,
+            timer_ref,
+        }));
+        Ok(())
+    }
+
     /// Arm one payload-free resident deadline in selected storage.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]

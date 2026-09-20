@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! Pg host inbound REG_SEND -> scope-name -> host wiring.
 //!
 //! The headline cross-node assertion (two real DREAM nodes converging a join

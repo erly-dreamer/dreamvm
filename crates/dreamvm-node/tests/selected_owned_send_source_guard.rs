@@ -27,9 +27,7 @@ fn preceding_attributes<'source>(source: &'source str, item: &str) -> &'source s
 #[test]
 fn selected_node_closes_every_feature_split_composition_layer() {
     let node = include_str!("../Cargo.toml");
-    assert!(
-        node.contains("dreamvm-test = { path = \"../dreamvm-test\", default-features = false }")
-    );
+    assert!(!node.contains("dreamvm-test ="));
     let node_selected = feature_body(node, "term-heap-kernel-migration");
     for dependency in [
         "dreamvm-bif-erlang",
@@ -296,7 +294,7 @@ fn selected_destination_matrix_and_publication_order_are_complete() {
     for required in [
         "PendingResidentSendTarget::Pid(pid)",
         "Destination::LocalPid",
-        "DistSendTarget::Pid(pid.clone())",
+        "DistSendTarget::Pid {",
         "Destination::Remote { admission }",
         "PendingResidentSendTarget::Alias(alias)",
         "DistSendTarget::AliasRef",
@@ -310,6 +308,7 @@ fn selected_destination_matrix_and_publication_order_are_complete() {
             "missing destination row {required}"
         );
     }
+    assert!(destination.contains("priority: policy.priority"));
 
     let settlement = between(
         kernel,
@@ -337,6 +336,8 @@ fn selected_destination_matrix_and_publication_order_are_complete() {
         "fn selected_dist_wire_target(",
         "fn selected_dist_i64_wire_len(",
     );
-    assert!(target.contains("DistSendTarget::RegName { name, node }"));
-    assert!(target.contains("PreparedDistSendTarget::RegName(name.atom().clone())"));
+    assert!(target.contains("DistSendTarget::RegName"));
+    assert!(target.contains("priority,"));
+    assert!(target.contains("PreparedDistSendTarget::RegName"));
+    assert!(target.contains("priority: *priority"));
 }

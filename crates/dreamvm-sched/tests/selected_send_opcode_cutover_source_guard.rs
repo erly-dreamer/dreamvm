@@ -69,10 +69,9 @@ fn selected_send_opcode_has_no_legacy_raw_term_tail() {
         "fn op_send(",
     );
 
-    assert!(
-        position(selected, "try_selected_port_send_opcode()")
-            < position(selected, "selected_process_send_opcode()")
-    );
+    assert!(selected.contains("decode_selected_send_designator"));
+    assert!(selected.contains("selected_process_send_opcode"));
+    assert!(!selected.contains("try_selected_port_send_opcode"));
     assert!(legacy.contains("std::mem::replace(&mut self.process.x_regs[0]"));
     assert!(legacy.contains(".deliver_send("));
     assert!(legacy.contains("InterpError::Exception"));
@@ -99,7 +98,7 @@ fn selected_send_opcode_has_no_legacy_raw_term_tail() {
 fn selected_send_call_graph_is_recursively_resident() {
     let interp = read(workspace_root().join("crates/dreamvm-interp/src/lib.rs"));
     for marker in [
-        "fn try_selected_port_send_opcode(",
+        "fn decode_selected_send_designator(",
         "fn selected_process_send_opcode(",
         "fn decode_selected_pid(",
         "fn selected_resident_pid(",
@@ -124,31 +123,23 @@ fn selected_send_call_graph_is_recursively_resident() {
         }
     }
 
+    assert!(interp.matches("self.selected_process_send_opcode(").count() >= 2);
     assert_eq!(
-        interp
-            .matches("self.selected_process_send_opcode()")
-            .count(),
+        interp.matches("fn selected_process_send_opcode(").count(),
         1
     );
-    assert_eq!(
-        interp
-            .matches("self.try_selected_port_send_opcode()")
-            .count(),
-        1
-    );
+    assert!(!interp.contains("self.try_selected_port_send_opcode()"));
 
-    let port_classifiers = [
-        cfg_item(
-            &interp,
-            "#[cfg(feature = \"term-heap-kernel-migration\")]\n    fn try_intercept_send(",
-            "fn try_intercept_send(",
-        ),
-        rust_item(&interp, "fn try_selected_port_send_opcode("),
-    ];
-    for item in port_classifiers {
-        assert!(item.contains("Some(dreamvm_process::RegName::Port(_))"));
-        assert!(!item.contains("Some(RegName::Port(_))"));
-    }
+    let classifier = rust_item(&interp, "fn decode_selected_send_designator(");
+    assert!(classifier.contains("Some(dreamvm_process::RegName::Port(target))"));
+    assert!(!classifier.contains("Some(RegName::Port(_))"));
+    let intercept = cfg_item(
+        &interp,
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\n    fn try_intercept_send(",
+        "fn try_intercept_send(",
+    );
+    assert!(intercept.contains("SelectedSendTarget::Port"));
+    assert!(intercept.contains("selected_process_send_opcode"));
 }
 
 #[test]
@@ -210,6 +201,12 @@ fn ordinary_send_detach_is_bounded_inventoried_and_resumable() {
         );
     }
     assert!(inventory.contains("ResidentSendDetach => (MutableSlots, \"resident_send_detach\")"));
+    assert!(inventory.contains(
+        "InterpreterExecutionRootRole::ResidentSendDetach,\n                RootCategory::ResidentSendDetach"
+    ));
+    assert!(inventory.contains(
+        "InterpreterExecutionRootRole::ResidentSendOptions,\n                RootCategory::ResidentSendOptions"
+    ));
     assert!(inventory.contains(
         "InterpreterExecutionRootRole::ResidentSendDetach => {\n                    RootCategory::ResidentSendDetach"
     ));

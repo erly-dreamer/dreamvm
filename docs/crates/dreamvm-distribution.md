@@ -360,9 +360,11 @@ Important invariants include:
 - a peer's stale creation cannot address a process, alias, or monitor from the
   current incarnation;
 - fragmented and atom-cached frames are transparent to the router; and
-- every alias-targeted send uses `DOP_ALTACT_SIG_SEND` when the peer negotiated
-  `DFLAG_ALTACT_SIG`; its priority bit reflects the original send option, while
-  peers with only `DFLAG_ALIAS` receive the legacy alias-send form; and
+- every priority remote-pid or registered-name send, and every alias-targeted
+  send, uses `DOP_ALTACT_SIG_SEND` when the peer negotiated
+  `DFLAG_ALTACT_SIG`; its priority bit reflects the original send option.
+  Non-priority pid and registered-name sends retain their legacy forms, while
+  alias peers with only `DFLAG_ALIAS` receive the legacy alias-send form; and
 - an active sequential-trace token rides every wire form that has one, in both
   directions and for every target shape a form addresses. Whether a token is
   present decides the opcode: the token-carrying variant of the legacy ops, or

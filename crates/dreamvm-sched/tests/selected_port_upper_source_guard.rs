@@ -3,6 +3,7 @@
 const INTERP_MANIFEST: &str = include_str!("../../dreamvm-interp/Cargo.toml");
 const INTERP_SOURCE: &str = include_str!("../../dreamvm-interp/src/lib.rs");
 const SCHED_KERNEL_SOURCE: &str = include_str!("../src/process_kernel.rs");
+const ROOT_INVENTORY_SOURCE: &str = include_str!("../src/root_inventory.rs");
 const BEAM_SOURCE: &str = include_str!("../src/beam.rs");
 const RUN_LOOP_SOURCE: &str = include_str!("../src/run_loop/mod.rs");
 const RUN_LOOP_DRAIN_SOURCE: &str = include_str!("../src/run_loop/drain.rs");
@@ -197,13 +198,18 @@ fn selected_port_trap_installs_only_an_already_armed_continuation() {
 }
 
 #[test]
-fn selected_bang_close_commits_only_after_its_terminal_is_private() {
-    let settlement = declaration_body(
-        SCHED_KERNEL_SOURCE,
-        "pub(crate) fn settle_running_direct_port_call",
+fn selected_bang_close_uses_the_canonical_send_source_and_effect_terminal() {
+    let detach = declaration_body(
+        ROOT_INVENTORY_SOURCE,
+        "pub(crate) fn advance_exact_resident_send_source_detach",
     );
+    assert!(detach.contains("start_exact_resident_port_send_source_detach"));
+    assert!(detach.contains("selected_port_send_projects_command_data"));
+    assert!(detach.contains("selected_port_send_includes_message_return"));
+
+    let settlement = declaration_body(SCHED_KERNEL_SOURCE, "fn finish_prepared_selected_port_send");
     let start = settlement
-        .find("operation: dreamvm_port::ResidentPortBang::Close { connected }")
+        .find("dreamvm_port::ResidentPortBang::Close { connected } => {")
         .expect("selected bang-close arm");
     let end = settlement[start..]
         .find("dreamvm_port::ResidentPortBang::Connect")
@@ -211,19 +217,18 @@ fn selected_bang_close_commits_only_after_its_terminal_is_private() {
         .expect("selected bang-close arm end");
     let close = &settlement[start..end];
 
-    assert!(close.contains("decode_running_selected_port_send"));
     assert!(close.contains("prepare_port_bang_close(&port, &connected)"));
     assert!(
-        close.find("finish_direct_port_return_word").unwrap()
-            < close.find("prepared.commit(handle, &normal)").unwrap()
+        close.find("commit_prepared_selected_send_traces").unwrap()
+            < close.find("prepared.commit(&handle, &normal)").unwrap()
     );
     for retirement in [
         "closed.into_parts()",
         "catch_unwind",
-        "drop(port_data)",
-        "drop(normal)",
+        "for source in [port_data, command_data, return_message]",
         "drop(source)",
-        "PostpublicationIncident",
+        "drop(normal)",
+        "finish_selected_beam_send_after_publication",
     ] {
         assert!(
             close.contains(retirement),
@@ -232,6 +237,8 @@ fn selected_bang_close_commits_only_after_its_terminal_is_private() {
     }
     assert!(!close.replace("OwnedTerm::", "").contains("Term::"));
     assert!(!close.contains("OffHeapTerm"));
+    assert!(!INTERP_SOURCE.contains("ResidentPortCallRecipe::SendMessage"));
+    assert!(!SCHED_KERNEL_SOURCE.contains("decode_running_selected_port_send"));
 }
 
 #[test]

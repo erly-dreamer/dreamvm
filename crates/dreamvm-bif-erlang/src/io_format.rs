@@ -4300,7 +4300,10 @@ mod gl_routing_tests {
 
         // Target must be the remote GL pid.
         match &pending[0].target {
-            dreamvm_process::DistSendTarget::Pid(p) => {
+            dreamvm_process::DistSendTarget::Pid {
+                pid: p,
+                priority: false,
+            } => {
                 assert_eq!(p, &gl, "pending dist send must target the GL pid");
             }
             other => panic!("expected Pid dist target, got {other:?}"),

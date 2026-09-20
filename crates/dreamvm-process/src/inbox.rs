@@ -48,12 +48,12 @@ use dreamvm_mailbox::{RecvResult, SweepAction, SweepRemoval};
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::process::{MsgToken, SeqTraceToken};
-#[cfg(feature = "term-heap-kernel-migration")]
-use crate::signal_queue::SignalExecutionRootKind;
 use crate::signal_queue::{
     MonitorObject, Signal, SystemTaskKind, has_pending_observable_exit_over,
     has_pending_trap_interrupt_exit_over, is_high_priority, pending_fatal_exit_over,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::signal_queue::{ResidentSignalExitOrigin, SignalExecutionRootKind};
 use crate::signals::ExitReason;
 
 /// The outcome of a native selective-receive scan ([`Inbox::take_matching`]).
@@ -620,6 +620,7 @@ impl ResidentOwnedSendPayload {
             roots: (!roots.is_empty()).then_some(ResidentSignalOwnedRoots::Batch(roots)),
             kind: ResidentSignalRecipeKind::Exit {
                 from,
+                origin: ResidentSignalExitOrigin::LocalSource,
                 reason,
                 link_exit: false,
                 normal_kills,
@@ -786,6 +787,29 @@ enum ResidentReceiveLane {
     Ordinary,
 }
 
+/// Independent selected native-mailbox scan position.
+///
+/// These cursors never read or modify the BEAM receive save pointers. A
+/// mailbox removal changes the shared generation and conservatively restarts
+/// both lanes, while tail publication lets each lane continue incrementally.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct ResidentMailboxAwaitCursor {
+    priority: usize,
+    ordinary: usize,
+    generation: core::num::NonZeroU64,
+}
+
+/// Exact rootless coordinate selected by one native mailbox-await scan.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ResidentMailboxAwaitCandidate {
+    lane: ResidentReceiveLane,
+    index: usize,
+    generation: core::num::NonZeroU64,
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentReceiveCandidate {
     /// Rootless generation used to correlate one interpreter request.
@@ -900,7 +924,7 @@ impl ResidentInboxMsgToken {
         }
     }
 
-    fn monitor_down_ref(&self) -> Option<&Ref> {
+    pub(crate) fn monitor_down_ref(&self) -> Option<&Ref> {
         match self {
             Self::MonitorDown(message) => Some(message.monitor_ref()),
             Self::Undefined | Self::Nil | Self::Token(_) => None,
@@ -1112,14 +1136,42 @@ pub struct ResidentExceptionFromTraceRecipe {
     inner: ResidentCallTraceRecipe,
 }
 
-/// Portable target shape reported by one selected ordinary send event.
+/// Rootless authored target reported by one selected ordinary send event.
+///
+/// This is the exact source-level destination shape observed by OTP's ordinary
+/// send tracing. It deliberately stays distinct from the resolved receiver
+/// used by sequential tracing: a registered name is authored as an atom or
+/// `{Name, Node}` while its successful sequential SEND event names the
+/// resolved process or port.
 #[cfg(feature = "term-heap-kernel-migration")]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum ResidentSendTraceTarget {
     Pid(dreamvm_term::Pid),
+    /// Any authored BEAM reference identity, including one projected from a
+    /// MagicRef without retaining its payload.
     Alias(dreamvm_term::Ref),
+    Port(dreamvm_term::Port),
     Registered(erly_symbols::Atom),
+    RegisteredAtNode {
+        name: erly_symbols::Atom,
+        node: erly_symbols::Atom,
+    },
+}
+
+/// Rootless resolved receiver reported by one selected sequential SEND event.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum ResidentSeqTraceSendReceiver {
+    Pid(dreamvm_term::Pid),
+    /// Any resolved BEAM reference identity, including a MagicRef identity.
+    Alias(dreamvm_term::Ref),
+    Port(dreamvm_term::Port),
+    RegisteredAtNode {
+        name: erly_symbols::Atom,
+        node: erly_symbols::Atom,
+    },
 }
 
 /// OTP operation selected by the target-liveness observation made before one
@@ -1139,9 +1191,16 @@ pub enum ResidentSendTraceOperation {
 pub struct ResidentSendTraceRecipe {
     message: OwnedTerm,
     tracee: dreamvm_term::Pid,
-    target: ResidentSendTraceTarget,
+    target: ResidentSendTraceRecipeTarget,
     operation: ResidentSendTraceOperation,
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug)]
+enum ResidentSendTraceRecipeTarget {
+    Rootless(ResidentSendTraceTarget),
+    Owned(OwnedTerm),
 }
 
 /// Destination-built selected sequential SEND event.
@@ -1154,7 +1213,7 @@ pub struct ResidentSeqTraceSendRecipe {
     last_count: i64,
     serial: i64,
     sender: dreamvm_term::Pid,
-    receiver: ResidentSendTraceTarget,
+    receiver: ResidentSeqTraceSendReceiver,
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
 }
 
@@ -1245,10 +1304,40 @@ impl ResidentSendTraceRecipe {
         Self {
             message,
             tracee,
-            target,
+            target: ResidentSendTraceRecipeTarget::Rootless(target),
             operation,
             timestamp,
         }
+    }
+
+    /// Form the trace event for an arbitrary invalid authored target detached
+    /// from the scheduler's named target-argument source role.
+    ///
+    /// This is the only ordinary-send recipe shape that owns the target term.
+    /// It exists for OTP's trace-before-`badarg` non-tuple path and never
+    /// supplies a sequential SEND receiver.
+    #[doc(hidden)]
+    pub fn with_owned_target(
+        message: OwnedTerm,
+        tracee: dreamvm_term::Pid,
+        target: OwnedTerm,
+        operation: ResidentSendTraceOperation,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    ) -> Self {
+        Self {
+            message,
+            tracee,
+            target: ResidentSendTraceRecipeTarget::Owned(target),
+            operation,
+            timestamp,
+        }
+    }
+
+    fn root_count(&self) -> usize {
+        1 + usize::from(matches!(
+            &self.target,
+            ResidentSendTraceRecipeTarget::Owned(_)
+        ))
     }
 
     fn into_prepared_parts(
@@ -1258,7 +1347,7 @@ impl ResidentSendTraceRecipe {
             Vec<OwnedTerm>,
             PreparedTermBuildPlan,
             dreamvm_term::Pid,
-            ResidentSendTraceTarget,
+            Option<ResidentSendTraceTarget>,
             ResidentSendTraceOperation,
             dreamvm_trace::message::TraceTimestampSnapshot,
         ),
@@ -1267,12 +1356,16 @@ impl ResidentSendTraceRecipe {
         use dreamvm_trace::message::TraceTimestampSnapshot;
 
         let tracee = self.tracee.clone();
-        let target = self.target.clone();
+        let root_count = self.root_count();
+        let target = match &self.target {
+            ResidentSendTraceRecipeTarget::Rootless(target) => Some(target.clone()),
+            ResidentSendTraceRecipeTarget::Owned(_) => None,
+        };
         let operation = self.operation;
         let timestamp = self.timestamp;
         let plan_tracee = tracee.clone();
         let plan_target = target.clone();
-        let plan = match PreparedTermBuildPlan::build(1, move |builder, roots| {
+        let plan = match PreparedTermBuildPlan::build(root_count, move |builder, roots| {
             let trace = builder.atom(erly_symbols::Atom::known(match timestamp {
                 TraceTimestampSnapshot::None => "trace",
                 _ => "trace_ts",
@@ -1290,9 +1383,20 @@ impl ResidentSendTraceRecipe {
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
             )?;
             let target = match plan_target {
-                ResidentSendTraceTarget::Pid(pid) => builder.pid(pid)?,
-                ResidentSendTraceTarget::Alias(alias) => builder.reference(alias)?,
-                ResidentSendTraceTarget::Registered(atom) => builder.atom(atom)?,
+                Some(ResidentSendTraceTarget::Pid(pid)) => builder.pid(pid)?,
+                Some(ResidentSendTraceTarget::Alias(alias)) => builder.reference(alias)?,
+                Some(ResidentSendTraceTarget::Port(port)) => builder.port(port)?,
+                Some(ResidentSendTraceTarget::Registered(atom)) => builder.atom(atom)?,
+                Some(ResidentSendTraceTarget::RegisteredAtNode { name, node }) => {
+                    let name = builder.atom(name)?;
+                    let node = builder.atom(node)?;
+                    builder.tuple(&[name, node])?
+                }
+                None => builder.existing(
+                    roots
+                        .get(1)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?,
             };
             let event = match timestamp {
                 TraceTimestampSnapshot::None => {
@@ -1329,24 +1433,27 @@ impl ResidentSendTraceRecipe {
             Err(_) => return Err(ResidentSendTracePlanPreparationFailure::Fatal(self)),
         };
         let mut roots = Vec::new();
-        if roots.try_reserve_exact(1).is_err() {
+        if roots.try_reserve_exact(root_count).is_err() {
             return Err(ResidentSendTracePlanPreparationFailure::Retry(self));
         }
-        roots.push(self.message);
-        Ok((
-            roots,
-            plan,
-            self.tracee,
-            self.target,
-            self.operation,
-            self.timestamp,
-        ))
+        let Self {
+            message,
+            tracee,
+            target: recipe_target,
+            operation,
+            timestamp,
+        } = self;
+        roots.push(message);
+        if let ResidentSendTraceRecipeTarget::Owned(target) = recipe_target {
+            roots.push(target);
+        }
+        Ok((roots, plan, tracee, target, operation, timestamp))
     }
 
     fn from_prepared_parts(
         roots: Vec<OwnedTerm>,
         tracee: dreamvm_term::Pid,
-        target: ResidentSendTraceTarget,
+        target: Option<ResidentSendTraceTarget>,
         operation: ResidentSendTraceOperation,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
@@ -1354,6 +1461,14 @@ impl ResidentSendTraceRecipe {
         let message = roots
             .next()
             .expect("one send trace retains its message root");
+        let target = match target {
+            Some(target) => ResidentSendTraceRecipeTarget::Rootless(target),
+            None => ResidentSendTraceRecipeTarget::Owned(
+                roots
+                    .next()
+                    .expect("one authored send trace retains its target root"),
+            ),
+        };
         debug_assert!(roots.next().is_none());
         Self {
             message,
@@ -1375,7 +1490,7 @@ impl ResidentSeqTraceSendRecipe {
         last_count: i64,
         serial: i64,
         sender: dreamvm_term::Pid,
-        receiver: ResidentSendTraceTarget,
+        receiver: ResidentSeqTraceSendReceiver,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
         Self {
@@ -1398,7 +1513,7 @@ impl ResidentSeqTraceSendRecipe {
             i64,
             i64,
             dreamvm_term::Pid,
-            ResidentSendTraceTarget,
+            ResidentSeqTraceSendReceiver,
             dreamvm_trace::message::TraceTimestampSnapshot,
         ),
         ResidentSeqTraceSendPlanPreparationFailure,
@@ -1423,9 +1538,14 @@ impl ResidentSeqTraceSendRecipe {
             let counters = builder.tuple(&[last_count, serial])?;
             let sender = builder.pid(sender)?;
             let receiver = match receiver {
-                ResidentSendTraceTarget::Pid(pid) => builder.pid(pid)?,
-                ResidentSendTraceTarget::Alias(alias) => builder.reference(alias)?,
-                ResidentSendTraceTarget::Registered(atom) => builder.atom(atom)?,
+                ResidentSeqTraceSendReceiver::Pid(pid) => builder.pid(pid)?,
+                ResidentSeqTraceSendReceiver::Alias(alias) => builder.reference(alias)?,
+                ResidentSeqTraceSendReceiver::Port(port) => builder.port(port)?,
+                ResidentSeqTraceSendReceiver::RegisteredAtNode { name, node } => {
+                    let name = builder.atom(name)?;
+                    let node = builder.atom(node)?;
+                    builder.tuple(&[name, node])?
+                }
             };
             let message = builder.existing(
                 roots
@@ -1487,7 +1607,7 @@ impl ResidentSeqTraceSendRecipe {
         last_count: i64,
         serial: i64,
         sender: dreamvm_term::Pid,
-        receiver: ResidentSendTraceTarget,
+        receiver: ResidentSeqTraceSendReceiver,
         timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
         let mut roots = roots.into_iter();
@@ -2322,6 +2442,7 @@ pub enum SelectedInboundDistExitReasonKind {
 enum ResidentSignalRecipeKind {
     Exit {
         from: dreamvm_term::Pid,
+        origin: ResidentSignalExitOrigin,
         reason: ResidentSignalExitKind,
         link_exit: bool,
         normal_kills: bool,
@@ -2370,12 +2491,14 @@ enum PreparedSignalTarget {
 enum PreparedOneRootSignal {
     ExitReason {
         from: dreamvm_term::Pid,
+        origin: ResidentSignalExitOrigin,
         link_exit: bool,
         normal_kills: bool,
         priority: bool,
     },
     ExitTrace {
         from: dreamvm_term::Pid,
+        origin: ResidentSignalExitOrigin,
         reason: PreparedScalarExitReason,
         link_exit: bool,
         normal_kills: bool,
@@ -2424,6 +2547,7 @@ enum PreparedTwoRootSignal {
     },
     ExitReasonAndTrace {
         from: dreamvm_term::Pid,
+        origin: ResidentSignalExitOrigin,
         link_exit: bool,
         normal_kills: bool,
         metadata: ResidentSeqTraceMetadata,
@@ -2483,6 +2607,7 @@ impl PreparedSignalTarget {
             Self::Zero { storage: _, signal } => match signal {
                 Signal::Exit {
                     from,
+                    origin,
                     reason,
                     link_exit,
                     normal_kills,
@@ -2490,6 +2615,7 @@ impl PreparedSignalTarget {
                     priority,
                 } => ResidentSignalRecipeKind::Exit {
                     from,
+                    origin,
                     reason: match reason {
                         ExitReason::Normal => ResidentSignalExitKind::Normal,
                         ExitReason::SystemLimit => ResidentSignalExitKind::SystemLimit,
@@ -2522,11 +2648,13 @@ impl PreparedSignalTarget {
             } => match purpose {
                 PreparedOneRootSignal::ExitReason {
                     from,
+                    origin,
                     link_exit,
                     normal_kills,
                     priority,
                 } => ResidentSignalRecipeKind::Exit {
                     from,
+                    origin,
                     reason: ResidentSignalExitKind::Abnormal,
                     link_exit,
                     normal_kills,
@@ -2535,6 +2663,7 @@ impl PreparedSignalTarget {
                 },
                 PreparedOneRootSignal::ExitTrace {
                     from,
+                    origin,
                     reason,
                     link_exit,
                     normal_kills,
@@ -2542,6 +2671,7 @@ impl PreparedSignalTarget {
                     priority,
                 } => ResidentSignalRecipeKind::Exit {
                     from,
+                    origin,
                     reason: match reason {
                         PreparedScalarExitReason::Normal => ResidentSignalExitKind::Normal,
                         PreparedScalarExitReason::SystemLimit => {
@@ -2594,12 +2724,14 @@ impl PreparedSignalTarget {
                 }
                 PreparedTwoRootSignal::ExitReasonAndTrace {
                     from,
+                    origin,
                     link_exit,
                     normal_kills,
                     metadata,
                     priority,
                 } => ResidentSignalRecipeKind::Exit {
                     from,
+                    origin,
                     reason: ResidentSignalExitKind::Abnormal,
                     link_exit,
                     normal_kills,
@@ -2626,11 +2758,13 @@ impl PreparedOneRootSignal {
         match self {
             Self::ExitReason {
                 from,
+                origin,
                 link_exit,
                 normal_kills,
                 priority,
             } => Signal::Exit {
                 from,
+                origin,
                 reason: ExitReason::Abnormal(crate::signal_queue::ResidentSignalRoot::unpublished(
                     root,
                 )),
@@ -2641,6 +2775,7 @@ impl PreparedOneRootSignal {
             },
             Self::ExitTrace {
                 from,
+                origin,
                 reason,
                 link_exit,
                 normal_kills,
@@ -2648,6 +2783,7 @@ impl PreparedOneRootSignal {
                 priority,
             } => Signal::Exit {
                 from,
+                origin,
                 reason: match reason {
                     PreparedScalarExitReason::Normal => ExitReason::Normal,
                     PreparedScalarExitReason::SystemLimit => ExitReason::SystemLimit,
@@ -2714,12 +2850,14 @@ impl PreparedTwoRootSignal {
             },
             Self::ExitReasonAndTrace {
                 from,
+                origin,
                 link_exit,
                 normal_kills,
                 metadata,
                 priority,
             } => Signal::Exit {
                 from,
+                origin,
                 reason: ExitReason::Abnormal(crate::signal_queue::ResidentSignalRoot::unpublished(
                     first,
                 )),
@@ -2795,6 +2933,7 @@ impl ResidentSignalPublicationRecipe {
             expected,
             ResidentSignalRecipeKind::Exit {
                 from,
+                origin: ResidentSignalExitOrigin::LocalSource,
                 reason,
                 link_exit,
                 normal_kills,
@@ -2885,19 +3024,13 @@ impl ResidentSignalPublicationRecipe {
         )
     }
 
-    /// Bind one selected inbound `EXIT` or `EXIT2` from canonical owned roles.
-    ///
-    /// Roles are ordered as an abnormal reason first and a sequence-trace
-    /// label second. The scheduler reserves the exact role storage before
-    /// materializing either immutable ETF recipe, so this constructor performs
-    /// no allocation and cannot split signal publication from token install.
-    #[doc(hidden)]
-    pub fn selected_inbound_dist_exit(
+    fn selected_exact_exit(
         from: dreamvm_term::Pid,
         reason: SelectedInboundDistExitReasonKind,
         roots: Vec<OwnedTerm>,
         trace: Option<InboxSeqTraceTokenMetadata>,
         link_exit: bool,
+        origin: ResidentSignalExitOrigin,
     ) -> Result<Self, ResidentSignalRecipeRejection> {
         let expected = usize::from(reason == SelectedInboundDistExitReasonKind::Abnormal)
             + usize::from(trace.is_some());
@@ -2909,6 +3042,7 @@ impl ResidentSignalPublicationRecipe {
         };
         let kind = ResidentSignalRecipeKind::Exit {
             from,
+            origin,
             reason,
             link_exit,
             normal_kills: false,
@@ -2918,6 +3052,55 @@ impl ResidentSignalPublicationRecipe {
             priority: false,
         };
         Self::exact_owned_roots(roots, expected, kind)
+    }
+
+    /// Bind one selected VM-local exit from canonical owned roles.
+    ///
+    /// The later destination fold still validates `from` against its VM
+    /// identity domain. This constructor is therefore the only valid route for
+    /// cross-scheduler and other local producers.
+    #[doc(hidden)]
+    pub fn selected_local_exit(
+        from: dreamvm_term::Pid,
+        reason: SelectedInboundDistExitReasonKind,
+        roots: Vec<OwnedTerm>,
+        trace: Option<InboxSeqTraceTokenMetadata>,
+        link_exit: bool,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        Self::selected_exact_exit(
+            from,
+            reason,
+            roots,
+            trace,
+            link_exit,
+            ResidentSignalExitOrigin::LocalSource,
+        )
+    }
+
+    /// Bind one selected inbound `EXIT` or `EXIT2` from canonical owned roles.
+    ///
+    /// Roles are ordered as an abnormal reason first and a sequence-trace
+    /// label second. Distribution ingress validates the remote source before
+    /// selecting this constructor. The scheduler reserves exact role storage
+    /// before materializing either immutable ETF recipe, so this constructor
+    /// performs no allocation and cannot split signal publication from token
+    /// install.
+    #[doc(hidden)]
+    pub fn selected_inbound_dist_exit(
+        from: dreamvm_term::Pid,
+        reason: SelectedInboundDistExitReasonKind,
+        roots: Vec<OwnedTerm>,
+        trace: Option<InboxSeqTraceTokenMetadata>,
+        link_exit: bool,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        Self::selected_exact_exit(
+            from,
+            reason,
+            roots,
+            trace,
+            link_exit,
+            ResidentSignalExitOrigin::ValidatedInboundDistribution,
+        )
     }
 
     /// Bind one selected ALTACT process-alias exit from canonical owned roles.
@@ -2940,6 +3123,30 @@ impl ResidentSignalPublicationRecipe {
         } = &mut recipe.kind
         else {
             unreachable!("an inbound exit constructor always binds an exit recipe")
+        };
+        *recipe_priority = priority;
+        Ok(recipe)
+    }
+
+    /// Bind one selected VM-local process-alias exit from canonical roles.
+    ///
+    /// Alias resolution has already qualified the receiver-side priority bit,
+    /// while the later destination fold still validates the local source PID.
+    #[doc(hidden)]
+    pub fn selected_local_alias_exit(
+        from: dreamvm_term::Pid,
+        reason: SelectedInboundDistExitReasonKind,
+        roots: Vec<OwnedTerm>,
+        trace: Option<InboxSeqTraceTokenMetadata>,
+        priority: bool,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        let mut recipe = Self::selected_local_exit(from, reason, roots, trace, false)?;
+        let ResidentSignalRecipeKind::Exit {
+            priority: recipe_priority,
+            ..
+        } = &mut recipe.kind
+        else {
+            unreachable!("a local alias-exit constructor always binds an exit recipe")
         };
         *recipe_priority = priority;
         Ok(recipe)
@@ -3203,6 +3410,7 @@ impl ResidentSignalPublicationRecipe {
         let target = match kind {
             ResidentSignalRecipeKind::Exit {
                 from,
+                origin,
                 reason,
                 link_exit,
                 normal_kills,
@@ -3213,6 +3421,7 @@ impl ResidentSignalPublicationRecipe {
                     storage,
                     signal: Signal::Exit {
                         from,
+                        origin,
                         reason: ExitReason::Normal,
                         link_exit,
                         normal_kills,
@@ -3224,6 +3433,7 @@ impl ResidentSignalPublicationRecipe {
                     storage,
                     signal: Signal::Exit {
                         from,
+                        origin,
                         reason: ExitReason::SystemLimit,
                         link_exit,
                         normal_kills,
@@ -3235,6 +3445,7 @@ impl ResidentSignalPublicationRecipe {
                     storage,
                     signal: Signal::Exit {
                         from,
+                        origin,
                         reason: ExitReason::Kill,
                         link_exit,
                         normal_kills,
@@ -3246,6 +3457,7 @@ impl ResidentSignalPublicationRecipe {
                     storage,
                     purpose: PreparedOneRootSignal::ExitReason {
                         from,
+                        origin,
                         link_exit,
                         normal_kills,
                         priority,
@@ -3255,6 +3467,7 @@ impl ResidentSignalPublicationRecipe {
                     storage,
                     purpose: PreparedOneRootSignal::ExitTrace {
                         from,
+                        origin,
                         reason: PreparedScalarExitReason::Normal,
                         link_exit,
                         normal_kills,
@@ -3267,6 +3480,7 @@ impl ResidentSignalPublicationRecipe {
                         storage,
                         purpose: PreparedOneRootSignal::ExitTrace {
                             from,
+                            origin,
                             reason: PreparedScalarExitReason::SystemLimit,
                             link_exit,
                             normal_kills,
@@ -3279,6 +3493,7 @@ impl ResidentSignalPublicationRecipe {
                     storage,
                     purpose: PreparedOneRootSignal::ExitTrace {
                         from,
+                        origin,
                         reason: PreparedScalarExitReason::Kill,
                         link_exit,
                         normal_kills,
@@ -3290,6 +3505,7 @@ impl ResidentSignalPublicationRecipe {
                     storage,
                     purpose: PreparedTwoRootSignal::ExitReasonAndTrace {
                         from,
+                        origin,
                         link_exit,
                         normal_kills,
                         metadata,
@@ -3383,6 +3599,7 @@ impl ResidentSignalPublicationRecipe {
         match &self.kind {
             ResidentSignalRecipeKind::Exit {
                 from,
+                origin,
                 reason,
                 link_exit,
                 normal_kills,
@@ -3390,6 +3607,7 @@ impl ResidentSignalPublicationRecipe {
                 priority,
             } => {
                 let _: &dreamvm_term::Pid = from;
+                let _: &ResidentSignalExitOrigin = origin;
                 let _: &ResidentSignalExitKind = reason;
                 let _: &bool = link_exit;
                 let _: &bool = normal_kills;
@@ -3816,7 +4034,7 @@ pub struct PrevalidatedResidentSendTracePublication {
     roots: Option<Vec<OwnedTerm>>,
     plan: Option<PreparedTermBuildPlan>,
     tracee: dreamvm_term::Pid,
-    target: ResidentSendTraceTarget,
+    target: Option<ResidentSendTraceTarget>,
     operation: ResidentSendTraceOperation,
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     output: ExecutionWord,
@@ -3834,7 +4052,7 @@ pub struct PrevalidatedResidentSeqTraceSendPublication {
     last_count: i64,
     serial: i64,
     sender: dreamvm_term::Pid,
-    receiver: ResidentSendTraceTarget,
+    receiver: ResidentSeqTraceSendReceiver,
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     output: ExecutionWord,
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
@@ -12256,6 +12474,186 @@ impl Inbox {
         Ok(())
     }
 
+    /// Start an independent selected native-mailbox scan.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub(crate) fn resident_mailbox_await_cursor(
+        &self,
+    ) -> Result<ResidentMailboxAwaitCursor, ResidentReceiveCandidateRejection> {
+        Ok(ResidentMailboxAwaitCursor {
+            priority: 0,
+            ordinary: 0,
+            generation: self.receive_generation()?,
+        })
+    }
+
+    /// Select the next message for one independent native-mailbox scan.
+    ///
+    /// Priority messages always precede ordinary messages. Neither BEAM save
+    /// pointer participates in selection or changes as a side effect.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn next_resident_mailbox_await_candidate(
+        &self,
+        cursor: &mut ResidentMailboxAwaitCursor,
+    ) -> Result<Option<ResidentMailboxAwaitCandidate>, ResidentReceiveCandidateRejection> {
+        let generation = self.receive_generation()?;
+        if cursor.generation != generation {
+            cursor.priority = 0;
+            cursor.ordinary = 0;
+            cursor.generation = generation;
+        }
+        if cursor.priority < self.priority_messages.len() {
+            let candidate = ResidentMailboxAwaitCandidate {
+                lane: ResidentReceiveLane::Priority,
+                index: cursor.priority,
+                generation,
+            };
+            self.validate_resident_mailbox_await_candidate(&candidate)?;
+            return Ok(Some(candidate));
+        }
+        let Some(index) = self.first_message_index_from(cursor.ordinary) else {
+            cursor.ordinary = self.entries.len();
+            return Ok(None);
+        };
+        let candidate = ResidentMailboxAwaitCandidate {
+            lane: ResidentReceiveLane::Ordinary,
+            index,
+            generation,
+        };
+        self.validate_resident_mailbox_await_candidate(&candidate)?;
+        Ok(Some(candidate))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn validate_resident_mailbox_await_candidate(
+        &self,
+        candidate: &ResidentMailboxAwaitCandidate,
+    ) -> Result<&InboxEntry, ResidentReceiveCandidateRejection> {
+        if self.receive_generation()? != candidate.generation {
+            return Err(ResidentReceiveCandidateRejection::Stale);
+        }
+        let entry = match candidate.lane {
+            ResidentReceiveLane::Priority => self.priority_messages.get(candidate.index),
+            ResidentReceiveLane::Ordinary => self.entries.get(candidate.index),
+        }
+        .ok_or(ResidentReceiveCandidateRejection::Stale)?;
+        if !matches!(entry, InboxEntry::Message { .. }) {
+            return Err(ResidentReceiveCandidateRejection::Stale);
+        }
+        Ok(entry)
+    }
+
+    /// Advance only the independent native-mailbox scan cursor.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn advance_resident_mailbox_await_candidate(
+        &self,
+        cursor: &mut ResidentMailboxAwaitCursor,
+        candidate: &ResidentMailboxAwaitCandidate,
+    ) -> Result<(), ResidentReceiveCandidateRejection> {
+        self.validate_resident_mailbox_await_candidate(candidate)?;
+        match candidate.lane {
+            ResidentReceiveLane::Priority => cursor.priority = candidate.index + 1,
+            ResidentReceiveLane::Ordinary => cursor.ordinary = candidate.index + 1,
+        }
+        Ok(())
+    }
+
+    /// Lend one independently selected native-mailbox candidate without moving
+    /// either payload or sequential-trace label.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn with_resident_mailbox_await_candidate_words<R>(
+        &self,
+        candidate: &ResidentMailboxAwaitCandidate,
+        lend: impl FnOnce(ExecutionWord, Option<(ExecutionWord, ResidentSeqTraceMetadata)>) -> R,
+    ) -> Result<R, ResidentReceiveCandidateRejection> {
+        let entry = self.validate_resident_mailbox_await_candidate(candidate)?;
+        let InboxEntry::Message { term, token } = entry else {
+            unreachable!("a validated mailbox-await candidate remains a message")
+        };
+        Ok(lend(*term, token.live_trace_parts()))
+    }
+
+    /// Move one matched payload into its process-owned await slot and leave a
+    /// nil placeholder at the exact mailbox coordinate.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn claim_resident_mailbox_await_candidate(
+        &mut self,
+        candidate: &ResidentMailboxAwaitCandidate,
+    ) -> Result<ExecutionWord, ResidentReceiveCandidateRejection> {
+        self.validate_resident_mailbox_await_candidate(candidate)?;
+        let entry = match candidate.lane {
+            ResidentReceiveLane::Priority => self.priority_messages.get_mut(candidate.index),
+            ResidentReceiveLane::Ordinary => self.entries.get_mut(candidate.index),
+        }
+        .ok_or(ResidentReceiveCandidateRejection::Stale)?;
+        let InboxEntry::Message { term, .. } = entry else {
+            return Err(ResidentReceiveCandidateRejection::Stale);
+        };
+        Ok(std::mem::replace(
+            term,
+            dreamvm_term::execution_word_proof().nil(),
+        ))
+    }
+
+    /// Commit one exact native-mailbox removal without resetting bytecode
+    /// receive state.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_resident_mailbox_await_candidate(
+        &mut self,
+        candidate: ResidentMailboxAwaitCandidate,
+    ) -> ResidentInboxMsgToken {
+        let entry = self
+            .validate_resident_mailbox_await_candidate(&candidate)
+            .expect("a prepared native-mailbox candidate remains exact through commit");
+        let InboxEntry::Message { term, .. } = entry else {
+            unreachable!("a validated native-mailbox candidate remains a message")
+        };
+        assert_eq!(
+            *term,
+            dreamvm_term::execution_word_proof().nil(),
+            "a claimed native-mailbox coordinate retains its nil placeholder"
+        );
+        let removed = match candidate.lane {
+            ResidentReceiveLane::Priority => {
+                let removed = self
+                    .priority_messages
+                    .remove(candidate.index)
+                    .expect("the prepared priority await candidate remains installed");
+                let InboxEntry::Message { token, .. } = &removed else {
+                    unreachable!("the prepared priority await candidate remains a message")
+                };
+                self.remove_message_counts(1, message_gc_root_count(token));
+                if candidate.index < self.priority_save_ptr {
+                    self.priority_save_ptr -= 1;
+                }
+                removed
+            }
+            ResidentReceiveLane::Ordinary => {
+                let removed = self
+                    .entries
+                    .remove(candidate.index)
+                    .expect("the prepared ordinary await candidate remains installed");
+                let InboxEntry::Message { token, .. } = &removed else {
+                    unreachable!("the prepared ordinary await candidate remains a message")
+                };
+                self.remove_message_counts(1, message_gc_root_count(token));
+                if candidate.index < self.save_ptr {
+                    self.save_ptr -= 1;
+                }
+                if candidate.index < self.signal_floor {
+                    self.signal_floor -= 1;
+                }
+                removed
+            }
+        };
+        self.bump_receive_generation()
+            .expect("a prepared mailbox-await generation remains advanceable");
+        let InboxEntry::Message { token, .. } = removed else {
+            unreachable!("the committed mailbox-await candidate remains a message")
+        };
+        token
+    }
+
     /// Install the exact selected receive candidate into an already-reserved
     /// interpreter root slot.
     ///
@@ -16474,6 +16872,169 @@ mod migration_tests {
     }
 
     #[test]
+    fn selected_mailbox_await_scan_is_independent_and_priority_first() {
+        let proof = dreamvm_term::execution_word_proof();
+        let mut inbox = Inbox::new();
+        publish_reserved_message(&mut inbox, 10, false);
+        publish_reserved_message(&mut inbox, 20, false);
+        publish_reserved_message(&mut inbox, 5, true);
+        inbox.save_ptr = inbox.entries.len();
+        inbox.priority_save_ptr = inbox.priority_messages.len();
+        let ordinary_save = inbox.save_ptr;
+
+        let mut cursor = inbox
+            .resident_mailbox_await_cursor()
+            .expect("checked cursor generation");
+        let priority = inbox
+            .next_resident_mailbox_await_candidate(&mut cursor)
+            .expect("priority candidate")
+            .expect("priority message exists");
+        let observed = inbox
+            .with_resident_mailbox_await_candidate_words(&priority, |message, _| message)
+            .expect("priority candidate remains exact");
+        assert_eq!(observed, proof.small(5).expect("fixture small"));
+        assert_eq!(inbox.save_ptr, ordinary_save);
+        assert_eq!(inbox.priority_save_ptr, 1);
+
+        inbox
+            .advance_resident_mailbox_await_candidate(&mut cursor, &priority)
+            .expect("advance independent cursor");
+        let ordinary = inbox
+            .next_resident_mailbox_await_candidate(&mut cursor)
+            .expect("ordinary candidate")
+            .expect("ordinary message exists");
+        let observed = inbox
+            .with_resident_mailbox_await_candidate_words(&ordinary, |message, _| message)
+            .expect("ordinary candidate remains exact");
+        assert_eq!(observed, proof.small(10).expect("fixture small"));
+        assert_eq!(inbox.save_ptr, ordinary_save);
+        assert_eq!(inbox.priority_save_ptr, 1);
+    }
+
+    #[test]
+    fn selected_mailbox_await_claim_and_commit_shift_but_never_reset_save_ptrs() {
+        let proof = dreamvm_term::execution_word_proof();
+        let mut inbox = Inbox::new();
+        publish_reserved_message(&mut inbox, 10, false);
+        publish_reserved_message(&mut inbox, 20, false);
+        publish_reserved_message(&mut inbox, 30, false);
+        publish_reserved_message(&mut inbox, 5, true);
+        inbox.save_ptr = 2;
+        inbox.priority_save_ptr = 1;
+
+        let mut cursor = inbox
+            .resident_mailbox_await_cursor()
+            .expect("checked cursor generation");
+        let priority = inbox
+            .next_resident_mailbox_await_candidate(&mut cursor)
+            .expect("priority candidate")
+            .expect("priority message exists");
+        inbox
+            .advance_resident_mailbox_await_candidate(&mut cursor, &priority)
+            .expect("skip unmatched priority");
+        let first = inbox
+            .next_resident_mailbox_await_candidate(&mut cursor)
+            .expect("first ordinary candidate")
+            .expect("ordinary message exists");
+        inbox
+            .advance_resident_mailbox_await_candidate(&mut cursor, &first)
+            .expect("skip first ordinary");
+        let matched = inbox
+            .next_resident_mailbox_await_candidate(&mut cursor)
+            .expect("matched ordinary candidate")
+            .expect("second ordinary message exists");
+        let message = inbox
+            .claim_resident_mailbox_await_candidate(&matched)
+            .expect("claim matched message");
+        assert_eq!(message, proof.small(20).expect("fixture small"));
+        assert_eq!(inbox.save_ptr, 2, "claim does not change bytecode cursor");
+        assert_eq!(inbox.priority_save_ptr, 1);
+
+        assert!(matches!(
+            inbox.commit_resident_mailbox_await_candidate(matched),
+            ResidentInboxMsgToken::Undefined
+        ));
+        assert_eq!(
+            inbox.save_ptr, 1,
+            "ordinary cursor stays on the same logical third message"
+        );
+        assert_eq!(
+            inbox.priority_save_ptr, 1,
+            "an ordinary removal cannot reset the priority cursor"
+        );
+        let Some(InboxEntry::Message { term, .. }) = inbox.entries.get(1) else {
+            panic!("the third message remains at the shifted save pointer")
+        };
+        assert_eq!(*term, proof.small(30).expect("fixture small"));
+    }
+
+    #[test]
+    fn selected_mailbox_await_priority_removal_shifts_only_the_priority_cursor() {
+        let proof = dreamvm_term::execution_word_proof();
+        let mut inbox = Inbox::new();
+        publish_reserved_message(&mut inbox, 10, false);
+        publish_reserved_message(&mut inbox, 20, false);
+        publish_reserved_message(&mut inbox, 5, true);
+        publish_reserved_message(&mut inbox, 6, true);
+        inbox.save_ptr = 1;
+        inbox.priority_save_ptr = 2;
+
+        let mut cursor = inbox
+            .resident_mailbox_await_cursor()
+            .expect("checked cursor generation");
+        let matched = inbox
+            .next_resident_mailbox_await_candidate(&mut cursor)
+            .expect("priority candidate")
+            .expect("priority message exists");
+        let message = inbox
+            .claim_resident_mailbox_await_candidate(&matched)
+            .expect("claim priority message");
+        assert_eq!(message, proof.small(5).expect("fixture small"));
+        assert!(matches!(
+            inbox.commit_resident_mailbox_await_candidate(matched),
+            ResidentInboxMsgToken::Undefined
+        ));
+
+        assert_eq!(inbox.priority_save_ptr, 1);
+        assert_eq!(
+            inbox.save_ptr, 1,
+            "a priority removal cannot disturb the ordinary bytecode cursor"
+        );
+        let Some(InboxEntry::Message { term, .. }) = inbox.priority_messages.front() else {
+            panic!("the second priority message remains at the shifted cursor")
+        };
+        assert_eq!(*term, proof.small(6).expect("fixture small"));
+    }
+
+    #[test]
+    fn selected_mailbox_await_cursor_restarts_after_unrelated_removal() {
+        let proof = dreamvm_term::execution_word_proof();
+        let mut inbox = Inbox::new();
+        publish_reserved_message(&mut inbox, 10, false);
+        publish_reserved_message(&mut inbox, 20, false);
+        let mut cursor = inbox
+            .resident_mailbox_await_cursor()
+            .expect("checked cursor generation");
+        let first = inbox
+            .next_resident_mailbox_await_candidate(&mut cursor)
+            .expect("first candidate")
+            .expect("first message exists");
+        inbox
+            .advance_resident_mailbox_await_candidate(&mut cursor, &first)
+            .expect("advance independent cursor");
+        let _ = inbox.remove_entry(0);
+
+        let restarted = inbox
+            .next_resident_mailbox_await_candidate(&mut cursor)
+            .expect("cursor generation refreshes")
+            .expect("remaining message is rescanned");
+        let observed = inbox
+            .with_resident_mailbox_await_candidate_words(&restarted, |message, _| message)
+            .expect("restarted candidate remains exact");
+        assert_eq!(observed, proof.small(20).expect("fixture small"));
+    }
+
+    #[test]
     fn selected_monitor_down_carrier_preserves_hot_entry_layout() {
         assert_eq!(Inbox::resident_entry_layout(), (64, 8));
         assert_eq!(std::mem::size_of::<ResidentInboxMsgToken>(), 56);
@@ -16926,5 +17487,57 @@ mod migration_tests {
             0,
             "publication releases the epoch only after queue membership exists"
         );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn owned_authored_send_target_reserves_one_message_root_and_recovers_both_build_roots() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let recipe = ResidentSendTraceRecipe::with_owned_target(
+            OwnedTerm::portable_small(41).expect("portable message"),
+            domain.mint_pid(1, 0).expect("fixture tracee"),
+            OwnedTerm::portable_small(99).expect("portable authored target"),
+            ResidentSendTraceOperation::Send,
+            dreamvm_trace::message::TraceTimestampSnapshot::None,
+        );
+        let mut inbox = Inbox::new();
+        let publication = inbox
+            .prepare_resident_send_trace_publication(nil_word(), recipe)
+            .unwrap_or_else(|_| panic!("the owned-target recipe prevalidates"));
+        assert_eq!(
+            publication.reservation.root_count, 1,
+            "two immutable build inputs collapse into one resident trace-message root",
+        );
+        assert_eq!(
+            publication.roots.as_ref().map(Vec::len),
+            Some(2),
+            "the retry carrier keeps the message and authored target distinct",
+        );
+        let recipe = restore_prevalidated_send_trace(publication);
+        assert_eq!(
+            inbox.message_counts.0, 0,
+            "restoring a prepublication refusal leaves mailbox accounting unchanged",
+        );
+
+        let (roots, plan, tracee, target, operation, timestamp) = recipe
+            .into_prepared_parts()
+            .unwrap_or_else(|_| panic!("the recovered owned-target recipe prepares"));
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots[0].as_portable_small(), Some(41));
+        assert_eq!(roots[1].as_portable_small(), Some(99));
+        assert!(target.is_none());
+        drop(plan);
+
+        let restored = ResidentSendTraceRecipe::from_prepared_parts(
+            roots, tracee, target, operation, timestamp,
+        );
+        let (roots, plan, _, target, _, _) = restored
+            .into_prepared_parts()
+            .unwrap_or_else(|_| panic!("one rejected publication recovers the exact recipe"));
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots[0].as_portable_small(), Some(41));
+        assert_eq!(roots[1].as_portable_small(), Some(99));
+        assert!(target.is_none());
+        drop(plan);
     }
 }

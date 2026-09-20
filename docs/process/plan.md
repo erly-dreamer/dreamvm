@@ -35,10 +35,14 @@ canonical MagicRef identity with weak same-VM recovery in both heap
 compositions, including the selected inbound codec recipe. The selected BEAM
 ETF BIF routes now run through one continuation-bearing C1 boundary with
 bounded encode and decode work, scheduler-owned identity effects, complete
-rooting, and pinned-OTP real-BEAM evidence. The remaining work joins the
-resident mailbox, exact-pid apply, parent publication, fun generation, and
-every native home. Public guides continue to describe current helper behavior
-until the activation and bridge-deletion gates pass. See the
+rooting, and pinned-OTP real-BEAM evidence. Selected `dreamvm_native:get_state`
+now closes one real mailbox-await producer and consumer with a process-owned
+move-only recipe, and the selected BEAM send boundary covers opcode and
+`erlang:send/2,3` destinations without a second owning-term authority. The
+default callback and send paths remain deletion work. The remaining work joins
+the broader resident mailbox, exact-pid apply, parent publication, fun
+generation, and every native home. Public guides continue to describe current
+helper behavior until the activation and bridge-deletion gates pass. See the
 [process-convergence plan](../plans/rust-beam-process-convergence.md) and its
 [normative design](../design/process/rust-beam-process-convergence.md).
 

@@ -6220,6 +6220,7 @@ mod tests {
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     impl dreamvm_bif_traits::BifProcess for SumProcess {
         type Ctx<'a> = ();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         fn set_exception(&mut self, _exc: dreamvm_error::Exception) {}
         fn charge_reductions(&mut self, _cost: u32) {}
         fn apply_fun(
@@ -6296,6 +6297,7 @@ mod tests {
         }
         impl dreamvm_bif_traits::BifProcess for CtxAwareProcess {
             type Ctx<'a> = Recorder;
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             fn set_exception(&mut self, _exc: dreamvm_error::Exception) {}
             fn charge_reductions(&mut self, _cost: u32) {}
             fn apply_fun(
@@ -6400,6 +6402,7 @@ mod tests {
         }
         impl dreamvm_bif_traits::BifProcess for TrackingProcess {
             type Ctx<'a> = ();
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             fn set_exception(&mut self, _exc: dreamvm_error::Exception) {}
             fn charge_reductions(&mut self, _cost: u32) {}
             fn apply_fun(

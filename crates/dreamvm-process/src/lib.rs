@@ -15,8 +15,9 @@
 //! # Example
 //!
 //! A process table is the standalone process-layer reference owner.
-//! Constructing one performs no I/O; spawn, send, link, monitor, and exit run
-//! through it as synchronous operations over its own resident records.
+//! Constructing one performs no I/O. Reserve and publish a process explicitly
+//! when the execution owner is ready; send, link, monitor, and exit then run
+//! as synchronous operations over the table's resident records.
 //!
 //! ```no_run
 //! use std::sync::Arc;
@@ -27,9 +28,12 @@
 //! let atoms = Arc::new(AtomTable::default());
 //! let mut table = ProcessTable::new(atoms);
 //!
-//! // Spawn installs the complete standalone lifecycle record and returns the
-//! // new pid.
-//! let _child = table.spawn(SpawnOpts::default());
+//! // Reservation is private and fallible. Publication is allocation-free and
+//! // makes the complete standalone lifecycle record visible.
+//! let child = table.reserve_direct_process(SpawnOpts::default())?;
+//! let child_pid = child.publish(&mut table);
+//! assert!(table.contains(&child_pid));
+//! # Ok::<(), dreamvm_process::SpawnLimitError>(())
 //! ```
 //!
 //! # Background
@@ -170,7 +174,9 @@ pub use alias_registry::{AliasRegistry, AliasTarget, CompletionSender, SharedAli
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use alias_registry::{
-    SelectedChannelAliasReservation, SelectedEvalCompletion, reserve_selected_channel_alias,
+    SelectedChannelAliasReservation, SelectedEvalCompletion, SelectedProcessAliasReservation,
+    SelectedProcessAliasReservationRejection, reserve_selected_channel_alias,
+    reserve_selected_process_alias,
 };
 pub use dist_spawn_cleanup_limit::{
     DistributedSpawnCleanupLimit, DistributedSpawnCleanupLimitError,
@@ -223,7 +229,7 @@ pub use inbox::{
     ResidentOwnedSendPayload, ResidentReceiveCandidate, ResidentReceiveCandidateRejection,
     ResidentSendTraceOperation, ResidentSendTraceRecipe, ResidentSendTraceRecipeFailure,
     ResidentSendTraceTarget, ResidentSeqTraceReceiveRecipe, ResidentSeqTraceReceiveRecipeFailure,
-    ResidentSeqTraceSendRecipe, ResidentSeqTraceSendRecipeFailure,
+    ResidentSeqTraceSendReceiver, ResidentSeqTraceSendRecipe, ResidentSeqTraceSendRecipeFailure,
     ResidentSignalPublicationPreparationError, ResidentSignalPublicationRecipe,
     ResidentSignalRecipeRejection, ResidentStagedMessage, ResidentStagedSignal,
     ResidentSystemTaskReplyRecipe, ResidentSystemTaskReplyRecipeFailure,
@@ -300,7 +306,10 @@ pub use process::{
     ProcessAdmission, ProcessExecutionRootCounts, ProcessExecutionRootKind,
     ProcessSelectedExecutionRootCensus, ResidentSignalFoldAdmission, ResidentSignalFoldMessagePlan,
     ResidentSignalFoldReason, ResidentSignalFoldRequest, ResidentSignalFoldSnapshot,
-    SelectedProcessInfoSnapshot, SelectedProcessInfoStatus,
+    SelectedMailboxAwaitAdmission, SelectedMailboxAwaitAdmissionFailure,
+    SelectedMailboxAwaitAdmissionFailureReason, SelectedMailboxAwaitCleanup,
+    SelectedMailboxAwaitCleanupSnapshot, SelectedMailboxAwaitPhase,
+    SelectedMailboxAwaitResumeEvent, SelectedProcessInfoSnapshot, SelectedProcessInfoStatus,
 };
 #[doc(hidden)]
 pub use process::{ProcessHeapObservation, ProcessRareState};
@@ -384,9 +393,12 @@ pub use resident_ops::{
     PreparedResidentFiberReceiveRemoval, PreparedResidentReceiveRemoval,
     ResidentFiberReceiveMatchKind, ResidentFiberReceivePreparation,
     ResidentFiberReceivePreparationFailure, ResidentFiberReceiveSelection,
+    ResidentMailboxAwaitPreparation, ResidentMailboxAwaitPreparationFailure,
+    ResidentMailboxAwaitProjectionFailure, ResidentMailboxAwaitReceiveTracePreparationFailure,
     ResidentOwnedSendSourcePreparationFailure, ResidentReceiveRemovalPreparationFailure,
-    ResidentSendSourceDetachProgress, ResidentSendSourceDetachRequest,
-    ResidentSendSourceDetachSession, ResidentSendSourcePreparationFailure, ResidentSendSources,
+    ResidentSendAuthoredTargetSource, ResidentSendSeqTraceEffect, ResidentSendSourceDetachProgress,
+    ResidentSendSourceDetachRequest, ResidentSendSourceDetachSession,
+    ResidentSendSourcePreparationFailure, ResidentSendSources,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -403,10 +415,10 @@ pub use resident_ops::{ResidentHibernate3ArgumentFailure, ResidentHibernate3Argu
 pub use resident_ops::{ResidentNativeMailboxTakeFailure, ResidentNativeMailboxTermScope};
 #[doc(hidden)]
 pub use resident_owner::ResidentOwner;
+pub use signal_queue::{MonitorObject, Signal, SystemTaskKind};
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub use signal_queue::ResidentSignalRoot;
-pub use signal_queue::{MonitorObject, Signal, SystemTaskKind};
+pub use signal_queue::{ResidentSignalExitOrigin, ResidentSignalRoot};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use signals::{ExitDelivery, ExitEnvelope};
 pub use signals::{ExitReason, MonitorRef, SignalDispatch};

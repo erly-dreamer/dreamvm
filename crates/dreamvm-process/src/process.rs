@@ -66,10 +66,11 @@ use crate::inbox::ResidentRootlessStagedFrontPreparation;
 use crate::inbox::{
     PreparedResidentInboxPublication, PreparedResidentSignalPublication,
     PreparedSchedulerResidentInboxPostcommitPublication, ResidentInboxMsgToken,
-    ResidentInboxPublicationPreparationError, ResidentSeqTraceToken,
-    ResidentSignalFoldPublicationReservation, ResidentSignalPublicationPreparationError,
-    ResidentSignalPublicationRecipe, ResidentStagedMessage,
-    SchedulerResidentInboxPostcommitPublication,
+    ResidentInboxPublicationPreparationError, ResidentMailboxAwaitCandidate,
+    ResidentMailboxAwaitCursor, ResidentReceiveCandidateRejection, ResidentSeqTraceMetadata,
+    ResidentSeqTraceToken, ResidentSignalFoldPublicationReservation,
+    ResidentSignalPublicationPreparationError, ResidentSignalPublicationRecipe,
+    ResidentStagedMessage, SchedulerResidentInboxPostcommitPublication,
 };
 use crate::pending::PendingMessageTracker;
 use crate::pending_work_limits::PendingWorkLimits;
@@ -151,6 +152,337 @@ pub enum MailboxAwaitResolution {
     /// No match and no timeout yet (a spurious arrival wake): the caller must
     /// re-park `TrapWaiting`, leaving the state installed.
     StillWaiting,
+}
+
+/// Stable phase of one selected process-owned native mailbox await.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedMailboxAwaitPhase {
+    Scanning,
+    Matched,
+    SelectingTerminal,
+    PreparedTerminal,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedMailboxAwaitCommon {
+    generation: core::num::NonZeroU64,
+    reply_alias: DreamRef,
+    monitor: DreamRef,
+    target: Pid,
+    timeout_ref: Option<DreamRef>,
+    timed_out: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedMailboxAwaitCommon {
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            generation,
+            reply_alias,
+            monitor,
+            target,
+            timeout_ref,
+            timed_out,
+        } = self;
+        let _: &core::num::NonZeroU64 = generation;
+        let _: &DreamRef = reply_alias;
+        let _: &DreamRef = monitor;
+        let _: &Pid = target;
+        let _: &Option<DreamRef> = timeout_ref;
+        let _: &bool = timed_out;
+    }
+}
+
+/// Exact removal proof retained after a selected native mailbox match.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PreparedResidentMailboxAwaitRemoval {
+    candidate: ResidentMailboxAwaitCandidate,
+    live_token: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedResidentMailboxAwaitRemoval {
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            candidate,
+            live_token,
+        } = self;
+        let _: &ResidentMailboxAwaitCandidate = candidate;
+        let _: &bool = live_token;
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedMailboxAwaitMessage {
+    removal: Option<PreparedResidentMailboxAwaitRemoval>,
+    message: ExecutionWord,
+    receive_trace_prepared: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedMailboxAwaitMessage {
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            removal,
+            message,
+            receive_trace_prepared,
+        } = self;
+        let _: &Option<PreparedResidentMailboxAwaitRemoval> = removal;
+        let _: &ExecutionWord = message;
+        let _: &bool = receive_trace_prepared;
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedMailboxAwaitSource {
+    Message(SelectedMailboxAwaitMessage),
+    Rootless,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedMailboxAwaitSource {
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Message(message) => {
+                let _: &SelectedMailboxAwaitMessage = message;
+            }
+            Self::Rootless => {}
+        }
+    }
+
+    fn message_root_count(&self) -> usize {
+        usize::from(matches!(self, Self::Message(_)))
+    }
+
+    fn message_root_mut(&mut self) -> Option<&mut ExecutionWord> {
+        match self {
+            Self::Message(message) => Some(&mut message.message),
+            Self::Rootless => None,
+        }
+    }
+}
+
+/// Process-owned selected mailbox-await state.
+///
+/// Only the matched form owns a process word. The recipe and frozen terminal
+/// request remain rootless, move-only owners. Once terminal selection starts,
+/// the recipe can never be invoked again.
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedMailboxAwaitState {
+    Scanning {
+        common: SelectedMailboxAwaitCommon,
+        cursor: ResidentMailboxAwaitCursor,
+        recipe: Box<dyn dreamvm_error::MailboxResumeRecipe + Send>,
+    },
+    Matched {
+        common: SelectedMailboxAwaitCommon,
+        message: SelectedMailboxAwaitMessage,
+        recipe: Box<dyn dreamvm_error::MailboxResumeRecipe + Send>,
+    },
+    SelectingTerminal {
+        common: SelectedMailboxAwaitCommon,
+        source: SelectedMailboxAwaitSource,
+    },
+    PreparedTerminal {
+        common: SelectedMailboxAwaitCommon,
+        source: SelectedMailboxAwaitSource,
+        request: dreamvm_error::MailboxResumeRequest,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedMailboxAwaitState {
+    fn assert_gc_field_contract(&self) {
+        match self {
+            Self::Scanning {
+                common,
+                cursor,
+                recipe,
+            } => {
+                let _: &SelectedMailboxAwaitCommon = common;
+                let _: &ResidentMailboxAwaitCursor = cursor;
+                let _: &Box<dyn dreamvm_error::MailboxResumeRecipe + Send> = recipe;
+            }
+            Self::Matched {
+                common,
+                message,
+                recipe,
+            } => {
+                let _: &SelectedMailboxAwaitCommon = common;
+                let _: &SelectedMailboxAwaitMessage = message;
+                let _: &Box<dyn dreamvm_error::MailboxResumeRecipe + Send> = recipe;
+            }
+            Self::SelectingTerminal { common, source } => {
+                let _: &SelectedMailboxAwaitCommon = common;
+                let _: &SelectedMailboxAwaitSource = source;
+            }
+            Self::PreparedTerminal {
+                common,
+                source,
+                request,
+            } => {
+                let _: &SelectedMailboxAwaitCommon = common;
+                let _: &SelectedMailboxAwaitSource = source;
+                let _: &dreamvm_error::MailboxResumeRequest = request;
+            }
+        }
+        let _: fn(&SelectedMailboxAwaitCommon) =
+            SelectedMailboxAwaitCommon::assert_gc_field_contract;
+        let _: fn(&SelectedMailboxAwaitMessage) =
+            SelectedMailboxAwaitMessage::assert_gc_field_contract;
+        let _: fn(&PreparedResidentMailboxAwaitRemoval) =
+            PreparedResidentMailboxAwaitRemoval::assert_gc_field_contract;
+        let _: fn(&SelectedMailboxAwaitSource) =
+            SelectedMailboxAwaitSource::assert_gc_field_contract;
+    }
+
+    fn common(&self) -> &SelectedMailboxAwaitCommon {
+        match self {
+            Self::Scanning { common, .. }
+            | Self::Matched { common, .. }
+            | Self::SelectingTerminal { common, .. }
+            | Self::PreparedTerminal { common, .. } => common,
+        }
+    }
+
+    fn phase(&self) -> SelectedMailboxAwaitPhase {
+        match self {
+            Self::Scanning { .. } => SelectedMailboxAwaitPhase::Scanning,
+            Self::Matched { .. } => SelectedMailboxAwaitPhase::Matched,
+            Self::SelectingTerminal { .. } => SelectedMailboxAwaitPhase::SelectingTerminal,
+            Self::PreparedTerminal { .. } => SelectedMailboxAwaitPhase::PreparedTerminal,
+        }
+    }
+
+    fn message_root_count(&self) -> usize {
+        match self {
+            Self::Scanning { .. } => 0,
+            Self::Matched { .. } => 1,
+            Self::SelectingTerminal { source, .. } | Self::PreparedTerminal { source, .. } => {
+                source.message_root_count()
+            }
+        }
+    }
+
+    fn message_root_mut(&mut self) -> Option<&mut ExecutionWord> {
+        match self {
+            Self::Scanning { .. } => None,
+            Self::Matched { message, .. } => Some(&mut message.message),
+            Self::SelectingTerminal { source, .. } | Self::PreparedTerminal { source, .. } => {
+                source.message_root_mut()
+            }
+        }
+    }
+
+    fn into_cleanup(self) -> SelectedMailboxAwaitCleanup {
+        let common = match self {
+            Self::Scanning { common, .. }
+            | Self::Matched { common, .. }
+            | Self::SelectingTerminal { common, .. }
+            | Self::PreparedTerminal { common, .. } => common,
+        };
+        SelectedMailboxAwaitCleanup {
+            reply_alias: common.reply_alias,
+            monitor: common.monitor,
+            target: common.target,
+            timeout_ref: common.timeout_ref,
+        }
+    }
+}
+
+/// Rootless identities released by any selected mailbox-await terminal.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedMailboxAwaitCleanup {
+    pub reply_alias: DreamRef,
+    pub monitor: DreamRef,
+    pub target: Pid,
+    pub timeout_ref: Option<DreamRef>,
+}
+
+/// Cloned scalar identities for selected mailbox-await terminal preflight.
+///
+/// This view carries no cancellation or cleanup authority. The installed
+/// process state remains the sole owner until an exact terminal commit or
+/// cancellation withdraws [`SelectedMailboxAwaitCleanup`].
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct SelectedMailboxAwaitCleanupSnapshot {
+    pub reply_alias: DreamRef,
+    pub monitor: DreamRef,
+    pub target: Pid,
+    pub timeout_ref: Option<DreamRef>,
+}
+
+/// Allocation-complete process-state admission for one selected await.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a selected mailbox-await admission must install or retire"]
+pub struct SelectedMailboxAwaitAdmission {
+    prepared_rare: Option<ProcessRareStateBox>,
+    state: SelectedMailboxAwaitState,
+}
+
+/// Reason one selected mailbox-await process-state admission was refused.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum SelectedMailboxAwaitAdmissionFailureReason {
+    Busy,
+    GenerationExhausted,
+    Allocation(std::collections::TryReserveError),
+}
+
+/// Prepublication failure that retains the exact once-only resume recipe.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct SelectedMailboxAwaitAdmissionFailure {
+    reason: SelectedMailboxAwaitAdmissionFailureReason,
+    recipe: Box<dyn dreamvm_error::MailboxResumeRecipe + Send>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl core::fmt::Debug for SelectedMailboxAwaitAdmissionFailure {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("SelectedMailboxAwaitAdmissionFailure")
+            .field("reason", &self.reason)
+            .field("recipe", &"<retained mailbox resume recipe>")
+            .finish()
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedMailboxAwaitAdmissionFailure {
+    fn new(
+        reason: SelectedMailboxAwaitAdmissionFailureReason,
+        recipe: Box<dyn dreamvm_error::MailboxResumeRecipe + Send>,
+    ) -> Self {
+        Self { reason, recipe }
+    }
+
+    /// Recover the refusal and the same once-only recipe for exact retry.
+    pub fn into_parts(
+        self,
+    ) -> (
+        SelectedMailboxAwaitAdmissionFailureReason,
+        Box<dyn dreamvm_error::MailboxResumeRecipe + Send>,
+    ) {
+        (self.reason, self.recipe)
+    }
+}
+
+/// Event whose exact recipe is being selected once.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedMailboxAwaitResumeEvent {
+    Message,
+    TimedOut,
+    Interrupted,
 }
 
 /// Semantic target retained by the origin half of a process monitor.
@@ -4245,6 +4577,7 @@ pub enum ResidentSignalFoldAdmission {
 pub enum ResidentSignalFoldSnapshot {
     Exit {
         from: Pid,
+        origin: crate::ResidentSignalExitOrigin,
         reason: ResidentSignalFoldReason,
         link_exit: bool,
         normal_kills: bool,
@@ -4375,6 +4708,13 @@ pub struct ProcessRareState {
     /// the original arrival position occupied.
     #[cfg(feature = "term-heap-kernel-migration")]
     resident_signal_fold: Option<ResidentSignalFoldHolder>,
+    /// Monotonic identity for one selected native mailbox await.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    selected_mailbox_await_generation: u64,
+    /// Exact selected mailbox-await lifecycle, including its sole temporary
+    /// resident message root after a match.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    selected_mailbox_await: Option<SelectedMailboxAwaitState>,
     /// Messages already forwarded out of the VM inbox but not yet received by
     /// this native process body's async or thread execution home.
     pub native_pending_messages: Option<PendingMessageTracker>,
@@ -4639,6 +4979,10 @@ impl ProcessRareState {
             resident_signal_fold_generation,
             #[cfg(feature = "term-heap-kernel-migration")]
             resident_signal_fold,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_mailbox_await_generation,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_mailbox_await,
             native_pending_messages,
             deferred_message_builders,
             next_deferred_message_id,
@@ -4700,6 +5044,12 @@ impl ProcessRareState {
         let _: &u64 = resident_signal_fold_generation;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<ResidentSignalFoldHolder> = resident_signal_fold;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &u64 = selected_mailbox_await_generation;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<SelectedMailboxAwaitState> = selected_mailbox_await;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: fn(&SelectedMailboxAwaitState) = SelectedMailboxAwaitState::assert_gc_field_contract;
         let _: &Option<PendingMessageTracker> = native_pending_messages;
         let _: &HashMap<u64, Box<dyn DeferredMessageBuilder>> = deferred_message_builders;
         let _: &u64 = next_deferred_message_id;
@@ -4803,6 +5153,10 @@ impl ProcessRareState {
             resident_signal_fold_generation: 0,
             #[cfg(feature = "term-heap-kernel-migration")]
             resident_signal_fold: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_mailbox_await_generation: 0,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_mailbox_await: None,
             native_pending_messages: None,
             deferred_message_builders: HashMap::new(),
             next_deferred_message_id: 0,
@@ -5142,8 +5496,9 @@ pub struct Process {
     /// concurrent removal, the `timed_out` flag an `AwaitTimeout` fire sets, and
     /// the armed timer's ref (for the stale-ref guard). Cleared on resolution.
     ///
-    /// The migration build omits this legacy holder until the native-await
-    /// continuation has a destination-scoped resident recipe.
+    /// The migration build omits this legacy holder. Its selected replacement
+    /// lives in `ProcessRareState`, owns a rootless destination-scoped recipe,
+    /// and inventories one matched resident message through a named root.
     ///
     /// BOXED so the (rare) await state costs the hot `Process` record only an
     /// 8-byte `Option<Box<..>>` slot -- the state is allocated at most once per
@@ -5328,11 +5683,13 @@ pub enum ProcessExecutionRootKind {
     ResidentNativeMailboxDetach,
     /// Roots retained by one arrival-ordered selected signal fold.
     ResidentSignalFold,
+    /// Sole message root retained by one selected native mailbox await.
+    ResidentMailboxAwaitMessage,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessExecutionRootKind {
-    const COUNT: usize = 21;
+    const COUNT: usize = 22;
 
     const fn ordinal(self) -> usize {
         match self {
@@ -5357,6 +5714,7 @@ impl ProcessExecutionRootKind {
             Self::ResidentProcessSendDetach => 18,
             Self::ResidentNativeMailboxDetach => 19,
             Self::ResidentSignalFold => 20,
+            Self::ResidentMailboxAwaitMessage => 21,
         }
     }
 }
@@ -5441,10 +5799,12 @@ impl ProcessExecutionRootCounts {
 /// the active sequential-trace label, deferred message state, pending process
 /// dictionary writes, and I/O options. Introspection, pending-system, fiber,
 /// and spawn state now retain move-only detached or immutable owned values and
-/// therefore contribute no resident roots. Native mailbox-await and trap
-/// continuation integration, plus staged-signal installation and exit
-/// settlement, remain explicit upper-layer seams before RootInventory may
-/// treat this census as complete.
+/// therefore contribute no resident roots. The selected native mailbox await
+/// contributes its sole matched-message word under the dedicated
+/// [`ProcessExecutionRootKind::ResidentMailboxAwaitMessage`] role. Trap
+/// continuation integration, staged-signal installation, and exit settlement
+/// remain explicit upper-layer seams before RootInventory may treat this
+/// census as complete.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessSelectedExecutionRootCensus {
@@ -6423,6 +6783,12 @@ impl Process {
                     .as_ref()
                     .map_or(0, ResidentSignalFoldHolder::root_count),
             );
+            counts.set(
+                ProcessExecutionRootKind::ResidentMailboxAwaitMessage,
+                rare.selected_mailbox_await
+                    .as_ref()
+                    .map_or(0, SelectedMailboxAwaitState::message_root_count),
+            );
         }
         counts.set(
             ProcessExecutionRootKind::PendingOwnerExitReason,
@@ -6448,9 +6814,10 @@ impl Process {
     ///
     /// The process clock and installed token commit only after `use_token`
     /// succeeds. A rejected source detach therefore leaves both byte-for-byte
-    /// unchanged. Completion commits before destination routing: an ordinary
-    /// send attempt still advances its token when the destination is already
-    /// dead, matching OTP's sender-side sequence-trace update.
+    /// unchanged. Callers use this only after the attempt reaches OTP's lower
+    /// send boundary. An alias reaches that boundary even when receiver-side
+    /// validation later drops it; a dead direct PID and a missing local name
+    /// do not.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn with_prepared_resident_seq_trace_for_send<R, E>(
         &mut self,
@@ -6821,6 +7188,7 @@ impl Process {
         self.with_resident_signal_fold(request, |signal| match signal {
             Signal::Exit {
                 from,
+                origin,
                 reason,
                 link_exit,
                 normal_kills,
@@ -6828,6 +7196,7 @@ impl Process {
                 priority,
             } => ResidentSignalFoldSnapshot::Exit {
                 from: from.clone(),
+                origin: *origin,
                 reason: match reason {
                     ExitReason::Normal => ResidentSignalFoldReason::Normal,
                     ExitReason::SystemLimit => ResidentSignalFoldReason::SystemLimit,
@@ -7234,6 +7603,14 @@ impl Process {
                     visit(ProcessExecutionRootKind::ResidentSignalFold, slot);
                     visited.increment(ProcessExecutionRootKind::ResidentSignalFold);
                 });
+            }
+            if let Some(slot) = rare
+                .selected_mailbox_await
+                .as_mut()
+                .and_then(SelectedMailboxAwaitState::message_root_mut)
+            {
+                visit(ProcessExecutionRootKind::ResidentMailboxAwaitMessage, slot);
+                visited.increment(ProcessExecutionRootKind::ResidentMailboxAwaitMessage);
             }
             for request in &mut rare.pending_system_gc {
                 visit(
@@ -7830,6 +8207,528 @@ impl Process {
         }
     }
 
+    /// Preallocate and freeze one selected native mailbox-await state without
+    /// changing this process.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_mailbox_await(
+        &self,
+        reply_alias: DreamRef,
+        monitor: DreamRef,
+        target: Pid,
+        timeout_ref: Option<DreamRef>,
+        recipe: Box<dyn dreamvm_error::MailboxResumeRecipe + Send>,
+    ) -> Result<SelectedMailboxAwaitAdmission, SelectedMailboxAwaitAdmissionFailure> {
+        let (prior_generation, busy) = self.rare_opt().map_or((0, false), |rare| {
+            (
+                rare.selected_mailbox_await_generation,
+                rare.selected_mailbox_await.is_some(),
+            )
+        });
+        if busy {
+            return Err(SelectedMailboxAwaitAdmissionFailure::new(
+                SelectedMailboxAwaitAdmissionFailureReason::Busy,
+                recipe,
+            ));
+        }
+        let Some(generation) = prior_generation
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new)
+        else {
+            return Err(SelectedMailboxAwaitAdmissionFailure::new(
+                SelectedMailboxAwaitAdmissionFailureReason::GenerationExhausted,
+                recipe,
+            ));
+        };
+        let cursor = match self.inbox.resident_mailbox_await_cursor() {
+            Ok(cursor) => cursor,
+            Err(_) => {
+                return Err(SelectedMailboxAwaitAdmissionFailure::new(
+                    SelectedMailboxAwaitAdmissionFailureReason::GenerationExhausted,
+                    recipe,
+                ));
+            }
+        };
+        let prepared_rare = if self.rare.is_none() {
+            match ProcessRareStateBox::try_new(self.identity_domain.clone()) {
+                Ok(rare) => Some(rare),
+                Err(source) => {
+                    return Err(SelectedMailboxAwaitAdmissionFailure::new(
+                        SelectedMailboxAwaitAdmissionFailureReason::Allocation(source),
+                        recipe,
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        Ok(SelectedMailboxAwaitAdmission {
+            prepared_rare,
+            state: SelectedMailboxAwaitState::Scanning {
+                common: SelectedMailboxAwaitCommon {
+                    generation,
+                    reply_alias,
+                    monitor,
+                    target,
+                    timeout_ref,
+                    timed_out: false,
+                },
+                cursor,
+                recipe,
+            },
+        })
+    }
+
+    /// Install one allocation-complete selected mailbox-await admission.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_mailbox_await(
+        &mut self,
+        mut admission: SelectedMailboxAwaitAdmission,
+    ) -> core::num::NonZeroU64 {
+        let rare = self.rare.get_or_insert_with(|| {
+            admission
+                .prepared_rare
+                .take()
+                .expect("a missing selected rare state was preallocated")
+        });
+        assert!(
+            rare.selected_mailbox_await.is_none(),
+            "one selected mailbox await owns the process slot"
+        );
+        assert!(
+            admission.prepared_rare.is_none(),
+            "an existing selected rare state does not retain a spare allocation"
+        );
+        let generation = admission.state.common().generation;
+        assert!(
+            generation.get() > rare.selected_mailbox_await_generation,
+            "selected mailbox-await generations never repeat"
+        );
+        rare.selected_mailbox_await_generation = generation.get();
+        rare.selected_mailbox_await = Some(admission.state);
+        generation
+    }
+
+    /// Return the exact selected mailbox-await identity and stable phase.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn selected_mailbox_await_status(
+        &self,
+    ) -> Option<(core::num::NonZeroU64, SelectedMailboxAwaitPhase)> {
+        self.rare_opt()
+            .and_then(|rare| rare.selected_mailbox_await.as_ref())
+            .map(|state| (state.common().generation, state.phase()))
+    }
+
+    /// Clone the two watched reference identities and timeout state for one
+    /// exact scanning generation. The process remains their sole lifecycle
+    /// owner; this snapshot carries no cleanup or mailbox authority.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn selected_mailbox_await_scan_snapshot(
+        &self,
+        generation: core::num::NonZeroU64,
+    ) -> Option<(DreamRef, DreamRef, bool)> {
+        let SelectedMailboxAwaitState::Scanning { common, .. } =
+            self.rare_opt()?.selected_mailbox_await.as_ref()?
+        else {
+            return None;
+        };
+        (common.generation == generation).then(|| {
+            (
+                common.reply_alias.clone(),
+                common.monitor.clone(),
+                common.timed_out,
+            )
+        })
+    }
+
+    /// Clone rootless cleanup identities for exact terminal preflight.
+    ///
+    /// The snapshot cannot remove an alias, monitor, timer, or mailbox entry.
+    /// Final commit still consumes the process-owned authoritative identities.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn selected_mailbox_await_cleanup_snapshot(
+        &self,
+        generation: core::num::NonZeroU64,
+    ) -> Option<SelectedMailboxAwaitCleanupSnapshot> {
+        let common = self.rare_opt()?.selected_mailbox_await.as_ref()?.common();
+        (common.generation == generation).then(|| SelectedMailboxAwaitCleanupSnapshot {
+            reply_alias: common.reply_alias.clone(),
+            monitor: common.monitor.clone(),
+            target: common.target.clone(),
+            timeout_ref: common.timeout_ref.clone(),
+        })
+    }
+
+    /// Mark one exact selected mailbox-await timeout. Stale wheel entries are
+    /// harmless and cannot affect a later generation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn mark_selected_mailbox_await_timed_out(
+        &mut self,
+        generation: core::num::NonZeroU64,
+        timer_ref: &DreamRef,
+    ) -> bool {
+        let Some(state) = self
+            .rare_opt_mut()
+            .and_then(|rare| rare.selected_mailbox_await.as_mut())
+        else {
+            return false;
+        };
+        let common = match state {
+            SelectedMailboxAwaitState::Scanning { common, .. } => common,
+            _ => return false,
+        };
+        if common.generation != generation || common.timeout_ref.as_ref() != Some(timer_ref) {
+            return false;
+        }
+        common.timed_out = true;
+        true
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn next_selected_mailbox_await_candidate(
+        &mut self,
+        generation: core::num::NonZeroU64,
+    ) -> Result<Option<ResidentMailboxAwaitCandidate>, ResidentReceiveCandidateRejection> {
+        let rare = self
+            .rare
+            .as_deref_mut()
+            .ok_or(ResidentReceiveCandidateRejection::Stale)?;
+        let (common, cursor) = match rare.selected_mailbox_await.as_mut() {
+            Some(SelectedMailboxAwaitState::Scanning { common, cursor, .. }) => (common, cursor),
+            _ => return Err(ResidentReceiveCandidateRejection::Stale),
+        };
+        if common.generation != generation {
+            return Err(ResidentReceiveCandidateRejection::Stale);
+        }
+        self.inbox
+            .next_resident_mailbox_await_candidate(&mut *cursor)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn advance_selected_mailbox_await_candidate(
+        &mut self,
+        generation: core::num::NonZeroU64,
+        candidate: &ResidentMailboxAwaitCandidate,
+    ) -> Result<(), ResidentReceiveCandidateRejection> {
+        let rare = self
+            .rare
+            .as_deref_mut()
+            .ok_or(ResidentReceiveCandidateRejection::Stale)?;
+        let (common, cursor) = match rare.selected_mailbox_await.as_mut() {
+            Some(SelectedMailboxAwaitState::Scanning { common, cursor, .. }) => (common, cursor),
+            _ => return Err(ResidentReceiveCandidateRejection::Stale),
+        };
+        if common.generation != generation {
+            return Err(ResidentReceiveCandidateRejection::Stale);
+        }
+        self.inbox
+            .advance_resident_mailbox_await_candidate(&mut *cursor, candidate)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn claim_selected_mailbox_await_candidate(
+        &mut self,
+        generation: core::num::NonZeroU64,
+        candidate: ResidentMailboxAwaitCandidate,
+        live_token: bool,
+    ) -> Result<(), ResidentReceiveCandidateRejection> {
+        let valid_state = self
+            .rare_opt()
+            .and_then(|rare| rare.selected_mailbox_await.as_ref())
+            .is_some_and(|state| {
+                state.common().generation == generation
+                    && matches!(state, SelectedMailboxAwaitState::Scanning { .. })
+            });
+        if !valid_state {
+            return Err(ResidentReceiveCandidateRejection::Stale);
+        }
+        let message = self
+            .inbox
+            .claim_resident_mailbox_await_candidate(&candidate)?;
+        let state = self
+            .rare
+            .as_deref_mut()
+            .and_then(|rare| rare.selected_mailbox_await.take())
+            .ok_or(ResidentReceiveCandidateRejection::Stale)?;
+        let SelectedMailboxAwaitState::Scanning { common, recipe, .. } = state else {
+            unreachable!("one mailbox-await claim starts only from scanning")
+        };
+        debug_assert_eq!(common.generation, generation);
+        self.rare
+            .as_deref_mut()
+            .expect("one mailbox-await claim retains cold state")
+            .selected_mailbox_await = Some(SelectedMailboxAwaitState::Matched {
+            common,
+            message: SelectedMailboxAwaitMessage {
+                removal: Some(PreparedResidentMailboxAwaitRemoval {
+                    candidate,
+                    live_token,
+                }),
+                message,
+                receive_trace_prepared: false,
+            },
+            recipe,
+        });
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn with_selected_mailbox_await_receive_trace_words<R>(
+        &self,
+        generation: core::num::NonZeroU64,
+        lend: impl FnOnce(ExecutionWord, Option<(ExecutionWord, ResidentSeqTraceMetadata)>) -> R,
+    ) -> Result<R, ResidentReceiveCandidateRejection> {
+        let state = self
+            .rare_opt()
+            .and_then(|rare| rare.selected_mailbox_await.as_ref())
+            .ok_or(ResidentReceiveCandidateRejection::Stale)?;
+        let SelectedMailboxAwaitState::Matched {
+            common, message, ..
+        } = state
+        else {
+            return Err(ResidentReceiveCandidateRejection::Stale);
+        };
+        if common.generation != generation || message.receive_trace_prepared {
+            return Err(ResidentReceiveCandidateRejection::Stale);
+        }
+        let removal = message
+            .removal
+            .as_ref()
+            .ok_or(ResidentReceiveCandidateRejection::Stale)?;
+        let message_word = message.message;
+        self.inbox.with_resident_mailbox_await_candidate_words(
+            &removal.candidate,
+            |_nil_placeholder, live_trace| lend(message_word, live_trace),
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn mark_selected_mailbox_await_receive_trace_prepared(
+        &mut self,
+        generation: core::num::NonZeroU64,
+    ) -> Result<(), ResidentReceiveCandidateRejection> {
+        let state = self
+            .rare_opt_mut()
+            .and_then(|rare| rare.selected_mailbox_await.as_mut())
+            .ok_or(ResidentReceiveCandidateRejection::Stale)?;
+        let SelectedMailboxAwaitState::Matched {
+            common, message, ..
+        } = state
+        else {
+            return Err(ResidentReceiveCandidateRejection::Stale);
+        };
+        if common.generation != generation || message.receive_trace_prepared {
+            return Err(ResidentReceiveCandidateRejection::Stale);
+        }
+        message.receive_trace_prepared = true;
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn selected_mailbox_await_message_word(
+        &self,
+        generation: core::num::NonZeroU64,
+    ) -> Option<ExecutionWord> {
+        let state = self.rare_opt()?.selected_mailbox_await.as_ref()?;
+        if state.common().generation != generation {
+            return None;
+        }
+        match state {
+            SelectedMailboxAwaitState::Matched { message, .. } => Some(message.message),
+            SelectedMailboxAwaitState::SelectingTerminal {
+                source: SelectedMailboxAwaitSource::Message(message),
+                ..
+            }
+            | SelectedMailboxAwaitState::PreparedTerminal {
+                source: SelectedMailboxAwaitSource::Message(message),
+                ..
+            } => Some(message.message),
+            _ => None,
+        }
+    }
+
+    /// Consume the exact recipe once and arm the process for terminal
+    /// selection. Message projection and destination installation occur only
+    /// after this transition, so retry cannot re-enter the recipe.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_selected_mailbox_await_recipe(
+        &mut self,
+        generation: core::num::NonZeroU64,
+        event: SelectedMailboxAwaitResumeEvent,
+    ) -> Option<Box<dyn dreamvm_error::MailboxResumeRecipe + Send>> {
+        let rare = self.rare_opt_mut()?;
+        if rare
+            .selected_mailbox_await
+            .as_ref()
+            .is_none_or(|state| state.common().generation != generation)
+        {
+            return None;
+        }
+        let state = rare.selected_mailbox_await.take()?;
+        let (common, source, recipe) = match (state, event) {
+            (
+                SelectedMailboxAwaitState::Matched {
+                    common,
+                    message,
+                    recipe,
+                },
+                SelectedMailboxAwaitResumeEvent::Message,
+            ) if message.receive_trace_prepared => {
+                (common, SelectedMailboxAwaitSource::Message(message), recipe)
+            }
+            (
+                SelectedMailboxAwaitState::Scanning { common, recipe, .. },
+                SelectedMailboxAwaitResumeEvent::TimedOut,
+            ) if common.timed_out => (common, SelectedMailboxAwaitSource::Rootless, recipe),
+            (
+                SelectedMailboxAwaitState::Scanning { common, recipe, .. },
+                SelectedMailboxAwaitResumeEvent::Interrupted,
+            ) => (common, SelectedMailboxAwaitSource::Rootless, recipe),
+            (state, _) => {
+                rare.selected_mailbox_await = Some(state);
+                return None;
+            }
+        };
+        rare.selected_mailbox_await =
+            Some(SelectedMailboxAwaitState::SelectingTerminal { common, source });
+        Some(recipe)
+    }
+
+    /// Retain one already selected terminal after a destination refusal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn restore_selected_mailbox_await_request(
+        &mut self,
+        generation: core::num::NonZeroU64,
+        request: dreamvm_error::MailboxResumeRequest,
+    ) -> Result<(), dreamvm_error::MailboxResumeRequest> {
+        let Some(rare) = self.rare_opt_mut() else {
+            return Err(request);
+        };
+        let Some(state) = rare.selected_mailbox_await.take() else {
+            return Err(request);
+        };
+        let SelectedMailboxAwaitState::SelectingTerminal { common, source } = state else {
+            rare.selected_mailbox_await = Some(state);
+            return Err(request);
+        };
+        if common.generation != generation {
+            rare.selected_mailbox_await =
+                Some(SelectedMailboxAwaitState::SelectingTerminal { common, source });
+            return Err(request);
+        }
+        rare.selected_mailbox_await = Some(SelectedMailboxAwaitState::PreparedTerminal {
+            common,
+            source,
+            request,
+        });
+        Ok(())
+    }
+
+    /// Withdraw one frozen terminal for a destination retry. The process keeps
+    /// its exact message source and cleanup identities armed.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_selected_mailbox_await_request(
+        &mut self,
+        generation: core::num::NonZeroU64,
+    ) -> Option<dreamvm_error::MailboxResumeRequest> {
+        let rare = self.rare_opt_mut()?;
+        let state = rare.selected_mailbox_await.take()?;
+        let SelectedMailboxAwaitState::PreparedTerminal {
+            common,
+            source,
+            request,
+        } = state
+        else {
+            rare.selected_mailbox_await = Some(state);
+            return None;
+        };
+        if common.generation != generation {
+            rare.selected_mailbox_await = Some(SelectedMailboxAwaitState::PreparedTerminal {
+                common,
+                source,
+                request,
+            });
+            return None;
+        }
+        rare.selected_mailbox_await =
+            Some(SelectedMailboxAwaitState::SelectingTerminal { common, source });
+        Some(request)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_selected_mailbox_await_terminal(
+        &mut self,
+        generation: core::num::NonZeroU64,
+    ) -> Option<(
+        SelectedMailboxAwaitCleanup,
+        Option<(ResidentInboxMsgToken, bool)>,
+    )> {
+        let rare = self.rare_opt_mut()?;
+        let state = rare.selected_mailbox_await.take()?;
+        let SelectedMailboxAwaitState::SelectingTerminal { common, mut source } = state else {
+            rare.selected_mailbox_await = Some(state);
+            return None;
+        };
+        if common.generation != generation {
+            rare.selected_mailbox_await =
+                Some(SelectedMailboxAwaitState::SelectingTerminal { common, source });
+            return None;
+        }
+        let token = match &mut source {
+            SelectedMailboxAwaitSource::Message(message) => {
+                let removal = message
+                    .removal
+                    .take()
+                    .expect("one selected mailbox terminal removes its message once");
+                Some((
+                    self.inbox
+                        .commit_resident_mailbox_await_candidate(removal.candidate),
+                    removal.live_token,
+                ))
+            }
+            SelectedMailboxAwaitSource::Rootless => None,
+        };
+        Some((
+            SelectedMailboxAwaitCleanup {
+                reply_alias: common.reply_alias,
+                monitor: common.monitor,
+                target: common.target,
+                timeout_ref: common.timeout_ref,
+            },
+            token,
+        ))
+    }
+
+    /// Cancel and withdraw one exact selected mailbox-await lifecycle.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn take_selected_mailbox_await_cleanup(
+        &mut self,
+        generation: core::num::NonZeroU64,
+    ) -> Option<SelectedMailboxAwaitCleanup> {
+        let rare = self.rare_opt_mut()?;
+        let Some(state) = rare.selected_mailbox_await.as_ref() else {
+            return None;
+        };
+        if state.common().generation != generation || state.message_root_count() != 0 {
+            return None;
+        }
+        rare.selected_mailbox_await
+            .take()
+            .map(SelectedMailboxAwaitState::into_cleanup)
+    }
+
     /// Reserve one selected distributed-spawn reply-state entry without a
     /// panic-on-allocation cold-state fallback.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -8029,6 +8928,7 @@ impl Process {
     /// The raw builder state stays on this lifecycle record and is dropped with
     /// it on exit. Its signal placeholder prevents later messages from
     /// overtaking a payload whose charlist is still being constructed.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn push_deferred_message_builder(&mut self, builder: Box<dyn DeferredMessageBuilder>) {
         let rare = self.rare_mut();
         let id = rare.next_deferred_message_id;
@@ -8147,6 +9047,7 @@ impl Process {
     }
 
     /// Drop a completed builder after its placeholder has converted.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn finish_deferred_message_builder(&mut self, id: u64) {
         if let Some(rare) = self.rare_opt_mut() {
             rare.deferred_message_builders.remove(&id);
@@ -9593,7 +10494,7 @@ mod migration_tests {
     use core::convert::Infallible;
 
     use super::*;
-    use crate::ProcessTermContext;
+    use crate::{ProcessTermContext, ResidentSignalExitOrigin, SelectedInboundDistExitReasonKind};
     use dreamvm_term::OwnedTermCohort;
 
     fn publish_signal_recipe(
@@ -9654,6 +10555,7 @@ mod migration_tests {
             .expect("one abnormal reason word");
         process.push_signal(Signal::Exit {
             from: from.clone(),
+            origin: ResidentSignalExitOrigin::LocalSource,
             reason: ExitReason::Abnormal(ResidentSignalRoot::unpublished(reason)),
             link_exit: true,
             normal_kills: false,
@@ -9674,6 +10576,7 @@ mod migration_tests {
 
         process.push_signal(Signal::Exit {
             from,
+            origin: ResidentSignalExitOrigin::LocalSource,
             reason: ExitReason::Kill,
             link_exit: false,
             normal_kills: false,
@@ -9713,6 +10616,7 @@ mod migration_tests {
             .expect("one abnormal reason word");
         process.push_signal(Signal::Exit {
             from: from.clone(),
+            origin: ResidentSignalExitOrigin::LocalSource,
             reason: ExitReason::Abnormal(ResidentSignalRoot::unpublished(reason)),
             link_exit: false,
             normal_kills: false,
@@ -9740,6 +10644,84 @@ mod migration_tests {
     }
 
     #[test]
+    fn signal_fold_retains_validated_distribution_origin_separately_from_local_sources() {
+        let mut fixture = process_admission();
+        let (admission, lease, _, _) = &mut fixture;
+        let external = Pid::external(erly_symbols::Pid::new(
+            erly_symbols::Atom::known("peer@origin.test"),
+            47,
+            0,
+            1,
+        ));
+
+        let qualified = ResidentSignalPublicationRecipe::selected_inbound_dist_exit(
+            external.clone(),
+            SelectedInboundDistExitReasonKind::Abnormal,
+            vec![OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                "noconnection",
+            ))],
+            None,
+            true,
+        )
+        .expect("validated ingress binds one exact external exit");
+        publish_signal_recipe(
+            &mut admission.process,
+            &mut admission.heap,
+            lease,
+            qualified,
+        );
+        let ResidentSignalFoldAdmission::Accepted(request) =
+            admission.process.admit_next_resident_signal_fold()
+        else {
+            panic!("the qualified external exit enters the owner fold")
+        };
+        assert!(matches!(
+            admission.process.resident_signal_fold_snapshot(request),
+            Ok(ResidentSignalFoldSnapshot::Exit {
+                from,
+                origin: ResidentSignalExitOrigin::ValidatedInboundDistribution,
+                link_exit: true,
+                ..
+            }) if from == external
+        ));
+        let _ = admission
+            .process
+            .take_discarded_resident_signal_fold(request)
+            .expect("the fixture retires its qualified fold");
+
+        let unqualified = ResidentSignalPublicationRecipe::selected_local_exit(
+            external.clone(),
+            SelectedInboundDistExitReasonKind::Abnormal,
+            vec![OwnedTerm::portable_atom(erly_symbols::Atom::known(
+                "noconnection",
+            ))],
+            None,
+            true,
+        )
+        .expect("the local producer binds the same scalar source shape");
+        publish_signal_recipe(
+            &mut admission.process,
+            &mut admission.heap,
+            lease,
+            unqualified,
+        );
+        let ResidentSignalFoldAdmission::Accepted(request) =
+            admission.process.admit_next_resident_signal_fold()
+        else {
+            panic!("the unqualified external-shaped exit enters the owner fold")
+        };
+        assert!(matches!(
+            admission.process.resident_signal_fold_snapshot(request),
+            Ok(ResidentSignalFoldSnapshot::Exit {
+                from,
+                origin: ResidentSignalExitOrigin::LocalSource,
+                link_exit: true,
+                ..
+            }) if from == external
+        ));
+    }
+
+    #[test]
     fn bounded_send_detach_slot_is_generation_bound_and_cancelled_exactly() {
         let mut fixture = process_admission();
         let (admission, lease, _, _) = &mut fixture;
@@ -9750,7 +10732,13 @@ mod migration_tests {
         let source = OwnedTerm::portable_small(47).expect("one small integer is portable");
         let detach = admission.heap.with_term_scope(|mut scope| {
             ProcessTermContext::new(&mut scope)
-                .start_owned_resident_send_source_detach(&admission.process, lease, source, 0)
+                .start_owned_resident_send_source_detach(
+                    &admission.process,
+                    lease,
+                    source,
+                    0,
+                    crate::ResidentSendSeqTraceEffect::AdvanceAndEmit,
+                )
                 .expect("a tokenless owned payload needs no resident roots")
         });
         assert_eq!(detach.root_count(), 0);
@@ -10373,6 +11361,181 @@ mod migration_tests {
             .expect("the preexisting counter owner remains present");
         assert_eq!(rare.seq_trace_clock, 20);
         assert_eq!(rare.seq_trace_lastcnt, 5);
+    }
+
+    #[test]
+    fn no_delivery_send_detach_neither_advances_nor_emits_seq_trace() {
+        let mut fixture = process_admission();
+        let proof = dreamvm_term::execution_word_proof();
+        let (admission, lease, _, _) = &mut fixture;
+        admission.process.flags.seq_trace_token = Some(ResidentSeqTraceToken::fixture(
+            proof.small(29).expect("small label"),
+            7,
+            11,
+        ));
+        {
+            let rare = admission.process.rare_mut();
+            rare.seq_trace_clock = 20;
+            rare.seq_trace_lastcnt = 5;
+        }
+        let source = OwnedTerm::portable_small(47).expect("one portable payload");
+        let session = admission.heap.with_term_scope(|mut scope| {
+            ProcessTermContext::new(&mut scope)
+                .start_owned_resident_send_source_detach(
+                    &admission.process,
+                    lease,
+                    source,
+                    0,
+                    crate::ResidentSendSeqTraceEffect::SuppressBeforeDelivery,
+                )
+                .expect("a no-delivery send prepares no token roles")
+        });
+        assert_eq!(session.root_count(), 0);
+        let sources = admission.heap.with_term_scope(|mut scope| {
+            ProcessTermContext::new(&mut scope)
+                .finish_exact_resident_send_source_detach(&mut admission.process, lease, session)
+                .expect("a rootless no-delivery source finishes")
+        });
+        assert!(sources.seq_trace_event.is_none());
+        assert!(sources.authored_trace_targets.is_empty());
+        assert!(sources.ordinary_trace_messages.is_empty());
+        assert_eq!(
+            admission
+                .process
+                .flags
+                .seq_trace_token
+                .as_ref()
+                .expect("the no-delivery send retains its token")
+                .serial_pair(),
+            (7, 11)
+        );
+        let rare = admission
+            .process
+            .rare_opt()
+            .expect("counters remain present");
+        assert_eq!(rare.seq_trace_clock, 20);
+        assert_eq!(rare.seq_trace_lastcnt, 5);
+    }
+
+    #[test]
+    fn receiver_dropped_alias_effect_still_advances_and_emits_seq_trace() {
+        let mut fixture = process_admission();
+        let proof = dreamvm_term::execution_word_proof();
+        let (admission, lease, _, _) = &mut fixture;
+        admission.process.flags.seq_trace_token = Some(ResidentSeqTraceToken::fixture(
+            proof.small(29).expect("small label"),
+            7,
+            11,
+        ));
+        {
+            let rare = admission.process.rare_mut();
+            rare.seq_trace_clock = 20;
+            rare.seq_trace_lastcnt = 5;
+        }
+        let source = OwnedTerm::portable_small(47).expect("one portable payload");
+        let mut session = admission.heap.with_term_scope(|mut scope| {
+            ProcessTermContext::new(&mut scope)
+                .start_owned_resident_send_source_detach(
+                    &admission.process,
+                    lease,
+                    source,
+                    0,
+                    crate::ResidentSendSeqTraceEffect::AdvanceAndEmit,
+                )
+                .expect("an alias-attempt effect prepares both label roles")
+        });
+        for _ in 0..16 {
+            let progress = admission.heap.with_term_scope(|mut scope| {
+                ProcessTermContext::new(&mut scope)
+                    .advance_exact_resident_send_source_detach(lease, &mut session)
+                    .expect("portable label roles advance")
+            });
+            match progress {
+                crate::ResidentSendSourceDetachProgress::Ready { .. } => break,
+                crate::ResidentSendSourceDetachProgress::Pending { .. }
+                | crate::ResidentSendSourceDetachProgress::NeedEntryAllocation { .. } => continue,
+                crate::ResidentSendSourceDetachProgress::NeedCapacity { .. }
+                | crate::ResidentSendSourceDetachProgress::NeedResidentSemanticRoot { .. } => {
+                    panic!("portable label roles need no semantic allocation")
+                }
+            }
+        }
+        let sources = admission.heap.with_term_scope(|mut scope| {
+            ProcessTermContext::new(&mut scope)
+                .finish_exact_resident_send_source_detach(&mut admission.process, lease, session)
+                .expect("the alias-attempt source finishes")
+        });
+        let (payload, ordinary, seq, authored_targets) = sources.into_parts();
+        let (_, delivery_token) = payload.into_owned_parts();
+        assert!(delivery_token.is_some());
+        assert!(ordinary.is_empty());
+        assert!(seq.is_some());
+        assert!(authored_targets.is_empty());
+        let rare = admission
+            .process
+            .rare_opt()
+            .expect("the advancing effect retains its counters");
+        assert_eq!(rare.seq_trace_clock, 21);
+        assert_eq!(rare.seq_trace_lastcnt, 5);
+    }
+
+    #[test]
+    fn invalid_send_target_detaches_as_one_named_authored_source() {
+        let mut fixture = process_admission();
+        let proof = dreamvm_term::execution_word_proof();
+        let message = proof.small(41).expect("one resident message word");
+        let target = proof.small(99).expect("one resident target word");
+        let (admission, lease, _, _) = &mut fixture;
+        let mut session = admission.heap.with_term_scope(|mut scope| {
+            ProcessTermContext::new(&mut scope)
+                .start_exact_resident_send_source_detach(
+                    &admission.process,
+                    lease,
+                    message,
+                    2,
+                    crate::ResidentSendSeqTraceEffect::SuppressBeforeDelivery,
+                    Some(crate::ResidentSendAuthoredTargetSource::from_inventoried_word(target)),
+                )
+                .expect("the inventoried target joins the bounded detach")
+        });
+        for _ in 0..16 {
+            let progress = admission.heap.with_term_scope(|mut scope| {
+                ProcessTermContext::new(&mut scope)
+                    .advance_exact_resident_send_source_detach(lease, &mut session)
+                    .expect("portable immediate roles advance")
+            });
+            match progress {
+                crate::ResidentSendSourceDetachProgress::Ready { .. } => break,
+                crate::ResidentSendSourceDetachProgress::Pending { .. }
+                | crate::ResidentSendSourceDetachProgress::NeedEntryAllocation { .. } => continue,
+                crate::ResidentSendSourceDetachProgress::NeedCapacity { .. }
+                | crate::ResidentSendSourceDetachProgress::NeedResidentSemanticRoot { .. } => {
+                    panic!("portable immediate roles need no semantic allocation")
+                }
+            }
+        }
+        let sources = admission.heap.with_term_scope(|mut scope| {
+            ProcessTermContext::new(&mut scope)
+                .finish_exact_resident_send_source_detach(&mut admission.process, lease, session)
+                .expect("the ready detach finishes exactly once")
+        });
+        let (payload, ordinary, seq, authored_targets) = sources.into_parts();
+        let (payload, delivery_token) = payload.into_owned_parts();
+        assert_eq!(payload.as_portable_small(), Some(41));
+        assert!(delivery_token.is_none());
+        assert_eq!(ordinary.len(), 2);
+        assert!(
+            ordinary
+                .iter()
+                .all(|message| message.as_portable_small() == Some(41))
+        );
+        assert!(seq.is_none());
+        assert_eq!(authored_targets.len(), ordinary.len());
+        assert!(
+            authored_targets
+                .iter()
+                .all(|target| target.as_portable_small() == Some(99))
+        );
     }
 }
 

@@ -62,6 +62,7 @@ pub(crate) enum PendingResidentMaterialization {
     FiberTimerArm(PendingResidentFiberTimerArm),
     FiberGenCall(PendingResidentFiberGenCall),
     FiberMultiCall(PendingResidentFiberMultiCall),
+    MailboxAwaitStart(PendingResidentMailboxAwaitSeed),
     Send(PendingResidentSend),
     InetControl(PendingResidentInetControl),
     ReceiveRemoval(PendingResidentReceiveRemoval),
@@ -593,6 +594,120 @@ pub(crate) enum PendingResidentFiberMonitorAdmission {
         monitor: Option<dreamvm_process::PreparedSelectedDistMonitorAdmission>,
         demonitor: Option<dreamvm_process::PreparedSelectedDistDemonitorAdmission>,
     },
+}
+
+/// Rootless, once-minted selected mailbox-await seed retained before request
+/// send admission. Retries keep the same alias, monitor, timeout identity,
+/// lexical call, and recipe, so no visible protocol identity can be reminted.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingResidentMailboxAwaitSeed {
+    call: Option<dreamvm_interp::ResidentProcessBifCall>,
+    target: Option<Pid>,
+    timeout_ms: Option<u64>,
+    recipe: Option<Box<dyn dreamvm_error::MailboxResumeRecipe + Send>>,
+    reply_alias: dreamvm_term::Ref,
+    monitor_ref: dreamvm_term::Ref,
+    timeout_ref: Option<dreamvm_term::Ref>,
+    timeout_deadline: Option<u64>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentMailboxAwaitSeed {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        call: dreamvm_interp::ResidentProcessBifCall,
+        target: Pid,
+        timeout_ms: Option<u64>,
+        recipe: Box<dyn dreamvm_error::MailboxResumeRecipe + Send>,
+        reply_alias: dreamvm_term::Ref,
+        monitor_ref: dreamvm_term::Ref,
+        timeout_ref: Option<dreamvm_term::Ref>,
+        timeout_deadline: Option<u64>,
+    ) -> Self {
+        Self {
+            call: Some(call),
+            target: Some(target),
+            timeout_ms,
+            recipe: Some(recipe),
+            reply_alias,
+            monitor_ref,
+            timeout_ref,
+            timeout_deadline,
+        }
+    }
+
+    pub(crate) fn into_parts(
+        mut self,
+    ) -> (
+        dreamvm_interp::ResidentProcessBifCall,
+        Pid,
+        Option<u64>,
+        Box<dyn dreamvm_error::MailboxResumeRecipe + Send>,
+        dreamvm_term::Ref,
+        dreamvm_term::Ref,
+        Option<dreamvm_term::Ref>,
+        Option<u64>,
+    ) {
+        (
+            self.call.take().expect("one mailbox await retains its lexical call"),
+            self.target.take().expect("one mailbox await retains its target"),
+            self.timeout_ms,
+            self.recipe.take().expect("one mailbox await retains its recipe"),
+            self.reply_alias.clone(),
+            self.monitor_ref.clone(),
+            self.timeout_ref.clone(),
+            self.timeout_deadline,
+        )
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingResidentMailboxAwaitSeed {
+    fn drop(&mut self) {
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(self.recipe.take());
+            drop(self.call.take());
+            drop(self.target.take());
+        })) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
+/// Monitor publication retained by one selected BEAM mailbox-await start.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum PendingResidentMailboxAwaitMonitor {
+    Resident {
+        noproc: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+    },
+    Routed {
+        monitor: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+        demonitor: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+        noproc: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+    },
+    Distributed {
+        monitor: Option<dreamvm_process::PreparedSelectedDistMonitorAdmission>,
+        demonitor: Option<dreamvm_process::PreparedSelectedDistDemonitorAdmission>,
+    },
+}
+
+/// One fully admitted selected `dreamvm_native:get_state` start transaction.
+///
+/// Every field is rootless. The process holder, alias, monitor, timer, direct
+/// BIF continuation, and request send remain invisible until the common send
+/// terminal reaches its allocation-free prepublication boundary.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingResidentMailboxAwaitStart {
+    pub(crate) call: Option<dreamvm_interp::ResidentProcessBifCall>,
+    pub(crate) admission: Option<dreamvm_process::SelectedMailboxAwaitAdmission>,
+    pub(crate) alias: Option<dreamvm_process::SelectedProcessAliasReservation>,
+    pub(crate) monitor: PendingResidentMailboxAwaitMonitor,
+    pub(crate) target: Pid,
+    pub(crate) reply_alias: dreamvm_term::Ref,
+    pub(crate) monitor_ref: dreamvm_term::Ref,
+    pub(crate) timeout_ref: Option<dreamvm_term::Ref>,
+    pub(crate) timeout_deadline: Option<u64>,
+    pub(crate) generation: Option<core::num::NonZeroU64>,
 }
 
 /// One preallocated monitor and reply projection in a selected multi-call wait.
@@ -1259,7 +1374,9 @@ pub(crate) enum PendingResidentSend {
     BeamPreparing {
         request: SelectedSendRequest,
         destination: PendingResidentSendDestination,
-        trace_target: dreamvm_process::ResidentSendTraceTarget,
+        trace_target: Option<dreamvm_process::ResidentSendTraceTarget>,
+        additional_trace_target: Option<dreamvm_process::ResidentSendTraceTarget>,
+        seq_trace_receiver: Option<dreamvm_process::ResidentSeqTraceSendReceiver>,
         operation: dreamvm_process::ResidentSendTraceOperation,
         routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
         ordinary: Vec<PendingResidentOrdinarySendTrace>,
@@ -1271,6 +1388,7 @@ pub(crate) enum PendingResidentSend {
         request: RuntimeDebuggerSendRequest,
         destination: PendingResidentSendDestination,
         trace_target: dreamvm_process::ResidentSendTraceTarget,
+        seq_trace_receiver: Option<dreamvm_process::ResidentSeqTraceSendReceiver>,
         operation: dreamvm_process::ResidentSendTraceOperation,
         provider_generation: u64,
         routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
@@ -1284,6 +1402,7 @@ pub(crate) enum PendingResidentSend {
     NativePreparing {
         destination: PendingResidentSendDestination,
         trace_target: dreamvm_process::ResidentSendTraceTarget,
+        seq_trace_receiver: Option<dreamvm_process::ResidentSeqTraceSendReceiver>,
         operation: dreamvm_process::ResidentSendTraceOperation,
         provider_generation: u64,
         routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
@@ -1411,6 +1530,30 @@ impl PendingResidentSend {
         }
     }
 
+    pub(crate) fn mailbox_await(
+        target: Pid,
+        reply_ref: dreamvm_term::Ref,
+        recipe: dreamvm_nif::SelectedEncodeRecipe,
+        completion: PendingResidentMailboxAwaitStart,
+        remote: bool,
+        disconnected: bool,
+    ) -> Self {
+        Self::NativeUnprepared {
+            target: if disconnected {
+                PendingResidentSendTarget::DisconnectedRemotePidGenCall { target }
+            } else if remote {
+                PendingResidentSendTarget::RemotePidGenCall {
+                    target,
+                    reply_ref,
+                }
+            } else {
+                PendingResidentSendTarget::Pid(target)
+            },
+            source: PendingNativeResidentSendSource::Encode(recipe),
+            completion: PendingResidentSendCompletion::MailboxAwait(Box::new(completion)),
+        }
+    }
+
     pub(crate) fn native_registered(
         name: erly_symbols::Atom,
         target: Pid,
@@ -1487,6 +1630,7 @@ pub(crate) struct PendingResidentSendPreflight {
     pub(crate) completion: PendingResidentSendCompletion,
     pub(crate) destination: PendingResidentSendDestination,
     pub(crate) trace_target: dreamvm_process::ResidentSendTraceTarget,
+    pub(crate) seq_trace_receiver: Option<dreamvm_process::ResidentSeqTraceSendReceiver>,
     pub(crate) operation: dreamvm_process::ResidentSendTraceOperation,
     pub(crate) provider_generation: u64,
     pub(crate) routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
@@ -1506,16 +1650,77 @@ impl PendingResidentSendPreflight {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum PendingResidentSendTarget {
     Pid(Pid),
+    RemotePidGenCall {
+        target: Pid,
+        reply_ref: dreamvm_term::Ref,
+    },
+    DisconnectedRemotePidGenCall {
+        target: Pid,
+    },
     Alias(dreamvm_term::Ref),
     Registered {
         name: erly_symbols::Atom,
         target: Pid,
+    },
+    LocalRegistered {
+        name: erly_symbols::Atom,
+        node: erly_symbols::Atom,
+        target: Option<Pid>,
     },
     RemoteRegistered {
         name: dreamvm_term::AtomIndex,
         node: dreamvm_term::AtomIndex,
         reply_ref: Option<dreamvm_term::Ref>,
     },
+    MissingRegistered {
+        name: erly_symbols::Atom,
+    },
+    InvalidTraceable {
+        role: dreamvm_interp::SelectedSendAuthoredTargetRole,
+    },
+    Port {
+        port: dreamvm_term::Port,
+        authored: dreamvm_process::ResidentSendTraceTarget,
+        operation: dreamvm_port::ResidentPortBang,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl From<dreamvm_interp::SelectedSendTarget> for PendingResidentSendTarget {
+    fn from(target: dreamvm_interp::SelectedSendTarget) -> Self {
+        match target {
+            dreamvm_interp::SelectedSendTarget::Pid(pid) => Self::Pid(pid),
+            dreamvm_interp::SelectedSendTarget::Alias(alias) => Self::Alias(alias),
+            dreamvm_interp::SelectedSendTarget::Registered { name, target } => {
+                Self::Registered { name, target }
+            }
+            dreamvm_interp::SelectedSendTarget::LocalRegistered { name, node, target } => {
+                Self::LocalRegistered { name, node, target }
+            }
+            dreamvm_interp::SelectedSendTarget::RemoteRegistered { name, node } => {
+                Self::RemoteRegistered {
+                    name: dreamvm_term::AtomIndex::pack(name, 0, 0),
+                    node: dreamvm_term::AtomIndex::pack(node, 0, 0),
+                    reply_ref: None,
+                }
+            }
+            dreamvm_interp::SelectedSendTarget::MissingRegistered { name } => {
+                Self::MissingRegistered { name }
+            }
+            dreamvm_interp::SelectedSendTarget::InvalidTraceable { role } => {
+                Self::InvalidTraceable { role }
+            }
+            dreamvm_interp::SelectedSendTarget::Port {
+                port,
+                authored,
+                operation,
+            } => Self::Port {
+                port,
+                authored,
+                operation,
+            },
+        }
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1534,22 +1739,84 @@ impl PendingResidentSendTarget {
         match self {
             Self::Pid(pid) => Ok(dreamvm_messaging::runtime::ReplyTarget::Pid(pid)),
             Self::Alias(alias) => Ok(dreamvm_messaging::runtime::ReplyTarget::Alias(alias)),
-            registered @ (Self::Registered { .. } | Self::RemoteRegistered { .. }) => {
+            registered @ (Self::RemotePidGenCall { .. }
+            | Self::DisconnectedRemotePidGenCall { .. }
+            | Self::Registered { .. }
+            | Self::LocalRegistered { .. }
+            | Self::RemoteRegistered { .. }
+            | Self::MissingRegistered { .. }
+            | Self::InvalidTraceable { .. }
+            | Self::Port { .. }) => {
                 Err(registered)
             }
         }
     }
 
-    pub(crate) fn trace_target(&self) -> dreamvm_process::ResidentSendTraceTarget {
+    pub(crate) fn ordinary_trace_target(&self) -> dreamvm_process::ResidentSendTraceTarget {
         match self {
             Self::Pid(pid) => dreamvm_process::ResidentSendTraceTarget::Pid(pid.clone()),
+            Self::RemotePidGenCall { target, .. } => {
+                dreamvm_process::ResidentSendTraceTarget::Pid(target.clone())
+            }
+            Self::DisconnectedRemotePidGenCall { target } => {
+                dreamvm_process::ResidentSendTraceTarget::Pid(target.clone())
+            }
             Self::Alias(alias) => dreamvm_process::ResidentSendTraceTarget::Alias(alias.clone()),
             Self::Registered { name, .. } => {
                 dreamvm_process::ResidentSendTraceTarget::Registered(name.clone())
             }
-            Self::RemoteRegistered { name, .. } => {
-                dreamvm_process::ResidentSendTraceTarget::Registered(name.atom().clone())
+            Self::LocalRegistered { name, node, .. } => {
+                dreamvm_process::ResidentSendTraceTarget::RegisteredAtNode {
+                    name: name.clone(),
+                    node: node.clone(),
+                }
             }
+            Self::RemoteRegistered { name, node, .. } => {
+                dreamvm_process::ResidentSendTraceTarget::RegisteredAtNode {
+                    name: name.atom().clone(),
+                    node: node.atom().clone(),
+                }
+            }
+            Self::MissingRegistered { name } => {
+                dreamvm_process::ResidentSendTraceTarget::Registered(name.clone())
+            }
+            Self::InvalidTraceable { .. } => {
+                unreachable!("an invalid authored target is detached from its X0 root")
+            }
+            Self::Port { authored, .. } => authored.clone(),
+        }
+    }
+
+    pub(crate) fn seq_trace_receiver(
+        &self,
+    ) -> Option<dreamvm_process::ResidentSeqTraceSendReceiver> {
+        match self {
+            Self::Pid(pid) | Self::RemotePidGenCall { target: pid, .. } => {
+                Some(dreamvm_process::ResidentSeqTraceSendReceiver::Pid(
+                    pid.clone(),
+                ))
+            }
+            Self::DisconnectedRemotePidGenCall { .. } => None,
+            Self::Alias(alias) => Some(
+                dreamvm_process::ResidentSeqTraceSendReceiver::Alias(alias.clone()),
+            ),
+            Self::Registered { target, .. } => Some(
+                dreamvm_process::ResidentSeqTraceSendReceiver::Pid(target.clone()),
+            ),
+            Self::LocalRegistered { target, .. } => target.as_ref().map(|target| {
+                dreamvm_process::ResidentSeqTraceSendReceiver::Pid(target.clone())
+            }),
+            Self::RemoteRegistered { name, node, .. } => Some(
+                dreamvm_process::ResidentSeqTraceSendReceiver::RegisteredAtNode {
+                    name: name.atom().clone(),
+                    node: node.atom().clone(),
+                },
+            ),
+            Self::MissingRegistered { .. } => None,
+            Self::InvalidTraceable { .. } => None,
+            Self::Port { port, .. } => Some(
+                dreamvm_process::ResidentSeqTraceSendReceiver::Port(port.clone()),
+            ),
         }
     }
 }
@@ -1561,6 +1828,7 @@ pub(crate) enum PendingResidentSendDestination {
     LocalPid {
         target: Pid,
         route: dreamvm_process::PreparedResidentDeliveryRoute,
+        priority: bool,
         roots: Vec<dreamvm_term::OwnedTerm>,
     },
     LocalAlias {
@@ -1575,6 +1843,11 @@ pub(crate) enum PendingResidentSendDestination {
     Remote {
         admission: dreamvm_process::PreparedOwnedDistSendAdmission,
     },
+    Port {
+        port: dreamvm_term::Port,
+        operation: dreamvm_port::ResidentPortBang,
+        policy: dreamvm_interp::SelectedSendPolicy,
+    },
     Dead,
 }
 
@@ -1588,10 +1861,11 @@ impl PendingResidentSendDestination {
             Self::LocalPid {
                 target: _,
                 route,
+                priority,
                 roots,
             } => PendingResidentSendPayload::LocalMessage {
                 route,
-                message: payload.into_local_message_with_storage(false, roots),
+                message: payload.into_local_message_with_storage(priority, roots),
             },
             Self::LocalAlias {
                 alias,
@@ -1607,11 +1881,43 @@ impl PendingResidentSendDestination {
                 payload,
             },
             Self::Remote { admission } => PendingResidentSendPayload::Remote { admission, payload },
+            Self::Port { .. } => {
+                unreachable!("a port send binds its projected data and return roles together")
+            }
             Self::Dead => {
                 drop(payload);
                 PendingResidentSendPayload::Dropped
             }
         }
+    }
+
+    pub(crate) fn bind_port_payload(
+        self,
+        command_data: Option<dreamvm_term::OwnedTerm>,
+        return_message: Option<dreamvm_term::OwnedTerm>,
+    ) -> PendingResidentSendPayload {
+        match self {
+            Self::Port {
+                port,
+                operation,
+                policy,
+            } => PendingResidentSendPayload::Port {
+                port,
+                operation,
+                policy,
+                command_data,
+                return_message,
+            },
+            destination => {
+                drop((destination, command_data, return_message));
+                unreachable!("only a port destination binds projected port roles")
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn is_port(&self) -> bool {
+        matches!(self, Self::Port { .. })
     }
 }
 
@@ -1640,6 +1946,7 @@ pub(crate) enum PendingResidentSendCompletion {
         code_server: std::sync::Arc<std::sync::Mutex<dreamvm_code_server::CodeServer>>,
     },
     InetControl(Box<PendingResidentInetControl>),
+    MailboxAwait(Box<PendingResidentMailboxAwaitStart>),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1727,6 +2034,7 @@ pub(crate) enum PendingNativeFiberSendContinuation {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum PendingResidentSendOutcome {
     BeamContinue,
+    MailboxAwaitStarted,
     /// The send committed, but current-target ingress remains owner work.
     BeamYield,
     RuntimeDebuggerContinue,
@@ -1829,6 +2137,13 @@ pub(crate) enum PendingResidentSendPayload {
     Remote {
         admission: dreamvm_process::PreparedOwnedDistSendAdmission,
         payload: dreamvm_process::ResidentOwnedSendPayload,
+    },
+    Port {
+        port: dreamvm_term::Port,
+        operation: dreamvm_port::ResidentPortBang,
+        policy: dreamvm_interp::SelectedSendPolicy,
+        command_data: Option<dreamvm_term::OwnedTerm>,
+        return_message: Option<dreamvm_term::OwnedTerm>,
     },
     Ready(dreamvm_process::PreparedResidentSignalDelivery),
     Dropped,
@@ -2015,6 +2330,13 @@ pub struct Task<P: SchedulingPolicy> {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) pending_fiber_receive: Option<PendingResidentFiberReceive>,
 
+    /// Destination-owned sequential receive event for one selected native
+    /// mailbox terminal. The process holder owns the matched message root and
+    /// frozen return request; this rootless recipe survives only destination
+    /// refusal and is published before the exact mailbox removal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) pending_mailbox_await_trace: Option<PendingResidentReceiveTrace>,
+
     /// Lazy, host-only scratch for this task's operand-local semantic work.
     ///
     /// The boxed one-element array keeps the hot task record to one nullable
@@ -2079,6 +2401,8 @@ impl<P: SchedulingPolicy> Task<P> {
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_fiber_receive: None,
             #[cfg(feature = "term-heap-kernel-migration")]
+            pending_mailbox_await_trace: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
             lexical_semantic_workspace: None,
         }
     }
@@ -2103,6 +2427,8 @@ impl<P: SchedulingPolicy> Task<P> {
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_fiber_receive,
             #[cfg(feature = "term-heap-kernel-migration")]
+            pending_mailbox_await_trace,
+            #[cfg(feature = "term-heap-kernel-migration")]
             lexical_semantic_workspace,
         } = self;
         let _: &Pid = pid;
@@ -2117,6 +2443,8 @@ impl<P: SchedulingPolicy> Task<P> {
         let _: &Option<PendingResidentFiberRelationship> = pending_fiber_relationship;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<PendingResidentFiberReceive> = pending_fiber_receive;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<PendingResidentReceiveTrace> = pending_mailbox_await_trace;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<Box<[PreparedLexicalSemanticWorkspace; 1]>> = lexical_semantic_workspace;
         TaskGcRootParts {

@@ -846,7 +846,10 @@ mod selected_prepared_accounting_tests {
         let frame = connection
             .prepare_preencoded_send(PreparedDistSend::new(
                 from,
-                PreparedDistSendTarget::Pid(to),
+                PreparedDistSendTarget::Pid {
+                    pid: to,
+                    priority: false,
+                },
                 None,
                 message,
             ))

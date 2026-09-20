@@ -544,6 +544,22 @@ first, and then rebuild DREAM against the result.
   cancellation before deleting that provider and raw send path. This is the
   default/deletion remainder of the closed selected vertical, not permission
   to add another compatibility shim.
+- **Delete the default-only raw mailbox-await callback when C1 becomes the
+  default.** Selected `dreamvm_native:get_state/1,2` owns one process-local
+  move-only recipe and atomically settles its `sys` reply, timeout, target
+  exit, cancellation, cleanup, receive trace, and destination return. The
+  default profile still carries the `FnOnce(Message(Term))` callback and raw
+  owning-term result event. Cut the default producer and consumer over before
+  deleting those variants; do not retain them as a compatibility backend.
+- **Delete the default BEAM-send staging authority after its destination
+  family moves to C1.** The selected `Send` and `erlang:send/2,3` paths now
+  cover pid, name, local and remote tuple, port, alias, external reference,
+  MagicRef, invalid target, ordinary trace, sequential trace, and priority
+  settlement. The default path still stages a dead local pid as a distribution
+  send and stages one remote send for an unconnected `[noconnect]` call, where
+  pinned OTP and the selected path publish no effect. Preserve those loud
+  profile-specific assertions until the default switch deletes the legacy
+  authority.
 - **Retain outer selected dynamic-apply inputs across source-detaching
   settlements.** Module, stateless, callable-purge, call-trace, trace-semantic,
   and runtime-debugger services can replay `apply/2,3` from source-free state or

@@ -150,10 +150,13 @@ brought up rather than being dropped for want of a peer. Requests are deduped
 against the pending set, so a burst to one cold node produces one dial. This
 runs at the driver rather than at each send site because every producer of a
 remote send parks on the same queue: the `!` operator, `erlang:send/2,3`, a
-native host send, and an alias reply. `erlang:send/3` with `[noconnect]`
-resolves in the BIF and parks nothing, so it is unaffected. A dial that fails
-leaves the peer out of the pool and the message is dropped, which is BEAM's
-fire-and-forget behaviour for a send to an unreachable node.
+native host send, and an alias reply. In the selected composition,
+`erlang:send/3` with `[noconnect]` resolves before tracing, sequential-token
+advance, or distribution publication when no connection exists, so it parks
+nothing. The default composition still stages one legacy distribution send on
+that path; this is an explicit cutover residual, not the selected contract. A
+dial that fails leaves the peer out of the pool and the message is dropped,
+which is BEAM's fire-and-forget behaviour for a send to an unreachable node.
 
 The primary drive cycle also drains the VM-shared distributed-spawn cleanup
 quarantine. An over-budget peer is removed before more outbound work or inbound
@@ -568,12 +571,13 @@ this node's peer pool. A caller that polls the wire by hand owes this step too,
 because that queue is where every remote-target send lands: a BEAM `!` to a
 remote pid, and equally a Rust host's `HostOp::Send` with a remote `SendDest`.
 A pg scope's `discover` / `local_data` / `update` protocol traffic reaches
-distribution this way and no other, so the cross-node pg harnesses
-(`dreamvm-node/tests/pg_cross_node_convergence.rs`,
-`dreamvm-acceptance/tests/dynamic_member.rs`) depend on it. It exists so those
-harnesses do not re-derive the `DistSendTarget` routing arm; the opcode
-selection is protocol logic that must have exactly one implementation, and
-`drive_scheduler_once` now reaches the wire through the same pair.
+distribution this way and no other. The cross-node pg harness exercises the
+complete production `drive_scheduler_boot_once` path rather than claiming and
+flushing the batch itself. The standalone batch API remains for transport
+harnesses that own their polling loop, so they do not re-derive the
+`DistSendTarget` routing arm. The opcode selection is protocol logic that must
+have exactly one implementation, and `drive_scheduler_once` reaches the wire
+through the same pair.
 
 The claim and the flush are separate calls because the batch is detached from
 the scheduler that produced it: a caller whose scheduler state sits behind a

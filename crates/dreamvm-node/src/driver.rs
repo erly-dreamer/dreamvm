@@ -1686,9 +1686,12 @@ fn selected_dist_wire_target(
     target: &dreamvm_process::DistSendTarget,
 ) -> Option<(NodeName, PreparedDistSendTarget)> {
     match target {
-        dreamvm_process::DistSendTarget::Pid(pid) => Some((
+        dreamvm_process::DistSendTarget::Pid { pid, priority } => Some((
             NodeName::parse(pid.node_atom().as_str()).ok()?,
-            PreparedDistSendTarget::Pid(pid.to_erly()),
+            PreparedDistSendTarget::Pid {
+                pid: pid.to_erly(),
+                priority: *priority,
+            },
         )),
         dreamvm_process::DistSendTarget::AliasRef { alias, priority } => Some((
             NodeName::parse(alias.node_atom().as_str()).ok()?,
@@ -1697,9 +1700,16 @@ fn selected_dist_wire_target(
                 priority: *priority,
             },
         )),
-        dreamvm_process::DistSendTarget::RegName { name, node } => Some((
+        dreamvm_process::DistSendTarget::RegName {
+            name,
+            node,
+            priority,
+        } => Some((
             NodeName::parse(node.atom().as_str()).ok()?,
-            PreparedDistSendTarget::RegName(name.atom().clone()),
+            PreparedDistSendTarget::RegName {
+                name: name.atom().clone(),
+                priority: *priority,
+            },
         )),
     }
 }
@@ -2439,7 +2449,9 @@ async fn flush_pending_off_vm_remote_channel_monitors(
         let from = pending_monitor.wire_watcher.clone();
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let sent = match &pending_monitor.target {
-            OffVmRemoteChannelTarget::Pid(pid) => node.send(pid, envelope, Some(&from), None).await,
+            OffVmRemoteChannelTarget::Pid(pid) => {
+                node.send(pid, envelope, Some(&from), false, None).await
+            }
             OffVmRemoteChannelTarget::Name { node: peer, name } => {
                 let peer = NodeName::parse(peer.as_str()).map_err(|error| {
                     NodeCoordError::InvalidNodeName {
@@ -2452,7 +2464,7 @@ async fn flush_pending_off_vm_remote_channel_monitors(
                         // Code-server gossip is emitted by the node driver
                         // itself, not by a BEAM process, so there is no active
                         // seq_trace token to carry.
-                        node.send_reg(&peer, name.as_str(), envelope, &from, None)
+                        node.send_reg(&peer, name.as_str(), envelope, &from, false, None)
                             .await
                     }
                     Err(error) => Err(error),
@@ -2517,7 +2529,7 @@ async fn flush_pending_off_vm_remote_channel_demonitors(
 /// instead of dropped. This helper runs once per
 /// drive cycle, between the scheduler batch and the inbound poll, and:
 ///
-/// - `DistSendTarget::Pid(p)`  -> `DreamNode::send(&p, &msg, Some(&from))`
+/// - `DistSendTarget::Pid { .. }` calls `DreamNode::send` with the frozen policy.
 /// - `DistSendTarget::RegName{name, node}` -> resolve the two
 ///   `AtomIndex`es into `&str` and call `DreamNode::send_reg(&node_name,
 ///   &reg_name, &msg, &from)`.
@@ -2604,7 +2616,7 @@ fn request_autoconnect_for_pending_dist_sends(node: &DreamNode, scheduler: &Sche
         // so the name is readable without consulting the atom table the flush
         // uses to rebuild the wire form.
         let peer = match send.target() {
-            DistSendTarget::Pid(pid) => pid.node_atom(),
+            DistSendTarget::Pid { pid, .. } => pid.node_atom(),
             DistSendTarget::AliasRef { alias, .. } => alias.node_atom(),
             DistSendTarget::RegName { node: node_idx, .. } => node_idx.atom().clone(),
         };
@@ -2645,7 +2657,10 @@ pub(crate) async fn flush_dist_sends(
     for send in pending {
         let from = send.from;
         match send.target {
-            DistSendTarget::Pid(target) => {
+            DistSendTarget::Pid {
+                pid: target,
+                priority,
+            } => {
                 tracing::trace!(
                     target: "dreamvm_distribution::dist_send",
                     kind = "pid",
@@ -2654,7 +2669,13 @@ pub(crate) async fn flush_dist_sends(
                     "dist_send",
                 );
                 let res = node
-                    .send(&target, &send.msg, Some(&from), send.trace_token.as_ref())
+                    .send(
+                        &target,
+                        &send.msg,
+                        Some(&from),
+                        priority,
+                        send.trace_token.as_ref(),
+                    )
                     .await;
                 if let Err(ref e) = res {
                     tracing::trace!(
@@ -2668,6 +2689,7 @@ pub(crate) async fn flush_dist_sends(
             DistSendTarget::RegName {
                 name,
                 node: node_idx,
+                priority,
             } => {
                 let Some(reg_name) = atom_table.by_index(name) else {
                     tracing::trace!(
@@ -2707,6 +2729,7 @@ pub(crate) async fn flush_dist_sends(
                         &reg_name,
                         &send.msg,
                         &from,
+                        priority,
                         send.trace_token.as_ref(),
                     )
                     .await;
@@ -2967,7 +2990,10 @@ mod detached_send_tests {
             ..SeqTraceToken::default()
         };
         let batch = detach_dist_sends(vec![PendingDistSend::new(
-            DistSendTarget::Pid(DreamPid::external(target)),
+            DistSendTarget::Pid {
+                pid: DreamPid::external(target),
+                priority: false,
+            },
             from,
             OffHeapTerm::detach(&Term::int(42)),
             Some(token),
@@ -3907,7 +3933,286 @@ async fn flush_dist_spawn_link(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_tests {
+    use super::*;
+
+    fn selected_test_bif_table() -> dreamvm_bif_erlang::BifTable {
+        use dreamvm_bif_erlang::BifTable;
+        use dreamvm_bif_traits::{
+            BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall,
+        };
+        use dreamvm_error::{BifCostMetadata, BifVisibility};
+        use dreamvm_term::BifResolver;
+
+        fn unexpected_fixture_bif<'call>(
+            call: &mut NativeCall<'call>,
+            _args: BifArgs<'call>,
+        ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+            call.raise(ExceptionSpec::Badarg)
+                .expect("fixture-only selected terminal installs")
+        }
+
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let missing = dreamvm_bif_erlang::CANONICAL_BIFS
+            .iter()
+            .copied()
+            .filter(|&(module, function, arity)| {
+                let module = erly_symbols::Atom::known(module);
+                let function = erly_symbols::Atom::known(function);
+                bifs.resolve_bif(&module, &function, arity).is_none()
+                    && bifs
+                        .resolve_process_bif_index(&module, &function, arity)
+                        .is_none()
+            })
+            .map(|(module, function, arity)| BifRegistration {
+                module,
+                function,
+                arity,
+                cost_model: BifCostModel::Constant(1),
+                func: unexpected_fixture_bif,
+                cost_metadata: BifCostMetadata::legacy(),
+                capability: None,
+                visibility: BifVisibility::Public,
+                native_impl: env!("CARGO_PKG_NAME"),
+                origin: module_path!(),
+            })
+            .collect::<Vec<_>>();
+        bifs.extend_entries(missing);
+
+        bifs
+    }
+
+    fn selected_receive_scenario() -> (
+        Scheduler,
+        std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    ) {
+        use dreamvm_atom_table::AtomTable;
+
+        let bifs = selected_test_bif_table();
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "selected_send_destinations",
+        ))
+        .expect("parse selected receive fixture");
+        let module = dreamvm_ir::lower(&repr, &bifs).expect("lower selected receive fixture");
+        let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+        let module = scheduler
+            .activate_portable_module(std::sync::Arc::new(module))
+            .expect("activate selected receive fixture");
+        (scheduler, module)
+    }
+
+    fn selected_waiting_receiver(
+        scheduler: &mut Scheduler,
+        module: &std::sync::Arc<dreamvm_code_server::ActivatedExecutionModule>,
+    ) -> DreamPid {
+        let function = scheduler.atom_table().intern("receive_one").unwrap();
+        let entry = scheduler
+            .prepare_selected_direct_entry(function, &[])
+            .expect("prepare selected receive entry");
+        let receiver = scheduler.spawn_activated_module(
+            std::sync::Arc::clone(module),
+            entry,
+            dreamvm_process::SpawnOpts::default(),
+        );
+        for _ in 0..128 {
+            if scheduler
+                .test_with_resident(&receiver, |process| process.status.clone())
+                .is_some_and(|status| status == dreamvm_process::ProcessStatus::Waiting)
+            {
+                return receiver;
+            }
+            match scheduler.run_one() {
+                dreamvm_sched::RunResult::Exited(pid, reason, _) if pid == receiver => {
+                    panic!("selected receiver exited before waiting: {reason:?}")
+                }
+                dreamvm_sched::RunResult::Exception(pid, error) if pid == receiver => {
+                    panic!("selected receiver raised before waiting: {error:?}")
+                }
+                _ => {}
+            }
+        }
+        panic!("selected receiver did not wait")
+    }
+
+    fn selected_exit_message(scheduler: &mut Scheduler, receiver: &DreamPid) -> erly_etf::Term {
+        let mut outcomes = Vec::new();
+        for _ in 0..256 {
+            let outcome = scheduler.run_one();
+            if outcomes.len() < 8 {
+                outcomes.push(format!("{outcome:?}"));
+            }
+            match outcome {
+                dreamvm_sched::RunResult::Exited(
+                    pid,
+                    dreamvm_sched::SchedulerExitReason::Normal,
+                    value,
+                ) if &pid == receiver => {
+                    return dreamvm_etf::owned_to_etf(value)
+                        .expect("selected EXIT message projects to ETF");
+                }
+                dreamvm_sched::RunResult::Exited(pid, reason, _) if &pid == receiver => {
+                    panic!("selected receiver exited abnormally: {reason:?}")
+                }
+                dreamvm_sched::RunResult::Exception(pid, error) if &pid == receiver => {
+                    panic!("selected receiver raised: {error:?}")
+                }
+                _ => {}
+            }
+        }
+        let state = scheduler.test_with_resident(receiver, |process| {
+            (
+                process.status.clone(),
+                process.inbox.signal_len(),
+                process.pending_signal_len(),
+                process.inbox.message_len(),
+                process
+                    .rare_opt()
+                    .map(|rare| rare.links.iter().cloned().collect::<Vec<_>>()),
+            )
+        });
+        panic!(
+            "selected receiver did not return its EXIT message: state={state:?} outcomes={outcomes:?}"
+        )
+    }
+
+    fn assert_noconnection_exit(message: erly_etf::Term, source: &DreamPid) {
+        let erly_etf::Term::Tuple(ref fields) = message else {
+            panic!("selected link failure returned a non-tuple message")
+        };
+        assert_eq!(fields.len(), 3);
+        assert!(matches!(&fields[0], erly_etf::Term::Atom(atom) if atom.as_str() == "EXIT"));
+        assert_eq!(fields[1], erly_etf::Term::Pid(source.to_erly()));
+        assert!(
+            matches!(&fields[2], erly_etf::Term::Atom(atom) if atom.as_str() == "noconnection")
+        );
+    }
+
+    fn activate_selected_test_identity(scheduler: &Scheduler, node: &str) {
+        let token = scheduler
+            .vm_identity_domain()
+            .begin_distribution_incarnation()
+            .expect("reserve selected test distribution incarnation");
+        let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
+            erly_symbols::NodeName::parse(node).expect("valid selected test node name"),
+            0,
+        )
+        .expect("reserve selected test wire identity");
+        scheduler
+            .vm_identity_domain()
+            .activate_distribution(&token, &mut reservation)
+            .expect("activate selected test distribution identity");
+    }
+
+    #[test]
+    fn selected_wire_target_preserves_priority_for_pid_and_registered_name() {
+        let remote_node = erly_symbols::Atom::known("peer@host");
+        let remote_pid = DreamPid::external(erly_symbols::Pid::new(remote_node.clone(), 7, 0, 1));
+        let (_, wire_pid) = selected_dist_wire_target(&dreamvm_process::DistSendTarget::Pid {
+            pid: remote_pid.clone(),
+            priority: true,
+        })
+        .expect("a remote pid names one peer");
+        assert!(matches!(
+            wire_pid,
+            PreparedDistSendTarget::Pid {
+                pid,
+                priority: true,
+            } if pid == remote_pid.to_erly()
+        ));
+
+        let name = dreamvm_term::AtomIndex::pack(erly_symbols::Atom::known("server"), 1, 0);
+        let node = dreamvm_term::AtomIndex::pack(remote_node.clone(), 2, 0);
+        let (peer, wire_name) =
+            selected_dist_wire_target(&dreamvm_process::DistSendTarget::RegName {
+                name: name.clone(),
+                node,
+                priority: true,
+            })
+            .expect("a remote registered name names one peer");
+        assert_eq!(peer.as_str(), remote_node.as_str());
+        assert!(matches!(
+            wire_name,
+            PreparedDistSendTarget::RegName {
+                name: wire_name,
+                priority: true,
+            } if wire_name == name.atom().clone()
+        ));
+    }
+
+    #[tokio::test]
+    async fn selected_failed_remote_link_queues_one_noconnection_exit() {
+        use dreamvm_process::PendingDistLink;
+
+        let (mut scheduler, module) = selected_receive_scenario();
+        activate_selected_test_identity(&scheduler, "selected-driver-link@identity.test");
+        let linker = selected_waiting_receiver(&mut scheduler, &module);
+        let remote = DreamPid::external(erly_symbols::Pid::new(
+            "peer@host".parse().unwrap(),
+            9,
+            0,
+            1,
+        ));
+        scheduler
+            .test_with_resident_mut_rescheduled(&linker, |process| {
+                process.flags.trap_exit = true;
+                process.rare_mut().links.insert(remote.clone());
+            })
+            .unwrap();
+        let pending = PendingDistLink {
+            target_node: NodeName::parse("peer@host").unwrap(),
+            local: linker.clone(),
+            remote: remote.clone(),
+        };
+
+        let mut node = DreamNode::start(
+            NodeName::parse("selected-driver-link@identity.test").unwrap(),
+            "cookie",
+            scheduler.arc_atom_table(),
+        )
+        .expect("construct disconnected selected node");
+        flush_dist_links(&mut node, vec![pending], &mut scheduler).await;
+        assert_noconnection_exit(selected_exit_message(&mut scheduler, &linker), &remote);
+    }
+
+    #[tokio::test]
+    async fn selected_spawn_link_bind_after_disconnect_queues_one_exit() {
+        use dreamvm_process::{DistSpawnLinkOutcome, PendingDistSpawnLink};
+
+        let (mut scheduler, module) = selected_receive_scenario();
+        let requester = selected_waiting_receiver(&mut scheduler, &module);
+        let child = DreamPid::external(erly_symbols::Pid::new(
+            "peer@host".parse().unwrap(),
+            90,
+            0,
+            0,
+        ));
+        scheduler
+            .test_with_resident_mut_rescheduled(&requester, |process| {
+                process.flags.trap_exit = true;
+                process.rare_mut().links.insert(child.clone());
+            })
+            .unwrap();
+        scheduler.test_queue_dist_spawn_link(PendingDistSpawnLink {
+            peer_node: NodeName::parse("peer@host").unwrap(),
+            requester: requester.clone(),
+            child: child.clone(),
+            outcome: DistSpawnLinkOutcome::Bind,
+        });
+        let mut node = DreamNode::start(
+            NodeName::parse("selected-dream@host").unwrap(),
+            "cookie",
+            scheduler.arc_atom_table(),
+        )
+        .expect("construct disconnected selected node");
+
+        flush_pending_dist_spawn_links(&mut node, &mut scheduler).await;
+        assert_noconnection_exit(selected_exit_message(&mut scheduler, &requester), &child);
+    }
+}
+
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
 

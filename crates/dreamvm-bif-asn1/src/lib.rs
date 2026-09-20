@@ -100,6 +100,23 @@ mod per;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
 
+/// Retain both selected ASN.1 lexical provider modules in the final binary.
+///
+/// The inventory rows share object files with these callbacks. The facade
+/// calls this link-only anchor before collecting distributed inventory so BER
+/// and PER cannot disappear under linker dead stripping.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use]
+pub fn selected_stateless_bif_link_anchor() -> usize {
+    let providers = [
+        ber::decode_ber_tlv_selected_shim as *const (),
+        ber::encode_ber_tlv_selected_shim as *const (),
+        per::encode_per_complete_selected_shim as *const (),
+    ];
+    core::hint::black_box(providers).len()
+}
+
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod selected_tests {
     use core::task::{Context, Poll, Waker};

@@ -14318,6 +14318,7 @@ mod tests {
 
     impl dreamvm_bif_traits::BifProcess for StubProcess {
         type Ctx<'a> = ();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         fn set_exception(&mut self, _exc: dreamvm_error::Exception) {}
         fn charge_reductions(&mut self, _cost: u32) {}
 
@@ -14340,6 +14341,7 @@ mod tests {
     impl dreamvm_bif_traits::BifProcess for StagedStubProcess {
         type Ctx<'a> = ();
 
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         fn set_exception(&mut self, _exc: Exception) {}
 
         fn charge_reductions(&mut self, _cost: u32) {}

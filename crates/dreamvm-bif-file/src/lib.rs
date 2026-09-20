@@ -128,6 +128,18 @@ pub use ops::{list_dir_detached, virtual_read_file_info};
 pub use reply::{VirtualFileInfo, VirtualFileType};
 pub use sendfile::{sendfile_handle, sendfile_path};
 
+/// Retain both selected lexical file-provider modules for inventory discovery.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use]
+pub fn selected_stateless_bif_link_anchor() -> usize {
+    let providers = [
+        ops::bif_file_native_name_encoding_0_selected_shim as *const (),
+        selected::pread3_selected_shim as *const (),
+    ];
+    core::hint::black_box(providers).len()
+}
+
 /// Extract a signed file offset (i64) from a `Location`/`Offset` argument,
 /// accepting both the immediate small-int and the boxed-bignum representations.
 ///

@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-09-20T06:12:13Z"
-git_commit       = "dd34b88d2043cfe4b85c7f4577febe0bde7f694d"
+generated_at     = "2026-09-20T15:47:20Z"
+git_commit       = "f61e0f61e57d748a13ac08c377b4a8e8fe3efdb7"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -85,6 +85,7 @@ dirty_cpu_schedulers_online = "ccac2df5bc839a84e0ecbc9df75b882d7b18979f89d91200a
 discovery_SUITE = "8a7439c130ea347ff96c7119e3cf1ffe20f14dda8a45c7f9c14a6a3b9b7636ca"
 dist_exit_link_drv = "7b8588d84db28ec8c5b525c322ff20b9c596b229cb48881746de597f111f237e"
 dist_monitor_failure_probe = "e23c69e0d43176dde13a39b2a2fbc27fdcb8dfa14353543ef5202251d1bbaa91"
+dreamvm_native_get_state_mailbox = "e28021d8e25301036883a09911e0871a3bbf358f32b4562d79c4d3181678e6b8"
 dreamvm_rolling_sentinel = "74b9f531f9d1fb897aae5b672ac8f5b22fdbc6837136d709765942936258b52c"
 dreamvm_rolling_sentinel_v2 = "5a40321eb75976942bf7c0ade32c5975121928007ad56c9cfa8f7b56169f46c7"
 eep76_priority_msg_test = "3ffae50d359fcd0a69bdb467f421513f2cf9a0b873a2ae705f8c000fc9bf8d81"
@@ -338,6 +339,7 @@ selected_port_build_retirement = "4bb123ef4d2e0b1743bab0c25ed757b074aa72b499f117
 selected_process_dictionary = "37093b08fe1106f2a6125d93a3f403d79b89e09a01b112582e92bcb197033958"
 selected_receive_candidate_source_stability = "e03bf347c03b80f56e345eeea007d338068f3ee3c6197cce8267e1a195c4b780"
 selected_self_gc_settlement = "70ff5115f4800bd5261fbbe5529ece71cf3d9bd40f48102c61b60772275d7539"
+selected_send_destinations = "324f15012dc63c4c72a35bf0136e4d65c128c28c0524d2e6a17dd26c1ea39ae0"
 selected_yield_settlement = "85992c42a9d115d647f25a23d52c1388cdc53eeb74ef1ff120fea44e1f43e856"
 self_node_routing = "97e1cc35ac5665636f907d65c966d6bd1599f8dd8b90329fe48c1f0f5c1b7646"
 seq_trace_events = "8a9617ca08c1604465df1f29b076953532bf6334eb079ec05d786ef916ab9df3"

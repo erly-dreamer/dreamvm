@@ -6,7 +6,7 @@
 //! native-callback-into-BEAM boundary (`Scheduler::native_callback_handle`):
 //! `register_node/3` at `listen`, `address_please/3` + `port_please/2` at
 //! `connect`. This test stands up REAL `Scheduler`s, loads a REAL `my_epmd.beam`
-//! compiled by DREAM's hosted OTP compiler, and drives `listen` / `connect`
+//! compiled by the pinned OTP compiler, and drives `listen` / `connect`
 //! while pumping the scheduler so the callbacks resolve on the VM. Nothing is
 //! stubbed: real bytecode, real result routing, real dist sockets.
 //!
@@ -28,6 +28,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,16 +47,30 @@ const BOGUS_EPMD: SocketAddr =
 
 const COOKIE: &str = "custom_epmd_cookie";
 
-/// Compile the callback with DREAM's hosted OTP compiler. Compiler output is
-/// setup here, not the subject of the test, so an external `erlc` adds no
-/// independent coverage.
+/// Compile the callback with the pinned OTP compiler. Compiler output is setup
+/// here, not the subject of the test.
 fn compile(src: &str) -> Option<Vec<u8>> {
-    let mut vm = match dreamvm_test::Vm::with_otp() {
-        Ok(vm) => vm,
-        Err(dreamvm_test::TestVmError::NoOtpRoot) => return None,
-        Err(error) => panic!("prepare OTP compiler: {error}"),
+    let otp = match dreamvm_test_toolchain::OtpInstallation::discover() {
+        Ok(otp) => otp,
+        Err(error) if error.is_absent() => return None,
+        Err(error) => panic!("discover pinned OTP compiler: {error}"),
     };
-    Some(vm.compile_erl(src).expect("compile my_epmd").bytes)
+    let erlc = otp.executable("erlc").expect("pinned OTP provides erlc");
+    let output = tempfile::tempdir().expect("create compiler output directory");
+    let source = output.path().join("my_epmd.erl");
+    std::fs::write(&source, src).expect("write my_epmd source");
+    let result = Command::new(erlc)
+        .arg("-o")
+        .arg(output.path())
+        .arg(&source)
+        .output()
+        .expect("run pinned erlc");
+    assert!(
+        result.status.success(),
+        "compile my_epmd: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Some(std::fs::read(output.path().join("my_epmd.beam")).expect("read compiled my_epmd"))
 }
 
 /// Build a scheduler with the compiled `my_epmd` module loaded.

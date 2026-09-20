@@ -120,8 +120,8 @@ pub use nif_load_term::{
 pub use selected::{
     BifArgAccessRejection, BifArgs, BifCostFn, BifCostModel, BifFn, BifRegistration, ExceptionSpec,
     LexicalMagicRef, NativeBuild, NativeBuilt, NativeCall, NativeCallBackend,
-    NativeCallBackendRejection, NativeCallBrand, NativeCallInstallRejection, NativeOutcome,
-    NativePinned, RegionTermRefPairVisitor, RegionTermRefVisitor, ResolvedBifCost,
+    NativeCallBackendRejection, NativeCallBrand, NativeCallInstallRejection, NativeExitBuild,
+    NativeOutcome, NativePinned, RegionTermRefPairVisitor, RegionTermRefVisitor, ResolvedBifCost,
     TermIntegerSignMagnitude, TermNumber, TermRef, TermRefListItem, TermRefListVisit,
     TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit, TermScope,
     TermScopeBackend, bif_cost_arg_len, resolve_bif_cost, resolve_bif_cost_for_pole,
@@ -549,6 +549,7 @@ pub trait BifProcess {
     /// Record the exception raised by the BIF body. The dispatch
     /// loop checks `is_non_value(result)` after each BIF call and
     /// consumes this exception.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn set_exception(&mut self, exc: Exception);
 
     /// Decrement the reduction counter by a caller-supplied cost.
@@ -1162,6 +1163,7 @@ mod tests {
     impl BifProcess for MockProcess {
         type Ctx<'a> = ();
 
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         fn set_exception(&mut self, exc: Exception) {
             self.exception = Some(exc);
         }

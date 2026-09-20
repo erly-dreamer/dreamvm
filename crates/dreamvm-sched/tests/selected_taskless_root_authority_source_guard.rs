@@ -91,7 +91,7 @@ fn arrival_front_and_deferred_operations_finish_inside_one_scope() {
     assert!(taskless.contains("transaction.restore_retry(entry)"));
     assert!(taskless.contains("transaction.restore_and_take_owner_claim()"));
     assert!(taskless.contains("transaction.commit_and_take_owner_claim()"));
-    assert!(taskless.contains("TasklessResidentStagedDrainStep::Published"));
+    assert!(taskless.contains("ResidentRootedStagedDrainStep::Published"));
     let scope = taskless
         .find("with_taskless_action_gc_scope")
         .expect("one exact taskless action scope owns the operation");
@@ -114,15 +114,15 @@ fn arrival_front_and_deferred_operations_finish_inside_one_scope() {
             .expect("the successful taskless front restores its arrival owner");
     let published = restore
         + taskless[restore..]
-            .find("TasklessResidentStagedDrainStep::Published")
+            .find("ResidentRootedStagedDrainStep::Published")
             .expect("the restored owner precedes the published result");
     assert!(scope < install && install < publish && publish < commit);
     assert!(commit < restore && restore < published);
 
     let after_rooted_match = &drain[inner_match_at + rooted_match.len()..];
     let native_at = after_rooted_match
-        .find("ResidentExecutionKind::Fiber | ResidentExecutionKind::RustHost =>")
-        .expect("the native transaction follows taskless settlement");
+        .find("ResidentExecutionKind::RustHost =>")
+        .expect("the Rust-host transaction follows taskless settlement");
     let rooted_settlement = &after_rooted_match[..native_at];
     let settle = rooted_settlement
         .find("finish_selected_staged_action_lease")

@@ -430,35 +430,35 @@ fn selected_persistent_term_detaches_one_hybrid_cohort_across_major_gc() {
             ..SpawnOpts::default()
         },
     );
-    let mut after_gc = None;
+    let mut requested_collections = 0u64;
     let mut requester_exited = false;
     for _ in 0..DRIVE_BUDGET {
         let collections_before = scenario.scheduler.vm_registries().gc_accounting.totals().0;
         let result = scenario.scheduler.run_one();
         let collections_after = scenario.scheduler.vm_registries().gc_accounting.totals().0;
-        let entry_collected = collections_after > collections_before
-            && matches!(
-                &result,
-                RunResult::Waiting(pid) | RunResult::Yielded(pid) if pid == &entry
-            );
-        if !entry_collected && !scenario.table_is_empty() {
-            panic!("persistent-term table published before the requested major collection");
+        let collection_delta = collections_after - collections_before;
+        assert!(
+            collection_delta <= 1,
+            "one scheduler pass cannot perform multiple collections while serving one requested major GC",
+        );
+        requested_collections += collection_delta;
+        assert!(
+            scenario.table_is_empty(),
+            "the table cannot publish before the GC requester receives the exact target's success reply",
+        );
+        if requested_collections > 1 {
+            panic!("serving one requested major GC performed multiple collections");
         }
         match &result {
             RunResult::Exited(pid, SchedulerExitReason::Normal, _) if pid == &requester => {
                 requester_exited = true;
+                break;
             }
             RunResult::Exited(pid, reason, _) if pid == &requester => {
                 panic!("persistent-term GC requester exited abnormally: {reason:?}")
             }
             RunResult::Exception(pid, error) if pid == &requester => {
                 panic!("persistent-term GC requester raised: {error:?}")
-            }
-            RunResult::Waiting(pid) | RunResult::Yielded(pid) if pid == &entry => {
-                if entry_collected {
-                    after_gc = Some((result, collections_after - collections_before));
-                    break;
-                }
             }
             RunResult::Exited(pid, reason, _) if pid == &entry => {
                 panic!("persistent-term process exited before forced GC: {reason:?}")
@@ -472,13 +472,14 @@ fn selected_persistent_term_detaches_one_hybrid_cohort_across_major_gc() {
             _ => {}
         }
     }
-    let (after_gc, collection_delta) =
-        after_gc.expect("persistent-term forced GC exceeded its drive budget");
-    assert_eq!(
-        collection_delta, 1,
-        "the exact target slot must perform one requested major collection",
+    assert!(
+        requester_exited,
+        "persistent-term forced GC exceeded its drive budget",
     );
-    assert!(matches!(after_gc, RunResult::Waiting(pid) | RunResult::Yielded(pid) if pid == entry),);
+    assert_eq!(
+        requested_collections, 1,
+        "the requester's exact-target success reply must follow one requested major collection",
+    );
     assert!(
         scenario.table_is_empty(),
         "major collection must not publish a partially detached table entry",

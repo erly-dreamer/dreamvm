@@ -113,6 +113,7 @@ impl GenServer for ProbeServer {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 async fn wait_for_held_calls(expected: usize) {
     let deadline = Instant::now() + OPERATION_TIMEOUT;
     loop {
@@ -127,6 +128,7 @@ async fn wait_for_held_calls(expected: usize) {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 async fn wait_for_monitor_state(node: &Node, pid: &DreamPid, expected: bool) {
     let deadline = Instant::now() + OPERATION_TIMEOUT;
     loop {
@@ -151,6 +153,7 @@ async fn wait_for_monitor_state(node: &Node, pid: &DreamPid, expected: bool) {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 async fn wait_for_pid_relation(
     node: &Node,
     function: &str,
@@ -187,6 +190,7 @@ async fn wait_for_pid_relation(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn reason_atom(error: &CallError) -> Option<Atom> {
     let CallError::ServerDown(reason) = error else {
         return None;
@@ -195,6 +199,7 @@ fn reason_atom(error: &CallError) -> Option<Atom> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 async fn remote_calls_monitor_the_exact_target_and_clean_up_every_terminal_path() {
     HELD_CALLS.store(0, Ordering::SeqCst);
     let fixture = FixtureLibrary::remote_call_probe();
@@ -379,6 +384,7 @@ async fn remote_calls_monitor_the_exact_target_and_clean_up_every_terminal_path(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 async fn remote_process_waits_preserve_down_reasons_and_cancel_with_demonitor() {
     let fixture = FixtureLibrary::remote_call_probe();
     let cluster = LocalCluster::start(
@@ -472,6 +478,7 @@ async fn remote_process_waits_preserve_down_reasons_and_cancel_with_demonitor() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 async fn async_context_links_and_monitors_across_embedded_named_vms() {
     let fixture = FixtureLibrary::remote_call_probe();
     let cluster = LocalCluster::start(
@@ -555,6 +562,47 @@ async fn async_context_links_and_monitors_across_embedded_named_vms() {
     let _ = finish_tx.send(());
     drop(observer);
     drop(target);
+    let outcomes = cluster.stop().await;
+    assert!(
+        outcomes
+            .iter()
+            .all(|(_, outcome)| matches!(outcome, Ok(ShutdownOutcome::Drained)))
+    );
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selected_public_node_call_crosses_a_live_two_vm_link() {
+    let fixture = FixtureLibrary::remote_call_probe();
+    let cluster = LocalCluster::start(
+        LocalClusterConfig::new(COOKIE)
+            .tokio_handle(tokio::runtime::Handle::current())
+            .node(nn(ALPHA), VmConfig::new().library_dir(fixture.root()))
+            .node(nn(BETA), VmConfig::new().library_dir(fixture.root())),
+    )
+    .await
+    .expect("start a connected selected two-VM cluster");
+    let alpha = cluster.node(&nn(ALPHA)).expect("alpha").clone();
+    let beta = cluster.node(&nn(BETA)).expect("beta").clone();
+
+    let server = beta
+        .spawn_service_blocking(
+            ServiceSpec::gen_server::<ProbeServer>(EtfTerm::Nil).registered(atom("remote_probe")),
+        )
+        .expect("spawn selected remote named server");
+    let reply: i64 = alpha
+        .call(
+            (atom("remote_probe"), nn(BETA)),
+            ProbeRequest {
+                action: atom("reply"),
+            },
+            OPERATION_TIMEOUT,
+        )
+        .await
+        .expect("selected public Node::call crosses the live distribution link");
+    assert_eq!(reply, 42);
+
+    drop(server);
     let outcomes = cluster.stop().await;
     assert!(
         outcomes

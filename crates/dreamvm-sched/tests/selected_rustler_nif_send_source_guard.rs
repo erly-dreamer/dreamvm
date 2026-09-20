@@ -146,7 +146,10 @@ fn selected_terminal_orders_trace_payload_and_one_shot_reply() {
     let process = include_str!("../../dreamvm-process/src/resident_ops.rs");
     let sources = rust_item(process, "pub fn prepare_owned_resident_nif_send_sources(");
     assert!(sources.contains("seq_trace_event: None"));
-    assert!(sources.contains("ResidentOwnedSendPayload::new(source, None)"));
+    assert!(
+        sources.contains("ResidentSendFinishedPayload::Process(ResidentOwnedSendPayload::new(")
+    );
+    assert!(sources.contains("source, None"));
     assert!(!sources.contains("with_prepared_resident_seq_trace_for_send"));
 
     let task = include_str!("../src/task.rs");
@@ -160,7 +163,10 @@ fn selected_terminal_orders_trace_payload_and_one_shot_reply() {
     let trace = finish
         .find("for event in ordinary")
         .expect("ordinary trace publication");
-    let payload = finish.find("match payload").expect("payload publication");
+    let payload = trace
+        + finish[trace..]
+            .find("match payload")
+            .expect("payload publication");
     let reply = finish
         .find("rustler.complete_rustler_nif()")
         .expect("Rustler reply terminal");
