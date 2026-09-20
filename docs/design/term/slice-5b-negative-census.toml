@@ -30,7 +30,7 @@ current_debt_loci = 1
 
 [[category]]
 name = "owning-term"
-current_debt_loci = 5762
+current_debt_loci = 5760
 
 [[debt]]
 profile = "selected-beam"
@@ -17070,22 +17070,6 @@ category = "owning-term"
 path = "crates/dreamvm-bif-erlang/src/term_to_binary.rs"
 owner = "dreamvm_bif_erlang::term_to_binary::fn atom_is[0]"
 ast_path = "body/owning-term[0]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-bif-erlang/src/term_to_binary.rs"
-owner = "dreamvm_bif_erlang::term_to_binary::fn bif_term_to_binary_1[0]"
-ast_path = "body/owning-term[0]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-bif-erlang/src/term_to_binary.rs"
-owner = "dreamvm_bif_erlang::term_to_binary::fn bif_term_to_binary_1[0]"
-ast_path = "body/owning-term[1]"
 construct = "Term"
 
 [[debt]]

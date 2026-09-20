@@ -226,6 +226,7 @@ fn old_index_stays_observational_and_out_of_dispatch_identity() {
             "crates/dreamvm-interp/src/lib.rs",
             &[
                 "answer.old_index,",
+                "old_index: metadata.old_index(),",
                 "old_index: resolution.old_index,",
                 "&args.old_index,",
             ],

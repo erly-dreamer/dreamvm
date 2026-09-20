@@ -8649,8 +8649,13 @@ impl Scheduler {
                     )
                     .expect("an active BEAM resident cannot have a native execution owner");
                     #[cfg(feature = "term-heap-kernel-migration")]
-                    let should_gc = active_kernel
-                        .with_running_root_inventory(
+                    let lexical_authority = task
+                        .interp
+                        .current_dispatch_literal_semantic_authority()
+                        .expect("a running selected dispatch retains lexical authority");
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    let should_gc = lexical_authority
+                        .consume(|capability| active_kernel.with_running_root_inventory(
                             task,
                             x_root_extent,
                             y_gc_extent,
@@ -8686,11 +8691,12 @@ impl Scheduler {
                                         current_stack_words.saturating_add(
                                             dreamvm_gc::STACK_HEAP_RESERVED_WORDS,
                                         ),
-                                    );
+                                );
                                 let mut retained_zero_roots = None;
                                 let commit = heap_scope
-                                    .collect_with_region_root_inventory_and_max_heap_semantics(
+                                    .collect_with_region_root_inventory_and_max_heap_semantics_lexical(
                                         term_lease,
+                                        &capability,
                                         kind,
                                         gc_snapshot.min_heap_size,
                                         reserved_young_words,
@@ -8720,7 +8726,7 @@ impl Scheduler {
                                 did_gc_cell.set(true);
                                 true
                             },
-                        )
+                        ))
                         .expect("an active BEAM resident cannot have a native execution owner");
                         if let Some(start) = gc_start {
                             gc_elapsed = start.elapsed();

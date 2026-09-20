@@ -507,8 +507,13 @@ RegionSet convergence uses these review boundaries:
   retry without replay, and teardown of an unpublished MagicRef plan. A private
   per-VM weak recovery domain closes direct ETF live-identity and expired
   ordinary-reference behavior in both heap compositions, including the
-  selected inbound codec recipe. Selected BEAM ETF BIF routing remains an
-  execution-boundary residual in the backlog.
+  selected inbound codec recipe. The four ordinary lexical selected ETF BIFs
+  now retain bounded encode and decode continuations across yields, retry, and
+  moving collection. Scheduler destinations own atom and export admission,
+  MagicRef recovery and save, and complete-root terminal settlement. A
+  pinned-OTP real-BEAM differential covers both call shapes, options, errors,
+  live cross-owner aliases, expired fallback, large interleaving, and forced
+  major collection.
 - [ ] Complete unrestricted valid-graph and DAG admission and production
   collector integration, production Fun and the remaining Resource holders,
   exhaustive root integration, and the full

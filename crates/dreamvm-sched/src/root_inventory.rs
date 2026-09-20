@@ -3507,9 +3507,7 @@ impl<'roots> RunningRootInventory<'roots> {
                         admission.source_role(),
                     )
                     .ok_or(RootInventoryAdmissionError::Inventory(RootInventoryError {
-                        segment: RootCountSegment::Category(
-                            RootCategory::ResidentLexicalSemantic,
-                        ),
+                        segment: RootCountSegment::Category(RootCategory::ResidentLexicalSemantic),
                         declared: admission.source_role(),
                         observed: inventory.ranges.ranges
                             [RootCategory::ResidentLexicalSemantic.index()]
@@ -3521,9 +3519,7 @@ impl<'roots> RunningRootInventory<'roots> {
                         admission.target_role(),
                     )
                     .ok_or(RootInventoryAdmissionError::Inventory(RootInventoryError {
-                        segment: RootCountSegment::Category(
-                            RootCategory::ResidentLexicalSemantic,
-                        ),
+                        segment: RootCountSegment::Category(RootCategory::ResidentLexicalSemantic),
                         declared: admission.target_role(),
                         observed: inventory.ranges.ranges
                             [RootCategory::ResidentLexicalSemantic.index()]
@@ -3603,13 +3599,15 @@ impl<'roots> RunningRootInventory<'roots> {
         self,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         term_lease: &dreamvm_term::SchedulerTermLease,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
         admission: &mut dreamvm_interp::YieldingMapSnapshotSemanticRootAdmission,
     ) -> Result<
         (),
         dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure<RootInventoryAdmissionError>,
     > {
-        let retained = heap_scope.fulfill_map_update_resident_semantic_root(
+        let retained = heap_scope.fulfill_lexical_map_update_resident_semantic_root(
             term_lease,
+            capability,
             admission.generation(),
             admission.source_role(),
             admission.need(),
@@ -4624,10 +4622,8 @@ impl<'roots> RunningRootInventory<'roots> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         term_lease: &dreamvm_term::SchedulerTermLease,
         request: &dreamvm_interp::SelectedTracePatternSourceRequest,
-    ) -> Result<
-        RunningSelectedTracePatternDetachOutcome,
-        RunningSelectedTracePatternDetachFailure,
-    > {
+    ) -> Result<RunningSelectedTracePatternDetachOutcome, RunningSelectedTracePatternDetachFailure>
+    {
         let Self { scope, plan } = self;
         let RootScope {
             process,
@@ -5022,9 +5018,7 @@ impl<'roots> RootInventory<'roots> {
     /// verifies every slot before this inventory exists. This projection adds
     /// no second traversal or independently minted root authority.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn selected_mailbox_root_range(
-        &self,
-    ) -> dreamvm_term::RegionSetCollectionRootRange {
+    pub(crate) fn selected_mailbox_root_range(&self) -> dreamvm_term::RegionSetCollectionRootRange {
         let messages = self.ranges.ranges[RootCategory::InboxMessage.index()];
         let labels = self.ranges.ranges[RootCategory::InboxSeqTraceLabel.index()];
         let message_end = messages

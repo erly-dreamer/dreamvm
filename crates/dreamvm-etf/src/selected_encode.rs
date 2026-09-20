@@ -1,27 +1,33 @@
 //! Bounded selected ETF encoding over canonical owned terms.
 
 use dreamvm_term::{
-    DeferredMagicReferenceSave, FragmentBigIntSign, FunKind, OwnedTerm, OwnedTermBoundedVisitEvent,
-    OwnedTermBoundedVisitor, OwnedTermFunHeader, OwnedTermVisitCursor,
+    DeferredMagicReferenceSave, FragmentBigIntSign, FunKind, MagicPayload, OwnedTerm,
+    OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermFunHeader, OwnedTermVisitCursor,
     OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
-    OwnedTermVisitCursorRejection,
+    OwnedTermVisitCursorRejection, VmIdentityDomain,
 };
-use erly_symbols::{Atom, Pid, Port, Ref};
+use erly_symbols::{Atom, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
+use flate2::{Compress, Compression, FlushCompress, Status};
 
 use crate::EtfError;
 
 const TAG_RECORD_EXT: u8 = 67;
 const TAG_NEW_FLOAT_EXT: u8 = 70;
 const TAG_BIT_BINARY_EXT: u8 = 77;
+const TAG_COMPRESSED: u8 = 80;
 const TAG_NEW_PID_EXT: u8 = 88;
 const TAG_NEWER_REFERENCE_EXT: u8 = 90;
 const TAG_SMALL_INTEGER_EXT: u8 = 97;
 const TAG_INTEGER_EXT: u8 = 98;
+const TAG_FLOAT_EXT: u8 = 99;
+const TAG_ATOM_EXT: u8 = 100;
 const TAG_SMALL_TUPLE_EXT: u8 = 104;
 const TAG_LARGE_TUPLE_EXT: u8 = 105;
 const TAG_NIL_EXT: u8 = 106;
+const TAG_STRING_EXT: u8 = 107;
 const TAG_LIST_EXT: u8 = 108;
 const TAG_BINARY_EXT: u8 = 109;
+const TAG_SMALL_BIG_EXT: u8 = 110;
 const TAG_LARGE_BIG_EXT: u8 = 111;
 const TAG_NEW_FUN_EXT: u8 = 112;
 const TAG_EXPORT_EXT: u8 = 113;
@@ -29,6 +35,257 @@ const TAG_MAP_EXT: u8 = 116;
 const TAG_ATOM_UTF8_EXT: u8 = 118;
 const TAG_SMALL_ATOM_UTF8_EXT: u8 = 119;
 const TAG_V4_PORT_EXT: u8 = 120;
+const TAG_LOCAL_EXT: u8 = 121;
+const VERSION_BYTE: u8 = 131;
+
+/// OTP ETF minor-version policy for a selected lexical encoder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedEtfMinorVersion {
+    /// Legacy floats and Latin-1 atoms when representable.
+    V0,
+    /// IEEE floats and Latin-1 atoms when representable.
+    V1,
+    /// IEEE floats and UTF-8 atoms.
+    #[default]
+    V2,
+}
+
+/// Normalized `{compressed, Level}` policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedEtfCompression {
+    /// Do not attempt a compressed external term.
+    #[default]
+    Disabled,
+    /// Attempt zlib compression at the OTP-supported level `0..=9`.
+    Level(u8),
+}
+
+/// Invalid selected ETF option or terminal encode failure.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum SelectedEtfEncodeFailure {
+    /// A normalized option combination is not accepted by OTP.
+    BadOption(&'static str),
+    /// The semantic event stream or value is not ETF encodable.
+    Etf(EtfError),
+    /// Host storage for the bounded session could not be reserved.
+    Capacity,
+    /// The complete versioned result exceeds the admitted output width.
+    WireLimit,
+    /// The zlib stream failed before a fallback result could be formed.
+    Compression,
+}
+
+impl From<EtfError> for SelectedEtfEncodeFailure {
+    fn from(error: EtfError) -> Self {
+        Self::Etf(error)
+    }
+}
+
+/// Validated options consumed by one selected ETF encode stream.
+#[doc(hidden)]
+pub struct SelectedEtfEncodeOptions {
+    minor_version: SelectedEtfMinorVersion,
+    deterministic: bool,
+    local_domain: Option<VmIdentityDomain>,
+    compression: SelectedEtfCompression,
+}
+
+impl SelectedEtfEncodeOptions {
+    /// Validate one normalized OTP option set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SelectedEtfEncodeFailure::BadOption`] for a compression level
+    /// outside `0..=9` or the forbidden `deterministic` plus `local` pairing.
+    /// A terminal local domain returns [`SelectedEtfEncodeFailure::Etf`].
+    pub fn new(
+        minor_version: SelectedEtfMinorVersion,
+        deterministic: bool,
+        local_domain: Option<VmIdentityDomain>,
+        compression: SelectedEtfCompression,
+    ) -> Result<Self, SelectedEtfEncodeFailure> {
+        if matches!(compression, SelectedEtfCompression::Level(level) if level > 9) {
+            return Err(SelectedEtfEncodeFailure::BadOption(
+                "compression level is outside 0..=9",
+            ));
+        }
+        if deterministic && local_domain.is_some() {
+            return Err(SelectedEtfEncodeFailure::BadOption(
+                "deterministic and local are mutually exclusive",
+            ));
+        }
+        if local_domain
+            .as_ref()
+            .is_some_and(|domain| !domain.accepts_local_identity())
+        {
+            return Err(SelectedEtfEncodeFailure::Etf(
+                EtfError::ForeignVmLocalIdentity,
+            ));
+        }
+        Ok(Self {
+            minor_version,
+            deterministic,
+            local_domain,
+            compression,
+        })
+    }
+
+    /// OTP defaults: minor version 2, no compression, deterministic, or local wrapper.
+    #[must_use]
+    pub fn otp_default() -> Self {
+        Self {
+            minor_version: SelectedEtfMinorVersion::V2,
+            deterministic: false,
+            local_domain: None,
+            compression: SelectedEtfCompression::Disabled,
+        }
+    }
+}
+
+/// One host-only semantic event emitted by the resident selected traversal.
+///
+/// Compound events are balanced by [`Self::End`]. Lists are already flattened
+/// by the traversal so the lower stream can emit one exact `LIST_EXT` header;
+/// byte lists use the bounded string events instead.
+#[doc(hidden)]
+pub enum SelectedEtfEncodeEvent {
+    /// A small signed integer.
+    Small(i64),
+    /// A canonical atom.
+    Atom(Atom),
+    /// The empty list.
+    Nil,
+    /// A finite floating-point value.
+    Float(f64),
+    /// Begin a little-endian limb stream.
+    BeginBigInt {
+        /// Sign of the magnitude.
+        sign: FragmentBigIntSign,
+        /// Exact limb count.
+        limb_count: usize,
+    },
+    /// One little-endian bignum limb.
+    BigIntLimb(u64),
+    /// End a bignum limb stream.
+    EndBigInt,
+    /// An ordinary reference identity.
+    Reference(dreamvm_term::Ref),
+    /// A reference identity plus a deferred same-VM recovery publication.
+    MagicReference {
+        /// Stable reference identity encoded on the wire.
+        reference: dreamvm_term::Ref,
+        /// Host-only opaque payload shell retained until runtime publication.
+        payload: MagicPayload,
+    },
+    /// A port identity.
+    Port(dreamvm_term::Port),
+    /// A process identity.
+    Pid(dreamvm_term::Pid),
+    /// Begin a binary or bitstring stream.
+    BeginBinary {
+        /// Exact significant bit count.
+        bit_len: u64,
+    },
+    /// One left-aligned bounded bit chunk.
+    BinaryChunk {
+        /// Chunk bits in big-endian wire order.
+        bits: u64,
+        /// Number of significant bits in `bits`.
+        width: u8,
+    },
+    /// End a binary or bitstring stream.
+    EndBinary,
+    /// Begin a tuple with this arity.
+    BeginTuple { arity: usize },
+    /// Begin a flattened list with this many elements, followed by its tail.
+    BeginList { length: usize },
+    /// Begin a compact proper byte list.
+    BeginString { byte_len: usize },
+    /// One bounded run of compact string bytes.
+    StringChunk(Box<[u8]>),
+    /// End a compact byte-list stream.
+    EndString,
+    /// Begin a map in canonical BEAM term order.
+    BeginMap { pair_count: usize },
+    /// Begin a local or external function.
+    BeginFun(OwnedTermFunHeader),
+    /// Begin a DREAM native-record extension.
+    BeginNativeRecord {
+        /// Record module.
+        module: Atom,
+        /// Record name.
+        name: Atom,
+        /// Whether the record type is exported.
+        is_exported: bool,
+        /// Definition-order field count.
+        field_count: usize,
+    },
+    /// One definition-order native-record field name.
+    NativeRecordField { atom: Atom },
+    /// A marker before one native-record field value.
+    NativeRecordValue,
+    /// End the current compound value.
+    End,
+}
+
+struct SelectedEtfMagicSave {
+    reference: dreamvm_term::Ref,
+    payload: MagicPayload,
+}
+
+/// Runtime-driven cursor over deferred one-shot MagicRef publications.
+#[doc(hidden)]
+pub struct SelectedEtfMagicSaveCursor {
+    pending: std::collections::VecDeque<SelectedEtfMagicSave>,
+}
+
+/// One cursor step that never publishes from the pure encode terminal.
+#[doc(hidden)]
+pub enum SelectedEtfMagicSaveStep {
+    /// No publications remain.
+    Complete,
+    /// The runtime owns one request and the exact remaining cursor.
+    Request {
+        /// One irreversible publication request.
+        request: SelectedEtfMagicSaveRequest,
+        /// Exact requests after this one.
+        remaining: SelectedEtfMagicSaveCursor,
+    },
+}
+
+/// One one-shot MagicRef recovery publication.
+#[doc(hidden)]
+pub struct SelectedEtfMagicSaveRequest(SelectedEtfMagicSave);
+
+impl SelectedEtfMagicSaveRequest {
+    /// Consume this pure request into scheduler-owned publication inputs.
+    pub fn into_parts(self) -> (dreamvm_term::Ref, MagicPayload) {
+        (self.0.reference, self.0.payload)
+    }
+}
+
+impl SelectedEtfMagicSaveCursor {
+    /// Take one request without executing its irreversible hook.
+    #[must_use]
+    pub fn take_next(mut self) -> SelectedEtfMagicSaveStep {
+        match self.pending.pop_front() {
+            Some(save) => SelectedEtfMagicSaveStep::Request {
+                request: SelectedEtfMagicSaveRequest(save),
+                remaining: self,
+            },
+            None => SelectedEtfMagicSaveStep::Complete,
+        }
+    }
+
+    /// Exact number of requests not yet taken.
+    #[must_use]
+    pub fn remaining(&self) -> usize {
+        self.pending.len()
+    }
+}
 
 fn projection(reason: &'static str) -> EtfError {
     EtfError::OwnedTermProjection { reason }
@@ -72,63 +329,56 @@ fn write_atom(atom: &Atom, out: &mut Vec<u8>) -> Result<(), EtfError> {
     Ok(())
 }
 
-fn pid_wire_len(pid: &Pid) -> Result<usize, EtfError> {
-    atom_wire_len(pid.node())?
-        .checked_add(13)
-        .ok_or_else(|| projection("pid wire length overflowed"))
-}
-
-fn write_pid(pid: &Pid, out: &mut Vec<u8>) -> Result<(), EtfError> {
-    out.push(TAG_NEW_PID_EXT);
-    write_atom(pid.node(), out)?;
-    out.extend_from_slice(&pid.id().to_be_bytes());
-    out.extend_from_slice(&pid.serial().to_be_bytes());
-    out.extend_from_slice(&pid.creation().to_be_bytes());
-    Ok(())
-}
-
-fn port_wire_len(port: &Port) -> Result<usize, EtfError> {
-    atom_wire_len(port.node())?
-        .checked_add(13)
-        .ok_or_else(|| projection("port wire length overflowed"))
-}
-
-fn write_port(port: &Port, out: &mut Vec<u8>) -> Result<(), EtfError> {
-    out.push(TAG_V4_PORT_EXT);
-    write_atom(port.node(), out)?;
-    out.extend_from_slice(&port.id().to_be_bytes());
-    out.extend_from_slice(&port.creation().to_be_bytes());
-    Ok(())
-}
-
-fn ref_wire_len(reference: &Ref) -> Result<usize, EtfError> {
-    u16::try_from(reference.ids().len()).map_err(|_| EtfError::UnsupportedTermShape {
-        reason: "reference id count exceeds the ETF u16 width",
-    })?;
-    let ids = reference
-        .ids()
-        .len()
-        .checked_mul(4)
-        .ok_or_else(|| projection("reference wire length overflowed"))?;
-    atom_wire_len(reference.node())?
-        .checked_add(7)
-        .and_then(|len| len.checked_add(ids))
-        .ok_or_else(|| projection("reference wire length overflowed"))
-}
-
-fn write_ref(reference: &Ref, out: &mut Vec<u8>) -> Result<(), EtfError> {
-    let count =
-        u16::try_from(reference.ids().len()).map_err(|_| EtfError::UnsupportedTermShape {
-            reason: "reference id count exceeds the ETF u16 width",
-        })?;
-    out.push(TAG_NEWER_REFERENCE_EXT);
-    out.extend_from_slice(&count.to_be_bytes());
-    write_atom(reference.node(), out)?;
-    out.extend_from_slice(&reference.creation().to_be_bytes());
-    for word in reference.ids() {
-        out.extend_from_slice(&word.to_be_bytes());
+fn atom_wire_len_for_minor(
+    atom: &Atom,
+    minor_version: SelectedEtfMinorVersion,
+) -> Result<usize, EtfError> {
+    if minor_version == SelectedEtfMinorVersion::V2 {
+        return atom_wire_len(atom);
     }
-    Ok(())
+    let latin1 = atom
+        .as_str()
+        .chars()
+        .all(|character| u32::from(character) <= 0xff);
+    let latin1_len = atom.as_str().chars().count();
+    if latin1 && latin1_len <= u8::MAX as usize {
+        return 3_usize
+            .checked_add(latin1_len)
+            .ok_or_else(|| projection("atom wire length overflowed"));
+    }
+    atom_wire_len(atom)
+}
+
+fn write_atom_for_minor(
+    atom: &Atom,
+    minor_version: SelectedEtfMinorVersion,
+    out: &mut Vec<u8>,
+) -> Result<(), EtfError> {
+    if minor_version == SelectedEtfMinorVersion::V2 {
+        return write_atom(atom, out);
+    }
+    let text = atom.as_str();
+    let latin1_len = text.chars().count();
+    if latin1_len <= u8::MAX as usize && text.chars().all(|character| u32::from(character) <= 0xff)
+    {
+        out.push(TAG_ATOM_EXT);
+        out.extend_from_slice(&(latin1_len as u16).to_be_bytes());
+        out.extend(text.chars().map(|character| character as u8));
+        return Ok(());
+    }
+    write_atom(atom, out)
+}
+
+fn format_c_double_e20(value: f64) -> String {
+    let rust = format!("{value:.20e}");
+    let (mantissa, exponent) = rust
+        .split_once('e')
+        .expect("Rust scientific formatting includes an exponent");
+    let (sign, digits) = match exponent.strip_prefix('-') {
+        Some(rest) => ('-', rest),
+        None => ('+', exponent.strip_prefix('+').unwrap_or(exponent)),
+    };
+    format!("{mantissa}e{sign}{digits:0>2}")
 }
 
 fn write_integer_field(value: i32, out: &mut Vec<u8>) {
@@ -144,6 +394,23 @@ fn integer_field_len(value: i32) -> usize {
     if u8::try_from(value).is_ok() { 2 } else { 5 }
 }
 
+fn write_nonnegative_u32_field(value: u32, out: &mut Vec<u8>) {
+    if let Ok(byte) = u8::try_from(value) {
+        out.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, byte]);
+    } else if let Ok(integer) = i32::try_from(value) {
+        out.push(TAG_INTEGER_EXT);
+        out.extend_from_slice(&integer.to_be_bytes());
+    } else {
+        let bytes = value.to_le_bytes();
+        let len = bytes
+            .iter()
+            .rposition(|byte| *byte != 0)
+            .map_or(0, |index| index + 1);
+        out.extend_from_slice(&[110, len as u8, 0]);
+        out.extend_from_slice(&bytes[..len]);
+    }
+}
+
 enum SelectedEtfFrame {
     Plain,
     LocalFun { header_chunk: usize, size_base: u32 },
@@ -152,6 +419,7 @@ enum SelectedEtfFrame {
 enum SelectedEtfScalar {
     BigInt {
         header_chunk: usize,
+        small_header: bool,
         limb_count: usize,
         next_limb: usize,
         last_nonzero_byte: usize,
@@ -159,6 +427,10 @@ enum SelectedEtfScalar {
     Binary {
         bit_len: u64,
         next_bit: u64,
+    },
+    String {
+        byte_len: usize,
+        next_byte: usize,
     },
 }
 
@@ -168,16 +440,28 @@ struct SelectedEtfChunkVisitor {
     scalar: Option<SelectedEtfScalar>,
     total_len: u32,
     max_len: u32,
+    minor_version: SelectedEtfMinorVersion,
+    local_domain: Option<VmIdentityDomain>,
 }
 
 impl SelectedEtfChunkVisitor {
     fn new(max_len: usize) -> Self {
+        Self::new_with_options(max_len, SelectedEtfMinorVersion::V2, None)
+    }
+
+    fn new_with_options(
+        max_len: usize,
+        minor_version: SelectedEtfMinorVersion,
+        local_domain: Option<VmIdentityDomain>,
+    ) -> Self {
         Self {
             chunks: Vec::new(),
             frames: Vec::new(),
             scalar: None,
             total_len: 0,
             max_len: u32::try_from(max_len).unwrap_or(u32::MAX),
+            minor_version,
+            local_domain,
         }
     }
 
@@ -247,34 +531,178 @@ impl SelectedEtfChunkVisitor {
         self.append(out)
     }
 
+    fn float(&mut self, value: f64) -> Result<(), EtfError> {
+        if !value.is_finite() {
+            return Err(EtfError::UnsupportedTermShape {
+                reason: "non-finite float cannot be encoded in ETF",
+            });
+        }
+        if self.minor_version == SelectedEtfMinorVersion::V0 {
+            let formatted = format_c_double_e20(value);
+            if formatted.len() > 31 {
+                return Err(projection("legacy FLOAT_EXT field overflowed"));
+            }
+            let mut out = self.admitted_vec(32, "ETF float allocation rejected")?;
+            out.push(TAG_FLOAT_EXT);
+            out.extend_from_slice(formatted.as_bytes());
+            out.resize(32, 0);
+            return self.append(out);
+        }
+        let mut out = self.admitted_vec(9, "ETF float allocation rejected")?;
+        out.push(TAG_NEW_FLOAT_EXT);
+        out.extend_from_slice(&value.to_bits().to_be_bytes());
+        self.append(out)
+    }
+
     fn atom(&mut self, atom: Atom) -> Result<(), EtfError> {
-        let mut out = self.admitted_vec(atom_wire_len(&atom)?, "ETF atom allocation rejected")?;
-        write_atom(&atom, &mut out)?;
+        let mut out = allocate_bytes(
+            atom_wire_len_for_minor(&atom, self.minor_version)?,
+            "ETF atom allocation rejected",
+        )?;
+        write_atom_for_minor(&atom, self.minor_version, &mut out)?;
+        self.admit_segment(out.len())?;
         self.append(out)
     }
 
     fn pid(&mut self, pid: dreamvm_term::Pid) -> Result<(), EtfError> {
+        if let Some(domain) = self.local_domain.as_ref() {
+            if let Some((id, serial)) = pid.local_parts(domain) {
+                let mut out = self.admitted_vec(14, "ETF local pid allocation rejected")?;
+                out.extend_from_slice(&[TAG_NEW_PID_EXT, TAG_NIL_EXT]);
+                out.extend_from_slice(&id.to_be_bytes());
+                out.extend_from_slice(&serial.to_be_bytes());
+                out.extend_from_slice(&0_u32.to_be_bytes());
+                return self.append(out);
+            }
+            if pid.is_internal() {
+                return Err(EtfError::ForeignVmLocalIdentity);
+            }
+        }
         let pid = pid.to_erly();
-        let mut out = self.admitted_vec(pid_wire_len(&pid)?, "ETF pid allocation rejected")?;
-        write_pid(&pid, &mut out)?;
+        let capacity = self.identity_pid_wire_len(&pid)?;
+        let mut out = allocate_bytes(capacity, "ETF pid allocation rejected")?;
+        out.push(TAG_NEW_PID_EXT);
+        write_atom_for_minor(pid.node(), self.minor_version, &mut out)?;
+        out.extend_from_slice(&pid.id().to_be_bytes());
+        out.extend_from_slice(&pid.serial().to_be_bytes());
+        out.extend_from_slice(&pid.creation().to_be_bytes());
+        self.admit_segment(out.len())?;
         self.append(out)
     }
 
     fn port(&mut self, port: dreamvm_term::Port) -> Result<(), EtfError> {
+        if let Some(domain) = self.local_domain.as_ref() {
+            if let Some(id) = port.local_parts(domain) {
+                let mut out = self.admitted_vec(14, "ETF local port allocation rejected")?;
+                out.extend_from_slice(&[TAG_V4_PORT_EXT, TAG_NIL_EXT]);
+                out.extend_from_slice(&id.to_be_bytes());
+                out.extend_from_slice(&0_u32.to_be_bytes());
+                return self.append(out);
+            }
+            if port.is_internal() {
+                return Err(EtfError::ForeignVmLocalIdentity);
+            }
+        }
         let port = port.to_erly();
-        let mut out = self.admitted_vec(port_wire_len(&port)?, "ETF port allocation rejected")?;
-        write_port(&port, &mut out)?;
+        let capacity = self.identity_port_wire_len(&port)?;
+        let mut out = allocate_bytes(capacity, "ETF port allocation rejected")?;
+        out.push(TAG_V4_PORT_EXT);
+        write_atom_for_minor(port.node(), self.minor_version, &mut out)?;
+        out.extend_from_slice(&port.id().to_be_bytes());
+        out.extend_from_slice(&port.creation().to_be_bytes());
+        self.admit_segment(out.len())?;
         self.append(out)
     }
 
     fn reference(&mut self, reference: dreamvm_term::Ref) -> Result<(), EtfError> {
+        if let Some(domain) = self.local_domain.as_ref() {
+            if let Some(ids) = reference.local_parts(domain) {
+                let capacity = ids
+                    .len()
+                    .checked_mul(4)
+                    .and_then(|len| len.checked_add(8))
+                    .ok_or_else(|| projection("local reference wire length overflowed"))?;
+                let count =
+                    u16::try_from(ids.len()).map_err(|_| EtfError::UnsupportedTermShape {
+                        reason: "reference id count exceeds the ETF u16 width",
+                    })?;
+                let mut out =
+                    self.admitted_vec(capacity, "ETF local reference allocation rejected")?;
+                out.push(TAG_NEWER_REFERENCE_EXT);
+                out.extend_from_slice(&count.to_be_bytes());
+                out.push(TAG_NIL_EXT);
+                out.extend_from_slice(&0_u32.to_be_bytes());
+                for word in ids {
+                    out.extend_from_slice(&word.to_be_bytes());
+                }
+                return self.append(out);
+            }
+            if reference.is_internal() {
+                return Err(EtfError::ForeignVmLocalIdentity);
+            }
+        }
         let reference = reference.to_erly();
-        let mut out = self.admitted_vec(
-            ref_wire_len(&reference)?,
-            "ETF reference allocation rejected",
-        )?;
-        write_ref(&reference, &mut out)?;
+        let count =
+            u16::try_from(reference.ids().len()).map_err(|_| EtfError::UnsupportedTermShape {
+                reason: "reference id count exceeds the ETF u16 width",
+            })?;
+        let capacity = self.identity_ref_wire_len(&reference)?;
+        let mut out = allocate_bytes(capacity, "ETF reference allocation rejected")?;
+        out.push(TAG_NEWER_REFERENCE_EXT);
+        out.extend_from_slice(&count.to_be_bytes());
+        write_atom_for_minor(reference.node(), self.minor_version, &mut out)?;
+        out.extend_from_slice(&reference.creation().to_be_bytes());
+        for word in reference.ids() {
+            out.extend_from_slice(&word.to_be_bytes());
+        }
+        self.admit_segment(out.len())?;
         self.append(out)
+    }
+
+    fn identity_pid_wire_len(&self, pid: &ErlPid) -> Result<usize, EtfError> {
+        atom_wire_len_for_minor(pid.node(), self.minor_version)?
+            .checked_add(13)
+            .ok_or_else(|| projection("pid wire length overflowed"))
+    }
+
+    fn identity_port_wire_len(&self, port: &ErlPort) -> Result<usize, EtfError> {
+        atom_wire_len_for_minor(port.node(), self.minor_version)?
+            .checked_add(13)
+            .ok_or_else(|| projection("port wire length overflowed"))
+    }
+
+    fn identity_ref_wire_len(&self, reference: &ErlRef) -> Result<usize, EtfError> {
+        let ids = reference
+            .ids()
+            .len()
+            .checked_mul(4)
+            .ok_or_else(|| projection("reference wire length overflowed"))?;
+        atom_wire_len_for_minor(reference.node(), self.minor_version)?
+            .checked_add(7)
+            .and_then(|len| len.checked_add(ids))
+            .ok_or_else(|| projection("reference wire length overflowed"))
+    }
+
+    fn write_term_pid(&self, pid: &dreamvm_term::Pid, out: &mut Vec<u8>) -> Result<(), EtfError> {
+        out.push(TAG_NEW_PID_EXT);
+        if let Some(domain) = self.local_domain.as_ref() {
+            if let Some((id, serial)) = pid.local_parts(domain) {
+                out.push(TAG_NIL_EXT);
+                out.extend_from_slice(&id.to_be_bytes());
+                out.extend_from_slice(&serial.to_be_bytes());
+                out.extend_from_slice(&0_u32.to_be_bytes());
+                return Ok(());
+            }
+            if pid.is_internal() {
+                return Err(EtfError::ForeignVmLocalIdentity);
+            }
+        }
+        let pid = pid.to_erly();
+        write_atom_for_minor(pid.node(), self.minor_version, out)?;
+        out.extend_from_slice(&pid.id().to_be_bytes());
+        out.extend_from_slice(&pid.serial().to_be_bytes());
+        out.extend_from_slice(&pid.creation().to_be_bytes());
+        Ok(())
     }
 
     fn begin_bigint(
@@ -292,16 +720,26 @@ impl SelectedEtfChunkVisitor {
                 reason: "bignum magnitude exceeds the ETF u32 byte width",
             })?;
         let header_chunk = self.chunks.len();
-        self.scalar_leaf(&[
-            TAG_LARGE_BIG_EXT,
-            0,
-            0,
-            0,
-            0,
-            u8::from(matches!(sign, FragmentBigIntSign::Negative)),
-        ])?;
+        let small_header = limb_count.saturating_mul(8) <= u8::MAX as usize;
+        if small_header {
+            self.scalar_leaf(&[
+                TAG_SMALL_BIG_EXT,
+                0,
+                u8::from(matches!(sign, FragmentBigIntSign::Negative)),
+            ])?;
+        } else {
+            self.scalar_leaf(&[
+                TAG_LARGE_BIG_EXT,
+                0,
+                0,
+                0,
+                0,
+                u8::from(matches!(sign, FragmentBigIntSign::Negative)),
+            ])?;
+        }
         self.scalar = Some(SelectedEtfScalar::BigInt {
             header_chunk,
+            small_header,
             limb_count,
             next_limb: 0,
             last_nonzero_byte: 0,
@@ -345,6 +783,7 @@ impl SelectedEtfChunkVisitor {
     fn end_bigint(&mut self) -> Result<(), EtfError> {
         let Some(SelectedEtfScalar::BigInt {
             header_chunk,
+            small_header,
             limb_count,
             next_limb,
             last_nonzero_byte,
@@ -359,7 +798,12 @@ impl SelectedEtfChunkVisitor {
             u32::try_from(last_nonzero_byte).map_err(|_| EtfError::UnsupportedTermShape {
                 reason: "bignum magnitude exceeds the ETF u32 byte width",
             })?;
-        self.chunks[header_chunk][1..5].copy_from_slice(&digits.to_be_bytes());
+        if small_header {
+            self.chunks[header_chunk][1] = u8::try_from(digits)
+                .expect("small bignum header was selected only for a u8 digit count");
+        } else {
+            self.chunks[header_chunk][1..5].copy_from_slice(&digits.to_be_bytes());
+        }
         Ok(())
     }
 
@@ -387,6 +831,58 @@ impl SelectedEtfChunkVisitor {
             bit_len,
             next_bit: 0,
         });
+        Ok(())
+    }
+
+    fn begin_string(&mut self, byte_len: usize) -> Result<(), EtfError> {
+        if self.scalar.is_some() {
+            return Err(projection("ETF scalar streams overlapped"));
+        }
+        let byte_len = u16::try_from(byte_len).map_err(|_| EtfError::UnsupportedTermShape {
+            reason: "STRING_EXT exceeds the ETF u16 byte width",
+        })?;
+        let mut out = self.admitted_vec(3, "ETF string header allocation rejected")?;
+        out.push(TAG_STRING_EXT);
+        out.extend_from_slice(&byte_len.to_be_bytes());
+        self.append(out)?;
+        self.scalar = Some(SelectedEtfScalar::String {
+            byte_len: usize::from(byte_len),
+            next_byte: 0,
+        });
+        Ok(())
+    }
+
+    fn string_chunk(&mut self, bytes: Box<[u8]>) -> Result<(), EtfError> {
+        let Some(SelectedEtfScalar::String {
+            byte_len,
+            next_byte,
+        }) = self.scalar.as_ref()
+        else {
+            return Err(projection("string chunk arrived outside a string"));
+        };
+        let next = next_byte
+            .checked_add(bytes.len())
+            .filter(|next| *next <= *byte_len)
+            .ok_or_else(|| projection("string chunk exceeded its declared byte count"))?;
+        self.admit_segment(bytes.len())?;
+        let Some(SelectedEtfScalar::String { next_byte, .. }) = self.scalar.as_mut() else {
+            unreachable!("string scalar was retained during segment admission")
+        };
+        *next_byte = next;
+        self.append(bytes.into_vec())
+    }
+
+    fn end_string(&mut self) -> Result<(), EtfError> {
+        let Some(SelectedEtfScalar::String {
+            byte_len,
+            next_byte,
+        }) = self.scalar.take()
+        else {
+            return Err(projection("string ended outside a string"));
+        };
+        if next_byte != byte_len {
+            return Err(projection("string ended before every byte"));
+        }
         Ok(())
     }
 
@@ -438,10 +934,19 @@ impl SelectedEtfChunkVisitor {
         self.push_frame(SelectedEtfFrame::Plain)
     }
 
-    fn begin_fun(&mut self, header: OwnedTermFunHeader) -> Result<(), EtfError> {
-        let arity = u8::try_from(header.arity).map_err(|_| EtfError::UnsupportedTermShape {
-            reason: "fun arity exceeds the ETF u8 width",
+    fn begin_list(&mut self, length: usize) -> Result<(), EtfError> {
+        let length = u32::try_from(length).map_err(|_| EtfError::UnsupportedTermShape {
+            reason: "list length exceeds the ETF u32 width",
         })?;
+        self.admit_container(5)?;
+        let mut out = allocate_bytes(5, "ETF list header allocation rejected")?;
+        out.push(TAG_LIST_EXT);
+        out.extend_from_slice(&length.to_be_bytes());
+        self.append(out)?;
+        self.push_frame(SelectedEtfFrame::Plain)
+    }
+
+    fn begin_fun(&mut self, header: OwnedTermFunHeader) -> Result<(), EtfError> {
         if header.env_len > 255 {
             return Err(EtfError::UnsupportedTermShape {
                 reason: "fun environment exceeds OTP's MAX_ARG limit",
@@ -452,29 +957,46 @@ impl SelectedEtfChunkVisitor {
                 if header.env_len != 0 {
                     return Err(projection("external fun retained an environment"));
                 }
-                let capacity = atom_wire_len(&header.module)?
-                    .checked_add(atom_wire_len(&header.function)?)
-                    .and_then(|len| len.checked_add(3))
-                    .ok_or_else(|| projection("external fun wire length overflowed"))?;
-                self.admit_container(capacity)?;
-                let mut out = allocate_bytes(capacity, "ETF export allocation rejected")?;
+                let mut out = allocate_bytes(
+                    atom_wire_len_for_minor(&header.module, self.minor_version)?
+                        .checked_add(atom_wire_len_for_minor(
+                            &header.function,
+                            self.minor_version,
+                        )?)
+                        .and_then(|len| len.checked_add(8))
+                        .ok_or_else(|| projection("external fun wire length overflowed"))?,
+                    "ETF export allocation rejected",
+                )?;
                 out.push(TAG_EXPORT_EXT);
-                write_atom(&header.module, &mut out)?;
-                write_atom(&header.function, &mut out)?;
-                out.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, arity]);
+                write_atom_for_minor(&header.module, self.minor_version, &mut out)?;
+                write_atom_for_minor(&header.function, self.minor_version, &mut out)?;
+                write_nonnegative_u32_field(header.arity, &mut out);
+                self.admit_container(out.len())?;
                 self.append(out)?;
                 self.push_frame(SelectedEtfFrame::Plain)
             }
             FunKind::Local => {
+                let arity =
+                    u8::try_from(header.arity).map_err(|_| EtfError::UnsupportedTermShape {
+                        reason: "local fun arity exceeds the ETF u8 width",
+                    })?;
                 let uniq = header.new_uniq.ok_or(EtfError::UnsupportedTermShape {
                     reason: "local fun has no 16-byte ETF uniq",
                 })?;
                 let creator = header.creator.ok_or(EtfError::UnsupportedTermShape {
                     reason: "local fun has no creator pid",
                 })?;
-                let creator = creator.to_erly();
-                let capacity = atom_wire_len(&header.module)?
-                    .checked_add(pid_wire_len(&creator)?)
+                let creator_capacity = if self
+                    .local_domain
+                    .as_ref()
+                    .is_some_and(|domain| creator.local_parts(domain).is_some())
+                {
+                    14
+                } else {
+                    self.identity_pid_wire_len(&creator.to_erly())?
+                };
+                let capacity = atom_wire_len_for_minor(&header.module, self.minor_version)?
+                    .checked_add(creator_capacity)
                     .and_then(|len| len.checked_add(30))
                     .and_then(|len| len.checked_add(integer_field_len(header.old_index)))
                     .and_then(|len| len.checked_add(integer_field_len(header.old_uniq as i32)))
@@ -488,10 +1010,10 @@ impl SelectedEtfChunkVisitor {
                 out.extend_from_slice(&header.index.to_be_bytes());
                 let env_len = u32::try_from(header.env_len).expect("MAX_ARG fits u32");
                 out.extend_from_slice(&env_len.to_be_bytes());
-                write_atom(&header.module, &mut out)?;
+                write_atom_for_minor(&header.module, self.minor_version, &mut out)?;
                 write_integer_field(header.old_index, &mut out);
                 write_integer_field(header.old_uniq as i32, &mut out);
-                write_pid(&creator, &mut out)?;
+                self.write_term_pid(&creator, &mut out)?;
                 let header_chunk = self.chunks.len();
                 let size_base =
                     self.total_len
@@ -519,8 +1041,8 @@ impl SelectedEtfChunkVisitor {
             u32::try_from(field_count).map_err(|_| EtfError::UnsupportedTermShape {
                 reason: "native record field count exceeds the ETF u32 width",
             })?;
-        let capacity = atom_wire_len(&module)?
-            .checked_add(atom_wire_len(&name)?)
+        let capacity = atom_wire_len_for_minor(&module, self.minor_version)?
+            .checked_add(atom_wire_len_for_minor(&name, self.minor_version)?)
             .and_then(|len| len.checked_add(6))
             .ok_or_else(|| projection("native record header length overflowed"))?;
         self.admit_container(capacity)?;
@@ -528,8 +1050,8 @@ impl SelectedEtfChunkVisitor {
         out.push(TAG_RECORD_EXT);
         out.extend_from_slice(&field_count.to_be_bytes());
         out.push(u8::from(is_exported));
-        write_atom(&module, &mut out)?;
-        write_atom(&name, &mut out)?;
+        write_atom_for_minor(&module, self.minor_version, &mut out)?;
+        write_atom_for_minor(&name, self.minor_version, &mut out)?;
         self.append(out)?;
         self.push_frame(SelectedEtfFrame::Plain)
     }
@@ -591,17 +1113,7 @@ impl OwnedTermBoundedVisitor for SelectedEtfChunkVisitor {
             }
             OwnedTermBoundedVisitEvent::Atom(atom) => self.atom(atom),
             OwnedTermBoundedVisitEvent::Nil => self.scalar_leaf(&[TAG_NIL_EXT]),
-            OwnedTermBoundedVisitEvent::Float(value) => {
-                if !value.is_finite() {
-                    return Err(EtfError::UnsupportedTermShape {
-                        reason: "non-finite float cannot be encoded in ETF",
-                    });
-                }
-                let mut out = self.admitted_vec(9, "ETF float allocation rejected")?;
-                out.push(TAG_NEW_FLOAT_EXT);
-                out.extend_from_slice(&value.to_bits().to_be_bytes());
-                self.append(out)
-            }
+            OwnedTermBoundedVisitEvent::Float(value) => self.float(value),
             OwnedTermBoundedVisitEvent::BeginBigInt { sign, limb_count } => {
                 self.begin_bigint(sign, limb_count)
             }
@@ -616,14 +1128,7 @@ impl OwnedTermBoundedVisitor for SelectedEtfChunkVisitor {
             }
             OwnedTermBoundedVisitEvent::EndBinary => self.end_binary(),
             OwnedTermBoundedVisitEvent::BeginTuple { arity } => self.begin_tuple(arity),
-            OwnedTermBoundedVisitEvent::BeginCons => {
-                self.admit_container(5)?;
-                let mut out = allocate_bytes(5, "ETF cons header allocation rejected")?;
-                out.push(TAG_LIST_EXT);
-                out.extend_from_slice(&1_u32.to_be_bytes());
-                self.append(out)?;
-                self.push_frame(SelectedEtfFrame::Plain)
-            }
+            OwnedTermBoundedVisitEvent::BeginCons => self.begin_list(1),
             OwnedTermBoundedVisitEvent::BeginMap { pair_count } => {
                 let pair_count =
                     u32::try_from(pair_count).map_err(|_| EtfError::UnsupportedTermShape {
@@ -646,6 +1151,545 @@ impl OwnedTermBoundedVisitor for SelectedEtfChunkVisitor {
             OwnedTermBoundedVisitEvent::NativeRecordField { atom, .. } => self.atom(atom),
             OwnedTermBoundedVisitEvent::NativeRecordValue { .. } => Ok(()),
             OwnedTermBoundedVisitEvent::End => self.end_frame(),
+        }
+    }
+}
+
+impl SelectedEtfChunkVisitor {
+    fn visit_selected(&mut self, event: SelectedEtfEncodeEvent) -> Result<(), EtfError> {
+        match event {
+            SelectedEtfEncodeEvent::Small(value) => {
+                if let Ok(value) = u8::try_from(value) {
+                    self.scalar_leaf(&[TAG_SMALL_INTEGER_EXT, value])
+                } else if let Ok(value) = i32::try_from(value) {
+                    let mut out = self.admitted_vec(5, "ETF integer allocation rejected")?;
+                    out.push(TAG_INTEGER_EXT);
+                    out.extend_from_slice(&value.to_be_bytes());
+                    self.append(out)
+                } else {
+                    self.begin_bigint(
+                        if value.is_negative() {
+                            FragmentBigIntSign::Negative
+                        } else {
+                            FragmentBigIntSign::Positive
+                        },
+                        1,
+                    )?;
+                    self.bigint_limb(value.unsigned_abs())?;
+                    self.end_bigint()
+                }
+            }
+            SelectedEtfEncodeEvent::Atom(atom) => self.atom(atom),
+            SelectedEtfEncodeEvent::Nil => self.scalar_leaf(&[TAG_NIL_EXT]),
+            SelectedEtfEncodeEvent::Float(value) => self.float(value),
+            SelectedEtfEncodeEvent::BeginBigInt { sign, limb_count } => {
+                self.begin_bigint(sign, limb_count)
+            }
+            SelectedEtfEncodeEvent::BigIntLimb(limb) => self.bigint_limb(limb),
+            SelectedEtfEncodeEvent::EndBigInt => self.end_bigint(),
+            SelectedEtfEncodeEvent::Reference(reference) => self.reference(reference),
+            SelectedEtfEncodeEvent::MagicReference { reference, .. } => self.reference(reference),
+            SelectedEtfEncodeEvent::Port(port) => self.port(port),
+            SelectedEtfEncodeEvent::Pid(pid) => self.pid(pid),
+            SelectedEtfEncodeEvent::BeginBinary { bit_len } => self.begin_binary(bit_len),
+            SelectedEtfEncodeEvent::BinaryChunk { bits, width } => self.binary_chunk(bits, width),
+            SelectedEtfEncodeEvent::EndBinary => self.end_binary(),
+            SelectedEtfEncodeEvent::BeginTuple { arity } => self.begin_tuple(arity),
+            SelectedEtfEncodeEvent::BeginList { length } => self.begin_list(length),
+            SelectedEtfEncodeEvent::BeginString { byte_len } => self.begin_string(byte_len),
+            SelectedEtfEncodeEvent::StringChunk(bytes) => self.string_chunk(bytes),
+            SelectedEtfEncodeEvent::EndString => self.end_string(),
+            SelectedEtfEncodeEvent::BeginMap { pair_count } => {
+                let pair_count =
+                    u32::try_from(pair_count).map_err(|_| EtfError::UnsupportedTermShape {
+                        reason: "map pair count exceeds the ETF u32 width",
+                    })?;
+                self.admit_container(5)?;
+                let mut out = allocate_bytes(5, "ETF map header allocation rejected")?;
+                out.push(TAG_MAP_EXT);
+                out.extend_from_slice(&pair_count.to_be_bytes());
+                self.append(out)?;
+                self.push_frame(SelectedEtfFrame::Plain)
+            }
+            SelectedEtfEncodeEvent::BeginFun(header) => self.begin_fun(header),
+            SelectedEtfEncodeEvent::BeginNativeRecord {
+                module,
+                name,
+                is_exported,
+                field_count,
+            } => self.begin_native_record(module, name, is_exported, field_count),
+            SelectedEtfEncodeEvent::NativeRecordField { atom } => self.atom(atom),
+            SelectedEtfEncodeEvent::NativeRecordValue => Ok(()),
+            SelectedEtfEncodeEvent::End => self.end_frame(),
+        }
+    }
+}
+
+/// Pure lower encode stream fed by a resident traversal.
+#[doc(hidden)]
+pub struct SelectedEtfEncodeStream {
+    visitor: SelectedEtfChunkVisitor,
+    options: SelectedEtfEncodeOptions,
+    deferred_magic: Vec<SelectedEtfMagicSave>,
+    wire_limit: usize,
+    shape_frames: Vec<(usize, usize)>,
+    root_values: usize,
+}
+
+impl SelectedEtfEncodeStream {
+    /// Start one selected encode without retaining a VM term or heap owner.
+    #[must_use]
+    pub fn new(options: SelectedEtfEncodeOptions, wire_limit: usize) -> Self {
+        let visitor = SelectedEtfChunkVisitor::new_with_options(
+            u32::MAX as usize,
+            options.minor_version,
+            options.local_domain.clone(),
+        );
+        Self {
+            visitor,
+            options,
+            deferred_magic: Vec::new(),
+            wire_limit,
+            shape_frames: Vec::new(),
+            root_values: 0,
+        }
+    }
+
+    fn complete_shape_value(&mut self) -> Result<(), SelectedEtfEncodeFailure> {
+        if let Some((expected, seen)) = self.shape_frames.last_mut() {
+            *seen = seen
+                .checked_add(1)
+                .ok_or(SelectedEtfEncodeFailure::Capacity)?;
+            if *seen > *expected {
+                return Err(SelectedEtfEncodeFailure::Etf(projection(
+                    "ETF container received more children than declared",
+                )));
+            }
+        } else {
+            self.root_values = self
+                .root_values
+                .checked_add(1)
+                .ok_or(SelectedEtfEncodeFailure::Capacity)?;
+            if self.root_values > 1 {
+                return Err(SelectedEtfEncodeFailure::Etf(projection(
+                    "ETF semantic stream contained more than one root",
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn begin_shape_container(&mut self, expected: usize) -> Result<(), SelectedEtfEncodeFailure> {
+        self.shape_frames
+            .try_reserve(1)
+            .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
+        self.shape_frames.push((expected, 0));
+        Ok(())
+    }
+
+    fn end_shape_container(&mut self) -> Result<(), SelectedEtfEncodeFailure> {
+        let Some((expected, seen)) = self.shape_frames.pop() else {
+            return Err(SelectedEtfEncodeFailure::Etf(projection(
+                "ETF container ended outside a container",
+            )));
+        };
+        if expected != seen {
+            return Err(SelectedEtfEncodeFailure::Etf(projection(
+                "ETF container ended before every declared child",
+            )));
+        }
+        self.complete_shape_value()
+    }
+
+    /// Admit one already-bounded semantic traversal event.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed capacity, wire, identity, or malformed-stream failure
+    /// before a complete output or MagicRef publication becomes visible.
+    pub fn push(&mut self, event: SelectedEtfEncodeEvent) -> Result<(), SelectedEtfEncodeFailure> {
+        match &event {
+            SelectedEtfEncodeEvent::Small(_)
+            | SelectedEtfEncodeEvent::Atom(_)
+            | SelectedEtfEncodeEvent::Nil
+            | SelectedEtfEncodeEvent::Float(_)
+            | SelectedEtfEncodeEvent::Reference(_)
+            | SelectedEtfEncodeEvent::MagicReference { .. }
+            | SelectedEtfEncodeEvent::Port(_)
+            | SelectedEtfEncodeEvent::Pid(_) => self.complete_shape_value()?,
+            SelectedEtfEncodeEvent::BeginTuple { arity } => self.begin_shape_container(*arity)?,
+            SelectedEtfEncodeEvent::BeginList { length } => self.begin_shape_container(
+                length
+                    .checked_add(1)
+                    .ok_or(SelectedEtfEncodeFailure::Capacity)?,
+            )?,
+            SelectedEtfEncodeEvent::BeginMap { pair_count } => self.begin_shape_container(
+                pair_count
+                    .checked_mul(2)
+                    .ok_or(SelectedEtfEncodeFailure::Capacity)?,
+            )?,
+            SelectedEtfEncodeEvent::BeginFun(header) => {
+                self.begin_shape_container(header.env_len)?
+            }
+            SelectedEtfEncodeEvent::BeginNativeRecord { field_count, .. } => {
+                self.begin_shape_container(*field_count)?
+            }
+            SelectedEtfEncodeEvent::End => self.end_shape_container()?,
+            SelectedEtfEncodeEvent::EndBigInt
+            | SelectedEtfEncodeEvent::EndBinary
+            | SelectedEtfEncodeEvent::EndString => self.complete_shape_value()?,
+            SelectedEtfEncodeEvent::BeginBigInt { .. }
+            | SelectedEtfEncodeEvent::BigIntLimb(_)
+            | SelectedEtfEncodeEvent::BeginBinary { .. }
+            | SelectedEtfEncodeEvent::BinaryChunk { .. }
+            | SelectedEtfEncodeEvent::BeginString { .. }
+            | SelectedEtfEncodeEvent::StringChunk(_)
+            | SelectedEtfEncodeEvent::NativeRecordField { .. }
+            | SelectedEtfEncodeEvent::NativeRecordValue => {}
+        }
+        match event {
+            SelectedEtfEncodeEvent::MagicReference { reference, payload } => {
+                self.deferred_magic
+                    .try_reserve(1)
+                    .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
+                self.visitor.reference(reference.clone())?;
+                self.deferred_magic
+                    .push(SelectedEtfMagicSave { reference, payload });
+                Ok(())
+            }
+            event => self.visitor.visit_selected(event).map_err(Into::into),
+        }
+    }
+
+    /// Close the semantic stream and begin bounded version framing/compression.
+    ///
+    /// # Errors
+    ///
+    /// Returns a malformed-stream or capacity failure when the supplied
+    /// events did not close exactly one semantic root.
+    pub fn finish(self) -> Result<SelectedEtfEncodeFinishSession, SelectedEtfEncodeFailure> {
+        if self.root_values != 1 || !self.shape_frames.is_empty() {
+            return Err(SelectedEtfEncodeFailure::Etf(projection(
+                "ETF semantic stream did not close exactly one root",
+            )));
+        }
+        let chunks = self.visitor.finish()?;
+        let mut body = Vec::new();
+        if self.options.local_domain.is_some() {
+            body.try_reserve_exact(5)
+                .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
+            body.extend_from_slice(&[TAG_LOCAL_EXT, 0, 0, 0, 0]);
+        }
+        Ok(SelectedEtfEncodeFinishSession {
+            state: SelectedEtfEncodeFinishState::Flatten {
+                chunks,
+                chunk_index: 0,
+                chunk_offset: 0,
+                body,
+            },
+            options: self.options,
+            deferred_magic: self.deferred_magic,
+            wire_limit: self.wire_limit,
+        })
+    }
+}
+
+enum SelectedEtfEncodeFinishState {
+    Flatten {
+        chunks: Vec<Box<[u8]>>,
+        chunk_index: usize,
+        chunk_offset: usize,
+        body: Vec<u8>,
+    },
+    LocalHash {
+        body: Vec<u8>,
+        offset: usize,
+        hash: crate::SelectedBlockHash,
+    },
+    Finalize {
+        body: Vec<u8>,
+    },
+    Compress {
+        body: Vec<u8>,
+        input_offset: usize,
+        compressor: Compress,
+        compressed: Vec<u8>,
+    },
+}
+
+/// Bounded final version framing and compression session.
+#[doc(hidden)]
+pub struct SelectedEtfEncodeFinishSession {
+    state: SelectedEtfEncodeFinishState,
+    options: SelectedEtfEncodeOptions,
+    deferred_magic: Vec<SelectedEtfMagicSave>,
+    wire_limit: usize,
+}
+
+/// One bounded selected encode-finalization outcome.
+#[doc(hidden)]
+pub enum SelectedEtfEncodeFinishProgress {
+    /// More pure host work remains.
+    Pending {
+        /// Exact continuation.
+        session: SelectedEtfEncodeFinishSession,
+        /// Input bytes charged during this slice.
+        work_charged: usize,
+    },
+    /// Complete versioned bytes and deferred publications.
+    Ready {
+        /// Complete terminal.
+        encoded: SelectedEtfEncodedTerm,
+        /// Input bytes charged during this slice.
+        work_charged: usize,
+    },
+    /// Terminal failure before any recovery publication.
+    Failed {
+        /// Typed failure.
+        error: SelectedEtfEncodeFailure,
+        /// Input bytes charged during this slice.
+        work_charged: usize,
+    },
+}
+
+/// Complete versioned ETF bytes plus unexecuted MagicRef publications.
+#[doc(hidden)]
+pub struct SelectedEtfEncodedTerm {
+    chunks: Vec<Box<[u8]>>,
+    deferred_magic: SelectedEtfMagicSaveCursor,
+}
+
+impl SelectedEtfEncodedTerm {
+    /// Exact versioned output width.
+    #[must_use]
+    pub fn wire_len(&self) -> usize {
+        self.chunks.iter().map(|chunk| chunk.len()).sum()
+    }
+
+    /// Consume the terminal into versioned chunks and its publication cursor.
+    pub fn into_parts(self) -> (Vec<Box<[u8]>>, SelectedEtfMagicSaveCursor) {
+        (self.chunks, self.deferred_magic)
+    }
+}
+
+impl SelectedEtfEncodeFinishSession {
+    fn ready_chunks(
+        self,
+        chunks: Vec<Box<[u8]>>,
+        work_charged: usize,
+    ) -> SelectedEtfEncodeFinishProgress {
+        let wire_len = chunks
+            .iter()
+            .try_fold(0usize, |total, chunk| total.checked_add(chunk.len()));
+        if wire_len.is_none_or(|wire_len| wire_len > self.wire_limit) {
+            return SelectedEtfEncodeFinishProgress::Failed {
+                error: SelectedEtfEncodeFailure::WireLimit,
+                work_charged,
+            };
+        }
+        SelectedEtfEncodeFinishProgress::Ready {
+            encoded: SelectedEtfEncodedTerm {
+                chunks,
+                deferred_magic: SelectedEtfMagicSaveCursor {
+                    pending: self.deferred_magic.into(),
+                },
+            },
+            work_charged,
+        }
+    }
+
+    /// Advance at most `byte_budget` source bytes.
+    #[must_use]
+    pub fn resume(mut self, byte_budget: usize) -> SelectedEtfEncodeFinishProgress {
+        let mut work_charged = 0;
+        loop {
+            match &mut self.state {
+                SelectedEtfEncodeFinishState::Flatten {
+                    chunks,
+                    chunk_index,
+                    chunk_offset,
+                    body,
+                } => {
+                    while work_charged < byte_budget && *chunk_index < chunks.len() {
+                        let chunk = &chunks[*chunk_index];
+                        let available = chunk.len() - *chunk_offset;
+                        let take = available.min(byte_budget - work_charged);
+                        if body.try_reserve(take).is_err() {
+                            return SelectedEtfEncodeFinishProgress::Failed {
+                                error: SelectedEtfEncodeFailure::Capacity,
+                                work_charged,
+                            };
+                        }
+                        body.extend_from_slice(&chunk[*chunk_offset..*chunk_offset + take]);
+                        *chunk_offset += take;
+                        work_charged += take;
+                        if *chunk_offset == chunk.len() {
+                            *chunk_index += 1;
+                            *chunk_offset = 0;
+                        }
+                    }
+                    if *chunk_index < chunks.len() {
+                        return SelectedEtfEncodeFinishProgress::Pending {
+                            session: self,
+                            work_charged,
+                        };
+                    }
+                    let complete_body = std::mem::take(body);
+                    self.state = if let Some(domain) = self.options.local_domain.as_ref() {
+                        SelectedEtfEncodeFinishState::LocalHash {
+                            hash: crate::SelectedBlockHash::new(
+                                domain.local_ext_seed(),
+                                complete_body.len().saturating_sub(5),
+                            ),
+                            body: complete_body,
+                            offset: 5,
+                        }
+                    } else {
+                        SelectedEtfEncodeFinishState::Finalize {
+                            body: complete_body,
+                        }
+                    };
+                    if work_charged == byte_budget {
+                        return SelectedEtfEncodeFinishProgress::Pending {
+                            session: self,
+                            work_charged,
+                        };
+                    }
+                }
+                SelectedEtfEncodeFinishState::LocalHash { body, offset, hash } => {
+                    let take = (body.len() - *offset).min(byte_budget - work_charged);
+                    hash.push(&body[*offset..*offset + take]);
+                    *offset += take;
+                    work_charged += take;
+                    if *offset < body.len() {
+                        return SelectedEtfEncodeFinishProgress::Pending {
+                            session: self,
+                            work_charged,
+                        };
+                    }
+                    let hash = match std::mem::replace(hash, crate::SelectedBlockHash::new(0, 0))
+                        .finish()
+                    {
+                        Some(hash) => hash,
+                        None => {
+                            return SelectedEtfEncodeFinishProgress::Failed {
+                                error: SelectedEtfEncodeFailure::Compression,
+                                work_charged,
+                            };
+                        }
+                    };
+                    body[1..5].copy_from_slice(&hash.to_be_bytes());
+                    self.state = SelectedEtfEncodeFinishState::Finalize {
+                        body: std::mem::take(body),
+                    };
+                }
+                SelectedEtfEncodeFinishState::Finalize { body } => {
+                    let complete_body = std::mem::take(body);
+                    let _deterministic = self.options.deterministic;
+                    match self.options.compression {
+                        SelectedEtfCompression::Disabled => {
+                            return self.ready_chunks(
+                                vec![Box::from([VERSION_BYTE]), complete_body.into_boxed_slice()],
+                                work_charged,
+                            );
+                        }
+                        SelectedEtfCompression::Level(level) => {
+                            self.state = SelectedEtfEncodeFinishState::Compress {
+                                body: complete_body,
+                                input_offset: 0,
+                                compressor: Compress::new(Compression::new(u32::from(level)), true),
+                                compressed: Vec::new(),
+                            };
+                            if work_charged == byte_budget {
+                                return SelectedEtfEncodeFinishProgress::Pending {
+                                    session: self,
+                                    work_charged,
+                                };
+                            }
+                        }
+                    }
+                }
+                SelectedEtfEncodeFinishState::Compress {
+                    body,
+                    input_offset,
+                    compressor,
+                    compressed,
+                } => {
+                    let remaining_budget = byte_budget - work_charged;
+                    let available = body.len() - *input_offset;
+                    let take = available.min(remaining_budget);
+                    if compressed.try_reserve(take.saturating_add(64)).is_err() {
+                        return SelectedEtfEncodeFinishProgress::Failed {
+                            error: SelectedEtfEncodeFailure::Capacity,
+                            work_charged,
+                        };
+                    }
+                    let before = compressor.total_in();
+                    let flush = if *input_offset + take == body.len() {
+                        FlushCompress::Finish
+                    } else {
+                        FlushCompress::None
+                    };
+                    let status = match compressor.compress_vec(
+                        &body[*input_offset..*input_offset + take],
+                        compressed,
+                        flush,
+                    ) {
+                        Ok(status) => status,
+                        Err(_) => {
+                            return SelectedEtfEncodeFinishProgress::Failed {
+                                error: SelectedEtfEncodeFailure::Compression,
+                                work_charged,
+                            };
+                        }
+                    };
+                    let consumed = match compressor
+                        .total_in()
+                        .checked_sub(before)
+                        .and_then(|consumed| usize::try_from(consumed).ok())
+                    {
+                        Some(consumed) => consumed,
+                        None => {
+                            return SelectedEtfEncodeFinishProgress::Failed {
+                                error: SelectedEtfEncodeFailure::Compression,
+                                work_charged,
+                            };
+                        }
+                    };
+                    *input_offset += consumed;
+                    work_charged += consumed;
+                    if status != Status::StreamEnd {
+                        return SelectedEtfEncodeFinishProgress::Pending {
+                            session: self,
+                            work_charged,
+                        };
+                    }
+                    let uncompressed_len = match u32::try_from(body.len()) {
+                        Ok(len) => len,
+                        Err(_) => {
+                            return SelectedEtfEncodeFinishProgress::Failed {
+                                error: SelectedEtfEncodeFailure::WireLimit,
+                                work_charged,
+                            };
+                        }
+                    };
+                    let compressed_len = 1_usize
+                        .saturating_add(1)
+                        .saturating_add(4)
+                        .saturating_add(compressed.len());
+                    if compressed_len > body.len() {
+                        let body = std::mem::take(body).into_boxed_slice();
+                        return self
+                            .ready_chunks(vec![Box::from([VERSION_BYTE]), body], work_charged);
+                    }
+                    let mut header = Vec::with_capacity(6);
+                    header.extend_from_slice(&[VERSION_BYTE, TAG_COMPRESSED]);
+                    header.extend_from_slice(&uncompressed_len.to_be_bytes());
+                    let compressed = std::mem::take(compressed).into_boxed_slice();
+                    return self
+                        .ready_chunks(vec![header.into_boxed_slice(), compressed], work_charged);
+                }
+            }
         }
     }
 }
@@ -835,8 +1879,11 @@ mod tests {
     use erly_symbols::Atom;
 
     use super::{
-        OwnedTermBoundedVisitor, SelectedEtfChunkVisitor, SelectedOwnedEtfEncodeProgress,
-        SelectedOwnedEtfEncodeSession,
+        OwnedTermBoundedVisitor, SelectedEtfChunkVisitor, SelectedEtfCompression,
+        SelectedEtfEncodeEvent, SelectedEtfEncodeFinishProgress, SelectedEtfEncodeOptions,
+        SelectedEtfEncodeStream, SelectedEtfMinorVersion, SelectedOwnedEtfEncodeProgress,
+        SelectedOwnedEtfEncodeSession, TAG_ATOM_EXT, TAG_COMPRESSED, TAG_FLOAT_EXT, TAG_LIST_EXT,
+        TAG_LOCAL_EXT, TAG_SMALL_INTEGER_EXT, TAG_STRING_EXT, VERSION_BYTE,
     };
 
     fn decode_chunks(chunks: Vec<Box<[u8]>>) -> Term {
@@ -992,5 +2039,274 @@ mod tests {
         assert_eq!(encoded.wire_len(), 8);
         let (_, chunks, _) = encoded.into_parts();
         assert_eq!(decode_chunks(chunks), Term::Atom(Atom::known("normal")));
+    }
+
+    fn finish_selected(
+        mut stream: SelectedEtfEncodeStream,
+        events: Vec<SelectedEtfEncodeEvent>,
+    ) -> Vec<u8> {
+        for event in events {
+            stream.push(event).unwrap();
+        }
+        let mut session = stream.finish().unwrap();
+        loop {
+            match session.resume(7) {
+                SelectedEtfEncodeFinishProgress::Pending { session: next, .. } => session = next,
+                SelectedEtfEncodeFinishProgress::Ready { encoded, .. } => {
+                    let (chunks, saves) = encoded.into_parts();
+                    assert_eq!(saves.remaining(), 0);
+                    return chunks.into_iter().flatten().collect();
+                }
+                SelectedEtfEncodeFinishProgress::Failed { error, .. } => {
+                    panic!("selected encode failed: {error:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selected_stream_emits_exact_minor_atom_float_list_and_string_forms() {
+        let options = SelectedEtfEncodeOptions::new(
+            SelectedEtfMinorVersion::V0,
+            false,
+            None,
+            SelectedEtfCompression::Disabled,
+        )
+        .unwrap();
+        let encoded = finish_selected(
+            SelectedEtfEncodeStream::new(options, usize::MAX),
+            vec![
+                SelectedEtfEncodeEvent::BeginTuple { arity: 4 },
+                SelectedEtfEncodeEvent::Atom(Atom::from_utf8("caf\u{e9}".as_bytes()).unwrap()),
+                SelectedEtfEncodeEvent::Float(1.5),
+                SelectedEtfEncodeEvent::BeginString { byte_len: 3 },
+                SelectedEtfEncodeEvent::StringChunk(Box::from([1, 2, 3])),
+                SelectedEtfEncodeEvent::EndString,
+                SelectedEtfEncodeEvent::BeginList { length: 1 },
+                SelectedEtfEncodeEvent::Small(256),
+                SelectedEtfEncodeEvent::Nil,
+                SelectedEtfEncodeEvent::End,
+                SelectedEtfEncodeEvent::End,
+            ],
+        );
+        assert_eq!(encoded[0], VERSION_BYTE);
+        assert!(encoded.contains(&TAG_ATOM_EXT));
+        assert!(encoded.contains(&TAG_FLOAT_EXT));
+        assert!(encoded.contains(&TAG_STRING_EXT));
+        assert!(encoded.contains(&TAG_LIST_EXT));
+        assert!(erly_etf::decode_with_prefix(&encoded).is_ok());
+    }
+
+    #[test]
+    fn selected_minor_zero_compound_with_map_list_and_float_finishes() {
+        let options = SelectedEtfEncodeOptions::new(
+            SelectedEtfMinorVersion::V0,
+            false,
+            None,
+            SelectedEtfCompression::Disabled,
+        )
+        .unwrap();
+        let encoded = finish_selected(
+            SelectedEtfEncodeStream::new(options, usize::MAX),
+            vec![
+                SelectedEtfEncodeEvent::BeginTuple { arity: 4 },
+                SelectedEtfEncodeEvent::Atom(Atom::known("codec_options")),
+                SelectedEtfEncodeEvent::BeginMap { pair_count: 3 },
+                SelectedEtfEncodeEvent::Small(3),
+                SelectedEtfEncodeEvent::Atom(Atom::known("three")),
+                SelectedEtfEncodeEvent::Atom(Atom::known("a")),
+                SelectedEtfEncodeEvent::Small(2),
+                SelectedEtfEncodeEvent::Atom(Atom::known("z")),
+                SelectedEtfEncodeEvent::Small(1),
+                SelectedEtfEncodeEvent::End,
+                SelectedEtfEncodeEvent::BeginList { length: 3 },
+                SelectedEtfEncodeEvent::Small(1),
+                SelectedEtfEncodeEvent::Small(2),
+                SelectedEtfEncodeEvent::Small(3),
+                SelectedEtfEncodeEvent::Nil,
+                SelectedEtfEncodeEvent::End,
+                SelectedEtfEncodeEvent::Float(3.5),
+                SelectedEtfEncodeEvent::End,
+            ],
+        );
+        assert!(erly_etf::decode_with_prefix(&encoded).is_ok());
+    }
+
+    #[test]
+    fn selected_stream_bounds_compression_and_falls_back_only_when_not_smaller() {
+        let options = SelectedEtfEncodeOptions::new(
+            SelectedEtfMinorVersion::V2,
+            false,
+            None,
+            SelectedEtfCompression::Level(6),
+        )
+        .unwrap();
+        let encoded = finish_selected(
+            SelectedEtfEncodeStream::new(options, usize::MAX),
+            vec![
+                SelectedEtfEncodeEvent::BeginString { byte_len: 4_096 },
+                SelectedEtfEncodeEvent::StringChunk(vec![b'x'; 4_096].into_boxed_slice()),
+                SelectedEtfEncodeEvent::EndString,
+            ],
+        );
+        assert_eq!(&encoded[..2], &[VERSION_BYTE, TAG_COMPRESSED]);
+        assert!(erly_etf::decode_with_prefix(&encoded).is_ok());
+
+        let options = SelectedEtfEncodeOptions::new(
+            SelectedEtfMinorVersion::V2,
+            false,
+            None,
+            SelectedEtfCompression::Level(9),
+        )
+        .unwrap();
+        let encoded = finish_selected(
+            SelectedEtfEncodeStream::new(options, usize::MAX),
+            vec![SelectedEtfEncodeEvent::Small(1)],
+        );
+        assert_eq!(&encoded, &[VERSION_BYTE, TAG_SMALL_INTEGER_EXT, 1]);
+    }
+
+    #[test]
+    fn selected_local_hash_framing_and_compression_fallback_are_slice_bounded() {
+        const BUDGET: usize = 13;
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let options = SelectedEtfEncodeOptions::new(
+            SelectedEtfMinorVersion::V2,
+            false,
+            Some(domain.clone()),
+            SelectedEtfCompression::Disabled,
+        )
+        .unwrap();
+        let mut stream = SelectedEtfEncodeStream::new(options, usize::MAX);
+        stream
+            .push(SelectedEtfEncodeEvent::BeginString { byte_len: 4096 })
+            .unwrap();
+        stream
+            .push(SelectedEtfEncodeEvent::StringChunk(
+                vec![0x5a; 4096].into_boxed_slice(),
+            ))
+            .unwrap();
+        stream.push(SelectedEtfEncodeEvent::EndString).unwrap();
+        let mut finish = stream.finish().unwrap();
+        let (chunks, charges) = loop {
+            match finish.resume(BUDGET) {
+                SelectedEtfEncodeFinishProgress::Pending {
+                    session,
+                    work_charged,
+                } => {
+                    assert!(work_charged <= BUDGET);
+                    finish = session;
+                }
+                SelectedEtfEncodeFinishProgress::Ready {
+                    encoded,
+                    work_charged,
+                } => {
+                    assert!(work_charged <= BUDGET);
+                    break (encoded.into_parts().0, work_charged);
+                }
+                SelectedEtfEncodeFinishProgress::Failed { error, .. } => {
+                    panic!("selected local encode failed: {error:?}")
+                }
+            }
+        };
+        assert!(charges <= BUDGET);
+        assert_eq!(chunks.len(), 2);
+        let encoded: Vec<u8> = chunks.into_iter().flatten().collect();
+        assert_eq!(encoded.get(1), Some(&TAG_LOCAL_EXT));
+        assert!(crate::binary_to_term_in_domain(&encoded, &domain, None).is_ok());
+
+        let options = SelectedEtfEncodeOptions::new(
+            SelectedEtfMinorVersion::V2,
+            false,
+            None,
+            SelectedEtfCompression::Level(9),
+        )
+        .unwrap();
+        let mut stream = SelectedEtfEncodeStream::new(options, usize::MAX);
+        stream
+            .push(SelectedEtfEncodeEvent::BeginBinary { bit_len: 4096 * 8 })
+            .unwrap();
+        let mut state = 0x1234_5678_u32;
+        for _ in 0..512 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let upper = u64::from(state);
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            stream
+                .push(SelectedEtfEncodeEvent::BinaryChunk {
+                    bits: (upper << 32) | u64::from(state),
+                    width: 64,
+                })
+                .unwrap();
+        }
+        stream.push(SelectedEtfEncodeEvent::EndBinary).unwrap();
+        let mut finish = stream.finish().unwrap();
+        let chunks = loop {
+            match finish.resume(BUDGET) {
+                SelectedEtfEncodeFinishProgress::Pending {
+                    session,
+                    work_charged,
+                } => {
+                    assert!(work_charged <= BUDGET);
+                    finish = session;
+                }
+                SelectedEtfEncodeFinishProgress::Ready {
+                    encoded,
+                    work_charged,
+                } => {
+                    assert!(work_charged <= BUDGET);
+                    break encoded.into_parts().0;
+                }
+                SelectedEtfEncodeFinishProgress::Failed { error, .. } => {
+                    panic!("selected fallback encode failed: {error:?}")
+                }
+            }
+        };
+        assert_eq!(chunks.first().map(Box::as_ref), Some(&[VERSION_BYTE][..]));
+        assert_eq!(chunks.len(), 2, "fallback frames without copying the body");
+    }
+
+    #[test]
+    fn selected_stream_retains_magic_save_cursor_beyond_transport_cap() {
+        use std::sync::Arc;
+
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let options = SelectedEtfEncodeOptions::otp_default();
+        let mut stream = SelectedEtfEncodeStream::new(options, usize::MAX);
+        stream
+            .push(SelectedEtfEncodeEvent::BeginTuple { arity: 65 })
+            .unwrap();
+        for word in 0..65 {
+            stream
+                .push(SelectedEtfEncodeEvent::MagicReference {
+                    reference: domain.mint_ref([word, 0, 0]).unwrap(),
+                    payload: dreamvm_term::MagicPayload::new(Arc::new(word)),
+                })
+                .unwrap();
+        }
+        stream.push(SelectedEtfEncodeEvent::End).unwrap();
+        let mut finish = stream.finish().unwrap();
+        let encoded = loop {
+            match finish.resume(31) {
+                SelectedEtfEncodeFinishProgress::Pending { session, .. } => finish = session,
+                SelectedEtfEncodeFinishProgress::Ready { encoded, .. } => break encoded,
+                SelectedEtfEncodeFinishProgress::Failed { error, .. } => {
+                    panic!("selected encode failed: {error:?}")
+                }
+            }
+        };
+        let (_, mut saves) = encoded.into_parts();
+        assert_eq!(saves.remaining(), 65);
+        let mut published = 0;
+        loop {
+            match saves.take_next() {
+                super::SelectedEtfMagicSaveStep::Complete => break,
+                super::SelectedEtfMagicSaveStep::Request { request, remaining } => {
+                    let (_reference, _payload) = request.into_parts();
+                    saves = remaining;
+                    published += 1;
+                }
+            }
+        }
+        assert_eq!(published, 65);
     }
 }

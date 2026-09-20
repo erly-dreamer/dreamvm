@@ -142,9 +142,25 @@ fn yielding_pair_is_inventoried_and_refreshed_after_collection() {
     );
     assert!(post.contains("left_category_ordinal"));
     assert!(post.contains("right_category_ordinal"));
-    let run = item(&gc, "fn run(self, owner: &RegionSetOwner");
-    assert!(run.contains("refresh_map_update_candidate_semantics_after_collection("));
-    assert!(run.contains("&[left, right]"));
+    let post_collection = &gc[gc
+        .find("impl<'roots> ProcessRegionPostCollection<'roots>")
+        .expect("process-region postcollection implementation remains present")..];
+    let run = item(post_collection, "fn run(");
+    let capability_selection = run
+        .find("if self.yielding_map_snapshots.is_empty()")
+        .expect("lexical capability is selected only for yielding map snapshots");
+    let snapshot_refresh = run
+        .find("refresh_lexical_map_update_candidate_semantics_after_collection(")
+        .expect("yielding map snapshots retain their lexical refresh");
+    let pair_start = run
+        .find("if let Some(pair) = self.yielding_semantic_pair")
+        .expect("yielding semantic-pair refresh remains separate");
+    assert!(capability_selection < snapshot_refresh);
+    assert!(snapshot_refresh < pair_start);
+    let pair = &run[pair_start..];
+    assert!(pair.contains("refresh_map_update_candidate_semantics_after_collection("));
+    assert!(pair.contains("&[left, right]"));
+    assert!(!pair.contains("yielding_map_capability"));
 }
 
 #[test]

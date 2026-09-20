@@ -168,8 +168,17 @@ run once. The real-BEAM differential covers every MFA, exact OTP error frames,
 cross-owner sharing, moving collection, retry, and unpublished-MagicRef
 teardown. Direct ETF encode and VM-bound decode recover equal identity and
 shared state only while the original allocation remains live; expired or
-foreign shells remain ordinary references. Selected BEAM ETF BIF routing is a
-separate continuation-boundary residual.
+foreign shells remain ordinary references. The four selected ETF MFAs are
+ordinary lexical stateless BIF entries that return a process-owned
+`YieldingBifStart`; they never enter the selected process-BIF registry.
+Arguments are rooted once, and each bounded continuation retains its encode or
+decode cursor across scheduler yields, allocation retry, and moving
+collection. Completed atom, export, MagicRef, result, and exception effects
+publish through the typed yielding destination without replaying the BIF.
+The pinned-OTP real-BEAM oracle covers both ordinary and tail calls, every
+supported option and normalized error family, both counters backends,
+cross-owner live aliases, expired fallback, large interleaved work, and forced
+major collection.
 
 Selected `erts_internal:garbage_collect/1` accepts only the OTP `major` and
 `minor` atoms and installs the canonical `true` result. A successful return

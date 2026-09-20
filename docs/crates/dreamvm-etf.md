@@ -99,6 +99,17 @@ also retains its recovered MagicRef payload in that immutable recipe. Decode
 does not save or mint an association. Unknown, expired, noncanonical, and
 foreign identities stay ordinary references.
 
+Selected BEAM execution reaches the direct codec through ordinary lexical
+`erlang:term_to_binary/1,2` and `erlang:binary_to_term/1,2` BIF entries. Each
+entry starts one process-owned yielding continuation whose argument roots are
+minted once in the interpreter's generational slab. Encoding retains semantic
+traversal and bounded host-codec state; decoding retains its bounded parser,
+copy, and build state. Scheduler destinations admit atoms and exports, recover
+or save a live same-VM MagicRef association, and settle the completed result
+or exception under the running process's complete root inventory. Retry and
+moving collection preserve that continuation state without replaying the BIF,
+codec work, atom admission, recovery, or save effect.
+
 A token-carrying inbound message joins its payload recipe and label recipe in
 one private two-result build. The destination installs that build once, then
 projects the two children into already reserved mailbox roles before either
@@ -134,9 +145,11 @@ reference; bytes and generic trees never own the payload.
 Counters use the same MagicRef contract with their own private per-VM weak
 recovery domain. Direct default-heap encode and decode, and selected generic
 conversion, preserve equal identity and shared mutable state while the
-allocation lives. Selected BEAM calls to `term_to_binary` and `binary_to_term`
-still require their continuation-bearing BIF routes; that execution gap is not
-a codec or representation limitation.
+allocation lives. The selected continuation-bearing BEAM routes preserve the
+same contract for both counters backends. Their real-BEAM differential covers
+live cross-owner aliasing and mutation, expired ordinary-reference fallback,
+options, errors, ordinary and tail call shapes, large interleaved work, and
+major collection against the pinned OTP.
 
 Both the direct decoder and the generic distribution bridge reject a
 `MAP_EXT` tree with duplicate keys. Generic conversion checks each converted

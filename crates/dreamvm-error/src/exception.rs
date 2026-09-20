@@ -425,6 +425,21 @@ impl ResidentExceptionInstallMetadata {
         }
     }
 
+    /// Prepare one yielding BIF `badarg` with EEP-54 `badopt` cause data.
+    #[must_use]
+    pub fn yielding_badopt() -> Self {
+        Self {
+            class: Class::Error,
+            flags: ExceptionFlags::generic_error()
+                .with_reason_code(3)
+                .with_bits(ExceptionFlags::FLAG_HAS_EXT_INFO),
+            stack_trace: StackTrace::empty(),
+            omit_raise_site_frame: false,
+            layout: OwnedExceptionTermLayout::new(false, false, false, false, true, false)
+                .expect("a badopt value and error-info layout cannot conflict"),
+        }
+    }
+
     /// Prepare one opcode-local OTP `error:{badfun, Value}` terminal.
     ///
     /// The atomic transaction supplies the complete reason tuple. The live

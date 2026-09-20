@@ -362,6 +362,8 @@ fn collection_refreshes_the_exact_map_update_workspace_after_root_rewrite() {
             .count(),
         1
     );
+    assert!(!map_post.contains("refresh_lexical_map_update_candidate_semantics_after_collection("));
+    assert!(!map_post.contains("yielding_map_capability"));
     let normalized_map_post_code = rust_source::code(map_post)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -405,7 +407,7 @@ fn collection_refreshes_the_exact_map_update_workspace_after_root_rewrite() {
             ")?;",
             "roots.slots_mut().zip(words.iter().copied())",
             "**slot = word;",
-            "post_collection.run(&self.region_set, lease, &words);",
+            "post_collection.run(&self.region_set, lease, yielding_map_capability, &words);",
             "let report = commit.report;",
         ],
     );
@@ -422,8 +424,17 @@ fn collection_refreshes_the_exact_map_update_workspace_after_root_rewrite() {
         kernel
             .matches("inventory.into_process_region_collection_parts()")
             .count(),
-        2
+        3
     );
+    let lexical_build =
+        declaration_body(&kernel, "fn build_plan_with_lexical_yielding_map_refresh(");
+    assert_eq!(
+        lexical_build
+            .matches("inventory.into_process_region_collection_parts()")
+            .count(),
+        1
+    );
+    assert!(lexical_build.contains(".build_with_lexical_yielding_map_refresh("));
 }
 
 #[test]

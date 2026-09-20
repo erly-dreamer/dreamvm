@@ -406,10 +406,12 @@ fn wire_scheduler_refs(
         scheds
             .iter()
             .zip(notifies.iter())
-            .map(|(scheduler, notify)| crate::io::SelectedTraceDeliveredRoute {
-                sender: scheduler.trace_delivered_participant_sender(),
-                notify: Arc::clone(notify),
-            })
+            .map(
+                |(scheduler, notify)| crate::io::SelectedTraceDeliveredRoute {
+                    sender: scheduler.trace_delivered_participant_sender(),
+                    notify: Arc::clone(notify),
+                },
+            )
             .collect::<Vec<_>>(),
     );
     let query_senders: Vec<_> = scheds

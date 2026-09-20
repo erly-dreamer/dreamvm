@@ -1398,6 +1398,41 @@ impl ProcessTermScope<'_> {
             )
     }
 
+    /// Collect a running process while retaining current lexical authority
+    /// through yielding-map postcollection refresh.
+    #[doc(hidden)]
+    pub fn collect_with_region_root_inventory_and_max_heap_semantics_lexical<
+        'roots,
+        InventoryError,
+    >(
+        &mut self,
+        lease: &SchedulerTermLease,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        kind: RegionSetCollectionKind,
+        min_heap_size: usize,
+        reserved_young_words: usize,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (
+                Rootset<'roots>,
+                ProcessRegionPostCollection<'roots>,
+                Option<RegionSetCollectionRootRange>,
+            ),
+            InventoryError,
+        >,
+    ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        self.heap
+            .collect_with_region_root_inventory_and_max_heap_semantics_lexical(
+                lease,
+                capability,
+                kind,
+                min_heap_size,
+                reserved_young_words,
+                build,
+            )
+    }
+
     /// Construct the nil immediate in this process scope.
     #[must_use]
     pub const fn nil(&self) -> ExecutionWord {
@@ -1965,6 +2000,61 @@ impl ProcessTermScope<'_> {
             .region_set
             .fulfill_map_update_resident_semantic_root(
                 lease,
+                source,
+                update_generation,
+                source_role,
+                need,
+                target,
+            )
+            .map_err(ProcessRegionMapUpdateSemanticRootFailure::Resolve)?;
+        drop(roots);
+        Ok(retained)
+    }
+
+    /// Resolve one lexical resident-map child through the complete stopped
+    /// root inventory and exact current activated-module authority.
+    #[doc(hidden)]
+    pub fn fulfill_lexical_map_update_resident_semantic_root<'roots, Retained, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        update_generation: u64,
+        source_role: usize,
+        need: &PreparedMapUpdateResidentSemanticRootNeed,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (Rootset<'roots>, Retained, usize, usize),
+            InventoryError,
+        >,
+    ) -> Result<Retained, ProcessRegionMapUpdateSemanticRootFailure<InventoryError>> {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionMapUpdateSemanticRootFailure::TermDomain)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let (mut roots, retained, source_ordinal, target_ordinal) =
+            build(&mut admission).map_err(ProcessRegionMapUpdateSemanticRootFailure::Inventory)?;
+        drop(admission);
+        if source_ordinal == target_ordinal {
+            return Err(ProcessRegionMapUpdateSemanticRootFailure::RootOrdinal);
+        }
+        let source = roots
+            .copied_word(source_ordinal)
+            .ok_or(ProcessRegionMapUpdateSemanticRootFailure::RootOrdinal)?;
+        let target = roots
+            .slot_mut(target_ordinal)
+            .ok_or(ProcessRegionMapUpdateSemanticRootFailure::RootOrdinal)?;
+        self.heap
+            .region_set
+            .fulfill_lexical_map_update_resident_semantic_root(
+                lease,
+                capability,
                 source,
                 update_generation,
                 source_role,
@@ -4649,7 +4739,15 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
         self
     }
 
-    fn run(self, owner: &RegionSetOwner, lease: &SchedulerTermLease, rewritten: &[ExecutionWord]) {
+    fn run(
+        self,
+        owner: &RegionSetOwner,
+        lease: &SchedulerTermLease,
+        yielding_map_capability: Option<
+            &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        >,
+        rewritten: &[ExecutionWord],
+    ) {
         if let Some(map_update) = self.map_update {
             let category_len = map_update
                 .roots_len
@@ -4726,6 +4824,14 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
                 )
                 .expect("postcollection lexical semantic refresh is allocation-free");
         }
+        let yielding_map_capability = if self.yielding_map_snapshots.is_empty() {
+            None
+        } else {
+            Some(
+                yielding_map_capability
+                    .expect("a yielding map snapshot retains current lexical authority"),
+            )
+        };
         for snapshot in self.yielding_map_snapshots {
             let source = rewritten
                 .get(snapshot.source_category_ordinal)
@@ -4739,8 +4845,10 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
                 .get(snapshot.semantic_category_start..semantic_end)
                 .expect("verified yielding snapshot semantics remain in rewritten roots");
             owner
-                .refresh_map_update_candidate_semantics_after_collection(
+                .refresh_lexical_map_update_candidate_semantics_after_collection(
                     lease,
+                    yielding_map_capability
+                        .expect("a yielding map snapshot retains current lexical authority"),
                     snapshot.snapshot_generation,
                     snapshot.workspace,
                     core::slice::from_ref(&source),
@@ -5566,7 +5674,7 @@ pub struct ProcessRegionOwnedTermCohortInstallCommit {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl ProcessRegionTermBuilder<'_, '_> {
+impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
     /// Publish one prepared value into an unpublished resident slot.
     ///
     /// Semantic construction and atom resolution completed during preparation.
@@ -5579,6 +5687,32 @@ impl ProcessRegionTermBuilder<'_, '_> {
     /// Returns the exact term-build rejection before the RegionSet replacement
     /// is published; roots and all five policy words remain unchanged.
     pub fn build(self) -> Result<ProcessRegionTermBuildCommit, RegionSetTermBuildRejection> {
+        self.build_inner(None)
+    }
+
+    /// Publish one prepared value and refresh active yielding-map semantics.
+    ///
+    /// This purpose-private sibling is used only when the complete admitted
+    /// root inventory retains a lexical yielding-map snapshot. The refresh
+    /// runs after a successful owner replacement and after every admitted root
+    /// slot has been rewritten. A rejected build publishes nothing and never
+    /// consumes the post-rewrite semantic authority.
+    #[doc(hidden)]
+    pub fn build_with_lexical_yielding_map_refresh(
+        self,
+        post_rewrite: ProcessRegionPostCollection<'roots>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+    ) -> Result<ProcessRegionTermBuildCommit, RegionSetTermBuildRejection> {
+        self.build_inner(Some((post_rewrite, capability)))
+    }
+
+    fn build_inner(
+        self,
+        post_rewrite: Option<(
+            ProcessRegionPostCollection<'roots>,
+            &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        )>,
+    ) -> Result<ProcessRegionTermBuildCommit, RegionSetTermBuildRejection> {
         let Self {
             heap,
             lease,
@@ -5599,6 +5733,14 @@ impl ProcessRegionTermBuilder<'_, '_> {
                 .zip(rewritten.iter().take(complete_root_count).copied())
             {
                 **slot = word;
+            }
+            if let Some((post_rewrite, capability)) = post_rewrite {
+                post_rewrite.run(
+                    &heap.region_set,
+                    lease,
+                    Some(capability),
+                    &rewritten[..complete_root_count],
+                );
             }
         }
         heap.settle_region_set_binary_usage(
@@ -7111,6 +7253,9 @@ impl ProcessHeap {
         policy: RegionSetCollectionPolicy,
         roots: &mut Rootset<'_>,
         post_collection: ProcessRegionPostCollection<'_>,
+        yielding_map_capability: Option<
+            &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        >,
     ) -> Result<RegionSetGcCommit, RegionSetCollectionRejection> {
         let RegionSetCollectionPolicy {
             kind,
@@ -7136,7 +7281,7 @@ impl ProcessHeap {
         for (slot, word) in roots.slots_mut().zip(words.iter().copied()) {
             **slot = word;
         }
-        post_collection.run(&self.region_set, lease, &words);
+        post_collection.run(&self.region_set, lease, yielding_map_capability, &words);
         let report = commit.report;
         let semantic_young_before = young_before
             .checked_sub(report.excluded.young_direct_words_before)
@@ -7304,6 +7449,7 @@ impl ProcessHeap {
             },
             &mut roots,
             post_collection,
+            None,
         )
         .map_err(ProcessRegionCollectionFailure::Collection)
     }
@@ -7316,6 +7462,70 @@ impl ProcessHeap {
         kind: RegionSetCollectionKind,
         min_heap_size: usize,
         reserved_young_words: usize,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (
+                Rootset<'roots>,
+                ProcessRegionPostCollection<'roots>,
+                Option<RegionSetCollectionRootRange>,
+            ),
+            InventoryError,
+        >,
+    ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        self.collect_with_region_root_inventory_and_max_heap_semantics_inner(
+            lease,
+            kind,
+            min_heap_size,
+            reserved_young_words,
+            None,
+            build,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn collect_with_region_root_inventory_and_max_heap_semantics_lexical<
+        'roots,
+        InventoryError,
+    >(
+        &mut self,
+        lease: &SchedulerTermLease,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        kind: RegionSetCollectionKind,
+        min_heap_size: usize,
+        reserved_young_words: usize,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (
+                Rootset<'roots>,
+                ProcessRegionPostCollection<'roots>,
+                Option<RegionSetCollectionRootRange>,
+            ),
+            InventoryError,
+        >,
+    ) -> Result<RegionSetGcCommit, ProcessRegionCollectionFailure<InventoryError>> {
+        self.collect_with_region_root_inventory_and_max_heap_semantics_inner(
+            lease,
+            kind,
+            min_heap_size,
+            reserved_young_words,
+            Some(capability),
+            build,
+        )
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn collect_with_region_root_inventory_and_max_heap_semantics_inner<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        min_heap_size: usize,
+        reserved_young_words: usize,
+        yielding_map_capability: Option<
+            &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        >,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<
@@ -7349,6 +7559,7 @@ impl ProcessHeap {
             },
             &mut roots,
             post_collection,
+            yielding_map_capability,
         )
         .map_err(ProcessRegionCollectionFailure::Collection)
     }

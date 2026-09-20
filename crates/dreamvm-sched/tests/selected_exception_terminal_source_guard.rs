@@ -153,6 +153,44 @@ fn selected_unwind_moves_prearmed_marks_only_after_fallible_work() {
 }
 
 #[test]
+fn selected_unwind_preserves_every_live_y_restore_authority_and_scrubs_the_dead_tail() {
+    let root = workspace_root();
+    let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
+    let scrub = rust_item(&interp, "fn scrub_unrestorable_y_tail(");
+    for authority in [
+        ".catch_stack",
+        "frame.y_stack_depth as usize",
+        ".call_stack.iter().map(|frame| frame.caller_y_top)",
+        ".fold(self.y_top, usize::max)",
+    ] {
+        assert!(
+            scrub.contains(authority),
+            "missing Y restore authority: {authority}"
+        );
+    }
+    assert!(scrub.contains("self.scrub_abandoned_y_slots(retained_y_ceiling, self.y_stack.len())"));
+
+    let finish = rust_item(&interp, "pub fn finish_resident_exception_unwind(");
+    let truncate = position(finish, "self.call_stack.truncate(target_call_depth);");
+    let catch_ceiling = position(finish, ".catch_stack");
+    let return_ceiling = position(finish, ".call_stack.iter().map(|frame| frame.caller_y_top)");
+    let scrub_tail = position(
+        finish,
+        "self.scrub_abandoned_y_slots(retained_y_ceiling, self.y_stack.len())",
+    );
+    let publish_watermark = position(finish, "self.y_top = target_y_depth;");
+    assert!(truncate < catch_ceiling);
+    assert!(catch_ceiling < return_ceiling);
+    assert!(return_ceiling < scrub_tail);
+    assert!(scrub_tail < publish_watermark);
+
+    let local = rust_item(&interp, "fn op_deallocate_local(");
+    let ordinary = rust_item(&interp, "fn op_deallocate(");
+    assert!(local.contains("self.process.scrub_unrestorable_y_tail();"));
+    assert!(ordinary.contains("self.process.scrub_unrestorable_y_tail();"));
+}
+
+#[test]
 fn scheduler_sequences_events_before_handler_or_owner_exit() {
     let root = workspace_root();
     let task = read(root.join("crates/dreamvm-sched/src/task.rs"));

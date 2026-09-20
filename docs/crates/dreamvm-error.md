@@ -162,6 +162,17 @@ once when it reports success and not at all when it reports absence; the
 context rejects every contradictory result as `BackendInvariant`. The paired
 form applies the same law to two windows and permits both roots to name the
 same resident value.
+ETF continuations use additional typed projections on that same context. They
+can classify a root, read identity and fun or native-record metadata, retain
+environment and field children, stream bitstring windows, obtain the VM
+identity domain, admit atoms and exports, and recover or save a MagicRef
+association. These operations expose semantic values and fresh root IDs, never
+resident execution words or heap authority. A pending MagicRef save retains
+its reference and payload until the destination confirms publication, and the
+encoder advances its cursor only after that confirmation. Terminal bad option,
+malformed input, and resource-limit results use the same single-use resident
+return or exception settlement as other yielding BIFs.
+
 The binary-window retained-root convenience composes that lexical loan with
 the existing semantic term-plan transaction. Its HRTB callback seals an owned
 plan from the borrowed bytes and the declared local-root cohort, the byte loan

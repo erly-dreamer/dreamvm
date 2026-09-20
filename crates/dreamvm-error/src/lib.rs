@@ -1967,6 +1967,77 @@ pub enum YieldingPortableHashStep {
     Ready { hash: u32, reductions: u32 },
 }
 
+/// ETF atom/float tag generation selected by one yielding encode.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum YieldingEtfMinorVersion {
+    V0,
+    V1,
+    #[default]
+    V2,
+}
+
+/// Scalar options retained by a selected yielding ETF encoder.
+///
+/// Source values and traversal children remain in the process-owned yielding
+/// root slab. This value deliberately carries no term or VM authority.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct YieldingEtfEncodeOptions {
+    pub minor_version: YieldingEtfMinorVersion,
+    pub compression: Option<u8>,
+    pub deterministic: bool,
+    pub local: bool,
+}
+
+/// Scalar options retained by a selected yielding ETF decoder.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct YieldingEtfDecodeOptions {
+    pub safe: bool,
+    pub used: bool,
+    pub max_term_depth: u32,
+    pub max_term_size: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Default for YieldingEtfDecodeOptions {
+    fn default() -> Self {
+        Self {
+            safe: false,
+            used: false,
+            max_term_depth: u32::MAX,
+            max_term_size: 32 * 1024 * 1024,
+        }
+    }
+}
+
+/// One rootless ETF identity projection from a retained resident root.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum YieldingEtfIdentity {
+    Reference(dreamvm_term::Ref),
+    MagicReference {
+        reference: dreamvm_term::Ref,
+        payload: dreamvm_term::MagicPayload,
+    },
+    Port(dreamvm_term::Port),
+    Pid(dreamvm_term::Pid),
+}
+
+/// Admission policy for one selected ETF atom or export effect.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingEtfAdmission {
+    ExistingOnly,
+    ActiveOnly,
+    Admit,
+}
+
 /// Direction through one exact resident map snapshot.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -2135,6 +2206,136 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
+    /// Project the BEAM-visible family of one retained ETF source.
+    fn etf_term_class(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<dreamvm_term::LexicalTermClass, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Project one canonical reference, MagicRef, port, or PID identity.
+    fn etf_identity(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<YieldingEtfIdentity>, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Project one rootless callable header.
+    fn etf_fun_header(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_term::OwnedTermFunHeader>, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Retain one captured fun environment value in a fresh slab slot.
+    fn retain_etf_fun_environment(
+        &mut self,
+        root: YieldingRootId,
+        index: usize,
+    ) -> Result<YieldingRootId, YieldingResumeFailure> {
+        let _ = (root, index);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Project one rootless native-record header.
+    fn etf_native_record_header(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_term::OwnedTermNativeRecordHeader>, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Retain one native-record value in definition order.
+    fn retain_etf_native_record_value(
+        &mut self,
+        root: YieldingRootId,
+        field: &erly_symbols::Atom,
+    ) -> Result<YieldingRootId, YieldingResumeFailure> {
+        let _ = (root, field);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Return the exact significant bit width of a binary or bitstring.
+    fn etf_bitstring_len(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<u64>, YieldingResumeFailure> {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Copy one bounded, left-aligned bit chunk into a host scalar.
+    fn etf_bitstring_chunk(
+        &mut self,
+        root: YieldingRootId,
+        bit_offset: u64,
+        width: u8,
+    ) -> Result<Option<u64>, YieldingResumeFailure> {
+        let _ = (root, bit_offset, width);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Retain one inert nil root for a purpose-local resident accumulator.
+    fn retain_etf_nil_root(&mut self) -> Result<YieldingRootId, YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Clone the canonical VM identity domain used by this resident process.
+    fn etf_identity_domain(
+        &mut self,
+    ) -> Result<dreamvm_term::VmIdentityDomain, YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Resolve one ordered decoder atom effect under scheduler authority.
+    fn resolve_etf_atom(
+        &mut self,
+        atom: &erly_symbols::Atom,
+        admission: YieldingEtfAdmission,
+    ) -> Result<bool, YieldingResumeFailure> {
+        let _ = (atom, admission);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Resolve one ordered decoder export effect under code authority.
+    fn resolve_etf_export(
+        &mut self,
+        module: &erly_symbols::Atom,
+        function: &erly_symbols::Atom,
+        arity: u32,
+        admission: YieldingEtfAdmission,
+    ) -> Result<bool, YieldingResumeFailure> {
+        let _ = (module, function, arity, admission);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Recover one live same-VM MagicRef payload under identity authority.
+    fn recover_etf_magic(
+        &mut self,
+        reference: &dreamvm_term::Ref,
+    ) -> Result<Option<dreamvm_term::MagicPayload>, YieldingResumeFailure> {
+        let _ = reference;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Publish one ordered MagicRef recovery association under scheduler
+    /// authority.
+    fn save_etf_magic_reference(
+        &mut self,
+        reference: &dreamvm_term::Ref,
+        payload: &dreamvm_term::MagicPayload,
+    ) -> Result<bool, YieldingResumeFailure> {
+        let _ = (reference, payload);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Hash one retained root using BEAM exact term semantics.
     fn root_hash(&mut self, root: YieldingRootId) -> Result<u64, YieldingResumeFailure>;
 
@@ -2265,6 +2466,16 @@ pub trait YieldingResumeDestination {
 
     /// Atomically install the canonical `badarg` resident exception.
     fn install_badarg(&mut self) -> Result<(), YieldingResumeFailure>;
+
+    /// Install one canonical `badarg` terminal with EEP-54 `badopt` cause.
+    fn install_badopt(&mut self) -> Result<(), YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
+    /// Atomically install one canonical `error:system_limit` terminal.
+    fn install_system_limit(&mut self) -> Result<(), YieldingResumeFailure> {
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
 
     /// Atomically install one generic `error:Reason` resident exception.
     fn install_error_plan(
@@ -2457,6 +2668,128 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.require_active()?;
         self.destination
             .advance_portable_hash(source, algorithm, work_budget)
+    }
+
+    pub fn etf_term_class(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<dreamvm_term::LexicalTermClass, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.etf_term_class(root)
+    }
+
+    pub fn etf_identity(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<YieldingEtfIdentity>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.etf_identity(root)
+    }
+
+    pub fn etf_fun_header(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_term::OwnedTermFunHeader>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.etf_fun_header(root)
+    }
+
+    pub fn retain_etf_fun_environment(
+        &mut self,
+        root: YieldingRootId,
+        index: usize,
+    ) -> Result<YieldingRootId, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.retain_etf_fun_environment(root, index)
+    }
+
+    pub fn etf_native_record_header(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_term::OwnedTermNativeRecordHeader>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.etf_native_record_header(root)
+    }
+
+    pub fn retain_etf_native_record_value(
+        &mut self,
+        root: YieldingRootId,
+        field: &erly_symbols::Atom,
+    ) -> Result<YieldingRootId, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.retain_etf_native_record_value(root, field)
+    }
+
+    pub fn etf_bitstring_len(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<u64>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.etf_bitstring_len(root)
+    }
+
+    pub fn etf_bitstring_chunk(
+        &mut self,
+        root: YieldingRootId,
+        bit_offset: u64,
+        width: u8,
+    ) -> Result<Option<u64>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .etf_bitstring_chunk(root, bit_offset, width)
+    }
+
+    pub fn retain_etf_nil_root(&mut self) -> Result<YieldingRootId, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.retain_etf_nil_root()
+    }
+
+    pub fn etf_identity_domain(
+        &mut self,
+    ) -> Result<dreamvm_term::VmIdentityDomain, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.etf_identity_domain()
+    }
+
+    pub fn resolve_etf_atom(
+        &mut self,
+        atom: &erly_symbols::Atom,
+        admission: YieldingEtfAdmission,
+    ) -> Result<bool, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.resolve_etf_atom(atom, admission)
+    }
+
+    pub fn resolve_etf_export(
+        &mut self,
+        module: &erly_symbols::Atom,
+        function: &erly_symbols::Atom,
+        arity: u32,
+        admission: YieldingEtfAdmission,
+    ) -> Result<bool, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .resolve_etf_export(module, function, arity, admission)
+    }
+
+    pub fn recover_etf_magic(
+        &mut self,
+        reference: &dreamvm_term::Ref,
+    ) -> Result<Option<dreamvm_term::MagicPayload>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.recover_etf_magic(reference)
+    }
+
+    /// Publish one ordered MagicRef recovery association through the runtime
+    /// identity authority.
+    pub fn save_etf_magic_reference(
+        &mut self,
+        reference: &dreamvm_term::Ref,
+        payload: &dreamvm_term::MagicPayload,
+    ) -> Result<bool, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .save_etf_magic_reference(reference, payload)
     }
 
     /// Hash one retained root using BEAM exact term semantics.
@@ -2841,6 +3174,28 @@ impl<'resume> YieldingResumeContext<'resume> {
         Ok(())
     }
 
+    /// Atomically publish one already prepared destination-local build plan.
+    pub fn return_prepared_term_plan(
+        &mut self,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self
+            .destination
+            .install_term_plan(plan, &[], YieldingBuildTarget::Return)
+        {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Returned;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
     /// Atomically publish one retained root as the final BIF result.
     ///
     /// # Errors
@@ -2865,6 +3220,24 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.require_active()?;
         self.terminal = YieldingResumeTerminal::Failed;
         self.destination.install_badarg()?;
+        self.terminal = YieldingResumeTerminal::Raised;
+        Ok(())
+    }
+
+    /// Atomically raise `badarg` with the canonical EEP-54 `badopt` cause.
+    pub fn raise_badopt(&mut self) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        self.destination.install_badopt()?;
+        self.terminal = YieldingResumeTerminal::Raised;
+        Ok(())
+    }
+
+    /// Atomically raise `system_limit` from the current yielding BIF.
+    pub fn raise_system_limit(&mut self) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        self.destination.install_system_limit()?;
         self.terminal = YieldingResumeTerminal::Raised;
         Ok(())
     }

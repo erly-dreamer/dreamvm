@@ -232,7 +232,7 @@ static REGISTER_STORAGE_PRESSURE_BEAM: &[u8] =
 // Native-boundary attribution fixture. Its add_loop/2 body reaches the static
 // counters:add/3 BIF through CallExt while retaining a local self-tail loop.
 static SUBSYS_COUNTERS_BEAM: &[u8] = include_bytes!("../fixtures/subsys_counters.beam");
-/// Default-profile live and expired counters MagicRef ETF round trip.
+/// Complete ETF-BIF differential, including counters identity and yielding.
 /// See `sources/counters_magic_ref_etf.erl`.
 static COUNTERS_MAGIC_REF_ETF_BEAM: &[u8] =
     include_bytes!("../fixtures/counters_magic_ref_etf.beam");

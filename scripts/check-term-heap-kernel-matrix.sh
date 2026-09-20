@@ -323,6 +323,82 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration,test-observability \
     --test selected_counters_magic_ref_oracle
 require_and_run_exact_test \
+    default_etf_complete_family_calls \
+    complete_etf_family_call_shapes_resolve_to_production_bifs \
+    cargo test -p dreamvm-sched --no-default-features \
+    --test counters_magic_ref_etf_oracle
+require_and_run_exact_test \
+    default_etf_complete_family_otp \
+    complete_etf_family_matches_pinned_otp \
+    cargo test -p dreamvm-sched --no-default-features \
+    --test counters_magic_ref_etf_oracle
+require_and_run_exact_test \
+    default_etf_expired_magic_ref \
+    expired_magic_refs_fall_back_to_ordinary_references \
+    cargo test -p dreamvm-sched --no-default-features \
+    --test counters_magic_ref_etf_oracle
+require_and_run_exact_test \
+    default_etf_options_otp \
+    etf_options_match_pinned_otp_exactly \
+    cargo test -p dreamvm-sched --no-default-features \
+    --test counters_magic_ref_etf_oracle
+require_and_run_exact_test \
+    default_etf_error_otp \
+    etf_normalized_errors_match_pinned_otp_exactly \
+    cargo test -p dreamvm-sched --no-default-features \
+    --test counters_magic_ref_etf_oracle
+cargo test -p dreamvm-bif-erlang --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_yielding_continuation_source_guard
+require_and_run_exact_test \
+    selected_etf_complete_family_calls \
+    complete_etf_family_call_shapes_resolve_to_production_bifs \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test counters_magic_ref_etf_oracle
+require_and_run_exact_test \
+    selected_etf_complete_family_otp \
+    complete_etf_family_matches_pinned_otp \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test counters_magic_ref_etf_oracle
+require_and_run_exact_test \
+    selected_etf_expired_magic_ref \
+    expired_magic_refs_fall_back_to_ordinary_references \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test counters_magic_ref_etf_oracle
+require_and_run_exact_test \
+    selected_etf_options_otp \
+    etf_options_match_pinned_otp_exactly \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test counters_magic_ref_etf_oracle
+require_and_run_exact_test \
+    selected_etf_error_otp \
+    etf_normalized_errors_match_pinned_otp_exactly \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test counters_magic_ref_etf_oracle
+require_and_run_exact_test \
+    selected_etf_cross_owner_magic_ref \
+    selected_etf_preserves_live_magic_ref_across_physical_owners \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test counters_magic_ref_etf_oracle
+require_and_run_exact_test \
+    selected_etf_large_interleaving \
+    selected_large_encode_and_decode_interleave_across_yields \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test counters_magic_ref_etf_oracle
+require_and_run_exact_test \
+    selected_etf_live_holder_gc \
+    selected_large_encode_and_decode_survive_major_gc \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test counters_magic_ref_etf_oracle
+require_and_run_exact_test \
     selected_owner_local_self_send \
     owner_local_self_send_round_trips_without_installing_ingress \
     cargo test -p dreamvm-sched --no-default-features \

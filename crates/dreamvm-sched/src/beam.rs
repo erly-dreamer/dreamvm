@@ -4173,6 +4173,16 @@ impl Scheduler {
         self.kernel.with_resident(pid, inspect)
     }
 
+    /// Observe whether one selected BEAM task retains a resident yielding BIF.
+    ///
+    /// This scalar test projection exposes neither the interpreter nor task
+    /// authority.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_has_resident_yielding_bif(&self, pid: &DreamPid) -> bool {
+        self.kernel.test_has_resident_yielding_bif(pid)
+    }
+
     /// Project selected process-exit trace messages without exporting terms.
     #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
     #[doc(hidden)]
@@ -5173,9 +5183,7 @@ impl Scheduler {
     /// Snapshot this scheduler's selected trace-barrier causal counts.
     #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
     #[doc(hidden)]
-    pub fn test_trace_delivered_observation(
-        &self,
-    ) -> crate::io::SelectedTraceDeliveredObservation {
+    pub fn test_trace_delivered_observation(&self) -> crate::io::SelectedTraceDeliveredObservation {
         self.io.trace_delivered_observation
     }
 
@@ -5370,9 +5378,7 @@ impl Scheduler {
     #[doc(hidden)]
     pub fn install_arrival_cross_sched_outbox(
         &mut self,
-        senders: Vec<
-            dreamvm_resources::cross_sched::Sender<dreamvm_process::ArrivalWakeNotice>,
-        >,
+        senders: Vec<dreamvm_resources::cross_sched::Sender<dreamvm_process::ArrivalWakeNotice>>,
     ) {
         self.kernel
             .state_mut()
@@ -5381,18 +5387,16 @@ impl Scheduler {
 
     /// Whether this scheduler's cross-scheduler inbox is currently empty.
     pub fn cross_sched_inbox_is_empty(&self) -> bool {
-        self.io.sched_inbox_rx.is_empty()
-            && self.io.routed_pid_inbox_rx.is_empty()
-            && {
-                #[cfg(feature = "term-heap-kernel-migration")]
-                {
-                    self.io.arrival_inbox_rx.is_empty()
-                }
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    true
-                }
+        self.io.sched_inbox_rx.is_empty() && self.io.routed_pid_inbox_rx.is_empty() && {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                self.io.arrival_inbox_rx.is_empty()
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                true
+            }
+        }
     }
 
     /// Park the scheduler for up to `max_wait_ms` milliseconds, waking early on

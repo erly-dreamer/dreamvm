@@ -15,11 +15,11 @@
 //! `ProcessKernel`. `SchedulerIo` retains only BEAM-engine I/O state.
 
 use std::collections::HashMap;
-#[cfg(feature = "term-heap-kernel-migration")]
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 #[cfg(feature = "term-heap-kernel-migration")]
 use std::sync::Mutex;
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use dreamvm_node_substrate::NativeApplyPending;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -27,14 +27,14 @@ use dreamvm_node_substrate::{
     SelectedApplyMfaSource, SelectedNativeApplyFunSource, SelectedNativeApplyFunTarget,
 };
 use dreamvm_port::{PortIdGenerator, PortTable};
-use dreamvm_process::RoutedPidSignal;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::ArrivalWakeNotice;
-#[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_resources::cross_sched::{OwnedBatchDrain, PreparedOwnedBatch};
+use dreamvm_process::RoutedPidSignal;
 use dreamvm_resources::cross_sched::{
     Channel, CrossSchedSignal, Receiver as CrossSchedReceiver, Sender as CrossSchedSender,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::cross_sched::{OwnedBatchDrain, PreparedOwnedBatch};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::os_signal_inbox::{SelectedOsSignalDelivery, SelectedOsSignalFrontClaim};
 use dreamvm_resources::{DistInbox, DistInboxReceiver, DistInboxSender};
@@ -207,8 +207,7 @@ impl SelectedTraceDeliveredStart {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-pub(crate) type SelectedTraceDeliveredStartBatch =
-    PreparedOwnedBatch<SelectedTraceDeliveredStart>;
+pub(crate) type SelectedTraceDeliveredStartBatch = PreparedOwnedBatch<SelectedTraceDeliveredStart>;
 
 /// Test-only causal counts for one scheduler's selected trace barriers.
 #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
@@ -741,19 +740,16 @@ pub struct SchedulerIo {
 
     /// Purpose-specific participant lane owned by this physical scheduler.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) trace_delivered_participant_tx:
-        CrossSchedSender<SelectedTraceDeliveredParticipant>,
+    pub(crate) trace_delivered_participant_tx: CrossSchedSender<SelectedTraceDeliveredParticipant>,
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) trace_delivered_participant_rx:
         CrossSchedReceiver<SelectedTraceDeliveredParticipant>,
 
     /// Successful or failed barrier completions returned to this origin.
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) trace_delivered_completion_tx:
-        CrossSchedSender<SelectedTraceDeliveredCompletion>,
+    pub(crate) trace_delivered_completion_tx: CrossSchedSender<SelectedTraceDeliveredCompletion>,
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) trace_delivered_completion_rx:
-        CrossSchedReceiver<SelectedTraceDeliveredCompletion>,
+    pub(crate) trace_delivered_completion_rx: CrossSchedReceiver<SelectedTraceDeliveredCompletion>,
 
     /// Every physical scheduler route, including self and offline workers.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -1396,10 +1392,7 @@ impl SchedulerIo {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub(crate) fn commit_trace_delivered_start(
-        &self,
-        batch: SelectedTraceDeliveredStartBatch,
-    ) {
+    pub(crate) fn commit_trace_delivered_start(&self, batch: SelectedTraceDeliveredStartBatch) {
         let _ = self.trace_delivered_start_tx.commit_prepared(batch);
         self.sched_inbox_notify.notify_one();
     }

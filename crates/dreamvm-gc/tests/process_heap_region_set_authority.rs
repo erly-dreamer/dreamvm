@@ -1131,7 +1131,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                 ),
                 (
                     "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
-                    34,
+                    35,
                 ),
                 (
                     "crates/dreamvm-term/src/execution_word/term_domain/module_literal.rs"
@@ -1304,7 +1304,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                     "crates/dreamvm-resources/src/socket_delivery.rs".to_owned(),
                     1,
                 ),
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 14),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 15),
                 ("crates/dreamvm-sched/src/root_inventory.rs".to_owned(), 1),
                 (
                     "crates/dreamvm-sched/tests/selected_apply_badarg_source_guard.rs".to_owned(),
@@ -1660,7 +1660,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         (
             concat!("install_resident_", "exception("),
             BTreeMap::from([
-                ("crates/dreamvm-interp/src/lib.rs".to_owned(), 12),
+                ("crates/dreamvm-interp/src/lib.rs".to_owned(), 13),
                 ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 2),
                 (
                     "crates/dreamvm-sched/tests/selected_exception_terminal_source_guard.rs"

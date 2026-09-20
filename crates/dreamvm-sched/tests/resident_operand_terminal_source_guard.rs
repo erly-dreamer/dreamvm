@@ -137,6 +137,66 @@ fn operand_commit_retains_every_owner_until_infallible_publication() {
 }
 
 #[test]
+fn literal_move_retires_only_its_proven_overwrite_destination() {
+    let root = workspace_root();
+    let interp = read(root.join("crates/dreamvm-interp/src/lib.rs"));
+    let prepare = rust_item(&interp, "fn prepare_operand(");
+
+    let register_arm = position(prepare, "Operand::Register(reg @ Register::X(index))");
+    let literal_arm = position(prepare, "Operand::Literal(value)");
+    let reserve_destination = position(
+        &prepare[literal_arm..],
+        "let destination = self.reserve_operand_destination(destination)?",
+    ) + literal_arm;
+    let validate_plan =
+        position(&prepare[literal_arm..], "let plan = match value.as_ref()") + literal_arm;
+    let generation = position(
+        &prepare[literal_arm..],
+        "let generation = self\n                    .next_resident_operand_generation",
+    ) + literal_arm;
+    let reserve_holder = position(&prepare[literal_arm..], ".try_reserve_exact(1)") + literal_arm;
+    let next_generation =
+        position(&prepare[literal_arm..], "let next_generation = generation") + literal_arm;
+    let build_holder = position(
+        &prepare[literal_arm..],
+        "let holder = ResidentOperandCohort",
+    ) + literal_arm;
+    let retire_destination = position(
+        &prepare[literal_arm..],
+        "*self.prepared_operand_destination_slot(destination) = self.nil_word",
+    ) + literal_arm;
+    let publish_generation = position(
+        &prepare[literal_arm..],
+        "self.next_resident_operand_generation = next_generation",
+    ) + literal_arm;
+    let publish_holder = position(
+        &prepare[literal_arm..],
+        "self.resident_operand = Some(holder)",
+    ) + literal_arm;
+    let emit_request = position(
+        &prepare[literal_arm..],
+        "Err(InterpError::OperandMaterializationRequested",
+    ) + literal_arm;
+
+    assert!(register_arm < literal_arm);
+    assert!(!prepare[register_arm..literal_arm].contains("prepared_operand_destination_slot"));
+    assert!(literal_arm < reserve_destination);
+    assert!(reserve_destination < validate_plan);
+    assert!(validate_plan < generation);
+    assert!(generation < reserve_holder);
+    assert!(reserve_holder < next_generation);
+    assert!(next_generation < build_holder);
+    assert!(build_holder < retire_destination);
+    assert!(retire_destination < publish_generation);
+    assert!(publish_generation < publish_holder);
+    assert!(publish_holder < emit_request);
+    assert!(
+        !prepare[retire_destination..emit_request].contains('?'),
+        "no fallible work may follow overwrite retirement before request publication"
+    );
+}
+
+#[test]
 fn materialization_retries_inside_the_withdrawn_slot() {
     let root = workspace_root();
     let run_loop = read(root.join("crates/dreamvm-sched/src/run_loop/mod.rs"));

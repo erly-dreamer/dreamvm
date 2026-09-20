@@ -556,18 +556,6 @@ first, and then rebuild DREAM against the result.
   signal, returning `badtype` for a non-local-pid shape and `badarg` when the
   target is exiting. Preserve that target-ordering and reply lifecycle rather
   than routing it through the current-process `process_flag/2` settlement.
-- **Route selected counters ETF BIFs through the continuation boundary.**
-  Counters now use a canonical VM-minted MagicRef shell in both heap
-  compositions. Direct ETF encode and decode, plus the selected inbound codec
-  recipe, recover equal identity and shared mutable state only while the
-  original allocation remains live; an expired association yields an ordinary
-  reference and counters operations raise `badarg`. The remaining gap is
-  execution: selected `erlang:term_to_binary/1,2` and
-  `erlang:binary_to_term/1,2` do not yet have continuation-bearing BIF routes.
-  Route them without replaying encode, decode, cost, or atom admission across
-  inventory retry and collection. Pin success, option and malformed-input
-  errors, same-VM live recovery, expired ordinary-reference fallback, and
-  cross-owner transfer with a real BEAM differential against OTP 29.0.5.
 - **Retire physical Y slots for the inline tail-call opcodes.** Source
   `call_last` and `call_ext_last` now carry lowering provenance that lets both
   interpreter paths nil their retired physical Y range before lowering

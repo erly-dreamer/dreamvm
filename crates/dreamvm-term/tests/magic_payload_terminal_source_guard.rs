@@ -124,6 +124,7 @@ fn magic_payload_owns_the_only_magic_program_terminal_firewall() {
         .get(&lifecycle_path)
         .expect("Fragment lifecycle source")
         .raw();
+    let yielding_destination_path = workspace.join("crates/dreamvm-sched/src/process_kernel.rs");
     let magic_production = magic_view
         .production_if_any(&["MagicPayload", "MagicRef"])
         .expect("MagicPayload source must name its authority");
@@ -289,6 +290,43 @@ fn magic_payload_owns_the_only_magic_program_terminal_firewall() {
         for path in authority_sources {
             let source = source_views.get(&path).expect("cached authority source");
             if let Some(production) = source.production_if_any(&["MagicPayload", "MagicRef"]) {
+                if path == yielding_destination_path {
+                    assert_eq!(
+                        production.matches("dreamvm_term::MagicPayload").count(),
+                        2,
+                        "the yielding destination has exactly one recovery result and one save borrow",
+                    );
+                    let destination = rust_source::item(
+                        production,
+                        "impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestination",
+                    );
+                    assert_eq!(destination.matches("dreamvm_term::MagicPayload").count(), 2);
+                    let recover = rust_source::item(&destination, "fn recover_etf_magic(");
+                    assert!(recover.contains(
+                        ") -> Result<Option<dreamvm_term::MagicPayload>, dreamvm_error::YieldingResumeFailure>"
+                    ));
+                    assert!(recover.contains(".identity_domain()"));
+                    assert_eq!(
+                        recover
+                            .matches(".recover_magic_reference(reference)")
+                            .count(),
+                        1
+                    );
+                    let save = rust_source::item(&destination, "fn save_etf_magic_reference(");
+                    assert!(save.contains("payload: &dreamvm_term::MagicPayload"));
+                    assert_eq!(
+                        save.matches("Ok(payload.save_reference(reference).is_ok())")
+                            .count(),
+                        1,
+                    );
+                    assert!(
+                        !names_direct_magic_payload_authority(
+                            &production.replace("dreamvm_term::MagicPayload", "")
+                        ),
+                        "the scheduler may name no Magic payload authority outside the typed yielding destination"
+                    );
+                    continue;
+                }
                 assert!(
                     !names_direct_magic_payload_authority(production),
                     "{} must not gain Magic payload scanning or rejection policy",

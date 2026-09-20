@@ -1076,6 +1076,17 @@ Single and paired binary visitors stay inside this destination scope. The
 paired operation validates both roots before lending either window, including
 when both IDs name the same root.
 
+The selected ETF continuation uses this destination for all four ordinary
+lexical ETF BIFs. Encoding and decoding admit atoms and exports under the
+runtime registries, recover a live same-VM MagicRef through the VM identity
+domain, and save an encoded MagicRef association through the payload's typed
+publication operation. A pending save retains the exact reference and payload
+across retry and advances the encode cursor only after publication succeeds.
+Result and exception construction, including synthetic BIF frames, runs under
+the complete running root inventory. A yielded slice is requeued before any
+ordinary opcode can run, so large encode and decode work interleave without
+replaying a completed slice or visible effect.
+
 The global lock order is:
 
 ```text

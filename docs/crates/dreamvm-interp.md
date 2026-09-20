@@ -931,6 +931,17 @@ callback runs. The paired request validates both IDs first, joins both words in
 one process term scope, and nests their bounded projections so an unavailable
 side invokes no continuation callback. Return builds and late `length/1`
 exceptions settle through the same resident transaction authority.
+Selected ETF continuations retain their original arguments in this slab for
+their entire encode or decode. Fun environments, native-record values, map
+snapshot children, and decoded build roles enter it only through typed
+semantic requests. A caught yielding exception keeps its original arguments
+long enough to build the synthetic MFA frame, while unwind and deallocation
+nil every abandoned physical Y slot before the complete inventory can move.
+The lexical map snapshot uses the exact executing module capability and
+requires the scheduler lease to belong to the same VM before it observes or
+mutates continuation workspace. Flat and HAMT maps therefore survive bounded
+steps and collection without retaining a raw child word or source pointer.
+
 It also admits any unpublished or ready resident operand and module-info
 result, plus the stable source and ordered case cohort for a retried
 `select_val`. Hibernate asserts that all one-shot holders are absent.

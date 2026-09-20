@@ -4240,6 +4240,31 @@ impl ExecutionModuleDispatchBorrow {
     }
 }
 
+/// Move-only authority for one current selected dispatch's lexical semantics.
+///
+/// This token exists only to bridge a stopped scheduler transaction across
+/// the interpreter root split. It owns no term roots and exposes the borrowed
+/// literal capability only through a consuming higher-ranked callback, so the
+/// capability cannot escape or enter continuation state.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "the current dispatch authority must be consumed by one stopped transaction"]
+pub struct CurrentDispatchLiteralSemanticAuthority {
+    owner: ExecutionModuleDispatchBorrow,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl CurrentDispatchLiteralSemanticAuthority {
+    /// Consume this exact dispatch authority while lending its capability.
+    pub fn consume<R>(
+        self,
+        run: impl for<'owner> FnOnce(ActivatedModuleLiteralSemanticCapability<'owner>) -> R,
+    ) -> R {
+        run(self.owner.activated_module().lexical_semantic_capability())
+    }
+}
+
 impl std::ops::Deref for ExecutionModuleDispatchBorrow {
     type Target = DreamModule;
 
@@ -4351,14 +4376,6 @@ impl ExecutionModuleOwner {
             ExecutionModuleOwnerKind::Callable(lease) => lease.module(),
             ExecutionModuleOwnerKind::PendingOnLoad(lease) => lease.module(),
         }
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn with_literal_semantic_capability<R>(
-        &self,
-        read: impl for<'owner> FnOnce(ActivatedModuleLiteralSemanticCapability<'owner>) -> R,
-    ) -> R {
-        read(self.activated_module().lexical_semantic_capability())
     }
 
     fn atom(&self, index: dreamvm_ir::ModuleAtomIndex) -> &AtomIndex {
@@ -11671,16 +11688,31 @@ impl ResidentYieldingRootSlab {
         wrapper_generation: core::num::NonZeroU64,
         start: &dreamvm_error::YieldingBifStart,
         arguments: &[ProcessWord],
+        retain_arguments: bool,
         nil: ProcessWord,
-    ) -> Result<(Self, Vec<dreamvm_error::YieldingRootId>), dreamvm_error::YieldingResumeFailure>
-    {
+    ) -> Result<
+        (
+            Self,
+            Vec<dreamvm_error::YieldingRootId>,
+            Box<[dreamvm_error::YieldingRootId]>,
+        ),
+        dreamvm_error::YieldingResumeFailure,
+    > {
         let root_count = start.root_seed_count();
+        let argument_root_count = if retain_arguments { arguments.len() } else { 0 };
+        let total_root_count = root_count
+            .checked_add(argument_root_count)
+            .ok_or(dreamvm_error::YieldingResumeFailure::Allocation)?;
         let mut slots = Vec::new();
         slots
-            .try_reserve_exact(root_count)
+            .try_reserve_exact(total_root_count)
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
         let mut ids = Vec::new();
         ids.try_reserve_exact(root_count)
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        let mut argument_ids = Vec::new();
+        argument_ids
+            .try_reserve_exact(argument_root_count)
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
         let initial_generation = core::num::NonZeroU64::MIN;
 
@@ -11707,13 +11739,27 @@ impl ResidentYieldingRootSlab {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
         }
 
+        for value in arguments.iter().copied().take(argument_root_count) {
+            let index = slots.len();
+            slots.push(ResidentYieldingRootSlot {
+                generation: initial_generation,
+                value: Some(value),
+            });
+            argument_ids.push(dreamvm_error::YieldingRootId::from_resident_parts(
+                wrapper_generation,
+                index,
+                initial_generation,
+            ));
+        }
+
         Ok((
             Self {
                 wrapper_generation,
                 slots,
-                occupied: root_count,
+                occupied: total_root_count,
             },
             ids,
+            argument_ids.into_boxed_slice(),
         ))
     }
 
@@ -11787,6 +11833,13 @@ impl ResidentYieldingRootSlab {
         source: dreamvm_error::YieldingRootId,
     ) -> Result<dreamvm_error::YieldingRootId, dreamvm_error::YieldingResumeFailure> {
         let value = self.word(source)?;
+        self.insert(value)
+    }
+
+    fn insert(
+        &mut self,
+        value: ProcessWord,
+    ) -> Result<dreamvm_error::YieldingRootId, dreamvm_error::YieldingResumeFailure> {
         if let Some((index, generation)) =
             self.slots.iter().enumerate().find_map(|(index, slot)| {
                 (slot.value.is_none())
@@ -12045,6 +12098,7 @@ mod selected_resident_yielding_root_tests {
                 }],
                 occupied: 0,
             },
+            origin: None,
             map_snapshots: ResidentYieldingMapSnapshotSlab {
                 wrapper_generation: NonZeroU64::new(9).unwrap(),
                 slots: Vec::new(),
@@ -12347,6 +12401,7 @@ mod selected_resident_yielding_snapshot_tests {
                 ],
                 occupied: 2,
             },
+            origin: None,
             map_snapshots: ResidentYieldingMapSnapshotSlab {
                 wrapper_generation: NonZeroU64::new(7).unwrap(),
                 slots: vec![ResidentYieldingMapSnapshotSlot {
@@ -12713,12 +12768,21 @@ impl ResidentYieldingPortableHash {
     }
 }
 
+/// Ordinary lexical BIF identity and original arguments retained for an exact
+/// synthetic exception frame after one or more yielding slices.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ResidentYieldingBifOrigin {
+    bif: BifRef,
+    arguments: Box<[dreamvm_error::YieldingRootId]>,
+}
+
 /// Canonical process-resident owner of one selected yielding continuation and
 /// every value it retains across slices.
 #[cfg(feature = "term-heap-kernel-migration")]
 struct ResidentYieldingBif {
     continuation: Option<Box<dyn dreamvm_error::YieldingBifContinuation>>,
     roots: ResidentYieldingRootSlab,
+    origin: Option<ResidentYieldingBifOrigin>,
     map_snapshots: ResidentYieldingMapSnapshotSlab,
     semantic_pair: ResidentYieldingSemanticPair,
     portable_hash: ResidentYieldingPortableHash,
@@ -12731,16 +12795,26 @@ impl ResidentYieldingBif {
         wrapper_generation: core::num::NonZeroU64,
         start: dreamvm_error::YieldingBifStart,
         arguments: &[ProcessWord],
+        origin_bif: Option<BifRef>,
         nil: ProcessWord,
     ) -> Result<Self, dreamvm_error::YieldingResumeFailure> {
-        let (roots, ids) =
-            ResidentYieldingRootSlab::prepare(wrapper_generation, &start, arguments, nil)?;
+        let (roots, ids, origin_arguments) = ResidentYieldingRootSlab::prepare(
+            wrapper_generation,
+            &start,
+            arguments,
+            origin_bif.is_some(),
+            nil,
+        )?;
         let (map_snapshots, map_snapshot_ids) =
             ResidentYieldingMapSnapshotSlab::prepare(wrapper_generation, &start, &roots, &ids)?;
         let continuation = start.bind(&ids, &map_snapshot_ids)?;
         Ok(Self {
             continuation: Some(continuation),
             roots,
+            origin: origin_bif.map(|bif| ResidentYieldingBifOrigin {
+                bif,
+                arguments: origin_arguments,
+            }),
             map_snapshots,
             semantic_pair: ResidentYieldingSemanticPair::new(),
             portable_hash: ResidentYieldingPortableHash::new(),
@@ -22045,25 +22119,25 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .or(self.module.as_deref())
     }
 
-    /// Lend the exact activated literal authority for the parked instruction.
+    /// Mint one move-only lexical authority for the current selected dispatch.
     ///
-    /// The callback receives the capability of `dispatch_module`, including a
-    /// callable or pending-on-load generation. The home module is consulted
-    /// only before a fresh entry has installed its first dispatch owner. The
-    /// higher-ranked callback prevents either owner or capability from
-    /// escaping into scheduler checkpoint state.
+    /// The scheduler consumes this immediately around one stopped root
+    /// transaction. The token is never installed in interpreter or scheduler
+    /// continuation state.
     #[doc(hidden)]
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub fn with_current_literal_semantic_capability<R>(
+    pub fn current_dispatch_literal_semantic_authority(
         &self,
-        read: impl for<'owner> FnOnce(ActivatedModuleLiteralSemanticCapability<'owner>) -> R,
-    ) -> Option<R> {
-        if let Some(owner) = self.dispatch_module.as_ref() {
-            return Some(owner.with_literal_semantic_capability(read));
-        }
-        self.module
-            .as_deref()
-            .map(|module| read(module.lexical_semantic_capability()))
+    ) -> Option<CurrentDispatchLiteralSemanticAuthority> {
+        let owner = if let Some(owner) = self.dispatch_module.as_ref() {
+            owner.dispatch_borrow()
+        } else {
+            ExecutionModuleOwner::activated(Arc::clone(self.module.as_ref()?)).dispatch_borrow()
+        };
+        Some(CurrentDispatchLiteralSemanticAuthority {
+            owner,
+            _thread_bound: core::marker::PhantomData,
+        })
     }
 
     /// Match the saved instruction-pointer owner against one exact old slot.
@@ -22477,9 +22551,37 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     fn retire_atomic_tail_y_slots(&mut self, words: usize) {
         let old_top = self.y_top;
         let new_top = old_top.saturating_sub(words);
+        self.scrub_abandoned_y_slots(new_top, old_top);
+    }
+
+    /// Replace one permanently abandoned Y range without changing the active
+    /// watermark.
+    ///
+    /// Catch unwinds may restore a watermark above the current one, so their
+    /// latent range must remain intact. Only a range proven to lie below the
+    /// old watermark and above the restored one is dead forever.
+    fn scrub_abandoned_y_slots(&mut self, start: usize, end: usize) {
+        debug_assert!(start <= end);
+        debug_assert!(end <= self.y_stack.len());
         let nil = self.nil_value();
-        for slot in &mut self.y_stack[new_top..old_top] {
+        for slot in &mut self.y_stack[start..end] {
             *slot = nil.clone();
+        }
+    }
+
+    /// Retire only the physical Y tail that no surviving return or catch edge
+    /// can restore.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn scrub_unrestorable_y_tail(&mut self) {
+        let retained_y_ceiling = self
+            .catch_stack
+            .iter()
+            .map(|frame| frame.y_stack_depth as usize)
+            .chain(self.call_stack.iter().map(|frame| frame.caller_y_top))
+            .fold(self.y_top, usize::max);
+        debug_assert!(retained_y_ceiling <= self.y_stack.len());
+        if retained_y_ceiling < self.y_stack.len() {
+            self.scrub_abandoned_y_slots(retained_y_ceiling, self.y_stack.len());
         }
     }
 
@@ -29549,6 +29651,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     return Err(OperandMaterializationFailure::HolderAllocation.into());
                 }
                 values.push(self.nil_word);
+                let next_generation = generation
+                    .get()
+                    .checked_add(1)
+                    .and_then(core::num::NonZeroU64::new);
                 let holder = ResidentOperandCohort {
                     generation,
                     resume_ip,
@@ -29558,10 +29664,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     values: values.into_boxed_slice(),
                     ready: false,
                 };
-                self.next_resident_operand_generation = generation
-                    .get()
-                    .checked_add(1)
-                    .and_then(core::num::NonZeroU64::new);
+
+                // A literal move has no resident register source. Once every
+                // fallible request resource above is ready, the old destination
+                // is semantically dead even while the same instruction waits for
+                // its activated literal. Retire that exact word before publishing
+                // the holder so a preceding live-prefix collection cannot leave a
+                // dead direct word outside the current owner in the complete
+                // suspended root inventory. Register moves, including src == dst,
+                // never enter this branch.
+                *self.prepared_operand_destination_slot(destination) = self.nil_word;
+                self.next_resident_operand_generation = next_generation;
                 self.resident_operand = Some(holder);
                 Err(InterpError::OperandMaterializationRequested {
                     request: OperandMaterializationRequest {
@@ -40291,6 +40404,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     self.ho_caller_modules.truncate(caller_surviving);
                 }
                 self.call_stack.truncate(target_call_depth);
+                let retained_y_ceiling = self
+                    .catch_stack
+                    .iter()
+                    .map(|frame| frame.y_stack_depth as usize)
+                    .chain(self.call_stack.iter().map(|frame| frame.caller_y_top))
+                    .fold(target_y_depth, usize::max);
+                if retained_y_ceiling < self.y_stack.len() {
+                    self.scrub_abandoned_y_slots(retained_y_ceiling, self.y_stack.len());
+                }
                 self.y_top = target_y_depth;
                 self.restore_stack_words(target_stack_words);
                 assert!(self.y_stack.len() >= target_y_depth);
@@ -41263,6 +41385,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             wrapper_generation,
             start,
             &x_regs[..argument_count],
+            None,
             *nil_word,
         )?;
         *next_yielding_bif_generation = wrapper_generation
@@ -41278,6 +41401,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         start: dreamvm_error::YieldingBifStart,
         arguments: &[ProcessWord],
+        origin_bif: Option<BifRef>,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         if self.yielding_bif.is_some() {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
@@ -41285,8 +41409,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let wrapper_generation = self
             .next_yielding_bif_generation
             .ok_or(dreamvm_error::YieldingResumeFailure::GenerationExhausted)?;
-        let candidate =
-            ResidentYieldingBif::prepare(wrapper_generation, start, arguments, self.nil_word)?;
+        let candidate = ResidentYieldingBif::prepare(
+            wrapper_generation,
+            start,
+            arguments,
+            origin_bif,
+            self.nil_word,
+        )?;
         self.next_yielding_bif_generation = wrapper_generation
             .get()
             .checked_add(1)
@@ -41563,6 +41692,301 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .with_term_ref(word, |term| term.as_atom())
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
+    /// Project the exact lexical family of one retained yielding root.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_etf_term_class(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<dreamvm_term::LexicalTermClass, dreamvm_error::YieldingResumeFailure> {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .word(root)?;
+        scope
+            .with_term_ref(word, |term| term.class())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
+    /// Project canonical ETF identity without exposing its resident slot.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_etf_identity(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<Option<dreamvm_error::YieldingEtfIdentity>, dreamvm_error::YieldingResumeFailure>
+    {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .word(root)?;
+        scope
+            .with_term_ref(
+                word,
+                |term| -> Result<
+                    Option<dreamvm_error::YieldingEtfIdentity>,
+                    dreamvm_term::RegionSetTermProjectionRejection,
+                > {
+                    if let Some(reference) = term.with_ordinary_ref(Clone::clone)? {
+                        return Ok(Some(dreamvm_error::YieldingEtfIdentity::Reference(
+                            reference,
+                        )));
+                    }
+                    if let Some((reference, payload)) = term
+                        .with_magic_ref(|reference, payload| (reference.clone(), payload.clone()))?
+                    {
+                        return Ok(Some(dreamvm_error::YieldingEtfIdentity::MagicReference {
+                            reference,
+                            payload,
+                        }));
+                    }
+                    if let Some(port) = term.as_port()? {
+                        return Ok(Some(dreamvm_error::YieldingEtfIdentity::Port(port)));
+                    }
+                    if let Some(pid) = term.with_pid(Clone::clone)? {
+                        return Ok(Some(dreamvm_error::YieldingEtfIdentity::Pid(pid)));
+                    }
+                    Ok(None)
+                },
+            )
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
+    /// Project rootless callable ETF metadata.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_etf_fun_header(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<Option<dreamvm_term::OwnedTermFunHeader>, dreamvm_error::YieldingResumeFailure>
+    {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .word(root)?;
+        scope
+            .with_term_ref(word, |term| {
+                term.fun_metadata().map(|metadata| {
+                    metadata.map(|metadata| dreamvm_term::OwnedTermFunHeader {
+                        kind: metadata.kind(),
+                        module: metadata.module().atom().clone(),
+                        function: metadata.function().atom().clone(),
+                        arity: metadata.arity(),
+                        fun_label: metadata.fun_label(),
+                        index: metadata.index(),
+                        old_index: metadata.old_index(),
+                        old_uniq: metadata.old_uniq(),
+                        new_uniq: metadata.new_uniq().copied(),
+                        creator: metadata.creator().cloned(),
+                        env_len: metadata.environment_len(),
+                    })
+                })
+            })
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
+    /// Retain one callable environment child in the resident root slab.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn retain_resident_yielding_etf_fun_environment(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+        index: usize,
+    ) -> Result<dreamvm_error::YieldingRootId, dreamvm_error::YieldingResumeFailure> {
+        let nil_word = self.nil_word;
+        let wrapper = self
+            .yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        let word = wrapper.roots.word(root)?;
+        let env_len = scope
+            .with_term_ref(word, |term| {
+                term.fun_metadata()
+                    .map(|metadata| metadata.map(|metadata| metadata.environment_len()))
+            })
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .ok_or(dreamvm_error::YieldingResumeFailure::Projection)?;
+        if index >= env_len {
+            return Err(dreamvm_error::YieldingResumeFailure::Projection);
+        }
+        let mut environment = Vec::new();
+        environment
+            .try_reserve_exact(env_len)
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        environment.resize(env_len, nil_word);
+        if !scope
+            .project_fun_environment_into(word, &mut environment)
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+        {
+            return Err(dreamvm_error::YieldingResumeFailure::Projection);
+        }
+        wrapper.roots.insert(environment[index])
+    }
+
+    /// Project rootless definition-order native-record metadata.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_etf_native_record_header(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<
+        Option<dreamvm_term::OwnedTermNativeRecordHeader>,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .word(root)?;
+        scope
+            .with_term_ref(word, |term| {
+                term.with_native_record(|record| {
+                    let mut field_names = Vec::new();
+                    field_names
+                        .try_reserve_exact(record.field_count())
+                        .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+                    for index in 0..record.field_count() {
+                        field_names.push(
+                            record
+                                .field_name(index)
+                                .ok_or(dreamvm_error::YieldingResumeFailure::Projection)?
+                                .clone(),
+                        );
+                    }
+                    Ok(dreamvm_term::OwnedTermNativeRecordHeader {
+                        module: record.module().clone(),
+                        name: record.name().clone(),
+                        is_exported: record.is_exported(),
+                        field_names: field_names.into_boxed_slice(),
+                    })
+                })
+            })
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .transpose()
+    }
+
+    /// Retain one definition-order native-record value in the root slab.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn retain_resident_yielding_etf_native_record_value(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+        field: &dreamvm_term::AtomIndex,
+    ) -> Result<dreamvm_error::YieldingRootId, dreamvm_error::YieldingResumeFailure> {
+        let nil_word = self.nil_word;
+        let wrapper = self
+            .yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        let word = wrapper.roots.word(root)?;
+        let mut output = nil_word;
+        if !scope
+            .project_native_record_fields_into(
+                word,
+                core::slice::from_ref(field),
+                core::slice::from_mut(&mut output),
+            )
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+        {
+            return Err(dreamvm_error::YieldingResumeFailure::Projection);
+        }
+        wrapper.roots.insert(output)
+    }
+
+    /// Project one binary or bitstring extent.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_etf_bitstring_len(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<Option<u64>, dreamvm_error::YieldingResumeFailure> {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .word(root)?;
+        scope
+            .with_term_ref(word, |term| term.bitstring_bit_len())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
+    /// Copy one left-aligned bounded bit chunk into a host scalar.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_etf_bitstring_chunk(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+        bit_offset: u64,
+        width: u8,
+    ) -> Result<Option<u64>, dreamvm_error::YieldingResumeFailure> {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .word(root)?;
+        scope
+            .with_term_ref(
+                word,
+                |term| -> Result<Option<u64>, dreamvm_term::RegionSetTermProjectionRejection> {
+                    let Some(mut source) = term.prepare_binary_match_source()? else {
+                        return Ok(None);
+                    };
+                    if !source.set_bit_position(bit_offset) {
+                        return Ok(None);
+                    }
+                    let Some(dreamvm_term::PreparedResidentBinaryMatchValue::Integer(value)) =
+                        source.get_integer(
+                            u64::from(width),
+                            dreamvm_term::ResidentBinaryMatchFlags::default(),
+                        )
+                    else {
+                        return Ok(None);
+                    };
+                    let (_, digits) = value.to_u64_digits();
+                    Ok((digits.len() <= 1).then(|| digits.first().copied().unwrap_or(0)))
+                },
+            )
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
+    /// Retain an inert nil root for ETF snapshot and traversal state.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn retain_resident_yielding_nil_root(
+        &mut self,
+    ) -> Result<dreamvm_error::YieldingRootId, dreamvm_error::YieldingResumeFailure> {
+        let nil_word = self.nil_word;
+        self.yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .insert(nil_word)
     }
 
     /// Project one retained yielding root as an opaque native resource.
@@ -42715,6 +43139,20 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(dreamvm_error::YieldingResumeFailure::Allocation);
         }
         Ok(ordinals.into_boxed_slice())
+    }
+
+    /// Return the ordinary lexical BIF row and retained original arguments
+    /// paired with this yielding continuation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_bif_origin(
+        &self,
+    ) -> Option<(BifRef, &[dreamvm_error::YieldingRootId])> {
+        self.yielding_bif
+            .as_ref()?
+            .origin
+            .as_ref()
+            .map(|origin| (origin.bif, origin.arguments.as_ref()))
     }
 
     /// Validate one opaque map snapshot and its exact accumulator before the
@@ -53317,6 +53755,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.retire_atomic_tail_y_slots(*n as usize);
         }
         self.process.y_top = self.process.y_top.saturating_sub(*n as usize);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.process.scrub_unrestorable_y_tail();
         self.process
             .shrink_stack_words((*n as usize).saturating_add(1));
         *ip += 1;
@@ -69775,8 +70215,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             },
             ResidentStatelessBifTerminal::Yielding(start) => {
+                let origin_bif = match holder.target {
+                    ResidentBifTarget::Stateless(bif) => Some(bif),
+                    _ => None,
+                };
                 self.process
-                    .install_yielding_bif_from_arguments(start, &holder.arguments)
+                    .install_yielding_bif_from_arguments(start, &holder.arguments, origin_bif)
                     .map_err(|_| ResidentStatelessBifFailure::YieldingAdmission)?;
                 self.process.yielding_bif_dst = holder.destination;
                 self.process.yielding_bif_fail = holder.fail;
@@ -71607,6 +72051,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.retire_atomic_tail_y_slots(*n as usize);
         }
         self.process.y_top = self.process.y_top.saturating_sub(*n as usize);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.process.scrub_unrestorable_y_tail();
         self.process
             .shrink_stack_words((*n as usize).saturating_add(1));
         self.process.ip += 1;
@@ -84571,6 +85017,99 @@ mod tests {
             .finish_owner_minted_value(process.nil_word, process.nil_word)
     }
 
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    fn finish_test_caught_unwind(process: &mut Process, target_y_depth: usize) {
+        let generation = core::num::NonZeroU64::MIN;
+        process.install_resident_exception(inline_test_exception(process));
+        process.pending_resident_exception_unwind = Some(PendingResidentExceptionUnwind {
+            generation,
+            resume_ip: process.ip,
+            handler_ip: Some(0),
+        });
+        let request = ResidentExceptionUnwindRequest {
+            generation,
+            resume_ip: process.ip,
+            exception_root_count: 1,
+            class: dreamvm_error::Class::Error,
+            flags: ExceptionFlags::generic_error(),
+            target: ResidentExceptionUnwindTarget::Caught {
+                handler_ip: 0,
+                handler_owner: None,
+                target_call_depth: 0,
+                target_y_depth,
+                target_stack_words: target_y_depth,
+                abandoned_apply_fun: 0,
+            },
+            exception_trace_start: 0,
+            exception_trace_mark_count: 0,
+            exception_trace_marks: Vec::new(),
+            plan: None,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let proof = dreamvm_term::execution_word_proof();
+        process
+            .finish_resident_exception_unwind(
+                request,
+                [proof.nil(); 4],
+                proof.non_value(),
+                None,
+                None,
+            )
+            .expect("a valid caught resident unwind publishes");
+    }
+
+    /// Caught publication scrubs only the Y tail that no surviving catch or
+    /// return frame can restore. An outer catch may raise the watermark again,
+    /// so its latent values remain exact resident roots.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[test]
+    fn selected_caught_unwind_preserves_restore_ceiling_and_scrubs_only_dead_tail() {
+        let proof = dreamvm_term::execution_word_proof();
+        let mut process = make_process();
+        let preserved = proof.small(42).unwrap();
+        let dead = proof.small(99).unwrap();
+        process.y_stack = vec![proof.nil(), proof.nil(), preserved, dead];
+        process.y_top = 1;
+        process.catch_stack.push(dreamvm_error::CatchFrame {
+            label: 0,
+            stack_depth: 0,
+            y_stack_depth: 3,
+            stack_words: 3,
+            heap_top: 0,
+        });
+
+        finish_test_caught_unwind(&mut process, 3);
+
+        assert_eq!(process.y_top, 3);
+        assert_eq!(process.y_stack[2], preserved);
+        assert_eq!(process.y_stack[3], proof.nil());
+    }
+
+    /// A caught unwind below the active watermark retires every physical Y
+    /// slot above the highest surviving restoration authority.
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[test]
+    fn selected_caught_unwind_scrubs_abandoned_physical_y_tail() {
+        let proof = dreamvm_term::execution_word_proof();
+        let mut process = make_process();
+        let retained = proof.small(7).unwrap();
+        process.y_stack = vec![retained, proof.small(8).unwrap(), proof.small(9).unwrap()];
+        process.y_top = 3;
+        process.catch_stack.push(dreamvm_error::CatchFrame {
+            label: 0,
+            stack_depth: 0,
+            y_stack_depth: 1,
+            stack_words: 1,
+            heap_top: 0,
+        });
+
+        finish_test_caught_unwind(&mut process, 1);
+
+        assert_eq!(process.y_top, 1);
+        assert_eq!(process.y_stack[0], retained);
+        assert_eq!(&process.y_stack[1..], &[proof.nil(), proof.nil()]);
+    }
+
     /// Ready, failed, and requested unwind outcomes all retire the complete
     /// exception holder before the inline suspension becomes catchable.
     #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
@@ -90293,6 +90832,96 @@ mod tests {
 
     fn make_process() -> Process {
         Process::new(test_pid())
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[test]
+    fn literal_move_retires_only_its_prepared_destination_before_suspension() {
+        let module = minimal_module(vec![Instruction::Return]);
+        let owner = ExecutionModuleOwner::activated(module);
+        let proof = dreamvm_term::execution_word_proof();
+        let old = proof.small(41).expect("41 is an immediate");
+        let replacement = proof.small(7).expect("7 is an immediate");
+
+        let mut literal = make_process();
+        literal.x_regs[1] = old;
+        let resume_ip = literal.ip;
+        let error = match literal.prepare_operand(
+            &Operand::Literal(Box::new(ModuleValue::Small(7))),
+            Register::X(1),
+            owner.dispatch_borrow(),
+            resume_ip,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("a compound literal move suspends for resident materialization"),
+        };
+        let InterpError::OperandMaterializationRequested { request } = error else {
+            panic!("a compound literal move emits its exact materialization request")
+        };
+        let generation = request.generation;
+
+        assert_eq!(
+            literal.x_regs[1], literal.nil_word,
+            "the overwrite-dead destination is inventory-safe before suspension"
+        );
+        assert_eq!(
+            literal
+                .resident_operand
+                .as_ref()
+                .expect("the request retains one resident holder")
+                .generation,
+            generation,
+        );
+        literal
+            .prepare_resident_operand_target(&request)
+            .expect("the unchanged request validates across a scheduler retry");
+        assert_eq!(literal.x_regs[1], literal.nil_word);
+
+        {
+            let holder = literal
+                .resident_operand
+                .as_mut()
+                .expect("the scheduler publishes into the retained holder");
+            holder.values[0] = replacement;
+            holder.ready = true;
+        }
+        let prepared = literal
+            .prepare_operand(
+                &Operand::Literal(Box::new(ModuleValue::Small(7))),
+                Register::X(1),
+                owner.dispatch_borrow(),
+                resume_ip,
+            )
+            .expect("same-IP replay consumes the ready holder");
+        assert!(matches!(
+            prepared,
+            PreparedOperand::Resident {
+                generation: candidate
+            } if candidate == generation
+        ));
+        literal
+            .publish_prepared_operand(prepared, Register::X(1))
+            .expect("ready publication is infallible");
+        assert_eq!(literal.x_regs[1], replacement);
+        assert!(literal.resident_operand.is_none());
+
+        let mut register = make_process();
+        register.x_regs[0] = old;
+        let resume_ip = register.ip;
+        let prepared = register
+            .prepare_operand(
+                &Operand::Register(Register::X(0)),
+                Register::X(0),
+                owner.dispatch_borrow(),
+                resume_ip,
+            )
+            .expect("a register move never opens resident materialization");
+        assert!(matches!(
+            prepared,
+            PreparedOperand::Register(Register::X(0))
+        ));
+        assert_eq!(register.x_regs[0], old, "source aliases remain untouched");
+        assert!(register.resident_operand.is_none());
     }
 
     #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]

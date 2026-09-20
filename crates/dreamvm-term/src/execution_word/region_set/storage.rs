@@ -3869,6 +3869,7 @@ pub struct PreparedMapUpdateCandidateSemanticWorkspace {
     resident_identities: HashMap<LiveSemanticObject, usize>,
     resident_roles: Vec<usize>,
     pending_resident_identity_capacity: bool,
+    flat_snapshot_entry: Option<PreparedMapUpdateFlatSnapshotEntry>,
     hybrid_schedules: Vec<PreparedMapUpdateHybridSchedule>,
     hybrid_schedule_indices: HashMap<usize, usize>,
     pending_hybrid_schedule: Option<PreparedMapUpdatePendingHybridSchedule>,
@@ -3958,11 +3959,11 @@ pub enum PreparedResidentMapSnapshotOrder {
     ExactKey,
 }
 
-/// Source-free checkpoint for one entry in a resident map snapshot.
+/// Source-free entry for one resident map snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct PreparedResidentMapSnapshotEntry {
-    checkpoint: PreparedMapUpdateHybridEntryCheckpoint,
+    checkpoint: Option<PreparedMapUpdateHybridEntryCheckpoint>,
     key_role: Option<usize>,
     value_role: Option<usize>,
 }
@@ -3972,20 +3973,20 @@ impl PreparedResidentMapSnapshotEntry {
     #[must_use]
     pub const fn base_checkpoint(self) -> Option<RegionSetPersistentMapSnapshotCheckpoint> {
         match self.checkpoint {
-            PreparedMapUpdateHybridEntryCheckpoint::Base(inner) => {
+            Some(PreparedMapUpdateHybridEntryCheckpoint::Base(inner)) => {
                 Some(RegionSetPersistentMapSnapshotCheckpoint { inner })
             }
-            PreparedMapUpdateHybridEntryCheckpoint::Overlay(_) => None,
+            Some(PreparedMapUpdateHybridEntryCheckpoint::Overlay(_)) | None => None,
         }
     }
 
-    /// Return an inventoried key role when this is a resident-overlay entry.
+    /// Return an inventoried key role when this is a resident entry.
     #[must_use]
     pub const fn key_role(self) -> Option<usize> {
         self.key_role
     }
 
-    /// Return an inventoried value role when this is a resident-overlay entry.
+    /// Return an inventoried value role when this is a resident entry.
     #[must_use]
     pub const fn value_role(self) -> Option<usize> {
         self.value_role
@@ -6296,6 +6297,34 @@ struct PreparedMapUpdateHybridScheduleEntry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreparedMapUpdateFlatSnapshotEntry {
+    parent_role: usize,
+    pair: usize,
+    pair_count: usize,
+    key_role: Option<usize>,
+    value_role: Option<usize>,
+}
+
+impl PreparedMapUpdateFlatSnapshotEntry {
+    fn role_mut(&mut self, side: PreparedMapUpdateHybridEntrySide) -> &mut Option<usize> {
+        match side {
+            PreparedMapUpdateHybridEntrySide::Key => &mut self.key_role,
+            PreparedMapUpdateHybridEntrySide::Value => &mut self.value_role,
+        }
+    }
+
+    const fn is_ready(self, role: RegionSetPersistentMapSnapshotRole) -> bool {
+        match role {
+            RegionSetPersistentMapSnapshotRole::Association => {
+                self.key_role.is_some() && self.value_role.is_some()
+            }
+            RegionSetPersistentMapSnapshotRole::Key => self.key_role.is_some(),
+            RegionSetPersistentMapSnapshotRole::Value => self.value_role.is_some(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreparedMapUpdateHybridScheduleState {
     DiscoverBase(PersistentMapSnapshotCheckpoint),
     DiscoverOverlay {
@@ -6380,6 +6409,12 @@ enum PreparedMapUpdateResidentSemanticRootLocus {
         checkpoint: PreparedMapUpdateHybridEntryCheckpoint,
         version: PreparedMapUpdateHybridVersion,
     },
+    FlatSnapshotEntry {
+        parent_role: usize,
+        pair: usize,
+        pair_count: usize,
+        side: PreparedMapUpdateHybridEntrySide,
+    },
     FlatEntry {
         parent_role: usize,
         pair: usize,
@@ -6415,6 +6450,11 @@ impl core::fmt::Debug for PreparedMapUpdateResidentSemanticRootNeed {
                         pair,
                         ..
                     } => ("snapshot-entry", parent_role.saturating_add(pair)),
+                    PreparedMapUpdateResidentSemanticRootLocus::FlatSnapshotEntry {
+                        parent_role,
+                        pair,
+                        ..
+                    } => ("flat-snapshot-entry", parent_role.saturating_add(pair)),
                     PreparedMapUpdateResidentSemanticRootLocus::FlatEntry {
                         parent_role,
                         pair,
@@ -6564,6 +6604,25 @@ impl PreparedMapUpdateResidentSemanticRootNeed {
                         && left_version.same_action_receipt(right_version)
                 }
                 (
+                    PreparedMapUpdateResidentSemanticRootLocus::FlatSnapshotEntry {
+                        parent_role: left_parent,
+                        pair: left_pair,
+                        pair_count: left_count,
+                        side: left_side,
+                    },
+                    PreparedMapUpdateResidentSemanticRootLocus::FlatSnapshotEntry {
+                        parent_role: right_parent,
+                        pair: right_pair,
+                        pair_count: right_count,
+                        side: right_side,
+                    },
+                ) => {
+                    left_parent == right_parent
+                        && left_pair == right_pair
+                        && left_count == right_count
+                        && left_side == right_side
+                }
+                (
                     PreparedMapUpdateResidentSemanticRootLocus::FlatEntry {
                         parent_role: left_parent,
                         pair: left_pair,
@@ -6646,6 +6705,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             resident_identities: HashMap::new(),
             resident_roles: Vec::new(),
             pending_resident_identity_capacity: false,
+            flat_snapshot_entry: None,
             hybrid_schedules: Vec::new(),
             hybrid_schedule_indices: HashMap::new(),
             pending_hybrid_schedule: None,
@@ -6677,6 +6737,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         self.resident_identities.clear();
         self.resident_roles.clear();
         self.pending_resident_identity_capacity = false;
+        self.flat_snapshot_entry = None;
         self.hybrid_schedules.clear();
         self.hybrid_schedule_indices.clear();
         self.pending_hybrid_schedule = None;
@@ -6708,6 +6769,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             && self.resident_identities.is_empty()
             && self.resident_roles.is_empty()
             && !self.pending_resident_identity_capacity
+            && self.flat_snapshot_entry.is_none()
             && self.hybrid_schedules.is_empty()
             && self.hybrid_schedule_indices.is_empty()
             && self.pending_hybrid_schedule.is_none()
@@ -6727,6 +6789,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         self.resident_identities.clear();
         self.resident_roles.clear();
         self.pending_resident_identity_capacity = false;
+        self.flat_snapshot_entry = None;
         self.hybrid_schedules.clear();
         self.hybrid_schedule_indices.clear();
         self.pending_hybrid_schedule = None;
@@ -7016,6 +7079,24 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
             }
         }
+        if let Some(entry) = self.flat_snapshot_entry {
+            let valid = roots
+                .word(entry.parent_role)
+                .and_then(|word| owner.map_update_flat_descriptor(word))
+                .is_some_and(|(_, descriptor)| {
+                    descriptor.order == FlatMapPhysicalOrder::CanonicalAtBuild
+                        && descriptor.pair_count == entry.pair_count
+                        && entry.pair < entry.pair_count
+                });
+            if !valid {
+                return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+            }
+            for role in [entry.key_role, entry.value_role].into_iter().flatten() {
+                if roots.word(role).is_none() {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
+                }
+            }
+        }
         for schedule in &mut self.hybrid_schedules {
             Self::refresh_hybrid_schedule_after_collection(owner, roots, schedule)?;
             if let Some(operation) = schedule.order_semantic.operation.as_mut() {
@@ -7066,6 +7147,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         if let Some(operation) = self.semantic.operation.as_mut() {
             operation.identity = observed.clone();
         } else if self.resident_roles.is_empty()
+            && self.flat_snapshot_entry.is_none()
             && self.hybrid_schedules.is_empty()
             && self.pending_hybrid_schedule.is_none()
         {
@@ -7106,6 +7188,92 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         self.resident_roles.push(role);
         self.resident_identities.insert(object, role);
         Ok(PreparedResidentRoleCanonicalization::Canonical(role))
+    }
+
+    fn step_flat_snapshot(
+        &mut self,
+        update_generation: u64,
+        parent_role: usize,
+        pair: usize,
+        pair_count: usize,
+        role: RegionSetPersistentMapSnapshotRole,
+        has_more: bool,
+    ) -> Result<PreparedResidentMapSnapshotProgress, PreparedMapUpdateSemanticPlanRejection> {
+        if pair >= pair_count
+            || !self.hybrid_schedules.is_empty()
+            || !self.hybrid_schedule_indices.is_empty()
+            || self.pending_hybrid_schedule.is_some()
+        {
+            return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+        }
+        let same_entry = self.flat_snapshot_entry.is_some_and(|entry| {
+            entry.parent_role == parent_role && entry.pair == pair && entry.pair_count == pair_count
+        });
+        if !same_entry {
+            if self.pending_resident_root.is_some() || self.pending_resident_role.is_some() {
+                return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+            }
+            self.flat_snapshot_entry = Some(PreparedMapUpdateFlatSnapshotEntry {
+                parent_role,
+                pair,
+                pair_count,
+                key_role: None,
+                value_role: None,
+            });
+        }
+        let entry = self
+            .flat_snapshot_entry
+            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+        let needed_side = match role {
+            RegionSetPersistentMapSnapshotRole::Association if entry.key_role.is_none() => {
+                Some(PreparedMapUpdateHybridEntrySide::Key)
+            }
+            RegionSetPersistentMapSnapshotRole::Association if entry.value_role.is_none() => {
+                Some(PreparedMapUpdateHybridEntrySide::Value)
+            }
+            RegionSetPersistentMapSnapshotRole::Key if entry.key_role.is_none() => {
+                Some(PreparedMapUpdateHybridEntrySide::Key)
+            }
+            RegionSetPersistentMapSnapshotRole::Value if entry.value_role.is_none() => {
+                Some(PreparedMapUpdateHybridEntrySide::Value)
+            }
+            _ => None,
+        };
+        if let Some(side) = needed_side {
+            let need = PreparedMapUpdateResidentSemanticRootNeed {
+                update_generation,
+                source_role: parent_role,
+                locus: PreparedMapUpdateResidentSemanticRootLocus::FlatSnapshotEntry {
+                    parent_role,
+                    pair,
+                    pair_count,
+                    side,
+                },
+            };
+            match self.pending_resident_root.as_ref() {
+                None => self.pending_resident_root = Some(need.clone()),
+                Some(pending) if pending.matches(&need) => {}
+                Some(_) => return Err(PreparedMapUpdateSemanticPlanRejection::Candidate),
+            }
+            return Ok(
+                PreparedResidentMapSnapshotProgress::NeedResidentSemanticRoot {
+                    work_charged: 0,
+                    need,
+                },
+            );
+        }
+        if !entry.is_ready(role) {
+            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+        }
+        Ok(PreparedResidentMapSnapshotProgress::Ready {
+            work_charged: 0,
+            entry: PreparedResidentMapSnapshotEntry {
+                checkpoint: None,
+                key_role: entry.key_role,
+                value_role: entry.value_role,
+            },
+            has_more,
+        })
     }
 
     fn step_hybrid_schedule(
@@ -8069,6 +8237,30 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         {
             return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
         }
+        if let PreparedMapUpdateResidentSemanticRootLocus::FlatSnapshotEntry {
+            parent_role,
+            pair,
+            pair_count,
+            side,
+        } = &need.locus
+        {
+            let entry = self
+                .flat_snapshot_entry
+                .as_mut()
+                .filter(|entry| {
+                    entry.parent_role == *parent_role
+                        && entry.pair == *pair
+                        && entry.pair_count == *pair_count
+                })
+                .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+            let role = entry.role_mut(*side);
+            if role.is_some() {
+                return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+            }
+            *role = Some(child_role);
+            self.pending_resident_role = Some(child_role);
+            return Ok(());
+        }
         if let PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry {
             parent_role,
             pair,
@@ -8175,6 +8367,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             }
             PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate { .. }
             | PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry { .. }
+            | PreparedMapUpdateResidentSemanticRootLocus::FlatSnapshotEntry { .. }
             | PreparedMapUpdateResidentSemanticRootLocus::FlatEntry { .. } => {
                 return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
             }
@@ -8225,6 +8418,27 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     }
 
     fn replace_pending_resident_role(&mut self, from: usize, to: usize) -> bool {
+        if let Some(PreparedMapUpdateResidentSemanticRootLocus::FlatSnapshotEntry {
+            parent_role,
+            pair,
+            pair_count,
+            side,
+        }) = self.pending_resident_root.as_ref().map(|need| &need.locus)
+        {
+            let Some(entry) = self.flat_snapshot_entry.as_mut().filter(|entry| {
+                entry.parent_role == *parent_role
+                    && entry.pair == *pair
+                    && entry.pair_count == *pair_count
+            }) else {
+                return false;
+            };
+            let role = entry.role_mut(*side);
+            if *role != Some(from) {
+                return false;
+            }
+            *role = Some(to);
+            return true;
+        }
         if let Some(PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry {
             parent_role,
             pair,
@@ -8304,6 +8518,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 Some(
                     PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate { .. }
                     | PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry { .. }
+                    | PreparedMapUpdateResidentSemanticRootLocus::FlatSnapshotEntry { .. }
                     | PreparedMapUpdateResidentSemanticRootLocus::FlatEntry { .. },
                 ) => (PreparedMapUpdateSemanticTaskTarget::Main, None),
                 None => return false,
@@ -9651,6 +9866,12 @@ impl RegionSetNativeRecordRef<'_> {
     #[must_use]
     pub fn field_count(&self) -> usize {
         self.descriptor.children.len()
+    }
+
+    /// Canonical field identity at one definition-order index.
+    #[must_use]
+    pub fn field_name(&self, index: usize) -> Option<&Atom> {
+        self.descriptor.field_names.get(index).map(AtomIndex::atom)
     }
 
     /// Resolve one canonical field identity to its zero-based value index.
@@ -25357,6 +25578,16 @@ impl RegionSetOwner {
         work_budget: usize,
     ) -> Result<PreparedResidentMapSnapshotProgress, PreparedMapUpdateCandidateSemanticFailure>
     {
+        if !lease.belongs_to_vm(capability.vm()) {
+            return Err(PreparedMapUpdateCandidateSemanticFailure {
+                rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                    PreparedMapUpdateSemanticPlanRejection::TermDomain(
+                        TermDomainClockRejection::DomainMismatch,
+                    ),
+                ),
+                work_charged: 0,
+            });
+        }
         self.start_or_resume_resident_map_snapshot_inner(
             lease,
             snapshot_generation,
@@ -25443,7 +25674,11 @@ impl RegionSetOwner {
                 0,
             ));
         }
-        let observed = self.root_scan_identity(lease).map_err(|_| {
+        let observed = match capability {
+            Some(capability) => self.lexical_root_scan_identity(capability.vm()),
+            None => self.root_scan_identity(lease),
+        }
+        .map_err(|_| {
             workspace.clear();
             fail(PreparedMapUpdateSemanticPlanRejection::SourceChanged, 0)
         })?;
@@ -25542,6 +25777,58 @@ impl RegionSetOwner {
                     workspace.clear();
                     return Err(fail(rejection, work_charged));
                 }
+            }
+
+            let source = roots.word(source_role).ok_or_else(|| {
+                workspace.clear();
+                fail(
+                    PreparedMapUpdateSemanticPlanRejection::RoleMismatch,
+                    work_charged,
+                )
+            })?;
+            if let Some((_, descriptor)) = self.map_update_flat_descriptor(source) {
+                if descriptor.order != FlatMapPhysicalOrder::CanonicalAtBuild {
+                    workspace.clear();
+                    return Err(fail(
+                        PreparedMapUpdateSemanticPlanRejection::SourceChanged,
+                        work_charged,
+                    ));
+                }
+                let pair_count = descriptor.pair_count;
+                if position == pair_count {
+                    return Ok(PreparedResidentMapSnapshotProgress::End { work_charged });
+                }
+                if position > pair_count {
+                    workspace.clear();
+                    return Err(fail(
+                        PreparedMapUpdateSemanticPlanRejection::Candidate,
+                        work_charged,
+                    ));
+                }
+                let pair = match direction {
+                    RegionSetPersistentMapSnapshotDirection::Forward => position,
+                    RegionSetPersistentMapSnapshotDirection::Reverse => pair_count - position - 1,
+                };
+                return workspace
+                    .step_flat_snapshot(
+                        snapshot_generation,
+                        source_role,
+                        pair,
+                        pair_count,
+                        role,
+                        position + 1 < pair_count,
+                    )
+                    .map_err(|rejection| {
+                        workspace.clear();
+                        fail(rejection, work_charged)
+                    });
+            }
+            if workspace.flat_snapshot_entry.is_some() {
+                workspace.clear();
+                return Err(fail(
+                    PreparedMapUpdateSemanticPlanRejection::SourceChanged,
+                    work_charged,
+                ));
             }
 
             match workspace.step_hybrid_schedule(
@@ -25751,7 +26038,7 @@ impl RegionSetOwner {
             return Ok(PreparedResidentMapSnapshotProgress::Ready {
                 work_charged,
                 entry: PreparedResidentMapSnapshotEntry {
-                    checkpoint: entry.checkpoint,
+                    checkpoint: Some(entry.checkpoint),
                     key_role: entry.key_role,
                     value_role: entry.value_role,
                 },
@@ -26700,13 +26987,57 @@ impl RegionSetOwner {
         roots: &[ExecutionWord],
         semantic_roots: &[ExecutionWord],
     ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        let roots = PreparedMapUpdateResidentRootSet::new(roots, semantic_roots);
+        Self::validate_map_update_candidate_semantics_refresh(
+            update_generation,
+            workspace,
+            &roots,
+        )?;
+        let observed = self
+            .root_scan_identity(lease)
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+        workspace.refresh_resident_identities_after_collection(self, roots, &observed)
+    }
+
+    /// Rebuild lexical snapshot identities under same-VM scheduler authority.
+    #[doc(hidden)]
+    pub fn refresh_lexical_map_update_candidate_semantics_after_collection(
+        &self,
+        lease: &SchedulerTermLease,
+        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        update_generation: u64,
+        workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: &[ExecutionWord],
+        semantic_roots: &[ExecutionWord],
+    ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        let roots = PreparedMapUpdateResidentRootSet::new(roots, semantic_roots);
+        Self::validate_map_update_candidate_semantics_refresh(
+            update_generation,
+            workspace,
+            &roots,
+        )?;
+        if !lease.belongs_to_vm(capability.vm()) {
+            return Err(PreparedMapUpdateSemanticPlanRejection::TermDomain(
+                TermDomainClockRejection::DomainMismatch,
+            ));
+        }
+        let observed = self
+            .lexical_root_scan_identity(capability.vm())
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+        workspace.refresh_resident_identities_after_collection(self, roots, &observed)
+    }
+
+    fn validate_map_update_candidate_semantics_refresh(
+        update_generation: u64,
+        workspace: &PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: &PreparedMapUpdateResidentRootSet<'_>,
+    ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
         if workspace
             .receipt_update_generation
             .is_some_and(|retained| retained != update_generation)
         {
             return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
         }
-        let roots = PreparedMapUpdateResidentRootSet::new(roots, semantic_roots);
         if workspace.receipt_source.is_some_and(|source| match source {
             PreparedMapUpdateSemanticReceiptSource::ResidentRole(role) => {
                 roots.word(role).is_none()
@@ -26725,10 +27056,7 @@ impl RegionSetOwner {
         }) {
             return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
         }
-        let observed = self
-            .root_scan_identity(lease)
-            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
-        workspace.refresh_resident_identities_after_collection(self, roots, &observed)
+        Ok(())
     }
 
     /// Resolve one current overlay key into an opaque inventoried root.
@@ -26748,16 +27076,89 @@ impl RegionSetOwner {
         need: &PreparedMapUpdateResidentSemanticRootNeed,
         placeholder: &mut ExecutionWord,
     ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        Self::validate_map_update_resident_semantic_root_fulfillment(
+            update_generation,
+            source_role,
+            need,
+            placeholder,
+        )?;
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
+        self.fulfill_map_update_resident_semantic_root_with_identity(
+            &identity,
+            source,
+            source_role,
+            need,
+            placeholder,
+        )
+    }
+
+    /// Resolve one lexical resident map child under same-VM scheduler authority.
+    ///
+    /// A lexical snapshot is admitted by the activated module rather than the
+    /// scheduler's exact term domain. Fulfillment repeats that same authority
+    /// check while still requiring the current scheduler lease to belong to
+    /// the activated module's VM. The source and destination remain confined
+    /// to the caller's stopped root inventory.
+    #[doc(hidden)]
+    pub fn fulfill_lexical_map_update_resident_semantic_root(
+        &self,
+        lease: &SchedulerTermLease,
+        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        need: &PreparedMapUpdateResidentSemanticRootNeed,
+        placeholder: &mut ExecutionWord,
+    ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        Self::validate_map_update_resident_semantic_root_fulfillment(
+            update_generation,
+            source_role,
+            need,
+            placeholder,
+        )?;
+        if !lease.belongs_to_vm(capability.vm()) {
+            return Err(PreparedMapUpdateSemanticPlanRejection::TermDomain(
+                TermDomainClockRejection::DomainMismatch,
+            ));
+        }
+        let identity = self
+            .lexical_root_scan_identity(capability.vm())
+            .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
+        self.fulfill_map_update_resident_semantic_root_with_identity(
+            &identity,
+            source,
+            source_role,
+            need,
+            placeholder,
+        )
+    }
+
+    fn validate_map_update_resident_semantic_root_fulfillment(
+        update_generation: u64,
+        source_role: usize,
+        need: &PreparedMapUpdateResidentSemanticRootNeed,
+        placeholder: &ExecutionWord,
+    ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
         if placeholder.raw() != ExecutionWord::nil().raw() {
             return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
         }
         if update_generation != need.update_generation || source_role != need.source_role {
             return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
         }
-        let identity = self
-            .root_scan_identity(lease)
-            .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
-        self.shallow_validate_root_word(&identity, source)
+        Ok(())
+    }
+
+    fn fulfill_map_update_resident_semantic_root_with_identity(
+        &self,
+        identity: &RegionRootScanIdentity,
+        source: ExecutionWord,
+        source_role: usize,
+        need: &PreparedMapUpdateResidentSemanticRootNeed,
+        placeholder: &mut ExecutionWord,
+    ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        self.shallow_validate_root_word(identity, source)
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
         let word = match &need.locus {
             PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate {
@@ -26895,6 +27296,48 @@ impl RegionSetOwner {
                     .descriptor
                     .child(qualified.offset)
                     .ok_or(PreparedMapUpdateSemanticPlanRejection::BindingExpired)?
+            }
+            PreparedMapUpdateResidentSemanticRootLocus::FlatSnapshotEntry {
+                parent_role,
+                pair,
+                pair_count,
+                side,
+            } => {
+                if *parent_role != source_role || *pair >= *pair_count {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
+                }
+                let semantic = LiveRegionSemanticSource::new(self, source)
+                    .map_err(map_map_update_plan_rejection)?;
+                let SemanticValue::Object(LiveSemanticObject::Resident(
+                    parent @ LiveResidentSemanticObject::Descriptor(reference),
+                )) = semantic
+                    .root_value()
+                    .map_err(map_map_update_plan_rejection)?
+                else {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+                };
+                if reference.kind != DescriptorRecordKind::ResidentFlatMap
+                    || !matches!(
+                        semantic
+                            .resident_object_header(parent)
+                            .map_err(map_map_update_plan_rejection)?,
+                        SemanticObjectHeader::Map {
+                            pair_count: observed,
+                            ..
+                        } if observed == *pair_count
+                    )
+                {
+                    return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+                }
+                let field = match side {
+                    PreparedMapUpdateHybridEntrySide::Key => *pair,
+                    PreparedMapUpdateHybridEntrySide::Value => pair_count
+                        .checked_add(*pair)
+                        .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?,
+                };
+                semantic
+                    .resident_field_word(parent, field)
+                    .map_err(map_map_update_plan_rejection)?
             }
             PreparedMapUpdateResidentSemanticRootLocus::FlatEntry {
                 parent_role,
@@ -43599,6 +44042,17 @@ mod tests {
             }
         }
 
+        fn new_term_domain_in(vm: VmIdentityDomain) -> Self {
+            let (owner, lease) =
+                super::super::super::term_domain::TermDomainOwner::from_runtime_claim(vm.clone());
+            Self {
+                vm,
+                runtime_owner: None,
+                owner,
+                lease,
+            }
+        }
+
         fn terminalize_vm(&mut self) {
             drop(self.runtime_owner.take());
         }
@@ -50567,6 +51021,9 @@ mod tests {
                         assert_eq!(record.name().as_str(), "record_update_name");
                         assert!(record.is_exported());
                         assert_eq!(record.field_count(), 2);
+                        assert_eq!(record.field_name(0).map(Atom::as_str), Some("left"));
+                        assert_eq!(record.field_name(1).map(Atom::as_str), Some("right"));
+                        assert_eq!(record.field_name(2), None);
                         assert_eq!(record.field_index(&Atom::known("left")), Some(0));
                         assert_eq!(record.field_index(&Atom::known("right")), Some(1));
                     })
@@ -71090,8 +71547,9 @@ mod tests {
                             rewritten.origins.lineage.as_ref().unwrap(),
                         ));
                         owner
-                            .refresh_map_update_candidate_semantics_after_collection(
+                            .refresh_lexical_map_update_candidate_semantics_after_collection(
                                 lease,
+                                capability,
                                 generation,
                                 workspace,
                                 roots,
@@ -71113,8 +71571,9 @@ mod tests {
                     }
                     let mut child = ExecutionWord::nil();
                     owner
-                        .fulfill_map_update_resident_semantic_root(
+                        .fulfill_lexical_map_update_resident_semantic_root(
                             lease,
+                            capability,
                             roots[need.source_role()],
                             generation,
                             need.source_role(),
@@ -71158,6 +71617,308 @@ mod tests {
             }
         }
         panic!("resident snapshot did not remain bounded")
+    }
+
+    #[test]
+    fn lexical_flat_snapshot_crosses_same_vm_term_domains_and_collection() {
+        let domain = Domain::new();
+        let foreign = Domain::new_term_domain_in(domain.vm.clone());
+        let cross_vm = Domain::new();
+        let qualification = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&EtfTerm::Nil)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let capability = qualification.lexical_semantic_capability();
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(
+                    ResidentFlatMapDescriptor::new(
+                        3,
+                        FlatMapPhysicalOrder::CanonicalAtBuild,
+                        vec![
+                            ExecutionWord::small(1).unwrap(),
+                            ExecutionWord::small(10).unwrap(),
+                            ExecutionWord::small(2).unwrap(),
+                            ExecutionWord::small(20).unwrap(),
+                            ExecutionWord::small(3).unwrap(),
+                            ExecutionWord::small(30).unwrap(),
+                        ]
+                        .into_boxed_slice(),
+                    )
+                    .unwrap(),
+                ))]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 1,
+            },
+        )
+        .unwrap();
+        let mut cross_vm_workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+        cross_vm_workspace.receipt_update_generation = Some(79);
+        cross_vm_workspace.receipt_source =
+            Some(PreparedMapUpdateSemanticReceiptSource::ResidentRole(0));
+        assert!(matches!(
+            owner.start_or_resume_resident_map_snapshot(
+                &cross_vm.lease,
+                79,
+                &mut cross_vm_workspace,
+                PreparedMapUpdateResidentRootSet::new(&[external_word(1)], &[]),
+                &capability,
+                0,
+                0,
+                RegionSetPersistentMapSnapshotDirection::Forward,
+                RegionSetPersistentMapSnapshotRole::Association,
+                PreparedResidentMapSnapshotOrder::ExactKey,
+                0,
+            ),
+            Err(PreparedMapUpdateCandidateSemanticFailure {
+                rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                    PreparedMapUpdateSemanticPlanRejection::TermDomain(
+                        TermDomainClockRejection::DomainMismatch
+                    )
+                ),
+                work_charged: 0,
+            })
+        ));
+        assert_eq!(
+            cross_vm_workspace.receipt_update_generation,
+            Some(79),
+            "cross-VM rejection precedes workspace clearing"
+        );
+        assert_eq!(
+            cross_vm_workspace.receipt_source,
+            Some(PreparedMapUpdateSemanticReceiptSource::ResidentRole(0)),
+            "cross-VM rejection leaves the retained receipt exact"
+        );
+        let mut stale_roots = vec![external_word(1)];
+        let mut stale_workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+        let mut stale_rejected_bind = false;
+        let mut skip_stale_collection = true;
+        assert!(matches!(
+            finish_resident_snapshot_entry_for_test(
+                &mut owner,
+                &foreign.lease,
+                &capability,
+                80,
+                &mut stale_workspace,
+                &mut stale_roots,
+                0,
+                RegionSetPersistentMapSnapshotDirection::Forward,
+                RegionSetPersistentMapSnapshotRole::Association,
+                PreparedResidentMapSnapshotOrder::ExactKey,
+                &mut stale_rejected_bind,
+                &mut skip_stale_collection,
+            ),
+            PreparedResidentMapSnapshotProgress::Ready { .. }
+        ));
+        owner.advance_scope_epoch_for_test(&domain.lease).unwrap();
+        assert!(matches!(
+            owner.start_or_resume_resident_map_snapshot(
+                &foreign.lease,
+                80,
+                &mut stale_workspace,
+                PreparedMapUpdateResidentRootSet::new(&stale_roots, &[]),
+                &capability,
+                0,
+                1,
+                RegionSetPersistentMapSnapshotDirection::Forward,
+                RegionSetPersistentMapSnapshotRole::Association,
+                PreparedResidentMapSnapshotOrder::ExactKey,
+                1,
+            ),
+            Err(PreparedMapUpdateCandidateSemanticFailure {
+                rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                    PreparedMapUpdateSemanticPlanRejection::SourceChanged
+                ),
+                work_charged: 0,
+            })
+        ));
+
+        let mut roots = vec![external_word(1)];
+        let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+        let mut collected_pending_need = false;
+        let mut observed = Vec::new();
+        for position in 0..3 {
+            let entry = loop {
+                let progress = owner
+                    .start_or_resume_resident_map_snapshot(
+                        &foreign.lease,
+                        81,
+                        &mut workspace,
+                        PreparedMapUpdateResidentRootSet::new(&roots, &[]),
+                        &capability,
+                        0,
+                        position,
+                        RegionSetPersistentMapSnapshotDirection::Forward,
+                        RegionSetPersistentMapSnapshotRole::Association,
+                        PreparedResidentMapSnapshotOrder::ExactKey,
+                        1,
+                    )
+                    .unwrap();
+                match progress {
+                    PreparedResidentMapSnapshotProgress::NeedResidentIdentityCapacity {
+                        work_charged: 0,
+                    } => workspace
+                        .try_reserve_pending_resident_identity_capacity()
+                        .unwrap(),
+                    PreparedResidentMapSnapshotProgress::NeedResidentSemanticRoot {
+                        work_charged: 0,
+                        need,
+                    } => {
+                        if !collected_pending_need {
+                            owner
+                                .compact_stopped_roots(
+                                    &domain.lease,
+                                    RegionSetCollectionKind::Full,
+                                    &mut roots,
+                                )
+                                .unwrap();
+                            owner
+                                .refresh_lexical_map_update_candidate_semantics_after_collection(
+                                    &foreign.lease,
+                                    &capability,
+                                    81,
+                                    &mut workspace,
+                                    &roots,
+                                    &[],
+                                )
+                                .unwrap();
+                            assert!(workspace.expects_resident_semantic_root(&need));
+                            collected_pending_need = true;
+                        }
+                        let mut child = ExecutionWord::nil();
+                        owner
+                            .fulfill_lexical_map_update_resident_semantic_root(
+                                &foreign.lease,
+                                &capability,
+                                roots[need.source_role()],
+                                81,
+                                need.source_role(),
+                                &need,
+                                &mut child,
+                            )
+                            .unwrap();
+                        let child_role = roots.len();
+                        roots.push(child);
+                        workspace
+                            .bind_resident_semantic_root(&need, child_role)
+                            .unwrap();
+                    }
+                    PreparedResidentMapSnapshotProgress::RetireDuplicateResidentRoot {
+                        work_charged: 0,
+                        duplicate_role,
+                        canonical_role,
+                    } => {
+                        assert_eq!(duplicate_role + 1, roots.len());
+                        assert!(canonical_role < duplicate_role);
+                        roots.pop();
+                    }
+                    PreparedResidentMapSnapshotProgress::Ready {
+                        work_charged: 0,
+                        entry,
+                        has_more,
+                    } => {
+                        assert_eq!(has_more, position < 2);
+                        break entry;
+                    }
+                    progress => panic!("flat snapshot returned {progress:?}"),
+                }
+            };
+            assert_eq!(entry.base_checkpoint(), None);
+            let key = roots[entry.key_role().unwrap()].decode().unwrap();
+            let value = roots[entry.value_role().unwrap()].decode().unwrap();
+            observed.push((key, value));
+            if position < 2 {
+                owner.advance_scope_epoch_for_test(&domain.lease).unwrap();
+                owner
+                    .refresh_lexical_map_update_candidate_semantics_after_collection(
+                        &foreign.lease,
+                        &capability,
+                        81,
+                        &mut workspace,
+                        &roots,
+                        &[],
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            observed,
+            vec![
+                (
+                    DecodedExecutionWord::Small(1),
+                    DecodedExecutionWord::Small(10)
+                ),
+                (
+                    DecodedExecutionWord::Small(2),
+                    DecodedExecutionWord::Small(20)
+                ),
+                (
+                    DecodedExecutionWord::Small(3),
+                    DecodedExecutionWord::Small(30)
+                ),
+            ]
+        );
+        assert!(matches!(
+            owner
+                .start_or_resume_resident_map_snapshot(
+                    &foreign.lease,
+                    81,
+                    &mut workspace,
+                    PreparedMapUpdateResidentRootSet::new(&roots, &[]),
+                    &capability,
+                    0,
+                    3,
+                    RegionSetPersistentMapSnapshotDirection::Forward,
+                    RegionSetPersistentMapSnapshotRole::Association,
+                    PreparedResidentMapSnapshotOrder::ExactKey,
+                    1,
+                )
+                .unwrap(),
+            PreparedResidentMapSnapshotProgress::End { work_charged: 0 }
+        ));
+        assert!(collected_pending_need);
+
+        let mut representation_roots = vec![roots[0]];
+        let mut representation = PreparedMapUpdateCandidateSemanticWorkspace::new();
+        let mut rejected_bind = false;
+        let mut skip_hybrid_collection = true;
+        let PreparedResidentMapSnapshotProgress::Ready {
+            entry,
+            has_more: true,
+            ..
+        } = finish_resident_snapshot_entry_for_test(
+            &mut owner,
+            &domain.lease,
+            &capability,
+            82,
+            &mut representation,
+            &mut representation_roots,
+            0,
+            RegionSetPersistentMapSnapshotDirection::Reverse,
+            RegionSetPersistentMapSnapshotRole::Key,
+            PreparedResidentMapSnapshotOrder::Representation,
+            &mut rejected_bind,
+            &mut skip_hybrid_collection,
+        )
+        else {
+            panic!("the reverse representation snapshot must expose its last Flat key")
+        };
+        assert_eq!(entry.base_checkpoint(), None);
+        assert_eq!(entry.value_role(), None);
+        assert_eq!(
+            representation_roots[entry.key_role().unwrap()].decode(),
+            Ok(DecodedExecutionWord::Small(3))
+        );
+
+        owner.close();
     }
 
     #[test]
@@ -71273,11 +72034,11 @@ mod tests {
         );
         assert!(matches!(
             representation[0].checkpoint,
-            PreparedMapUpdateHybridEntryCheckpoint::Base(_)
+            Some(PreparedMapUpdateHybridEntryCheckpoint::Base(_))
         ));
         assert!(matches!(
             representation[1].checkpoint,
-            PreparedMapUpdateHybridEntryCheckpoint::Overlay(_)
+            Some(PreparedMapUpdateHybridEntryCheckpoint::Overlay(_))
         ));
         assert_eq!(
             representation_roots[representation[1].key_role.unwrap()].decode(),
@@ -71291,7 +72052,7 @@ mod tests {
         let (ordered, ordered_roots, _, _) = run(PreparedResidentMapSnapshotOrder::ExactKey);
         assert!(matches!(
             ordered[0].checkpoint,
-            PreparedMapUpdateHybridEntryCheckpoint::Overlay(_)
+            Some(PreparedMapUpdateHybridEntryCheckpoint::Overlay(_))
         ));
         assert_eq!(
             ordered_roots[ordered[0].key_role.unwrap()].decode(),
@@ -71299,7 +72060,7 @@ mod tests {
         );
         assert!(matches!(
             ordered[1].checkpoint,
-            PreparedMapUpdateHybridEntryCheckpoint::Base(_)
+            Some(PreparedMapUpdateHybridEntryCheckpoint::Base(_))
         ));
         owner.close();
     }
@@ -71447,7 +72208,7 @@ mod tests {
             };
             assert!(matches!(
                 entry.checkpoint,
-                PreparedMapUpdateHybridEntryCheckpoint::Base(_)
+                Some(PreparedMapUpdateHybridEntryCheckpoint::Base(_))
             ));
             assert_eq!(entry.key_role, None);
             assert_eq!(entry.value_role, None);

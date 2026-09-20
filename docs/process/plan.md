@@ -33,10 +33,12 @@ lifetime authority. The semantic fixture spine and complete local and
 cross-owner selected counters BIF vertical are now in place. Counters use a
 canonical MagicRef identity with weak same-VM recovery in both heap
 compositions, including the selected inbound codec recipe. The selected BEAM
-ETF BIF routes remain open as a continuation-bearing C1 boundary. The remaining
-work joins the resident mailbox, exact-pid apply, parent publication, fun
-generation, and every native home. Public guides continue to describe current
-helper behavior until the activation and bridge-deletion gates pass. See the
+ETF BIF routes now run through one continuation-bearing C1 boundary with
+bounded encode and decode work, scheduler-owned identity effects, complete
+rooting, and pinned-OTP real-BEAM evidence. The remaining work joins the
+resident mailbox, exact-pid apply, parent publication, fun generation, and
+every native home. Public guides continue to describe current helper behavior
+until the activation and bridge-deletion gates pass. See the
 [process-convergence plan](../plans/rust-beam-process-convergence.md) and its
 [normative design](../design/process/rust-beam-process-convergence.md).
 
@@ -294,9 +296,10 @@ copies only its normalized local reference shell, retains its opaque payload
 through the existing Fragment manifest, and invokes no save or recovery. Both
 Fragment sources remain test-only. Selected counters are a complete local
 production MagicRef holder vertical with canonical reference identity and weak
-same-VM ETF recovery; generic Resource and the remaining MagicRef holder
-integrations stay open. Selected BEAM ETF BIF routing remains a
-continuation-boundary residual.
+same-VM ETF recovery. Its four selected BEAM ETF BIF routes retain bounded
+encode or decode continuations across retry and collection, with
+scheduler-owned atom, export, and MagicRef effects. Generic Resource and the
+remaining MagicRef holder integrations stay open.
 Local identity semantics retain only lifecycle-stable numeric fields. Ordinary
 External identities join an exact Fragment-manifest node-incarnation owner;
 equality, hash, and order observe only their canonical metadata while the

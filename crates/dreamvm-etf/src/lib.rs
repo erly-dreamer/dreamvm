@@ -78,6 +78,134 @@ mod selected_decode;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod selected_encode;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedBlockHash {
+    total_len: usize,
+    seen: usize,
+    a: u32,
+    b: u32,
+    c: u32,
+    buffer: [u8; 12],
+    buffered: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedBlockHash {
+    fn new(seed: u32, total_len: usize) -> Self {
+        Self {
+            total_len,
+            seen: 0,
+            a: 0x9e37_79b9,
+            b: 0x9e37_79b9,
+            c: seed,
+            buffer: [0; 12],
+            buffered: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.seen = self.seen.saturating_add(bytes.len());
+        for byte in bytes {
+            self.buffer[self.buffered] = *byte;
+            self.buffered += 1;
+            if self.buffered == self.buffer.len() {
+                self.a = self.a.wrapping_add(u32::from_le_bytes(
+                    self.buffer[0..4]
+                        .try_into()
+                        .expect("lookup2 word has exact width"),
+                ));
+                self.b = self.b.wrapping_add(u32::from_le_bytes(
+                    self.buffer[4..8]
+                        .try_into()
+                        .expect("lookup2 word has exact width"),
+                ));
+                self.c = self.c.wrapping_add(u32::from_le_bytes(
+                    self.buffer[8..12]
+                        .try_into()
+                        .expect("lookup2 word has exact width"),
+                ));
+                (self.a, self.b, self.c) = selected_lookup2_mix(self.a, self.b, self.c);
+                self.buffered = 0;
+            }
+        }
+    }
+
+    fn finish(mut self) -> Option<u32> {
+        if self.seen != self.total_len {
+            return None;
+        }
+        self.c = self.c.wrapping_add(self.total_len as u32);
+        let tail = &self.buffer[..self.buffered];
+        if tail.len() >= 11 {
+            self.c = self.c.wrapping_add((u32::from(tail[10])) << 24);
+        }
+        if tail.len() >= 10 {
+            self.c = self.c.wrapping_add((u32::from(tail[9])) << 16);
+        }
+        if tail.len() >= 9 {
+            self.c = self.c.wrapping_add((u32::from(tail[8])) << 8);
+        }
+        if tail.len() >= 8 {
+            self.b = self.b.wrapping_add((u32::from(tail[7])) << 24);
+        }
+        if tail.len() >= 7 {
+            self.b = self.b.wrapping_add((u32::from(tail[6])) << 16);
+        }
+        if tail.len() >= 6 {
+            self.b = self.b.wrapping_add((u32::from(tail[5])) << 8);
+        }
+        if tail.len() >= 5 {
+            self.b = self.b.wrapping_add(u32::from(tail[4]));
+        }
+        if tail.len() >= 4 {
+            self.a = self.a.wrapping_add((u32::from(tail[3])) << 24);
+        }
+        if tail.len() >= 3 {
+            self.a = self.a.wrapping_add((u32::from(tail[2])) << 16);
+        }
+        if tail.len() >= 2 {
+            self.a = self.a.wrapping_add((u32::from(tail[1])) << 8);
+        }
+        if let Some(first) = tail.first() {
+            self.a = self.a.wrapping_add(u32::from(*first));
+        }
+        Some(selected_lookup2_mix(self.a, self.b, self.c).2)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[allow(clippy::many_single_char_names)]
+fn selected_lookup2_mix(mut a: u32, mut b: u32, mut c: u32) -> (u32, u32, u32) {
+    a = a.wrapping_sub(b);
+    a = a.wrapping_sub(c);
+    a ^= c >> 13;
+    b = b.wrapping_sub(c);
+    b = b.wrapping_sub(a);
+    b ^= a << 8;
+    c = c.wrapping_sub(a);
+    c = c.wrapping_sub(b);
+    c ^= b >> 13;
+    a = a.wrapping_sub(b);
+    a = a.wrapping_sub(c);
+    a ^= c >> 12;
+    b = b.wrapping_sub(c);
+    b = b.wrapping_sub(a);
+    b ^= a << 16;
+    c = c.wrapping_sub(a);
+    c = c.wrapping_sub(b);
+    c ^= b >> 5;
+    a = a.wrapping_sub(b);
+    a = a.wrapping_sub(c);
+    a ^= c >> 3;
+    b = b.wrapping_sub(c);
+    b = b.wrapping_sub(a);
+    b ^= a << 10;
+    c = c.wrapping_sub(a);
+    c = c.wrapping_sub(b);
+    c ^= b >> 15;
+    (a, b, c)
+}
+
 pub use codec::{
     DecodeLimits, binary_to_term, binary_to_term_in_domain, binary_to_term_used,
     binary_to_term_used_trusted_with_hooks, binary_to_term_used_trusted_with_hooks_in_domain,
@@ -110,9 +238,17 @@ pub use error::EtfError;
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use selected_decode::{
-    SelectedEtfTermBuildLimits, SelectedEtfTermBuildRecipe, SelectedEtfTermBuildRecipeFailure,
+    SelectedEtfDecodeAdmission, SelectedEtfDecodeEffect, SelectedEtfDecodeEffectRequest,
+    SelectedEtfDecodeEffectResolution, SelectedEtfDecodeFailure, SelectedEtfDecodeOptions,
+    SelectedEtfDecodeProgress, SelectedEtfDecodeProtocolFailure, SelectedEtfDecodeSession,
+    SelectedEtfDecodedTerm, SelectedEtfTermBuildLimits, SelectedEtfTermBuildRecipe,
+    SelectedEtfTermBuildRecipeFailure,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use selected_encode::{
+    SelectedEtfCompression, SelectedEtfEncodeEvent, SelectedEtfEncodeFailure,
+    SelectedEtfEncodeFinishProgress, SelectedEtfEncodeFinishSession, SelectedEtfEncodeOptions,
+    SelectedEtfEncodeStream, SelectedEtfEncodedTerm, SelectedEtfMagicSaveCursor,
+    SelectedEtfMagicSaveRequest, SelectedEtfMagicSaveStep, SelectedEtfMinorVersion,
     SelectedOwnedEtfEncodeProgress, SelectedOwnedEtfEncodeSession, SelectedOwnedEtfTerm,
 };

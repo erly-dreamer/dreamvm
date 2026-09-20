@@ -3,7 +3,9 @@
 #[cfg(feature = "term-heap-kernel-migration")]
 #[test]
 fn selected_yielding_entries_are_live_in_the_runtime_table() {
-    let table = dreamvm_bif_erlang::BifTable::new();
+    let mut table = dreamvm_bif_erlang::BifTable::new();
+    table.extend_process_bif_resolver();
+    let process_table = dreamvm_bif_erlang::ProcessBifTable::new();
     for (module, function, arity) in [
         ("binary", "longest_common_prefix", 1),
         ("binary", "longest_common_suffix", 1),
@@ -14,11 +16,31 @@ fn selected_yielding_entries_are_live_in_the_runtime_table() {
         ("erlang", "max", 2),
         ("erlang", "min", 2),
         ("erlang", "binary_to_list", 1),
+        ("erlang", "term_to_binary", 1),
+        ("erlang", "term_to_binary", 2),
+        ("erlang", "binary_to_term", 1),
+        ("erlang", "binary_to_term", 2),
     ] {
         assert!(
             table.lookup(module, function, arity).is_some(),
             "selected yielding entry is missing: {module}:{function}/{arity}"
         );
+        if matches!(
+            (module, function, arity),
+            ("erlang", "term_to_binary" | "binary_to_term", 1 | 2)
+        ) {
+            assert!(
+                process_table.lookup(module, function, arity).is_none(),
+                "selected ETF entry must not enter the process BIF table: {module}:{function}/{arity}"
+            );
+            let resolved = table
+                .lookup(module, function, arity)
+                .expect("ordinary selected ETF entry resolves");
+            assert!(
+                table.process_bif_index(resolved).is_none(),
+                "selected ETF entry must not carry a process-BIF sentinel: {module}:{function}/{arity}"
+            );
+        }
     }
 }
 
@@ -27,6 +49,7 @@ fn selected_entries_admit_the_existing_yielding_state_machines() {
     let binary = include_str!("../src/binary_mod.rs");
     let checksum = include_str!("../src/checksum.rs");
     let stdlib = include_str!("../src/stdlib.rs");
+    let etf = include_str!("../src/term_to_binary.rs");
 
     for required in [
         "pub fn bif_binary_longest_common_prefix_1_selected<'call>(",
@@ -38,13 +61,20 @@ fn selected_entries_admit_the_existing_yielding_state_machines() {
         "pub fn bif_max_selected<'call>(",
         "pub fn bif_min_selected<'call>(",
         "pub fn bif_binary_to_list_selected<'call>(",
+        "pub fn bif_term_to_binary_1_selected<'call>(",
+        "pub fn bif_term_to_binary_2_selected<'call>(",
+        "pub fn bif_binary_to_term_1_selected<'call>(",
+        "pub fn bif_binary_to_term_2_selected<'call>(",
         "crate::cmp::start_maximum()",
         "crate::cmp::start_minimum()",
         ") -> dreamvm_bif_traits::NativeOutcome<'call> {",
         "dreamvm_bif_traits::NativeOutcome::YieldingBifStart(",
     ] {
         assert!(
-            binary.contains(required) || checksum.contains(required) || stdlib.contains(required),
+            binary.contains(required)
+                || checksum.contains(required)
+                || stdlib.contains(required)
+                || etf.contains(required),
             "missing selected yielding entry law: {required}"
         );
     }
@@ -74,8 +104,14 @@ fn selected_entries_admit_the_existing_yielding_state_machines() {
         "bif_max_selected",
         "bif_min_selected",
         "bif_binary_to_list_selected",
+        "bif_term_to_binary_1_selected",
+        "bif_term_to_binary_2_selected",
+        "bif_binary_to_term_1_selected",
+        "bif_binary_to_term_2_selected",
     ] {
-        let source = if selected.starts_with("bif_binary_") && !selected.contains("to_list") {
+        let source = if selected.contains("term_to_binary") || selected.contains("binary_to_term") {
+            etf
+        } else if selected.starts_with("bif_binary_") && !selected.contains("to_list") {
             binary
         } else if selected.starts_with("bif_crc32") {
             checksum
@@ -100,12 +136,13 @@ fn selected_entries_admit_the_existing_yielding_state_machines() {
 #[test]
 fn selected_starts_reach_the_single_scheduler_resume_terminal() {
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let beam = include_str!("../../dreamvm-sched/src/beam.rs");
     let kernel = include_str!("../../dreamvm-sched/src/process_kernel.rs");
     let run_loop = include_str!("../../dreamvm-sched/src/run_loop/mod.rs");
 
     for required in [
         "Ok(SelectedNativeOutcome::YieldingBifStart(start))",
-        "install_yielding_bif_from_arguments(start, &holder.arguments)",
+        "install_yielding_bif_from_arguments(start, &holder.arguments, origin_bif)",
         "pub fn has_resident_yielding_bif(&self) -> bool",
     ] {
         assert!(
@@ -117,12 +154,16 @@ fn selected_starts_reach_the_single_scheduler_resume_terminal() {
         "pub(crate) fn resume_running_yielding_bif(",
         "let mut context = dreamvm_error::YieldingResumeContext::new(&mut destination);",
         "task.interp.retire_resident_yielding_bif();",
+        "pub(crate) fn test_has_resident_yielding_bif(&self, pid: &DreamPid) -> bool",
+        "task.interp.has_resident_yielding_bif()",
     ] {
         assert!(
             kernel.contains(required),
             "missing selected yielding scheduler terminal: {required}"
         );
     }
+    assert!(beam.contains("pub fn test_has_resident_yielding_bif(&self, pid: &DreamPid) -> bool"));
+    assert!(beam.contains("self.kernel.test_has_resident_yielding_bif(pid)"));
     for required in [
         "if task.interp.has_resident_yielding_bif()",
         "active_kernel.resume_running_yielding_bif(task, &mut heap_scope)",
@@ -336,4 +377,155 @@ fn selected_binary_to_list_builds_inside_the_window_loan() {
                 .expect("progress update"),
         "binary-to-list progress changes only after installation"
     );
+}
+
+#[test]
+fn selected_etf_magic_saves_use_scheduler_authority_without_replay() {
+    let error = include_str!("../../dreamvm-error/src/lib.rs");
+    let etf = include_str!("../src/term_to_binary.rs");
+    let kernel = include_str!("../../dreamvm-sched/src/process_kernel.rs");
+
+    for required in [
+        "fn save_etf_magic_reference(",
+        "pub fn save_etf_magic_reference(",
+        "self.destination\n            .save_etf_magic_reference(reference, payload)",
+    ] {
+        assert!(
+            error.contains(required),
+            "missing typed MagicRef save boundary: {required}"
+        );
+    }
+    for required in [
+        "SelectedEtfRuntime::EncodeMagicSave {",
+        "let (reference, payload) = request.into_parts();",
+        "context.save_etf_magic_reference(&reference, &payload)",
+        "magic: Some(remaining)",
+    ] {
+        assert!(
+            etf.contains(required),
+            "missing deferred MagicRef save law: {required}"
+        );
+    }
+    assert!(
+        !etf.contains("request.publish()"),
+        "lexical ETF continuation must not publish MagicRef identity effects"
+    );
+    assert!(kernel.contains("Ok(payload.save_reference(reference).is_ok())"));
+    assert!(
+        etf.find("context.save_etf_magic_reference(&reference, &payload)")
+            .expect("scheduler save call")
+            < etf
+                .rfind("magic: Some(remaining)")
+                .expect("cursor advance after save"),
+        "the cursor advances only after scheduler publication succeeds"
+    );
+}
+
+#[test]
+fn selected_yielding_map_lexical_authority_is_ephemeral_and_purpose_private() {
+    let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let gc = include_str!("../../dreamvm-gc/src/heap.rs");
+    let inventory = include_str!("../../dreamvm-sched/src/root_inventory.rs");
+    let kernel = include_str!("../../dreamvm-sched/src/process_kernel.rs");
+    let run_loop = include_str!("../../dreamvm-sched/src/run_loop/mod.rs");
+
+    let authority = interp
+        .split("/// Move-only authority for one current selected dispatch's lexical semantics.")
+        .nth(1)
+        .and_then(|tail| tail.split("impl std::ops::Deref").next())
+        .expect("the current-dispatch authority remains delimited");
+    for required in [
+        "#[doc(hidden)]",
+        "#[must_use = \"the current dispatch authority must be consumed by one stopped transaction\"]",
+        "_thread_bound: core::marker::PhantomData<std::rc::Rc<()>>",
+        "pub fn consume<R>(",
+        "impl for<'owner> FnOnce(ActivatedModuleLiteralSemanticCapability<'owner>) -> R",
+    ] {
+        assert!(
+            authority.contains(required),
+            "missing move-only lexical authority law: {required}"
+        );
+    }
+    for forbidden in ["#[derive(Clone", "impl Clone", "pub owner:"] {
+        assert!(
+            !authority.contains(forbidden),
+            "the lexical authority must remain private and move-only: {forbidden}"
+        );
+    }
+    for retired in [
+        "with_current_literal_semantic_capability",
+        "with_literal_semantic_capability",
+    ] {
+        assert!(
+            !interp.contains(retired),
+            "the move-only authority must remain the sole lexical capability lender: {retired}"
+        );
+    }
+
+    for retained in [
+        "struct ResidentYieldingBif {",
+        "pub struct YieldingMapSnapshotSemanticRootAdmission {",
+    ] {
+        let body = interp
+            .split(retained)
+            .nth(1)
+            .and_then(|tail| tail.split("}\n").next())
+            .expect("retained interpreter state remains delimited");
+        assert!(
+            !body.contains("CurrentDispatchLiteralSemanticAuthority"),
+            "lexical authority must not enter retained state: {retained}"
+        );
+    }
+    for retained in [
+        "pub struct ProcessRegionPostCollection<'roots> {",
+        "pub struct ProcessRegionYieldingMapSnapshotPostCollection<'roots> {",
+    ] {
+        let body = gc
+            .split(retained)
+            .nth(1)
+            .and_then(|tail| tail.split("}\n").next())
+            .expect("postcollection state remains delimited");
+        assert!(
+            !body.contains("CurrentDispatchLiteralSemanticAuthority"),
+            "lexical authority must not enter postcollection state: {retained}"
+        );
+    }
+
+    let postcollection = gc
+        .split("fn run(\n")
+        .nth(1)
+        .and_then(|tail| tail.split("fn assert_process_region_capabilities").next())
+        .expect("postcollection refresh remains delimited");
+    let snapshots = postcollection
+        .split("for snapshot in self.yielding_map_snapshots")
+        .nth(1)
+        .and_then(|tail| {
+            tail.split("if let Some(pair) = self.yielding_semantic_pair")
+                .next()
+        })
+        .expect("yielding snapshot refresh remains delimited");
+    assert!(
+        snapshots.contains(".refresh_lexical_map_update_candidate_semantics_after_collection(")
+    );
+    assert!(!snapshots.contains(".refresh_map_update_candidate_semantics_after_collection("));
+    let other_refreshes = postcollection
+        .replace(snapshots, "")
+        .matches(".refresh_map_update_candidate_semantics_after_collection(")
+        .count();
+    assert_eq!(
+        other_refreshes, 4,
+        "only yielding map snapshots switch to lexical refresh authority"
+    );
+
+    assert!(inventory.contains("fulfill_lexical_map_update_resident_semantic_root("));
+    assert!(kernel.contains("lexical_authority.consume(|capability|"));
+    assert!(run_loop.contains("lexical_authority\n                        .consume(|capability|"));
+    for retained_source in [interp, gc, inventory, kernel, run_loop] {
+        assert!(
+            !retained_source.contains(
+                "CurrentDispatchLiteralSemanticAuthority: CurrentDispatchLiteralSemanticAuthority"
+            ),
+            "the authority must never be retained in a named field"
+        );
+    }
 }

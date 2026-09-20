@@ -1071,7 +1071,7 @@ fn drive_until_exit(
         .register_waker(std::sync::Arc::new({
             let driver = std::thread::current();
             move || driver.unpark()
-    }));
+        }));
     for _ in 0..budget {
         if let Some(hook) = progress_hook.as_deref_mut() {
             hook(scheduler);

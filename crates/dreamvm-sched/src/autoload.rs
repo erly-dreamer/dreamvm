@@ -661,11 +661,16 @@ mod tests {
             coordinator.begin(&second_module, &waiter),
             BeginFlight::Leader(_)
         ));
-        assert_eq!(coordinator.waiter_flights.get(&(1, 0)), Some(&second_module));
-        assert!(coordinator
-            .flights
-            .get(&first_module)
-            .is_some_and(|flight| flight.waiters.is_empty()));
+        assert_eq!(
+            coordinator.waiter_flights.get(&(1, 0)),
+            Some(&second_module)
+        );
+        assert!(
+            coordinator
+                .flights
+                .get(&first_module)
+                .is_some_and(|flight| flight.waiters.is_empty())
+        );
     }
 
     #[test]
