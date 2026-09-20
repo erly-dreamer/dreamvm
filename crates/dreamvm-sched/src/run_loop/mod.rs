@@ -1804,6 +1804,42 @@ impl Drop for VmGlobalGuard {
     }
 }
 
+/// One unwind-safe process attribution around scheduler-owned work which runs
+/// outside the interpreter dispatcher.
+///
+/// The ordinary dispatcher installs these two thread-local process identities
+/// around `Dispatcher::run`. A resident yielding continuation resumes before
+/// that dispatcher boundary, but it is still executing on the same withdrawn
+/// process slot and may finish by admitting a bounded native trap. Keep that
+/// resume under the same attribution contract without retaining either
+/// identity in the continuation.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ProcessSlotAttributionGuard<'slot> {
+    async_bif_vm_state: &'slot async_bif::AsyncBifVmState,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl<'slot> ProcessSlotAttributionGuard<'slot> {
+    fn install(async_bif_vm_state: &'slot async_bif::AsyncBifVmState, pid: DreamPid) -> Self {
+        debug_assert!(
+            async_bif::owning_pid_attribution().is_none(),
+            "a resident continuation starts outside another attributed process slot"
+        );
+        async_bif::set_slot_pid_only(async_bif_vm_state, pid.clone());
+        let guard = Self { async_bif_vm_state };
+        resource_registry::set_current_process(pid);
+        guard
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for ProcessSlotAttributionGuard<'_> {
+    fn drop(&mut self) {
+        resource_registry::clear_current_process();
+        async_bif::clear_slot_pid_only(self.async_bif_vm_state);
+    }
+}
+
 impl Scheduler {
     /// Observe one slot's process-capacity epoch and fan out any release on
     /// every return or unwind edge.
@@ -3439,6 +3475,13 @@ impl Scheduler {
             .claim_resident_home()
             .expect("a scheduler run entry keeps its fixed Store home");
 
+        #[cfg(feature = "term-heap-kernel-migration")]
+        // A retry restored during this external scheduler call must cross a
+        // real scheduling boundary before it is polled again. Retain only its
+        // PID across inner stale-lane retries; the process owns the exact
+        // future and the pending index owns its publication.
+        let mut selected_trap_retry_exclusions = Vec::new();
+
         loop {
             #[cfg(feature = "term-heap-kernel-migration")]
             self.io.begin_trace_delivered_ingress_pass();
@@ -3623,6 +3666,9 @@ impl Scheduler {
                 // delivery (`gen_tcp:connect` with no explicit `{active, _}`) calls
                 // Registries are set once before the loop by VmGlobalGuard.
                 self.enforce_fiber_pending_work_limits();
+                #[cfg(feature = "term-heap-kernel-migration")]
+                self.resume_completed_traps(&mut selected_trap_retry_exclusions);
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 self.resume_completed_traps();
 
                 if self
@@ -3694,6 +3740,9 @@ impl Scheduler {
                 // the no-drain form of that check, so a scheduler with no
                 // trapped process never builds the candidate list at all.
                 if inbound_signal_applied && self.kernel.has_pending_trap_candidates() {
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    self.resume_completed_traps(&mut selected_trap_retry_exclusions);
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     self.resume_completed_traps();
                 }
 
@@ -3729,7 +3778,7 @@ impl Scheduler {
                     // continuation still owns the parked caller. Otherwise the same
                     // CallExtOnly can replay against its awaiting trap holder.
                     if self.kernel.has_pending_trap_candidates() {
-                        self.resume_completed_traps();
+                        self.resume_completed_traps(&mut selected_trap_retry_exclusions);
                     }
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
@@ -5299,7 +5348,14 @@ impl Scheduler {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 if task.interp.has_resident_yielding_bif() {
                     let resume_start = slot_timing_on.then(std::time::Instant::now);
-                    match active_kernel.resume_running_yielding_bif(task, &mut heap_scope) {
+                    let yielding_slice = {
+                        let _attribution = ProcessSlotAttributionGuard::install(
+                            slot.async_bif_vm_state,
+                            erl_pid.clone(),
+                        );
+                        active_kernel.resume_running_yielding_bif(task, &mut heap_scope)
+                    };
+                    match yielding_slice {
                         Ok(crate::process_kernel::RunningYieldingSlice::Yielded) => {
                             let elapsed = resume_start.map(|start| start.elapsed());
                             break (

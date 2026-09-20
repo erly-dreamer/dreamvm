@@ -40,7 +40,10 @@
 
 use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
+use dreamvm_error::{
+    FilenameWarning, PrimFileListDirReturnPlan, ResumeContext, ResumeDisposition, ResumeFailure,
+    ResumeRecipe,
+};
 #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 use dreamvm_resources::async_bif;
 use dreamvm_resources::cancel::CancelToken;
@@ -59,7 +62,7 @@ use num_bigint::BigInt;
 /// Blocking workers return this host-owned description rather than building a
 /// process-local `Term`. The selected resume recipe consumes it under the
 /// exact destination's term builder.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum FileReply {
     Atom(Atom),
     Integer(BigInt),
@@ -178,12 +181,36 @@ impl FileReply {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum FileTrapTerminal {
     Return(FileReply),
+    PrimFileListDir {
+        reply: FileReply,
+        warnings: Vec<FilenameWarning>,
+    },
     RaiseFunctionClause,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 struct FileResumeRecipe {
     terminal: FileTrapTerminal,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct FileListDirReturnPlan {
+    reply: FileReply,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PrimFileListDirReturnPlan for FileListDirReturnPlan {
+    fn prepare_plan(
+        &self,
+    ) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection>
+    {
+        let reply = self.reply.clone();
+        dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let result = reply.build(builder)?;
+            builder.select_result(result)
+        })
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -203,6 +230,8 @@ impl ResumeRecipe for FileResumeRecipe {
                 let result = reply.build(builder)?;
                 builder.select_result(result)
             }),
+            FileTrapTerminal::PrimFileListDir { reply, warnings } => context
+                .return_prim_file_list_dir(warnings, Box::new(FileListDirReturnPlan { reply })),
             FileTrapTerminal::RaiseFunctionClause => {
                 context.raise_term(dreamvm_error::Class::Error, |builder, roots| {
                     debug_assert!(roots.is_empty());
@@ -395,6 +424,25 @@ mod selected_tests {
             fields[1].as_atom().map(|atom| atom.atom().as_str()),
             Some("closed")
         );
+    }
+
+    #[test]
+    fn selected_list_dir_return_source_reseals_a_rootless_plan_per_attempt() {
+        let source = FileListDirReturnPlan {
+            reply: FileReply::ok_value(FileReply::list([
+                FileReply::charlist(b"first"),
+                FileReply::charlist(b"second"),
+            ])),
+        };
+
+        let first = source
+            .prepare_plan()
+            .expect("first destination attempt seals a plan");
+        drop(first);
+        let retry = source
+            .prepare_plan()
+            .expect("retry seals a fresh plan from the same host reply");
+        drop(retry);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

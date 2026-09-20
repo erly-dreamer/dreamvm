@@ -1198,6 +1198,7 @@ dependencies = [
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",
+ "dreamvm-process",
  "dreamvm-resources",
  "dreamvm-term",
  "erly-file",

@@ -27,7 +27,9 @@ fn selected_inventory_owns_exactly_four_positioned_leaves() {
         assert!(selected.contains(declaration), "missing {declaration}");
     }
     assert_eq!(
-        selected.matches("charge_owner = \"continuation\"").count(),
+        selected
+            .matches("cost = 10,\n    charge_owner = \"continuation\"")
+            .count(),
         4
     );
     assert_eq!(selected.matches("cost = 10").count(), 4);

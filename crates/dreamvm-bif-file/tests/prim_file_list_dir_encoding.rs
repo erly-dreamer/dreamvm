@@ -52,7 +52,7 @@ fn expect_term(br: NativeOutcome) -> Term {
 
 /// One decoded directory entry: either a charlist (its raw integer code points)
 /// or a raw `binary()` (its bytes).
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Entry {
     Chars(Vec<i64>),
     Bin(Vec<u8>),
@@ -61,6 +61,13 @@ enum Entry {
 /// Drive a `prim_file:<verb>/1` over `dir` and decode `{ok, List}` into a sorted
 /// `Vec<Entry>`.
 fn list_entries(verb: &str, dir: &TempDir) -> Vec<Entry> {
+    let mut entries = list_entries_in_order(verb, dir);
+    entries.sort();
+    entries
+}
+
+/// Drive a directory BIF without hiding the filesystem enumeration order.
+fn list_entries_in_order(verb: &str, dir: &TempDir) -> Vec<Entry> {
     let arg = Term::binary(dir.path().as_os_str().as_bytes().to_vec());
     let reply = if verb == "list_dir" {
         list_dir_detached(arg).expect("detached list_dir returns a value")
@@ -86,7 +93,6 @@ fn list_entries(verb: &str, dir: &TempDir) -> Vec<Entry> {
         });
         cur = tail;
     }
-    entries.sort();
     entries
 }
 
@@ -144,12 +150,15 @@ fn list_dir_no_translation(dir: &TempDir) -> Vec<u8> {
     bytes.to_vec()
 }
 
-/// Stage a directory holding three entries: an ASCII name, a valid-UTF-8 name
-/// (`utf8_é`, bytes `0xC3 0xA9`), and an invalid-UTF-8 name carrying a lone
-/// `0xFF` byte.
+/// Stage a directory with valid names and two names carrying invalid UTF-8.
 fn staged_dir() -> TempDir {
     let dir = TempDir::new().unwrap();
-    for raw in [b"ascii.txt".as_slice(), b"utf8_\xc3\xa9", b"bad_\xff_name"] {
+    for raw in [
+        b"ascii.txt".as_slice(),
+        b"bad_a_\xff_name",
+        b"utf8_\xc3\xa9",
+        b"bad_b_\xfe_name",
+    ] {
         let path = dir.path().join(std::ffi::OsStr::from_bytes(raw));
         std::fs::File::create(&path).unwrap_or_else(|e| panic!("staging {raw:?} failed: {e}"));
     }
@@ -174,7 +183,8 @@ fn list_dir_honours_the_filename_encoding_for_undecodable_names() {
     // list_dir_all KEEPS the undecodable name as a raw binary.
     let expected_all = {
         let mut v = vec![
-            Entry::Bin(b"bad_\xff_name".to_vec()),
+            Entry::Bin(b"bad_a_\xff_name".to_vec()),
+            Entry::Bin(b"bad_b_\xfe_name".to_vec()),
             chars("ascii.txt"),
             chars("utf8_é"),
         ];
@@ -194,9 +204,10 @@ fn list_dir_honours_the_filename_encoding_for_undecodable_names() {
     // name included, and `utf8_é` rendered as its two bytes [195, 169], NOT
     // the single code point 233.
     let utf8_latin1 = Entry::Chars(b"utf8_\xc3\xa9".iter().map(|b| *b as i64).collect());
-    let bad_latin1 = Entry::Chars(b"bad_\xff_name".iter().map(|b| *b as i64).collect());
+    let bad_a_latin1 = Entry::Chars(b"bad_a_\xff_name".iter().map(|b| *b as i64).collect());
+    let bad_b_latin1 = Entry::Chars(b"bad_b_\xfe_name".iter().map(|b| *b as i64).collect());
     let expected_latin1 = {
-        let mut v = vec![chars("ascii.txt"), utf8_latin1, bad_latin1];
+        let mut v = vec![chars("ascii.txt"), utf8_latin1, bad_a_latin1, bad_b_latin1];
         v.sort();
         v
     };
@@ -216,14 +227,30 @@ fn list_dir_honours_the_filename_encoding_for_undecodable_names() {
     // utf8-encoding concern (latin-1 decodes every byte). Back to utf8.
     set_native_name_encoding(Some(NativeNameEncoding::Utf8));
 
-    // +fnue: the 0xFF name is undecodable, so list_dir fails the WHOLE call with
-    // {error, {no_translation, <<"bad_\xff_name">>}} instead of skipping. OTP
-    // 29.0.5 `prim_file:list_dir_convert/3` `{error, _}` catch-all arm.
+    let invalids_in_visible_order: Vec<Vec<u8>> = list_entries_in_order("list_dir_all", &dir)
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Entry::Bin(raw) => Some(raw),
+            Entry::Chars(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        invalids_in_visible_order.len(),
+        2,
+        "the causal ordering probe needs two undecodable entries",
+    );
+
+    // +fnue reports the first invalid entry visited by list_dir_convert/3. The
+    // efile list is reversed, so this is the last invalid name visible from
+    // list_dir_all/1.
     set_filename_warning_mode(Some(FilenameWarningMode::Error));
     assert_eq!(
         list_dir_no_translation(&dir),
-        b"bad_\xff_name".to_vec(),
-        "+fnue list_dir must fail with {{error, {{no_translation, RawName}}}}",
+        invalids_in_visible_order
+            .last()
+            .expect("two invalid list_dir_all entries")
+            .clone(),
+        "+fnue must report the last visible invalid entry",
     );
 
     // +fnuw (warning) and +fnui (ignore) keep the default skip RETURN -- the bad

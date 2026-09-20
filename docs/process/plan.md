@@ -216,6 +216,17 @@ once. The call body and cost run only at initial dispatch. Real
 completion and collection while parked against pinned OTP. Fixed BIF and
 GC-BIF forms remain synchronous and cannot enter this lane.
 
+Selected `prim_file:list_dir/1` now closes one warning-bearing native-trap
+vertical. A canonical lexical ProcessBIF projects the path before offload, and
+the worker returns only host names, policy scalars, and caller identity. One
+purpose-specific scheduler terminal samples the current group leader,
+registered logger, and warning times, then settles the ordered warning batch
+with the directory return. Prepublication refusal retains the same request and
+future without replay, excludes only that pid for the rest of the slot, and
+lets unrelated ready traps progress. Cancellation and absent or dying logger
+terminals are covered against the pinned OTP behavior. The default Env-BIF's
+raw staged warning send and the other generic native holders remain open.
+
 Native residents remain parked and are exact-leased only while their host or
 fiber attachment is driven. They never enter BEAM run lanes. Exit, halt,
 construction rollback, and scheduler shutdown share composite terminal

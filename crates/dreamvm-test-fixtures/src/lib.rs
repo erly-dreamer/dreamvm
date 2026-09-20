@@ -215,6 +215,9 @@ static GLOBAL_BEAM: &[u8] = include_bytes!("../fixtures/global.beam");
 static ZSTD_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/zstd_probe.beam");
 // Exercises prim_file:* and erl_prim_loader:read_file/1 from interpreted Erlang.
 static FILE_BIF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/file_bif_test.beam");
+// Exact +fnuw/+fnui/+fnue warning, ordering, and trap-settlement consumer.
+static PRIM_FILE_LIST_DIR_WARNING_BEAM: &[u8] =
+    include_bytes!("../fixtures/prim_file_list_dir_warning.beam");
 // GC accounting observable probe (ADR 0008).
 // Returns {ComputeResult, MinGcsBefore, MinGcsAfter, RedsBefore, RedsAfter}
 // so the oracle test can assert correctness + accounting monotonicity.
@@ -2151,6 +2154,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "global" => GLOBAL_BEAM,
         "zstd_probe" => ZSTD_PROBE_BEAM,
         "file_bif_test" => FILE_BIF_TEST_BEAM,
+        "prim_file_list_dir_warning" => PRIM_FILE_LIST_DIR_WARNING_BEAM,
         "gc_stats_probe" => GC_STATS_PROBE_BEAM,
         "gc_stress" => GC_STRESS_BEAM,
         "lattice_loop" => LATTICE_LOOP_BEAM,
@@ -3013,6 +3017,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "phx_channel_stress",
         "ping_pong_bench",
         "portable_hash_sites",
+        "prim_file_list_dir_warning",
         "proc_info_self_my_info",
         "process_flag_heap_policy",
         "process_flag_selected",

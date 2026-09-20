@@ -59,6 +59,7 @@ fn one_resume_context_reaches_every_exact_parked_destination() {
     for required in [
         "install_parked_trap_detached_return",
         "install_parked_trap_return",
+        "install_parked_prim_file_list_dir_return",
         "install_parked_trap_owned_return",
         "install_parked_trap_owned_return_build",
         "install_parked_trap_fresh_exception",
@@ -80,6 +81,166 @@ fn one_resume_context_reaches_every_exact_parked_destination() {
     assert!(resolve.contains("ResumeContextTerminal::Raised"));
     assert!(resolve.contains("ResumeContextTerminal::Failed"));
     assert!(resolve.contains("ResumeContextTerminal::Unattempted"));
+}
+
+#[test]
+fn list_dir_warning_and_return_share_one_retryable_prepublication_terminal() {
+    let root = workspace_root();
+    let kernel = read(root.join("crates/dreamvm-sched/src/process_kernel.rs"));
+    let error = read(root.join("crates/dreamvm-error/src/lib.rs"));
+    let run_loop = read(root.join("crates/dreamvm-sched/src/run_loop/mod.rs"));
+    let resident_store = read(root.join("crates/dreamvm-sched/src/resident_store.rs"));
+    let warning = rust_item(&error, "pub struct FilenameWarning {");
+    assert!(warning.contains("caller: dreamvm_term::Pid"));
+    assert!(warning.contains("raw_name: Box<[u8]>"));
+    assert!(!warning.contains("group_leader"));
+    assert!(!warning.contains("time_us"));
+    let request = rust_item(&error, "pub struct PrimFileListDirResumeRequest {");
+    assert!(request.contains("warnings: Vec<FilenameWarning>"));
+    assert!(request.contains("Box<dyn PrimFileListDirReturnPlan + Send>"));
+    assert!(!request.contains("dreamvm_term::Term"));
+    assert!(!request.contains("ExecutionWord"));
+    assert!(!request.contains("PreparedTermBuildPlan"));
+    assert!(!request.contains("Capability"));
+    let test_seams = rust_item(&kernel, "thread_local! {");
+    assert!(test_seams.contains("TEST_SELECTED_PRIM_FILE_LIST_DIR_PREPUBLICATION_REFUSAL"));
+    let test_seams_prefix = &kernel[..position(&kernel, "thread_local! {")];
+    assert!(test_seams_prefix.ends_with("    feature = \"test-observability\"\n))]\n"));
+    assert_eq!(
+        kernel
+            .matches("take_test_selected_prim_file_list_dir_prepublication_refusal()")
+            .count(),
+        2
+    );
+    let terminal = rust_item(
+        &kernel,
+        "pub(crate) fn install_parked_prim_file_list_dir_return(",
+    );
+    let return_plan = position(terminal, "request.prepare_return_plan()");
+    let supplied_order = position(terminal, "for warning in request.warnings()");
+    let current_group_leader = position(terminal, ".group_leader");
+    let current_time = position(terminal, "dreamvm_bif_erlang::os_system_time_us()");
+    let route = position(terminal, "prepare_resident_delivery_route(&target)");
+    let warning_build = position(terminal, "build_off_vm_owned_plan_recoverable(");
+    let warning_prepare = position(terminal, "route.prepare_user_message_recover(staged)");
+    let refusal = position(
+        terminal,
+        "take_test_selected_prim_file_list_dir_prepublication_refusal()",
+    );
+    let return_commit = position(terminal, "install_parked_trap_return(pid, return_plan)");
+    let warning_commit = position(
+        terminal,
+        "commit_prepared_resident_signal_delivery(owner, delivery)",
+    );
+    assert!(current_group_leader < return_plan);
+    assert!(return_plan < supplied_order);
+    assert!(supplied_order < route);
+    assert!(route < current_time);
+    assert!(current_time < warning_build);
+    assert!(warning_build < warning_prepare);
+    assert!(warning_prepare < refusal);
+    assert!(refusal < return_commit);
+    assert!(return_commit < warning_commit);
+    assert!(!terminal.contains(".rev()"));
+    assert!(terminal.contains("Err(Rejection::retry(request))"));
+
+    let drain = read(root.join("crates/dreamvm-sched/src/run_loop/drain.rs"));
+    let resolve = rust_item(&drain, "fn resolve_ready_trap_completion(");
+    let retry = position(resolve, "disposition.into_retry()");
+    let reinstall = position(resolve, "restore_pending_trap_retry(pid, future)");
+    let parked = position(
+        resolve,
+        "return SelectedTrapCompletionSettlement::RetryParked",
+    );
+    let runnable = position(resolve, "finish_consumed_trap_terminal(pid, terminal)");
+    assert!(retry < reinstall);
+    assert!(reinstall < parked);
+    assert!(parked < runnable);
+
+    let poll = rust_item(&drain, "pub(super) fn resume_completed_traps(");
+    let exclude = position(
+        poll,
+        "retry_exclusions.iter().any(|excluded| excluded == &pid)",
+    );
+    let parked_status = position(poll, "process.status == ProcessStatus::TrapWaiting");
+    let retained_future = position(poll, "process.pending_trap.is_some()");
+    let republish = position(poll, "self.kernel.publish_pending_trap(&pid)");
+    let next_candidate = republish + position(&poll[republish..], "continue;");
+    let fiber = position(poll, "p.flags.is_fiber");
+    assert!(exclude < parked_status);
+    assert!(parked_status < retained_future);
+    assert!(retained_future < republish);
+    assert!(next_candidate < fiber);
+    assert!(poll.contains("retry_exclusions.push(pid.clone())"));
+
+    let restore_storage = rust_item(
+        &resident_store,
+        "fn restore_drained_storage(&mut self, drained: Vec<ResidentAddress>)",
+    );
+    assert!(restore_storage.contains("drained.is_empty()"));
+    assert!(restore_storage.contains("self.order.is_empty() && self.members.is_empty()"));
+    assert!(restore_storage.contains("self.order = drained"));
+    assert_eq!(
+        resident_store
+            .matches(".restore_drained_storage(published);")
+            .count(),
+        2
+    );
+
+    let slot = rust_item(
+        &run_loop,
+        "fn run_one_slot(&mut self, outer_drive_loop: bool)",
+    );
+    let retained = position(slot, "let mut selected_trap_retry_exclusions = Vec::new()");
+    let loop_start = position(slot, "\n        loop {");
+    assert!(retained < loop_start);
+    assert_eq!(
+        slot.matches("resume_completed_traps(&mut selected_trap_retry_exclusions)")
+            .count(),
+        3
+    );
+
+    let resources = read(root.join("crates/dreamvm-resources/src/native_trap.rs"));
+    let selected_collector = rust_item(
+        &resources,
+        "pub fn collect_resume_effects<R>(poll: impl FnOnce() -> R) -> R",
+    );
+    assert!(resources.contains(
+        "#[cfg(feature = \"term-heap-kernel-migration\")]\npub fn collect_resume_effects<R>(poll: impl FnOnce() -> R) -> R"
+    ));
+    assert!(selected_collector.contains("poll()"));
+    assert!(!terminal.contains("TrapResumeSend"));
+    assert!(!terminal.contains("ExecutionWord"));
+}
+
+#[test]
+fn yielding_continuation_resume_has_one_unwind_safe_process_attribution() {
+    let root = workspace_root();
+    let run_loop = read(root.join("crates/dreamvm-sched/src/run_loop/mod.rs"));
+    let guard = rust_item(&run_loop, "struct ProcessSlotAttributionGuard<'slot> {");
+    assert!(guard.contains("&'slot async_bif::AsyncBifVmState"));
+    assert!(!guard.contains("DreamPid"));
+
+    let install = rust_item(
+        &run_loop,
+        "impl<'slot> ProcessSlotAttributionGuard<'slot> {",
+    );
+    let async_install = position(install, "async_bif::set_slot_pid_only");
+    let owner_install = position(install, "resource_registry::set_current_process(pid)");
+    assert!(async_install < owner_install);
+    assert!(install.contains("async_bif::owning_pid_attribution().is_none()"));
+
+    let cleanup = rust_item(&run_loop, "impl Drop for ProcessSlotAttributionGuard<'_> {");
+    let owner_clear = position(cleanup, "resource_registry::clear_current_process()");
+    let async_clear = position(cleanup, "async_bif::clear_slot_pid_only");
+    assert!(owner_clear < async_clear);
+
+    let resume = rust_item(&run_loop, "if task.interp.has_resident_yielding_bif() {");
+    let attribution = position(resume, "ProcessSlotAttributionGuard::install(");
+    let continuation = position(resume, "resume_running_yielding_bif(task, &mut heap_scope)");
+    let settlement = position(resume, "match yielding_slice");
+    assert!(attribution < continuation);
+    assert!(continuation < settlement);
 }
 
 #[test]

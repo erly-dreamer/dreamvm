@@ -383,6 +383,7 @@ pub(crate) fn time_opt_from_opts(opts: &Term) -> Result<TimeOpt, Exception> {
 /// `{error, {no_translation, RawName}}` under `+fnue`
 /// ([`list_dir_invalid_name`] yields [`InvalidName::Error`]). Under `+fnl`
 /// every name is a per-byte latin-1 charlist.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "prim_file",
     name = "list_dir",
@@ -409,50 +410,24 @@ pub fn bif_prim_file_list_dir_1(
         }));
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |token| blocking_list_dir(&path, &token),
-            move |result| match result {
-                BlockingIo::Ok(names) => {
-                    ok_dir_names_with_warning(names, list_dir_invalid_name(), |raw_name| {
-                        let event = filename_warning_event(&caller, &group_leader, raw_name);
-                        let logger = atom_term("logger");
-                        let _ = dreamvm_resources::native_trap::stage_resume_send(
-                            caller.clone(),
-                            logger,
-                            event,
-                        );
-                    })
-                }
-                BlockingIo::Posix(posix) => error_posix(posix),
-                BlockingIo::Closed => error_named_reason("closed"),
-            },
-        )
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |token| blocking_list_dir(&path, &token),
-            move |result| match result {
-                BlockingIo::Ok(names) => crate::reply::selected_ok_dir_names_with_warning(
-                    names,
-                    list_dir_invalid_name(),
-                    |raw_name| {
-                        let event = filename_warning_event(&caller, &group_leader, raw_name);
-                        let logger = atom_term("logger");
-                        let _ = dreamvm_resources::native_trap::stage_resume_send(
-                            caller.clone(),
-                            logger,
-                            event,
-                        );
-                    },
-                ),
-                BlockingIo::Posix(posix) => crate::reply::selected_error_posix(posix),
-                BlockingIo::Closed => crate::reply::selected_error_named_reason("closed"),
-            },
-        )
-    }
+    crate::trap::trap_io_cancellable_build(
+        move |token| blocking_list_dir(&path, &token),
+        move |result| match result {
+            BlockingIo::Ok(names) => {
+                ok_dir_names_with_warning(names, list_dir_invalid_name(), |raw_name| {
+                    let event = filename_warning_event(&caller, &group_leader, raw_name);
+                    let logger = atom_term("logger");
+                    let _ = dreamvm_resources::native_trap::stage_resume_send(
+                        caller.clone(),
+                        logger,
+                        event,
+                    );
+                })
+            }
+            BlockingIo::Posix(posix) => error_posix(posix),
+            BlockingIo::Closed => error_named_reason("closed"),
+        },
+    )
 }
 
 fn list_dir_with_warning(dirname: Term, mut warn: impl FnMut(&[u8])) -> Result<Term, Exception> {
@@ -495,10 +470,7 @@ fn filename_warning_event(
             Term::cons(Term::int(ch as i64), tail)
         })
     };
-    let time_us = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_micros().min(i64::MAX as u128) as i64)
-        .unwrap_or(0);
+    let time_us = filename_warning_time_us();
     let error_logger = Term::map_from_pairs(vec![(atom_term("tag"), atom_term("warning_msg"))]);
     let metadata = Term::map_from_pairs(vec![
         (atom_term("pid"), Term::from(caller.clone())),
@@ -514,6 +486,13 @@ fn filename_warning_event(
         raw_names,
         metadata,
     ])
+}
+
+fn filename_warning_time_us() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_micros().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -969,6 +948,41 @@ fn blocking_list_dir(path: &Path, token: &CancelToken) -> BlockingIo<Vec<Vec<u8>
         names.push(os_name_bytes(&entry.file_name()));
     }
     BlockingIo::Ok(names)
+}
+
+/// Complete one selected directory listing as a host-only resume terminal.
+///
+/// The worker retains only the canonical caller identity and raw filesystem
+/// bytes. Filename warnings stay as purpose-specific descriptions until the
+/// scheduler prepares their current group-leader and timestamp metadata.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn blocking_selected_list_dir(
+    path: &Path,
+    caller: &dreamvm_term::Pid,
+    invalid_name: crate::reply::InvalidName,
+    encoding: crate::NativeNameEncoding,
+    token: &CancelToken,
+) -> crate::trap::FileTrapTerminal {
+    match blocking_list_dir(path, token) {
+        BlockingIo::Ok(names) => {
+            let result = crate::reply::selected_list_dir_reply_in_encoding(
+                names,
+                invalid_name,
+                encoding,
+                |raw_name| dreamvm_error::FilenameWarning::new(caller.clone(), raw_name),
+            );
+            crate::trap::FileTrapTerminal::PrimFileListDir {
+                reply: result.reply,
+                warnings: result.warnings,
+            }
+        }
+        BlockingIo::Posix(posix) => {
+            crate::trap::FileTrapTerminal::Return(crate::reply::selected_error_posix(posix))
+        }
+        BlockingIo::Closed => crate::trap::FileTrapTerminal::Return(
+            crate::reply::selected_error_named_reason("closed"),
+        ),
+    }
 }
 
 #[cfg(unix)]

@@ -30,7 +30,7 @@ current_debt_loci = 4
 
 [[category]]
 name = "owning-term"
-current_debt_loci = 7968
+current_debt_loci = 7969
 
 [[debt]]
 profile = "default-live"
@@ -28908,7 +28908,15 @@ construct = "Term"
 profile = "default-live"
 category = "owning-term"
 path = "crates/dreamvm-bif-file/src/reply.rs"
-owner = "dreamvm_bif_file::reply::fn ok_dir_names_with_warning[0]"
+owner = "dreamvm_bif_file::reply::fn ok_dir_names_with_warning_in_encoding[0]"
+ast_path = "body/owning-term[0]"
+construct = "Term"
+
+[[debt]]
+profile = "default-live"
+category = "owning-term"
+path = "crates/dreamvm-bif-file/src/reply.rs"
+owner = "dreamvm_bif_file::reply::fn ok_dir_names_with_warning_in_encoding[0]"
 ast_path = "body/owning-term[1]"
 construct = "Term"
 

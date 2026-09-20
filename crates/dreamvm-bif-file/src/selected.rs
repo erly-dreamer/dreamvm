@@ -1,10 +1,13 @@
 //! Process-owned `prim_file` positioned-I/O continuations.
 
+use std::path::PathBuf;
+
 use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
     YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
+use dreamvm_process::ProcessBifContext;
 use dreamvm_resources::async_bif::owning_pid_attribution;
 use dreamvm_resources::native_trap::{BlockingSubmitError, trap_blocking_resume_future_with};
 use dreamvm_term::{Pid, RegionSetNumber};
@@ -20,6 +23,228 @@ use crate::trap::{FileReply, FileTrapTerminal, file_resume_recipe};
 
 const BYTE_SLICE: usize = 64 * 1024;
 const LIST_SLICE: usize = 256;
+
+struct ListDirSeed {
+    caller: Pid,
+    invalid_name: crate::reply::InvalidName,
+    encoding: crate::NativeNameEncoding,
+}
+
+impl YieldingBifSeed for ListDirSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(0))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [path] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(ListDirContinuation {
+            caller: self.caller,
+            invalid_name: self.invalid_name,
+            encoding: self.encoding,
+            path: PathCollector::new(*path),
+        }))
+    }
+}
+
+enum PathCollection {
+    Pending,
+    Complete(PathBuf),
+    Invalid,
+}
+
+enum PathPhase {
+    Classify,
+    Binary { offset: usize, len: usize },
+    List,
+    Done,
+}
+
+struct PathCollector {
+    root: YieldingRootId,
+    bytes: Vec<u8>,
+    phase: PathPhase,
+}
+
+impl PathCollector {
+    fn new(root: YieldingRootId) -> Self {
+        Self {
+            root,
+            bytes: Vec::new(),
+            phase: PathPhase::Classify,
+        }
+    }
+
+    fn finish(&mut self) -> PathCollection {
+        if self.bytes.contains(&0) {
+            self.phase = PathPhase::Done;
+            return PathCollection::Invalid;
+        }
+        let bytes = std::mem::take(&mut self.bytes);
+        self.phase = PathPhase::Done;
+        match std::str::from_utf8(&bytes) {
+            Ok(path) => PathCollection::Complete(PathBuf::from(path)),
+            Err(_) => {
+                #[cfg(unix)]
+                {
+                    use std::ffi::OsStr;
+                    use std::os::unix::ffi::OsStrExt as _;
+                    PathCollection::Complete(PathBuf::from(OsStr::from_bytes(&bytes)))
+                }
+                #[cfg(not(unix))]
+                {
+                    PathCollection::Invalid
+                }
+            }
+        }
+    }
+
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<PathCollection, YieldingResumeFailure> {
+        let mut budget = BYTE_SLICE;
+        loop {
+            match self.phase {
+                PathPhase::Classify => {
+                    if let Some(len) = context.binary_len(self.root)? {
+                        self.phase = PathPhase::Binary { offset: 0, len };
+                        continue;
+                    }
+                    if let Some(atom) = context.atom_identity(self.root)? {
+                        let name = atom.as_str().as_bytes();
+                        self.bytes
+                            .try_reserve_exact(name.len())
+                            .map_err(|_| YieldingResumeFailure::Allocation)?;
+                        self.bytes.extend_from_slice(name);
+                        context.release_root(self.root)?;
+                        return Ok(self.finish());
+                    }
+                    self.phase = PathPhase::List;
+                }
+                PathPhase::Binary { offset, len } => {
+                    let copy = len.min(budget);
+                    self.bytes
+                        .try_reserve_exact(copy)
+                        .map_err(|_| YieldingResumeFailure::Allocation)?;
+                    let start = self.bytes.len();
+                    self.bytes.resize(start + copy, 0);
+                    if !context.copy_binary_window(self.root, offset, &mut self.bytes[start..])? {
+                        context.release_root(self.root)?;
+                        self.phase = PathPhase::Done;
+                        return Ok(PathCollection::Invalid);
+                    }
+                    if copy == len {
+                        context.release_root(self.root)?;
+                        return Ok(self.finish());
+                    }
+                    self.phase = PathPhase::Binary {
+                        offset: offset + copy,
+                        len: len - copy,
+                    };
+                    return Ok(PathCollection::Pending);
+                }
+                PathPhase::List => {
+                    for _ in 0..LIST_SLICE {
+                        match context.pop_list_root(self.root)? {
+                            YieldingListCell::Nil => {
+                                context.release_root(self.root)?;
+                                return Ok(self.finish());
+                            }
+                            YieldingListCell::Improper => {
+                                context.release_root(self.root)?;
+                                self.phase = PathPhase::Done;
+                                return Ok(PathCollection::Invalid);
+                            }
+                            YieldingListCell::Cons { head } => {
+                                let codepoint = context.small_integer(head)?;
+                                context.release_root(head)?;
+                                let Some(character) = codepoint
+                                    .and_then(|value| u32::try_from(value).ok())
+                                    .and_then(char::from_u32)
+                                    .filter(|character| *character != '\0')
+                                else {
+                                    context.release_root(self.root)?;
+                                    self.phase = PathPhase::Done;
+                                    return Ok(PathCollection::Invalid);
+                                };
+                                self.bytes
+                                    .try_reserve(4)
+                                    .map_err(|_| YieldingResumeFailure::Allocation)?;
+                                let mut encoded = [0_u8; 4];
+                                self.bytes.extend_from_slice(
+                                    character.encode_utf8(&mut encoded).as_bytes(),
+                                );
+                            }
+                        }
+                    }
+                    return Ok(PathCollection::Pending);
+                }
+                PathPhase::Done => return Err(YieldingResumeFailure::BackendInvariant),
+            }
+            budget = BYTE_SLICE;
+        }
+    }
+}
+
+struct ListDirContinuation {
+    caller: Pid,
+    invalid_name: crate::reply::InvalidName,
+    encoding: crate::NativeNameEncoding,
+    path: PathCollector,
+}
+
+impl YieldingBifContinuation for ListDirContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let path = match self.path.resume(context)? {
+            PathCollection::Pending => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
+            PathCollection::Invalid => {
+                return finish_reply(context, FileReply::error(Atom::known("badarg")));
+            }
+            PathCollection::Complete(path) => path,
+        };
+        let caller = self.caller.clone();
+        let invalid_name = self.invalid_name;
+        let encoding = self.encoding;
+        match trap_blocking_resume_future_with(
+            move |token| {
+                crate::ops::blocking_selected_list_dir(
+                    &path,
+                    &caller,
+                    invalid_name,
+                    encoding,
+                    &token,
+                )
+            },
+            file_resume_recipe,
+            || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
+        ) {
+            Ok(future) => Ok(YieldingBifStep::Trap {
+                future,
+                reductions: 1,
+            }),
+            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
+                context.raise_system_limit()?;
+                Ok(YieldingBifStep::Complete { reductions: 1 })
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Operation {
@@ -595,6 +820,37 @@ impl YieldingBifContinuation for PositionedContinuation {
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         self.run(context)
     }
+}
+
+/// Selected lexical `prim_file:list_dir/1` provider.
+///
+/// The process-owned continuation projects the filename into host bytes before
+/// dirty-I/O admission. The worker and resume recipe therefore retain no
+/// resident word or lexical capability while the process is parked.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "list_dir",
+    arity = 1,
+    cost = 5,
+    charge_owner = "continuation",
+    wants_process = true
+)]
+pub fn list_dir_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    if process.current_pid() != Some(caller) {
+        return call
+            .raise(dreamvm_bif_traits::ExceptionSpec::RustPanic)
+            .expect("a mismatched selected file caller leaves the exception terminal available");
+    }
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(ListDirSeed {
+        caller: caller.clone(),
+        invalid_name: crate::reply::list_dir_invalid_name(),
+        encoding: crate::encoding::resolve_native_name_encoding(),
+    }))
 }
 
 #[dreamvm_bif_macro::bif(

@@ -19,6 +19,8 @@ use std::sync::OnceLock;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::trap::FileReply;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::FilenameWarning;
 use dreamvm_term::Term;
 use erly_file::{Access, FileInfo, FileTime, FileType, PosixError};
 use erly_symbols::Atom;
@@ -191,11 +193,25 @@ pub(crate) fn ok_dir_names(names: Vec<Vec<u8>>, invalid: InvalidName) -> Term {
 pub(crate) fn ok_dir_names_with_warning(
     names: Vec<Vec<u8>>,
     invalid: InvalidName,
-    mut warn: impl FnMut(&[u8]),
+    warn: impl FnMut(&[u8]),
 ) -> Term {
     let encoding = crate::encoding::resolve_native_name_encoding();
+    ok_dir_names_with_warning_in_encoding(names, invalid, encoding, warn)
+}
+
+fn ok_dir_names_with_warning_in_encoding(
+    names: Vec<Vec<u8>>,
+    invalid: InvalidName,
+    encoding: crate::encoding::NativeNameEncoding,
+    mut warn: impl FnMut(&[u8]),
+) -> Term {
     let mut items: Vec<Term> = Vec::with_capacity(names.len());
-    for name in names {
+    // OTP's efile driver prepends each readdir result before
+    // `prim_file:list_dir_convert/3` traverses that intermediate list and
+    // prepends each accepted result again. `fs_ops` gives DREAM the original
+    // filesystem order directly, so traverse it backwards for warning/error
+    // effects, then restore accepted entries to their visible order.
+    for name in names.into_iter().rev() {
         match decode_native_name(&name, encoding) {
             Some(charlist) => items.push(charlist),
             None => match invalid {
@@ -207,28 +223,28 @@ pub(crate) fn ok_dir_names_with_warning(
             },
         }
     }
+    items.reverse();
     Term::tuple(vec![term_atom(atom_ok()), proper_list(items)])
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_ok_dir_names(names: Vec<Vec<u8>>, invalid: InvalidName) -> FileReply {
-    selected_ok_dir_names_with_warning(names, invalid, |_| {})
+    let encoding = crate::encoding::resolve_native_name_encoding();
+    selected_ok_dir_names_in_encoding(names, invalid, encoding)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-pub(crate) fn selected_ok_dir_names_with_warning(
+fn selected_ok_dir_names_in_encoding(
     names: Vec<Vec<u8>>,
     invalid: InvalidName,
-    mut warn: impl FnMut(&[u8]),
+    encoding: crate::encoding::NativeNameEncoding,
 ) -> FileReply {
-    let encoding = crate::encoding::resolve_native_name_encoding();
     let mut items = Vec::with_capacity(names.len());
-    for name in names {
+    for name in names.into_iter().rev() {
         match selected_decode_native_name(&name, encoding) {
             Some(charlist) => items.push(charlist),
             None => match invalid {
-                InvalidName::Skip => {}
-                InvalidName::Warning => warn(&name),
+                InvalidName::Skip | InvalidName::Warning => {}
                 InvalidName::KeepAsBinary => items.push(FileReply::binary(name)),
                 InvalidName::Error => {
                     let reason = FileReply::tuple([
@@ -240,7 +256,61 @@ pub(crate) fn selected_ok_dir_names_with_warning(
             },
         }
     }
+    items.reverse();
     FileReply::ok_value(FileReply::list(items))
+}
+
+/// Selected `prim_file:list_dir/1` reply and its ordered filename warnings.
+///
+/// Both values are process-independent host descriptions. The scheduler later
+/// builds the return and every logger event together under one destination
+/// transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct SelectedListDirReply {
+    pub(crate) reply: FileReply,
+    pub(crate) warnings: Vec<FilenameWarning>,
+}
+
+/// Convert one raw directory listing through OTP's reverse intermediate-list
+/// traversal under the scheduler-captured filename policy.
+///
+/// The worker produces only the host reply and purpose-specific warning
+/// descriptions. It does not consult thread-local VM settings.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_list_dir_reply_in_encoding(
+    names: Vec<Vec<u8>>,
+    invalid: InvalidName,
+    encoding: crate::encoding::NativeNameEncoding,
+    mut warning: impl FnMut(Box<[u8]>) -> FilenameWarning,
+) -> SelectedListDirReply {
+    let mut items = Vec::with_capacity(names.len());
+    let mut warnings = Vec::new();
+    for name in names.into_iter().rev() {
+        match selected_decode_native_name(&name, encoding) {
+            Some(charlist) => items.push(charlist),
+            None => match invalid {
+                InvalidName::Skip => {}
+                InvalidName::Warning => warnings.push(warning(name.into_boxed_slice())),
+                InvalidName::KeepAsBinary => items.push(FileReply::binary(name)),
+                InvalidName::Error => {
+                    debug_assert!(warnings.is_empty());
+                    let reason = FileReply::tuple([
+                        FileReply::atom("no_translation"),
+                        FileReply::binary(name),
+                    ]);
+                    return SelectedListDirReply {
+                        reply: FileReply::tuple([FileReply::atom("error"), reason]),
+                        warnings,
+                    };
+                }
+            },
+        }
+    }
+    items.reverse();
+    SelectedListDirReply {
+        reply: FileReply::ok_value(FileReply::list(items)),
+        warnings,
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -615,6 +685,90 @@ fn file_time_term(t: FileTime) -> Term {
 mod tests {
     use super::*;
     use dreamvm_term::ReprView;
+
+    fn ordered_directory_names() -> Vec<Vec<u8>> {
+        vec![
+            b"first".to_vec(),
+            b"bad_a_\xff".to_vec(),
+            b"middle".to_vec(),
+            b"bad_b_\xfe".to_vec(),
+            b"last".to_vec(),
+        ]
+    }
+
+    #[test]
+    fn directory_warning_and_error_effects_follow_otp_reverse_traversal() {
+        let names = ordered_directory_names();
+        let mut warned = Vec::new();
+        let warning_reply = ok_dir_names_with_warning_in_encoding(
+            names.clone(),
+            InvalidName::Warning,
+            crate::encoding::NativeNameEncoding::Utf8,
+            |raw| warned.push(raw.to_vec()),
+        );
+        let visible_reply = ok_dir_names_with_warning_in_encoding(
+            names.clone(),
+            InvalidName::Skip,
+            crate::encoding::NativeNameEncoding::Utf8,
+            |_| unreachable!("ignore mode cannot warn"),
+        );
+
+        assert_eq!(warning_reply, visible_reply);
+        assert_eq!(warned, [b"bad_b_\xfe".to_vec(), b"bad_a_\xff".to_vec()]);
+
+        let error_reply = ok_dir_names_with_warning_in_encoding(
+            names,
+            InvalidName::Error,
+            crate::encoding::NativeNameEncoding::Utf8,
+            |_| unreachable!("error mode cannot warn"),
+        );
+        assert_eq!(error_reply, error_no_translation(b"bad_b_\xfe".to_vec()));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_directory_stages_typed_warnings_in_otp_effect_order() {
+        let names = ordered_directory_names();
+        let caller = dreamvm_term::Pid::external(erly_symbols::Pid::new(
+            Atom::from_utf8(b"caller@node").expect("node atom"),
+            1,
+            0,
+            0,
+        ));
+        let result = selected_list_dir_reply_in_encoding(
+            names.clone(),
+            InvalidName::Warning,
+            crate::encoding::NativeNameEncoding::Utf8,
+            |raw| FilenameWarning::new(caller.clone(), raw),
+        );
+        let visible_reply = selected_ok_dir_names_in_encoding(
+            names.clone(),
+            InvalidName::Skip,
+            crate::encoding::NativeNameEncoding::Utf8,
+        )
+        .into_term();
+
+        assert_eq!(result.reply.into_term(), visible_reply);
+        assert_eq!(result.warnings.len(), 2);
+        let expected_names = [&b"bad_b_\xfe"[..], &b"bad_a_\xff"[..]];
+        for (warning, expected_name) in result.warnings.iter().zip(expected_names) {
+            let (actual_caller, raw_name) = warning.parts();
+            assert_eq!(actual_caller, &caller);
+            assert_eq!(raw_name, expected_name);
+        }
+
+        let error = selected_list_dir_reply_in_encoding(
+            names,
+            InvalidName::Error,
+            crate::encoding::NativeNameEncoding::Utf8,
+            |_| unreachable!("+fnue cannot construct a warning DTO"),
+        );
+        assert!(error.warnings.is_empty());
+        assert_eq!(
+            error.reply.into_term(),
+            error_no_translation(b"bad_b_\xfe".to_vec())
+        );
+    }
 
     fn all_undefined_file_info() -> FileInfo {
         FileInfo {

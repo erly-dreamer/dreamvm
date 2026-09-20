@@ -29,6 +29,7 @@
 //! adapters. It is public only because those adapters live in sibling crates;
 //! it is not part of the supported Rust SDK.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
@@ -78,6 +79,7 @@ pub enum SelectedTrapAdmissionError {
 /// `prim_file:list_dir/1` filename warnings out of blocking workers without
 /// widening a trap future's public result protocol.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub struct TrapResumeSend {
     /// Original process which owns the trapped call.
     pub from: dreamvm_term::Pid,
@@ -94,6 +96,7 @@ pub struct TrapResumeSend {
 /// resuming arena may certify [`BuiltInResumingYoung`](Self::BuiltInResumingYoung).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub enum TrapResultResidency {
     /// The result may contain pointers owned by another process or by detached
     /// storage and must cross the ordinary `copy_into` ownership boundary.
@@ -105,11 +108,13 @@ pub enum TrapResultResidency {
 }
 
 #[derive(Default)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct TrapResumeEffects {
     sends: Vec<TrapResumeSend>,
     result_residency: TrapResultResidency,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 thread_local! {
     static TRAP_RESUME_EFFECTS: RefCell<Option<TrapResumeEffects>> =
         const { RefCell::new(None) };
@@ -122,6 +127,7 @@ thread_local! {
 /// the poll means a worker cannot acquire resident authority, and a
 /// pending trap cannot leak effects into a later process's resume.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn collect_resume_effects<R>(
     poll: impl FnOnce() -> R,
 ) -> (R, Vec<TrapResumeSend>, TrapResultResidency) {
@@ -141,12 +147,24 @@ pub fn collect_resume_effects<R>(
     (result, effects.sends, effects.result_residency)
 }
 
+/// Poll one selected destination-scoped trap.
+///
+/// Selected trap futures carry their complete terminal as a typed
+/// [`ResumeRecipe`]. They neither stage raw sends nor certify a raw term's
+/// residency through the legacy thread-local side channel.
+#[doc(hidden)]
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn collect_resume_effects<R>(poll: impl FnOnce() -> R) -> R {
+    poll()
+}
+
 /// Stage an ordinary process send from a trap completion builder.
 ///
 /// Returns `false` outside a scheduler-owned trap poll. Direct off-slot BIF
 /// adapters can then perform their effect synchronously through their existing
 /// process environment.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn stage_resume_send(from: dreamvm_term::Pid, to: Term, message: Term) -> bool {
     TRAP_RESUME_EFFECTS.with(|slot| {
         let mut slot = slot.borrow_mut();

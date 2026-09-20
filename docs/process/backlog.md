@@ -533,6 +533,17 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
+- **Delete the default-only raw `prim_file:list_dir/1` warning settlement when
+  C1 becomes the default.** The selected lexical ProcessBIF now projects its
+  path before offload and settles host-only warning descriptions with the
+  return through one destination transaction. The default Env-BIF still
+  captures its group leader before parking, builds owning warning terms at
+  completion, and stages `TrapResumeSend` separately from the return. Its
+  eventual cutover must preserve OTP's invalid-name order, current-authority
+  sampling, best-effort absent or dying logger behavior, no-replay retry, and
+  cancellation before deleting that provider and raw send path. This is the
+  default/deletion remainder of the closed selected vertical, not permission
+  to add another compatibility shim.
 - **Retain outer selected dynamic-apply inputs across source-detaching
   settlements.** Module, stateless, callable-purge, call-trace, trace-semantic,
   and runtime-debugger services can replay `apply/2,3` from source-free state or

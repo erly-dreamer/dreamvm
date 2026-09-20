@@ -23,6 +23,9 @@ thread_local! {
     static TEST_SELECTED_RESIDENT_ACTION_INSTALL_RETRY: Cell<u8> = const { Cell::new(0) };
     static TEST_SELECTED_ONCE_TERMINAL_SETTLEMENT_RETRY: Cell<Option<u8>> = const { Cell::new(None) };
     static TEST_SELECTED_RESIDENT_BUILD_RETIREMENT_REPORTS: Cell<usize> = const { Cell::new(0) };
+    static TEST_SELECTED_PRIM_FILE_LIST_DIR_PREPUBLICATION_REFUSAL: Cell<bool> = const { Cell::new(false) };
+    static TEST_SELECTED_PRIM_FILE_LIST_DIR_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+    static TEST_SELECTED_PRIM_FILE_LIST_DIR_WARNING_COMMITS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(all(
@@ -58,6 +61,15 @@ fn take_test_selected_once_terminal_settlement_retry() -> bool {
             false
         }
     })
+}
+
+#[cfg(all(
+    feature = "beam",
+    feature = "term-heap-kernel-migration",
+    feature = "test-observability"
+))]
+fn take_test_selected_prim_file_list_dir_prepublication_refusal() -> bool {
+    TEST_SELECTED_PRIM_FILE_LIST_DIR_PREPUBLICATION_REFUSAL.replace(false)
 }
 
 use dreamvm_atom_table::AtomTable;
@@ -3142,6 +3154,16 @@ impl ResidentCallbackContext<'_, '_> {
     /// including when the future's destructor panics.
     #[cfg(feature = "term-heap-kernel-migration")]
     fn install_pending_direct_process_bif_trap(
+        &mut self,
+        pid: &DreamPid,
+        future: dreamvm_process::TrapFuture,
+    ) -> Result<(), dreamvm_process::TrapFuture> {
+        self.install_pending_trap_recovering(pid, future)
+    }
+
+    /// Install one selected trap future without consuming it on refusal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn install_pending_trap_recovering(
         &mut self,
         pid: &DreamPid,
         future: dreamvm_process::TrapFuture,
@@ -7476,6 +7498,50 @@ enum SelectedMailboxPayload {
         plan: PreparedTermBuildPlan,
         owned: Vec<OwnedTerm>,
     },
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn selected_prim_file_filename_warning_plan(
+    warning: &dreamvm_error::FilenameWarning,
+    group_leader: DreamPid,
+    time_us: i64,
+) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+    let (caller, raw_name) = warning.parts();
+    let caller = caller.clone();
+    let raw_name = raw_name.to_vec();
+    PreparedTermBuildPlan::build(0, move |builder, roots| {
+        if !roots.is_empty() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+
+        let tag = builder.atom(erly_symbols::Atom::known("tag"))?;
+        let warning_msg = builder.atom(erly_symbols::Atom::known("warning_msg"))?;
+        let error_logger = builder.singleton_map(tag, warning_msg)?;
+
+        let group_leader = builder.pid(group_leader)?;
+        let caller = builder.pid(caller)?;
+        let time = builder.small(time_us)?;
+        let metadata = builder.ordered_atom_map(&[
+            (erly_symbols::Atom::known("error_logger"), error_logger),
+            (erly_symbols::Atom::known("gl"), group_leader),
+            (erly_symbols::Atom::known("pid"), caller),
+            (erly_symbols::Atom::known("time"), time),
+        ])?;
+
+        let raw_name = builder.binary(OwnedBinaryBytes::from_vec(raw_name))?;
+        let nil = builder.nil()?;
+        let raw_names = builder.cons(raw_name, nil)?;
+
+        let mut format = builder.nil()?;
+        for character in "Non-unicode filename ~p ignored\n".chars().rev() {
+            let character = builder.small(i64::from(u32::from(character)))?;
+            format = builder.cons(character, format)?;
+        }
+        let log = builder.atom(erly_symbols::Atom::known("log"))?;
+        let warning = builder.atom(erly_symbols::Atom::known("warning"))?;
+        let event = builder.tuple(&[log, warning, format, raw_names, metadata])?;
+        builder.select_result(event)
+    })
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -29912,6 +29978,35 @@ impl ProcessKernel {
         TEST_SELECTED_RESIDENT_ACTION_INSTALL_RETRY.set(2);
     }
 
+    /// Refuse one fully prepared selected list-directory terminal before any
+    /// warning or return publication.
+    #[cfg(all(
+        feature = "beam",
+        feature = "term-heap-kernel-migration",
+        feature = "test-observability"
+    ))]
+    #[doc(hidden)]
+    pub fn test_force_next_prim_file_list_dir_prepublication_refusal() {
+        assert!(
+            !TEST_SELECTED_PRIM_FILE_LIST_DIR_PREPUBLICATION_REFUSAL.replace(true),
+            "the list_dir prepublication refusal seam is armed once"
+        );
+    }
+
+    /// Take purpose-specific list-directory terminal attempt and warning
+    /// publication observations from this scheduler thread.
+    #[cfg(all(
+        feature = "beam",
+        feature = "term-heap-kernel-migration",
+        feature = "test-observability"
+    ))]
+    #[doc(hidden)]
+    pub fn test_take_prim_file_list_dir_resume_observation() -> (usize, usize) {
+        let attempts = TEST_SELECTED_PRIM_FILE_LIST_DIR_ATTEMPTS.replace(0);
+        let warning_commits = TEST_SELECTED_PRIM_FILE_LIST_DIR_WARNING_COMMITS.replace(0);
+        (attempts, warning_commits)
+    }
+
     /// Submit one selected NIF callback document through the production
     /// stable-delivery route.
     #[cfg(all(
@@ -35158,6 +35253,160 @@ impl ProcessKernel {
         plan: PreparedTermBuildPlan,
     ) -> Result<(), dreamvm_error::ResumeFailure> {
         self.install_parked_trap_return_with_pg_flush(pid, None, plan)
+    }
+
+    /// Prepare ordered filename warnings and one list-directory return before
+    /// publishing either side of the selected trap terminal.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn install_parked_prim_file_list_dir_return(
+        &mut self,
+        pid: &DreamPid,
+        request: dreamvm_error::PrimFileListDirResumeRequest,
+    ) -> Result<(), dreamvm_error::PrimFileListDirResumeRejection> {
+        use dreamvm_error::{
+            PrimFileListDirResumeRejection as Rejection, ResumeFailure, ResumeFailureKind,
+        };
+        use dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure;
+
+        #[cfg(feature = "test-observability")]
+        TEST_SELECTED_PRIM_FILE_LIST_DIR_ATTEMPTS.with(|attempts| {
+            attempts.set(attempts.get().saturating_add(1));
+        });
+
+        let group_leader = self
+            .with_resident(pid, |process| {
+                process
+                    .group_leader
+                    .clone()
+                    .unwrap_or_else(|| process.pid.clone())
+            })
+            .ok_or_else(|| {
+                Rejection::failed(ResumeFailure::new(
+                    ResumeFailureKind::DestinationUnavailable,
+                    false,
+                ))
+            })?;
+        let return_plan = match request.prepare_return_plan() {
+            Ok(plan) => plan,
+            Err(RegionSetTermBuildRejection::Allocation) => {
+                return Err(Rejection::retry(request));
+            }
+            Err(_) => {
+                return Err(Rejection::failed(ResumeFailure::new(
+                    ResumeFailureKind::Build,
+                    false,
+                )));
+            }
+        };
+        let mut deliveries = Vec::new();
+        if deliveries
+            .try_reserve_exact(request.warnings().len())
+            .is_err()
+        {
+            return Err(Rejection::retry(request));
+        }
+        let logger = AtomIndex::pack(erly_symbols::Atom::known("logger"), 0, 0);
+        for warning in request.warnings() {
+            let (caller, _) = warning.parts();
+            if caller != pid {
+                return Err(Rejection::failed(ResumeFailure::new(
+                    ResumeFailureKind::Install,
+                    false,
+                )));
+            }
+            let Some(RegName::Pid(target)) = self.state().whereis_name(&logger) else {
+                continue;
+            };
+            let route = match self.state().prepare_resident_delivery_route(&target) {
+                Ok(Some(route)) => route,
+                Ok(None) => continue,
+                Err(()) => return Err(Rejection::retry(request)),
+            };
+            let plan = match selected_prim_file_filename_warning_plan(
+                warning,
+                group_leader.clone(),
+                dreamvm_bif_erlang::os_system_time_us(),
+            ) {
+                Ok(plan) => plan,
+                Err(RegionSetTermBuildRejection::Allocation) => {
+                    return Err(Rejection::retry(request));
+                }
+                Err(_) => {
+                    return Err(Rejection::failed(ResumeFailure::new(
+                        ResumeFailureKind::Build,
+                        false,
+                    )));
+                }
+            };
+            let message = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                self.state().term_domain_lease(),
+                Vec::new(),
+                plan,
+                |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+            ) {
+                Ok((message, retirement_incident)) => {
+                    if retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::trap_resume",
+                            "list_dir warning build contained an owner-retirement panic"
+                        );
+                    }
+                    message
+                }
+                Err(OffVmRecoverableOwnedTermBuildFailure::Retry { .. }) => {
+                    return Err(Rejection::retry(request));
+                }
+                Err(OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                    retirement_incident,
+                }) => {
+                    return Err(Rejection::failed(ResumeFailure::new(
+                        ResumeFailureKind::Install,
+                        retirement_incident,
+                    )));
+                }
+            };
+            let mut roles = Vec::new();
+            if roles.try_reserve_exact(1).is_err() {
+                return Err(Rejection::retry(request));
+            }
+            let staged = ResidentOwnedSendPayload::from_owned_message(message)
+                .into_local_message_with_storage(false, roles);
+            let delivery = match route.prepare_user_message_recover(staged) {
+                Ok(delivery) => delivery,
+                Err((_route, _message)) => return Err(Rejection::retry(request)),
+            };
+            deliveries.push(delivery);
+        }
+
+        #[cfg(feature = "test-observability")]
+        if take_test_selected_prim_file_list_dir_prepublication_refusal() {
+            return Err(Rejection::retry(request));
+        }
+
+        if let Err(failure) = self.install_parked_trap_return(pid, return_plan) {
+            return match failure.kind() {
+                ResumeFailureKind::RootInventory | ResumeFailureKind::Install => {
+                    Err(Rejection::retry(request))
+                }
+                ResumeFailureKind::DestinationUnavailable
+                | ResumeFailureKind::AtomResolution
+                | ResumeFailureKind::Build
+                | ResumeFailureKind::Panicked => Err(Rejection::failed(failure)),
+            };
+        }
+        for delivery in deliveries {
+            let publication = self.with_resident_owner(|owner| {
+                dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+            });
+            #[cfg(feature = "test-observability")]
+            TEST_SELECTED_PRIM_FILE_LIST_DIR_WARNING_COMMITS.with(|commits| {
+                commits.set(commits.get().saturating_add(1));
+            });
+            if let Err(incident) = publication {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+        Ok(())
     }
 
     /// Flush queued `pg` membership events and publish `pg:demonitor/2`'s
@@ -48443,6 +48692,17 @@ impl ProcessKernel {
         run(&mut context)
     }
 
+    /// Reinstall one typed native-completion retry without consuming it on
+    /// transient pending-seat refusal.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn restore_pending_trap_retry(
+        &mut self,
+        pid: &DreamPid,
+        future: dreamvm_process::TrapFuture,
+    ) -> Result<(), dreamvm_process::TrapFuture> {
+        self.with_resident_owner(|owner| owner.install_pending_trap_recovering(pid, future))
+    }
+
     /// Publish one configured inbound distributed-spawn child and its
     /// allocation-complete reply seat through the same owner transaction.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -54619,6 +54879,164 @@ mod tests {
             .restore_origin()
             .expect("the trap snapshot restores exact resident membership");
         snapshot
+    }
+
+    #[cfg(all(
+        feature = "beam",
+        feature = "term-heap-kernel-migration",
+        feature = "test-observability"
+    ))]
+    struct SelectedListDirTestReturn;
+
+    #[cfg(all(
+        feature = "beam",
+        feature = "term-heap-kernel-migration",
+        feature = "test-observability"
+    ))]
+    impl dreamvm_error::PrimFileListDirReturnPlan for SelectedListDirTestReturn {
+        fn prepare_plan(&self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+            PreparedTermBuildPlan::build(0, |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let value = builder.small(73)?;
+                builder.select_result(value)
+            })
+        }
+    }
+
+    #[cfg(all(
+        feature = "beam",
+        feature = "term-heap-kernel-migration",
+        feature = "test-observability"
+    ))]
+    struct SelectedListDirTestDestination<'a> {
+        kernel: &'a mut ProcessKernel,
+        pid: &'a DreamPid,
+    }
+
+    #[cfg(all(
+        feature = "beam",
+        feature = "term-heap-kernel-migration",
+        feature = "test-observability"
+    ))]
+    impl dreamvm_error::ResumeDestination for SelectedListDirTestDestination<'_> {
+        fn install_return_term(
+            &mut self,
+            plan: PreparedTermBuildPlan,
+        ) -> Result<(), dreamvm_error::ResumeFailure> {
+            self.kernel.install_parked_trap_return(self.pid, plan)
+        }
+
+        fn install_prim_file_list_dir_return(
+            &mut self,
+            request: dreamvm_error::PrimFileListDirResumeRequest,
+        ) -> Result<(), dreamvm_error::PrimFileListDirResumeRejection> {
+            self.kernel
+                .install_parked_prim_file_list_dir_return(self.pid, request)
+        }
+
+        fn install_raise_term(
+            &mut self,
+            _class: dreamvm_error::Class,
+            _plan: PreparedTermBuildPlan,
+        ) -> Result<(), dreamvm_error::ResumeFailure> {
+            Err(dreamvm_error::ResumeFailure::new(
+                dreamvm_error::ResumeFailureKind::Install,
+                false,
+            ))
+        }
+
+        fn install_raise_owned_exception(
+            &mut self,
+            _exception: dreamvm_error::OwnedException,
+        ) -> Result<(), dreamvm_error::ResumeFailure> {
+            Err(dreamvm_error::ResumeFailure::new(
+                dreamvm_error::ResumeFailureKind::Install,
+                false,
+            ))
+        }
+    }
+
+    #[cfg(all(
+        feature = "beam",
+        feature = "term-heap-kernel-migration",
+        feature = "test-observability"
+    ))]
+    #[test]
+    fn selected_list_dir_refusal_retries_without_warning_or_return_publication() {
+        use dreamvm_error::{ResumeContext, ResumeContextTerminal};
+
+        let (mut kernel, pid) = selected_parked_trap_kernel();
+        let logger = kernel.spawn_resident(SpawnOpts::default());
+        let logger_name = AtomIndex::pack(erly_symbols::Atom::known("logger"), 0, 0);
+        kernel
+            .with_resident_ops(|residents| residents.register_name(logger_name, logger.clone()))
+            .expect("the fixture registers its logger");
+        ProcessKernel::test_force_next_prim_file_list_dir_prepublication_refusal();
+        assert_eq!(
+            ProcessKernel::test_take_prim_file_list_dir_resume_observation(),
+            (0, 0)
+        );
+
+        let warning = dreamvm_error::FilenameWarning::new(
+            pid.clone(),
+            b"bad_\xff_name".to_vec().into_boxed_slice(),
+        );
+        let disposition = {
+            let mut destination = SelectedListDirTestDestination {
+                kernel: &mut kernel,
+                pid: &pid,
+            };
+            let mut context = ResumeContext::new(&mut destination);
+            let disposition = context
+                .return_prim_file_list_dir(vec![warning], Box::new(SelectedListDirTestReturn))
+                .expect("the first destination attempt retains its request");
+            assert_eq!(context.into_terminal(), ResumeContextTerminal::Unattempted);
+            disposition
+        };
+        assert!(disposition.retrying());
+        assert_eq!(
+            selected_trap_resident_snapshot(&mut kernel, &pid),
+            (ProcessStatus::TrapWaiting, false, 0, None)
+        );
+        assert_eq!(
+            kernel
+                .with_resident(&logger, |process| process.inbox.message_len())
+                .expect("the logger remains live"),
+            0
+        );
+        assert_eq!(
+            ProcessKernel::test_take_prim_file_list_dir_resume_observation(),
+            (1, 0)
+        );
+
+        let recipe = disposition.into_retry().expect("the retry owns its recipe");
+        let disposition = {
+            let mut destination = SelectedListDirTestDestination {
+                kernel: &mut kernel,
+                pid: &pid,
+            };
+            let mut context = ResumeContext::new(&mut destination);
+            let disposition = recipe
+                .resume(&mut context)
+                .expect("the retry reaches one terminal");
+            assert_eq!(context.into_terminal(), ResumeContextTerminal::Returned);
+            disposition
+        };
+        assert!(disposition.returned());
+        assert_eq!(
+            selected_trap_resident_snapshot(&mut kernel, &pid),
+            (ProcessStatus::TrapWaiting, false, 0, Some(73))
+        );
+        assert_eq!(
+            kernel
+                .with_resident(&logger, |process| process.inbox.message_len())
+                .expect("the logger remains live"),
+            1
+        );
+        assert_eq!(
+            ProcessKernel::test_take_prim_file_list_dir_resume_observation(),
+            (1, 1)
+        );
     }
 
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]

@@ -2017,10 +2017,15 @@ fn trap_resume_capabilities_are_pinned_before_scheduler_publication() {
         (
             concat!("install_parked_trap_", "return("),
             BTreeMap::from([
-                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 3),
+                ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 5),
                 ("crates/dreamvm-sched/src/run_loop/drain.rs".to_owned(), 1),
+                (
+                    "crates/dreamvm-sched/tests/selected_trap_resume_terminal_source_guard.rs"
+                        .to_owned(),
+                    1,
+                ),
             ]),
-            "the private ResumeDestination has exact scheduler return transaction callers",
+            "the private ResumeDestination and list_dir purpose terminal have exact scheduler return transaction callers plus one focused guard",
         ),
         (
             concat!("publish_parked_trap_", "exception("),

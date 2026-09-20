@@ -1,0 +1,30 @@
+//! Canonical selected process registration for `prim_file:list_dir/1`.
+
+#![cfg(feature = "term-heap-kernel-migration")]
+
+use dreamvm_bif_traits::BifCostModel;
+use dreamvm_process::SelectedProcessBifRegistration;
+
+#[test]
+fn prim_file_list_dir_has_one_lexical_process_registration() {
+    // Pull the provider rlib into this standalone integration-test binary so
+    // its inventory constructor is linked.
+    dreamvm_bif_file::set_native_name_encoding(None);
+    let registrations: Vec<_> = inventory::iter::<SelectedProcessBifRegistration>()
+        .filter(|registration| {
+            registration.module == "prim_file"
+                && registration.function == "list_dir"
+                && registration.arity == 1
+        })
+        .collect();
+
+    let [registration] = registrations.as_slice() else {
+        panic!(
+            "expected one selected prim_file:list_dir/1 registration, got {}",
+            registrations.len()
+        );
+    };
+    assert_eq!(registration.native_impl, "dreamvm-bif-file");
+    assert!(matches!(registration.cost_model, BifCostModel::Constant(5)));
+    assert!(registration.origin.ends_with("dreamvm_bif_file::selected"));
+}

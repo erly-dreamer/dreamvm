@@ -347,6 +347,16 @@ require_and_run_exact_test \
     etf_normalized_errors_match_pinned_otp_exactly \
     cargo test -p dreamvm-sched --no-default-features \
     --test counters_magic_ref_etf_oracle
+require_and_run_exact_test \
+    default_list_dir_warning_calls \
+    real_beam_call_shapes_use_the_production_list_dir_bif \
+    cargo test -p dreamvm-sched --no-default-features \
+    --test prim_file_list_dir_warning_oracle
+require_and_run_exact_test \
+    default_list_dir_warning_modes \
+    warning_ignore_and_error_modes_match_pinned_otp_exactly \
+    cargo test -p dreamvm-sched --no-default-features \
+    --test prim_file_list_dir_warning_oracle
 cargo test -p dreamvm-bif-erlang --no-default-features \
     --features term-heap-kernel-migration \
     --test selected_yielding_continuation_source_guard
@@ -398,6 +408,72 @@ require_and_run_exact_test \
     cargo test -p dreamvm-sched --no-default-features \
     --features term-heap-kernel-migration,test-observability \
     --test counters_magic_ref_etf_oracle
+require_and_run_exact_test \
+    selected_list_dir_warning_calls \
+    real_beam_call_shapes_use_the_production_list_dir_bif \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test prim_file_list_dir_warning_oracle
+require_and_run_exact_test \
+    selected_list_dir_warning_modes \
+    warning_ignore_and_error_modes_match_pinned_otp_exactly \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test prim_file_list_dir_warning_oracle
+require_and_run_exact_test \
+    selected_list_dir_warning_current_authority \
+    delayed_completion_uses_current_logger_and_group_leader_in_warning_order \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test prim_file_list_dir_warning_oracle
+require_and_run_exact_test \
+    selected_list_dir_warning_retry \
+    one_shot_prepublication_refusal_retries_without_syscall_or_warning_replay \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test prim_file_list_dir_warning_oracle
+require_and_run_exact_test \
+    selected_list_dir_warning_retry_progress \
+    one_refused_caller_does_not_starve_an_unrelated_ready_trap \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test prim_file_list_dir_warning_oracle
+require_and_run_exact_test \
+    selected_list_dir_warning_missing_logger \
+    absent_and_dying_loggers_drop_warnings_without_losing_the_return \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test prim_file_list_dir_warning_oracle
+require_and_run_exact_test \
+    selected_list_dir_warning_caller_retirement \
+    caller_cancellation_retires_the_trap_without_late_warning_or_return \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test prim_file_list_dir_warning_oracle
+require_and_run_exact_test \
+    selected_list_dir_warning_registration \
+    prim_file_list_dir_has_one_lexical_process_registration \
+    cargo test -p dreamvm-bif-file --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_list_dir_registration
+require_and_run_exact_test \
+    selected_list_dir_warning_no_raw_send \
+    selected_list_dir_trap_has_no_raw_resume_send_channel \
+    cargo test -p dreamvm-bif-file --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_trap_source_guard
+require_and_run_exact_test \
+    selected_list_dir_warning_terminal \
+    list_dir_warning_and_return_share_one_retryable_prepublication_terminal \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_trap_resume_terminal_source_guard
+require_and_run_exact_test \
+    selected_list_dir_warning_attribution \
+    yielding_continuation_resume_has_one_unwind_safe_process_attribution \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_trap_resume_terminal_source_guard
 require_and_run_exact_test \
     selected_owner_local_self_send \
     owner_local_self_send_round_trips_without_installing_ingress \

@@ -491,7 +491,11 @@ Independent or recreated VMs receive independent instances:
 - `native_trap`: workspace-internal result-slot, completion-wake,
   cancellation, resume-time construction, and explicit result-residency
   disposition for async and blocking native traps. It is public so sibling BIF
-  crates can share it, but it is not a supported Rust SDK contract;
+  crates can share it, but it is not a supported Rust SDK contract. While a
+  selected yielding BIF transfers host data into a trap, the scheduler installs
+  the exact running pid in the async-BIF and resource registries only for that
+  resume call. The scoped attribution is cleared before settlement or unwind,
+  and the worker inherits no process or heap authority;
 - `vm_services`: the single type-erased logging bridge attached by the
   scheduler layer; and
 - `build_info`: immutable assembled-executable provenance, including each

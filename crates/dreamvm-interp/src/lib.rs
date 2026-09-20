@@ -88826,7 +88826,7 @@ mod tests {
     /// entry: `prim_file:list_dir_convert/3` sends a structured warning to the
     /// registered `logger` process. Exercise the real Env registration and
     /// mailbox delivery so the side effect cannot regress into a silent skip.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(feature = "term-heap-kernel-migration")))]
     #[test]
     fn prim_file_list_dir_warning_reaches_logger_with_caller_metadata() {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};

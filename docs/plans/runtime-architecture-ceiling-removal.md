@@ -677,8 +677,13 @@ RegionSet convergence uses these review boundaries:
   `CallExt`, tail `CallExtOnly`, or `nif_start` continuation and executable
   generation beside the `Send` future, then consumes both across return, raise,
   recipe failure, refusal, cancellation, kill, close, containment, and teardown
-  without redispatch or recharge. Remaining generic native, fiber, mailbox,
-  and default-profile holders keep this aggregate item open.
+  without redispatch or recharge. The selected `prim_file:list_dir/1`
+  sub-boundary is also complete: its process-owned continuation projects the
+  path before trapping, and one rootless retry request atomically settles the
+  current-authority warning batch with the return without worker replay.
+  Default `list_dir/1` still stages owning warning terms separately. Remaining
+  generic native, fiber, mailbox, and default-profile holders keep this
+  aggregate item open.
 - [ ] Make one safe backend with the identical word and public contract the
   production collector, and delete every incompatible old list, tuple, slab,
   ledger, and arena implementation in the same migration series. A later

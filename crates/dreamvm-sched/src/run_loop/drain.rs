@@ -102,6 +102,13 @@ enum SelectedNativeApplySettlement {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SelectedTrapCompletionSettlement {
+    Terminal,
+    RetryParked,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 const SELECTED_NATIVE_APPLY_ETF_WORK_BUDGET: usize = 64;
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -532,6 +539,14 @@ impl ResumeDestination for ParkedTrapResumeDestination<'_> {
         plan: dreamvm_term::PreparedTermBuildPlan,
     ) -> Result<(), ResumeFailure> {
         self.kernel.install_parked_trap_return(self.pid, plan)
+    }
+
+    fn install_prim_file_list_dir_return(
+        &mut self,
+        request: dreamvm_error::PrimFileListDirResumeRequest,
+    ) -> Result<(), dreamvm_error::PrimFileListDirResumeRejection> {
+        self.kernel
+            .install_parked_prim_file_list_dir_return(self.pid, request)
     }
 
     fn install_pg_demonitor_return(
@@ -14158,11 +14173,36 @@ impl Scheduler {
     /// dependency is ready (`erts_resume` / the I/O readiness path), placing the
     /// result in the process's argument registers before it runs again.
     #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
-    pub(super) fn resume_completed_traps(&mut self) {
+    pub(super) fn resume_completed_traps(
+        &mut self,
+        #[cfg(feature = "term-heap-kernel-migration")] retry_exclusions: &mut Vec<DreamPid>,
+    ) {
         let noop_waker = futures_util::task::noop_waker_ref();
         let mut noop_cx = std::task::Context::from_waker(noop_waker);
 
         for pid in self.kernel.pids_with_pending_traps() {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if retry_exclusions.iter().any(|excluded| excluded == &pid) {
+                // Inbound work between polls may cancel the retained future
+                // or retire the process. Re-publish only the exact still-
+                // parked owner; every other candidate continues through this
+                // pass normally.
+                let retry_still_parked = self
+                    .kernel
+                    .with_resident(&pid, |process| {
+                        process.status == ProcessStatus::TrapWaiting
+                            && process.pending_trap.is_some()
+                    })
+                    .unwrap_or(false);
+                if retry_still_parked {
+                    assert!(
+                        self.kernel.publish_pending_trap(&pid),
+                        "a live retained trap retry has allocation-complete publication storage"
+                    );
+                }
+                continue;
+            }
+
             // A fiber trap resumes through a dedicated branch: it
             // re-polls its `FiberFuture` under the ambient channel, gated by
             // `fiber_park`, and applies its next park desire to `Process`
@@ -14204,28 +14244,16 @@ impl Scheduler {
                 drop(arena_guard);
                 Some(polled)
             });
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let Some(Some(poll_result)) = polled else {
+                continue;
+            };
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             let Some(Some((poll_result, resume_sends, result_residency))) = polled else {
                 continue;
             };
             match poll_result {
                 std::task::Poll::Pending => {
-                    #[cfg(feature = "term-heap-kernel-migration")]
-                    if !resume_sends.is_empty() {
-                        let pending = self
-                            .kernel
-                            .with_resident_mut(&pid, |process| process.pending_trap.take())
-                            .flatten();
-                        let retirement_incident = retire_native_resume_owner(resume_sends)
-                            | pending.is_some_and(retire_native_resume_owner);
-                        if retirement_incident {
-                            tracing::error!(
-                                target: "dreamvm_sched::trap_resume",
-                                "raw resume-effect rejection contained an owner panic"
-                            );
-                        }
-                        self.finish_consumed_trap_terminal(&pid, ResumeContextTerminal::Failed);
-                        continue;
-                    }
                     #[cfg(not(feature = "term-heap-kernel-migration"))]
                     for send in resume_sends {
                         let _ = self.kernel.with_resident_ops(|residents| {
@@ -14247,7 +14275,6 @@ impl Scheduler {
                     }
                     #[cfg(feature = "term-heap-kernel-migration")]
                     {
-                        let _ = result_residency;
                         // A Ready future is removed before any destination
                         // mutation. Pending reinstalls the exact future above;
                         // Ready consumes it into one terminal and never stores
@@ -14262,24 +14289,11 @@ impl Scheduler {
                         if !can_take || !self.take_pending_trap_for_terminal(&pid) {
                             continue;
                         }
-                        if !resume_sends.is_empty() {
-                            // Raw Term-bearing resume effects are a distinct
-                            // holder cut. The selected typed recipe producer
-                            // never stages one; contain any premature producer
-                            // as a resident exception instead of applying a
-                            // shadow result authority.
-                            let retirement_incident = retire_native_resume_owner(resume_sends)
-                                | retire_native_resume_owner(outcome);
-                            if retirement_incident {
-                                tracing::error!(
-                                    target: "dreamvm_sched::trap_resume",
-                                    "raw ready resume-effect rejection contained an owner panic"
-                                );
-                            }
-                            self.finish_consumed_trap_terminal(&pid, ResumeContextTerminal::Failed);
-                            continue;
+                        if self.resolve_ready_trap_completion(&pid, outcome)
+                            == SelectedTrapCompletionSettlement::RetryParked
+                        {
+                            retry_exclusions.push(pid.clone());
                         }
-                        self.resolve_ready_trap_completion(&pid, outcome);
                         continue;
                     }
                     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -14468,7 +14482,7 @@ impl Scheduler {
                 );
                 #[cfg(feature = "term-heap-kernel-migration")]
                 if self.take_pending_trap_for_terminal(pid) {
-                    self.resolve_ready_trap_completion(pid, outcome);
+                    let _ = self.resolve_ready_trap_completion(pid, outcome);
                 }
             }
         }
@@ -16248,7 +16262,11 @@ impl Scheduler {
     /// the scheduler inspects it after the guarded call and then settles the
     /// resident exactly once.
     #[cfg(feature = "term-heap-kernel-migration")]
-    fn resolve_ready_trap_completion(&mut self, pid: &DreamPid, completion: TrapCompletion) {
+    fn resolve_ready_trap_completion(
+        &mut self,
+        pid: &DreamPid,
+        completion: TrapCompletion,
+    ) -> SelectedTrapCompletionSettlement {
         let extra_reductions = dreamvm_error::extra_reductions::take_extra_reductions();
         if extra_reductions != 0 {
             let scaled = extra_reductions
@@ -16279,13 +16297,15 @@ impl Scheduler {
         let outcome =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recipe.resume(&mut context)));
         let terminal = context.into_terminal();
+        let mut retry = None;
 
         match outcome {
             Ok(Ok(disposition)) => {
                 let consistent = match terminal {
                     ResumeContextTerminal::Returned => disposition.returned(),
                     ResumeContextTerminal::Raised => disposition.raised(),
-                    ResumeContextTerminal::Failed | ResumeContextTerminal::Unattempted => false,
+                    ResumeContextTerminal::Unattempted => disposition.retrying(),
+                    ResumeContextTerminal::Failed => false,
                 };
                 if !consistent {
                     tracing::error!(
@@ -16293,6 +16313,9 @@ impl Scheduler {
                         ?terminal,
                         "native resume returned a disposition inconsistent with its terminal latch"
                     );
+                }
+                if consistent && terminal == ResumeContextTerminal::Unattempted {
+                    retry = disposition.into_retry();
                 }
             }
             Ok(Err(failure)) => {
@@ -16318,12 +16341,29 @@ impl Scheduler {
             }
         }
 
+        if let Some(recipe) = retry {
+            let future: dreamvm_process::TrapFuture =
+                Box::pin(async move { TrapCompletion::Resume(recipe) });
+            match self.kernel.restore_pending_trap_retry(pid, future) {
+                Ok(()) => return SelectedTrapCompletionSettlement::RetryParked,
+                Err(future) => {
+                    if retire_native_resume_owner(future) {
+                        tracing::error!(
+                            target: "dreamvm_sched::trap_resume",
+                            "list_dir retry future retirement panicked"
+                        );
+                    }
+                }
+            }
+        }
+
         if module_activation_wake_requires_cancel(module_activation_wake, terminal) {
             let _ = self.kernel.with_beam_task_mut(pid, |task| {
                 task.interp.cancel_module_activation_retry();
             });
         }
         self.finish_consumed_trap_terminal(pid, terminal);
+        SelectedTrapCompletionSettlement::Terminal
     }
 
     /// Consume a completed trap poll for `pid`,
@@ -16613,7 +16653,7 @@ impl Scheduler {
                 ParkedFoldOutcome::Drained => {
                     #[cfg(feature = "term-heap-kernel-migration")]
                     {
-                        self.resolve_ready_trap_completion(
+                        let _ = self.resolve_ready_trap_completion(
                             pid,
                             TrapCompletion::Resume(Box::new(InterruptedTrapClosed)),
                         );
@@ -16776,53 +16816,37 @@ impl Scheduler {
         // `resume_completed_traps` (#47): a completed future's outer body
         // builds its result term during this poll, so it must allocate
         // into the resuming process's young region, not off-slot.
-        let Some((poll_result, resume_sends, result_residency)) =
-            self.kernel.with_resident_mut(pid, |proc| {
-                #[cfg(feature = "unsafe-arena")]
-                // SAFETY: the parked process remains exclusively owner-held
-                // through this poll; the guard drops before lifecycle changes.
-                let arena_guard = unsafe { proc.heap.install_arena() };
-                let polled = dreamvm_resources::native_trap::collect_resume_effects(|| {
-                    if let Some(fut) = proc.pending_trap.as_mut() {
-                        fut.as_mut().poll(&mut noop_cx)
-                    } else {
-                        // No trap installed (a `TrapWaiting` park owned by the
-                        // apply_fun seam): nothing to poll; take the abandon arm
-                        // below, which resumes the process through the normal
-                        // abandon path.
-                        std::task::Poll::Pending
-                    }
-                });
-                #[cfg(feature = "unsafe-arena")]
-                drop(arena_guard);
-                polled
-            })
-        else {
+        let Some(polled) = self.kernel.with_resident_mut(pid, |proc| {
+            #[cfg(feature = "unsafe-arena")]
+            // SAFETY: the parked process remains exclusively owner-held
+            // through this poll; the guard drops before lifecycle changes.
+            let arena_guard = unsafe { proc.heap.install_arena() };
+            let polled = dreamvm_resources::native_trap::collect_resume_effects(|| {
+                if let Some(fut) = proc.pending_trap.as_mut() {
+                    fut.as_mut().poll(&mut noop_cx)
+                } else {
+                    // No trap installed (a `TrapWaiting` park owned by the
+                    // apply_fun seam): nothing to poll; take the abandon arm
+                    // below, which resumes the process through the normal
+                    // abandon path.
+                    std::task::Poll::Pending
+                }
+            });
+            #[cfg(feature = "unsafe-arena")]
+            drop(arena_guard);
+            polled
+        }) else {
             return;
         };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let poll_result = polled;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let (poll_result, resume_sends, result_residency) = polled;
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         for send in resume_sends {
             let _ = self.kernel.with_resident_ops(|residents| {
                 residents.deliver_send(&send.from, &send.to, &send.message, true)
             });
-        }
-
-        #[cfg(feature = "term-heap-kernel-migration")]
-        if !resume_sends.is_empty() {
-            let retirement_incident = retire_native_resume_owner(resume_sends)
-                | self
-                    .kernel
-                    .with_resident_mut(pid, |process| process.pending_trap.take())
-                    .flatten()
-                    .is_some_and(retire_native_resume_owner);
-            if retirement_incident {
-                tracing::error!(
-                    target: "dreamvm_sched::trap_resume",
-                    "interrupted raw resume-effect rejection contained an owner panic"
-                );
-            }
-            self.finish_consumed_trap_terminal(pid, ResumeContextTerminal::Failed);
-            return;
         }
 
         if let std::task::Poll::Ready(outcome) = poll_result {
@@ -16834,9 +16858,8 @@ impl Scheduler {
             self.resolve_ready_trap(pid, outcome, result_residency);
             #[cfg(feature = "term-heap-kernel-migration")]
             {
-                let _ = result_residency;
                 if self.take_pending_trap_for_terminal(pid) {
-                    self.resolve_ready_trap_completion(pid, outcome);
+                    let _ = self.resolve_ready_trap_completion(pid, outcome);
                 }
             }
             return;
@@ -16866,9 +16889,8 @@ impl Scheduler {
         });
         #[cfg(feature = "term-heap-kernel-migration")]
         {
-            let _ = result_residency;
             if self.take_pending_trap_for_terminal(pid) {
-                self.resolve_ready_trap_completion(
+                let _ = self.resolve_ready_trap_completion(
                     pid,
                     TrapCompletion::Resume(Box::new(InterruptedTrapClosed)),
                 );

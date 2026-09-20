@@ -30,7 +30,7 @@ current_debt_loci = 1
 
 [[category]]
 name = "owning-term"
-current_debt_loci = 5760
+current_debt_loci = 5756
 
 [[debt]]
 profile = "selected-beam"
@@ -19852,14 +19852,6 @@ construct = "Term"
 profile = "selected-beam"
 category = "owning-term"
 path = "crates/dreamvm-bif-file/src/ops.rs"
-owner = "dreamvm_bif_file::ops::fn bif_prim_file_list_dir_1[0]"
-ast_path = "body/owning-term[0]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-bif-file/src/ops.rs"
 owner = "dreamvm_bif_file::ops::fn bif_prim_file_list_dir_all_1[0]"
 ast_path = "body/owning-term[0]"
 construct = "Term"
@@ -20916,7 +20908,15 @@ construct = "Term"
 profile = "selected-beam"
 category = "owning-term"
 path = "crates/dreamvm-bif-file/src/reply.rs"
-owner = "dreamvm_bif_file::reply::fn ok_dir_names_with_warning[0]"
+owner = "dreamvm_bif_file::reply::fn ok_dir_names_with_warning_in_encoding[0]"
+ast_path = "body/owning-term[0]"
+construct = "Term"
+
+[[debt]]
+profile = "selected-beam"
+category = "owning-term"
+path = "crates/dreamvm-bif-file/src/reply.rs"
+owner = "dreamvm_bif_file::reply::fn ok_dir_names_with_warning_in_encoding[0]"
 ast_path = "body/owning-term[1]"
 construct = "Term"
 
@@ -43630,38 +43630,6 @@ category = "owning-term"
 path = "crates/dreamvm-resources/src/native_panic.rs"
 owner = "dreamvm_resources::native_panic::fn rust_panic_reason[0]"
 ast_path = "body/owning-term[0]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-resources/src/native_trap.rs"
-owner = "dreamvm_resources::native_trap::fn stage_resume_send[0]"
-ast_path = "body/owning-term[0]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-resources/src/native_trap.rs"
-owner = "dreamvm_resources::native_trap::fn stage_resume_send[0]"
-ast_path = "body/owning-term[1]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-resources/src/native_trap.rs"
-owner = "dreamvm_resources::native_trap::struct TrapResumeSend[0]"
-ast_path = "field:message/owning-term[0]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-resources/src/native_trap.rs"
-owner = "dreamvm_resources::native_trap::struct TrapResumeSend[0]"
-ast_path = "field:to/owning-term[0]"
 construct = "Term"
 
 [[debt]]

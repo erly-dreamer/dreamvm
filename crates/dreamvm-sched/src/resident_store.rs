@@ -1313,6 +1313,20 @@ impl PendingResidentIndex {
         std::mem::take(&mut self.order)
     }
 
+    /// Return an emptied drain buffer as allocation-complete publication
+    /// storage before any drained candidate can request reinsertion.
+    fn restore_drained_storage(&mut self, drained: Vec<ResidentAddress>) {
+        assert!(
+            drained.is_empty(),
+            "only an empty drained pending buffer can return as insertion capacity"
+        );
+        assert!(
+            self.order.is_empty() && self.members.is_empty(),
+            "a pending drain restores its allocation before another publication"
+        );
+        self.order = drained;
+    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     fn take_front(&mut self) -> Option<ResidentAddress> {
         if self.order.is_empty() {
@@ -3519,12 +3533,17 @@ impl ResidentStore {
     /// lost the work between publication and drain is still handed back on
     /// both owners, because the drains do their own validation.
     pub(crate) fn pending_pids(&mut self, kind: PendingResidentKind) -> Vec<Pid> {
-        let published = self.take_pending(kind);
-        published
-            .into_iter()
-            .filter(|address| self.prevalidate_address(*address).is_ok())
-            .map(|address| self.resident_body(address).process.pid.clone())
-            .collect()
+        let mut published = self.take_pending(kind);
+        let mut pids = Vec::with_capacity(published.len());
+        for address in published.iter().copied() {
+            if self.prevalidate_address(address).is_ok() {
+                pids.push(self.resident_body(address).process.pid.clone());
+            }
+        }
+        published.clear();
+        self.pending_index_mut(kind)
+            .restore_drained_storage(published);
+        pids
     }
 
     /// Count one purpose-bound pending index without disturbing its storage.
@@ -7374,9 +7393,9 @@ impl ActiveBeamResidentScope<'_> {
 
     pub(crate) fn pending_pids(&mut self, kind: PendingResidentKind) -> Vec<Pid> {
         let current = self.address;
-        let published = self.store.take_pending(kind);
+        let mut published = self.store.take_pending(kind);
         let mut pids = Vec::with_capacity(published.len());
-        for address in published {
+        for address in published.iter().copied() {
             if address.slot == current.slot {
                 if address == current {
                     pids.push(self.process.pid.clone());
@@ -7385,6 +7404,10 @@ impl ActiveBeamResidentScope<'_> {
                 pids.push(self.read_peer_body(address).process.pid.clone());
             }
         }
+        published.clear();
+        self.store
+            .pending_index_mut(kind)
+            .restore_drained_storage(published);
         pids
     }
 

@@ -1076,6 +1076,13 @@ Single and paired binary visitors stay inside this destination scope. The
 paired operation validates both roots before lending either window, including
 when both IDs name the same root.
 
+If a selected yielding continuation transfers its completed root projection
+into an asynchronous trap, the scheduler installs the exact withdrawn pid in
+the async-BIF and resource registries only around that resume call. A scoped
+guard clears both registries before result settlement or unwind. The worker
+therefore receives the intended caller attribution for trap construction but
+inherits no resident, process, or heap authority.
+
 The selected ETF continuation uses this destination for all four ordinary
 lexical ETF BIFs. Encoding and decoding admit atoms and exports under the
 runtime registries, recover a live same-VM MagicRef through the VM identity
@@ -1872,6 +1879,20 @@ raise terminal similarly imports every `OwnedTerm` role, applies one
 `PreparedTermBuildPlan`, and publishes the completed `ResidentException` in
 that same transaction. Recipe code receives no Process, heap, root slice,
 register, atom-table, or resident Store handle.
+
+Selected `prim_file:list_dir/1` adds one purpose-specific terminal to this
+boundary. The worker returns raw host names and warning descriptions. The
+destination reads the caller's current group leader, resolves the current
+registered `logger`, samples each warning time, prepares the complete warning
+batch and return, and only then commits the return followed by the ordered
+best-effort logger messages. The process cannot run the continuation until
+that settlement completes. A preparation refusal republishes the same parked
+future and rootless request without a visible warning, return, or repeated
+filesystem operation. The refused pid is excluded from later polls in that
+slot, while unrelated ready traps continue. Cancellation or caller exit
+retires the request without late output. An absent logger, or one that dies
+before commit, drops the best-effort warning without losing the directory
+return. The default composition still uses its separate raw staged-send path.
 
 The explicit code service follows that same boundary. Its selected reply and
 retained `load_binary` purge terminal both move one `TrapCompletion`; named

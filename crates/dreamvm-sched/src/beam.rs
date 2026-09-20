@@ -4497,6 +4497,24 @@ impl Scheduler {
         ProcessKernel::test_force_selected_once_terminal_settlement_retry_after(skips);
     }
 
+    /// Refuse one fully prepared selected `prim_file:list_dir/1` terminal
+    /// before warning or return publication.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_force_next_prim_file_list_dir_prepublication_refusal(&mut self) {
+        self.claim_test_resident_home();
+        ProcessKernel::test_force_next_prim_file_list_dir_prepublication_refusal();
+    }
+
+    /// Take list-directory destination attempts and committed warnings from
+    /// the current scheduler test thread.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_take_prim_file_list_dir_resume_observation(&mut self) -> (usize, usize) {
+        self.claim_test_resident_home();
+        ProcessKernel::test_take_prim_file_list_dir_resume_observation()
+    }
+
     /// Exercise the lower recovering trap-seat transaction without arming an
     /// interpreter continuation. Real fixture tests cover the paired lane.
     #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]

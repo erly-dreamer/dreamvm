@@ -116,6 +116,132 @@ pub trait ResumeRecipe: Send + 'static {
     ) -> Result<ResumeDisposition, ResumeFailure>;
 }
 
+/// Host-only data for one `prim_file:list_dir/1` filename warning.
+///
+/// The detached trap retains the stable caller identity and raw filename
+/// bytes only. The scheduler samples the caller's current group leader and
+/// system time while preparing the post-completion logger transaction; no
+/// process term or heap authority crosses the trap boundary.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a filename warning must settle with its list_dir return"]
+pub struct FilenameWarning {
+    caller: dreamvm_term::Pid,
+    raw_name: Box<[u8]>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl FilenameWarning {
+    /// Form one process-independent warning description.
+    #[must_use]
+    pub fn new(caller: dreamvm_term::Pid, raw_name: Box<[u8]>) -> Self {
+        Self { caller, raw_name }
+    }
+
+    /// Consume the warning into its host-only fields.
+    #[must_use]
+    pub fn into_parts(self) -> (dreamvm_term::Pid, Box<[u8]>) {
+        (self.caller, self.raw_name)
+    }
+
+    /// Borrow the host-only fields while a destination prepares one attempt.
+    #[must_use]
+    pub fn parts(&self) -> (&dreamvm_term::Pid, &[u8]) {
+        (&self.caller, &self.raw_name)
+    }
+}
+
+/// Process-independent source for one selected `prim_file:list_dir/1` return.
+///
+/// A prepared term plan is scheduler-thread-bound and cannot be retained by a
+/// `Send` trap recipe. This host-only source seals a fresh one for each
+/// destination attempt without repeating the filesystem operation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub trait PrimFileListDirReturnPlan: Send + 'static {
+    /// Seal one rootless return plan from immutable host data.
+    fn prepare_plan(
+        &self,
+    ) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection>;
+}
+
+/// Exact rootless request for the selected `prim_file:list_dir/1` terminal.
+///
+/// This request is the retry owner. It contains no `Term`, `ExecutionWord`,
+/// resident route, ingress token, or VM capability.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a list_dir resume request must publish, retry, or retire"]
+pub struct PrimFileListDirResumeRequest {
+    warnings: Vec<FilenameWarning>,
+    return_source: Box<dyn PrimFileListDirReturnPlan + Send>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PrimFileListDirResumeRequest {
+    #[must_use]
+    fn new(
+        warnings: Vec<FilenameWarning>,
+        return_source: Box<dyn PrimFileListDirReturnPlan + Send>,
+    ) -> Self {
+        Self {
+            warnings,
+            return_source,
+        }
+    }
+
+    /// Borrow the immutable warning descriptions for one preparation attempt.
+    #[must_use]
+    pub fn warnings(&self) -> &[FilenameWarning] {
+        &self.warnings
+    }
+
+    /// Seal one thread-bound return plan for the current attempt.
+    pub fn prepare_return_plan(
+        &self,
+    ) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection>
+    {
+        self.return_source.prepare_plan()
+    }
+
+    /// Consume the exact request into its retry-owned sources.
+    #[must_use]
+    pub fn into_parts(
+        self,
+    ) -> (
+        Vec<FilenameWarning>,
+        Box<dyn PrimFileListDirReturnPlan + Send>,
+    ) {
+        (self.warnings, self.return_source)
+    }
+}
+
+/// Prepublication outcome from the purpose-specific list-directory terminal.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a list_dir destination rejection must retry or settle"]
+pub enum PrimFileListDirResumeRejection {
+    /// A transient preparation refusal retains the exact rootless request.
+    Retry(PrimFileListDirResumeRequest),
+    /// The request reached a final typed failure and has already retired.
+    Failed(ResumeFailure),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PrimFileListDirResumeRejection {
+    /// Retain the exact request for another scheduler-owned attempt.
+    #[must_use]
+    pub fn retry(request: PrimFileListDirResumeRequest) -> Self {
+        Self::Retry(request)
+    }
+
+    /// Record one final failure after the request has retired.
+    #[must_use]
+    pub fn failed(failure: ResumeFailure) -> Self {
+        Self::Failed(failure)
+    }
+}
+
 /// Scheduler-owned destination operations for one native resume.
 ///
 /// Implementations join the exact current resident, its complete root
@@ -156,6 +282,21 @@ pub trait ResumeDestination {
         &mut self,
         plan: dreamvm_term::PreparedTermBuildPlan,
     ) -> Result<(), ResumeFailure>;
+
+    /// Prepare and settle `prim_file:list_dir/1` warnings with its return.
+    ///
+    /// A retry returns the intact rootless request. Success means the return
+    /// is resident and every best-effort warning has reached its sole
+    /// publication terminal before the caller can become runnable.
+    fn install_prim_file_list_dir_return(
+        &mut self,
+        _request: PrimFileListDirResumeRequest,
+    ) -> Result<(), PrimFileListDirResumeRejection> {
+        Err(PrimFileListDirResumeRejection::Failed(ResumeFailure::new(
+            ResumeFailureKind::Install,
+            false,
+        )))
+    }
 
     /// Atomically install `pg:demonitor/2`'s `ok` and flush queued events for
     /// the exact subscription reference before the caller becomes runnable.
@@ -297,6 +438,43 @@ impl<'resume> ResumeContext<'resume> {
         self.destination.install_return_term(plan)?;
         self.terminal = ResumeContextTerminal::Returned;
         Ok(ResumeDisposition::committed_return())
+    }
+
+    /// Settle one selected `prim_file:list_dir/1` return and its ordered
+    /// best-effort logger warnings as one destination transaction.
+    ///
+    /// A transient destination refusal produces a retry disposition that owns
+    /// the same rootless request. The trap body and filesystem operation are
+    /// never replayed.
+    pub fn return_prim_file_list_dir(
+        &mut self,
+        warnings: Vec<FilenameWarning>,
+        return_source: Box<dyn PrimFileListDirReturnPlan + Send>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.return_prim_file_list_dir_request(PrimFileListDirResumeRequest::new(
+            warnings,
+            return_source,
+        ))
+    }
+
+    fn return_prim_file_list_dir_request(
+        &mut self,
+        request: PrimFileListDirResumeRequest,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.begin_attempt()?;
+        match self.destination.install_prim_file_list_dir_return(request) {
+            Ok(()) => {
+                self.terminal = ResumeContextTerminal::Returned;
+                Ok(ResumeDisposition::committed_return())
+            }
+            Err(PrimFileListDirResumeRejection::Retry(request)) => {
+                self.terminal = ResumeContextTerminal::Unattempted;
+                Ok(ResumeDisposition::retry(Box::new(
+                    PrimFileListDirRetryRecipe { request },
+                )))
+            }
+            Err(PrimFileListDirResumeRejection::Failed(failure)) => Err(failure),
+        }
     }
 
     /// Install `pg:demonitor/2`'s prepared `ok` result only after the
@@ -459,6 +637,7 @@ pub struct ResumeDisposition {
 enum ResumeDispositionKind {
     Returned,
     Raised,
+    Retry(Box<dyn ResumeRecipe + Send>),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -475,6 +654,12 @@ impl ResumeDisposition {
         }
     }
 
+    fn retry(recipe: Box<dyn ResumeRecipe + Send>) -> Self {
+        Self {
+            kind: ResumeDispositionKind::Retry(recipe),
+        }
+    }
+
     /// Whether the recipe atomically installed a normal result in X0.
     #[must_use]
     pub fn returned(&self) -> bool {
@@ -485,6 +670,36 @@ impl ResumeDisposition {
     #[must_use]
     pub fn raised(&self) -> bool {
         matches!(self.kind, ResumeDispositionKind::Raised)
+    }
+
+    /// Whether this attempt retained its exact recipe for another turn.
+    #[must_use]
+    pub fn retrying(&self) -> bool {
+        matches!(self.kind, ResumeDispositionKind::Retry(_))
+    }
+
+    /// Consume a retry disposition into its exact rootless recipe.
+    #[must_use]
+    pub fn into_retry(self) -> Option<Box<dyn ResumeRecipe + Send>> {
+        match self.kind {
+            ResumeDispositionKind::Retry(recipe) => Some(recipe),
+            ResumeDispositionKind::Returned | ResumeDispositionKind::Raised => None,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PrimFileListDirRetryRecipe {
+    request: PrimFileListDirResumeRequest,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for PrimFileListDirRetryRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        context.return_prim_file_list_dir_request(self.request)
     }
 }
 
@@ -563,11 +778,13 @@ mod resume_context_tests {
     #[derive(Default)]
     struct Destination {
         terms: usize,
+        list_dir_attempts: usize,
         owned_terms: usize,
         owned_builds: usize,
         owned_raises: usize,
         exceptions: usize,
         reject: bool,
+        retry_list_dir_once: bool,
     }
 
     impl ResumeDestination for Destination {
@@ -602,6 +819,23 @@ mod resume_context_tests {
             if self.reject {
                 return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
             }
+            Ok(())
+        }
+
+        fn install_prim_file_list_dir_return(
+            &mut self,
+            request: PrimFileListDirResumeRequest,
+        ) -> Result<(), PrimFileListDirResumeRejection> {
+            self.list_dir_attempts += 1;
+            if core::mem::take(&mut self.retry_list_dir_once) {
+                return Err(PrimFileListDirResumeRejection::retry(request));
+            }
+            let _plan = request.prepare_return_plan().map_err(|_| {
+                PrimFileListDirResumeRejection::failed(ResumeFailure::new(
+                    ResumeFailureKind::Build,
+                    false,
+                ))
+            })?;
             Ok(())
         }
 
@@ -802,6 +1036,52 @@ mod resume_context_tests {
         let reported = Err::<(), _>(ResumeFailure::new(ResumeFailureKind::Panicked, false));
         assert!(reported.is_err());
         assert_eq!(context.into_terminal(), ResumeContextTerminal::Returned);
+    }
+
+    struct TestListDirReturnSource(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl PrimFileListDirReturnPlan for TestListDirReturnSource {
+        fn prepare_plan(
+            &self,
+        ) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection>
+        {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            dreamvm_term::PreparedTermBuildPlan::build(0, |builder, roots| {
+                assert!(roots.is_empty());
+                let ok = builder.atom(Atom::known("ok"))?;
+                builder.select_result(ok)
+            })
+        }
+    }
+
+    #[test]
+    fn list_dir_retry_retains_one_host_source_and_reenters_unattempted() {
+        let preparations = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut destination = Destination {
+            retry_list_dir_once: true,
+            ..Destination::default()
+        };
+        let mut context = ResumeContext::new(&mut destination);
+        let disposition = context
+            .return_prim_file_list_dir(
+                Vec::new(),
+                Box::new(TestListDirReturnSource(std::sync::Arc::clone(
+                    &preparations,
+                ))),
+            )
+            .expect("the first attempt retains an exact retry");
+        assert!(disposition.retrying());
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Unattempted);
+        let recipe = disposition.into_retry().expect("retry owns one recipe");
+
+        let mut context = ResumeContext::new(&mut destination);
+        let disposition = recipe
+            .resume(&mut context)
+            .expect("the retained recipe reaches one destination commit");
+        assert!(disposition.returned());
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Returned);
+        assert_eq!(destination.list_dir_attempts, 2);
+        assert_eq!(preparations.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[test]

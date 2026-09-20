@@ -142,10 +142,12 @@ yielding outcome is a caller invariant violation and panics.
 
 `YieldingBifContinuation` is the process-owned protocol for bounded CPU work.
 Each `resume` reports reductions for the completed slice and either yields or
-finishes. These continuations remain runnable; they are not async trap futures
-and do not enter `TrapWaiting`. The legacy configuration enumerates retained
-`Term` fields through `term_roots_mut` and pairs that visitor with the immutable
-`term_root_count` declaration.
+finishes. A CPU-only `Yielded` step remains runnable and does not enter
+`TrapWaiting`. A selected continuation may instead finish its process-root
+projection with a `Trap` step, transferring only host-owned state into one
+cancellable async future before the process parks. The legacy configuration
+enumerates retained `Term` fields through `term_roots_mut` and pairs that
+visitor with the immutable `term_root_count` declaration.
 
 The selected configuration instead admits a scalar or host-owned
 `YieldingBifSeed` and binds its declared argument or nil sources to opaque
@@ -172,6 +174,16 @@ its reference and payload until the destination confirms publication, and the
 encoder advances its cursor only after that confirmation. Terminal bad option,
 malformed input, and resource-limit results use the same single-use resident
 return or exception settlement as other yielding BIFs.
+
+Selected `prim_file:list_dir/1` uses the yielding-to-trap form. Its continuation
+projects the path while the caller owns the roots, then transfers raw host data
+to the blocking worker. Completion carries `FilenameWarning` descriptions and
+one process-independent return-plan source. `PrimFileListDirResumeRequest`
+keeps those rootless sources together until one destination either prepares
+and publishes the complete warning-and-return transaction, retains the intact
+request for a prepublication retry, or retires it. The protocol exposes no
+`Term`, execution word, resident route, or VM capability and cannot replay the
+filesystem operation.
 
 The binary-window retained-root convenience composes that lexical loan with
 the existing semantic term-plan transaction. Its HRTB callback seals an owned
