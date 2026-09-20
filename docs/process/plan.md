@@ -129,326 +129,49 @@ inspection surface shared with JIT. See the
 
 ### Runtime architecture ceiling removal - active
 
-Counter attribution and production review reject the current owning execution
-terms, graph-shaped detachment, split process residency, opaque native exits,
-and per-scheduler text ownership as endpoints. The active checkpoint is now
-core structural convergence, not another open-ended prototype phase.
+The remaining C1/C3 work is a closeout, not another prototype program. C3's
+file-02 resident authority is in production: scheduler-local `ResidentStore`,
+exact `RunLease`, membership, terminal removal, and selected
+`ArrivalIngress` own their live boundaries. Owner-granted movement,
+restamping, consuming transfer, and balancing policy are later work and do not
+belong to this closeout.
 
-The selected core uses one private `Copy`, no-drop execution word in all
-running and stopped VM storage; process heaps, fragments, and exact manifests
-as owners; natural public Rust owned and borrowed handles; one stable PID
-ingress and scheduler-local boxed resident under an exclusive run lease; exact
-native statepoints and process-owned re-entry; and VM-local scheduler-shared
-text separated from exact VM-generation bindings. ADR 0043 now closes the
-process-side contract for joined admission, pending spawn, exhaustive resident
-kinds, typed host child admission, exhaustive substrate-query handling, narrow
-process services, queue-consuming run leases, per-sender-target ordering, wake
-and park, close, consuming quiescence, owner-granted movable transfer, and
-pinned final-thread terminalization. Production now uses the generation-stamped
-PID lifecycle, call-scoped `ResidentOps`, exact typed host child admission, and
-the joined resident cut. `ProcessKernel` owns resident-independent
-`ProcessState` beside one scheduler-local `ResidentStore`. The Store owns every
-boxed body, BEAM task, and lane membership, and exact `RunLease` is the sole
-mutable resident authority. The complete unclaimed scheduler may move to its
-final owner before the first run; Store home claim then fixes boot, drive,
-terminal close, shutdown, and drop to that thread. Resident movement remains a
-separate inactive precursor with no production consumer.
-ADR 0045 selects the same-pid Rust-to-BEAM consumer across those authorities;
-its production packages remain open.
-`RootInventory` is already scheduler authority. Under
-`term-heap-kernel-migration`, its selected schema counts and visits opaque
-`ExecutionWord` holders from the exact Process and interpreter owners, then
-retains that complete inventory through destination installation. The
-move-only transport, `DemandCell`, and owner-grant authority are
-production-safe lower components. The obsolete owning-Term family bridge is
-deleted; B5 retains only its closed term-family admission and descriptor-code
-metadata. Full holder conversion, the default collector switch, runtime
-consumption of every compiler and statepoint schema, and scheduler-shared text
-and code-lifetime integration remain unfinished.
+C1's selected composition has the chosen B5 `ProcessHeap`, opaque
+`ExecutionWord` roots, complete scheduler `RootInventory`,
+destination-owned build and collection transactions, and canonical Fragment
+transfer. Concrete selected verticals prove those mechanisms, but the
+`term-heap-kernel-migration` composition is still not the ordinary product.
+The default collector and reachable owning-`Term` and `OffHeapTerm`
+authorities therefore remain the active boundary.
 
-ADR 0048 now governs production replacement across the arc. Each complete
-authority cuts over directly; repository history supplies comparison and
-rollback. Production shadows, selectors, compatibility backends, and A/B
-scaffolding do not survive a switch. Focused checks and `just gate` prove each
-coherent commit, workspace nextest follows each production switch, and one
-serialized preflight closes the integrated arc. The routine integrity tier now
-checks every temporary runtime-shim marker against the strict central ledger,
-including ID uniqueness, exact tracked source paths, and the marker-row
-bijection.
+Finish C1 through direct, complete producer-holder-consumer cuts. The remaining
+switch must cover every reachable durable process value and root, including
+unrestricted graphs and the production map adapter, remaining Resource and Fun
+holders, binary and literal transfer, native and trap completion, messages,
+signals, distribution, timers, ETS, persistent terms, I/O, ports, sockets,
+configuration, tracing, registries, loader and code-server state, and public
+egress. Each cut removes the default callback, carrier, adapter, or fallback it
+replaces. Existing selected-only verticals are evidence for that switch, not
+separate completion arcs.
 
-The C3 resident field cut is now production. Admission, pending activation,
-owner-local visitors, BEAM slot dispatch, GC root enumeration, boot seating,
-native host and fiber driving, and terminal removal all use the Store. The old
-`Pool`, `PriorityQueue`, task map, raw scheduler `ProcessTable` accessors, and
-production table-backed `ResidentOps` binds are deleted. The standalone
-`ProcessTable` remains the process-layer reference backend and direct-test
-fixture; it is not scheduler authority.
+The final switch makes the safe C1 heap and root authority the runtime and
+facade default, deletes the incompatible old collector and owning-term
+carriers, disables the legacy generated product, and removes migration
+selectors and scaffolding that no longer protect a unique risk. A stale product
+tag may remain only to reject old artifacts. Repository history supplies
+rollback; no shadow authority or compatibility backend survives the switch.
 
-Selected arrival now joins that resident boundary. Multi-scheduler delivery
-admits one prepared batch to the destination cell's lazy `ArrivalIngress`, then
-transports a move-only notice which revalidates into the process's sole
-arrival-owner claim and resident `Action`. At N=1, routes remain disabled and
-the same claim retains an owner-local batch without an ingress or notice.
-Transferable reply routes keep nested system-task, liveness, and introspection
-responses valid across owner callbacks. Exact close and scheduler shutdown seal
-and drain or purpose-retire every accepted entry. The selected legacy producer,
-delivery wake, and `StableIngress` bridge are deleted; the default runtime stays
-cfg-isolated. Owner-granted movement and its restamp and transfer fence remain
-separate continuation work.
+Use focused semantic tests, real BEAM fixtures, and pinned-OTP differentials
+for each authority cut, workspace nextest after production switches, and one
+serialized `just preflight` for the integrated deletion series. Prefer those
+proofs and the compiler over new source inventories or status machinery.
 
-The selected heap composition extends that same resident boundary.
-`ProcessAdmission` carries one `Process` and its `ProcessHeap` together through
-prepublication, and `ResidentStore` retains them in one fixed-home body.
-`RunLease` splits the exact Process, Task, Store roots, and disjoint
-`ProcessTermScope` without moving heap authority into ProcessState, the table,
-or a scheduler sidecar. This lower composition is current under the migration
-feature; making it the default and closing every root-bearing publisher remain
-part of the atomic holder cut.
-
-Selected direct asynchronous ProcessBIF calls now keep their exact lexical
-continuation through completion. The interpreter arms one thread-bound,
-zero-root holder before the scheduler publishes the paired `TrapFuture`; it
-retains the ProcessBIF row, call and continuation coordinates, tail shape,
-prepared X0 destination, argument extent, and executable-generation borrow.
-Ready recipes publish once and consume the correlated latch. Seat refusal and
-postpublication containment abort the Awaiting holder before contained
-future retirement. Ready return, raise, recipe failure, and trap-exit close
-consume their correlated latch after taking the future. Fatal exit retires the
-future before teardown drops the holder; other teardown retires both exactly
-once. The call body and cost run only at initial dispatch. Real
-`process_info/2` `CallExt` and tail `CallExtOnly` fixtures cover ordinary
-completion and collection while parked against pinned OTP. Fixed BIF and
-GC-BIF forms remain synchronous and cannot enter this lane.
-
-Selected `prim_file:list_dir/1` now closes one warning-bearing native-trap
-vertical. A canonical lexical ProcessBIF projects the path before offload, and
-the worker returns only host names, policy scalars, and caller identity. One
-purpose-specific scheduler terminal samples the current group leader,
-registered logger, and warning times, then settles the ordered warning batch
-with the directory return. Prepublication refusal retains the same request and
-future without replay, excludes only that pid for the rest of the slot, and
-lets unrelated ready traps progress. Cancellation and absent or dying logger
-terminals are covered against the pinned OTP behavior. The default Env-BIF's
-raw staged warning send and the other generic native holders remain open.
-
-Native residents remain parked and are exact-leased only while their host or
-fiber attachment is driven. They never enter BEAM run lanes. Exit, halt,
-construction rollback, and scheduler shutdown share composite terminal
-selection and close. Shutdown first recovers an unwind-abandoned body, then
-attempts every resident on its owner thread while retaining the first panic
-until lifecycle state, attachments, body destruction, directory death, and
-`+P` release have been settled.
-
-The former inline same-process continuation and raw fast-resume and fiber-gate
-probes are deleted. Production conservatively returns to ordinary Store
-selection after every slot. Reopening fused continuation requires an exact
-expected-resident Store selector and fairness evidence, not a second queue,
-task map, or quiet-state authority. Owner-granted live movement, transfer
-fences, and recovery remain later runtime-continuation work.
-
-The current C1 term checkpoint has moved the selected lower heap beyond a
-proof-only precursor. A feature-gated `ProcessHeap` embeds one B5
-`RegionSetOwner`; its publication marker, direct spaces, cold directory,
-guarded transactions, projections, scans, and `ExecutionWord` roots share one
-move-only lifetime. The scheduler reaches it only through the exact
-`ProcessTermScope` and complete selected `RootInventory`. The default collector
-and the full holder switch remain open.
-
-ADR 0049 supersedes the evidence-only tournament decision and selects
-coallocated B5 as the sole C1 physical owner on the explicit 64-bit target
-contract. Under the selected feature, `ProcessHeap` already embeds that B5
-owner rather than selecting between physical peers. The final default layout
-and collector cutover remain part of 5b. The rejected B4 lifecycle code and all
-tournament scaffolding are deleted; repository history retains the decision
-evidence. The private selected
-`execution_word/region_set/storage.rs` module contains the B5 core for checked
-fresh-owner layout and construction, initialized-prefix
-rollback, provenance-derived direct and qualified cold-record projection,
-stopped relocation, typed family and immutable binary-owner leases, retained
-deallocation layout, and exactly-once terminal teardown. Canonical shared
-resource identity now has one private `0x87` descriptor whose contained
-prepublication and terminal paths preserve the exact `ResourceRef` Arc without
-invoking explicit close. MagicRef now has one private cold `0x84` descriptor.
-It preserves every constructible Internal or External `Ref` shell and its
-complete opaque payload, including the optional save hook, but never invokes
-save or recovery. Its private Fragment carrier and heap-copy join preserve one
-exact shell per structural locus. `MagicPayload` now centrally contains a
-hostile final opaque-program destructor through ordinary terms, module
-metadata, Fragment, and B5 retirement. Production holders remain open.
-Canonical shared Fragment roots and the closed admitted-universe
-`PersistentMapStore` are also implemented. The
-private heap-copy transaction consumes a validated Fragment for the
-portable-immediate, tuple, cons, finite-float, canonical-bignum, VM-local
-`Ref`/`Port`/`Pid`, manifest-joined ordinary External `Ref`/`Port`/`Pid`,
-self-describing NativeRecord, structurally sealed flat-map and topology-neutral
-raw-HAMT pair carriers, Binary/BitBinary, Resource, and MagicRef cohort.
-Structural-map copy validates keys
-through the shared iterative schedule, rejects duplicates, and emits
-canonical-at-build alternating children for every checked size. It builds a complete replacement B5 allocation
-and rewrites its explicitly supplied roots. Inline binary values remain direct,
-while each
-distinct joined leased locus receives one fresh B5 support slot. Each joined
-Resource locus receives one fresh cold `0x87` descriptor and qualified
-`INITIAL` slot without invoking explicit close. Each joined MagicRef locus
-receives one fresh cold `0x84` descriptor and qualified `INITIAL` slot without
-invoking save or recovery. Selected ProcessHeap coordinators now consume this
-transaction for Fragment, `OwnedTerm`, one-backing cohorts, and direct term
-builds while retaining the complete scheduler `RootInventory` through commit
-or rollback. The store has exact VM-bound Fragment
-admission, a consuming direct same-VM Store root, one private typed semantic
-engine, immutable path-copy nodes, and an O(depth) owning cursor. Its production
-adapter admits small integers,
-canonical atoms, nil, finite floats, canonical bignums, same-VM local
-references, ports, pids, joined local MagicRef identity, joined legacy Resource
-identity, tuples, self-describing NativeRecords, cons cells, structurally sealed
-Fragment flat-map and topology-neutral raw-HAMT pair carriers at any admitted
-depth, and validated Binary/BitBinary windows. The Resource projection is
-pointer-only and adds no
-owner edge. The binary projection exposes significant bits and length without
-owner, storage, lease, recovery, or materialization authority. The MagicRef
-projection
-copies only its normalized local reference shell, retains its opaque payload
-through the existing Fragment manifest, and invokes no save or recovery. Both
-Fragment sources remain test-only. Selected counters are a complete local
-production MagicRef holder vertical with canonical reference identity and weak
-same-VM ETF recovery. Its four selected BEAM ETF BIF routes retain bounded
-encode or decode continuations across retry and collection, with
-scheduler-owned atom, export, and MagicRef effects. Generic Resource and the
-remaining MagicRef holder integrations stay open.
-Local identity semantics retain only lifecycle-stable numeric fields. Ordinary
-External identities join an exact Fragment-manifest node-incarnation owner;
-equality, hash, and order observe only their canonical metadata while the
-manifest retains provenance. External MagicRef provenance still rejects during
-complete semantic validation before hashing, comparison, or publication, and
-foreign-VM roots reject before semantic work.
-A NativeRecord whose value reaches a deferred family rejects before
-publication, while an admitted binary descendant uses the same iterative
-semantic workspace. Direct nested Stores, Fragment flat-map carriers, and
-topology-neutral raw-HAMT pair carriers share map rank,
-representation-neutral hash, exact equality, and size, all keys, then all
-values ordering. The operation discovers each immutable graph iteratively,
-prepares each transient key schedule once, accounts and clears transient Store
-and Fragment edges, prunes schedules from values and duplicate-loser keys, and
-pre-reserves the complete selected two-key union before the bulk workspace
-latch. Each immutable Store version separately owns one representation lineage:
-Flat sources retain their build-time physical ordinals through exact Flat
-mutation transitions, while HAMT sources derive current semantic order and
-demote to a fresh current-canonical Flat lineage at the threshold. The routing
-hash remains pair-order-independent across both representations. Its
-transitive observation and binary-lease census share one physical walker that
-deduplicates Store, HAMT allocation, and Fragment identities while preserving
-independent manifest leases. Final nested retirement drains one safe consuming
-HAMT worklist without recursive Store drop. Its VM-bound scope can also produce
-one caller-owned BEAM-key-ordered root-pair sequence without changing the store
-or default cursor. The same borrowed-order authority compares two Stores in
-DREAM's exact admitted-universe order without cloning roots or retaining an
-additional schedule. It orders size, every lineage-selected key, then
-corresponding values and
-returns only an ordering plus detached transient accounting. The 64-bit root
-and direct-root entry layouts are now 40 and 88 bytes. Public comparison,
-production observable ordering, the production `HamtMapStorage` adapter,
-production retained-map input adapters, production map holders, ETF, public
-hashes, and cross-VM rebuilding remain open.
-The private physical B5 HAMT join now adds one exact detached store edge and
-one owner-local binary-lease generation, qualified projection, stopped
-relocation, rollback, and neutral complete-manifest lease scanning. Fresh
-admission validates that fallible census before publication-marker clock
-advancement and before any raw B5 allocation attempt. Traversal-bound
-validation checks it without charge, and reachable tracing folds it once per
-descriptor. Full-family and production `HamtMapStorage` adapters remain open.
-These lower authorities are reachable only through the selected ProcessHeap
-scope and its purpose-specific coordinators. Full 5b holder convergence, the
-default collector, public/runtime map adapters, and remaining producer cutover
-remain open; no parallel ProcessHeap or generic publication constructor is
-admitted. Portable module-literal activation and its CodeServer generation join
-are also open and are not part of this lower checkpoint.
-
-The selected bytecode and interpreter-backed higher-order Fun routes now hold
-an exact CodeServer-issued callable-generation lease. Local admission checks
-current logical ErlFunEntry identity first, including identical-byte reload,
-then old only when distinct current does not own it. Structural execution
-owners retain that lease across return, catch, suspension, and higher-order
-resume. Purge closes entry before CPC and has typed pending, killing, and
-retiring terminals. Spawn(Fun), `HostOp::ApplyFunNative`, universal MFA
-leasing, and native generation binding remain explicit later boundaries.
-
-The private dormant structural Fun family is now closed across Fragment
-validation, `PersistentMapStore` semantics, and B5 copy, scan, relocation,
-collection, rollback, and retirement. It retains logical ErlFunEntry value
-metadata and ordered environments but no callable-generation lease, loaded
-code module owner, native binding, artifact, cache, or ambient lookup.
-Invocation continues to acquire its separate CodeServer authority only at the
-admitted runtime call route.
-
-The next C1 train closes unrestricted valid graphs, production Fun and the
-remaining Resource holders and root integration, the production
-`HamtMapStorage` adapter, cross-owner binary transfer, and current-main density
-before the direct 5b switch. ProcessHeap already owns the five binary-vheap
-policy words as one
-private value: every selected RegionSet publication and collection replaces
-the complete policy, faults preserve all five words, and process-info has no
-parallel ProcessFlags floor.
-Slice 5b is heap-only and carries no dormant attachment arm. Slice 5c may
-separately open a heap-or-attached schema only after tracing,
-quiescence, cleanup, retirement, reuse, current-main layout, and density pass.
-The historical two-arm mailbox packet is 5c evidence, not a selected schema.
-
-The 5b switch covers every reachable durable holder, not only V1a process
-messages and signals. It replaces generic `OffHeapTerm` and owning-`Term`
-conversion across spawn, host/public boundaries, distribution, ETF, timers,
-scheduler I/O and completion, ETS, persistent terms, ports, sockets, native
-inboxes, resources, configuration, tracing, registries, operands, literals,
-metadata, debugger, loader, and code-server state. C2 may optimize Fragment
-sharing, integration, adoption, chunking, and placement, but cannot retain a
-correctness boundary for later conversion.
-
-The same 5b switch removes owning-term native authority and disables every
-generated route. The interpreter is the only execution tier until the later C5
-execution-word-safe product opens through ADR 0050 after completed C3. The
-legacy product tag may remain only to reject stale artifacts during that
-interval. This ends ADR 0024's current default-on legacy era. The new product
-is initially default-off and needs its own evidence and explicit default
-decision.
-
-ADR 0050 selects one `NativeCodeService` per VM as the sole P3 text store and
-P4 binding-directory authority. The code server retains generation lifecycle
-and each exact module/literal owner, while activations and continuations own
-outstanding binding leases. P3 and P4 proof work may proceed while unreachable,
-but the production switch follows C1 and an initial C5 packet that selects the
-exact execution-word-safe product, verifier, roots, reductions, yield, resume,
-and typed exits. The production `RunLease` prerequisite is now satisfied. Its
-first surface is
-committed-generation scheduled local `Call`, `CallOnly`, collapsed `CallLast`,
-and same-binding fused recursion. Entry consumes `RunLease`; yield or
-suspension returns it, and resume consumes a fresh one. Every other route is
-interpreter-only. The service and bounded P3 store are implemented as an
-unreachable VM-local ownership proof with no production request route. The
-code server now implements the P4 postcommit generation-record and seal
-prerequisite, but exposes no take-by-name or native consumer. The P4 service
-directory, `BindingOpen`, C5 product, exact literal/material-owner join, and
-production cutover are not implemented. The eventual switch deletes the
-rejection-only `LegacyOwningAbi12` tag plus residual global, thread-local,
-per-scheduler, raw-target, and graveyard source. Later AOT submits the same
-closed object and manifest through this service.
-
-The [core runtime architecture plan](../plans/runtime-architecture-ceiling-removal.md)
-owns the dependency waves, evidence and deletion matrix, and exact checkpoint.
-Only after that checkpoint passes does work move to the
-[runtime architecture continuation plan](../plans/runtime-architecture-continuation.md),
-which owns remaining term families, policy and engine tournaments, broader
-native optimization, host sharing, compact structures, placement, fleet mode,
-erly extraction, and deferred public AOT and boot work. Lightweight-process
-density, exact pinned-OTP behavior, one-VM cost, and natural Rust interop remain
-gates across both plans.
-
-That checkpoint is the important refactoring cutoff, not the end of runtime
-improvement. It removes the authority bridges which would constrain later
-layouts: split resident ownership, raw table borrows, unrestricted child
-factories, raw query-home routing, mutation of queued residents, thief-selected
-movement, partial close, and generic recovery of pinned attachments. The
-continuation plan is then a resumable side arc of physical layout, packing,
-queue, placement, mobility, and policy choices which can be measured and
-replaced without reopening the ownership contract.
+File 03 `ProcessHome`, broader Rust-to-BEAM interop, later C3 movement, C2
+attachment and policy optimization, and C5 native execution are explicitly
+outside this closeout. Stop file 02 after the default authority, deletion, and
+validation gates are complete. The
+[core runtime architecture plan](../plans/runtime-architecture-ceiling-removal.md)
+owns the durable representation and ownership contracts.
 
 ### OTP parity closure - active
 

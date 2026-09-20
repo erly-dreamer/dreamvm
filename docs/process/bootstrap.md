@@ -48,6 +48,13 @@ the reasoning and boundaries in more detail.
 the backlog or crate scope documents own unfinished work. Do not reconstruct a
 session log in the plan.
 
+The active C1/C3 closeout now has one posture: make the selected process heap,
+root inventory, and resident authority the ordinary production default; close
+only the real holder and terminal gaps required for that switch; delete the
+replaced owning-term, collector, callback, selector, and fallback authority;
+reduce migration-only scaffolding; validate the integrated result; then stop
+before file 03 `ProcessHome`, later resident movement, or C5 native execution.
+
 ## Environment
 
 - Run `mise install` for the Erlang, Elixir, Gleam, cargo-nextest, and other
