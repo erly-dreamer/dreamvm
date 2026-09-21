@@ -67,6 +67,16 @@ fn fixture_bif_table() -> BifTable {
             .is_some(),
         "selected element proof must use the production provider, not the fixture fallback",
     );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"byte_size").expect("byte_size atom"),
+                1,
+            )
+            .is_some(),
+        "selected byte_size proof must use the production provider, not the fixture fallback",
+    );
     let missing = dreamvm_bif_erlang::CANONICAL_BIFS
         .iter()
         .copied()
@@ -174,6 +184,14 @@ fn compound_non_map() -> EtfTerm {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn compound_non_bitstring() -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        atom("not_a_bitstring"),
+        EtfTerm::Tuple(vec![atom("nested"), integer(42)]),
+    ])
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 fn positive_big_index() -> EtfTerm {
     EtfTerm::BigInt(EtfBigInt {
         sign: EtfSign::Positive,
@@ -230,6 +248,28 @@ fn expected_element_badarg(mut index: Vec<Token>, mut tuple: Vec<Token>) -> Vec<
         Token::End,
     ]);
     expected
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn expected_byte_size_badarg() -> Vec<Token> {
+    vec![
+        Token::BeginTuple(3),
+        Token::Atom("error".to_owned()),
+        Token::Atom("badarg".to_owned()),
+        Token::BeginTuple(4),
+        Token::Atom("erlang".to_owned()),
+        Token::Atom("byte_size".to_owned()),
+        Token::BeginTuple(2),
+        Token::Atom("not_a_bitstring".to_owned()),
+        Token::BeginTuple(2),
+        Token::Atom("nested".to_owned()),
+        Token::Small(42),
+        Token::End,
+        Token::End,
+        Token::Atom("erl_erts_errors".to_owned()),
+        Token::End,
+        Token::End,
+    ]
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -352,6 +392,42 @@ fn run_element_pinned_otp() -> Option<String> {
     assert!(
         output.status.success(),
         "OTP element oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn run_byte_size_pinned_otp() -> Option<String> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         io:format(\"~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n\", \
+         [map_ops_test:byte_size_result(<<>>), \
+          map_ops_test:byte_size_result(<<1,2,3>>), \
+          map_ops_test:byte_size_sub_binary(<<0,1,2,3>>), \
+          map_ops_test:byte_size_tail_3(<<160>>), \
+          map_ops_test:byte_size_tail_9(<<200,255>>), \
+          map_ops_test:byte_size_result({{not_a_bitstring,{{nested,42}}}}), \
+          map_ops_test:byte_size_guard(<<1,2>>), \
+          map_ops_test:byte_size_guard({{not_a_bitstring,{{nested,42}}}})]), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP byte_size oracle");
+    assert!(
+        output.status.success(),
+        "OTP byte_size oracle failed: {}",
         String::from_utf8_lossy(&output.stderr),
     );
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
@@ -884,6 +960,72 @@ fn selected_element_matches_pinned_otp_for_positions_badarg_and_guard() {
     assert_eq!(
         output,
         "{ok,first}\n{ok,{nested,42}}\n{ok,last}\n{error,badarg,{erlang,element,bad_index,not_a_tuple,erl_erts_errors}}\n{error,badarg,{erlang,element,1,not_a_tuple,erl_erts_errors}}\n{error,badarg,{erlang,element,0,{a,b},erl_erts_errors}}\n{error,badarg,{erlang,element,-1,{a,b},erl_erts_errors}}\n{error,badarg,{erlang,element,3,{a,b},erl_erts_errors}}\n{error,badarg,{erlang,element,1208925819614629174706176,{a,b},erl_erts_errors}}\nselected\nnot_element\n",
+    );
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_byte_size_matches_pinned_otp_for_binary_bitstring_badarg_and_guard() {
+    let success = |size| {
+        vec![
+            Token::BeginTuple(2),
+            Token::Atom("ok".to_owned()),
+            Token::Small(size),
+            Token::End,
+        ]
+    };
+    let mut scenario = Scenario::new(FIXTURE);
+    assert_eq!(
+        scenario.run("byte_size_result", vec![EtfTerm::Binary(Vec::new())]),
+        success(0),
+    );
+    assert_eq!(
+        scenario.run("byte_size_result", vec![EtfTerm::Binary(vec![1, 2, 3])],),
+        success(3),
+    );
+    assert_eq!(
+        scenario.run(
+            "byte_size_sub_binary",
+            vec![EtfTerm::Binary(vec![0, 1, 2, 3])],
+        ),
+        vec![Token::Small(3)],
+        "a byte-aligned sub-binary reports its sliced byte count",
+    );
+    assert_eq!(
+        scenario.run("byte_size_tail_3", vec![EtfTerm::Binary(vec![0b1010_0000])],),
+        vec![Token::Small(1)],
+        "a three-bit tail rounds up to one byte",
+    );
+    assert_eq!(
+        scenario.run(
+            "byte_size_tail_9",
+            vec![EtfTerm::Binary(vec![0b1100_1000, 0xff])],
+        ),
+        vec![Token::Small(2)],
+        "a nine-bit tail rounds up to two bytes",
+    );
+    assert_eq!(
+        scenario.run("byte_size_result", vec![compound_non_bitstring()]),
+        expected_byte_size_badarg(),
+    );
+    assert_eq!(
+        scenario.run("byte_size_guard", vec![EtfTerm::Binary(vec![1, 2])],),
+        vec![Token::Atom("two_bytes".to_owned())],
+        "a valid byte_size guard returns through its success clause",
+    );
+    assert_eq!(
+        scenario.run("byte_size_guard", vec![compound_non_bitstring()]),
+        vec![Token::Atom("not_bitstring".to_owned())],
+        "a non-bitstring guard follows its fail label without materializing badarg",
+    );
+
+    let Some(output) = run_byte_size_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; byte_size oracle excluded precisely");
+        return;
+    };
+    assert_eq!(
+        output,
+        "{ok,0}\n{ok,3}\n3\n1\n2\n{error,badarg,{erlang,byte_size,{not_a_bitstring,{nested,42}},erl_erts_errors}}\ntwo_bytes\nnot_bitstring\n",
     );
 }
 

@@ -11156,11 +11156,46 @@ impl RegionSetTermRef<'_> {
         .transpose()
     }
 
-    /// Return the exact bit extent of one resident binary or bitstring.
+    /// Return the exact bit extent of one resident binary, bitstring, or
+    /// match context's remaining window.
     ///
     /// This sizing-only projection copies no payload and exposes no owner or
     /// storage coordinate.
     pub fn bitstring_bit_len(&self) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
+        if let DecodedExecutionWord::External(reference) = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            let one_based_slot = NonZeroU32::new(reference.owner_slot())
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let qualified = self
+                .owner
+                .descriptor_reference(one_based_slot)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if qualified.kind == DescriptorRecordKind::ResidentMatchContext {
+                let source = LiveB5Source::open(self.owner)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                source
+                    .validate_external(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let ResidentDescriptorView::MatchContext(context) = self
+                    .owner
+                    .project_descriptor(qualified)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                else {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                };
+                source
+                    .validate_match_context_source(context, RelocationWordLocation::Root(0))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                return context
+                    .bit_end
+                    .checked_sub(context.bit_position)
+                    .map(Some)
+                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+            }
+        }
         let source = LiveRegionSemanticSource::new(self.owner, self.word)
             .map_err(map_live_semantic_rejection)?;
         lexical_binary_bit_len(&source).map_err(map_live_semantic_rejection)
@@ -64227,7 +64262,7 @@ mod tests {
                         Arc::clone(&payload),
                     )),
                     Some(ResidentDescriptorInput::MatchContext(
-                        ResidentMatchContextDescriptor::new(nil_word(), 0, 0).unwrap(),
+                        ResidentMatchContextDescriptor::new(nil_word(), 3, 519).unwrap(),
                     )),
                 ]
                 .into_boxed_slice(),
@@ -64246,7 +64281,19 @@ mod tests {
         let one = root(one_index);
         let many = root(many_index);
         let partial = root(partial_index);
+        let match_context = external_word(2);
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(2).unwrap(), 0, leased)
+            .unwrap();
         let callbacks = Cell::new(0_usize);
+
+        for (word, expected) in [(leased, 520), (partial, 9), (match_context, 516)] {
+            owner
+                .with_owner_term_ref(word, |bitstring| {
+                    assert_eq!(bitstring.bitstring_bit_len().unwrap(), Some(expected));
+                })
+                .unwrap();
+        }
 
         owner
             .with_owner_term_ref(leased, |binary| {
@@ -64394,6 +64441,14 @@ mod tests {
             Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
         ));
         assert_eq!(unchanged, [0xa5; 3]);
+        owner
+            .with_owner_term_ref(match_context, |malformed_context| {
+                assert!(matches!(
+                    malformed_context.bitstring_bit_len(),
+                    Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                ));
+            })
+            .unwrap();
         owner.close();
     }
 

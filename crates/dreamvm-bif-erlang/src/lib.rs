@@ -214,6 +214,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         cmp::bif_eq_selected_shim as *const (),
         counters::bif_counters_new_selected_shim as *const (),
         phash2::bif_phash2_1_selected_shim as *const (),
+        stdlib::bif_byte_size_selected_shim as *const (),
         stdlib::bif_element_selected_shim as *const (),
         stdlib::bif_length_selected_shim as *const (),
         stdlib::bif_map_size_selected_shim as *const (),

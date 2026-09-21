@@ -520,6 +520,19 @@ impl TermRef<'_> {
         self.joined.as_binary_bytes()
     }
 
+    /// Return the exact bit extent of a binary, bitstring, or match context's
+    /// remaining window.
+    ///
+    /// This sizing-only projection copies no payload and exposes no owner or
+    /// storage coordinate.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed resident storage.
+    pub fn bitstring_bit_len(self) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
+        self.joined.bitstring_bit_len()
+    }
+
     /// Whether this value is the empty list.
     #[must_use]
     pub fn is_nil(self) -> bool {
@@ -2422,6 +2435,7 @@ mod tests {
         let callbacks = Cell::new(0_usize);
 
         args.with_term_ref(0, |binary| {
+            assert_eq!(binary.bitstring_bit_len().unwrap(), Some(520));
             assert_eq!(
                 binary
                     .with_binary_bytes(|bytes| {

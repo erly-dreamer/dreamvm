@@ -17,6 +17,11 @@
     map_size_guard/1,
     element_result/2,
     element_guard/2,
+    byte_size_result/1,
+    byte_size_sub_binary/1,
+    byte_size_tail_3/1,
+    byte_size_tail_9/1,
+    byte_size_guard/1,
     exact_key/3,
     check_map/1,
     call_assoc_key/3,
@@ -179,6 +184,38 @@ element_result(Index, Tuple) ->
 %% expression form's badarg terminal.
 element_guard(Index, Tuple) when element(Index, Tuple) =:= selected -> selected;
 element_guard(_, _) -> not_element.
+
+%% Keep byte_size/1's selected provider observable through real bytecode. The
+%% error row preserves the original argument and exact public BIF frame.
+byte_size_result(Value) ->
+    try erlang:byte_size(Value) of
+        Size -> {ok, Size}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [Argument], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        Argument,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% Produce a nonempty byte-aligned sub-binary before invoking byte_size/1.
+byte_size_sub_binary(<<_:8, Tail/binary>>) -> erlang:byte_size(Tail).
+
+%% Produce partial-byte sub-binaries through the match path. byte_size/1 uses
+%% ceiling division, so these 3-bit and 9-bit values occupy one and two bytes.
+byte_size_tail_3(<<_:5, Tail/bitstring>>) -> erlang:byte_size(Tail).
+byte_size_tail_9(<<_:7, Tail/bitstring>>) -> erlang:byte_size(Tail).
+
+%% A rejected byte_size/1 guard follows its fail label without materializing
+%% the expression form's badarg terminal.
+byte_size_guard(Value) when byte_size(Value) =:= 2 -> two_bytes;
+byte_size_guard(_) -> not_bitstring.
 
 %% put_map_assoc: insert/update unconditionally
 assoc_key(Map, Key, Value) ->

@@ -215,6 +215,12 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration \
     --test selected_get_map_elements_oracle
 require_and_run_exact_test \
+    selected_byte_size_oracle \
+    selected_byte_size_matches_pinned_otp_for_binary_bitstring_badarg_and_guard \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_get_map_elements_oracle
+require_and_run_exact_test \
     selected_map_size_badmap_retry \
     selected_map_size_badmap_retries_with_one_root_and_no_provider_replay \
     cargo test -p dreamvm-sched --no-default-features \

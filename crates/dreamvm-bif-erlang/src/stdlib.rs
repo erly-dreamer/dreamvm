@@ -4206,6 +4206,7 @@ pub fn bif_size(term: Term) -> Result<Term, Exception> {
 /// (`NBYTES(bitstring_size(...))` where `NBYTES(x) = (x+7) >> 3`).
 /// Probed on OTP 29.0.5: `byte_size(<<5:3>>) = 1`, `byte_size(<<0:9>>) = 2`,
 /// `byte_size(<<255:8>>) = 1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "byte_size", arity = 1, cost = 1)]
 pub fn bif_byte_size(binary: Term) -> Result<Term, Exception> {
     match binary.view() {
@@ -4226,6 +4227,74 @@ pub fn bif_byte_size(binary: Term) -> Result<Term, Exception> {
         }
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// Selected lexical `erlang:byte_size/1` implementation.
+///
+/// The resident classifier exposes the exact bit extent without copying the
+/// payload or retaining storage authority. OTP's `NBYTES` law rounds a partial
+/// final byte upward, so byte-aligned binaries and non-byte-aligned bitstrings
+/// share this bounded scalar path.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "byte_size", arity = 1, cost = 1)]
+pub fn bif_byte_size_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let terminal = args.with_term_ref(0, |binary| match binary.bitstring_bit_len() {
+        Ok(Some(bit_len)) => match i64::try_from(bit_len.div_ceil(8)) {
+            Ok(bytes) => call.return_small(args, bytes),
+            Err(_) => call.raise(ExceptionSpec::RustPanic),
+        },
+        Ok(None) => call.raise(ExceptionSpec::Badarg),
+        Err(RegionSetTermProjectionRejection::Allocation) => call.raise(ExceptionSpec::SystemLimit),
+        Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+            | RegionSetTermProjectionRejection::TraversalControlMismatch,
+        ) => call.raise(ExceptionSpec::RustPanic),
+    });
+    match terminal {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(failure)) => selected_byte_size_install_failure(call, failure),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            selected_byte_size_exception(call, ExceptionSpec::SystemLimit)
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => selected_byte_size_exception(call, ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_byte_size_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_byte_size_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_byte_size_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected byte_size terminal leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------
