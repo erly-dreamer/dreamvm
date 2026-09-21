@@ -16,7 +16,7 @@ use dreamvm_bif_traits::{
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::BifVisibility;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_ir::{DreamModule, lower};
+use dreamvm_ir::{DreamModule, Instruction, lower};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::SpawnOpts;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -27,7 +27,6 @@ use dreamvm_term::Term;
 use dreamvm_term::{BifResolver, OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_test_harness::Harness;
-#[cfg(feature = "term-heap-kernel-migration")]
 use erly_etf::{BigInt as EtfBigInt, Sign as EtfSign, Term as EtfTerm};
 use erly_symbols::Atom;
 
@@ -77,6 +76,16 @@ fn fixture_bif_table() -> BifTable {
             .is_some(),
         "selected byte_size proof must use the production provider, not the fixture fallback",
     );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"band").expect("band atom"),
+                2,
+            )
+            .is_some(),
+        "selected band proof must use the production provider, not the fixture fallback",
+    );
     let missing = dreamvm_bif_erlang::CANONICAL_BIFS
         .iter()
         .copied()
@@ -100,6 +109,120 @@ fn fixture_bif_table() -> BifTable {
         .collect::<Vec<_>>();
     table.extend_entries(missing);
     table
+}
+
+fn etf_atom(name: &str) -> EtfTerm {
+    EtfTerm::Atom(Atom::known(name))
+}
+
+fn etf_integer(value: i32) -> EtfTerm {
+    match value {
+        0..=255 => EtfTerm::SmallInteger(value as u8),
+        value => EtfTerm::Integer(value),
+    }
+}
+
+fn etf_power_of_two(bit: usize, negative: bool) -> EtfTerm {
+    let mut digits = vec![0; bit / 8 + 1];
+    digits[bit / 8] = 1 << (bit % 8);
+    EtfTerm::BigInt(EtfBigInt {
+        sign: if negative {
+            EtfSign::Negative
+        } else {
+            EtfSign::Positive
+        },
+        digits,
+    })
+}
+
+fn etf_power_of_two_plus_low(bit: usize, low: u8) -> EtfTerm {
+    let mut term = etf_power_of_two(bit, false);
+    let EtfTerm::BigInt(value) = &mut term else {
+        unreachable!("a power wider than one byte is an ETF bignum")
+    };
+    value.digits[0] = low;
+    term
+}
+
+fn compound_non_integer() -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("not_integer"),
+        EtfTerm::Tuple(vec![etf_atom("nested"), etf_integer(42)]),
+    ])
+}
+
+fn etf_ok(value: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![etf_atom("ok"), value])
+}
+
+fn etf_list(elements: Vec<EtfTerm>) -> EtfTerm {
+    EtfTerm::List {
+        elements,
+        tail: Box::new(EtfTerm::Nil),
+    }
+}
+
+fn expected_band_badarith(left: EtfTerm, right: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("badarith"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("band"),
+            left,
+            right,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn band_expression_cases() -> Vec<(EtfTerm, EtfTerm, EtfTerm)> {
+    vec![
+        (etf_integer(12), etf_integer(10), etf_integer(8)),
+        (etf_integer(-7), etf_integer(-3), etf_integer(-7)),
+        (
+            etf_power_of_two(59, false),
+            etf_integer(-1),
+            etf_power_of_two(59, false),
+        ),
+        (
+            etf_power_of_two(100, true),
+            etf_power_of_two_plus_low(100, 255),
+            etf_power_of_two(100, false),
+        ),
+        (
+            etf_power_of_two(100, true),
+            etf_power_of_two(50, true),
+            etf_power_of_two(100, true),
+        ),
+        (
+            etf_power_of_two_plus_low(100, 255),
+            etf_integer(255),
+            etf_integer(255),
+        ),
+        (
+            etf_power_of_two(200, false),
+            etf_integer(-2),
+            etf_power_of_two(200, false),
+        ),
+    ]
+}
+
+fn expected_band_rows() -> Vec<EtfTerm> {
+    let invalid = compound_non_integer();
+    let mut rows = band_expression_cases()
+        .into_iter()
+        .map(|(_, _, expected)| etf_ok(expected))
+        .collect::<Vec<_>>();
+    rows.push(expected_band_badarith(invalid.clone(), etf_integer(7)));
+    rows.push(expected_band_badarith(etf_integer(7), invalid));
+    rows.push(expected_band_badarith(
+        EtfTerm::Float(erly_etf::EtfFloat::try_from(1.0).expect("finite fixture float")),
+        etf_integer(7),
+    ));
+    rows.push(etf_power_of_two(100, false));
+    rows.push(etf_atom("not_band"));
+    rows
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -433,6 +556,47 @@ fn run_byte_size_pinned_otp() -> Option<String> {
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
 }
 
+fn run_band_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         P59 = 1 bsl 59, P100 = 1 bsl 100, P200 = 1 bsl 200, \
+         Invalid = {{not_integer,{{nested,42}}}}, \
+         Result = [map_ops_test:band_result(12,10), \
+                   map_ops_test:band_result(-7,-3), \
+                   map_ops_test:band_result(P59,-1), \
+                   map_ops_test:band_result(-P100,P100+255), \
+                   map_ops_test:band_result(-P100,-(1 bsl 50)), \
+                   map_ops_test:band_result(P100+255,255), \
+                   map_ops_test:band_result(P200,-2), \
+                   map_ops_test:band_result(Invalid,7), \
+                   map_ops_test:band_result(7,Invalid), \
+                   map_ops_test:band_result(1.0,7), \
+                   map_ops_test:band_guard(-P100,P100+255,P100), \
+                   map_ops_test:band_guard(Invalid,7,0)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP band oracle");
+    assert!(
+        output.status.success(),
+        "OTP band oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(erly_etf::decode_with_prefix(&output.stdout).expect("OTP band oracle emits one ETF list"))
+}
+
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn run_default(harness: &mut Harness, fixture: &str, function: &str, args: &[Term]) -> Term {
     harness
@@ -524,6 +688,70 @@ fn default_get_map_elements_matches_pinned_otp() {
         output,
         "{10,20}\n{0,390}\n{10,{literal,value}}\n{literal,value}\n{absent,sentinel}\n{10,20}\n10\n{10,20}\n",
     );
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_band_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("band argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
+        let args = args.iter().map(to_dream).collect::<Vec<_>>();
+        let value = run_default(harness, FIXTURE, function, &args);
+        dreamvm_etf::dream_to_etf(&value).expect("default band result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let mut actual = band_expression_cases()
+        .into_iter()
+        .map(|(left, right, _)| run(&mut harness, "band_result", &[left, right]))
+        .collect::<Vec<_>>();
+    let invalid = compound_non_integer();
+    actual.push(run(
+        &mut harness,
+        "band_result",
+        &[invalid.clone(), etf_integer(7)],
+    ));
+    actual.push(run(
+        &mut harness,
+        "band_result",
+        &[etf_integer(7), invalid.clone()],
+    ));
+    actual.push(run(
+        &mut harness,
+        "band_result",
+        &[
+            EtfTerm::Float(erly_etf::EtfFloat::try_from(1.0).expect("finite fixture float")),
+            etf_integer(7),
+        ],
+    ));
+    actual.push(run(
+        &mut harness,
+        "band_guard",
+        &[
+            etf_power_of_two(100, true),
+            etf_power_of_two_plus_low(100, 255),
+            etf_power_of_two(100, false),
+        ],
+    ));
+    actual.push(run(
+        &mut harness,
+        "band_guard",
+        &[invalid, etf_integer(7), etf_integer(0)],
+    ));
+
+    let expected = etf_list(expected_band_rows());
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_band_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; band oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
 }
 
 #[test]
@@ -640,6 +868,22 @@ fn decode(value: OwnedTerm) -> Vec<Token> {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn function_body<'module>(
+    module: &'module DreamModule,
+    name: &str,
+    arity: u32,
+) -> &'module [Instruction] {
+    let start = module
+        .resolve_function(&Atom::known(name), arity)
+        .unwrap_or_else(|| panic!("fixture must define {name}/{arity}"));
+    let end = module.instructions[start..]
+        .iter()
+        .position(|instruction| matches!(instruction, Instruction::FuncInfo { .. }))
+        .map_or(module.instructions.len(), |offset| start + offset);
+    &module.instructions[start..end]
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 struct Scenario {
     scheduler: Scheduler,
     owner: Arc<dreamvm_code_server::ActivatedExecutionModule>,
@@ -651,7 +895,32 @@ impl Scenario {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
             .unwrap_or_else(|error| panic!("parse {fixture}.beam: {error}"));
         let bif_table = fixture_bif_table();
+        let band = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("band"), 2)
+            .expect("selected band/2 provider");
         let module: DreamModule = lower(&repr, &bif_table).expect("lower map fixture");
+        if fixture == FIXTURE {
+            assert!(
+                function_body(&module, "band_result", 2)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif2 { bif, fail, .. }
+                            if *bif == band && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "band_result/2 must retain its fixed GcBif2 exception route",
+            );
+            assert!(
+                function_body(&module, "band_guard", 3)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif2 { bif, fail, .. }
+                            if *bif == band && *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "band_guard/3 must retain its GcBif2 fail-label route",
+            );
+        }
         let mut scheduler = Scheduler::new(AtomTable::default(), bif_table);
         let owner = scheduler
             .activate_portable_module(Arc::new(module))
@@ -673,7 +942,7 @@ impl Scenario {
             .spawn_activated_module(Arc::clone(&self.owner), entry, SpawnOpts::default())
     }
 
-    fn drive_to_exit(&mut self, entry: &dreamvm_term::Pid) -> Vec<Token> {
+    fn drive_to_exit_owned(&mut self, entry: &dreamvm_term::Pid) -> OwnedTerm {
         for _ in 0..DRIVE_BUDGET {
             match self.scheduler.run_one() {
                 RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == *entry => {
@@ -681,7 +950,7 @@ impl Scenario {
                         !self.scheduler.test_contains_resident(entry),
                         "the selected terminal must retire its process and resident roots",
                     );
-                    return decode(value);
+                    return value;
                 }
                 RunResult::Exited(pid, reason, _) if pid == *entry => {
                     panic!("selected get_map_elements fixture exited abnormally: {reason:?}")
@@ -698,9 +967,19 @@ impl Scenario {
         panic!("selected get_map_elements fixture exceeded its scheduler budget")
     }
 
+    fn drive_to_exit(&mut self, entry: &dreamvm_term::Pid) -> Vec<Token> {
+        decode(self.drive_to_exit_owned(entry))
+    }
+
     fn run(&mut self, function: &str, args: Vec<EtfTerm>) -> Vec<Token> {
         let entry = self.spawn(function, args);
         self.drive_to_exit(&entry)
+    }
+
+    fn run_etf(&mut self, function: &str, args: Vec<EtfTerm>) -> EtfTerm {
+        let entry = self.spawn(function, args);
+        dreamvm_etf::owned_to_etf(self.drive_to_exit_owned(&entry))
+            .expect("selected arithmetic result is ETF-portable")
     }
 }
 
@@ -1027,6 +1306,43 @@ fn selected_byte_size_matches_pinned_otp_for_binary_bitstring_badarg_and_guard()
         output,
         "{ok,0}\n{ok,3}\n3\n1\n2\n{error,badarg,{erlang,byte_size,{not_a_bitstring,{nested,42}},erl_erts_errors}}\ntwo_bytes\nnot_bitstring\n",
     );
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_band_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let mut actual = band_expression_cases()
+        .into_iter()
+        .map(|(left, right, _)| scenario.run_etf("band_result", vec![left, right]))
+        .collect::<Vec<_>>();
+    let invalid = compound_non_integer();
+    actual.push(scenario.run_etf("band_result", vec![invalid.clone(), etf_integer(7)]));
+    actual.push(scenario.run_etf("band_result", vec![etf_integer(7), invalid.clone()]));
+    actual.push(scenario.run_etf(
+        "band_result",
+        vec![
+            EtfTerm::Float(erly_etf::EtfFloat::try_from(1.0).expect("finite fixture float")),
+            etf_integer(7),
+        ],
+    ));
+    actual.push(scenario.run_etf(
+        "band_guard",
+        vec![
+            etf_power_of_two(100, true),
+            etf_power_of_two_plus_low(100, 255),
+            etf_power_of_two(100, false),
+        ],
+    ));
+    actual.push(scenario.run_etf("band_guard", vec![invalid, etf_integer(7), etf_integer(0)]));
+
+    let expected = etf_list(expected_band_rows());
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_band_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; band oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
 }
 
 #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]

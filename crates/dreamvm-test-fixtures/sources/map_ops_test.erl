@@ -22,6 +22,8 @@
     byte_size_tail_3/1,
     byte_size_tail_9/1,
     byte_size_guard/1,
+    band_result/2,
+    band_guard/3,
     exact_key/3,
     check_map/1,
     call_assoc_key/3,
@@ -216,6 +218,33 @@ byte_size_tail_9(<<_:7, Tail/bitstring>>) -> erlang:byte_size(Tail).
 %% the expression form's badarg terminal.
 byte_size_guard(Value) when byte_size(Value) =:= 2 -> two_bytes;
 byte_size_guard(_) -> not_bitstring.
+
+%% Keep band/2's arbitrary-precision signed semantics observable through a
+%% real fixed GcBif2. The exceptional path preserves both original arguments
+%% and the exact public BIF frame.
+band_result(Left, Right) ->
+    try Left band Right of
+        Value -> {ok, Value}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [SeenLeft, SeenRight], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        SeenLeft,
+                        SeenRight,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% Invalid operands in guard position follow the fail label without
+%% materializing the expression form's badarith terminal.
+band_guard(Left, Right, Expected)
+  when Left band Right =:= Expected -> Expected;
+band_guard(_, _, _) -> not_band.
 
 %% put_map_assoc: insert/update unconditionally
 assoc_key(Map, Key, Value) ->

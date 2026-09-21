@@ -18,8 +18,19 @@
 //! OTP's `erts_shift` unifies left and right shift: a negative shift count
 //! flips direction.
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
+    NativeOutcome, TermNumber,
+};
 use dreamvm_error::Exception;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{
+    LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
+};
 use dreamvm_term::{ReprView, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use num_bigint::BigInt as NumBigInt;
 use num_traits::ToPrimitive;
 
 use crate::numeric::{MAX_BIGNUM_BITS, as_bigint};
@@ -36,6 +47,7 @@ const MAX_SHIFT_BITS: i64 = 1 << 24; // ~16 million bits ~ 2 MiB of bignum.
 // ---------------------------------------------------------------------------
 
 /// `erlang:band/2` -- bitwise AND.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "band", arity = 2, cost = 2)]
 pub fn bif_band(a: Term, b: Term) -> Result<Term, Exception> {
     match (a.view(), b.view()) {
@@ -44,6 +56,98 @@ pub fn bif_band(a: Term, b: Term) -> Result<Term, Exception> {
             (Some(ai), Some(bi)) => Ok(Term::bigint_or_int(ai & bi)),
             _ => Err(Exception::badarith_no_interner()),
         },
+    }
+}
+
+/// Selected lexical `erlang:band/2` implementation.
+///
+/// `TermNumber::Integer` preserves the complete arbitrary-precision operand,
+/// and `num_bigint` applies the same infinite two's-complement law as OTP's
+/// `big_band`. The destination owns normalization back to a small integer when
+/// the result permits it.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "band", arity = 2, cost = 2)]
+pub fn bif_band_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let operands = args.with_term_ref_pair(0, 1, |left, right| {
+        let left_class = left.class()?;
+        let right_class = right.class()?;
+        if left_class != LexicalTermClass::Integer || right_class != LexicalTermClass::Integer {
+            return Ok(SelectedBandOperands::Badarith);
+        }
+        match (left.as_number()?, right.as_number()?) {
+            (Some(TermNumber::Integer(left)), Some(TermNumber::Integer(right))) => {
+                Ok(SelectedBandOperands::Integers(left, right))
+            }
+            _ => Ok(SelectedBandOperands::InvariantMismatch),
+        }
+    });
+    let (left, right) = match operands {
+        Ok(Ok(SelectedBandOperands::Integers(left, right))) => (left, right),
+        Ok(Ok(SelectedBandOperands::Badarith)) => {
+            return selected_band_exception(call, ExceptionSpec::Badarith);
+        }
+        Ok(Ok(SelectedBandOperands::InvariantMismatch)) => {
+            return selected_band_exception(call, ExceptionSpec::RustPanic);
+        }
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_band_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+            | RegionSetTermProjectionRejection::TraversalControlMismatch,
+        )) => return selected_band_exception(call, ExceptionSpec::RustPanic),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_band_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => return selected_band_exception(call, ExceptionSpec::RustPanic),
+    };
+
+    match call.return_built(args, &[], move |builder| {
+        let value = builder.bigint(left & right)?;
+        builder.select(value)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_band_exception(call, selected_band_install_exception(rejection)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedBandOperands {
+    Integers(NumBigInt, NumBigInt),
+    Badarith,
+    InvariantMismatch,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_band_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected band projection leaves the exception terminal available")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_band_install_exception(rejection: NativeCallInstallRejection) -> ExceptionSpec {
+    match rejection {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
     }
 }
 
