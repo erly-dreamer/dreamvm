@@ -513,6 +513,7 @@ impl YieldingBifContinuation for LengthContinuation {
 /// Raises `error:badarg` if N is out of range or the second arg is not a tuple.
 ///
 /// OTP source: `bif.c` `element_2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "element", arity = 2, cost = 1)]
 pub fn bif_element(index: Term, tuple: Term) -> Result<Term, Exception> {
     let n = match index.view() {
@@ -532,6 +533,91 @@ pub fn bif_element(index: Term, tuple: Term) -> Result<Term, Exception> {
         }
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// Selected lexical `erlang:element/2` implementation.
+///
+/// OTP validates the one-based index as a positive small integer before it
+/// inspects the tuple. The selected provider preserves that order, lends the
+/// requested child under the tuple projection borrow, and hands its exact
+/// owner-qualified pin to the destination-owned return terminal.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "element", arity = 2, cost = 1)]
+pub fn bif_element_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let index = match args.with_term_ref(0, |index| index.as_small()) {
+        Ok(Some(index)) if index >= 1 => match usize::try_from(index - 1) {
+            Ok(index) => index,
+            Err(_) => return selected_element_exception(call, ExceptionSpec::Badarg),
+        },
+        Ok(Some(_) | None) => return selected_element_exception(call, ExceptionSpec::Badarg),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_element_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => return selected_element_exception(call, ExceptionSpec::RustPanic),
+    };
+
+    let terminal = args.with_term_ref(1, |tuple| {
+        tuple.with_tuple_element(index, |child| call.return_term(child))
+    });
+    match terminal {
+        Ok(Ok(Some(Ok(outcome)))) => outcome,
+        Ok(Ok(Some(Err(failure)))) => selected_element_install_failure(call, failure),
+        Ok(Ok(None)) | Ok(Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. })) => {
+            selected_element_exception(call, ExceptionSpec::Badarg)
+        }
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
+            selected_element_exception(call, ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TraversalControlMismatch,
+        )) => selected_element_exception(call, ExceptionSpec::RustPanic),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            selected_element_exception(call, ExceptionSpec::SystemLimit)
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => selected_element_exception(call, ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_element_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_element_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_element_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected element terminal leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------

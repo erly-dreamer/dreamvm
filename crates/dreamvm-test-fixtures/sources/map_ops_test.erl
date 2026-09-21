@@ -15,6 +15,8 @@
     gc_requester/1,
     map_size_result/1,
     map_size_guard/1,
+    element_result/2,
+    element_guard/2,
     exact_key/3,
     check_map/1,
     call_assoc_key/3,
@@ -152,6 +154,31 @@ map_size_result(Value) ->
 %% the badmap exception used by the expression form above.
 map_size_guard(Value) when map_size(Value) > 0 -> nonempty;
 map_size_guard(_) -> not_map.
+
+%% Keep element/2's selected provider observable through real bytecode. The
+%% error row preserves both original arguments and the exact public BIF frame.
+element_result(Index, Tuple) ->
+    try erlang:element(Index, Tuple) of
+        Value -> {ok, Value}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [SeenIndex, SeenTuple], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        SeenIndex,
+                        SeenTuple,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% A rejected element/2 guard follows its fail label without materializing the
+%% expression form's badarg terminal.
+element_guard(Index, Tuple) when element(Index, Tuple) =:= selected -> selected;
+element_guard(_, _) -> not_element.
 
 %% put_map_assoc: insert/update unconditionally
 assoc_key(Map, Key, Value) ->

@@ -28,7 +28,7 @@ use dreamvm_term::{BifResolver, OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_test_harness::Harness;
 #[cfg(feature = "term-heap-kernel-migration")]
-use erly_etf::Term as EtfTerm;
+use erly_etf::{BigInt as EtfBigInt, Sign as EtfSign, Term as EtfTerm};
 use erly_symbols::Atom;
 
 const FIXTURE: &str = "map_ops_test";
@@ -56,6 +56,16 @@ fn fixture_bif_table() -> BifTable {
             )
             .is_some(),
         "selected map_size proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"element").expect("element atom"),
+                2,
+            )
+            .is_some(),
+        "selected element proof must use the production provider, not the fixture fallback",
     );
     let missing = dreamvm_bif_erlang::CANONICAL_BIFS
         .iter()
@@ -164,6 +174,14 @@ fn compound_non_map() -> EtfTerm {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn positive_big_index() -> EtfTerm {
+    EtfTerm::BigInt(EtfBigInt {
+        sign: EtfSign::Positive,
+        digits: vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 fn expected_map_size_badmap() -> Vec<Token> {
     vec![
         Token::BeginTuple(3),
@@ -192,6 +210,34 @@ fn expected_map_size_badmap() -> Vec<Token> {
         Token::End,
         Token::End,
     ]
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn expected_element_badarg(mut index: Vec<Token>, mut tuple: Vec<Token>) -> Vec<Token> {
+    let mut expected = vec![
+        Token::BeginTuple(3),
+        Token::Atom("error".to_owned()),
+        Token::Atom("badarg".to_owned()),
+        Token::BeginTuple(5),
+        Token::Atom("erlang".to_owned()),
+        Token::Atom("element".to_owned()),
+    ];
+    expected.append(&mut index);
+    expected.append(&mut tuple);
+    expected.extend([
+        Token::Atom("erl_erts_errors".to_owned()),
+        Token::End,
+        Token::End,
+    ]);
+    expected
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn expected_ok(mut value: Vec<Token>) -> Vec<Token> {
+    let mut expected = vec![Token::BeginTuple(2), Token::Atom("ok".to_owned())];
+    expected.append(&mut value);
+    expected.push(Token::End);
+    expected
 }
 
 fn run_pinned_otp() -> Option<String> {
@@ -267,6 +313,45 @@ fn run_map_size_pinned_otp() -> Option<String> {
     assert!(
         output.status.success(),
         "OTP map_size oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn run_element_pinned_otp() -> Option<String> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         io:format(\"~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n~0p~n\", \
+         [map_ops_test:element_result(1,{{first}}), \
+          map_ops_test:element_result(2,{{left,{{nested,42}},right}}), \
+          map_ops_test:element_result(4,{{a,b,c,last}}), \
+          map_ops_test:element_result(bad_index,not_a_tuple), \
+          map_ops_test:element_result(1,not_a_tuple), \
+          map_ops_test:element_result(0,{{a,b}}), \
+          map_ops_test:element_result(-1,{{a,b}}), \
+          map_ops_test:element_result(3,{{a,b}}), \
+          map_ops_test:element_result(1 bsl 80,{{a,b}}), \
+          map_ops_test:element_guard(2,{{not_selected,selected}}), \
+          map_ops_test:element_guard(bad_index,not_a_tuple)]), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP element oracle");
+    assert!(
+        output.status.success(),
+        "OTP element oracle failed: {}",
         String::from_utf8_lossy(&output.stderr),
     );
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
@@ -438,6 +523,7 @@ fn pinned_validator_rejects_invalid_multi_pair_aliases() {
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
     Small(i64),
+    BigInt { negative: bool, limbs: Vec<u64> },
     Atom(String),
     BeginTuple(usize),
     End,
@@ -454,6 +540,10 @@ impl OwnedTermVisitor for TokenVisitor {
     fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
         let token = match event {
             OwnedTermVisitEvent::Small(value) => Token::Small(value),
+            OwnedTermVisitEvent::BigInt { sign, limbs } => Token::BigInt {
+                negative: sign == dreamvm_term::FragmentBigIntSign::Negative,
+                limbs: limbs.into_vec(),
+            },
             OwnedTermVisitEvent::Atom(value) => Token::Atom(value.as_str().to_owned()),
             OwnedTermVisitEvent::BeginTuple { arity } => Token::BeginTuple(arity),
             OwnedTermVisitEvent::End => Token::End,
@@ -669,6 +759,131 @@ fn selected_map_size_matches_pinned_otp_for_admitted_maps_and_badmap() {
     assert_eq!(
         output,
         "{ok,0}\n{ok,2}\n{ok,40}\n{error,{badmap,{not_a_map,{nested,42}}},{erlang,map_size,{not_a_map,{nested,42}},erl_erts_errors}}\nnot_map\n",
+    );
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_element_matches_pinned_otp_for_positions_badarg_and_guard() {
+    let mut scenario = Scenario::new(FIXTURE);
+    assert_eq!(
+        scenario.run(
+            "element_result",
+            vec![integer(1), EtfTerm::Tuple(vec![atom("first")])],
+        ),
+        expected_ok(vec![Token::Atom("first".to_owned())]),
+    );
+    assert_eq!(
+        scenario.run(
+            "element_result",
+            vec![
+                integer(2),
+                EtfTerm::Tuple(vec![
+                    atom("left"),
+                    EtfTerm::Tuple(vec![atom("nested"), integer(42)]),
+                    atom("right"),
+                ]),
+            ],
+        ),
+        expected_ok(vec![
+            Token::BeginTuple(2),
+            Token::Atom("nested".to_owned()),
+            Token::Small(42),
+            Token::End,
+        ]),
+    );
+    assert_eq!(
+        scenario.run(
+            "element_result",
+            vec![
+                integer(4),
+                EtfTerm::Tuple(vec![atom("a"), atom("b"), atom("c"), atom("last")]),
+            ],
+        ),
+        expected_ok(vec![Token::Atom("last".to_owned())]),
+    );
+
+    let tuple_ab = || {
+        vec![
+            Token::BeginTuple(2),
+            Token::Atom("a".to_owned()),
+            Token::Atom("b".to_owned()),
+            Token::End,
+        ]
+    };
+    for (index, tuple, expected) in [
+        (
+            atom("bad_index"),
+            atom("not_a_tuple"),
+            expected_element_badarg(
+                vec![Token::Atom("bad_index".to_owned())],
+                vec![Token::Atom("not_a_tuple".to_owned())],
+            ),
+        ),
+        (
+            integer(1),
+            atom("not_a_tuple"),
+            expected_element_badarg(
+                vec![Token::Small(1)],
+                vec![Token::Atom("not_a_tuple".to_owned())],
+            ),
+        ),
+        (
+            integer(0),
+            EtfTerm::Tuple(vec![atom("a"), atom("b")]),
+            expected_element_badarg(vec![Token::Small(0)], tuple_ab()),
+        ),
+        (
+            integer(-1),
+            EtfTerm::Tuple(vec![atom("a"), atom("b")]),
+            expected_element_badarg(vec![Token::Small(-1)], tuple_ab()),
+        ),
+        (
+            integer(3),
+            EtfTerm::Tuple(vec![atom("a"), atom("b")]),
+            expected_element_badarg(vec![Token::Small(3)], tuple_ab()),
+        ),
+        (
+            positive_big_index(),
+            EtfTerm::Tuple(vec![atom("a"), atom("b")]),
+            expected_element_badarg(
+                vec![Token::BigInt {
+                    negative: false,
+                    limbs: vec![0, 65_536],
+                }],
+                tuple_ab(),
+            ),
+        ),
+    ] {
+        assert_eq!(scenario.run("element_result", vec![index, tuple]), expected,);
+    }
+    assert_eq!(
+        scenario.run(
+            "element_guard",
+            vec![
+                integer(2),
+                EtfTerm::Tuple(vec![atom("not_selected"), atom("selected")]),
+            ],
+        ),
+        vec![Token::Atom("selected".to_owned())],
+        "a valid element guard returns through its success clause",
+    );
+    assert_eq!(
+        scenario.run(
+            "element_guard",
+            vec![atom("bad_index"), atom("not_a_tuple")],
+        ),
+        vec![Token::Atom("not_element".to_owned())],
+        "a dual-invalid guard follows its fail label without materializing badarg",
+    );
+
+    let Some(output) = run_element_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; element oracle excluded precisely");
+        return;
+    };
+    assert_eq!(
+        output,
+        "{ok,first}\n{ok,{nested,42}}\n{ok,last}\n{error,badarg,{erlang,element,bad_index,not_a_tuple,erl_erts_errors}}\n{error,badarg,{erlang,element,1,not_a_tuple,erl_erts_errors}}\n{error,badarg,{erlang,element,0,{a,b},erl_erts_errors}}\n{error,badarg,{erlang,element,-1,{a,b},erl_erts_errors}}\n{error,badarg,{erlang,element,3,{a,b},erl_erts_errors}}\n{error,badarg,{erlang,element,1208925819614629174706176,{a,b},erl_erts_errors}}\nselected\nnot_element\n",
     );
 }
 

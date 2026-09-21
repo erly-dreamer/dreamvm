@@ -22,6 +22,7 @@ fn final_selected_table_resolves_every_explicitly_anchored_provider_family() {
         ("asn1-ber", "asn1rt_nif", "decode_ber_tlv", 1),
         ("asn1-per", "asn1rt_nif", "encode_per_complete", 1),
         ("erlang-arithmetic", "erlang", "+", 2),
+        ("erlang-element", "erlang", "element", 2),
         ("erlang-map-size", "erlang", "map_size", 1),
         ("erlang-type-tests", "erlang", "is_pid", 1),
         ("file-ops", "file", "native_name_encoding", 0),
