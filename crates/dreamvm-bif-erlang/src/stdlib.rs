@@ -23,8 +23,8 @@ use std::sync::{Arc, OnceLock};
 use dreamvm_bif_traits::EnvOps;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativePinned, TermRefListItem, TermRefListVisit,
+    BifArgAccessRejection, BifArgs, ExceptionSpec, LexicalNodeContainer, NativeCall,
+    NativeCallInstallRejection, NativePinned, TermRefListItem, TermRefListVisit,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
@@ -1323,29 +1323,116 @@ pub fn bif_raise_3(class: Term, reason: Term, stacktrace: Term) -> Result<Term, 
 // erlang:node/1
 // ---------------------------------------------------------------------------
 
-/// `erlang:node/1` -- return the node atom for a Pid, Port, or Reference.
+/// `erlang:node/1` - return the node atom for an OTP node container.
 ///
 /// Reads the per-term node atom directly: `Repr::Pid` /  `Repr::Port` /
-/// `Repr::Ref` all carry their origin-node atom (set at mint time by the
-/// scheduler's PidGenerator, or by the dist decode path for incoming
-/// terms). Returns `nonode@nohost` for a sentinel/default-stamped term;
-/// returns the live node name for a term minted on a distributed node;
-/// returns the peer node name for an incoming wire-decoded term.
+/// `Repr::Ref` all carry their origin-node authority. DREAM resources are
+/// internal magic references, so they report the VM's current local node.
+/// Returns the live node name for an internal identity or resource, and the
+/// retained peer node for an incoming wire-decoded identity.
 ///
 /// Raises `badarg` for any other input shape (matches OTP).
 ///
-/// OTP source: `bif.c` `node_1`.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "node", arity = 1, cost = 1)]
-pub fn bif_node_1(term: Term) -> Result<Term, Exception> {
+/// OTP source: `erts/emulator/beam/dist.c` `node_1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "node",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_node_1(
+    _caller: &dreamvm_term::Pid,
+    term: Term,
+    table: &mut dreamvm_process::ResidentOps<'_>,
+) -> Result<Term, Exception> {
     let node = match term.view() {
         ReprView::Pid(p) => p.node_atom(),
         ReprView::Port(p) => p.node_atom(),
         ReprView::Ref(r) => r.node_atom(),
+        // OTP resources are magic references and therefore node containers.
+        // DREAM resources intentionally expose no identity owner, so their
+        // node is the current VM's live local node.
+        ReprView::Resource(_) => table.local_node().clone(),
         _ => return Err(Exception::badarg_no_interner()),
     };
     // Internal wrappers project their owning identity domain's current node.
     // External wrappers retain their imported node incarnation.
     Ok(Term::atom(node))
+}
+
+/// Selected lexical `erlang:node/1` implementation.
+///
+/// Identity-bearing node containers carry either the current node of their
+/// internal VM domain or the retained node of their external incarnation.
+/// DREAM-native resources are internal OTP references without exposed
+/// identity authority, so their node comes from the current process's VM.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "node",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_node_1_selected<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let node = match args.with_term_ref(0, |value| value.node_container_node()) {
+        Ok(Ok(Some(LexicalNodeContainer::IdentityNode(node)))) => node,
+        Ok(Ok(Some(LexicalNodeContainer::LocalResource))) => process.local_node(),
+        Ok(Ok(None)) => return selected_node_1_exception(call, ExceptionSpec::Badarg),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_node_1_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+            | RegionSetTermProjectionRejection::TraversalControlMismatch,
+        ))
+        | Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => return selected_node_1_exception(call, ExceptionSpec::RustPanic),
+    };
+    match call.return_atom(args, node) {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_node_1_install_failure(call, failure),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_node_1_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_node_1_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_node_1_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected node/1 terminal leaves the exception terminal available")
 }
 
 // erlang:node/0 lives in `process.rs` as a process-BIF so it can consult

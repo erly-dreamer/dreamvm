@@ -166,6 +166,20 @@ pub struct LexicalMagicRef<'view> {
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
+/// Rootless node identity projected from an OTP node-container term.
+///
+/// Identity-bearing pids, ports, and references carry their canonical node
+/// atom. DREAM-native resources are internal OTP references but deliberately
+/// expose no identity owner, so their local node is supplied by the process
+/// capability at the call site.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LexicalNodeContainer {
+    /// The container carries its own internal or external node identity.
+    IdentityNode(Atom),
+    /// A DREAM-native resource whose node is the current VM's local node.
+    LocalResource,
+}
+
 /// Allocation-free sign and magnitude classification of one BEAM integer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TermIntegerSignMagnitude {
@@ -473,6 +487,58 @@ impl TermRef<'_> {
         read: impl for<'identity> FnOnce(&'identity Ref) -> R,
     ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
         self.joined.with_ordinary_ref(read)
+    }
+
+    /// Project the node role of one OTP node container.
+    ///
+    /// This returns only a canonical atom or the scalar local-resource role.
+    /// It exposes no identity, resource handle, owner, or storage coordinate.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed resident storage.
+    pub fn node_container_node(
+        self,
+    ) -> Result<Option<LexicalNodeContainer>, RegionSetTermProjectionRejection> {
+        match self.class()? {
+            dreamvm_term::LexicalTermClass::Pid => self
+                .joined
+                .with_pid(|pid| LexicalNodeContainer::IdentityNode(pid.node_atom()))
+                .and_then(|node| {
+                    node.ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                        .map(Some)
+                }),
+            dreamvm_term::LexicalTermClass::Port => self
+                .joined
+                .as_port()
+                .and_then(|port| {
+                    port.ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                })
+                .map(|port| Some(LexicalNodeContainer::IdentityNode(port.node_atom()))),
+            dreamvm_term::LexicalTermClass::Reference => {
+                if let Some(node) = self.joined.with_ordinary_ref(|reference| {
+                    LexicalNodeContainer::IdentityNode(reference.node_atom())
+                })? {
+                    return Ok(Some(node));
+                }
+                self.joined
+                    .with_magic_ref(|reference, _| {
+                        LexicalNodeContainer::IdentityNode(reference.node_atom())
+                    })
+                    .and_then(|node| {
+                        node.ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                            .map(Some)
+                    })
+            }
+            dreamvm_term::LexicalTermClass::Resource => self
+                .joined
+                .with_resource_view(|_, _| LexicalNodeContainer::LocalResource)
+                .and_then(|role| {
+                    role.ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                        .map(Some)
+                }),
+            _ => Ok(None),
+        }
     }
 
     /// Lend one whole-byte resident binary for this callback invocation.
@@ -2345,6 +2411,40 @@ mod tests {
         (ResidentArgs { owner, lease, word }, reference)
     }
 
+    fn resident_magic_reference() -> (ResidentArgs, Ref) {
+        let identity = dreamvm_term::VmIdentityDomain::new();
+        let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(identity.clone());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let reference = identity
+            .mint_magic_ref(dreamvm_term::magic_ref_counter_words(29))
+            .expect("fixture magic reference");
+        let payload = MagicPayload::new(Arc::new(31_u64));
+        let mut owner = dreamvm_term::RegionSetOwner::new_empty(&lease).unwrap();
+        let expected = reference.clone();
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+            assert!(roots.is_empty());
+            let value = builder.magic_reference(expected, payload)?;
+            builder.select_result(value)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> { unreachable!() },
+            term_crate::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                .unwrap(),
+        )
+        .unwrap();
+        let word = owner
+            .install_prepared_term_build(
+                &lease,
+                Box::new([]),
+                dreamvm_term::RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap()
+            .exported_root;
+        (ResidentArgs { owner, lease, word }, reference)
+    }
+
     fn resident_resource() -> (ResidentArgs, dreamvm_term::ResourceRef) {
         let runtime =
             dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
@@ -2518,6 +2618,54 @@ mod tests {
             .unwrap();
         assert_eq!(projected, expected);
         assert_eq!(callbacks.get(), 1);
+    }
+
+    #[test]
+    fn node_container_projection_returns_only_identity_node_or_local_resource() {
+        let (resident, expected) = resident_pid();
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &resident));
+        assert_eq!(
+            args.with_term_ref(0, |value| value.node_container_node())
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            LexicalNodeContainer::IdentityNode(expected.node_atom())
+        );
+
+        let (resident, expected) = resident_port();
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &resident));
+        assert_eq!(
+            args.with_term_ref(0, |value| value.node_container_node())
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            LexicalNodeContainer::IdentityNode(expected.node_atom())
+        );
+
+        for (resident, expected) in [resident_reference(), resident_magic_reference()] {
+            let brand = NativeCallBrand::new();
+            let args = BifArgs::from_scope(TermScope::from_backend(&brand, &resident));
+            assert_eq!(
+                args.with_term_ref(0, |value| value.node_container_node())
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+                LexicalNodeContainer::IdentityNode(expected.node_atom())
+            );
+        }
+
+        let (resident, _resource) = resident_resource();
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &resident));
+        assert_eq!(
+            args.with_term_ref(0, |value| value.node_container_node())
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            LexicalNodeContainer::LocalResource
+        );
     }
 
     #[test]

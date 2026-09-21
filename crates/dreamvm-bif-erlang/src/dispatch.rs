@@ -1455,9 +1455,9 @@ impl BifTable {
         if bif.index() >= PROCESS_BIF_SENTINEL_BASE {
             panic!(
                 "BifRef({}) is a process-BIF sentinel -- a process-context BIF was dispatched \
-                 through the BifFn path, which has no ProcessTable access. OTP should never \
-                 emit gc_bif*/bif1/bif2 for process-aware BIFs (they arrive via call_ext and \
-                 are routed through ProcessBifCtx). This is an IR-lowering or OTP-version bug.",
+                 through the BifFn path, which has no ProcessTable access. Fixed-opcode process \
+                 BIFs must be admitted explicitly by the interpreter; all others arrive through \
+                 call_ext and ProcessBifCtx. This is an IR-lowering or runtime-routing bug.",
                 bif.index()
             );
         }
@@ -1733,11 +1733,11 @@ impl BifTable {
     /// through `ProcessBifCtx`.
     ///
     /// **Why resolver stubs, not real entries.** Process BIFs require process
-    /// context that the static `BifFn` signature cannot carry. OTP never emits
-    /// `gc_bif*` / `bif1` / `bif2` for process-context BIFs (they arrive via
-    /// `call_ext` and are intercepted by `ProcessBifCtx`). If a future OTP
-    /// version changes that, [`BifTable::dispatch`] detects the sentinel index
-    /// and panics with a diagnostic rather than silently corrupting state.
+    /// context that the static `BifFn` signature cannot carry. Most arrive via
+    /// `call_ext` and are intercepted by `ProcessBifCtx`; the interpreter also
+    /// admits the exact fixed-opcode process BIFs emitted by the pinned OTP
+    /// operation table. Any other sentinel that reaches [`BifTable::dispatch`]
+    /// still panics rather than silently entering the wrong authority.
     ///
     /// Each provider is hinted in the same order its `ProcessBifTable` build
     /// assigns slots. The sentinel's offset is the slot index, so the walks

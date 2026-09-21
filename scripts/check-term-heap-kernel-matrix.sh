@@ -221,6 +221,18 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration \
     --test selected_get_map_elements_oracle
 require_and_run_exact_test \
+    selected_node_one_oracle \
+    selected_node_one_matches_pinned_otp_for_identity_resource_badarg_and_guard \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_node_one_oracle
+require_and_run_exact_test \
+    selected_node_one_composed_inventory \
+    selected_node_one_is_process_qualified_bif1_provider \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_bif_provider_inventory
+require_and_run_exact_test \
     selected_map_size_badmap_retry \
     selected_map_size_badmap_retries_with_one_root_and_no_provider_replay \
     cargo test -p dreamvm-sched --no-default-features \
@@ -822,8 +834,8 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration,test-observability \
     --test selected_process_flag_oracle
 require_and_run_exact_test \
-    selected_process_flag_holder_owner_guard \
-    process_flag_holder_is_generation_and_live_owner_qualified \
+    selected_inline_process_bif_holder_owner_guard \
+    inline_process_bif_holder_is_generation_and_live_owner_qualified \
     cargo test -p dreamvm-sched --no-default-features \
     --features term-heap-kernel-migration \
     --test resident_stateless_bif_source_guard

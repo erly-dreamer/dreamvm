@@ -25628,11 +25628,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
             if matches!(
                 request.target(),
-                dreamvm_interp::ResidentBifTarget::ProcessFlag(_)
+                dreamvm_interp::ResidentBifTarget::InlineProcessBif(_)
             ) {
                 // The purpose-specific holder remains in the complete running
-                // root inventory. Replay of this same Bif2 IP converts it to
-                // the ordinary direct ProcessBifTable call exactly once.
+                // root inventory. Replay of this same fixed-BIF IP converts it
+                // to the ordinary direct ProcessBifTable call exactly once.
                 return Ok(());
             }
 
@@ -25974,7 +25974,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                         let bif = match request.target() {
                             dreamvm_interp::ResidentBifTarget::Stateless(bif) => bif,
-                            dreamvm_interp::ResidentBifTarget::ProcessFlag(_)
+                            dreamvm_interp::ResidentBifTarget::InlineProcessBif(_)
                             | dreamvm_interp::ResidentBifTarget::ProcessDictionary { .. }
                             | dreamvm_interp::ResidentBifTarget::InitGetArgument
                             | dreamvm_interp::ResidentBifTarget::SystemInfoSequentialTracer

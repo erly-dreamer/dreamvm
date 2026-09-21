@@ -223,14 +223,14 @@ fn lexical_argument_pins_join_live_beam_producers_to_scheduler_terminals() {
 }
 
 #[test]
-fn process_flag_holder_is_generation_and_live_owner_qualified() {
+fn inline_process_bif_holder_is_generation_and_live_owner_qualified() {
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
     let materialized = section(
         interp,
-        "fn materialized_process_flag_call(",
+        "fn materialized_inline_process_bif_call(",
         "fn prepare_direct_port_call(",
     );
-    assert!(materialized.contains("holder.target != ResidentBifTarget::ProcessFlag(bif)"));
+    assert!(materialized.contains("holder.target != ResidentBifTarget::InlineProcessBif(bif)"));
     assert!(materialized.contains("generation: holder.generation"));
 
     let state = section(
@@ -239,7 +239,7 @@ fn process_flag_holder_is_generation_and_live_owner_qualified() {
         "fn validate_direct_process_bif_invocation(",
     );
     assert!(state.contains("holder.generation == target.generation"));
-    assert!(state.contains("holder.target == ResidentBifTarget::ProcessFlag(call.bif)"));
+    assert!(state.contains("holder.target == ResidentBifTarget::InlineProcessBif(call.bif)"));
     assert!(state.contains("holder.owner.same_dispatch_owner(&call.owner)"));
 
     let invocation = section(
@@ -266,7 +266,7 @@ fn process_flag_holder_is_generation_and_live_owner_qualified() {
         "pub fn cancel_direct_process_bif_tail_return(",
     );
     assert!(clear.contains("holder.generation != target.generation"));
-    assert!(clear.contains("holder.target != ResidentBifTarget::ProcessFlag(call.bif)"));
+    assert!(clear.contains("holder.target != ResidentBifTarget::InlineProcessBif(call.bif)"));
     assert!(clear.contains("self.resident_stateless_bif = Some(holder)"));
     assert!(clear.contains("ResidentStatelessBifFailure::StaleRequest"));
 
@@ -277,6 +277,18 @@ fn process_flag_holder_is_generation_and_live_owner_qualified() {
     );
     assert!(dispatch.contains("&self.cur_module.owner().dispatch_borrow()"));
     assert!(dispatch.contains("invoke_direct_process_bif("));
+
+    let bif2 = section(interp, "fn op_bif2(\n", "fn op_bif1(\n");
+    assert!(bif2.contains("entry.module == \"erlang\""));
+    assert!(bif2.contains("entry.function == \"process_flag\""));
+    assert!(bif2.contains("entry.arity == 2"));
+    assert!(bif2.contains("materialized_inline_process_bif_call(process_index, 2)"));
+
+    let bif1 = section(interp, "fn op_bif1(\n", "fn op_bif3(\n");
+    assert!(bif1.contains("entry.module == \"erlang\""));
+    assert!(bif1.contains("entry.function == \"node\""));
+    assert!(bif1.contains("entry.arity == 1"));
+    assert!(bif1.contains("materialized_inline_process_bif_call(process_index, 1)"));
 }
 
 #[test]
@@ -368,12 +380,12 @@ fn process_flag_bif2_retries_only_prepublication_literal_admission() {
     let published = install
         .find("region_published = true")
         .expect("publication is recorded after installation");
-    let process_flag_ready = install
-        .find("ResidentBifTarget::ProcessFlag(_)")
-        .expect("process_flag waits for literal publication before replay");
+    let inline_process_bif_ready = install
+        .find("ResidentBifTarget::InlineProcessBif(_)")
+        .expect("an inline process BIF waits for literal publication before replay");
     assert!(validate < literal_inventory);
     assert!(literal_inventory < publish && publish < published);
-    assert!(published < process_flag_ready);
+    assert!(published < inline_process_bif_ready);
     assert!(install.contains("!region_published"));
     assert!(install.contains("ResidentStatelessBifFailure::RootInventory"));
     assert!(install.contains("RunningResidentMaterialization::Retry(request)"));

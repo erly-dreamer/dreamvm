@@ -58,6 +58,19 @@ fn final_selected_table_resolves_every_explicitly_anchored_provider_family() {
         table.process_bif_index(process_bif).is_some(),
         "the process resolver must name a real selected process-table slot",
     );
+
+    assert_eq!(
+        table.lookup("erlang", "node", 1),
+        None,
+        "process-qualified node/1 must not publish a stateless dispatch row",
+    );
+    let node_one = table
+        .resolve_bif(&atom("erlang"), &atom("node"), 1)
+        .expect("Bif1 lowering resolves the selected node/1 sentinel");
+    assert!(
+        table.process_bif_index(node_one).is_some(),
+        "the node/1 Bif1 sentinel must name a real selected process-table slot",
+    );
 }
 
 #[test]
@@ -67,6 +80,23 @@ fn selected_table_omits_the_retired_fiber_callback_surface() {
     assert_eq!(
         table.resolve_bif(&atom("dreamvm_fiber"), &atom("boot_trap"), 1),
         None,
+    );
+}
+
+#[test]
+fn selected_node_one_is_process_qualified_bif1_provider() {
+    let table = dreamvm::build_bif_table();
+    assert_eq!(table.lookup("erlang", "node", 1), None);
+
+    let sentinel = table
+        .resolve_bif(&atom("erlang"), &atom("node"), 1)
+        .expect("Bif1 lowering resolves erlang:node/1");
+    assert!(table.process_bif_index(sentinel).is_some());
+    assert!(
+        table
+            .resolve_process_bif_index(&atom("erlang"), &atom("node"), 1)
+            .is_some(),
+        "the selected process registry owns erlang:node/1",
     );
 }
 

@@ -119,7 +119,7 @@ pub use nif_load_term::{
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use selected::{
     BifArgAccessRejection, BifArgs, BifCostFn, BifCostModel, BifFn, BifRegistration, ExceptionSpec,
-    LexicalMagicRef, NativeBuild, NativeBuilt, NativeCall, NativeCallBackend,
+    LexicalMagicRef, LexicalNodeContainer, NativeBuild, NativeBuilt, NativeCall, NativeCallBackend,
     NativeCallBackendRejection, NativeCallBrand, NativeCallInstallRejection, NativeExitBuild,
     NativeOutcome, NativePinned, RegionTermRefPairVisitor, RegionTermRefVisitor, ResolvedBifCost,
     TermIntegerSignMagnitude, TermNumber, TermRef, TermRefListItem, TermRefListVisit,
