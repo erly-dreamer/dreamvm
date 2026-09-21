@@ -15,7 +15,7 @@
 //! Golden one-shot bytes captured from OTP 29.0.5 (`mise.toml`-pinned) for the
 //! input `"The quick brown fox jumps over the lazy dog"`.
 
-use dreamvm_bif_crypto::BifTable;
+use dreamvm_bif_crypto::{BifTable, PRIVATE_NIF_REGISTRY};
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
@@ -33,6 +33,28 @@ fn bin(b: &[u8]) -> Term {
 }
 
 fn call(table: &BifTable, name: &str, args: &[Term]) -> Result<Term, Exception> {
+    if matches!(name, "hash_init" | "hash_update" | "hash_final") {
+        let private_name = format!("{name}_nif");
+        let bif = PRIVATE_NIF_REGISTRY
+            .iter()
+            .find(|entry| {
+                entry.module == "crypto"
+                    && entry.function == private_name
+                    && entry.arity == args.len() as u32
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "private NIF crypto:{private_name}/{} must be registered",
+                    args.len()
+                )
+            });
+        return match (bif.func)(args) {
+            NativeOutcome::Return(term) => Ok(term),
+            NativeOutcome::Except(exception) => Err(exception),
+            _ => unreachable!("crypto streaming private NIFs are synchronous"),
+        };
+    }
+
     let bif_ref = table
         .lookup("crypto", name, args.len() as u32)
         .unwrap_or_else(|| panic!("crypto:{name}/{} must be registered", args.len()));

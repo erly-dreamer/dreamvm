@@ -30,6 +30,8 @@ thread_local! {
     static TEST_SELECTED_MAILBOX_AWAIT_TERMINAL_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
     static TEST_SELECTED_MAILBOX_AWAIT_TERMINAL_COMMITS: Cell<usize> = const { Cell::new(0) };
     static TEST_SELECTED_RUST_HOST_MAILBOX_PREPUBLICATION_REFUSAL: Cell<bool> = const { Cell::new(false) };
+    static TEST_SELECTED_CRYPTO_HASH_NIF_ERROR_REFUSALS: Cell<u8> = const { Cell::new(0) };
+    static TEST_SELECTED_CRYPTO_HASH_NIF_ERROR_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(all(
@@ -92,6 +94,22 @@ fn take_test_selected_mailbox_await_prepublication_refusal() -> bool {
 ))]
 fn take_test_selected_rust_host_mailbox_prepublication_refusal() -> bool {
     TEST_SELECTED_RUST_HOST_MAILBOX_PREPUBLICATION_REFUSAL.replace(false)
+}
+
+#[cfg(all(
+    feature = "beam",
+    feature = "term-heap-kernel-migration",
+    feature = "test-observability"
+))]
+fn take_test_selected_crypto_hash_nif_error_refusal() -> bool {
+    TEST_SELECTED_CRYPTO_HASH_NIF_ERROR_REFUSALS.with(|remaining| {
+        let value = remaining.get();
+        if value == 0 {
+            return false;
+        }
+        remaining.set(value - 1);
+        true
+    })
 }
 
 use dreamvm_atom_table::AtomTable;
@@ -2157,6 +2175,19 @@ fn selected_introspect_bool<'build>(
 fn selected_port_charlist<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     value: &str,
+) -> Result<dreamvm_term::BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    let mut list = builder.nil()?;
+    for byte in value.bytes().rev() {
+        let byte = builder.small(i64::from(byte))?;
+        list = builder.cons(byte, list)?;
+    }
+    Ok(list)
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn selected_static_charlist<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    value: &'static str,
 ) -> Result<dreamvm_term::BuiltTerm<'build>, RegionSetTermBuildRejection> {
     let mut list = builder.nil()?;
     for byte in value.bytes().rev() {
@@ -30632,9 +30663,6 @@ impl RunningYieldingResumeDestination<'_, '_> {
             .try_reserve_exact(argument_roots.len())
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
         arguments.extend_from_slice(argument_roots);
-        if arguments.capacity() != argument_roots.len() {
-            return Err(dreamvm_error::YieldingResumeFailure::Allocation);
-        }
         let entry = self
             .task
             .interp
@@ -31945,6 +31973,75 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         )
     }
 
+    fn install_crypto_hash_nif_error(
+        &mut self,
+        kind: dreamvm_error::CryptoHashNifErrorKind,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        let Some((bif, argument_roots)) = self.task.interp.resident_yielding_bif_origin() else {
+            return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+        };
+        let entry = self
+            .task
+            .interp
+            .bif_table
+            .as_deref()
+            .and_then(|table| table.entry_view(bif))
+            .ok_or(dreamvm_error::YieldingResumeFailure::BackendInvariant)?;
+        if entry.module != "crypto"
+            || entry.function != kind.function()
+            || entry.arity != kind.arity()
+            || entry.visibility != dreamvm_error::BifVisibility::PrivateNif
+            || entry.native_impl != "dreamvm-bif-crypto"
+            || usize::try_from(entry.arity).ok() != Some(argument_roots.len())
+        {
+            return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+        }
+
+        let mut arguments = Vec::new();
+        arguments
+            .try_reserve_exact(argument_roots.len())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        arguments.extend_from_slice(argument_roots);
+
+        let arity = arguments.len();
+        let plan = PreparedTermBuildPlan::build(arity, move |builder, roots| {
+            let mut args = builder.nil()?;
+            for ordinal in (0..arity).rev() {
+                let argument = selected_existing_build_root(builder, roots, ordinal)?;
+                args = builder.cons(argument, args)?;
+            }
+            let c_argument = builder.small(kind.c_argument())?;
+            let c_file_name = selected_static_charlist(builder, "hash.c")?;
+            let c_file_line = builder.small(kind.c_line())?;
+            let details = builder.ordered_atom_map(&[
+                (erly_symbols::Atom::known("c_file_line_num"), c_file_line),
+                (erly_symbols::Atom::known("c_file_name"), c_file_name),
+                (erly_symbols::Atom::known("c_function_arg_num"), c_argument),
+            ])?;
+            let reason_id = builder.atom(erly_symbols::Atom::known(kind.reason_id()))?;
+            let message = selected_static_charlist(builder, kind.message())?;
+            let reason = builder.tuple(&[reason_id, details, message])?;
+            let module = builder.atom(erly_symbols::Atom::known("crypto"))?;
+            let function = builder.atom(erly_symbols::Atom::known(kind.function()))?;
+            let roles = builder.tuple(&[reason, module, function, args])?;
+            builder.select_result(roles)
+        })
+        .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+        #[cfg(feature = "test-observability")]
+        {
+            TEST_SELECTED_CRYPTO_HASH_NIF_ERROR_ATTEMPTS
+                .with(|attempts| attempts.set(attempts.get().saturating_add(1)));
+            if take_test_selected_crypto_hash_nif_error_refusal() {
+                return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
+            }
+        }
+        self.install_exception_plan(
+            plan,
+            &arguments,
+            dreamvm_error::ResidentExceptionInstallMetadata::crypto_hash_private_nif_error(),
+        )
+    }
+
     fn install_length_badarg(
         &mut self,
         original: dreamvm_error::YieldingRootId,
@@ -32339,6 +32436,33 @@ impl Drop for ProcessKernel {
 }
 
 impl ProcessKernel {
+    /// Refuse one fully prepared crypto private-NIF error before publication.
+    #[cfg(all(
+        feature = "beam",
+        feature = "term-heap-kernel-migration",
+        feature = "test-observability"
+    ))]
+    #[doc(hidden)]
+    pub fn test_force_next_crypto_hash_nif_error_refusal() {
+        assert_eq!(
+            TEST_SELECTED_CRYPTO_HASH_NIF_ERROR_REFUSALS.replace(1),
+            0,
+            "the crypto private-NIF error refusal seam is armed once"
+        );
+        TEST_SELECTED_CRYPTO_HASH_NIF_ERROR_ATTEMPTS.set(0);
+    }
+
+    /// Take crypto private-NIF error destination attempts on this test thread.
+    #[cfg(all(
+        feature = "beam",
+        feature = "term-heap-kernel-migration",
+        feature = "test-observability"
+    ))]
+    #[doc(hidden)]
+    pub fn test_take_crypto_hash_nif_error_attempts() -> usize {
+        TEST_SELECTED_CRYPTO_HASH_NIF_ERROR_ATTEMPTS.with(|attempts| attempts.replace(0))
+    }
+
     /// Force the next callback-complete counters build to retain its exact
     /// portable terminal for one inventory retry.
     #[cfg(all(

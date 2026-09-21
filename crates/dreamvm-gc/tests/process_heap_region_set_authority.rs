@@ -1647,7 +1647,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         (
             concat!("metadata.finish_", "installed("),
             BTreeMap::from([
-                ("crates/dreamvm-error/src/exception.rs".to_owned(), 10),
+                ("crates/dreamvm-error/src/exception.rs".to_owned(), 11),
                 ("crates/dreamvm-interp/src/lib.rs".to_owned(), 3),
                 ("crates/dreamvm-sched/src/process_kernel.rs".to_owned(), 7),
             ]),

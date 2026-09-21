@@ -49,6 +49,9 @@ term-heap-kernel-migration = [
     "dreamvm-sched/term-heap-kernel-migration",
     "dreamvm-term/term-heap-kernel-migration",
 ]
+# Test-only forwarding for active selected scheduler composition tests. The
+# production host runtime does not inspect scheduler internals.
+test-observability = ["beam", "dreamvm/test-observability"]
 
 [dependencies]
 # The VM crate builds a seeded Scheduler. This layer pairs it with a Node and a

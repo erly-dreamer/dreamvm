@@ -85,6 +85,102 @@ pub use exception::{
 pub use flags::ExceptionFlags;
 pub use stack_trace::{Location, StackFrame, StackTrace};
 
+/// Exact structured failures emitted by crypto's streaming-hash private NIFs.
+///
+/// This closed purpose type carries only pinned scalar metadata. The selected
+/// scheduler joins it with the retained private-NIF identity and original
+/// argument roots when it installs the reason and synthetic top frame.
+#[doc(hidden)]
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CryptoHashNifErrorKind {
+    /// `hash_init_nif/1` received an unknown digest type.
+    InitBadDigestType,
+    /// `hash_update_nif/2` received an invalid state.
+    UpdateBadState,
+    /// `hash_final_nif/1` received an invalid state.
+    FinalBadState,
+    /// `hash_final_xof_nif/2` received an invalid state.
+    XofBadState,
+    /// `hash_final_xof_nif/2` received an invalid bit length.
+    XofBadLength,
+    /// `hash_final_xof_nif/2` rejected a fixed digest output width.
+    XofLowLevel,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl CryptoHashNifErrorKind {
+    /// Private NIF function that owns this failure.
+    #[must_use]
+    pub const fn function(self) -> &'static str {
+        match self {
+            Self::InitBadDigestType => "hash_init_nif",
+            Self::UpdateBadState => "hash_update_nif",
+            Self::FinalBadState => "hash_final_nif",
+            Self::XofBadState | Self::XofBadLength | Self::XofLowLevel => "hash_final_xof_nif",
+        }
+    }
+
+    /// Arity of the private NIF that owns this failure.
+    #[must_use]
+    pub const fn arity(self) -> u32 {
+        match self {
+            Self::InitBadDigestType | Self::FinalBadState => 1,
+            Self::UpdateBadState | Self::XofBadState | Self::XofBadLength | Self::XofLowLevel => 2,
+        }
+    }
+
+    /// First element of the raw NIF reason tuple.
+    #[must_use]
+    pub const fn reason_id(self) -> &'static str {
+        match self {
+            Self::XofLowLevel => "error",
+            Self::InitBadDigestType
+            | Self::UpdateBadState
+            | Self::FinalBadState
+            | Self::XofBadState
+            | Self::XofBadLength => "badarg",
+        }
+    }
+
+    /// Zero-based C argument number carried in the raw reason map.
+    #[must_use]
+    pub const fn c_argument(self) -> i64 {
+        match self {
+            Self::InitBadDigestType
+            | Self::UpdateBadState
+            | Self::FinalBadState
+            | Self::XofBadState => 0,
+            Self::XofBadLength => 1,
+            Self::XofLowLevel => -1,
+        }
+    }
+
+    /// Pinned `hash.c` line carried in the raw reason map.
+    #[must_use]
+    pub const fn c_line(self) -> i64 {
+        match self {
+            Self::InitBadDigestType => 175,
+            Self::UpdateBadState => 219,
+            Self::FinalBadState => 253,
+            Self::XofBadState => 571,
+            Self::XofBadLength => 573,
+            Self::XofLowLevel => 583,
+        }
+    }
+
+    /// Pinned provider message carried in the raw reason tuple.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::InitBadDigestType => "Bad digest type",
+            Self::UpdateBadState | Self::FinalBadState | Self::XofBadState => "Bad state",
+            Self::XofBadLength => "Bad len",
+            Self::XofLowLevel => "Low-level call EVP_DigestFinalXOF failed",
+        }
+    }
+}
+
 /// The sole async native-completion future under the selected term boundary.
 ///
 /// The future owns no process-local term. It resolves to a consuming recipe
@@ -3298,6 +3394,19 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
+    /// Install one exact streaming-hash private-NIF structured error.
+    ///
+    /// The destination must join the closed scalar kind to the retained
+    /// private-NIF identity and original argument roots. No caller-supplied
+    /// reason plan or frame metadata is accepted.
+    fn install_crypto_hash_nif_error(
+        &mut self,
+        kind: CryptoHashNifErrorKind,
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = kind;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Atomically install `length/1`'s late improper-list `badarg`.
     ///
     /// The exception retains `original` in the synthetic
@@ -4074,6 +4183,35 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.destination.install_error_plan(plan, local_roots)?;
         self.terminal = YieldingResumeTerminal::Raised;
         Ok(())
+    }
+
+    /// Atomically raise one exact streaming-hash private-NIF failure.
+    ///
+    /// A rejected destination attempt restores this context to active so the
+    /// same scalar kind and retained origin roots can be retried without
+    /// replaying native hash work.
+    ///
+    /// # Errors
+    ///
+    /// Returns the destination's typed prepublication rejection. The context
+    /// remains active so allocation, build, and root-inventory failures can
+    /// retry the same request.
+    pub fn raise_crypto_hash_nif_error(
+        &mut self,
+        kind: CryptoHashNifErrorKind,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self.destination.install_crypto_hash_nif_error(kind) {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Raised;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
     }
 
     /// Atomically raise `length/1`'s late improper-list `badarg` while
@@ -6106,6 +6244,8 @@ mod selected_yielding_resume_tests {
         map_calls: usize,
         error_calls: usize,
         reject_error: bool,
+        crypto_errors: Vec<CryptoHashNifErrorKind>,
+        reject_crypto_error: bool,
     }
 
     impl YieldingResumeDestination for SemanticDestination {
@@ -6268,6 +6408,18 @@ mod selected_yielding_resume_tests {
             }
         }
 
+        fn install_crypto_hash_nif_error(
+            &mut self,
+            kind: CryptoHashNifErrorKind,
+        ) -> Result<(), YieldingResumeFailure> {
+            self.crypto_errors.push(kind);
+            if self.reject_crypto_error {
+                Err(YieldingResumeFailure::RootInventory)
+            } else {
+                Ok(())
+            }
+        }
+
         fn install_length_badarg(
             &mut self,
             _original: YieldingRootId,
@@ -6285,6 +6437,8 @@ mod selected_yielding_resume_tests {
             map_calls: 0,
             error_calls: 0,
             reject_error: false,
+            crypto_errors: Vec::new(),
+            reject_crypto_error: false,
         };
         let mut context = YieldingResumeContext::new(&mut destination);
         assert_eq!(
@@ -6316,6 +6470,8 @@ mod selected_yielding_resume_tests {
             map_calls: 0,
             error_calls: 0,
             reject_error: true,
+            crypto_errors: Vec::new(),
+            reject_crypto_error: false,
         };
         let mut context = YieldingResumeContext::new(&mut destination);
         assert_eq!(
@@ -6327,6 +6483,32 @@ mod selected_yielding_resume_tests {
         );
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Failed);
         assert_eq!(destination.error_calls, 1);
+    }
+
+    #[test]
+    fn crypto_private_nif_error_refusal_restores_active_for_exact_retry() {
+        let mut destination = SemanticDestination {
+            root: root(1, 0, 1),
+            reject_map: false,
+            map_calls: 0,
+            error_calls: 0,
+            reject_error: false,
+            crypto_errors: Vec::new(),
+            reject_crypto_error: true,
+        };
+        let kind = CryptoHashNifErrorKind::XofLowLevel;
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert_eq!(
+            context.raise_crypto_hash_nif_error(kind),
+            Err(YieldingResumeFailure::RootInventory)
+        );
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+
+        destination.reject_crypto_error = false;
+        let mut context = YieldingResumeContext::new(&mut destination);
+        context.raise_crypto_hash_nif_error(kind).unwrap();
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Raised);
+        assert_eq!(destination.crypto_errors, [kind, kind]);
     }
 }
 

@@ -30,7 +30,7 @@ current_debt_loci = 4
 
 [[category]]
 name = "owning-term"
-current_debt_loci = 7970
+current_debt_loci = 7974
 
 [[debt]]
 profile = "default-live"
@@ -8494,6 +8494,38 @@ category = "owning-term"
 path = "crates/dreamvm-bif-crypto/src/streaming.rs"
 owner = "dreamvm_bif_crypto::streaming::fn bif_hash_update_2[0]"
 ast_path = "body/owning-term[2]"
+construct = "Term"
+
+[[debt]]
+profile = "default-live"
+category = "owning-term"
+path = "crates/dreamvm-bif-crypto/src/streaming.rs"
+owner = "dreamvm_bif_crypto::streaming::fn downcast_hash_resource_ref[0]"
+ast_path = "body/owning-term[0]"
+construct = "Term"
+
+[[debt]]
+profile = "default-live"
+category = "owning-term"
+path = "crates/dreamvm-bif-crypto/src/streaming.rs"
+owner = "dreamvm_bif_crypto::streaming::fn legacy_nif_error[0]"
+ast_path = "body/owning-term[0]"
+construct = "Term"
+
+[[debt]]
+profile = "default-live"
+category = "owning-term"
+path = "crates/dreamvm-bif-crypto/src/streaming.rs"
+owner = "dreamvm_bif_crypto::streaming::fn legacy_nif_reason[0]"
+ast_path = "body/owning-term[0]"
+construct = "Term"
+
+[[debt]]
+profile = "default-live"
+category = "owning-term"
+path = "crates/dreamvm-bif-crypto/src/streaming.rs"
+owner = "dreamvm_bif_crypto::streaming::fn legacy_state_failure[0]"
+ast_path = "body/owning-term[0]"
 construct = "Term"
 
 [[debt]]

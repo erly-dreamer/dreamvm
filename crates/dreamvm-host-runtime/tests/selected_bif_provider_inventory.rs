@@ -66,3 +66,40 @@ fn selected_table_omits_the_retired_fiber_callback_surface() {
         None,
     );
 }
+
+#[test]
+fn selected_crypto_streaming_nifs_are_private_intercepts() {
+    let table = dreamvm::build_bif_table();
+    let module = atom("crypto");
+
+    for (public, private, arity) in [
+        ("hash_init", "hash_init_nif", 1),
+        ("hash_update", "hash_update_nif", 2),
+        ("hash_final", "hash_final_nif", 1),
+        ("hash_final_xof", "hash_final_xof_nif", 2),
+    ] {
+        assert_eq!(table.lookup("crypto", public, arity), None);
+        assert_eq!(table.resolve_bif(&module, &atom(public), arity), None);
+        assert_eq!(
+            table.resolve_static_bif(&module, &atom(public), arity),
+            None
+        );
+
+        assert_eq!(table.lookup("crypto", private, arity), None);
+        assert_eq!(table.resolve_bif(&module, &atom(private), arity), None);
+        assert_eq!(
+            table.resolve_static_bif(&module, &atom(private), arity),
+            None
+        );
+        let intercepted = table
+            .resolve_nif_intercept(&module, &atom(private), arity)
+            .unwrap_or_else(|| panic!("crypto:{private}/{arity} private NIF stub must bind"));
+        assert_eq!(
+            table
+                .entry_view(BifRef::new(intercepted.index()))
+                .expect("private crypto registration has an inspectable row")
+                .visibility,
+            dreamvm_error::BifVisibility::PrivateNif,
+        );
+    }
+}

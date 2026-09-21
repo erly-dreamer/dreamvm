@@ -22,7 +22,7 @@
 //! the oracle TOML provenance block). See the oracle TOML for per-entry
 //! citations.
 
-use dreamvm_bif_crypto::BifTable;
+use dreamvm_bif_crypto::{BifTable, PRIVATE_NIF_REGISTRY};
 use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprOwned, ReprView, Term};
 
@@ -95,6 +95,24 @@ fn unwrap_bif_return(
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     })
+}
+
+fn dispatch_private_nif(
+    function: &str,
+    args: &[Term],
+) -> Result<NativeOutcome, dreamvm_error::Exception> {
+    let bif = PRIVATE_NIF_REGISTRY
+        .iter()
+        .find(|entry| {
+            entry.module == "crypto"
+                && entry.function == function
+                && entry.arity == args.len() as u32
+        })
+        .unwrap_or_else(|| panic!("private NIF crypto:{function}/{}", args.len()));
+    match (bif.func)(args) {
+        NativeOutcome::Except(exception) => Err(exception),
+        outcome => Ok(outcome),
+    }
 }
 
 fn from_hex(s: &str) -> Vec<u8> {
@@ -515,15 +533,6 @@ fn mac_hmac_shake_raises_error() {
 #[test]
 fn streaming_hash_sha256_equals_oneshot() {
     let bif_table = BifTable::new();
-    let init_ref = bif_table
-        .lookup("crypto", "hash_init", 1)
-        .expect("crypto:hash_init/1 must be in BifTable");
-    let update_ref = bif_table
-        .lookup("crypto", "hash_update", 2)
-        .expect("crypto:hash_update/2 must be in BifTable");
-    let final_ref = bif_table
-        .lookup("crypto", "hash_final", 1)
-        .expect("crypto:hash_final/1 must be in BifTable");
     let hash_ref = bif_table
         .lookup("crypto", "hash", 2)
         .expect("crypto:hash/2 must be in BifTable");
@@ -538,17 +547,22 @@ fn streaming_hash_sha256_equals_oneshot() {
     .expect("hash(sha256, 'hello world') must succeed");
 
     // Streaming: init -> update("hello ") -> update("world") -> final.
-    let state0 = unwrap_bif_return(bif_table.dispatch(init_ref, std::slice::from_ref(&algo)))
-        .expect("hash_init(sha256) must succeed");
-    let state1 = unwrap_bif_return(
-        bif_table.dispatch(update_ref, &[state0, Term::binary(b"hello ".to_vec())]),
-    )
+    let state0 = unwrap_bif_return(dispatch_private_nif(
+        "hash_init_nif",
+        std::slice::from_ref(&algo),
+    ))
+    .expect("hash_init(sha256) must succeed");
+    let state1 = unwrap_bif_return(dispatch_private_nif(
+        "hash_update_nif",
+        &[state0, Term::binary(b"hello ".to_vec())],
+    ))
     .expect("hash_update must succeed");
-    let state2 = unwrap_bif_return(
-        bif_table.dispatch(update_ref, &[state1, Term::binary(b"world".to_vec())]),
-    )
+    let state2 = unwrap_bif_return(dispatch_private_nif(
+        "hash_update_nif",
+        &[state1, Term::binary(b"world".to_vec())],
+    ))
     .expect("hash_update must succeed");
-    let streaming = unwrap_bif_return(bif_table.dispatch(final_ref, &[state2]))
+    let streaming = unwrap_bif_return(dispatch_private_nif("hash_final_nif", &[state2]))
         .expect("hash_final must succeed");
 
     match (oneshot.view(), streaming.view()) {
@@ -565,27 +579,31 @@ fn streaming_hash_sha256_equals_oneshot() {
 #[test]
 fn streaming_hash_copy_on_update() {
     let bif_table = BifTable::new();
-    let init_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
-    let update_ref = bif_table.lookup("crypto", "hash_update", 2).unwrap();
-    let final_ref = bif_table.lookup("crypto", "hash_final", 1).unwrap();
     let hash_ref = bif_table.lookup("crypto", "hash", 2).unwrap();
 
     let algo = atom_term("sha256");
-    let state0 = unwrap_bif_return(bif_table.dispatch(init_ref, std::slice::from_ref(&algo)))
-        .expect("hash_init");
+    let state0 = unwrap_bif_return(dispatch_private_nif(
+        "hash_init_nif",
+        std::slice::from_ref(&algo),
+    ))
+    .expect("hash_init");
 
     // Branch from state0: append "a" vs "b".
-    let state_a = unwrap_bif_return(
-        bif_table.dispatch(update_ref, &[state0.clone(), Term::binary(b"a".to_vec())]),
-    )
+    let state_a = unwrap_bif_return(dispatch_private_nif(
+        "hash_update_nif",
+        &[state0.clone(), Term::binary(b"a".to_vec())],
+    ))
     .expect("update a");
-    let state_b = unwrap_bif_return(
-        bif_table.dispatch(update_ref, &[state0.clone(), Term::binary(b"b".to_vec())]),
-    )
+    let state_b = unwrap_bif_return(dispatch_private_nif(
+        "hash_update_nif",
+        &[state0.clone(), Term::binary(b"b".to_vec())],
+    ))
     .expect("update b");
 
-    let digest_a = unwrap_bif_return(bif_table.dispatch(final_ref, &[state_a])).expect("final a");
-    let digest_b = unwrap_bif_return(bif_table.dispatch(final_ref, &[state_b])).expect("final b");
+    let digest_a =
+        unwrap_bif_return(dispatch_private_nif("hash_final_nif", &[state_a])).expect("final a");
+    let digest_b =
+        unwrap_bif_return(dispatch_private_nif("hash_final_nif", &[state_b])).expect("final b");
 
     // Also check against one-shot.
     let oneshot_a = unwrap_bif_return(
@@ -623,19 +641,15 @@ fn streaming_hash_copy_on_update() {
 /// See `error_class_parity.rs` for the full assertion on the reason atom.
 #[test]
 fn hash_init_unknown_algo_raises_error() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
-    let result = bif_table.dispatch(bif_ref, &[atom_term("blake3")]);
+    let result = dispatch_private_nif("hash_init_nif", &[atom_term("blake3")]);
     assert!(result.is_err(), "hash_init(blake3) must raise an exception");
 }
 
 /// `crypto:hash_update(not_a_resource, <<>>)` raises `error:badarg`.
 #[test]
 fn hash_update_non_resource_raises_badarg() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table.lookup("crypto", "hash_update", 2).unwrap();
-    let result = bif_table.dispatch(
-        bif_ref,
+    let result = dispatch_private_nif(
+        "hash_update_nif",
         &[atom_term("not_a_resource"), Term::binary(Vec::new())],
     );
     assert!(
@@ -645,10 +659,10 @@ fn hash_update_non_resource_raises_badarg() {
 }
 
 // ---------------------------------------------------------------------------
-// iodata() acceptance: hash/2, mac/4, hash_update/2 accept iolists
+// iodata() acceptance: hash/2 and mac/4 accept iolists
 //
-// OTP normalises iodata() via iolist_to_binary/1 before the NIF
-// (crypto.erl:1068/1090/1130/1231). DREAM must flatten the same grammar.
+// OTP normalises public streaming hash iodata via crypto.erl before the private
+// NIF; the real-BEAM crypto_streaming_diff test owns that wrapper contract.
 // ---------------------------------------------------------------------------
 
 /// `crypto:hash(sha256, [<<"a">>, "bc"])` equals `crypto:hash(sha256, <<"abc">>)`.
@@ -751,36 +765,6 @@ fn mac_accepts_iolist_key_and_data() {
     assert_eq!(
         from_iolist, from_binary,
         "mac of iolist key/data must equal mac of flattened binaries"
-    );
-}
-
-/// Streaming `hash_update/2` accepts an iolist chunk.
-#[test]
-fn hash_update_accepts_iolist() {
-    let bif_table = BifTable::new();
-    let init_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
-    let update_ref = bif_table.lookup("crypto", "hash_update", 2).unwrap();
-    let final_ref = bif_table.lookup("crypto", "hash_final", 1).unwrap();
-    let hash_ref = bif_table.lookup("crypto", "hash", 2).unwrap();
-    let algo = atom_term("sha256");
-
-    let state0 = unwrap_bif_return(bif_table.dispatch(init_ref, std::slice::from_ref(&algo)))
-        .expect("hash_init");
-    // Feed [<<"ab">>, "c"] as a single iolist chunk.
-    let chunk = cons(
-        Term::binary(b"ab".to_vec()),
-        cons(string_list("c"), Term::nil()),
-    );
-    let state1 = unwrap_bif_return(bif_table.dispatch(update_ref, &[state0, chunk]))
-        .expect("hash_update with iolist must succeed");
-    let streamed = unwrap_bif_return(bif_table.dispatch(final_ref, &[state1])).expect("hash_final");
-    let oneshot =
-        unwrap_bif_return(bif_table.dispatch(hash_ref, &[algo, Term::binary(b"abc".to_vec())]))
-            .expect("hash oneshot");
-
-    assert_eq!(
-        streamed, oneshot,
-        "streaming hash of iolist chunk must equal one-shot hash"
     );
 }
 
@@ -967,9 +951,7 @@ fn mac_unknown_hash_algo_raises_badarg() {
 /// `crypto:hash_init(7)` (non-atom) raises `error:badarg`.
 #[test]
 fn hash_init_non_atom_raises_badarg() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
-    let result = bif_table.dispatch(bif_ref, &[Term::int(7)]);
+    let result = dispatch_private_nif("hash_init_nif", &[Term::int(7)]);
     assert_eq!(error_reason(&result), "badarg");
 }
 
@@ -977,9 +959,7 @@ fn hash_init_non_atom_raises_badarg() {
 /// The state is finalizable via `hash_final_xof/2`.
 #[test]
 fn hash_init_xof_creates_state() {
-    let bif_table = BifTable::new();
-    let init_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
-    let result = bif_table.dispatch(init_ref, &[atom_term("shake128")]);
+    let result = dispatch_private_nif("hash_init_nif", &[atom_term("shake128")]);
     let state = unwrap_bif_return(result).expect("hash_init(shake128) must succeed in v0.6");
     assert!(
         matches!(state.view(), ReprView::Resource(_)),
@@ -987,26 +967,10 @@ fn hash_init_xof_creates_state() {
     );
 }
 
-/// `crypto:hash_update(ValidState, not_a_binary)` raises `error:badarg`.
-#[test]
-fn hash_update_non_binary_data_raises_badarg() {
-    let bif_table = BifTable::new();
-    let init_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
-    let update_ref = bif_table.lookup("crypto", "hash_update", 2).unwrap();
-
-    let state = unwrap_bif_return(bif_table.dispatch(init_ref, &[atom_term("sha256")]))
-        .expect("hash_init(sha256)");
-    // Data is an atom -- not iodata.
-    let result = bif_table.dispatch(update_ref, &[state, atom_term("not_a_binary")]);
-    assert_eq!(error_reason(&result), "badarg");
-}
-
 /// `crypto:hash_final(not_a_resource)` raises `error:badarg`.
 #[test]
 fn hash_final_non_resource_raises_badarg() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table.lookup("crypto", "hash_final", 1).unwrap();
-    let result = bif_table.dispatch(bif_ref, &[atom_term("not_a_resource")]);
+    let result = dispatch_private_nif("hash_final_nif", &[atom_term("not_a_resource")]);
     assert_eq!(error_reason(&result), "badarg");
 }
 
@@ -1060,9 +1024,7 @@ fn hash_sha_atom_still_succeeds() {
 /// `crypto:hash_init(sha1)` raises `error:badarg`, matching OTP 29.0.5.
 #[test]
 fn hash_init_sha1_atom_raises_badarg() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
-    let result = bif_table.dispatch(bif_ref, &[atom_term("sha1")]);
+    let result = dispatch_private_nif("hash_init_nif", &[atom_term("sha1")]);
     assert_eq!(
         error_reason(&result),
         "badarg",
@@ -1073,9 +1035,7 @@ fn hash_init_sha1_atom_raises_badarg() {
 /// `crypto:hash_init(sha)` (the canonical atom) still succeeds.
 #[test]
 fn hash_init_sha_atom_still_succeeds() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
-    let result = bif_table.dispatch(bif_ref, &[atom_term("sha")]);
+    let result = dispatch_private_nif("hash_init_nif", &[atom_term("sha")]);
     let state = unwrap_bif_return(result).expect("crypto:hash_init(sha) must succeed");
     assert!(matches!(state.view(), ReprView::Resource(_)));
 }
@@ -1129,9 +1089,6 @@ fn mac_hmac_sha_atom_still_succeeds() {
 #[test]
 fn streaming_hash_equals_oneshot_all_algos() {
     let bif_table = BifTable::new();
-    let init_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
-    let update_ref = bif_table.lookup("crypto", "hash_update", 2).unwrap();
-    let final_ref = bif_table.lookup("crypto", "hash_final", 1).unwrap();
     let hash_ref = bif_table.lookup("crypto", "hash", 2).unwrap();
 
     // The 14 fixed-length algorithms backing hash_init/HashStateInner.
@@ -1161,17 +1118,22 @@ fn streaming_hash_equals_oneshot_all_algos() {
         ))
         .unwrap_or_else(|_| panic!("hash({algo_str}, _) must succeed"));
 
-        let state0 = unwrap_bif_return(bif_table.dispatch(init_ref, std::slice::from_ref(&algo)))
-            .unwrap_or_else(|_| panic!("hash_init({algo_str}) must succeed"));
-        let state1 = unwrap_bif_return(
-            bif_table.dispatch(update_ref, &[state0, Term::binary(b"hello ".to_vec())]),
-        )
+        let state0 = unwrap_bif_return(dispatch_private_nif(
+            "hash_init_nif",
+            std::slice::from_ref(&algo),
+        ))
+        .unwrap_or_else(|_| panic!("hash_init({algo_str}) must succeed"));
+        let state1 = unwrap_bif_return(dispatch_private_nif(
+            "hash_update_nif",
+            &[state0, Term::binary(b"hello ".to_vec())],
+        ))
         .unwrap_or_else(|_| panic!("hash_update for {algo_str} must succeed"));
-        let state2 = unwrap_bif_return(
-            bif_table.dispatch(update_ref, &[state1, Term::binary(b"world".to_vec())]),
-        )
+        let state2 = unwrap_bif_return(dispatch_private_nif(
+            "hash_update_nif",
+            &[state1, Term::binary(b"world".to_vec())],
+        ))
         .unwrap_or_else(|_| panic!("hash_update for {algo_str} must succeed"));
-        let streamed = unwrap_bif_return(bif_table.dispatch(final_ref, &[state2]))
+        let streamed = unwrap_bif_return(dispatch_private_nif("hash_final_nif", &[state2]))
             .unwrap_or_else(|_| panic!("hash_final for {algo_str} must succeed"));
 
         assert_eq!(
@@ -1186,9 +1148,6 @@ fn streaming_hash_equals_oneshot_all_algos() {
 #[test]
 fn streaming_hash_copy_on_update_all_algos() {
     let bif_table = BifTable::new();
-    let init_ref = bif_table.lookup("crypto", "hash_init", 1).unwrap();
-    let update_ref = bif_table.lookup("crypto", "hash_update", 2).unwrap();
-    let final_ref = bif_table.lookup("crypto", "hash_final", 1).unwrap();
     let hash_ref = bif_table.lookup("crypto", "hash", 2).unwrap();
 
     let algos = [
@@ -1210,22 +1169,27 @@ fn streaming_hash_copy_on_update_all_algos() {
 
     for algo_str in algos {
         let algo = atom_term(algo_str);
-        let state0 = unwrap_bif_return(bif_table.dispatch(init_ref, std::slice::from_ref(&algo)))
-            .unwrap_or_else(|_| panic!("hash_init({algo_str})"));
+        let state0 = unwrap_bif_return(dispatch_private_nif(
+            "hash_init_nif",
+            std::slice::from_ref(&algo),
+        ))
+        .unwrap_or_else(|_| panic!("hash_init({algo_str})"));
 
-        let state_a = unwrap_bif_return(
-            bif_table.dispatch(update_ref, &[state0.clone(), Term::binary(b"a".to_vec())]),
-        )
+        let state_a = unwrap_bif_return(dispatch_private_nif(
+            "hash_update_nif",
+            &[state0.clone(), Term::binary(b"a".to_vec())],
+        ))
         .expect("update a");
-        let state_b = unwrap_bif_return(
-            bif_table.dispatch(update_ref, &[state0, Term::binary(b"b".to_vec())]),
-        )
+        let state_b = unwrap_bif_return(dispatch_private_nif(
+            "hash_update_nif",
+            &[state0, Term::binary(b"b".to_vec())],
+        ))
         .expect("update b");
 
         let digest_a =
-            unwrap_bif_return(bif_table.dispatch(final_ref, &[state_a])).expect("final a");
+            unwrap_bif_return(dispatch_private_nif("hash_final_nif", &[state_a])).expect("final a");
         let digest_b =
-            unwrap_bif_return(bif_table.dispatch(final_ref, &[state_b])).expect("final b");
+            unwrap_bif_return(dispatch_private_nif("hash_final_nif", &[state_b])).expect("final b");
 
         let oneshot_a = unwrap_bif_return(
             bif_table.dispatch(hash_ref, &[algo.clone(), Term::binary(b"a".to_vec())]),
@@ -1605,6 +1569,10 @@ fn error_reason(result: &Result<NativeOutcome, dreamvm_error::Exception>) -> Str
         Ok(br) => panic!("expected an exception, got Ok({br:?})"),
         Err(exc) => match exc.value.view() {
             ReprView::Atom(a) => a.atom().as_str().to_string(),
+            ReprView::Tuple(tuple) => match tuple.first().map(Term::view) {
+                Some(ReprView::Atom(a)) => a.atom().as_str().to_string(),
+                other => panic!("expected a leading atom reason, got {other:?}"),
+            },
             other => panic!("expected an atom reason, got {other:?}"),
         },
     }

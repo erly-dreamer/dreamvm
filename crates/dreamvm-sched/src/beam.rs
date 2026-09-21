@@ -4497,6 +4497,21 @@ impl Scheduler {
         ProcessKernel::test_force_selected_once_terminal_settlement_retry_after(skips);
     }
 
+    /// Refuse one fully prepared crypto private-NIF error before publication.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_force_next_crypto_hash_nif_error_refusal(&mut self) {
+        self.claim_test_resident_home();
+        ProcessKernel::test_force_next_crypto_hash_nif_error_refusal();
+    }
+
+    /// Take crypto private-NIF error destination attempts on this test thread.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_take_crypto_hash_nif_error_attempts() -> usize {
+        ProcessKernel::test_take_crypto_hash_nif_error_attempts()
+    }
+
     /// Refuse one fully prepared selected `prim_file:list_dir/1` terminal
     /// before warning or return publication.
     #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]

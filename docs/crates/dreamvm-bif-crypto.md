@@ -16,9 +16,16 @@ operations those modules normally delegate to OpenSSL NIFs.
 
 ## Dispatch
 
-`BIF_REGISTRY` is the complete native entry table for this crate. `BifTable`
-indexes it by MFA during VM construction and returns VM-local `BifRef` values.
-The table contains both `crypto:*` and `public_key:*` entries.
+In the default composition, `BIF_REGISTRY` contains the ordinary native
+`crypto:*` and `public_key:*` entries. `PRIVATE_NIF_REGISTRY` separately owns
+the four streaming-hash leaves behind `crypto.beam`'s local
+`hash_init_nif/1`, `hash_update_nif/2`, `hash_final_nif/1`, and
+`hash_final_xof_nif/2` stubs. The aggregate VM table admits those leaves only
+for local NIF interception; the public streaming MFAs remain BEAM wrappers.
+
+The selected composition registers the same private leaves through lexical
+macro inventory instead of either default callback table. Its public
+streaming API is likewise owned by `crypto.beam`.
 
 Most bodies use the workspace `#[bif]` macro, but the crate retains a small
 hand-built aggregate registry because several implementation modules predate
@@ -94,6 +101,14 @@ One-shot and streaming hashes cover the digest and SHAKE families advertised by
 the pinned runtime. `hash_update/2` returns a new state resource rather than
 mutating its input. This preserves BEAM value semantics while keeping the
 underlying accumulator opaque.
+
+Fixed-length digest contexts also reach OTP's XOF finalizers. DREAM accepts the
+exact digest width and refuses over-length output rather than reproduce pinned
+OTP's uninitialized-memory exposure. The streaming private-NIF boundary
+preserves OTP's structured low-level provider failure below the digest width
+and uses the same failure for that deliberate safe refusal. The upstream bug
+and its one-shot and streaming forms are recorded in the
+[upstream issue register](../process/upstream-issues.md#otp-crypto-hash-xof-uninitialized-tail).
 
 Cipher states differ: `crypto_update/2` mutates the resource in place, matching
 OTP's stateful NIF contract. Code must not assume all crypto resources share one

@@ -571,25 +571,28 @@ implementer, and include the audit question, mechanism, mitigation, and test.
 - **Authority:** pinned OTP `external.c` `EXPORT_EXT` decode/encode and
   `erl_fun.h` fun-header arity accessors, verified with the checked OTP oracle.
 
-### A fixed-length digest atom is legal input to `crypto:hash_xof/3`
+### Fixed-length digest contexts reach both crypto XOF finalizers
 
-- **Audit:** does a `hash_xof/3` implementation assume the algorithm must be a
-  XOF (`shake128` / `shake256`) and reject everything else?
+- **Audit:** does an XOF finalization path assume the algorithm must be a XOF
+  (`shake128` / `shake256`) and reject every fixed-length digest context?
 - **What bit us:** DREAM raised `error:badarg` for every non-XOF atom, with a
   comment calling OTP's behaviour undefined. It is not. `hash_xof_nif` resolves
   the atom through the same `get_digest_type` table `crypto:hash/2` uses, so
   `crypto:hash_xof(sha256, <<"abc">>, 256)` returns exactly
   `crypto:hash(sha256, <<"abc">>)`. Confirmed on the pinned OTP for `sha`,
   `sha256`, `sha512`, `sha3_256`, `md5`, `ripemd160`, `sm3`, and `blake2b`. A
-  program that calls it that way worked on OTP and crashed on DREAM.
+  program that calls it that way worked on OTP and crashed on DREAM. A state
+  created by `crypto:hash_init/1` reaches the same provider behavior through
+  the streaming `hash_final_xof_nif` path.
 - **The other two lengths:** below the digest length the call fails with
   `error:{error, #{...}, "Low-level call EVP_DigestFinalXOF failed"}`. Above
   it, OTP succeeds and returns the digest followed by uninitialized heap
   memory, which is a real upstream bug and is
   [in the issue register](upstream-issues.md#otp-crypto-hash-xof-uninitialized-tail).
-- **Mitigation:** accept a fixed-length atom at exactly its own digest length,
-  raise `error:badarg` at any other length, and say in the doc comment which
-  half is parity and which half is a deliberate refusal.
+- **Mitigation:** accept a fixed-length context at exactly its own digest
+  length. Preserve the provider's structured low-level failure below that
+  width, and use the same failure as the safe over-length refusal rather than
+  reproducing the memory exposure.
 - **Real upstream bug?** Yes, for the over-length case only.
 - **Test:** `hash_xof_accepts_a_fixed_length_digest_at_its_own_length` and
   `hash_xof_refuses_a_fixed_length_digest_at_any_other_length` in

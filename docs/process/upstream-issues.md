@@ -154,19 +154,21 @@ compatibility-matrix claim that it had been filed was therefore removed.
 
 <a id="otp-crypto-hash-xof-uninitialized-tail"></a>
 
-### `crypto:hash_xof/3` returns uninitialized memory past a fixed digest's length
+### Crypto XOF finalization exposes uninitialized fixed-digest tails
 
 - **Project / module:** `erlang/otp`, `lib/crypto/c_src/hash.c`
-- **Found while:** auditing DREAM's `crypto:hash_xof/3` against the pinned OTP.
+- **Found while:** auditing DREAM's one-shot and streaming XOF paths against
+  the pinned OTP.
 - **Status:** noted
 - **Reference release:** OTP 29.0.1
 
-`hash_xof_nif` resolves its algorithm through the same `get_digest_type` table
-`crypto:hash/2` uses, so a fixed-length digest atom such as `sha256` or `md5`
-reaches the XOF path. It then allocates a binary of the requested length and
-calls `EVP_DigestFinalXOF` on a non-XOF context. OpenSSL writes only the
-digest's own length and reports success, so every byte past that length is
-whatever the freshly allocated binary happened to contain.
+Both `hash_xof_nif` and the streaming `hash_final_xof_nif` can reach
+`EVP_DigestFinalXOF` with a fixed-length digest context. The one-shot path
+resolves its algorithm through the same `get_digest_type` table that
+`crypto:hash/2` uses, while the streaming path receives the context from
+`crypto:hash_init/1`. Each allocates the requested output before finalizing.
+OpenSSL writes only the digest's own length and reports success, so every byte
+past that length is whatever the freshly allocated binary happened to contain.
 
 The result differs between runs and contains what look like stack and heap
 addresses:
@@ -189,8 +191,10 @@ against `EVP_MD_size` before the allocation would turn the third case into the
 `"Bad digest type"` badarg the unknown-atom case already raises.
 
 DREAM matches OTP at exactly the digest length, because a program can really
-call it that way, and raises `error:badarg` for the other two rather than hand
-uninitialized memory to a BEAM program. See
+call it that way, and refuses the over-length form rather than hand
+uninitialized memory to a BEAM program. The streaming private-NIF path uses
+the same structured low-level failure that pinned OTP reports below the digest
+length as its safe over-length refusal. See
 [`hash_xof_accepts_a_fixed_length_digest_at_its_own_length`](../../crates/dreamvm-bif-crypto/src/hash.rs)
 and the `hash_xof_sha256_abc_256bits` oracle entry.
 

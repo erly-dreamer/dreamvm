@@ -109,6 +109,10 @@ static CRYPTO_INFO_COMPLETENESS_BEAM: &[u8] =
 // defaults/XOF output, iodata validation, and large-input behavior.
 static CRYPTO_STREAMING_ORACLE_BEAM: &[u8] =
     include_bytes!("../fixtures/crypto_streaming_oracle.beam");
+// Minimal module named `crypto` with the four streaming private-NIF markers.
+// It isolates selected scheduler error-terminal composition from the unrelated
+// imports in OTP's full crypto.beam.
+static CRYPTO_BEAM: &[u8] = include_bytes!("../fixtures/crypto.beam");
 // Public-MFA differential oracle for crypto.erl wrapper clauses and native
 // provider error taxonomy, including exact structured reasons and stack tops.
 static CRYPTO_WRAPPER_TAXONOMY_BEAM: &[u8] =
@@ -2134,6 +2138,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "rand_max_parity" => RAND_MAX_PARITY_BEAM,
         "crypto_info_completeness" => CRYPTO_INFO_COMPLETENESS_BEAM,
         "crypto_negative_key_integer" => CRYPTO_NEGATIVE_KEY_INTEGER_BEAM,
+        "crypto" => CRYPTO_BEAM,
         "crypto_streaming_oracle" => CRYPTO_STREAMING_ORACLE_BEAM,
         "crypto_wrapper_taxonomy" => CRYPTO_WRAPPER_TAXONOMY_BEAM,
         "cacerts_vm_isolation_probe" => CACERTS_VM_ISOLATION_PROBE_BEAM,
@@ -2832,6 +2837,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cross_module_ho_fun_caller",
         "cross_module_try_callee",
         "cross_module_try_caller",
+        "crypto",
         "crypto_info_completeness",
         "crypto_negative_key_integer",
         "crypto_streaming_oracle",

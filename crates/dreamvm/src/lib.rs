@@ -168,6 +168,7 @@ fn build_bif_table_with_capabilities_and_cost_overlay(
     #[cfg(feature = "term-heap-kernel-migration")]
     let _stateless_inventory_link_anchors = (
         dreamvm_bif_asn1::selected_stateless_bif_link_anchor(),
+        dreamvm_bif_crypto::selected_stateless_bif_link_anchor(),
         dreamvm_bif_erlang::selected_stateless_bif_link_anchor(),
         dreamvm_bif_file::selected_stateless_bif_link_anchor(),
         dreamvm_bif_jiffy::selected_stateless_bif_link_anchor(),
@@ -236,6 +237,22 @@ fn build_bif_table_with_capabilities_and_cost_overlay(
                 "dreamvm-bif-crypto",
                 "dreamvm_bif_crypto::dispatch::BIF_REGISTRY",
             )
+        })
+    );
+    extend_legacy_bif_entries!(
+        table,
+        dreamvm_bif_crypto::PRIVATE_NIF_REGISTRY.iter().map(|e| {
+            dreamvm_error::BifRegistration::manual(
+                e.module,
+                e.function,
+                e.arity,
+                e.cost,
+                e.func as dreamvm_bif_erlang::BifFn,
+                dreamvm_error::BifCostMetadata::legacy(),
+                "dreamvm-bif-crypto",
+                "dreamvm_bif_crypto::dispatch::PRIVATE_NIF_REGISTRY",
+            )
+            .private_nif()
         })
     );
 

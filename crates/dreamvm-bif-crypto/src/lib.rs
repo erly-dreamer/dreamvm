@@ -39,9 +39,12 @@
 //!
 //! ## Main entry points
 //!
-//! - `BIF_REGISTRY`: the default static table of every `crypto:*` and
-//!   `public_key:*` entry this crate supplies. The selected stateless
-//!   composition uses canonical macro inventory instead.
+//! - `BIF_REGISTRY`: the default static table of ordinary `crypto:*` and
+//!   `public_key:*` native entries.
+//! - `PRIVATE_NIF_REGISTRY`: the default table of the four streaming-hash
+//!   leaves reached only through `crypto.beam`'s local NIF stubs. Their public
+//!   MFAs remain BEAM wrappers. The selected composition registers these
+//!   private leaves through canonical lexical macro inventory instead.
 //! - `BifTable`: the default runtime dispatch table, built from the registry
 //!   once per VM and queried by module, function, and arity.
 //! - [`ocsp`]: OCSP staple validation mirroring OTP's
@@ -110,10 +113,26 @@ mod pubkey;
 mod rand;
 mod srp;
 mod streaming;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod streaming_selected;
 mod supports;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod trap_resume;
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
+pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable, PRIVATE_NIF_REGISTRY};
 pub use pki::{decode_otp_certificate, decode_otp_certificate_deep};
+
+/// Retain the selected lexical streaming-hash NIF provider in the final binary.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use]
+pub fn selected_stateless_bif_link_anchor() -> usize {
+    let providers = [
+        streaming_selected::bif_hash_init_nif_1_selected_shim as *const (),
+        streaming_selected::bif_hash_update_nif_2_selected_shim as *const (),
+        streaming_selected::bif_hash_final_nif_1_selected_shim as *const (),
+        streaming_selected::bif_hash_final_xof_nif_2_selected_shim as *const (),
+    ];
+    core::hint::black_box(providers).len()
+}

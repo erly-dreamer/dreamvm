@@ -53,8 +53,11 @@ use std::sync::{Arc, Mutex};
 
 use blake2::{Blake2b512, Blake2s256};
 use digest::Digest;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
-use dreamvm_term::{ErasedResource, ReprOwned, ReprView, ResourceRef, Term};
+use dreamvm_term::{ErasedResource, ResourceRef};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{ReprOwned, ReprView, Term};
 use md4::Md4;
 use md5::Md5;
 use ripemd::Ripemd160;
@@ -62,6 +65,7 @@ use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
 use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512, Shake128, Shake256};
 use sm3::Sm3;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::hash::atom_badarg;
 
 // ---------------------------------------------------------------------------
@@ -150,7 +154,7 @@ impl HashStateInner {
         }
     }
 
-    fn finalize(self) -> Vec<u8> {
+    pub(crate) fn finalize(self) -> Vec<u8> {
         match self {
             Self::Sha1(h) => h.finalize(),
             Self::Sha224(h) => Digest::finalize(h).to_vec(),
@@ -212,6 +216,35 @@ impl XofStateInner {
         }
         Ok(output)
     }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn into_reader(self) -> XofReaderInner {
+        use sha3::digest::ExtendableOutput;
+
+        match self {
+            Self::Shake128(hash) => XofReaderInner::Shake128(hash.finalize_xof()),
+            Self::Shake256(hash) => XofReaderInner::Shake256(hash.finalize_xof()),
+        }
+    }
+}
+
+/// Host-owned SHAKE reader retained by the selected bounded XOF continuation.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum XofReaderInner {
+    Shake128(sha3::Shake128Reader),
+    Shake256(sha3::Shake256Reader),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl XofReaderInner {
+    pub(crate) fn read(&mut self, destination: &mut [u8]) {
+        use sha3::digest::XofReader;
+
+        match self {
+            Self::Shake128(reader) => reader.read(destination),
+            Self::Shake256(reader) => reader.read(destination),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -227,14 +260,14 @@ pub(crate) enum HashOrXofInner {
 }
 
 impl HashOrXofInner {
-    fn update(&mut self, data: &[u8]) {
+    pub(crate) fn update(&mut self, data: &[u8]) {
         match self {
             Self::Fixed(h) => h.update(data),
             Self::Xof(x) => x.update(data),
         }
     }
 
-    fn finalize_default(self) -> Result<Vec<u8>, HashStateFailure> {
+    pub(crate) fn finalize_default(self) -> Result<Vec<u8>, HashStateFailure> {
         match self {
             Self::Fixed(hash) => Ok(hash.finalize()),
             Self::Xof(XofStateInner::Shake128(hash)) => {
@@ -262,13 +295,85 @@ impl HashOrXofInner {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HashStateFailure {
+pub(crate) enum HashStateFailure {
     Badarg,
     Allocation,
     LowLevel,
 }
 
-fn new_hash_state(name: &str) -> Option<HashOrXofInner> {
+/// Exact native error families emitted by OTP's streaming-hash NIF leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub(crate) enum StreamingNifError {
+    InitBadDigestType,
+    UpdateBadState,
+    FinalBadState,
+    XofBadState,
+    XofBadLength,
+    XofLowLevel,
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+impl StreamingNifError {
+    const fn function(self) -> &'static str {
+        match self {
+            Self::InitBadDigestType => "hash_init_nif",
+            Self::UpdateBadState => "hash_update_nif",
+            Self::FinalBadState => "hash_final_nif",
+            Self::XofBadState | Self::XofBadLength | Self::XofLowLevel => "hash_final_xof_nif",
+        }
+    }
+
+    #[cfg(test)]
+    const fn arity(self) -> usize {
+        match self {
+            Self::InitBadDigestType | Self::FinalBadState => 1,
+            Self::UpdateBadState | Self::XofBadState | Self::XofBadLength | Self::XofLowLevel => 2,
+        }
+    }
+
+    pub(crate) const fn class(self) -> &'static str {
+        match self {
+            Self::XofLowLevel => "error",
+            Self::InitBadDigestType
+            | Self::UpdateBadState
+            | Self::FinalBadState
+            | Self::XofBadState
+            | Self::XofBadLength => "badarg",
+        }
+    }
+
+    pub(crate) const fn line(self) -> i64 {
+        match self {
+            Self::InitBadDigestType => 175,
+            Self::UpdateBadState => 219,
+            Self::FinalBadState => 253,
+            Self::XofBadState => 571,
+            Self::XofBadLength => 573,
+            Self::XofLowLevel => 583,
+        }
+    }
+
+    pub(crate) const fn argument(self) -> Option<i64> {
+        match self {
+            Self::InitBadDigestType | Self::UpdateBadState | Self::FinalBadState => Some(0),
+            Self::XofBadState => Some(0),
+            Self::XofBadLength => Some(1),
+            Self::XofLowLevel => Some(-1),
+        }
+    }
+
+    pub(crate) const fn message(self) -> &'static str {
+        match self {
+            Self::InitBadDigestType => "Bad digest type",
+            Self::UpdateBadState | Self::FinalBadState | Self::XofBadState => "Bad state",
+            Self::XofBadLength => "Bad len",
+            Self::XofLowLevel => "Low-level call EVP_DigestFinalXOF failed",
+        }
+    }
+}
+
+pub(crate) fn new_hash_state(name: &str) -> Option<HashOrXofInner> {
     let state = match name {
         "sha" => HashOrXofInner::Fixed(HashStateInner::Sha1(RingSha1Ctx::new())),
         "sha224" => HashOrXofInner::Fixed(HashStateInner::Sha224(Sha224::new())),
@@ -316,7 +421,7 @@ pub(crate) struct HashStateResource {
 }
 
 impl HashStateResource {
-    fn new(inner: HashOrXofInner) -> Arc<Self> {
+    pub(crate) fn new(inner: HashOrXofInner) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(Some(inner)),
         })
@@ -329,19 +434,21 @@ impl HashStateResource {
     /// raises `error:badarg`, never a VM crash -- matching the sibling
     /// `CipherStateResource::update` and OTP's behaviour when a NIF is invoked
     /// with a released resource handle.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn clone_and_update(&self, data: &[u8]) -> Result<Arc<Self>, HashStateFailure> {
         let mut cloned = self.clone_inner()?;
         cloned.update(data);
         Ok(Self::new(cloned))
     }
 
-    fn clone_inner(&self) -> Result<HashOrXofInner, HashStateFailure> {
+    pub(crate) fn clone_inner(&self) -> Result<HashOrXofInner, HashStateFailure> {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.as_ref().cloned().ok_or(HashStateFailure::Badarg)
     }
 
     /// Clone the state and finalize it using OTP's ordinary output size.
     /// SHAKE128 defaults to 16 bytes and SHAKE256 to 32 bytes.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn finalize_cloned(&self) -> Result<Vec<u8>, HashStateFailure> {
         self.clone_inner()?.finalize_default()
     }
@@ -349,12 +456,13 @@ impl HashStateResource {
     /// Clone the inner state and finalize with `out_bits` bits of output.
     /// Fixed-length states accept their exact digest width. A stale handle is
     /// rejected without crashing the VM.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn finalize_xof_cloned(&self, out_bits: usize) -> Result<Vec<u8>, HashStateFailure> {
         self.clone_inner()?.finalize_xof(out_bits)
     }
 
     /// Produce a `ResourceRef` from this `Arc<HashStateResource>`.
-    fn into_resource_ref(self: Arc<Self>) -> ResourceRef {
+    pub(crate) fn into_resource_ref(self: Arc<Self>) -> ResourceRef {
         let erased: Arc<dyn ErasedResource> = self;
         ResourceRef::from_erased(erased, std::any::type_name::<HashStateResource>())
     }
@@ -386,24 +494,77 @@ impl ErasedResource for HashStateResource {
 /// fails (both indicate the caller passed a non-hash-state resource term).
 ///
 /// OTP analog: `enif_get_resource` in `erl_nif.c`.
-fn downcast_hash_resource_ref(resource_ref: &ResourceRef) -> Result<&HashStateResource, Exception> {
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn downcast_hash_resource_ref<'resource>(
+    resource_ref: &'resource ResourceRef,
+    error: StreamingNifError,
+    arguments: &[Term],
+) -> Result<&'resource HashStateResource, Exception> {
     let expected = std::any::type_name::<HashStateResource>();
     if resource_ref.type_name() != expected {
-        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+        return Err(legacy_nif_error(error, arguments));
     }
     let any_ref: &dyn Any = resource_ref.as_erased_any();
     any_ref
         .downcast_ref::<HashStateResource>()
-        .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone())))
+        .ok_or_else(|| legacy_nif_error(error, arguments))
 }
 
-fn legacy_state_failure(failure: HashStateFailure) -> Exception {
-    let reason = match failure {
-        HashStateFailure::Badarg => atom_badarg().clone(),
-        HashStateFailure::Allocation => erly_symbols::Atom::known("system_limit"),
-        HashStateFailure::LowLevel => atom_badarg().clone(),
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn legacy_state_failure(failure: HashStateFailure, arguments: &[Term]) -> Exception {
+    match failure {
+        HashStateFailure::Badarg => Exception::error(Term::atom(atom_badarg().clone())),
+        HashStateFailure::Allocation => {
+            Exception::error(Term::atom(erly_symbols::Atom::known("system_limit")))
+        }
+        HashStateFailure::LowLevel => legacy_nif_error(StreamingNifError::XofLowLevel, arguments),
+    }
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn legacy_nif_reason(error: StreamingNifError) -> Term {
+    let charlist = |value: &str| {
+        value.bytes().rev().fold(Term::nil(), |tail, byte| {
+            Term::cons(Term::int(i64::from(byte)), tail)
+        })
     };
-    Exception::error(Term::atom(reason))
+    let details = Term::map_from_pairs(vec![
+        (
+            Term::atom(erly_symbols::Atom::known("c_function_arg_num")),
+            Term::int(
+                error
+                    .argument()
+                    .expect("streaming NIF errors carry an argument role"),
+            ),
+        ),
+        (
+            Term::atom(erly_symbols::Atom::known("c_file_name")),
+            charlist("hash.c"),
+        ),
+        (
+            Term::atom(erly_symbols::Atom::known("c_file_line_num")),
+            Term::int(error.line()),
+        ),
+    ]);
+    Term::tuple(vec![
+        Term::atom(erly_symbols::Atom::known(error.class())),
+        details,
+        charlist(error.message()),
+    ])
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn legacy_nif_error(error: StreamingNifError, arguments: &[Term]) -> Exception {
+    let args = arguments.iter().rev().fold(Term::nil(), |tail, argument| {
+        Term::cons(argument.clone(), tail)
+    });
+    Exception::error(legacy_nif_reason(error))
+        .with_synthetic_top_frame(
+            Term::atom(erly_symbols::Atom::known("crypto")),
+            Term::atom(erly_symbols::Atom::known(error.function())),
+            args,
+        )
+        .with_omitted_raise_site_frame()
 }
 
 // ---------------------------------------------------------------------------
@@ -423,15 +584,26 @@ fn legacy_state_failure(failure: HashStateFailure) -> Exception {
 ///
 /// Raises `error:badarg` for unknown algorithms (OTP 29.0.5 parity).
 /// Raises `error:badarg` if Algorithm is not an atom.
-#[dreamvm_bif_macro::bif(module = "crypto", name = "hash_init", arity = 1, cost = 10)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[dreamvm_bif_macro::bif(
+    module = "crypto",
+    name = "hash_init_nif",
+    arity = 1,
+    cost = 5,
+    visibility = "private_nif"
+)]
 pub fn bif_hash_init_1(algo: Term) -> Result<Term, Exception> {
+    let arguments = [algo.clone()];
     match algo.view() {
         ReprView::Atom(a) => new_hash_state(a.atom().as_str())
             .map(HashStateResource::new)
             .map(HashStateResource::into_resource_ref)
             .map(Term::resource)
-            .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone()))),
-        _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+            .ok_or_else(|| legacy_nif_error(StreamingNifError::InitBadDigestType, &arguments)),
+        _ => Err(legacy_nif_error(
+            StreamingNifError::InitBadDigestType,
+            &arguments,
+        )),
     }
 }
 
@@ -446,19 +618,40 @@ pub fn bif_hash_init_1(algo: Term) -> Result<Term, Exception> {
 /// # Errors
 ///
 /// Raises `error:badarg` if State is not a hash resource or Data is not binary.
-#[dreamvm_bif_macro::bif(module = "crypto", name = "hash_update", arity = 2, cost = 10)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[dreamvm_bif_macro::bif(
+    module = "crypto",
+    name = "hash_update_nif",
+    arity = 2,
+    cost = 10,
+    visibility = "private_nif"
+)]
 pub fn bif_hash_update_2(state: Term, data: Term) -> Result<Term, Exception> {
-    let data_bytes = crate::hash::flatten_iodata(&data)?;
-
+    let arguments = [state.clone(), data.clone()];
     let resource_ref = match state.view() {
         ReprView::Resource(r) => r,
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        _ => {
+            return Err(legacy_nif_error(
+                StreamingNifError::UpdateBadState,
+                &arguments,
+            ));
+        }
     };
 
-    let hash_state = downcast_hash_resource_ref(resource_ref)?;
+    let hash_state =
+        downcast_hash_resource_ref(resource_ref, StreamingNifError::UpdateBadState, &arguments)?;
+    let data_bytes = match data.view() {
+        ReprView::Binary(bytes) => bytes,
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
     let new_arc = hash_state
-        .clone_and_update(&data_bytes)
-        .map_err(legacy_state_failure)?;
+        .clone_and_update(data_bytes)
+        .map_err(|failure| match failure {
+            HashStateFailure::Badarg => {
+                legacy_nif_error(StreamingNifError::UpdateBadState, &arguments)
+            }
+            other => legacy_state_failure(other, &arguments),
+        })?;
     Ok(Term::resource(new_arc.into_resource_ref()))
 }
 
@@ -473,15 +666,36 @@ pub fn bif_hash_update_2(state: Term, data: Term) -> Result<Term, Exception> {
 /// # Errors
 ///
 /// Raises `error:badarg` if State is not a hash resource.
-#[dreamvm_bif_macro::bif(module = "crypto", name = "hash_final", arity = 1, cost = 10)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[dreamvm_bif_macro::bif(
+    module = "crypto",
+    name = "hash_final_nif",
+    arity = 1,
+    cost = 8,
+    visibility = "private_nif"
+)]
 pub fn bif_hash_final_1(state: Term) -> Result<Term, Exception> {
+    let arguments = [state.clone()];
     let resource_ref = match state.into_repr_owned() {
         ReprOwned::Resource(r) => r,
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        _ => {
+            return Err(legacy_nif_error(
+                StreamingNifError::FinalBadState,
+                &arguments,
+            ));
+        }
     };
 
-    let hash_state = downcast_hash_resource_ref(&resource_ref)?;
-    let digest = hash_state.finalize_cloned().map_err(legacy_state_failure)?;
+    let hash_state =
+        downcast_hash_resource_ref(&resource_ref, StreamingNifError::FinalBadState, &arguments)?;
+    let digest = hash_state
+        .finalize_cloned()
+        .map_err(|failure| match failure {
+            HashStateFailure::Badarg => {
+                legacy_nif_error(StreamingNifError::FinalBadState, &arguments)
+            }
+            other => legacy_state_failure(other, &arguments),
+        })?;
     Ok(Term::binary(digest))
 }
 
@@ -500,25 +714,54 @@ pub fn bif_hash_final_1(state: Term) -> Result<Term, Exception> {
 /// Raises `error:badarg` if State is not a hash resource, or Length is not a
 /// non-negative integer. State validation precedes length validation, matching
 /// OTP's native wrapper.
-#[dreamvm_bif_macro::bif(module = "crypto", name = "hash_final_xof", arity = 2, cost = 10)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[dreamvm_bif_macro::bif(
+    module = "crypto",
+    name = "hash_final_xof_nif",
+    arity = 2,
+    cost = 10,
+    visibility = "private_nif"
+)]
 pub fn bif_hash_final_xof_2(state: Term, length: Term) -> Result<Term, Exception> {
+    let arguments = [state.clone(), length.clone()];
     let resource_ref = match state.into_repr_owned() {
         ReprOwned::Resource(r) => r,
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        _ => {
+            return Err(legacy_nif_error(StreamingNifError::XofBadState, &arguments));
+        }
     };
 
-    let hash_state = downcast_hash_resource_ref(&resource_ref)?;
+    let hash_state =
+        downcast_hash_resource_ref(&resource_ref, StreamingNifError::XofBadState, &arguments)?;
     let out_bits = match length.view() {
-        ReprView::Int(n) if n >= 0 => n as usize,
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        ReprView::Int(n) => match u32::try_from(n) {
+            Ok(bits) => bits as usize,
+            Err(_) => {
+                return Err(legacy_nif_error(
+                    StreamingNifError::XofBadLength,
+                    &arguments,
+                ));
+            }
+        },
+        _ => {
+            return Err(legacy_nif_error(
+                StreamingNifError::XofBadLength,
+                &arguments,
+            ));
+        }
     };
     let digest = hash_state
         .finalize_xof_cloned(out_bits)
-        .map_err(legacy_state_failure)?;
+        .map_err(|failure| match failure {
+            HashStateFailure::Badarg => {
+                legacy_nif_error(StreamingNifError::XofBadState, &arguments)
+            }
+            other => legacy_state_failure(other, &arguments),
+        })?;
     Ok(Term::binary(digest))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
 
@@ -548,58 +791,68 @@ mod tests {
         }
     }
 
-    fn is_badarg(exc: &Exception) -> bool {
-        matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg")
+    fn assert_nif_error(exc: &Exception, expected: StreamingNifError) {
+        assert_eq!(exc.value, legacy_nif_reason(expected));
+        assert!(exc.omit_raise_site_frame);
+        let (module, function, args) = exc
+            .synthetic_top_frame
+            .as_deref()
+            .expect("private NIF failure carries one synthetic args frame");
+        assert!(matches!(module.view(), ReprView::Atom(atom) if atom.atom().as_str() == "crypto"));
+        assert!(
+            matches!(function.view(), ReprView::Atom(atom) if atom.atom().as_str() == expected.function())
+        );
+        let mut count = 0;
+        let mut cursor = args;
+        loop {
+            match cursor.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(_, tail) => {
+                    count += 1;
+                    cursor = tail;
+                }
+                other => panic!("private NIF frame args must be a proper list, got {other:?}"),
+            }
+        }
+        assert_eq!(count, expected.arity());
     }
 
     /// A stale (force-closed) hash handle fed to `crypto:hash_update/2` must
-    /// raise `error:badarg`, never panic into `error:rust_panic`.
+    /// raise OTP's structured `Bad state` reason, never panic.
     ///
     /// OTP: a NIF invoked with a released resource handle returns `badarg`
     /// (`enif_get_resource` fails the downcast / the term is no longer a live
-    /// handle). DREAM must match -- a closed handle is bad-but-valid-shape
-    /// user input, not a framework-invariant violation.
+    /// handle). DREAM must preserve the NIF's exact user-input failure rather
+    /// than treating a closed handle as a framework invariant violation.
     #[test]
-    fn hash_update_on_closed_handle_raises_badarg() {
+    fn hash_update_on_closed_handle_raises_structured_bad_state() {
         let state = fresh_state();
         force_close(&state);
         let data = Term::binary(b"payload".to_vec());
         let err = bif_hash_update_2_inner(state, data)
             .expect_err("hash_update on a closed handle must raise, not return Ok");
-        assert!(
-            is_badarg(&err),
-            "stale hash handle must raise error:badarg, got {:?}",
-            err.value
-        );
+        assert_nif_error(&err, StreamingNifError::UpdateBadState);
     }
 
     /// A stale (force-closed) fixed-length handle fed to `crypto:hash_final/1`
-    /// must raise `error:badarg`, never panic.
+    /// must raise OTP's structured `Bad state` reason, never panic.
     #[test]
-    fn hash_final_on_closed_handle_raises_badarg() {
+    fn hash_final_on_closed_handle_raises_structured_bad_state() {
         let state = fresh_state();
         force_close(&state);
         let err = bif_hash_final_1_inner(state)
             .expect_err("hash_final on a closed handle must raise, not return Ok");
-        assert!(
-            is_badarg(&err),
-            "stale hash handle must raise error:badarg, got {:?}",
-            err.value
-        );
+        assert_nif_error(&err, StreamingNifError::FinalBadState);
     }
 
     /// A stale (force-closed) XOF handle fed to `crypto:hash_final_xof/2` must
-    /// raise `error:badarg`, never panic.
+    /// raise OTP's structured `Bad state` reason, never panic.
     #[test]
-    fn hash_final_xof_on_closed_handle_raises_badarg() {
+    fn hash_final_xof_on_closed_handle_raises_structured_bad_state() {
         let state = fresh_xof_state();
         force_close(&state);
         let err = bif_hash_final_xof_2_inner(state, Term::int(256))
             .expect_err("hash_final_xof on a closed handle must raise, not return Ok");
-        assert!(
-            is_badarg(&err),
-            "stale XOF hash handle must raise error:badarg, got {:?}",
-            err.value
-        );
+        assert_nif_error(&err, StreamingNifError::XofBadState);
     }
 }

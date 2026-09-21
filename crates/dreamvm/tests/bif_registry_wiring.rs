@@ -87,6 +87,39 @@ fn prim_file_device_cwd_nif_is_local_stub_only() {
 }
 
 #[test]
+fn crypto_streaming_nifs_are_local_stub_only() {
+    let t = table();
+
+    for (public, private, arity) in [
+        ("hash_init", "hash_init_nif", 1),
+        ("hash_update", "hash_update_nif", 2),
+        ("hash_final", "hash_final_nif", 1),
+        ("hash_final_xof", "hash_final_xof_nif", 2),
+    ] {
+        let module = erly_symbols::Atom::from_utf8(b"crypto").expect("valid atom");
+        let public = erly_symbols::Atom::from_utf8(public.as_bytes()).expect("valid atom");
+        let private = erly_symbols::Atom::from_utf8(private.as_bytes()).expect("valid atom");
+
+        assert_eq!(t.lookup("crypto", public.as_str(), arity), None);
+        assert_eq!(t.resolve_bif(&module, &public, arity), None);
+        assert_eq!(t.resolve_static_bif(&module, &public, arity), None);
+
+        assert_eq!(t.lookup("crypto", private.as_str(), arity), None);
+        assert_eq!(t.resolve_bif(&module, &private, arity), None);
+        assert_eq!(t.resolve_static_bif(&module, &private, arity), None);
+        let intercepted = t
+            .resolve_nif_intercept(&module, &private, arity)
+            .unwrap_or_else(|| panic!("crypto:{} private NIF stub must bind", private.as_str()));
+        assert_eq!(
+            t.entry_view(intercepted)
+                .expect("private crypto dense row")
+                .visibility,
+            dreamvm_error::BifVisibility::PrivateNif,
+        );
+    }
+}
+
+#[test]
 fn iter_19_erlang_trunc_bif_is_registered() {
     // beam_lib.beam (autoloaded during kernel boot's code_server start)
     // emits a `bif1 erlang:trunc/1` call; without this entry the IR

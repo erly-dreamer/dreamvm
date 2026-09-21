@@ -629,7 +629,7 @@ mod selected_generation_tests {
                 .lines()
                 .any(|line| line.trim().starts_with("table.extend_entries("))
         );
-        assert_eq!(source.matches("extend_legacy_bif_entries!(").count(), 13);
+        assert_eq!(source.matches("extend_legacy_bif_entries!(").count(), 14);
         assert_eq!(
             source.matches("extend_legacy_unix_bif_entries!(").count(),
             1

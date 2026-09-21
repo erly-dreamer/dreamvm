@@ -145,10 +145,15 @@ fn facade_registry_walk_and_manual_fallback_census_stay_stable() {
         // peeloff/close plus the `sctp_*` options), then 126 -> 132 with the
         // modern-socket operations: ioctl, descriptor adoption, `sendv`,
         // `sendmmsg`, and stream `sendmsg`/`recvmsg`.
-        [38, 24, 58, 24, 7, 3, 132, 49, 4, 4, 51, 7, 2],
+        [38, 24, 54, 24, 7, 3, 132, 49, 4, 4, 51, 7, 2],
         "the facade registry walk changed; review order, duplicate precedence, and metadata",
     );
-    assert_eq!(registry_lengths.into_iter().sum::<usize>(), 403);
+    assert_eq!(registry_lengths.into_iter().sum::<usize>(), 399);
+    assert_eq!(
+        dreamvm_bif_crypto::PRIVATE_NIF_REGISTRY.len(),
+        4,
+        "crypto's streaming NIF leaves stay outside the public MFA registry"
+    );
     #[cfg(unix)]
     assert_eq!(
         dreamvm_bif_file::PRIVATE_NIF_REGISTRY.len(),

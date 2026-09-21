@@ -362,6 +362,18 @@ cargo test -p dreamvm-sched --no-default-features \
 cargo test -p dreamvm-sched --no-default-features \
     --test selected_send_destination_oracle
 require_and_run_exact_test \
+    default_crypto_streaming_private_nifs \
+    public_crypto_streaming_wrappers_reach_private_nifs_and_match_pinned_otp \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features beam \
+    --test crypto_streaming_diff
+require_and_run_exact_test \
+    default_crypto_streaming_fixed_overlength \
+    fixed_overlength_is_refused_without_returning_otp_uninitialized_tail \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features beam \
+    --test crypto_streaming_diff
+require_and_run_exact_test \
     default_native_get_state_inspect_consumer \
     dreamvm_native_get_state_returns_the_rendered_state \
     cargo test -p dreamvm-host-runtime --no-default-features \
@@ -502,6 +514,27 @@ cargo test -p dreamvm-sched --no-default-features \
 cargo test -p dreamvm-sched --no-default-features \
     --features term-heap-kernel-migration,test-observability \
     --test selected_send_destination_oracle
+cargo test -p dreamvm-bif-crypto --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_streaming_source_guard
+require_and_run_exact_test \
+    selected_crypto_streaming_private_nif_inventory \
+    selected_crypto_streaming_nifs_are_private_intercepts \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_bif_provider_inventory
+require_and_run_exact_test \
+    selected_crypto_streaming_error_terminal \
+    selected_private_hash_nifs_materialize_all_exact_raw_error_families \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_crypto_hash_nif_error_terminal
+require_and_run_exact_test \
+    selected_crypto_streaming_error_retry \
+    selected_fixed_overlength_error_retries_prepublication_without_replay \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_crypto_hash_nif_error_terminal
 require_and_run_exact_test \
     selected_send_busy_port_nosuspend \
     table::tests::selected_command_policy_samples_busy_once_and_preserves_nosuspend \

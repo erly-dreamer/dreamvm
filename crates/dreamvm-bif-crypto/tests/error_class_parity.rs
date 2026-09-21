@@ -28,7 +28,7 @@
 //!   `lib/crypto/c_src/mac.c:251`  (mac type lookup),
 //!   `lib/crypto/c_src/mac.c:281`  (hmac digest lookup).
 
-use dreamvm_bif_crypto::BifTable;
+use dreamvm_bif_crypto::{BifTable, PRIVATE_NIF_REGISTRY};
 use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
@@ -45,8 +45,25 @@ fn error_reason(result: &Result<NativeOutcome, dreamvm_error::Exception>) -> Str
         Ok(br) => panic!("expected an exception, got Ok({br:?})"),
         Err(exc) => match exc.value.view() {
             ReprView::Atom(a) => a.atom().as_str().to_string(),
+            ReprView::Tuple(tuple) => match tuple.first().map(Term::view) {
+                Some(ReprView::Atom(a)) => a.atom().as_str().to_string(),
+                other => panic!("expected a leading atom reason, got {other:?}"),
+            },
             other => panic!("expected an atom reason, got {other:?}"),
         },
+    }
+}
+
+fn dispatch_hash_init_nif(arg: Term) -> Result<NativeOutcome, dreamvm_error::Exception> {
+    let bif = PRIVATE_NIF_REGISTRY
+        .iter()
+        .find(|entry| {
+            entry.module == "crypto" && entry.function == "hash_init_nif" && entry.arity == 1
+        })
+        .expect("private NIF crypto:hash_init_nif/1");
+    match (bif.func)(&[arg]) {
+        NativeOutcome::Except(exception) => Err(exception),
+        outcome => Ok(outcome),
     }
 }
 
@@ -120,11 +137,7 @@ fn hash_xof_unknown_algo_raises_badarg_not_notsup() {
 /// The hash_init NIF uses the same digest-type lookup as hash_final_nif.
 #[test]
 fn hash_init_unknown_algo_raises_badarg_not_notsup() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table
-        .lookup("crypto", "hash_init", 1)
-        .expect("hash_init/1");
-    let result = bif_table.dispatch(bif_ref, &[atom_term("unknown_algo")]);
+    let result = dispatch_hash_init_nif(atom_term("unknown_algo"));
     assert_eq!(
         error_reason(&result),
         "badarg",
@@ -135,11 +148,7 @@ fn hash_init_unknown_algo_raises_badarg_not_notsup() {
 /// `crypto:hash_init(blake3)` must raise `error:badarg`.
 #[test]
 fn hash_init_blake3_raises_badarg_not_notsup() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table
-        .lookup("crypto", "hash_init", 1)
-        .expect("hash_init/1");
-    let result = bif_table.dispatch(bif_ref, &[atom_term("blake3")]);
+    let result = dispatch_hash_init_nif(atom_term("blake3"));
     assert_eq!(
         error_reason(&result),
         "badarg",

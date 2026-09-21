@@ -407,6 +407,25 @@ impl ResidentExceptionInstallMetadata {
         }
     }
 
+    /// Prepare one structured streaming-hash private-NIF error.
+    ///
+    /// The atomic transaction supplies the raw reason followed by the exact
+    /// private module, function, and original argument list. The synthetic
+    /// frame has empty location information. The yielding intercept has
+    /// already returned from the Erlang stub, so the remaining live frames are
+    /// callers and must remain behind this synthetic private-NIF frame.
+    #[must_use]
+    pub fn crypto_hash_private_nif_error() -> Self {
+        Self {
+            class: Class::Error,
+            flags: ExceptionFlags::generic_error(),
+            stack_trace: StackTrace::empty(),
+            omit_raise_site_frame: false,
+            layout: OwnedExceptionTermLayout::new(false, true, false, false, false, false)
+                .expect("a crypto private-NIF synthetic frame cannot conflict"),
+        }
+    }
+
     /// Prepare one value-only OTP `error:badarg` yielding terminal.
     ///
     /// # Panics
@@ -2317,6 +2336,29 @@ mod tests {
                 OwnedExceptionTermRole::TopFrameErrorInfo,
             ]
         );
+    }
+
+    #[test]
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn resident_crypto_private_nif_schema_keeps_exact_original_args_frame() {
+        let metadata = ResidentExceptionInstallMetadata::crypto_hash_private_nif_error();
+        assert_eq!(metadata.term_count(), 4);
+        assert!(!metadata.omit_raise_site_frame);
+        assert_eq!(
+            metadata.roles().collect::<Vec<_>>(),
+            [
+                OwnedExceptionTermRole::Value,
+                OwnedExceptionTermRole::SyntheticModule,
+                OwnedExceptionTermRole::SyntheticFunction,
+                OwnedExceptionTermRole::SyntheticArgsOrArity,
+            ]
+        );
+
+        let nil = dreamvm_term::execution_word_proof().nil();
+        let resident = metadata.finish_installed([nil; RESIDENT_EXCEPTION_TERM_CAPACITY], nil);
+        assert_eq!(resident.class(), Class::Error);
+        assert_eq!(resident.flags().reason_code_index(), 0);
+        assert_eq!(resident.term_root_count(), 4);
     }
 
     #[test]
