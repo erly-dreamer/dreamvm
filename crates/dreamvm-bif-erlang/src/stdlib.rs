@@ -40,7 +40,9 @@ use dreamvm_error::{
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::ProcessBifContext;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
+use dreamvm_term::{
+    LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
+};
 use dreamvm_term::{ReprOwned, ReprView, Term, format_float_scientific};
 use erly_file_host_core::posix::io_error_to_posix;
 
@@ -53,6 +55,18 @@ use erly_file_host_core::posix::io_error_to_posix;
 /// this bound and raises `badarg` when it is exceeded, rather than attempting
 /// an enormous allocation. DREAM mirrors that cap.
 const ERTS_MAX_TUPLE_SIZE: i64 = (1 << 24) - 1;
+
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+thread_local! {
+    static TEST_SELECTED_MAP_SIZE_INVOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Take the selected `map_size/1` body invocation count on this test thread.
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[doc(hidden)]
+pub fn test_take_selected_map_size_invocations() -> usize {
+    TEST_SELECTED_MAP_SIZE_INVOCATIONS.with(|invocations| invocations.replace(0))
+}
 
 #[cfg(test)]
 struct TestReferenceProcess {
@@ -835,6 +849,7 @@ pub fn bif_external_size_2_process(
 ///
 /// OTP source: `erl_map.c:146-153` (`map_size_1`): sets `fvalue = BIF_ARG_1`
 /// then `BIF_ERROR(BIF_P, BADMAP)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "map_size", arity = 1, cost = 1)]
 pub fn bif_map_size(map: Term) -> Result<Term, Exception> {
     match map.view() {
@@ -842,6 +857,77 @@ pub fn bif_map_size(map: Term) -> Result<Term, Exception> {
         ReprView::HamtMap(h) => Ok(Term::from(h.len() as i64)),
         _ => Err(Exception::badmap_no_interner(map)),
     }
+}
+
+/// Selected lexical `erlang:map_size/1` implementation.
+///
+/// The resident classifier exposes the exact map pair count without walking
+/// either flat-map or HAMT storage. A non-map remains pinned only long enough
+/// for the destination-owned `badmap` terminal to commit.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "map_size", arity = 1, cost = 1)]
+pub fn bif_map_size_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    #[cfg(feature = "test-observability")]
+    TEST_SELECTED_MAP_SIZE_INVOCATIONS.with(|invocations| {
+        invocations.set(invocations.get().saturating_add(1));
+    });
+    let terminal = args.with_term_ref(0, |map| match map.class() {
+        Ok(LexicalTermClass::Map { pairs }) => match i64::try_from(pairs) {
+            Ok(pairs) => call.return_small(args, pairs),
+            Err(_) => call.raise(ExceptionSpec::RustPanic),
+        },
+        Ok(_) => call.raise_badmap(map),
+        Err(RegionSetTermProjectionRejection::Allocation) => call.raise(ExceptionSpec::SystemLimit),
+        Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+            | RegionSetTermProjectionRejection::TraversalControlMismatch,
+        ) => call.raise(ExceptionSpec::RustPanic),
+    });
+    match terminal {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(failure)) => selected_map_size_install_failure(call, failure),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            selected_map_size_exception(call, ExceptionSpec::SystemLimit)
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => selected_map_size_exception(call, ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_map_size_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_map_size_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_map_size_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected map_size terminal leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------

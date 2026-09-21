@@ -47,6 +47,16 @@ fn fixture_bif_table() -> BifTable {
     }
 
     let mut table = BifTable::new();
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"map_size").expect("map_size atom"),
+                1,
+            )
+            .is_some(),
+        "selected map_size proof must use the production provider, not the fixture fallback",
+    );
     let missing = dreamvm_bif_erlang::CANONICAL_BIFS
         .iter()
         .copied()
@@ -145,6 +155,45 @@ fn mixed_map() -> EtfTerm {
     ])
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn compound_non_map() -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        atom("not_a_map"),
+        EtfTerm::Tuple(vec![atom("nested"), integer(42)]),
+    ])
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn expected_map_size_badmap() -> Vec<Token> {
+    vec![
+        Token::BeginTuple(3),
+        Token::Atom("error".to_owned()),
+        Token::BeginTuple(2),
+        Token::Atom("badmap".to_owned()),
+        Token::BeginTuple(2),
+        Token::Atom("not_a_map".to_owned()),
+        Token::BeginTuple(2),
+        Token::Atom("nested".to_owned()),
+        Token::Small(42),
+        Token::End,
+        Token::End,
+        Token::End,
+        Token::BeginTuple(4),
+        Token::Atom("erlang".to_owned()),
+        Token::Atom("map_size".to_owned()),
+        Token::BeginTuple(2),
+        Token::Atom("not_a_map".to_owned()),
+        Token::BeginTuple(2),
+        Token::Atom("nested".to_owned()),
+        Token::Small(42),
+        Token::End,
+        Token::End,
+        Token::Atom("erl_erts_errors".to_owned()),
+        Token::End,
+        Token::End,
+    ]
+}
+
 fn run_pinned_otp() -> Option<String> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -183,6 +232,41 @@ fn run_pinned_otp() -> Option<String> {
     assert!(
         output.status.success(),
         "OTP get_map_elements oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn run_map_size_pinned_otp() -> Option<String> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         Flat = #{{1 => 10, 2 => 20}}, \
+         Hamt = maps:from_list([{{I,I*10}} || I <- lists:seq(0,39)]), \
+         io:format(\"~0p~n~0p~n~0p~n~0p~n~0p~n\", \
+         [map_ops_test:map_size_result(#{{}}), \
+          map_ops_test:map_size_result(Flat), \
+          map_ops_test:map_size_result(Hamt), \
+          map_ops_test:map_size_result({{not_a_map,{{nested,42}}}}), \
+          map_ops_test:map_size_guard({{not_a_map,{{nested,42}}}})]), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP map_size oracle");
+    assert!(
+        output.status.success(),
+        "OTP map_size oracle failed: {}",
         String::from_utf8_lossy(&output.stderr),
     );
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
@@ -409,7 +493,7 @@ impl Scenario {
         Self { scheduler, owner }
     }
 
-    fn run(&mut self, function: &str, args: Vec<EtfTerm>) -> Vec<Token> {
+    fn spawn(&mut self, function: &str, args: Vec<EtfTerm>) -> dreamvm_term::Pid {
         let function = self
             .scheduler
             .atom_table()
@@ -419,20 +503,24 @@ impl Scenario {
             .scheduler
             .prepare_selected_direct_entry(function, &args)
             .expect("prepare selected get_map_elements arguments");
-        let entry = self.scheduler.spawn_activated_module(
-            Arc::clone(&self.owner),
-            entry,
-            SpawnOpts::default(),
-        );
+        self.scheduler
+            .spawn_activated_module(Arc::clone(&self.owner), entry, SpawnOpts::default())
+    }
+
+    fn drive_to_exit(&mut self, entry: &dreamvm_term::Pid) -> Vec<Token> {
         for _ in 0..DRIVE_BUDGET {
             match self.scheduler.run_one() {
-                RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
+                RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == *entry => {
+                    assert!(
+                        !self.scheduler.test_contains_resident(entry),
+                        "the selected terminal must retire its process and resident roots",
+                    );
                     return decode(value);
                 }
-                RunResult::Exited(pid, reason, _) if pid == entry => {
+                RunResult::Exited(pid, reason, _) if pid == *entry => {
                     panic!("selected get_map_elements fixture exited abnormally: {reason:?}")
                 }
-                RunResult::Exception(pid, error) if pid == entry => {
+                RunResult::Exception(pid, error) if pid == *entry => {
                     panic!("selected get_map_elements fixture raised: {error:?}")
                 }
                 RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
@@ -442,6 +530,11 @@ impl Scenario {
             }
         }
         panic!("selected get_map_elements fixture exceeded its scheduler budget")
+    }
+
+    fn run(&mut self, function: &str, args: Vec<EtfTerm>) -> Vec<Token> {
+        let entry = self.spawn(function, args);
+        self.drive_to_exit(&entry)
     }
 }
 
@@ -532,5 +625,126 @@ fn selected_get_map_elements_matches_pinned_otp() {
     assert_eq!(
         output,
         "{10,20}\n{0,390}\n{10,{literal,value}}\n{literal,value}\n{absent,sentinel}\n{10,20}\n10\n{10,20}\n",
+    );
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_map_size_matches_pinned_otp_for_admitted_maps_and_badmap() {
+    let success = |size| {
+        vec![
+            Token::BeginTuple(2),
+            Token::Atom("ok".to_owned()),
+            Token::Small(size),
+            Token::End,
+        ]
+    };
+    let mut scenario = Scenario::new(FIXTURE);
+    assert_eq!(
+        scenario.run("map_size_result", vec![EtfTerm::Map(Vec::new())]),
+        success(0),
+    );
+    assert_eq!(
+        scenario.run("map_size_result", vec![flat_map()]),
+        success(2),
+    );
+    assert_eq!(
+        scenario.run("map_size_result", vec![hamt_map()]),
+        success(40),
+    );
+    assert_eq!(
+        scenario.run("map_size_result", vec![compound_non_map()]),
+        expected_map_size_badmap(),
+    );
+    assert_eq!(
+        scenario.run("map_size_guard", vec![compound_non_map()]),
+        vec![Token::Atom("not_map".to_owned())],
+        "a non-map guard follows its fail label without materializing badmap",
+    );
+
+    let Some(output) = run_map_size_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; map_size oracle excluded precisely");
+        return;
+    };
+    assert_eq!(
+        output,
+        "{ok,0}\n{ok,2}\n{ok,40}\n{error,{badmap,{not_a_map,{nested,42}}},{erlang,map_size,{not_a_map,{nested,42}},erl_erts_errors}}\nnot_map\n",
+    );
+}
+
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[test]
+fn selected_map_size_badmap_retries_with_one_root_and_no_provider_replay() {
+    let mut scenario = Scenario::new(FIXTURE);
+    assert_eq!(
+        scenario.run("map_size_guard", vec![compound_non_map()]),
+        vec![Token::Atom("not_map".to_owned())],
+        "a guard failure follows its fail label without publishing badmap",
+    );
+    assert_eq!(
+        dreamvm_bif_erlang::test_take_selected_map_size_invocations(),
+        1,
+        "the real guard invokes the lexical provider once",
+    );
+    assert_eq!(
+        Scheduler::test_take_map_size_badmap_attempts(),
+        0,
+        "guard failure never reaches destination badmap materialization",
+    );
+    scenario
+        .scheduler
+        .test_force_next_map_size_badmap_prepublication_refusal();
+    let entry = scenario.spawn("map_size_result", vec![compound_non_map()]);
+
+    let mut attempts = 0usize;
+    for _ in 0..DRIVE_BUDGET {
+        match scenario.scheduler.run_one() {
+            RunResult::Exited(pid, _, _) | RunResult::Exception(pid, _) if pid == entry => {
+                panic!("map_size caller completed before the forced refusal was observed")
+            }
+            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                panic!("node terminated before the forced map_size refusal")
+            }
+            _ => {}
+        }
+        attempts += Scheduler::test_take_map_size_badmap_attempts();
+        if attempts != 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        attempts, 1,
+        "one fully prepared badmap terminal is refused before publication",
+    );
+    assert_eq!(
+        dreamvm_bif_erlang::test_take_selected_map_size_invocations(),
+        1,
+        "the lexical provider runs exactly once before destination retry",
+    );
+    assert_eq!(
+        scenario
+            .scheduler
+            .test_selected_map_size_badmap_observation(&entry),
+        Some((1, true)),
+        "the compound offender remains one inventoried argument root behind the retry marker",
+    );
+
+    assert_eq!(scenario.drive_to_exit(&entry), expected_map_size_badmap());
+    attempts += Scheduler::test_take_map_size_badmap_attempts();
+    assert_eq!(
+        attempts, 2,
+        "one retry commits the retained badmap terminal"
+    );
+    assert_eq!(
+        dreamvm_bif_erlang::test_take_selected_map_size_invocations(),
+        0,
+        "destination retry does not reinvoke the lexical provider",
+    );
+    assert_eq!(
+        scenario
+            .scheduler
+            .test_selected_map_size_badmap_observation(&entry),
+        None,
+        "terminal publication retires the marker and its sole argument root",
     );
 }

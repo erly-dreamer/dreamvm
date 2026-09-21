@@ -938,6 +938,8 @@ pub enum ExceptionSpec {
     RustPanic,
     /// Case-clause failure carrying one lexical resident value.
     CaseClause,
+    /// OTP `badmap` failure carrying the exact offending lexical value.
+    Badmap,
     /// OTP `pg` locality failure carrying the first offending lexical value.
     PgNotLocal,
 }
@@ -1638,7 +1640,10 @@ impl<'call> NativeCall<'call> {
         exception: ExceptionSpec,
     ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
         self.begin_terminal()?;
-        if exception == ExceptionSpec::CaseClause {
+        if matches!(
+            exception,
+            ExceptionSpec::CaseClause | ExceptionSpec::Badmap | ExceptionSpec::PgNotLocal
+        ) {
             return Err(NativeCallInstallRejection::BackendInvariant);
         }
         if !self.backend.install_exception(exception, None) {
@@ -1671,6 +1676,36 @@ impl<'call> NativeCall<'call> {
         if !self
             .backend
             .install_exception(ExceptionSpec::CaseClause, Some(value))
+        {
+            return Err(NativeCallInstallRejection::BackendInvariant);
+        }
+        self.terminal_installed = true;
+        Ok(NativeOutcome::Except(InstalledException {
+            _brand: PhantomData,
+        }))
+    }
+
+    /// Install `error:{badmap, Value}` for one lexical resident value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NativeCallInstallRejection`] for a foreign value, duplicate
+    /// terminal, allocation exhaustion, or private backend invariant failure.
+    pub fn raise_badmap(
+        &mut self,
+        value: TermRef<'_>,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.begin_terminal()?;
+        if !core::ptr::eq(self.brand, value.brand) {
+            return Err(NativeCallInstallRejection::ForeignCall);
+        }
+        let value = value.joined.pin().map_err(|failure| match failure {
+            RegionSetTermProjectionRejection::Allocation => NativeCallInstallRejection::Allocation,
+            _ => NativeCallInstallRejection::BackendInvariant,
+        })?;
+        if !self
+            .backend
+            .install_exception(ExceptionSpec::Badmap, Some(value))
         {
             return Err(NativeCallInstallRejection::BackendInvariant);
         }
@@ -2986,6 +3021,30 @@ mod tests {
                     0,
                     core::iter::empty(),
                     vec![excepted.exception_values.pop().unwrap()],
+                )
+                .is_ok()
+        );
+
+        let mut badmap = RecordingCall::default();
+        {
+            let mut call = NativeCall::from_backend(&brand, &mut badmap);
+            let outcome = args
+                .with_term_ref(0, |value| call.raise_badmap(value))
+                .unwrap()
+                .unwrap();
+            assert!(matches!(outcome, NativeOutcome::Except(_)));
+        }
+        assert_eq!(badmap.exception, Some(ExceptionSpec::Badmap));
+        assert_eq!(badmap.exception_values.len(), 1);
+        let identity = resident.owner.root_scan_identity(&resident.lease).unwrap();
+        assert!(
+            resident
+                .owner
+                .combine_complete_roots_and_pins(
+                    &identity,
+                    0,
+                    core::iter::empty(),
+                    vec![badmap.exception_values.pop().unwrap()],
                 )
                 .is_ok()
         );

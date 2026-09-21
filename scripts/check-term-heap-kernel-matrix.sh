@@ -203,6 +203,24 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration \
     --test selected_get_map_elements_oracle
 require_and_run_exact_test \
+    selected_map_size_oracle \
+    selected_map_size_matches_pinned_otp_for_admitted_maps_and_badmap \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_get_map_elements_oracle
+require_and_run_exact_test \
+    selected_map_size_badmap_retry \
+    selected_map_size_badmap_retries_with_one_root_and_no_provider_replay \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration,test-observability \
+    --test selected_get_map_elements_oracle
+require_and_run_exact_test \
+    selected_map_size_composed_inventory \
+    final_selected_table_resolves_every_explicitly_anchored_provider_family \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_bif_provider_inventory
+require_and_run_exact_test \
     selected_resident_build_retirement_incident \
     ordinary_and_direct_process_bif_report_injected_term_build_retirement_after_terminals \
     cargo test -p dreamvm-sched --no-default-features \

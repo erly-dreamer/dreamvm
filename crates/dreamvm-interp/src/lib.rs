@@ -7265,29 +7265,31 @@ struct ResidentStatelessBifCohort {
 
 /// One callback-complete terminal retained across destination inventory retry.
 ///
-/// The exact counters rows are the sole producer. Every variant is either a
-/// portable semantic plan or a scalar decision and therefore contributes no
-/// process execution roots. In particular, transaction-local
-/// [`RegionSetPinnedTerm`] values are forbidden here because they cannot
-/// survive a collection boundary.
+/// The exact counters rows and `erlang:map_size/1` badmap path are the sole
+/// producers. Every variant is either a portable semantic plan or a scalar
+/// decision and therefore contributes no process execution roots. In
+/// particular, transaction-local [`RegionSetPinnedTerm`] values are forbidden
+/// here because they cannot survive a collection boundary. The badmap marker
+/// re-pins the holder's already-rooted argument for each settlement attempt.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub enum ResidentStatelessBifOnceTerminal {
     RootlessBuild(PreparedTermBuildPlan),
     Exception(ExceptionSpec),
+    MapSizeBadmap,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentStatelessBifOnceTerminal {
     const fn execution_root_count(&self) -> usize {
         match self {
-            Self::RootlessBuild(_) | Self::Exception(_) => 0,
+            Self::RootlessBuild(_) | Self::Exception(_) | Self::MapSizeBadmap => 0,
         }
     }
 
     fn visit_execution_roots_mut(&mut self) {
         match self {
-            Self::RootlessBuild(_) | Self::Exception(_) => {}
+            Self::RootlessBuild(_) | Self::Exception(_) | Self::MapSizeBadmap => {}
         }
     }
 
@@ -8072,7 +8074,7 @@ pub enum ResidentStatelessBifStagedTerminal {
     Exception {
         /// Named selected exception shape.
         spec: ExceptionSpec,
-        /// Optional case-clause value pin.
+        /// Optional value pin for a case-clause, badmap, or pg-locality error.
         value: Option<RegionSetPinnedTerm>,
     },
 }
@@ -37763,6 +37765,51 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    /// Retain the exact `erlang:map_size/1` badmap decision for settlement.
+    ///
+    /// The transaction-local value pin proves the body selected the
+    /// value-bearing terminal, then retires here. The holder's argument stays
+    /// in the ordinary execution-root inventory and is freshly pinned for
+    /// each later settlement attempt.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn install_resident_map_size_badmap_once_terminal(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        terminal: ResidentStatelessBifStagedTerminal,
+        retained_pins: Vec<Option<RegionSetPinnedTerm>>,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let holder = self
+            .resident_stateless_bif
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.generation != target.generation
+            || holder.terminal.is_some()
+            || holder.once_terminal.is_some()
+            || !holder.literals_ready
+            || holder.arguments.len() != 1
+            || !retained_pins.is_empty()
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        match terminal {
+            ResidentStatelessBifStagedTerminal::Exception {
+                spec: ExceptionSpec::Badmap,
+                value: Some(_value),
+            } => {}
+            ResidentStatelessBifStagedTerminal::GuardFailed
+            | ResidentStatelessBifStagedTerminal::ReturnArgument(_)
+            | ResidentStatelessBifStagedTerminal::ReturnTerm(_)
+            | ResidentStatelessBifStagedTerminal::ReturnAtom(_)
+            | ResidentStatelessBifStagedTerminal::ReturnBuild { .. }
+            | ResidentStatelessBifStagedTerminal::Exception { .. } => {
+                return Err(ResidentStatelessBifFailure::Dispatch);
+            }
+        }
+        holder.once_terminal = Some(ResidentStatelessBifOnceTerminal::MapSizeBadmap);
+        Ok(())
+    }
+
     /// Withdraw one callback-complete terminal for an exact settlement try.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -37790,6 +37837,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .once_terminal
             .as_mut()
             .map(ResidentStatelessBifOnceTerminal::test_zero_root_contract)
+    }
+
+    /// Observe the exact rooted argument retained by a map-size badmap marker.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_resident_map_size_badmap_argument_root_count(&self) -> Option<usize> {
+        let holder = self.resident_stateless_bif.as_ref()?;
+        matches!(
+            holder.once_terminal,
+            Some(ResidentStatelessBifOnceTerminal::MapSizeBadmap)
+        )
+        .then_some(holder.arguments.len())
     }
 
     /// Restore an unchanged portable terminal after prepublication refusal.
@@ -39239,7 +39298,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
-    /// Publish a value-free once-only exception and consume its saved decision.
+    /// Publish a once-only exception and consume its saved scalar decision.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn finish_resident_stateless_bif_once_exception(
@@ -39252,10 +39311,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .resident_stateless_bif
             .as_mut()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let saved_matches = match holder.once_terminal.as_ref() {
+            Some(ResidentStatelessBifOnceTerminal::Exception(saved)) => *saved == spec,
+            Some(ResidentStatelessBifOnceTerminal::MapSizeBadmap) => spec == ExceptionSpec::Badmap,
+            Some(ResidentStatelessBifOnceTerminal::RootlessBuild(_)) | None => false,
+        };
         if holder.generation != target.generation
             || holder.terminal.is_some()
             || holder.exception.is_some()
-            || !matches!(holder.once_terminal, Some(ResidentStatelessBifOnceTerminal::Exception(saved)) if saved == spec)
+            || !saved_matches
         {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }

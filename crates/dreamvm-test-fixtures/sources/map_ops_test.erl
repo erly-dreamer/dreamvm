@@ -13,6 +13,8 @@
     flat_gc_replace/2,
     gc_overlay/2,
     gc_requester/1,
+    map_size_result/1,
+    map_size_guard/1,
     exact_key/3,
     check_map/1,
     call_assoc_key/3,
@@ -124,6 +126,32 @@ gc_requester(Target) ->
     receive
         {garbage_collect, 93103, true} -> ok
     end.
+
+%% Keep both the successful and exceptional map_size/1 paths observable from
+%% real bytecode. The selected scheduler differential supplies empty, Flat,
+%% and HAMT maps. Its exception row also requires OTP's exact BIF top frame,
+%% including the original argument and erl_erts_errors metadata.
+map_size_result(Value) ->
+    try map_size(Value) of
+        Size -> {ok, Size}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [Argument], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        Argument,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% A non-map in guard position selects the fail label. It must not materialize
+%% the badmap exception used by the expression form above.
+map_size_guard(Value) when map_size(Value) > 0 -> nonempty;
+map_size_guard(_) -> not_map.
 
 %% put_map_assoc: insert/update unconditionally
 assoc_key(Map, Key, Value) ->

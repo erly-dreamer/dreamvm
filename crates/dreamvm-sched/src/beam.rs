@@ -4452,6 +4452,17 @@ impl Scheduler {
         self.kernel.test_selected_once_terminal_observation(pid)
     }
 
+    /// Observe the rooted offender retained by a map-size badmap retry.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_selected_map_size_badmap_observation(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Option<(usize, bool)> {
+        self.claim_test_resident_home();
+        self.kernel.test_selected_map_size_badmap_observation(pid)
+    }
+
     /// Observe only scalar heap state for one selected resident.
     #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
     #[doc(hidden)]
@@ -4495,6 +4506,21 @@ impl Scheduler {
     pub fn test_force_selected_once_terminal_settlement_retry_after(&mut self, skips: u8) {
         self.claim_test_resident_home();
         ProcessKernel::test_force_selected_once_terminal_settlement_retry_after(skips);
+    }
+
+    /// Refuse one fully prepared map-size badmap terminal before publication.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_force_next_map_size_badmap_prepublication_refusal(&mut self) {
+        self.claim_test_resident_home();
+        ProcessKernel::test_force_next_map_size_badmap_prepublication_refusal();
+    }
+
+    /// Take map-size badmap settlement attempts on this test thread.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_take_map_size_badmap_attempts() -> usize {
+        ProcessKernel::test_take_map_size_badmap_attempts()
     }
 
     /// Refuse one fully prepared crypto private-NIF error before publication.

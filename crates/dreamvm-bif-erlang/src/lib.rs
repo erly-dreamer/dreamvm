@@ -215,12 +215,17 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         counters::bif_counters_new_selected_shim as *const (),
         phash2::bif_phash2_1_selected_shim as *const (),
         stdlib::bif_length_selected_shim as *const (),
+        stdlib::bif_map_size_selected_shim as *const (),
         term_to_binary::bif_term_to_binary_1_selected_shim as *const (),
         trace::bif_trace_delivered_selected_shim as *const (),
         type_tests::bif_is_pid_selected_shim as *const (),
     ];
     core::hint::black_box(providers).len()
 }
+
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[doc(hidden)]
+pub use stdlib::test_take_selected_map_size_invocations;
 
 #[doc(hidden)]
 #[cfg(not(feature = "term-heap-kernel-migration"))]

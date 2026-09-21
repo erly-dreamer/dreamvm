@@ -32,6 +32,8 @@ thread_local! {
     static TEST_SELECTED_RUST_HOST_MAILBOX_PREPUBLICATION_REFUSAL: Cell<bool> = const { Cell::new(false) };
     static TEST_SELECTED_CRYPTO_HASH_NIF_ERROR_REFUSALS: Cell<u8> = const { Cell::new(0) };
     static TEST_SELECTED_CRYPTO_HASH_NIF_ERROR_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+    static TEST_SELECTED_MAP_SIZE_BADMAP_PREPUBLICATION_REFUSAL: Cell<bool> = const { Cell::new(false) };
+    static TEST_SELECTED_MAP_SIZE_BADMAP_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(all(
@@ -67,6 +69,15 @@ fn take_test_selected_once_terminal_settlement_retry() -> bool {
             false
         }
     })
+}
+
+#[cfg(all(
+    feature = "beam",
+    feature = "term-heap-kernel-migration",
+    feature = "test-observability"
+))]
+fn take_test_selected_map_size_badmap_prepublication_refusal() -> bool {
+    TEST_SELECTED_MAP_SIZE_BADMAP_PREPUBLICATION_REFUSAL.replace(false)
 }
 
 #[cfg(all(
@@ -25535,8 +25546,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             _ => false,
         };
+        let once_only_map_size_badmap = match request.target() {
+            dreamvm_interp::ResidentBifTarget::Stateless(bif) => {
+                table.entry_view(bif).is_some_and(|entry| {
+                    entry.module == "erlang" && entry.function == "map_size" && entry.arity == 1
+                })
+            }
+            _ => false,
+        };
         let mut region_published = false;
         let mut once_terminal_retry = false;
+        let mut map_size_badmap_once_terminal = false;
         let transaction = (|| {
             let target = task.interp.prepare_resident_stateless_bif(&request)?;
             let literal_slots = request.literal_slots();
@@ -25668,6 +25688,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         retained_pins: Vec::new(),
                     }
                 }
+                Some(ResidentStatelessBifOnceTerminal::MapSizeBadmap) => {
+                    task.interp.restore_resident_stateless_bif_once_terminal(
+                        target,
+                        ResidentStatelessBifOnceTerminal::MapSizeBadmap,
+                    )?;
+                    once_terminal_retry = true;
+                    map_size_badmap_once_terminal = true;
+                    let value = task
+                        .interp
+                        .pin_resident_stateless_bif_argument(target, heap_scope, 0)?;
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::Exception {
+                            spec: dreamvm_bif_traits::ExceptionSpec::Badmap,
+                            value: Some(value),
+                        },
+                        retained_pins: Vec::new(),
+                    }
+                }
                 None => {
                     let invocation = task.interp.invoke_resident_stateless_bif(
                         target,
@@ -25675,7 +25713,48 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         table,
                         prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
                     )?;
-                    if once_only_counters
+                    if once_only_map_size_badmap
+                        && let ResidentStatelessBifInvocation::Synchronous {
+                            terminal:
+                                ResidentStatelessBifStagedTerminal::Exception {
+                                    spec: dreamvm_bif_traits::ExceptionSpec::Badmap,
+                                    value: Some(value),
+                                },
+                            retained_pins,
+                        } = invocation
+                    {
+                        task.interp.install_resident_map_size_badmap_once_terminal(
+                            target,
+                            ResidentStatelessBifStagedTerminal::Exception {
+                                spec: dreamvm_bif_traits::ExceptionSpec::Badmap,
+                                value: Some(value),
+                            },
+                            retained_pins,
+                        )?;
+                        let saved = task
+                            .interp
+                            .take_resident_stateless_bif_once_terminal(target)?
+                            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+                        let ResidentStatelessBifOnceTerminal::MapSizeBadmap = saved else {
+                            return Err(ResidentStatelessBifFailure::StaleRequest);
+                        };
+                        task.interp.restore_resident_stateless_bif_once_terminal(
+                            target,
+                            ResidentStatelessBifOnceTerminal::MapSizeBadmap,
+                        )?;
+                        once_terminal_retry = true;
+                        map_size_badmap_once_terminal = true;
+                        let value = task
+                            .interp
+                            .pin_resident_stateless_bif_argument(target, heap_scope, 0)?;
+                        ResidentStatelessBifInvocation::Synchronous {
+                            terminal: ResidentStatelessBifStagedTerminal::Exception {
+                                spec: dreamvm_bif_traits::ExceptionSpec::Badmap,
+                                value: Some(value),
+                            },
+                            retained_pins: Vec::new(),
+                        }
+                    } else if once_only_counters
                         && let ResidentStatelessBifInvocation::Synchronous {
                             terminal,
                             retained_pins,
@@ -25728,6 +25807,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                                 },
                                             retained_pins: Vec::new(),
                                         }
+                                    }
+                                    ResidentStatelessBifOnceTerminal::MapSizeBadmap => {
+                                        return Err(ResidentStatelessBifFailure::Dispatch);
                                     }
                                 }
                             }
@@ -25929,6 +26011,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             dreamvm_bif_traits::ExceptionSpec::CaseClause => {
                                 ("case_clause", 7, false)
                             }
+                            dreamvm_bif_traits::ExceptionSpec::Badmap => ("badmap", 18, false),
                             dreamvm_bif_traits::ExceptionSpec::PgNotLocal => ("nolocal", 3, false),
                         };
                         let mut selected = Vec::new();
@@ -26014,12 +26097,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             return Err(ResidentStatelessBifFailure::TerminalInstall);
                         }
                         installed[..5].copy_from_slice(&roles);
+                        #[cfg(feature = "test-observability")]
+                        if map_size_badmap_once_terminal {
+                            TEST_SELECTED_MAP_SIZE_BADMAP_ATTEMPTS.with(|attempts| {
+                                attempts.set(attempts.get().saturating_add(1));
+                            });
+                            if take_test_selected_map_size_badmap_prepublication_refusal() {
+                                report_running_resident_stateless_build_retirement(
+                                    retirement_incident,
+                                    "map-size-badmap-refusal",
+                                );
+                                return Err(ResidentStatelessBifFailure::RootInventory);
+                            }
+                        }
                         let metadata =
                             ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(
                                 reason.1,
                             );
                         let exception = metadata.finish_installed(installed, owner_nil);
-                        let terminal = if once_only_counters {
+                        let terminal = if once_only_counters || map_size_badmap_once_terminal {
                             task.interp.finish_resident_stateless_bif_once_exception(
                                 target, spec, exception,
                             )
@@ -26755,6 +26851,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 dreamvm_bif_traits::ExceptionSpec::CaseClause => {
                                     ("case_clause", 7, false)
                                 }
+                                dreamvm_bif_traits::ExceptionSpec::Badmap => ("badmap", 18, false),
                                 dreamvm_bif_traits::ExceptionSpec::PgNotLocal => {
                                     ("nolocal", 3, false)
                                 }
@@ -32461,6 +32558,32 @@ impl ProcessKernel {
     #[doc(hidden)]
     pub fn test_take_crypto_hash_nif_error_attempts() -> usize {
         TEST_SELECTED_CRYPTO_HASH_NIF_ERROR_ATTEMPTS.with(|attempts| attempts.replace(0))
+    }
+
+    /// Refuse one fully prepared map-size badmap terminal before publication.
+    #[cfg(all(
+        feature = "beam",
+        feature = "term-heap-kernel-migration",
+        feature = "test-observability"
+    ))]
+    #[doc(hidden)]
+    pub fn test_force_next_map_size_badmap_prepublication_refusal() {
+        assert!(
+            !TEST_SELECTED_MAP_SIZE_BADMAP_PREPUBLICATION_REFUSAL.replace(true),
+            "the map-size badmap refusal seam is armed once"
+        );
+        TEST_SELECTED_MAP_SIZE_BADMAP_ATTEMPTS.set(0);
+    }
+
+    /// Take map-size badmap settlement attempts on this test thread.
+    #[cfg(all(
+        feature = "beam",
+        feature = "term-heap-kernel-migration",
+        feature = "test-observability"
+    ))]
+    #[doc(hidden)]
+    pub fn test_take_map_size_badmap_attempts() -> usize {
+        TEST_SELECTED_MAP_SIZE_BADMAP_ATTEMPTS.with(|attempts| attempts.replace(0))
     }
 
     /// Force the next callback-complete counters build to retain its exact
@@ -49892,6 +50015,20 @@ impl ProcessKernel {
                 task.interp.fcalls,
                 task.pending_resident_materialization.is_some(),
             ))
+        })
+        .flatten()
+    }
+
+    /// Observe the rooted offender retained by a map-size badmap retry.
+    #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+    pub(crate) fn test_selected_map_size_badmap_observation(
+        &self,
+        pid: &DreamPid,
+    ) -> Option<(usize, bool)> {
+        self.with_beam_task(pid, |task| {
+            task.interp
+                .test_resident_map_size_badmap_argument_root_count()
+                .map(|roots| (roots, task.pending_resident_materialization.is_some()))
         })
         .flatten()
     }
