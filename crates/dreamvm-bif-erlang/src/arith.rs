@@ -916,6 +916,7 @@ enum SelectedDivOperands {
 /// OTP source: `erl_arith.c` lines 108-120 (`rem_2`):
 /// - Line 110: `if (BIF_ARG_2 == SMALL_ZERO) BIF_ERROR(BIF_P, BADARITH);`
 /// - Line 117: `BIF_RET(make_small(signed_val(BIF_ARG_1) % signed_val(BIF_ARG_2)));`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "rem", arity = 2, cost = 2)]
 pub fn bif_rem(a: Term, b: Term) -> Result<Term, Exception> {
     if !a.is_integer() || !b.is_integer() {
@@ -939,6 +940,90 @@ pub fn bif_rem(a: Term, b: Term) -> Result<Term, Exception> {
             Ok(Term::bigint(ai % bi))
         }
     }
+}
+
+/// Selected lexical `erlang:rem/2` implementation.
+///
+/// The divisor is classified before either arbitrary-precision operand is
+/// copied, preserving OTP's up-front integer-zero rejection. Both operands
+/// must then be integers before their complete values are projected. The
+/// destination owns canonical remainder construction and small demotion.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "rem", arity = 2, cost = 2)]
+pub fn bif_rem_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let operands = args.with_term_ref_pair(0, 1, |left, right| {
+        let right_classification = right.integer_sign_magnitude()?;
+        if right_classification == TermIntegerSignMagnitude::Nonnegative(0) {
+            return Ok(SelectedRemOperands::Badarith);
+        }
+        if matches!(
+            right_classification,
+            TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger
+        ) {
+            return Ok(SelectedRemOperands::Badarith);
+        }
+
+        let left_classification = left.integer_sign_magnitude()?;
+        if matches!(
+            left_classification,
+            TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger
+        ) {
+            return Ok(SelectedRemOperands::Badarith);
+        }
+
+        match (left.as_number()?, right.as_number()?) {
+            (Some(TermNumber::Integer(left)), Some(TermNumber::Integer(right)))
+                if right != NumBigInt::ZERO =>
+            {
+                Ok(SelectedRemOperands::Integers(left, right))
+            }
+            _ => Ok(SelectedRemOperands::InvariantMismatch),
+        }
+    });
+    let (left, right) = match operands {
+        Ok(Ok(SelectedRemOperands::Integers(left, right))) => (left, right),
+        Ok(Ok(SelectedRemOperands::Badarith)) => {
+            return call
+                .raise(ExceptionSpec::Badarith)
+                .expect("a rejected rem argument leaves the exception terminal available");
+        }
+        Ok(Ok(SelectedRemOperands::InvariantMismatch)) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("an inconsistent rem projection leaves the exception terminal available");
+        }
+        Ok(Err(rejection)) => {
+            return call
+                .raise(selected_projection_exception(rejection))
+                .expect("a rejected rem projection leaves the exception terminal available");
+        }
+        Err(rejection) => {
+            return call
+                .raise(selected_access_exception(rejection))
+                .expect("a rejected rem access leaves the exception terminal available");
+        }
+    };
+
+    let remainder = left % right;
+    match call.return_built(args, &[], move |builder| {
+        let value = builder.bigint(remainder)?;
+        builder.select(value)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(selected_install_exception(rejection))
+            .expect("a rejected rem build leaves the exception terminal available"),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedRemOperands {
+    Integers(NumBigInt, NumBigInt),
+    Badarith,
+    InvariantMismatch,
 }
 
 // ---------------------------------------------------------------------------

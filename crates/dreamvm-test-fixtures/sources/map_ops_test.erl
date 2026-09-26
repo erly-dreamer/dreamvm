@@ -35,6 +35,9 @@
     div_result/2,
     div_max_result/2,
     div_guard/3,
+    rem_result/2,
+    rem_max_result/2,
+    rem_guard/3,
     is_map_key_result/2,
     is_map_key_guard/2,
     map_get_result/2,
@@ -418,6 +421,55 @@ div_max_result(Left, Right) ->
 div_guard(Left, Right, Expected)
   when Left div Right =:= Expected -> Expected;
 div_guard(_, _, _) -> not_div.
+
+%% Keep rem/2's signed arbitrary-precision semantics observable through a real
+%% fixed GcBif2. The exceptional path preserves both original arguments and
+%% the exact public BIF frame.
+rem_result(Left, Right) ->
+    try Left rem Right of
+        Value -> {ok, Value}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [SeenLeft, SeenRight], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        SeenLeft,
+                        SeenRight,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% The maximum-width zero-divisor path must retain both original arguments in
+%% its frame. Verify that before compacting the otherwise half-megabyte frame
+%% for the differential result.
+rem_max_result(Left, Right) ->
+    try Left rem Right of
+        Value -> {ok, Value}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{erlang, 'rem', [SeenLeft, SeenRight], [{error_info, Info}]} | _]
+                  when SeenLeft =:= Left,
+                       SeenRight =:= Right,
+                       Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        erlang,
+                        'rem',
+                        args_preserved,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% Invalid operands and zero divisors in guard position follow the fail label
+%% without materializing the expression form's badarith terminal.
+rem_guard(Left, Right, Expected)
+  when Left rem Right =:= Expected -> Expected;
+rem_guard(_, _, _) -> not_rem.
 
 %% Keep is_map_key/2's exact key identity and badmap behavior observable
 %% through the real fixed non-GC Bif2. The exceptional path preserves both

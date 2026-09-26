@@ -131,6 +131,16 @@ fn fixture_bif_table() -> BifTable {
         table
             .resolve_bif(
                 &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"rem").expect("rem atom"),
+                2,
+            )
+            .is_some(),
+        "selected rem proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
                 &Atom::from_utf8(b"is_map_key").expect("is_map_key atom"),
                 2,
             )
@@ -602,6 +612,99 @@ fn expected_div_max_rows() -> EtfTerm {
             EtfTerm::Tuple(vec![
                 etf_atom("erlang"),
                 etf_atom("div"),
+                etf_atom("args_preserved"),
+                etf_atom("erl_erts_errors"),
+            ]),
+        ]),
+    ])
+}
+
+fn expected_rem_badarith(left: EtfTerm, right: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("badarith"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("rem"),
+            left,
+            right,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn rem_expression_cases() -> Vec<(EtfTerm, EtfTerm, EtfTerm)> {
+    vec![
+        (etf_integer(7), etf_integer(3), etf_integer(1)),
+        (etf_integer(7), etf_integer(-3), etf_integer(1)),
+        (etf_integer(-7), etf_integer(3), etf_integer(-1)),
+        (etf_integer(-7), etf_integer(-3), etf_integer(-1)),
+        (etf_integer(0), etf_integer(-7), etf_integer(0)),
+        (etf_power_of_two(59, true), etf_integer(-1), etf_integer(0)),
+        (etf_power_of_two(60, true), etf_integer(-1), etf_integer(0)),
+        (etf_power_of_two(63, true), etf_integer(-1), etf_integer(0)),
+        (
+            etf_power_of_two_plus_low(200, 5),
+            etf_power_of_two(100, false),
+            etf_integer(5),
+        ),
+        (
+            etf_negative_power_of_two_plus_low(200, 5),
+            etf_power_of_two(100, false),
+            etf_integer(-5),
+        ),
+        (etf_power_of_two(200, false), etf_integer(3), etf_integer(1)),
+        (etf_integer(7), etf_power_of_two(100, false), etf_integer(7)),
+        (
+            etf_power_of_two(59, true),
+            etf_power_of_two(100, false),
+            etf_power_of_two(59, true),
+        ),
+        (
+            etf_power_of_two_plus_low(100, 255),
+            etf_power_of_two(100, false),
+            etf_integer(255),
+        ),
+    ]
+}
+
+fn expected_rem_rows() -> EtfTerm {
+    let invalid = compound_non_integer();
+    let float = etf_float(1.0);
+    let mut rows = rem_expression_cases()
+        .into_iter()
+        .map(|(_, _, expected)| etf_ok(expected))
+        .collect::<Vec<_>>();
+    rows.push(expected_rem_badarith(invalid.clone(), etf_integer(2)));
+    rows.push(expected_rem_badarith(etf_integer(7), invalid.clone()));
+    rows.push(expected_rem_badarith(float.clone(), etf_integer(2)));
+    rows.push(expected_rem_badarith(etf_integer(7), float));
+    rows.push(expected_rem_badarith(invalid.clone(), etf_integer(0)));
+    rows.push(expected_rem_badarith(
+        etf_power_of_two(200, false),
+        etf_integer(0),
+    ));
+    rows.push(etf_integer(-1));
+    rows.push(etf_atom("not_rem"));
+    rows.push(etf_atom("not_rem"));
+    etf_list(rows)
+}
+
+fn expected_rem_max_rows() -> EtfTerm {
+    etf_list(vec![
+        etf_ok(etf_integer(0)),
+        etf_ok(etf_integer(0)),
+        etf_ok(etf_integer(0)),
+        etf_ok(etf_integer(0)),
+        etf_ok(etf_integer(1)),
+        etf_ok(etf_integer(-1)),
+        etf_ok(etf_integer(0)),
+        EtfTerm::Tuple(vec![
+            etf_atom("error"),
+            etf_atom("badarith"),
+            EtfTerm::Tuple(vec![
+                etf_atom("erlang"),
+                etf_atom("rem"),
                 etf_atom("args_preserved"),
                 etf_atom("erl_erts_errors"),
             ]),
@@ -1535,6 +1638,98 @@ fn run_div_max_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
+fn run_rem_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         P59 = 1 bsl 59, P60 = 1 bsl 60, P63 = 1 bsl 63, \
+         P100 = 1 bsl 100, P200 = 1 bsl 200, \
+         Invalid = {{not_integer,{{nested,42}}}}, \
+         Result = [map_ops_test:rem_result(7,3), \
+                   map_ops_test:rem_result(7,-3), \
+                   map_ops_test:rem_result(-7,3), \
+                   map_ops_test:rem_result(-7,-3), \
+                   map_ops_test:rem_result(0,-7), \
+                   map_ops_test:rem_result(-P59,-1), \
+                   map_ops_test:rem_result(-P60,-1), \
+                   map_ops_test:rem_result(-P63,-1), \
+                   map_ops_test:rem_result(P200+5,P100), \
+                   map_ops_test:rem_result(-P200-5,P100), \
+                   map_ops_test:rem_result(P200,3), \
+                   map_ops_test:rem_result(7,P100), \
+                   map_ops_test:rem_result(-P59,P100), \
+                   map_ops_test:rem_result(P100+255,P100), \
+                   map_ops_test:rem_result(Invalid,2), \
+                   map_ops_test:rem_result(7,Invalid), \
+                   map_ops_test:rem_result(1.0,2), \
+                   map_ops_test:rem_result(7,1.0), \
+                   map_ops_test:rem_result(Invalid,0), \
+                   map_ops_test:rem_result(P200,0), \
+                   map_ops_test:rem_guard(-7,3,-1), \
+                   map_ops_test:rem_guard(7,0,0), \
+                   map_ops_test:rem_guard(Invalid,2,0)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP rem oracle");
+    assert!(
+        output.status.success(),
+        "OTP rem oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(erly_etf::decode_with_prefix(&output.stdout).expect("OTP rem oracle emits one ETF list"))
+}
+
+fn run_rem_max_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         Max = erlang:system_info(max_integer), \
+         Result = [map_ops_test:rem_result(Max,1), \
+                   map_ops_test:rem_result(Max,-1), \
+                   map_ops_test:rem_result(-Max,1), \
+                   map_ops_test:rem_result(-Max,-1), \
+                   map_ops_test:rem_result(Max,Max-1), \
+                   map_ops_test:rem_result(-Max,Max-1), \
+                   map_ops_test:rem_result(Max,Max), \
+                   map_ops_test:rem_max_result(Max,0)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP maximum-width rem oracle");
+    assert!(
+        output.status.success(),
+        "OTP maximum-width rem oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP maximum-width rem oracle emits one ETF list"),
+    )
+}
+
 fn run_is_map_key_pinned_otp() -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -2185,6 +2380,131 @@ fn default_div_matches_pinned_otp_at_the_maximum_bignum_boundary() {
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
+fn default_rem_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("rem argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
+        let args = args.iter().map(to_dream).collect::<Vec<_>>();
+        let value = run_default(harness, FIXTURE, function, &args);
+        dreamvm_etf::dream_to_etf(&value).expect("default rem result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let mut actual = rem_expression_cases()
+        .into_iter()
+        .map(|(left, right, _)| run(&mut harness, "rem_result", &[left, right]))
+        .collect::<Vec<_>>();
+    let invalid = compound_non_integer();
+    let float = etf_float(1.0);
+    actual.push(run(
+        &mut harness,
+        "rem_result",
+        &[invalid.clone(), etf_integer(2)],
+    ));
+    actual.push(run(
+        &mut harness,
+        "rem_result",
+        &[etf_integer(7), invalid.clone()],
+    ));
+    actual.push(run(
+        &mut harness,
+        "rem_result",
+        &[float.clone(), etf_integer(2)],
+    ));
+    actual.push(run(&mut harness, "rem_result", &[etf_integer(7), float]));
+    actual.push(run(
+        &mut harness,
+        "rem_result",
+        &[invalid.clone(), etf_integer(0)],
+    ));
+    actual.push(run(
+        &mut harness,
+        "rem_result",
+        &[etf_power_of_two(200, false), etf_integer(0)],
+    ));
+    actual.push(run(
+        &mut harness,
+        "rem_guard",
+        &[etf_integer(-7), etf_integer(3), etf_integer(-1)],
+    ));
+    actual.push(run(
+        &mut harness,
+        "rem_guard",
+        &[etf_integer(7), etf_integer(0), etf_integer(0)],
+    ));
+    actual.push(run(
+        &mut harness,
+        "rem_guard",
+        &[invalid, etf_integer(2), etf_integer(0)],
+    ));
+
+    let expected = expected_rem_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_rem_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; rem oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_rem_matches_pinned_otp_at_the_maximum_bignum_boundary() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("maximum rem argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
+        let args = args.iter().map(to_dream).collect::<Vec<_>>();
+        let value = run_default(harness, FIXTURE, function, &args);
+        dreamvm_etf::dream_to_etf(&value).expect("maximum rem result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let max = etf_max_bignum(false);
+    let negative_max = etf_max_bignum(true);
+    let max_minus_one = etf_max_bignum_minus_one();
+    let actual = etf_list(vec![
+        run(&mut harness, "rem_result", &[max.clone(), etf_integer(1)]),
+        run(&mut harness, "rem_result", &[max.clone(), etf_integer(-1)]),
+        run(
+            &mut harness,
+            "rem_result",
+            &[negative_max.clone(), etf_integer(1)],
+        ),
+        run(
+            &mut harness,
+            "rem_result",
+            &[negative_max.clone(), etf_integer(-1)],
+        ),
+        run(
+            &mut harness,
+            "rem_result",
+            &[max.clone(), max_minus_one.clone()],
+        ),
+        run(&mut harness, "rem_result", &[negative_max, max_minus_one]),
+        run(&mut harness, "rem_result", &[max.clone(), max.clone()]),
+        run(&mut harness, "rem_max_result", &[max, etf_integer(0)]),
+    ]);
+    let expected = expected_rem_max_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_rem_max_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; maximum-width rem oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
 fn default_is_map_key_matches_pinned_otp_for_exact_keys_badmap_and_guards() {
     fn to_dream(value: &EtfTerm) -> Term {
         dreamvm_etf::etf_to_dream_unindexed(value).expect("is_map_key argument is a DREAM term")
@@ -2450,6 +2770,9 @@ impl Scenario {
         let div = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("div"), 2)
             .expect("selected div/2 provider");
+        let rem = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("rem"), 2)
+            .expect("selected rem/2 provider");
         let is_map_key = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("is_map_key"), 2)
             .expect("selected is_map_key/2 provider");
@@ -2557,6 +2880,26 @@ impl Scenario {
                             if *bif == div && *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "div_guard/3 must retain its GcBif2 fail-label route",
+            );
+            assert!(
+                function_body(&module, "rem_result", 2)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif2 { bif, fail, .. }
+                            if *bif == rem && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "rem_result/2 must retain its fixed GcBif2 exception route",
+            );
+            assert!(
+                function_body(&module, "rem_guard", 3)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif2 { bif, fail, .. }
+                            if *bif == rem && *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "rem_guard/3 must retain its GcBif2 fail-label route",
             );
             assert!(
                 function_body(&module, "is_map_key_result", 2)
@@ -3237,6 +3580,70 @@ fn selected_div_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     assert_eq!(actual, expected);
     let Some(pinned) = run_div_max_pinned_otp() else {
         eprintln!("pinned OTP unavailable; maximum-width div oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_rem_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let mut actual = rem_expression_cases()
+        .into_iter()
+        .map(|(left, right, _)| scenario.run_etf("rem_result", vec![left, right]))
+        .collect::<Vec<_>>();
+    let invalid = compound_non_integer();
+    let float = etf_float(1.0);
+    actual.push(scenario.run_etf("rem_result", vec![invalid.clone(), etf_integer(2)]));
+    actual.push(scenario.run_etf("rem_result", vec![etf_integer(7), invalid.clone()]));
+    actual.push(scenario.run_etf("rem_result", vec![float.clone(), etf_integer(2)]));
+    actual.push(scenario.run_etf("rem_result", vec![etf_integer(7), float]));
+    actual.push(scenario.run_etf("rem_result", vec![invalid.clone(), etf_integer(0)]));
+    actual.push(scenario.run_etf(
+        "rem_result",
+        vec![etf_power_of_two(200, false), etf_integer(0)],
+    ));
+    actual.push(scenario.run_etf(
+        "rem_guard",
+        vec![etf_integer(-7), etf_integer(3), etf_integer(-1)],
+    ));
+    actual.push(scenario.run_etf(
+        "rem_guard",
+        vec![etf_integer(7), etf_integer(0), etf_integer(0)],
+    ));
+    actual.push(scenario.run_etf("rem_guard", vec![invalid, etf_integer(2), etf_integer(0)]));
+
+    let expected = expected_rem_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_rem_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; rem oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_rem_matches_pinned_otp_at_the_maximum_bignum_boundary() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let max = etf_max_bignum(false);
+    let negative_max = etf_max_bignum(true);
+    let max_minus_one = etf_max_bignum_minus_one();
+    let actual = etf_list(vec![
+        scenario.run_etf("rem_result", vec![max.clone(), etf_integer(1)]),
+        scenario.run_etf("rem_result", vec![max.clone(), etf_integer(-1)]),
+        scenario.run_etf("rem_result", vec![negative_max.clone(), etf_integer(1)]),
+        scenario.run_etf("rem_result", vec![negative_max.clone(), etf_integer(-1)]),
+        scenario.run_etf("rem_result", vec![max.clone(), max_minus_one.clone()]),
+        scenario.run_etf("rem_result", vec![negative_max, max_minus_one]),
+        scenario.run_etf("rem_result", vec![max.clone(), max.clone()]),
+        scenario.run_etf("rem_max_result", vec![max, etf_integer(0)]),
+    ]);
+    let expected = expected_rem_max_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_rem_max_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; maximum-width rem oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);
