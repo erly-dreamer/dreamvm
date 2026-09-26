@@ -21,7 +21,7 @@
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, TermNumber,
+    NativeOutcome, TermIntegerSignMagnitude, TermNumber,
 };
 use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -29,18 +29,46 @@ use dreamvm_term::{
     LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
 };
 use dreamvm_term::{ReprView, Term};
-#[cfg(feature = "term-heap-kernel-migration")]
-use num_bigint::BigInt as NumBigInt;
+use num_bigint::{BigInt as NumBigInt, Sign as NumBigIntSign};
 use num_traits::ToPrimitive;
 
 use crate::numeric::{MAX_BIGNUM_BITS, as_bigint};
 
-/// A defensive cap on left-shift counts. OTP raises `system_limit` once the
-/// resulting bignum would exceed `BIG_ARITY_MAX` words. We approximate by
-/// rejecting absolute shift counts beyond `MAX_SHIFT_BITS`; the constant is
-/// generous enough that any legitimate user code stays within it while
-/// stopping `1 bsl 10_000_000_000` from allocating gigabytes.
-const MAX_SHIFT_BITS: i64 = 1 << 24; // ~16 million bits ~ 2 MiB of bignum.
+/// OTP's signed-small bounds on a 64-bit emulator.
+///
+/// DREAM's immediate integer representation is wider, so shift counts must be
+/// classified by these numeric bounds rather than by DREAM's storage class.
+const OTP_SMALL_MIN: i64 = -(1_i64 << 59);
+const OTP_SMALL_MAX: i64 = (1_i64 << 59) - 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OtpShiftCount {
+    Small(i64),
+    PositiveBig,
+    NegativeBig,
+}
+
+fn otp_shift_count(count: &NumBigInt) -> OtpShiftCount {
+    if let Some(count) = count
+        .to_i64()
+        .filter(|count| (OTP_SMALL_MIN..=OTP_SMALL_MAX).contains(count))
+    {
+        return OtpShiftCount::Small(count);
+    }
+    match count.sign() {
+        NumBigIntSign::Minus => OtpShiftCount::NegativeBig,
+        NumBigIntSign::NoSign => OtpShiftCount::Small(0),
+        NumBigIntSign::Plus => OtpShiftCount::PositiveBig,
+    }
+}
+
+fn left_shift_width_fits(value: &NumBigInt, amount: u64) -> bool {
+    value.bits() == 0
+        || value
+            .bits()
+            .checked_add(amount)
+            .is_some_and(|bits| bits <= MAX_BIGNUM_BITS)
+}
 
 // ---------------------------------------------------------------------------
 // erlang:band/2
@@ -445,9 +473,190 @@ enum SelectedBnotOperand {
 /// OTP `erts_bsl` is `erts_shift(p, arg1, arg2, 0)`. The shift count may be
 /// negative, in which case it flips into a right shift. A non-zero left
 /// shift by a bignum count is `system_limit`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bsl", arity = 2, cost = 2)]
 pub fn bif_bsl(a: Term, b: Term) -> Result<Term, Exception> {
     shift(a, b, false)
+}
+
+/// Selected lexical `erlang:bsl/2` implementation.
+///
+/// Both operands are classified as integers before boxed-count behavior is
+/// selected. Counts outside OTP's signed-small range retain OTP's bignum-count
+/// rules even when DREAM stores the numeric value inline. A nonzero effective
+/// left shift is checked against `BIG_ARITY_MAX` before the result is built.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "bsl", arity = 2, cost = 2)]
+pub fn bif_bsl_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let plan = args.with_term_ref_pair(0, 1, |left, right| {
+        let left_class = left.integer_sign_magnitude()?;
+        let right_class = right.integer_sign_magnitude()?;
+        if matches!(
+            left_class,
+            TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger
+        ) || matches!(
+            right_class,
+            TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger
+        ) {
+            return Ok(SelectedBslPlan::Badarith);
+        }
+
+        let left_is_zero = left_class == TermIntegerSignMagnitude::Nonnegative(0);
+        let left_is_negative = matches!(
+            left_class,
+            TermIntegerSignMagnitude::Negative(_) | TermIntegerSignMagnitude::NegativeOverflow
+        );
+        match selected_otp_shift_count(right_class) {
+            OtpShiftCount::PositiveBig if left_is_zero => Ok(SelectedBslPlan::ReturnArgument),
+            OtpShiftCount::PositiveBig => Ok(SelectedBslPlan::SystemLimit),
+            OtpShiftCount::NegativeBig => Ok(SelectedBslPlan::ReturnSmall(if left_is_negative {
+                -1
+            } else {
+                0
+            })),
+            OtpShiftCount::Small(0) => Ok(SelectedBslPlan::ReturnArgument),
+            OtpShiftCount::Small(count) if count > 0 && left_is_zero => {
+                Ok(SelectedBslPlan::ReturnArgument)
+            }
+            OtpShiftCount::Small(count) if count > 0 => {
+                let amount = count as u64;
+                if amount > MAX_BIGNUM_BITS {
+                    return Ok(SelectedBslPlan::SystemLimit);
+                }
+                match left.as_number()? {
+                    Some(TermNumber::Integer(value)) if left_shift_width_fits(&value, amount) => {
+                        Ok(SelectedBslPlan::Shift {
+                            value,
+                            amount: amount as usize,
+                            left: true,
+                        })
+                    }
+                    Some(TermNumber::Integer(_)) => Ok(SelectedBslPlan::SystemLimit),
+                    _ => Ok(SelectedBslPlan::InvariantMismatch),
+                }
+            }
+            OtpShiftCount::Small(count) => {
+                let amount = count.unsigned_abs();
+                if amount > MAX_BIGNUM_BITS {
+                    return Ok(SelectedBslPlan::ReturnSmall(if left_is_negative {
+                        -1
+                    } else {
+                        0
+                    }));
+                }
+                match left.as_number()? {
+                    Some(TermNumber::Integer(value))
+                        if amount >= value.bits().saturating_add(1) =>
+                    {
+                        Ok(SelectedBslPlan::ReturnSmall(if left_is_negative {
+                            -1
+                        } else {
+                            0
+                        }))
+                    }
+                    Some(TermNumber::Integer(value)) => Ok(SelectedBslPlan::Shift {
+                        value,
+                        amount: amount as usize,
+                        left: false,
+                    }),
+                    _ => Ok(SelectedBslPlan::InvariantMismatch),
+                }
+            }
+        }
+    });
+    let plan = match plan {
+        Ok(Ok(plan)) => plan,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_bitwise_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+            | RegionSetTermProjectionRejection::TraversalControlMismatch,
+        )) => return selected_bitwise_exception(call, ExceptionSpec::RustPanic),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_bitwise_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => return selected_bitwise_exception(call, ExceptionSpec::RustPanic),
+    };
+
+    let terminal = match plan {
+        SelectedBslPlan::ReturnArgument => call.return_argument(args, 0),
+        SelectedBslPlan::ReturnSmall(value) => call.return_small(args, value),
+        SelectedBslPlan::Shift {
+            value,
+            amount,
+            left,
+        } => {
+            let result = if left {
+                value << amount
+            } else {
+                value >> amount
+            };
+            call.return_built(args, &[], move |builder| {
+                let value = builder.bigint(result)?;
+                builder.select(value)
+            })
+        }
+        SelectedBslPlan::Badarith => {
+            return selected_bitwise_exception(call, ExceptionSpec::Badarith);
+        }
+        SelectedBslPlan::SystemLimit => {
+            return selected_bitwise_exception(call, ExceptionSpec::SystemLimit);
+        }
+        SelectedBslPlan::InvariantMismatch => {
+            return selected_bitwise_exception(call, ExceptionSpec::RustPanic);
+        }
+    };
+    match terminal {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            selected_bitwise_exception(call, selected_bitwise_install_exception(rejection))
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_otp_shift_count(class: TermIntegerSignMagnitude) -> OtpShiftCount {
+    match class {
+        TermIntegerSignMagnitude::Nonnegative(value) if value <= OTP_SMALL_MAX as u64 => {
+            OtpShiftCount::Small(value as i64)
+        }
+        TermIntegerSignMagnitude::Negative(value) if value <= OTP_SMALL_MIN.unsigned_abs() => {
+            OtpShiftCount::Small(-(value as i64))
+        }
+        TermIntegerSignMagnitude::Nonnegative(_) | TermIntegerSignMagnitude::PositiveOverflow => {
+            OtpShiftCount::PositiveBig
+        }
+        TermIntegerSignMagnitude::Negative(_) | TermIntegerSignMagnitude::NegativeOverflow => {
+            OtpShiftCount::NegativeBig
+        }
+        TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger => {
+            unreachable!("the selected bsl caller validates both integer operands")
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedBslPlan {
+    ReturnArgument,
+    ReturnSmall(i64),
+    Shift {
+        value: NumBigInt,
+        amount: usize,
+        left: bool,
+    },
+    Badarith,
+    SystemLimit,
+    InvariantMismatch,
 }
 
 // ---------------------------------------------------------------------------
@@ -464,53 +673,36 @@ pub fn bif_bsr(a: Term, b: Term) -> Result<Term, Exception> {
 /// for `bsl`. OTP unifies these via `erts_shift` (`erl_arith.c:138`); a
 /// negative count flips direction.
 fn shift(a: Term, b: Term, right_shift: bool) -> Result<Term, Exception> {
-    let Some(value) = as_bigint(&a) else {
+    if !a.is_integer() || !b.is_integer() {
         return Err(Exception::badarith_no_interner());
-    };
+    }
+    let value = as_bigint(&a).expect("is_integer checked above");
+    let count_bigint = as_bigint(&b).expect("is_integer checked above");
+    let count = otp_shift_count(&count_bigint);
 
-    // Resolve the count as an i64. A bignum count is either system_limit
-    // (left-shift of non-zero) or 0/-1 (left-shift by huge negative is 0,
-    // unless the value is negative in which case it's -1 -- OTP collapses
-    // this case by reusing the same code path with `MIN_SMALL`).
-    let count_bigint = match as_bigint(&b) {
-        Some(c) => c,
-        None => return Err(Exception::badarith_no_interner()),
-    };
-    let signed_count: i64 = match count_bigint.to_i64() {
-        Some(c) => c,
-        None => {
-            // bignum count -- approximate OTP's collapse: a left-shift by
-            // a huge positive count is system_limit (unless value is 0);
-            // a right-shift by a huge positive count is 0 (or -1 if
-            // value is negative); a huge negative count flips direction.
-            if value.bits() == 0 {
-                return Ok(Term::from(0_i64));
-            }
-            if count_bigint.sign() == num_bigint::Sign::Plus {
-                if right_shift {
-                    // Effectively shift everything out.
-                    return Ok(if value.sign() == num_bigint::Sign::Minus {
-                        Term::from(-1_i64)
-                    } else {
-                        Term::from(0_i64)
-                    });
-                }
-                return Err(Exception::system_limit_no_interner());
-            }
-            // Huge negative count: flip direction.
-            if right_shift {
-                return Err(Exception::system_limit_no_interner());
-            }
-            return Ok(if value.sign() == num_bigint::Sign::Minus {
-                Term::from(-1_i64)
-            } else {
-                Term::from(0_i64)
-            });
+    if matches!(
+        count,
+        OtpShiftCount::PositiveBig | OtpShiftCount::NegativeBig
+    ) {
+        if value.bits() == 0 {
+            return Ok(a);
         }
+        let effective_left = matches!(count, OtpShiftCount::PositiveBig) ^ right_shift;
+        if effective_left {
+            return Err(Exception::system_limit_no_interner());
+        }
+        return Ok(if value.sign() == NumBigIntSign::Minus {
+            Term::from(-1_i64)
+        } else {
+            Term::from(0_i64)
+        });
+    }
+    let OtpShiftCount::Small(signed_count) = count else {
+        unreachable!("boxed shift counts return above")
     };
 
     if signed_count == 0 {
-        return Ok(Term::bigint_or_int(value));
+        return Ok(a);
     }
     let shifts_left = if right_shift {
         signed_count < 0
@@ -520,14 +712,15 @@ fn shift(a: Term, b: Term, right_shift: bool) -> Result<Term, Exception> {
     let amount = signed_count.unsigned_abs();
 
     if shifts_left {
-        // Left shift -- guard against absurd allocations.
         if value.bits() == 0 {
-            return Ok(Term::from(0_i64));
+            return Ok(a);
         }
-        if amount > MAX_SHIFT_BITS as u64 {
+        if !left_shift_width_fits(&value, amount) {
             return Err(Exception::system_limit_no_interner());
         }
-        Ok(Term::bigint_or_int(value << amount as usize))
+        let amount =
+            usize::try_from(amount).expect("a representable OTP bignum shift count fits usize");
+        Ok(Term::bigint_or_int(value << amount))
     } else {
         // Collapse a shift that removes every value bit before converting the
         // count to usize. In particular, `i64::MIN.unsigned_abs()` represents
@@ -539,7 +732,9 @@ fn shift(a: Term, b: Term, right_shift: bool) -> Result<Term, Exception> {
                 Term::from(0_i64)
             });
         }
-        Ok(Term::bigint_or_int(value >> amount as usize))
+        let amount =
+            usize::try_from(amount).expect("a non-collapsing OTP bignum shift count fits usize");
+        Ok(Term::bigint_or_int(value >> amount))
     }
 }
 
@@ -637,9 +832,50 @@ mod tests {
 
     #[test]
     fn bsl_huge_count_is_system_limit() {
-        // 1 bsl very_large -> system_limit (overflows MAX_SHIFT_BITS).
-        let err = bif_bsl_inner(int(1), int(MAX_SHIFT_BITS + 1)).unwrap_err();
+        // One more result bit than OTP's bignum header can encode.
+        let err = bif_bsl_inner(int(1), int(MAX_BIGNUM_BITS as i64)).unwrap_err();
         assert_eq!(reason_atom(&err), Some("system_limit"));
+    }
+
+    #[test]
+    fn left_shift_preflight_uses_the_result_width() {
+        let one = NumBigInt::from(1);
+        assert!(left_shift_width_fits(&one, MAX_BIGNUM_BITS - 1));
+        assert!(!left_shift_width_fits(&one, MAX_BIGNUM_BITS));
+        assert!(!left_shift_width_fits(&max_integer(), 1));
+    }
+
+    #[test]
+    fn dream_inline_counts_outside_otp_small_range_use_boxed_semantics() {
+        assert_eq!(
+            reason_atom(&bif_bsl_inner(int(1), int(OTP_SMALL_MAX + 1)).unwrap_err()),
+            Some("system_limit")
+        );
+        assert_eq!(
+            bif_bsl_inner(int(-1), int(OTP_SMALL_MIN - 1)).unwrap(),
+            int(-1)
+        );
+        assert_eq!(
+            bif_bsl_inner(int(1), int(OTP_SMALL_MIN - 1)).unwrap(),
+            int(0)
+        );
+
+        assert_eq!(
+            bif_bsr_inner(int(1), int(OTP_SMALL_MAX + 1)).unwrap(),
+            int(0)
+        );
+        assert_eq!(
+            bif_bsr_inner(int(-1), int(OTP_SMALL_MAX + 1)).unwrap(),
+            int(-1)
+        );
+        assert_eq!(
+            reason_atom(&bif_bsr_inner(int(1), int(OTP_SMALL_MIN - 1)).unwrap_err()),
+            Some("system_limit")
+        );
+        assert_eq!(
+            bif_bsr_inner(int(0), int(OTP_SMALL_MIN - 1)).unwrap(),
+            int(0)
+        );
     }
 
     #[test]

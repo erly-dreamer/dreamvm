@@ -329,6 +329,30 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration \
     --test selected_bif_provider_inventory
 require_and_run_exact_test \
+    selected_bsl_oracle \
+    selected_bsl_matches_pinned_otp_for_signed_boxed_badarith_and_guards \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_get_map_elements_oracle
+require_and_run_exact_test \
+    selected_bsl_width_limit \
+    selected_bsl_rejects_results_beyond_the_otp_bignum_width \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_get_map_elements_oracle
+require_and_run_exact_test \
+    selected_bsl_max_boundary \
+    selected_bsl_matches_pinned_otp_at_the_maximum_bignum_boundary \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_get_map_elements_oracle
+require_and_run_exact_test \
+    selected_bsl_composed_inventory \
+    selected_bsl_is_public_stateless_cost_two_provider \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_bif_provider_inventory
+require_and_run_exact_test \
     selected_bxor_oracle \
     selected_bxor_matches_pinned_otp_for_signed_bignums_badarith_and_guards \
     cargo test -p dreamvm-sched --no-default-features \

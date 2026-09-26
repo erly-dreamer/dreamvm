@@ -151,6 +151,16 @@ fn fixture_bif_table() -> BifTable {
         table
             .resolve_bif(
                 &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"bsl").expect("bsl atom"),
+                2,
+            )
+            .is_some(),
+        "selected bsl proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
                 &Atom::from_utf8(b"bxor").expect("bxor atom"),
                 2,
             )
@@ -712,6 +722,138 @@ fn expected_bor_max_rows() -> EtfTerm {
         etf_ok(max),
         etf_ok(etf_max_bignum(true)),
         etf_ok(etf_integer(-1)),
+    ])
+}
+
+fn expected_bsl_system_limit() -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("system_limit"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("bsl"),
+            etf_atom("args_preserved"),
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn expected_bsl_width_limit_rows() -> EtfTerm {
+    etf_list(vec![
+        expected_bsl_system_limit(),
+        expected_bsl_system_limit(),
+        expected_bsl_system_limit(),
+    ])
+}
+
+fn expected_bsl_badarith(left: EtfTerm, right: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("badarith"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("bsl"),
+            left,
+            right,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn expected_bsl_full_system_limit(left: EtfTerm, right: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("system_limit"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("bsl"),
+            left,
+            right,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn bsl_expression_cases() -> Vec<(EtfTerm, EtfTerm, EtfTerm)> {
+    vec![
+        (etf_integer(1), etf_integer(8), etf_integer(256)),
+        (etf_integer(-1), etf_integer(8), etf_integer(-256)),
+        (etf_integer(256), etf_integer(-4), etf_integer(16)),
+        (etf_integer(-256), etf_integer(-4), etf_integer(-16)),
+        (etf_integer(1), etf_integer(59), etf_power_of_two(59, false)),
+        (etf_integer(1), etf_integer(60), etf_power_of_two(60, false)),
+        (
+            etf_power_of_two(100, false),
+            etf_integer(50),
+            etf_power_of_two(150, false),
+        ),
+        (
+            etf_power_of_two(100, false),
+            etf_integer(-50),
+            etf_power_of_two(50, false),
+        ),
+        (
+            etf_power_of_two(100, true),
+            etf_integer(-50),
+            etf_power_of_two(50, true),
+        ),
+        (etf_integer(1), etf_integer(-100), etf_integer(0)),
+        (etf_integer(-1), etf_integer(-100), etf_integer(-1)),
+        (etf_integer(0), etf_power_of_two(100, false), etf_integer(0)),
+        (etf_integer(1), etf_power_of_two(100, true), etf_integer(0)),
+        (
+            etf_integer(-1),
+            etf_power_of_two(100, true),
+            etf_integer(-1),
+        ),
+        (etf_integer(0), etf_power_of_two(59, false), etf_integer(0)),
+        (
+            etf_integer(1),
+            etf_negative_power_of_two_plus_low(59, 1),
+            etf_integer(0),
+        ),
+        (
+            etf_integer(-1),
+            etf_negative_power_of_two_plus_low(59, 1),
+            etf_integer(-1),
+        ),
+    ]
+}
+
+fn expected_bsl_rows() -> EtfTerm {
+    let huge_positive = etf_power_of_two(100, false);
+    let invalid = compound_non_integer();
+    let float = etf_float(1.0);
+    let mut rows = bsl_expression_cases()
+        .into_iter()
+        .map(|(_, _, expected)| etf_ok(expected))
+        .collect::<Vec<_>>();
+    rows.push(expected_bsl_full_system_limit(
+        etf_integer(1),
+        etf_power_of_two(59, false),
+    ));
+    rows.push(expected_bsl_full_system_limit(
+        etf_integer(1),
+        huge_positive.clone(),
+    ));
+    rows.push(expected_bsl_badarith(invalid.clone(), huge_positive));
+    rows.push(expected_bsl_badarith(invalid.clone(), etf_integer(7)));
+    rows.push(expected_bsl_badarith(etf_integer(7), invalid.clone()));
+    rows.push(expected_bsl_badarith(float.clone(), etf_integer(7)));
+    rows.push(expected_bsl_badarith(etf_integer(7), float));
+    rows.push(etf_power_of_two(50, true));
+    rows.push(etf_atom("not_bsl"));
+    rows.push(etf_atom("not_bsl"));
+    etf_list(rows)
+}
+
+fn expected_bsl_max_rows() -> EtfTerm {
+    etf_list(vec![
+        etf_ok(etf_power_of_two(OTP_MAX_BIGNUM_BITS - 1, false)),
+        etf_ok(etf_max_bignum(false)),
+        etf_ok(etf_power_of_two(OTP_MAX_BIGNUM_BITS - 1, true)),
+        expected_bsl_system_limit(),
+        etf_atom("not_bsl"),
     ])
 }
 
@@ -1983,6 +2125,140 @@ fn run_bor_max_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
+fn run_bsl_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         P100 = 1 bsl 100, Huge = 1 bsl 100, \
+         OtpBoxed = 1 bsl 59, OtpBoxedNegative = -OtpBoxed - 1, \
+         Invalid = {{not_integer,{{nested,42}}}}, \
+         Result = [map_ops_test:bsl_result(1,8), \
+                   map_ops_test:bsl_result(-1,8), \
+                   map_ops_test:bsl_result(256,-4), \
+                   map_ops_test:bsl_result(-256,-4), \
+                   map_ops_test:bsl_result(1,59), \
+                   map_ops_test:bsl_result(1,60), \
+                   map_ops_test:bsl_result(P100,50), \
+                   map_ops_test:bsl_result(P100,-50), \
+                   map_ops_test:bsl_result(-P100,-50), \
+                   map_ops_test:bsl_result(1,-100), \
+                   map_ops_test:bsl_result(-1,-100), \
+                   map_ops_test:bsl_result(0,Huge), \
+                   map_ops_test:bsl_result(1,-Huge), \
+                   map_ops_test:bsl_result(-1,-Huge), \
+                   map_ops_test:bsl_result(0,OtpBoxed), \
+                   map_ops_test:bsl_result(1,OtpBoxedNegative), \
+                   map_ops_test:bsl_result(-1,OtpBoxedNegative), \
+                   map_ops_test:bsl_result(1,OtpBoxed), \
+                   map_ops_test:bsl_result(1,Huge), \
+                   map_ops_test:bsl_result(Invalid,Huge), \
+                   map_ops_test:bsl_result(Invalid,7), \
+                   map_ops_test:bsl_result(7,Invalid), \
+                   map_ops_test:bsl_result(1.0,7), \
+                   map_ops_test:bsl_result(7,1.0), \
+                   map_ops_test:bsl_guard(-P100,-50,-(1 bsl 50)), \
+                   map_ops_test:bsl_guard(Invalid,7,0), \
+                   map_ops_test:bsl_guard(1,{},0)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+        OTP_MAX_BIGNUM_BITS,
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP bsl oracle");
+    assert!(
+        output.status.success(),
+        "OTP bsl oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(erly_etf::decode_with_prefix(&output.stdout).expect("OTP bsl oracle emits one ETF list"))
+}
+
+fn run_bsl_width_limit_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         Max = erlang:system_info(max_integer), \
+         Result = [map_ops_test:bsl_max_result(1,{}), \
+                   map_ops_test:bsl_max_result(Max,1), \
+                   map_ops_test:bsl_max_result(3,{})], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+        OTP_MAX_BIGNUM_BITS,
+        OTP_MAX_BIGNUM_BITS - 1,
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP bsl width-limit oracle");
+    assert!(
+        output.status.success(),
+        "OTP bsl width-limit oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP bsl width-limit oracle emits one ETF list"),
+    )
+}
+
+fn run_bsl_max_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         Max = erlang:system_info(max_integer), \
+         Result = [map_ops_test:bsl_result(1,{}), \
+                   map_ops_test:bsl_result(Max,0), \
+                   map_ops_test:bsl_result(-1,{}), \
+                   map_ops_test:bsl_max_result(-1,{}), \
+                   map_ops_test:bsl_guard(1,{},0)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+        OTP_MAX_BIGNUM_BITS - 1,
+        OTP_MAX_BIGNUM_BITS - 1,
+        OTP_MAX_BIGNUM_BITS,
+        OTP_MAX_BIGNUM_BITS,
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP maximum-width bsl oracle");
+    assert!(
+        output.status.success(),
+        "OTP maximum-width bsl oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP maximum-width bsl oracle emits one ETF list"),
+    )
+}
+
 fn run_bxor_pinned_otp() -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -2945,6 +3221,195 @@ fn default_bor_matches_pinned_otp_at_the_maximum_bignum_boundary() {
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
+fn default_bsl_matches_pinned_otp_for_signed_boxed_badarith_and_guards() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("bsl argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
+        let args = args.iter().map(to_dream).collect::<Vec<_>>();
+        let value = run_default(harness, FIXTURE, function, &args);
+        dreamvm_etf::dream_to_etf(&value).expect("default bsl result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let mut actual = bsl_expression_cases()
+        .into_iter()
+        .map(|(left, right, _)| run(&mut harness, "bsl_result", &[left, right]))
+        .collect::<Vec<_>>();
+    let huge_positive = etf_power_of_two(100, false);
+    let otp_boxed = etf_power_of_two(59, false);
+    let invalid = compound_non_integer();
+    let float = etf_float(1.0);
+    actual.push(run(
+        &mut harness,
+        "bsl_result",
+        &[etf_integer(1), otp_boxed],
+    ));
+    actual.push(run(
+        &mut harness,
+        "bsl_result",
+        &[etf_integer(1), huge_positive.clone()],
+    ));
+    actual.push(run(
+        &mut harness,
+        "bsl_result",
+        &[invalid.clone(), huge_positive],
+    ));
+    actual.push(run(
+        &mut harness,
+        "bsl_result",
+        &[invalid.clone(), etf_integer(7)],
+    ));
+    actual.push(run(
+        &mut harness,
+        "bsl_result",
+        &[etf_integer(7), invalid.clone()],
+    ));
+    actual.push(run(
+        &mut harness,
+        "bsl_result",
+        &[float.clone(), etf_integer(7)],
+    ));
+    actual.push(run(&mut harness, "bsl_result", &[etf_integer(7), float]));
+    actual.push(run(
+        &mut harness,
+        "bsl_guard",
+        &[
+            etf_power_of_two(100, true),
+            etf_integer(-50),
+            etf_power_of_two(50, true),
+        ],
+    ));
+    actual.push(run(
+        &mut harness,
+        "bsl_guard",
+        &[invalid, etf_integer(7), etf_integer(0)],
+    ));
+    actual.push(run(
+        &mut harness,
+        "bsl_guard",
+        &[
+            etf_integer(1),
+            etf_integer(OTP_MAX_BIGNUM_BITS as i32),
+            etf_integer(0),
+        ],
+    ));
+
+    let expected = expected_bsl_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_bsl_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; bsl oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_bsl_rejects_results_beyond_the_otp_bignum_width() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value)
+            .expect("bsl width-limit argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, left: EtfTerm, right: EtfTerm) -> EtfTerm {
+        let value = run_default(
+            harness,
+            FIXTURE,
+            "bsl_max_result",
+            &[to_dream(&left), to_dream(&right)],
+        );
+        dreamvm_etf::dream_to_etf(&value).expect("bsl width-limit result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let actual = etf_list(vec![
+        run(
+            &mut harness,
+            etf_integer(1),
+            etf_integer(OTP_MAX_BIGNUM_BITS as i32),
+        ),
+        run(&mut harness, etf_max_bignum(false), etf_integer(1)),
+        run(
+            &mut harness,
+            etf_integer(3),
+            etf_integer((OTP_MAX_BIGNUM_BITS - 1) as i32),
+        ),
+    ]);
+    let expected = expected_bsl_width_limit_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_bsl_width_limit_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; bsl width-limit oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_bsl_matches_pinned_otp_at_the_maximum_bignum_boundary() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value)
+            .expect("maximum-width bsl argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
+        let args = args.iter().map(to_dream).collect::<Vec<_>>();
+        let value = run_default(harness, FIXTURE, function, &args);
+        dreamvm_etf::dream_to_etf(&value).expect("maximum-width bsl result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let max_count = etf_integer(OTP_MAX_BIGNUM_BITS as i32);
+    let accepted_count = etf_integer((OTP_MAX_BIGNUM_BITS - 1) as i32);
+    let actual = etf_list(vec![
+        run(
+            &mut harness,
+            "bsl_result",
+            &[etf_integer(1), accepted_count.clone()],
+        ),
+        run(
+            &mut harness,
+            "bsl_result",
+            &[etf_max_bignum(false), etf_integer(0)],
+        ),
+        run(
+            &mut harness,
+            "bsl_result",
+            &[etf_integer(-1), accepted_count],
+        ),
+        run(
+            &mut harness,
+            "bsl_max_result",
+            &[etf_integer(-1), max_count.clone()],
+        ),
+        run(
+            &mut harness,
+            "bsl_guard",
+            &[etf_integer(1), max_count, etf_integer(0)],
+        ),
+    ]);
+    let expected = expected_bsl_max_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_bsl_max_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; maximum-width bsl oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
 fn default_bxor_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     fn to_dream(value: &EtfTerm) -> Term {
         dreamvm_etf::etf_to_dream_unindexed(value).expect("bxor argument is a DREAM term")
@@ -3557,6 +4022,9 @@ impl Scenario {
         let bor = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("bor"), 2)
             .expect("selected bor/2 provider");
+        let bsl = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("bsl"), 2)
+            .expect("selected bsl/2 provider");
         let bxor = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("bxor"), 2)
             .expect("selected bxor/2 provider");
@@ -3713,6 +4181,26 @@ impl Scenario {
                             if *bif == bor && *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "bor_guard/3 must retain its GcBif2 fail-label route",
+            );
+            assert!(
+                function_body(&module, "bsl_result", 2)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif2 { bif, fail, .. }
+                            if *bif == bsl && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "bsl_result/2 must retain its fixed GcBif2 exception route",
+            );
+            assert!(
+                function_body(&module, "bsl_guard", 3)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif2 { bif, fail, .. }
+                            if *bif == bsl && *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "bsl_guard/3 must retain its GcBif2 fail-label route",
             );
             assert!(
                 function_body(&module, "bxor_result", 2)
@@ -4486,6 +4974,104 @@ fn selected_bor_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     assert_eq!(actual, expected);
     let Some(pinned) = run_bor_max_pinned_otp() else {
         eprintln!("pinned OTP unavailable; maximum-width bor oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_bsl_matches_pinned_otp_for_signed_boxed_badarith_and_guards() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let mut actual = bsl_expression_cases()
+        .into_iter()
+        .map(|(left, right, _)| scenario.run_etf("bsl_result", vec![left, right]))
+        .collect::<Vec<_>>();
+    let huge_positive = etf_power_of_two(100, false);
+    let otp_boxed = etf_power_of_two(59, false);
+    let invalid = compound_non_integer();
+    let float = etf_float(1.0);
+    actual.push(scenario.run_etf("bsl_result", vec![etf_integer(1), otp_boxed]));
+    actual.push(scenario.run_etf("bsl_result", vec![etf_integer(1), huge_positive.clone()]));
+    actual.push(scenario.run_etf("bsl_result", vec![invalid.clone(), huge_positive]));
+    actual.push(scenario.run_etf("bsl_result", vec![invalid.clone(), etf_integer(7)]));
+    actual.push(scenario.run_etf("bsl_result", vec![etf_integer(7), invalid.clone()]));
+    actual.push(scenario.run_etf("bsl_result", vec![float.clone(), etf_integer(7)]));
+    actual.push(scenario.run_etf("bsl_result", vec![etf_integer(7), float]));
+    actual.push(scenario.run_etf(
+        "bsl_guard",
+        vec![
+            etf_power_of_two(100, true),
+            etf_integer(-50),
+            etf_power_of_two(50, true),
+        ],
+    ));
+    actual.push(scenario.run_etf("bsl_guard", vec![invalid, etf_integer(7), etf_integer(0)]));
+    actual.push(scenario.run_etf(
+        "bsl_guard",
+        vec![
+            etf_integer(1),
+            etf_integer(OTP_MAX_BIGNUM_BITS as i32),
+            etf_integer(0),
+        ],
+    ));
+
+    let expected = expected_bsl_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_bsl_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; bsl oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_bsl_rejects_results_beyond_the_otp_bignum_width() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let actual = etf_list(vec![
+        scenario.run_etf(
+            "bsl_max_result",
+            vec![etf_integer(1), etf_integer(OTP_MAX_BIGNUM_BITS as i32)],
+        ),
+        scenario.run_etf(
+            "bsl_max_result",
+            vec![etf_max_bignum(false), etf_integer(1)],
+        ),
+        scenario.run_etf(
+            "bsl_max_result",
+            vec![
+                etf_integer(3),
+                etf_integer((OTP_MAX_BIGNUM_BITS - 1) as i32),
+            ],
+        ),
+    ]);
+    let expected = expected_bsl_width_limit_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_bsl_width_limit_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; bsl width-limit oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_bsl_matches_pinned_otp_at_the_maximum_bignum_boundary() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let max_count = etf_integer(OTP_MAX_BIGNUM_BITS as i32);
+    let accepted_count = etf_integer((OTP_MAX_BIGNUM_BITS - 1) as i32);
+    let actual = etf_list(vec![
+        scenario.run_etf("bsl_result", vec![etf_integer(1), accepted_count.clone()]),
+        scenario.run_etf("bsl_result", vec![etf_max_bignum(false), etf_integer(0)]),
+        scenario.run_etf("bsl_result", vec![etf_integer(-1), accepted_count]),
+        scenario.run_etf("bsl_max_result", vec![etf_integer(-1), max_count.clone()]),
+        scenario.run_etf("bsl_guard", vec![etf_integer(1), max_count, etf_integer(0)]),
+    ]);
+    let expected = expected_bsl_max_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_bsl_max_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; maximum-width bsl oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);

@@ -38,6 +38,9 @@
     band_cost_run/3,
     bor_result/2,
     bor_guard/3,
+    bsl_result/2,
+    bsl_max_result/2,
+    bsl_guard/3,
     bxor_result/2,
     bxor_max_result/2,
     bxor_guard/3,
@@ -455,6 +458,54 @@ bor_result(Left, Right) ->
 bor_guard(Left, Right, Expected)
   when Left bor Right =:= Expected -> Expected;
 bor_guard(_, _, _) -> not_bor.
+
+%% Keep bsl/2's signed arbitrary-precision shift semantics observable through
+%% a real fixed GcBif2. The exceptional path preserves both original arguments
+%% and the exact public BIF frame.
+bsl_result(Left, Right) ->
+    try Left bsl Right of
+        Value -> {ok, Value}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [SeenLeft, SeenRight], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        SeenLeft,
+                        SeenRight,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% Maximum-width failures must retain both original arguments in their frames.
+%% Verify that before compacting the otherwise half-megabyte argument.
+bsl_max_result(Left, Right) ->
+    try Left bsl Right of
+        _ -> unexpected_success
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{erlang, 'bsl', [SeenLeft, SeenRight], [{error_info, Info}]} | _]
+                  when SeenLeft =:= Left,
+                       SeenRight =:= Right,
+                       Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        erlang,
+                        'bsl',
+                        args_preserved,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% Invalid operands and overflowing shifts in guard position follow the fail
+%% label without materializing badarith or system_limit.
+bsl_guard(Left, Right, Expected)
+  when Left bsl Right =:= Expected -> Expected;
+bsl_guard(_, _, _) -> not_bsl.
 
 %% Keep bxor/2's arbitrary-precision signed semantics observable through a
 %% real fixed GcBif2. The exceptional path preserves both original arguments
