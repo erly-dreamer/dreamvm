@@ -30,7 +30,7 @@ current_debt_loci = 0
 
 [[category]]
 name = "owning-term"
-current_debt_loci = 5711
+current_debt_loci = 5708
 
 [[debt]]
 profile = "selected-beam"
@@ -7086,30 +7086,6 @@ category = "owning-term"
 path = "crates/dreamvm-bif-erlang/src/binary_mod.rs"
 owner = "dreamvm_bif_erlang::binary_mod::fn split_inner[0]"
 ast_path = "body/owning-term[4]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-bif-erlang/src/bitwise.rs"
-owner = "dreamvm_bif_erlang::bitwise::fn bif_bor[0]"
-ast_path = "body/owning-term[0]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-bif-erlang/src/bitwise.rs"
-owner = "dreamvm_bif_erlang::bitwise::fn bif_bor[0]"
-ast_path = "body/owning-term[1]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-bif-erlang/src/bitwise.rs"
-owner = "dreamvm_bif_erlang::bitwise::fn bif_bor[0]"
-ast_path = "body/owning-term[2]"
 construct = "Term"
 
 [[debt]]

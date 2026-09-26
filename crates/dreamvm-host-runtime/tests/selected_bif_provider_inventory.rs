@@ -25,6 +25,7 @@ fn final_selected_table_resolves_every_explicitly_anchored_provider_family() {
         ("erlang-abs", "erlang", "abs", 1),
         ("erlang-bitwise", "erlang", "band", 2),
         ("erlang-bnot", "erlang", "bnot", 1),
+        ("erlang-bor", "erlang", "bor", 2),
         ("erlang-bxor", "erlang", "bxor", 2),
         ("erlang-byte-size", "erlang", "byte_size", 1),
         ("erlang-div", "erlang", "div", 2),
@@ -158,6 +159,23 @@ fn selected_band_is_public_stateless_cost_two_provider() {
     let entry = table
         .entry_view(BifRef::new(band.index()))
         .expect("inspect selected erlang:band/2 registration");
+    assert_eq!(entry.cost_model.constant(), Some(2));
+    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+}
+
+#[test]
+fn selected_bor_is_public_stateless_cost_two_provider() {
+    let table = dreamvm::build_bif_table();
+    let bor = table
+        .lookup("erlang", "bor", 2)
+        .expect("selected erlang:bor/2 provider");
+    assert_eq!(
+        table.resolve_bif(&atom("erlang"), &atom("bor"), 2),
+        Some(bor),
+    );
+    let entry = table
+        .entry_view(BifRef::new(bor.index()))
+        .expect("inspect selected erlang:bor/2 registration");
     assert_eq!(entry.cost_model.constant(), Some(2));
     assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
 }

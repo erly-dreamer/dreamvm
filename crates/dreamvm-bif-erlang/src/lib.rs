@@ -215,6 +215,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         arith::bif_mul_selected_shim as *const (),
         bitwise::bif_band_selected_shim as *const (),
         bitwise::bif_bnot_selected_shim as *const (),
+        bitwise::bif_bor_selected_shim as *const (),
         bitwise::bif_bxor_selected_shim as *const (),
         binary_mod::bif_binary_longest_common_prefix_1_selected_shim as *const (),
         checksum::bif_crc32_1_selected_shim as *const (),

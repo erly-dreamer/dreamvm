@@ -159,6 +159,7 @@ fn selected_bitwise_install_exception(rejection: NativeCallInstallRejection) -> 
 // ---------------------------------------------------------------------------
 
 /// `erlang:bor/2` -- bitwise OR.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bor", arity = 2, cost = 2)]
 pub fn bif_bor(a: Term, b: Term) -> Result<Term, Exception> {
     match (a.view(), b.view()) {
@@ -168,6 +169,77 @@ pub fn bif_bor(a: Term, b: Term) -> Result<Term, Exception> {
             _ => Err(Exception::badarith_no_interner()),
         },
     }
+}
+
+/// Selected lexical `erlang:bor/2` implementation.
+///
+/// Both operands are classified before either arbitrary-precision value is
+/// projected. `num_bigint` applies the same infinite two's-complement law as
+/// OTP's `big_bor`, and OR cannot produce a value wider than its widest valid
+/// operand.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "bor", arity = 2, cost = 2)]
+pub fn bif_bor_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let operands = args.with_term_ref_pair(0, 1, |left, right| {
+        let left_class = left.class()?;
+        let right_class = right.class()?;
+        if left_class != LexicalTermClass::Integer || right_class != LexicalTermClass::Integer {
+            return Ok(SelectedBorOperands::Badarith);
+        }
+        match (left.as_number()?, right.as_number()?) {
+            (Some(TermNumber::Integer(left)), Some(TermNumber::Integer(right))) => {
+                Ok(SelectedBorOperands::Integers(left, right))
+            }
+            _ => Ok(SelectedBorOperands::InvariantMismatch),
+        }
+    });
+    let (left, right) = match operands {
+        Ok(Ok(SelectedBorOperands::Integers(left, right))) => (left, right),
+        Ok(Ok(SelectedBorOperands::Badarith)) => {
+            return selected_bitwise_exception(call, ExceptionSpec::Badarith);
+        }
+        Ok(Ok(SelectedBorOperands::InvariantMismatch)) => {
+            return selected_bitwise_exception(call, ExceptionSpec::RustPanic);
+        }
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_bitwise_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+            | RegionSetTermProjectionRejection::TraversalControlMismatch,
+        )) => return selected_bitwise_exception(call, ExceptionSpec::RustPanic),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_bitwise_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => return selected_bitwise_exception(call, ExceptionSpec::RustPanic),
+    };
+
+    let result = left | right;
+    match call.return_built(args, &[], move |builder| {
+        let value = builder.bigint(result)?;
+        builder.select(value)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            selected_bitwise_exception(call, selected_bitwise_install_exception(rejection))
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedBorOperands {
+    Integers(NumBigInt, NumBigInt),
+    Badarith,
+    InvariantMismatch,
 }
 
 // ---------------------------------------------------------------------------

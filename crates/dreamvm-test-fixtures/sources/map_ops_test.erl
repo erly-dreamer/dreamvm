@@ -34,6 +34,8 @@
     band_result/2,
     band_guard/3,
     band_cost_run/3,
+    bor_result/2,
+    bor_guard/3,
     bxor_result/2,
     bxor_max_result/2,
     bxor_guard/3,
@@ -398,6 +400,33 @@ band_loop(0, _, _) -> ok;
 band_loop(Repeat, Left, Right) ->
     _ = Left band Right,
     band_loop(Repeat - 1, Left, Right).
+
+%% Keep bor/2's arbitrary-precision signed semantics observable through a
+%% real fixed GcBif2. The exceptional path preserves both original arguments
+%% and the exact public BIF frame.
+bor_result(Left, Right) ->
+    try Left bor Right of
+        Value -> {ok, Value}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [SeenLeft, SeenRight], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        SeenLeft,
+                        SeenRight,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% Invalid bor/2 operands in guard position follow the fail label without
+%% materializing the expression form's badarith terminal.
+bor_guard(Left, Right, Expected)
+  when Left bor Right =:= Expected -> Expected;
+bor_guard(_, _, _) -> not_bor.
 
 %% Keep bxor/2's arbitrary-precision signed semantics observable through a
 %% real fixed GcBif2. The exceptional path preserves both original arguments
