@@ -22,6 +22,7 @@ fn final_selected_table_resolves_every_explicitly_anchored_provider_family() {
         ("asn1-ber", "asn1rt_nif", "decode_ber_tlv", 1),
         ("asn1-per", "asn1rt_nif", "encode_per_complete", 1),
         ("erlang-arithmetic", "erlang", "+", 2),
+        ("erlang-abs", "erlang", "abs", 1),
         ("erlang-bitwise", "erlang", "band", 2),
         ("erlang-bxor", "erlang", "bxor", 2),
         ("erlang-byte-size", "erlang", "byte_size", 1),
@@ -73,6 +74,23 @@ fn final_selected_table_resolves_every_explicitly_anchored_provider_family() {
         table.process_bif_index(node_one).is_some(),
         "the node/1 Bif1 sentinel must name a real selected process-table slot",
     );
+}
+
+#[test]
+fn selected_abs_is_public_stateless_cost_one_provider() {
+    let table = dreamvm::build_bif_table();
+    let abs = table
+        .lookup("erlang", "abs", 1)
+        .expect("selected erlang:abs/1 provider");
+    assert_eq!(
+        table.resolve_bif(&atom("erlang"), &atom("abs"), 1),
+        Some(abs),
+    );
+    let entry = table
+        .entry_view(BifRef::new(abs.index()))
+        .expect("inspect selected erlang:abs/1 registration");
+    assert_eq!(entry.cost_model.constant(), Some(1));
+    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
 }
 
 #[test]

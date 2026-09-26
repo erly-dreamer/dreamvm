@@ -24,7 +24,7 @@
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome, TermNumber,
+    NativeOutcome, TermIntegerSignMagnitude, TermNumber,
 };
 use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -840,7 +840,8 @@ pub fn bif_rem(a: Term, b: Term) -> Result<Term, Exception> {
 /// (with bignum promotion so `abs(i64::MIN)` doesn't overflow); positive
 /// integers pass through. Floats use `f64::abs`. Any other type is badarg.
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_misc.c::abs_1`.
+/// OTP source: `erts/emulator/beam/erl_bif_guard.c::abs_1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "abs", arity = 1, cost = 1)]
 pub fn bif_abs(a: Term) -> Result<Term, Exception> {
     match a.view() {
@@ -860,6 +861,118 @@ pub fn bif_abs(a: Term) -> Result<Term, Exception> {
         ReprView::Float(f) => Ok(Term::float(f.abs())),
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// Selected lexical `erlang:abs/1` implementation.
+///
+/// Nonnegative integers and positive-sign floats retain argument identity.
+/// Negative integers are rebuilt from their complete arbitrary-precision
+/// magnitude, while negative floats and negative zero are rebuilt as their
+/// positive IEEE value. Non-numbers raise `badarg`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "abs", arity = 1, cost = 1)]
+pub fn bif_abs_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let classification = args.with_term_ref(0, |value| value.integer_sign_magnitude());
+    let classification = match classification {
+        Ok(Ok(classification)) => classification,
+        Ok(Err(rejection)) => {
+            return selected_abs_exception(call, selected_projection_exception(rejection));
+        }
+        Err(rejection) => {
+            return selected_abs_exception(call, selected_access_exception(rejection));
+        }
+    };
+
+    match classification {
+        TermIntegerSignMagnitude::Nonnegative(_) | TermIntegerSignMagnitude::PositiveOverflow => {
+            selected_abs_return_argument(call, args)
+        }
+        TermIntegerSignMagnitude::Negative(_) | TermIntegerSignMagnitude::NegativeOverflow => {
+            let number = selected_abs_number(call, args);
+            let TermNumber::Integer(value) = (match number {
+                Ok(number) => number,
+                Err(outcome) => return outcome,
+            }) else {
+                return selected_abs_exception(call, ExceptionSpec::RustPanic);
+            };
+            selected_abs_return_built(call, args, TermNumber::Integer(-value))
+        }
+        TermIntegerSignMagnitude::Float => {
+            let number = selected_abs_number(call, args);
+            let TermNumber::Float(value) = (match number {
+                Ok(number) => number,
+                Err(outcome) => return outcome,
+            }) else {
+                return selected_abs_exception(call, ExceptionSpec::RustPanic);
+            };
+            if value.is_sign_positive() {
+                selected_abs_return_argument(call, args)
+            } else {
+                selected_abs_return_built(call, args, TermNumber::Float(value.abs()))
+            }
+        }
+        TermIntegerSignMagnitude::NotInteger => selected_abs_exception(call, ExceptionSpec::Badarg),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_abs_number<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> Result<TermNumber, NativeOutcome<'call>> {
+    match args.with_term_ref(0, |value| value.as_number()) {
+        Ok(Ok(Some(number))) => Ok(number),
+        Ok(Ok(None)) => Err(selected_abs_exception(call, ExceptionSpec::RustPanic)),
+        Ok(Err(rejection)) => Err(selected_abs_exception(
+            call,
+            selected_projection_exception(rejection),
+        )),
+        Err(rejection) => Err(selected_abs_exception(
+            call,
+            selected_access_exception(rejection),
+        )),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_abs_return_argument<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    match call.return_argument(args, 0) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_abs_exception(call, selected_install_exception(rejection)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_abs_return_built<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    number: TermNumber,
+) -> NativeOutcome<'call> {
+    match call.return_built(args, &[], move |builder| {
+        let value = match number {
+            TermNumber::Integer(value) => builder.bigint(value)?,
+            TermNumber::Float(value) => builder.float(value)?,
+        };
+        builder.select(value)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_abs_exception(call, selected_install_exception(rejection)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_abs_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected abs projection leaves the exception terminal available")
 }
 
 /// `erlang:ceil/1` -- round toward +infinity.

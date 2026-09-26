@@ -22,6 +22,8 @@
     byte_size_tail_3/1,
     byte_size_tail_9/1,
     byte_size_guard/1,
+    abs_result/1,
+    abs_guard/2,
     band_result/2,
     band_guard/3,
     band_cost_run/3,
@@ -222,6 +224,31 @@ byte_size_tail_9(<<_:7, Tail/bitstring>>) -> erlang:byte_size(Tail).
 %% the expression form's badarg terminal.
 byte_size_guard(Value) when byte_size(Value) =:= 2 -> two_bytes;
 byte_size_guard(_) -> not_bitstring.
+
+%% Keep abs/1's integer, bignum, and float semantics observable through a
+%% real fixed GcBif1. The exceptional path preserves the original argument
+%% and exact public BIF frame.
+abs_result(Value) ->
+    try erlang:abs(Value) of
+        Absolute -> {ok, Absolute}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [Argument], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        Argument,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% A rejected abs/1 guard follows its fail label without materializing the
+%% expression form's badarg terminal.
+abs_guard(Value, Expected) when abs(Value) =:= Expected -> Expected;
+abs_guard(_, _) -> not_abs.
 
 %% Keep band/2's arbitrary-precision signed semantics observable through a
 %% real fixed GcBif2. The exceptional path preserves both original arguments
