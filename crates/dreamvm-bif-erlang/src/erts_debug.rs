@@ -698,22 +698,25 @@ mod tests {
         );
     }
 
-    /// An unshared term sizes the same either way; a shared one does not.
-    ///
-    /// The second half is the whole point: `flat_size/1` counts occurrences and
-    /// `size_shared/1` counts distinct nodes, so a term reachable by two paths
-    /// must differ between them. Verified against OTP 29.0.5, which answers 60
-    /// and 3 145 725 for the depth-20 form of the same shape.
     #[test]
-    fn size_shared_counts_a_shared_subterm_once() {
+    fn size_shared_matches_flat_size_for_an_unshared_term() {
         let plain = Term::tuple(vec![Term::int(1), Term::int(2)]);
         assert_eq!(
             bif_erts_debug_flat_size_1_inner(plain.clone()).unwrap(),
             bif_erts_debug_size_shared_1_inner(plain).unwrap(),
             "a term with no sharing sizes identically either way"
         );
+    }
 
-        // `X = {1, 2}, {X, X}` -- one inner tuple, reachable twice.
+    /// `flat_size/1` counts occurrences while `size_shared/1` counts nodes.
+    ///
+    /// The unsafe-arena representation preserves compound identity across a
+    /// clone, so this construction contains one inner tuple reachable by two
+    /// paths, as in the corresponding OTP term graph.
+    #[cfg(feature = "unsafe-arena")]
+    #[test]
+    fn size_shared_counts_a_shared_subterm_once() {
+        // `X = {1, 2}, {X, X}` has one inner tuple reachable twice.
         let inner = Term::tuple(vec![Term::int(1), Term::int(2)]);
         let outer = Term::tuple(vec![inner.clone(), inner]);
         let flat = bif_erts_debug_flat_size_1_inner(outer.clone()).unwrap();
