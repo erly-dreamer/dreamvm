@@ -35,6 +35,8 @@
     div_guard/3,
     is_map_key_result/2,
     is_map_key_guard/2,
+    map_get_result/2,
+    map_get_guard/3,
     exact_key/3,
     check_map/1,
     call_assoc_key/3,
@@ -415,6 +417,33 @@ is_map_key_result(Key, Map) ->
 %% without materializing the expression form's badmap terminal.
 is_map_key_guard(Key, Map) when erlang:is_map_key(Key, Map) -> present;
 is_map_key_guard(_, _) -> absent.
+
+%% Keep map_get/2's exact returned value, badkey, and badmap behavior
+%% observable through the real fixed non-GC Bif2. The exceptional paths
+%% preserve both original arguments and the exact public BIF frame.
+map_get_result(Key, Map) ->
+    try erlang:map_get(Key, Map) of
+        Value -> {ok, Value}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [SeenKey, SeenMap], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        SeenKey,
+                        SeenMap,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% A missing key or nonmap source in guard position follows the fail label
+%% without materializing the expression form's badkey or badmap terminal.
+map_get_guard(Key, Map, Expected)
+  when erlang:map_get(Key, Map) =:= Expected -> Expected;
+map_get_guard(_, _, _) -> absent.
 
 %% put_map_assoc: insert/update unconditionally
 assoc_key(Map, Key, Value) ->

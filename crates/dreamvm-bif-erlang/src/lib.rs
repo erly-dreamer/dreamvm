@@ -222,6 +222,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         stdlib::bif_element_selected_shim as *const (),
         stdlib::bif_is_map_key_selected_shim as *const (),
         stdlib::bif_length_selected_shim as *const (),
+        stdlib::bif_map_get_selected_shim as *const (),
         stdlib::bif_map_size_selected_shim as *const (),
         term_to_binary::bif_term_to_binary_1_selected_shim as *const (),
         trace::bif_trace_delivered_selected_shim as *const (),
