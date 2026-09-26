@@ -27,7 +27,7 @@ use dreamvm_term::Term;
 use dreamvm_term::{BifResolver, OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_test_harness::Harness;
-use erly_etf::{BigInt as EtfBigInt, Sign as EtfSign, Term as EtfTerm};
+use erly_etf::{BigInt as EtfBigInt, BitBinary as EtfBitBinary, Sign as EtfSign, Term as EtfTerm};
 use erly_symbols::Atom;
 
 const FIXTURE: &str = "map_ops_test";
@@ -106,6 +106,16 @@ fn fixture_bif_table() -> BifTable {
             )
             .is_some(),
         "selected not proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"is_integer").expect("is_integer atom"),
+                1,
+            )
+            .is_some(),
+        "selected is_integer proof must use the production provider, not the fixture fallback",
     );
     assert!(
         table
@@ -465,6 +475,70 @@ fn expected_not_rows() -> EtfTerm {
         etf_atom("not_boolean"),
         etf_atom("not_boolean"),
     ])
+}
+
+fn is_integer_expression_cases() -> Vec<(EtfTerm, bool)> {
+    vec![
+        (etf_integer(0), true),
+        (etf_integer(17), true),
+        (etf_integer(-17), true),
+        (etf_power_of_two(59, false), true),
+        (etf_power_of_two(80, false), true),
+        (etf_power_of_two(80, true), true),
+        (etf_float(1.5), false),
+        (etf_atom("ok"), false),
+        (EtfTerm::Nil, false),
+        (etf_list(vec![etf_atom("item")]), false),
+        (
+            EtfTerm::List {
+                elements: vec![etf_atom("head")],
+                tail: Box::new(etf_atom("tail")),
+            },
+            false,
+        ),
+        (
+            EtfTerm::Tuple(vec![etf_atom("tuple"), etf_integer(42)]),
+            false,
+        ),
+        (
+            EtfTerm::Map(vec![(etf_atom("key"), etf_atom("value"))]),
+            false,
+        ),
+        (EtfTerm::Binary(vec![1, 2, 3]), false),
+        (
+            EtfTerm::BitBinary(
+                EtfBitBinary::new(vec![0b1010_0000], 3).expect("valid three-bit bitstring"),
+            ),
+            false,
+        ),
+    ]
+}
+
+fn expected_is_integer_rows() -> EtfTerm {
+    let mut rows = is_integer_expression_cases()
+        .into_iter()
+        .map(|(_, is_integer)| etf_atom(if is_integer { "true" } else { "false" }))
+        .collect::<Vec<_>>();
+    rows.extend([
+        etf_atom("integer"),
+        etf_atom("integer"),
+        etf_atom("not_integer"),
+        etf_atom("not_integer"),
+        etf_atom("not_integer"),
+    ]);
+    etf_list(rows)
+}
+
+fn is_integer_guard_cases() -> Vec<EtfTerm> {
+    vec![
+        etf_power_of_two(80, false),
+        etf_integer(-17),
+        etf_float(1.5),
+        EtfTerm::Tuple(vec![etf_atom("tuple"), etf_integer(42)]),
+        EtfTerm::BitBinary(
+            EtfBitBinary::new(vec![0b1010_0000], 3).expect("valid three-bit bitstring"),
+        ),
+    ]
 }
 
 fn expected_abs_badarg(argument: EtfTerm) -> EtfTerm {
@@ -1990,6 +2064,58 @@ fn run_not_pinned_otp() -> Option<EtfTerm> {
     Some(erly_etf::decode_with_prefix(&output.stdout).expect("OTP not oracle emits one ETF list"))
 }
 
+fn run_is_integer_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         P59 = 1 bsl 59, P80 = 1 bsl 80, \
+         Improper = [head|tail], Tuple = {{tuple,42}}, Map = #{{key=>value}}, \
+         Result = [map_ops_test:is_integer_result(0), \
+                   map_ops_test:is_integer_result(17), \
+                   map_ops_test:is_integer_result(-17), \
+                   map_ops_test:is_integer_result(P59), \
+                   map_ops_test:is_integer_result(P80), \
+                   map_ops_test:is_integer_result(-P80), \
+                   map_ops_test:is_integer_result(1.5), \
+                   map_ops_test:is_integer_result(ok), \
+                   map_ops_test:is_integer_result([]), \
+                   map_ops_test:is_integer_result([item]), \
+                   map_ops_test:is_integer_result(Improper), \
+                   map_ops_test:is_integer_result(Tuple), \
+                   map_ops_test:is_integer_result(Map), \
+                   map_ops_test:is_integer_result(<<1,2,3>>), \
+                   map_ops_test:is_integer_result(<<5:3>>), \
+                   map_ops_test:is_integer_guard(P80), \
+                   map_ops_test:is_integer_guard(-17), \
+                   map_ops_test:is_integer_guard(1.5), \
+                   map_ops_test:is_integer_guard(Tuple), \
+                   map_ops_test:is_integer_guard(<<5:3>>)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP is_integer oracle");
+    assert!(
+        output.status.success(),
+        "OTP is_integer oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP is_integer oracle emits one ETF list"),
+    )
+}
+
 fn run_abs_pinned_otp() -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -3194,6 +3320,41 @@ fn default_not_matches_pinned_otp_for_booleans_badarg_and_guards() {
     assert_eq!(etf_list(actual), expected);
     let Some(pinned) = run_not_pinned_otp() else {
         eprintln!("pinned OTP unavailable; not oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_is_integer_matches_pinned_otp_for_value_and_guard_routes() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("is_integer argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, argument: EtfTerm) -> EtfTerm {
+        let value = run_default(harness, FIXTURE, function, &[to_dream(&argument)]);
+        dreamvm_etf::dream_to_etf(&value).expect("default is_integer result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let mut actual = is_integer_expression_cases()
+        .into_iter()
+        .map(|(argument, _)| run(&mut harness, "is_integer_result", argument))
+        .collect::<Vec<_>>();
+    actual.extend(
+        is_integer_guard_cases()
+            .into_iter()
+            .map(|argument| run(&mut harness, "is_integer_guard", argument)),
+    );
+
+    let expected = expected_is_integer_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_is_integer_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; is_integer oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);
@@ -4539,6 +4700,9 @@ impl Scenario {
         let not_bif = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("not"), 1)
             .expect("selected not/1 provider");
+        let is_integer = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("is_integer"), 1)
+            .expect("selected is_integer/1 provider");
         let abs = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("abs"), 1)
             .expect("selected abs/1 provider");
@@ -4636,6 +4800,26 @@ impl Scenario {
                             if *bif == not_bif && *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "not_guard/2 must retain its Bif1 fail-label route",
+            );
+            assert!(
+                function_body(&module, "is_integer_result", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::Bif1 { bif, fail, .. }
+                            if *bif == is_integer && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "is_integer_result/1 must retain its fixed non-GC Bif1 value route",
+            );
+            assert!(
+                function_body(&module, "is_integer_guard", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::IsInteger { fail, .. }
+                            if *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "is_integer_guard/1 must retain its separate IsInteger fail-label route",
             );
             assert!(
                 function_body(&module, "abs_result", 1)
@@ -5346,6 +5530,29 @@ fn selected_not_matches_pinned_otp_for_booleans_badarg_and_guards() {
     assert_eq!(etf_list(actual), expected);
     let Some(pinned) = run_not_pinned_otp() else {
         eprintln!("pinned OTP unavailable; not oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_is_integer_matches_pinned_otp_for_value_and_guard_routes() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let mut actual = is_integer_expression_cases()
+        .into_iter()
+        .map(|(argument, _)| scenario.run_etf("is_integer_result", vec![argument]))
+        .collect::<Vec<_>>();
+    actual.extend(
+        is_integer_guard_cases()
+            .into_iter()
+            .map(|argument| scenario.run_etf("is_integer_guard", vec![argument])),
+    );
+
+    let expected = expected_is_integer_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_is_integer_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; is_integer oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);

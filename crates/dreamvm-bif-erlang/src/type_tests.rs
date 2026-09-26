@@ -13,9 +13,16 @@
 //! term-level helper, not both sites.
 
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
+    NativeOutcome,
+};
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{
+    LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
+};
 
 // ---------------------------------------------------------------------------
 // Internal helper
@@ -41,12 +48,79 @@ fn bool_term(v: bool) -> Term {
 /// Never raises. BEAM's `is_integer/1` covers both small integers (`Int`)
 /// and bignums (`BigInt`).
 ///
-/// OTP source: `erl_bif_op.c` line 149 (`is_integer_1`):
+/// OTP source: `erts/emulator/beam/erl_bif_op.c::is_integer_1`:
 /// `if (is_integer(BIF_ARG_1)) BIF_RET(am_true);` where `is_integer` macro
 /// covers both `is_small` and `is_big` (bignum header check).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_integer", arity = 1, cost = 1)]
 pub fn bif_is_integer(term: Term) -> Result<Term, Exception> {
     Ok(bool_term(term.is_integer()))
+}
+
+/// Selected lexical `erlang:is_integer/1` implementation.
+///
+/// The lexical term class distinguishes both immediate and arbitrary-precision
+/// integers without projecting or copying their numeric value. Every other
+/// term class returns `false`; this type test never raises a user exception.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_integer", arity = 1, cost = 1)]
+pub fn bif_is_integer_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let is_integer = match args.with_term_ref(0, |value| value.class()) {
+        Ok(Ok(class)) => class == LexicalTermClass::Integer,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_is_integer_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+            | RegionSetTermProjectionRejection::TraversalControlMismatch,
+        )) => return selected_is_integer_exception(call, ExceptionSpec::RustPanic),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_is_integer_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => return selected_is_integer_exception(call, ExceptionSpec::RustPanic),
+    };
+
+    match call.return_bool(args, is_integer) {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_is_integer_install_failure(call, failure),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_integer_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_is_integer_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_integer_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected is_integer terminal leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------

@@ -28,6 +28,8 @@
     byte_size_guard/1,
     not_result/1,
     not_guard/2,
+    is_integer_result/1,
+    is_integer_guard/1,
     abs_result/1,
     abs_guard/2,
     neg_result/1,
@@ -329,6 +331,15 @@ not_result(Value) ->
 %% the expression form's badarg terminal.
 not_guard(Value, Expected) when (not Value) =:= Expected -> Expected;
 not_guard(_, _) -> not_boolean.
+
+%% Keep the value-producing is_integer/1 form as a real fixed Bif1. The
+%% separate guarded clause must remain the IsInteger test opcode so the two
+%% compiler routes share the same small-or-bignum semantics.
+is_integer_result(Value) ->
+    erlang:is_integer(Value).
+
+is_integer_guard(Value) when is_integer(Value) -> integer;
+is_integer_guard(_) -> not_integer.
 
 %% Keep abs/1's integer, bignum, and float semantics observable through a
 %% real fixed GcBif1. The exceptional path preserves the original argument
