@@ -1418,16 +1418,107 @@ pub fn bif_min_selected<'call>(
 // erlang:and/2
 // ---------------------------------------------------------------------------
 
-/// `erlang:and/2` -- boolean AND.
+/// `erlang:and/2` - boolean AND.
 ///
 /// Raises `error:badarg` if either argument is not a boolean atom.
 ///
-/// OTP source: `bif.c` `and_2`.
+/// OTP source: `erts/emulator/beam/erl_bif_op.c::and_2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "and", arity = 2, cost = 1)]
 pub fn bif_and(a: Term, b: Term) -> Result<Term, Exception> {
     let av = bool_val(&a)?;
     let bv = bool_val(&b)?;
     Ok(bool_term(av && bv))
+}
+
+/// Selected lexical `erlang:and/2` implementation.
+///
+/// Both operands are projected before their canonical `true` or `false`
+/// spelling is checked. This is strict Boolean AND rather than short-circuit
+/// `andalso`: a non-Boolean right operand raises `badarg` even when the left
+/// operand is `false`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "and", arity = 2, cost = 1)]
+pub fn bif_and_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let conjunction = match args
+        .with_term_ref_pair(0, 1, |left, right| (left.as_atom(), right.as_atom()))
+    {
+        Ok((Ok(Some(left)), Ok(Some(right)))) => match (left.as_str(), right.as_str()) {
+            ("true", "true") => true,
+            ("true" | "false", "true" | "false") => false,
+            _ => return selected_and_exception(call, ExceptionSpec::Badarg),
+        },
+        Ok((Ok(_), Ok(_))) => return selected_and_exception(call, ExceptionSpec::Badarg),
+        Ok(
+            (Err(RegionSetTermProjectionRejection::Allocation), _)
+            | (_, Err(RegionSetTermProjectionRejection::Allocation)),
+        ) => {
+            return selected_and_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(
+            (
+                Err(
+                    RegionSetTermProjectionRejection::OwnerStorageMalformed
+                    | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+                    | RegionSetTermProjectionRejection::TraversalControlMismatch,
+                ),
+                _,
+            )
+            | (
+                _,
+                Err(
+                    RegionSetTermProjectionRejection::OwnerStorageMalformed
+                    | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+                    | RegionSetTermProjectionRejection::TraversalControlMismatch,
+                ),
+            ),
+        ) => return selected_and_exception(call, ExceptionSpec::RustPanic),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_and_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => return selected_and_exception(call, ExceptionSpec::RustPanic),
+    };
+
+    match call.return_bool(args, conjunction) {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_and_install_failure(call, failure),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_and_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_and_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_and_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected and terminal leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------

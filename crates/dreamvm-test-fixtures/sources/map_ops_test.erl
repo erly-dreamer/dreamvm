@@ -28,6 +28,8 @@
     byte_size_guard/1,
     not_result/1,
     not_guard/2,
+    and_result/2,
+    and_guard/3,
     is_integer_result/1,
     is_integer_guard/1,
     abs_result/1,
@@ -331,6 +333,33 @@ not_result(Value) ->
 %% the expression form's badarg terminal.
 not_guard(Value, Expected) when (not Value) =:= Expected -> Expected;
 not_guard(_, _) -> not_boolean.
+
+%% Keep strict and/2 observable through a real fixed Bif2. Both operands must
+%% be exact booleans, so false on either side does not skip validation of the
+%% other operand. The exceptional path preserves both original arguments.
+and_result(Left, Right) ->
+    try Left and Right of
+        Result -> {ok, Result}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [SeenLeft, SeenRight], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        SeenLeft,
+                        SeenRight,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% Invalid values in guard position follow the fail label, including the
+%% strict false-and-invalid and invalid-and-false cases.
+and_guard(Left, Right, Expected)
+  when (Left and Right) =:= Expected -> Expected;
+and_guard(_, _, _) -> not_boolean.
 
 %% Keep the value-producing is_integer/1 form as a real fixed Bif1. The
 %% separate guarded clause must remain the IsInteger test opcode so the two
