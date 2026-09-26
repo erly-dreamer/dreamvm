@@ -13,6 +13,8 @@
     flat_gc_replace/2,
     gc_overlay/2,
     gc_requester/1,
+    hd_result/1,
+    hd_guard/2,
     map_size_result/1,
     map_size_guard/1,
     element_result/2,
@@ -153,6 +155,31 @@ gc_requester(Target) ->
     receive
         {garbage_collect, 93103, true} -> ok
     end.
+
+%% Keep hd/1's proper-list, improper-list, and badarg semantics observable
+%% through a real fixed Bif1. The exceptional path preserves the original
+%% argument and exact public BIF frame.
+hd_result(Value) ->
+    try erlang:hd(Value) of
+        Head -> {ok, Head}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [Argument], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        Argument,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% An empty list or nonlist in guard position follows the fail label without
+%% materializing the expression form's badarg terminal.
+hd_guard(Value, Expected) when hd(Value) =:= Expected -> Expected;
+hd_guard(_, _) -> not_hd.
 
 %% Keep both the successful and exceptional map_size/1 paths observable from
 %% real bytecode. The selected scheduler differential supplies empty, Flat,

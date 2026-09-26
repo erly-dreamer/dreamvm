@@ -28,6 +28,7 @@ fn final_selected_table_resolves_every_explicitly_anchored_provider_family() {
         ("erlang-byte-size", "erlang", "byte_size", 1),
         ("erlang-div", "erlang", "div", 2),
         ("erlang-element", "erlang", "element", 2),
+        ("erlang-hd", "erlang", "hd", 1),
         ("erlang-is-map-key", "erlang", "is_map_key", 2),
         ("erlang-map-get", "erlang", "map_get", 2),
         ("erlang-map-size", "erlang", "map_size", 1),
@@ -94,6 +95,20 @@ fn selected_abs_is_public_stateless_cost_one_provider() {
     let entry = table
         .entry_view(BifRef::new(abs.index()))
         .expect("inspect selected erlang:abs/1 registration");
+    assert_eq!(entry.cost_model.constant(), Some(1));
+    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+}
+
+#[test]
+fn selected_hd_is_public_stateless_cost_one_provider() {
+    let table = dreamvm::build_bif_table();
+    let hd = table
+        .lookup("erlang", "hd", 1)
+        .expect("selected erlang:hd/1 provider");
+    assert_eq!(table.resolve_bif(&atom("erlang"), &atom("hd"), 1), Some(hd),);
+    let entry = table
+        .entry_view(BifRef::new(hd.index()))
+        .expect("inspect selected erlang:hd/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
     assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
 }

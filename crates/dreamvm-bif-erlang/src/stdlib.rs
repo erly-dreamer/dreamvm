@@ -171,14 +171,83 @@ fn bool_term(b: bool) -> Term {
 ///
 /// Raises `error:badarg` if the argument is not a non-empty list (cons cell).
 ///
-/// OTP source: `bif.c` `hd_1`: `if (is_nil(BIF_ARG_1) || is_not_list(BIF_ARG_1))
-/// BIF_ERROR(BIF_P, BADARG); BIF_RET(CAR(list_val(BIF_ARG_1)));`
+/// OTP source: `erts/emulator/beam/bif.c` `hd_1`: reject when
+/// `is_not_list(BIF_ARG_1)`, otherwise return `CAR(list_val(BIF_ARG_1))`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "hd", arity = 1, cost = 1)]
 pub fn bif_hd(list: Term) -> Result<Term, Exception> {
     match list.view() {
         ReprView::Cons(cell_h, _cell_t) => Ok(cell_h.clone()),
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// Selected lexical `erlang:hd/1` implementation.
+///
+/// The cons projection lends the exact head under the argument owner, and the
+/// destination-owned return terminal roots that child without adapting an
+/// owning [`Term`]. The tail word is validated with the cons cell, but its
+/// term class and value are unconstrained, matching OTP's acceptance of
+/// improper lists.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "hd", arity = 1, cost = 1)]
+pub fn bif_hd_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let terminal = args.with_term_ref(0, |list| {
+        list.with_cons(|head, _tail| call.return_term(head))
+    });
+    match terminal {
+        Ok(Ok(Some(Ok(outcome)))) => outcome,
+        Ok(Ok(Some(Err(failure)))) => selected_hd_install_failure(call, failure),
+        Ok(Ok(None)) => selected_hd_exception(call, ExceptionSpec::Badarg),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
+            selected_hd_exception(call, ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TraversalControlMismatch
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. },
+        )) => selected_hd_exception(call, ExceptionSpec::RustPanic),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            selected_hd_exception(call, ExceptionSpec::SystemLimit)
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => selected_hd_exception(call, ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_hd_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_hd_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_hd_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected hd terminal leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------

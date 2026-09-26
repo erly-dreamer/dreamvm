@@ -51,6 +51,16 @@ fn fixture_bif_table() -> BifTable {
         table
             .resolve_bif(
                 &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"hd").expect("hd atom"),
+                1,
+            )
+            .is_some(),
+        "selected hd proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
                 &Atom::from_utf8(b"map_size").expect("map_size atom"),
                 1,
             )
@@ -275,6 +285,53 @@ fn etf_list(elements: Vec<EtfTerm>) -> EtfTerm {
 
 fn etf_float(value: f64) -> EtfTerm {
     EtfTerm::Float(erly_etf::EtfFloat::try_from(value).expect("finite fixture float"))
+}
+
+fn hd_compound_head() -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("compound_head"),
+        etf_list(vec![
+            etf_integer(1),
+            EtfTerm::Tuple(vec![etf_atom("nested"), etf_integer(42)]),
+        ]),
+        etf_power_of_two(100, false),
+    ])
+}
+
+fn hd_improper_list() -> EtfTerm {
+    EtfTerm::List {
+        elements: vec![hd_compound_head()],
+        tail: Box::new(EtfTerm::Tuple(vec![
+            etf_atom("improper_tail"),
+            etf_list(vec![etf_atom("tail_value")]),
+        ])),
+    }
+}
+
+fn expected_hd_badarg(argument: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("badarg"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("hd"),
+            argument,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn expected_hd_rows() -> EtfTerm {
+    let nonlist = compound_non_integer();
+    etf_list(vec![
+        etf_ok(etf_atom("first")),
+        etf_ok(hd_compound_head()),
+        expected_hd_badarg(EtfTerm::Nil),
+        expected_hd_badarg(nonlist),
+        hd_compound_head(),
+        etf_atom("not_hd"),
+        etf_atom("not_hd"),
+    ])
 }
 
 fn expected_abs_badarg(argument: EtfTerm) -> EtfTerm {
@@ -1166,6 +1223,44 @@ fn run_pinned_otp() -> Option<String> {
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
 }
 
+fn run_hd_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         P100 = 1 bsl 100, \
+         Head = {{compound_head,[1,{{nested,42}}],P100}}, \
+         Improper = [Head|{{improper_tail,[tail_value]}}], \
+         Nonlist = {{not_integer,{{nested,42}}}}, \
+         Result = [map_ops_test:hd_result([first,second]), \
+                   map_ops_test:hd_result(Improper), \
+                   map_ops_test:hd_result([]), \
+                   map_ops_test:hd_result(Nonlist), \
+                   map_ops_test:hd_guard(Improper,Head), \
+                   map_ops_test:hd_guard([],missing), \
+                   map_ops_test:hd_guard(Nonlist,missing)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP hd oracle");
+    assert!(
+        output.status.success(),
+        "OTP hd oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(erly_etf::decode_with_prefix(&output.stdout).expect("OTP hd oracle emits one ETF list"))
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 fn run_map_size_pinned_otp() -> Option<String> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
@@ -1934,6 +2029,53 @@ fn default_get_map_elements_matches_pinned_otp() {
         output,
         "{10,20}\n{0,390}\n{10,{literal,value}}\n{literal,value}\n{absent,sentinel}\n{10,20}\n10\n{10,20}\n",
     );
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_hd_matches_pinned_otp_for_proper_improper_badarg_and_guards() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("hd argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
+        let args = args.iter().map(to_dream).collect::<Vec<_>>();
+        let value = run_default(harness, FIXTURE, function, &args);
+        dreamvm_etf::dream_to_etf(&value).expect("default hd result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let improper = hd_improper_list();
+    let head = hd_compound_head();
+    let nonlist = compound_non_integer();
+    let actual = etf_list(vec![
+        run(
+            &mut harness,
+            "hd_result",
+            &[etf_list(vec![etf_atom("first"), etf_atom("second")])],
+        ),
+        run(&mut harness, "hd_result", std::slice::from_ref(&improper)),
+        run(&mut harness, "hd_result", &[EtfTerm::Nil]),
+        run(&mut harness, "hd_result", std::slice::from_ref(&nonlist)),
+        run(&mut harness, "hd_guard", &[improper, head]),
+        run(
+            &mut harness,
+            "hd_guard",
+            &[EtfTerm::Nil, etf_atom("missing")],
+        ),
+        run(&mut harness, "hd_guard", &[nonlist, etf_atom("missing")]),
+    ]);
+
+    let expected = expected_hd_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_hd_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; hd oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -2755,6 +2897,9 @@ impl Scenario {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture))
             .unwrap_or_else(|error| panic!("parse {fixture}.beam: {error}"));
         let bif_table = fixture_bif_table();
+        let hd = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("hd"), 1)
+            .expect("selected hd/1 provider");
         let abs = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("abs"), 1)
             .expect("selected abs/1 provider");
@@ -2781,6 +2926,26 @@ impl Scenario {
             .expect("selected map_get/2 provider");
         let module: DreamModule = lower(&repr, &bif_table).expect("lower map fixture");
         if fixture == FIXTURE {
+            assert!(
+                function_body(&module, "hd_result", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::Bif1 { bif, fail, .. }
+                            if *bif == hd && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "hd_result/1 must retain its fixed Bif1 exception route",
+            );
+            assert!(
+                function_body(&module, "hd_guard", 2)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::Bif1 { bif, fail, .. }
+                            if *bif == hd && *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "hd_guard/2 must retain its Bif1 fail-label route",
+            );
             assert!(
                 function_body(&module, "abs_result", 1)
                     .iter()
@@ -3327,6 +3492,35 @@ fn selected_byte_size_matches_pinned_otp_for_binary_bitstring_badarg_and_guard()
         output,
         "{ok,0}\n{ok,3}\n3\n1\n2\n{error,badarg,{erlang,byte_size,{not_a_bitstring,{nested,42}},erl_erts_errors}}\ntwo_bytes\nnot_bitstring\n",
     );
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_hd_matches_pinned_otp_for_proper_improper_badarg_and_guards() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let improper = hd_improper_list();
+    let head = hd_compound_head();
+    let nonlist = compound_non_integer();
+    let actual = etf_list(vec![
+        scenario.run_etf(
+            "hd_result",
+            vec![etf_list(vec![etf_atom("first"), etf_atom("second")])],
+        ),
+        scenario.run_etf("hd_result", vec![improper.clone()]),
+        scenario.run_etf("hd_result", vec![EtfTerm::Nil]),
+        scenario.run_etf("hd_result", vec![nonlist.clone()]),
+        scenario.run_etf("hd_guard", vec![improper, head]),
+        scenario.run_etf("hd_guard", vec![EtfTerm::Nil, etf_atom("missing")]),
+        scenario.run_etf("hd_guard", vec![nonlist, etf_atom("missing")]),
+    ]);
+
+    let expected = expected_hd_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_hd_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; hd oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
