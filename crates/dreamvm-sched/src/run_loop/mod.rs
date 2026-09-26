@@ -85,6 +85,31 @@ const SCHED_TRACE_FLAGS: u32 = TRACE_SCHED | TRACE_SCHED_EXIT;
 #[cfg(feature = "term-heap-kernel-migration")]
 const SELECTED_NATIVE_APPLY_RETRY_DELAY_MS: u64 = 1;
 
+/// One scheduler drive's exact reduction-accounting phase.
+///
+/// A resident may finish before dispatch starts, or a selected service may
+/// finish the slot before the ordinary schedule-out epilogue. Only the latter
+/// has a live budget to fold. Consuming that phase keeps the early-return and
+/// ordinary paths on one exactly-once rule.
+#[derive(Default)]
+struct SlotReductionAccounting {
+    open: bool,
+}
+
+impl SlotReductionAccounting {
+    fn open(&mut self) {
+        debug_assert!(!self.open, "a scheduler slot opens reduction accounting once");
+        self.open = true;
+    }
+
+    fn take_spent(&mut self, fcalls: i32) -> Option<u64> {
+        if !std::mem::replace(&mut self.open, false) {
+            return None;
+        }
+        Some((LatencyPolicy::SLOT_BUDGET as i64 - fcalls as i64).max(0) as u64)
+    }
+}
+
 /// One slot's observation that process cleanup may release a shared `+P`
 /// seat. The shared epoch makes the drop path idempotent across nested guards
 /// and ensures unwinding cleanup still wakes every scheduler exactly once.
@@ -3860,6 +3885,22 @@ impl Scheduler {
                 slot.apply_autoload_completion(&active_kernel, task, &erl_pid);
                 let mut post_effect = PostBeamSlotEffect::None;
                 let mut on_load_returned = false;
+                // `finish_slot!` is also used by selected service boundaries
+                // that return before the ordinary schedule-out epilogue. Arm
+                // accounting only after the true slot budget is installed, and
+                // consume it through one shared fold so every exit charges once.
+                let mut reduction_accounting = SlotReductionAccounting::default();
+                macro_rules! fold_slot_reductions {
+                    () => {{
+                        if let Some(spent) =
+                            reduction_accounting.take_spent(task.interp.fcalls)
+                        {
+                            slot.env.vm_registries.runtime_metrics.add_reductions(spent);
+                            let process = active_kernel.process_mut();
+                            process.reductions = process.reductions.saturating_add(spent);
+                        }
+                    }};
+                }
                 macro_rules! finish_slot {
                     ($result:expr) => {{
                         let result = $result;
@@ -3883,6 +3924,7 @@ impl Scheduler {
                         {
                             on_load_terminal_effect.replace(Some(effect));
                         }
+                        fold_slot_reductions!();
                         return (result, post_effect);
                     }};
                 }
@@ -4224,6 +4266,7 @@ impl Scheduler {
 
             // Reset reduction budget for this slot.
             task.interp.fcalls = LatencyPolicy::SLOT_BUDGET;
+            reduction_accounting.open();
 
             // Emit the scheduler `running` trace at the true schedule-in edge.
             // Emit `{trace, Pid, in, MFA}` at the schedule-IN boundary when the
@@ -7536,7 +7579,6 @@ impl Scheduler {
                 slot.authority_observation
                     .record_schedule_boundary(x_extent, y_extent);
             }
-            let post_slot_fcalls = task.interp.fcalls;
             let post_slot_trace_flags = task.interp.trace_flags;
             let post_slot_ip = task.interp.ip;
             #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -7603,10 +7645,7 @@ impl Scheduler {
             // `i64` so a negative `fcalls` (overshoot) widens the spend past
             // `SLOT_BUDGET` rather than wrapping; the result is always >= 0
             // because `fcalls` only reaches < 0 after consuming the full budget.
-            let spent = (LatencyPolicy::SLOT_BUDGET as i64 - post_slot_fcalls as i64).max(0) as u64;
-            slot.env.vm_registries.runtime_metrics.add_reductions(spent);
-            let proc = active_kernel.process_mut();
-            proc.reductions = proc.reductions.saturating_add(spent);
+            fold_slot_reductions!();
 
             // Emit the matching scheduler `running` trace at schedule-out.
             // Paired with the schedule-IN emit above: `{trace, Pid, out, MFA}` at
@@ -11679,6 +11718,44 @@ mod absolute_deadline_tests {
     #[test]
     fn infinity_has_no_deadline() {
         assert_eq!(absolute_deadline(42, None), None);
+    }
+}
+
+#[cfg(test)]
+mod slot_reduction_accounting_tests {
+    use super::{LatencyPolicy, SchedulingPolicy, SlotReductionAccounting};
+
+    #[test]
+    fn predispatch_finish_does_not_fold_stale_budget_state() {
+        let mut accounting = SlotReductionAccounting::default();
+
+        assert_eq!(accounting.take_spent(17), None);
+    }
+
+    #[test]
+    fn ordinary_slot_exit_folds_exactly_once() {
+        let mut accounting = SlotReductionAccounting::default();
+        accounting.open();
+
+        assert_eq!(
+            accounting.take_spent(LatencyPolicy::SLOT_BUDGET - 37),
+            Some(37)
+        );
+        assert_eq!(
+            accounting.take_spent(LatencyPolicy::SLOT_BUDGET - 37),
+            None
+        );
+    }
+
+    #[test]
+    fn boundary_overshoot_is_preserved() {
+        let mut accounting = SlotReductionAccounting::default();
+        accounting.open();
+
+        assert_eq!(
+            accounting.take_spent(-23),
+            Some(LatencyPolicy::SLOT_BUDGET as u64 + 23)
+        );
     }
 }
 

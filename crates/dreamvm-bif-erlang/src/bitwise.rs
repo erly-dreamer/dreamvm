@@ -87,36 +87,39 @@ pub fn bif_band_selected<'call>(
     let (left, right) = match operands {
         Ok(Ok(SelectedBandOperands::Integers(left, right))) => (left, right),
         Ok(Ok(SelectedBandOperands::Badarith)) => {
-            return selected_band_exception(call, ExceptionSpec::Badarith);
+            return selected_bitwise_exception(call, ExceptionSpec::Badarith);
         }
         Ok(Ok(SelectedBandOperands::InvariantMismatch)) => {
-            return selected_band_exception(call, ExceptionSpec::RustPanic);
+            return selected_bitwise_exception(call, ExceptionSpec::RustPanic);
         }
         Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
-            return selected_band_exception(call, ExceptionSpec::SystemLimit);
+            return selected_bitwise_exception(call, ExceptionSpec::SystemLimit);
         }
         Ok(Err(
             RegionSetTermProjectionRejection::OwnerStorageMalformed
             | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
             | RegionSetTermProjectionRejection::TraversalControlMismatch,
-        )) => return selected_band_exception(call, ExceptionSpec::RustPanic),
+        )) => return selected_bitwise_exception(call, ExceptionSpec::RustPanic),
         Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
-            return selected_band_exception(call, ExceptionSpec::SystemLimit);
+            return selected_bitwise_exception(call, ExceptionSpec::SystemLimit);
         }
         Err(
             BifArgAccessRejection::OutOfRange { .. }
             | BifArgAccessRejection::Resident(_)
             | BifArgAccessRejection::Projection(_)
             | BifArgAccessRejection::BackendInvariant,
-        ) => return selected_band_exception(call, ExceptionSpec::RustPanic),
+        ) => return selected_bitwise_exception(call, ExceptionSpec::RustPanic),
     };
 
+    let result = left & right;
     match call.return_built(args, &[], move |builder| {
-        let value = builder.bigint(left & right)?;
+        let value = builder.bigint(result)?;
         builder.select(value)
     }) {
         Ok(outcome) => outcome,
-        Err(rejection) => selected_band_exception(call, selected_band_install_exception(rejection)),
+        Err(rejection) => {
+            selected_bitwise_exception(call, selected_bitwise_install_exception(rejection))
+        }
     }
 }
 
@@ -128,16 +131,16 @@ enum SelectedBandOperands {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_band_exception<'call>(
+fn selected_bitwise_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
 ) -> NativeOutcome<'call> {
     call.raise(exception)
-        .expect("a rejected band projection leaves the exception terminal available")
+        .expect("a rejected bitwise projection leaves the exception terminal available")
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_band_install_exception(rejection: NativeCallInstallRejection) -> ExceptionSpec {
+fn selected_bitwise_install_exception(rejection: NativeCallInstallRejection) -> ExceptionSpec {
     match rejection {
         NativeCallInstallRejection::Allocation
         | NativeCallInstallRejection::Build(
@@ -176,6 +179,7 @@ pub fn bif_bor(a: Term, b: Term) -> Result<Term, Exception> {
 /// Raises `error:system_limit` when the result exceeds the maximum bignum
 /// (e.g. `max_integer bxor -1` = `-(max_integer+1)`). Fixed in OTP 29.0.5
 /// (`6f14f3bc50`); previously OTP returned the internal `[]` sentinel.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bxor", arity = 2, cost = 2)]
 pub fn bif_bxor(a: Term, b: Term) -> Result<Term, Exception> {
     match (a.view(), b.view()) {
@@ -191,6 +195,79 @@ pub fn bif_bxor(a: Term, b: Term) -> Result<Term, Exception> {
             _ => Err(Exception::badarith_no_interner()),
         },
     }
+}
+
+/// Selected lexical `erlang:bxor/2` implementation.
+///
+/// Both operands are classified before either arbitrary-precision value is
+/// projected. This preserves OTP's badarith admission order without copying a
+/// valid bignum when the other operand is invalid.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "bxor", arity = 2, cost = 2)]
+pub fn bif_bxor_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let operands = args.with_term_ref_pair(0, 1, |left, right| {
+        let left_class = left.class()?;
+        let right_class = right.class()?;
+        if left_class != LexicalTermClass::Integer || right_class != LexicalTermClass::Integer {
+            return Ok(SelectedBxorOperands::Badarith);
+        }
+        match (left.as_number()?, right.as_number()?) {
+            (Some(TermNumber::Integer(left)), Some(TermNumber::Integer(right))) => {
+                Ok(SelectedBxorOperands::Integers(left, right))
+            }
+            _ => Ok(SelectedBxorOperands::InvariantMismatch),
+        }
+    });
+    let (left, right) = match operands {
+        Ok(Ok(SelectedBxorOperands::Integers(left, right))) => (left, right),
+        Ok(Ok(SelectedBxorOperands::Badarith)) => {
+            return selected_bitwise_exception(call, ExceptionSpec::Badarith);
+        }
+        Ok(Ok(SelectedBxorOperands::InvariantMismatch)) => {
+            return selected_bitwise_exception(call, ExceptionSpec::RustPanic);
+        }
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_bitwise_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+            | RegionSetTermProjectionRejection::TraversalControlMismatch,
+        )) => return selected_bitwise_exception(call, ExceptionSpec::RustPanic),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_bitwise_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => return selected_bitwise_exception(call, ExceptionSpec::RustPanic),
+    };
+
+    let result = left ^ right;
+    if result.bits() > MAX_BIGNUM_BITS {
+        return selected_bitwise_exception(call, ExceptionSpec::SystemLimit);
+    }
+    match call.return_built(args, &[], move |builder| {
+        let value = builder.bigint(result)?;
+        builder.select(value)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            selected_bitwise_exception(call, selected_bitwise_install_exception(rejection))
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedBxorOperands {
+    Integers(NumBigInt, NumBigInt),
+    Badarith,
+    InvariantMismatch,
 }
 
 // ---------------------------------------------------------------------------
@@ -438,6 +515,12 @@ mod tests {
     // = `max_integer-1` is representable. (Fixed in OTP 29.0.5, `6f14f3bc50`.)
     fn max_integer() -> NumBigInt {
         (NumBigInt::from(1i32) << MAX_BIGNUM_BITS) - 1u32
+    }
+
+    #[test]
+    fn max_bignum_width_matches_the_otp_64_bit_header() {
+        assert_eq!(MAX_BIGNUM_BITS, 4_194_240);
+        assert_eq!(max_integer().bits(), MAX_BIGNUM_BITS);
     }
 
     #[test]

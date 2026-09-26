@@ -32,6 +32,7 @@ use erly_symbols::Atom;
 
 const FIXTURE: &str = "map_ops_test";
 const SEQUENTIAL_FIXTURE: &str = "get_map_elements_sequential";
+const OTP_MAX_BIGNUM_BITS: usize = 65_535 * 64;
 #[cfg(feature = "term-heap-kernel-migration")]
 const DRIVE_BUDGET: usize = 100_000;
 
@@ -85,6 +86,16 @@ fn fixture_bif_table() -> BifTable {
             )
             .is_some(),
         "selected band proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"bxor").expect("bxor atom"),
+                2,
+            )
+            .is_some(),
+        "selected bxor proof must use the production provider, not the fixture fallback",
     );
     let missing = dreamvm_bif_erlang::CANONICAL_BIFS
         .iter()
@@ -142,6 +153,46 @@ fn etf_power_of_two_plus_low(bit: usize, low: u8) -> EtfTerm {
     };
     value.digits[0] = low;
     term
+}
+
+fn etf_negative_power_of_two_plus_low(bit: usize, low: u8) -> EtfTerm {
+    let mut term = etf_power_of_two_plus_low(bit, low);
+    let EtfTerm::BigInt(value) = &mut term else {
+        unreachable!("a power wider than one byte is an ETF bignum")
+    };
+    value.sign = EtfSign::Negative;
+    term
+}
+
+fn etf_power_of_two_minus_one(bit: usize) -> EtfTerm {
+    let mut digits = vec![u8::MAX; bit.div_ceil(8)];
+    if !bit.is_multiple_of(8) {
+        *digits.last_mut().expect("positive width has one digit") = (1 << (bit % 8)) - 1;
+    }
+    EtfTerm::BigInt(EtfBigInt {
+        sign: EtfSign::Positive,
+        digits,
+    })
+}
+
+fn etf_max_bignum(negative: bool) -> EtfTerm {
+    EtfTerm::BigInt(EtfBigInt {
+        sign: if negative {
+            EtfSign::Negative
+        } else {
+            EtfSign::Positive
+        },
+        digits: vec![u8::MAX; OTP_MAX_BIGNUM_BITS / 8],
+    })
+}
+
+fn etf_max_bignum_minus_one() -> EtfTerm {
+    let mut value = etf_max_bignum(false);
+    let EtfTerm::BigInt(big) = &mut value else {
+        unreachable!("the maximum bignum has an ETF bignum representation")
+    };
+    big.digits[0] -= 1;
+    value
 }
 
 fn compound_non_integer() -> EtfTerm {
@@ -223,6 +274,86 @@ fn expected_band_rows() -> Vec<EtfTerm> {
     rows.push(etf_power_of_two(100, false));
     rows.push(etf_atom("not_band"));
     rows
+}
+
+fn expected_bxor_badarith(left: EtfTerm, right: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("badarith"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("bxor"),
+            left,
+            right,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn bxor_expression_cases() -> Vec<(EtfTerm, EtfTerm, EtfTerm)> {
+    vec![
+        (etf_integer(12), etf_integer(10), etf_integer(6)),
+        (etf_integer(-7), etf_integer(-3), etf_integer(4)),
+        (
+            etf_power_of_two(59, false),
+            etf_integer(-1),
+            etf_negative_power_of_two_plus_low(59, 1),
+        ),
+        (
+            etf_power_of_two(100, true),
+            etf_integer(-1),
+            etf_power_of_two_minus_one(100),
+        ),
+        (
+            etf_power_of_two(100, true),
+            etf_power_of_two(100, false),
+            etf_power_of_two(101, true),
+        ),
+        (
+            etf_power_of_two_plus_low(100, 255),
+            etf_power_of_two(100, false),
+            etf_integer(255),
+        ),
+        (
+            etf_power_of_two(200, false),
+            etf_integer(-2),
+            etf_negative_power_of_two_plus_low(200, 2),
+        ),
+    ]
+}
+
+fn expected_bxor_rows() -> Vec<EtfTerm> {
+    let invalid = compound_non_integer();
+    let mut rows = bxor_expression_cases()
+        .into_iter()
+        .map(|(_, _, expected)| etf_ok(expected))
+        .collect::<Vec<_>>();
+    rows.push(expected_bxor_badarith(invalid.clone(), etf_integer(7)));
+    rows.push(expected_bxor_badarith(etf_integer(7), invalid));
+    rows.push(expected_bxor_badarith(
+        EtfTerm::Float(erly_etf::EtfFloat::try_from(1.0).expect("finite fixture float")),
+        etf_integer(7),
+    ));
+    rows.push(etf_power_of_two(101, true));
+    rows.push(etf_atom("not_bxor"));
+    rows
+}
+
+fn expected_bxor_max_rows() -> EtfTerm {
+    etf_list(vec![
+        EtfTerm::Tuple(vec![
+            etf_atom("error"),
+            etf_atom("system_limit"),
+            EtfTerm::Tuple(vec![
+                etf_atom("erlang"),
+                etf_atom("bxor"),
+                etf_atom("args_preserved"),
+                etf_atom("erl_erts_errors"),
+            ]),
+        ]),
+        etf_ok(etf_max_bignum_minus_one()),
+        etf_atom("not_bxor"),
+    ])
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -597,6 +728,81 @@ fn run_band_pinned_otp() -> Option<EtfTerm> {
     Some(erly_etf::decode_with_prefix(&output.stdout).expect("OTP band oracle emits one ETF list"))
 }
 
+fn run_bxor_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         P59 = 1 bsl 59, P100 = 1 bsl 100, P200 = 1 bsl 200, \
+         Invalid = {{not_integer,{{nested,42}}}}, \
+         Result = [map_ops_test:bxor_result(12,10), \
+                   map_ops_test:bxor_result(-7,-3), \
+                   map_ops_test:bxor_result(P59,-1), \
+                   map_ops_test:bxor_result(-P100,-1), \
+                   map_ops_test:bxor_result(-P100,P100), \
+                   map_ops_test:bxor_result(P100+255,P100), \
+                   map_ops_test:bxor_result(P200,-2), \
+                   map_ops_test:bxor_result(Invalid,7), \
+                   map_ops_test:bxor_result(7,Invalid), \
+                   map_ops_test:bxor_result(1.0,7), \
+                   map_ops_test:bxor_guard(-P100,P100,-(1 bsl 101)), \
+                   map_ops_test:bxor_guard(Invalid,7,0)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP bxor oracle");
+    assert!(
+        output.status.success(),
+        "OTP bxor oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(erly_etf::decode_with_prefix(&output.stdout).expect("OTP bxor oracle emits one ETF list"))
+}
+
+fn run_bxor_max_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         Max = erlang:system_info(max_integer), \
+         Result = [map_ops_test:bxor_max_result(Max,-1), \
+                   map_ops_test:bxor_result(-Max,-1), \
+                   map_ops_test:bxor_guard(Max,-1,0)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP maximum-width bxor oracle");
+    assert!(
+        output.status.success(),
+        "OTP maximum-width bxor oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP maximum-width bxor oracle emits one ETF list"),
+    )
+}
+
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn run_default(harness: &mut Harness, fixture: &str, function: &str, args: &[Term]) -> Term {
     harness
@@ -754,6 +960,113 @@ fn default_band_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
     assert_eq!(pinned, expected);
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_bxor_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("bxor argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
+        let args = args.iter().map(to_dream).collect::<Vec<_>>();
+        let value = run_default(harness, FIXTURE, function, &args);
+        dreamvm_etf::dream_to_etf(&value).expect("default bxor result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let mut actual = bxor_expression_cases()
+        .into_iter()
+        .map(|(left, right, _)| run(&mut harness, "bxor_result", &[left, right]))
+        .collect::<Vec<_>>();
+    let invalid = compound_non_integer();
+    actual.push(run(
+        &mut harness,
+        "bxor_result",
+        &[invalid.clone(), etf_integer(7)],
+    ));
+    actual.push(run(
+        &mut harness,
+        "bxor_result",
+        &[etf_integer(7), invalid.clone()],
+    ));
+    actual.push(run(
+        &mut harness,
+        "bxor_result",
+        &[
+            EtfTerm::Float(erly_etf::EtfFloat::try_from(1.0).expect("finite fixture float")),
+            etf_integer(7),
+        ],
+    ));
+    actual.push(run(
+        &mut harness,
+        "bxor_guard",
+        &[
+            etf_power_of_two(100, true),
+            etf_power_of_two(100, false),
+            etf_power_of_two(101, true),
+        ],
+    ));
+    actual.push(run(
+        &mut harness,
+        "bxor_guard",
+        &[invalid, etf_integer(7), etf_integer(0)],
+    ));
+
+    let expected = etf_list(expected_bxor_rows());
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_bxor_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; bxor oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_bxor_matches_pinned_otp_at_the_maximum_bignum_boundary() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("maximum bxor argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
+        let args = args.iter().map(to_dream).collect::<Vec<_>>();
+        let value = run_default(harness, FIXTURE, function, &args);
+        dreamvm_etf::dream_to_etf(&value).expect("maximum bxor result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let actual = etf_list(vec![
+        run(
+            &mut harness,
+            "bxor_max_result",
+            &[etf_max_bignum(false), etf_integer(-1)],
+        ),
+        run(
+            &mut harness,
+            "bxor_result",
+            &[etf_max_bignum(true), etf_integer(-1)],
+        ),
+        run(
+            &mut harness,
+            "bxor_guard",
+            &[etf_max_bignum(false), etf_integer(-1), etf_integer(0)],
+        ),
+    ]);
+    let expected = expected_bxor_max_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_bxor_max_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; maximum-width bxor oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
 #[test]
 fn pinned_validator_rejects_invalid_multi_pair_aliases() {
     let Ok(otp) = dreamvm_test_toolchain::OtpInstallation::discover() else {
@@ -898,6 +1211,9 @@ impl Scenario {
         let band = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("band"), 2)
             .expect("selected band/2 provider");
+        let bxor = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("bxor"), 2)
+            .expect("selected bxor/2 provider");
         let module: DreamModule = lower(&repr, &bif_table).expect("lower map fixture");
         if fixture == FIXTURE {
             assert!(
@@ -919,6 +1235,26 @@ impl Scenario {
                             if *bif == band && *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "band_guard/3 must retain its GcBif2 fail-label route",
+            );
+            assert!(
+                function_body(&module, "bxor_result", 2)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif2 { bif, fail, .. }
+                            if *bif == bxor && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "bxor_result/2 must retain its fixed GcBif2 exception route",
+            );
+            assert!(
+                function_body(&module, "bxor_guard", 3)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif2 { bif, fail, .. }
+                            if *bif == bxor && *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "bxor_guard/3 must retain its GcBif2 fail-label route",
             );
         }
         let mut scheduler = Scheduler::new(AtomTable::default(), bif_table);
@@ -1343,6 +1679,103 @@ fn selected_band_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
         return;
     };
     assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_bxor_matches_pinned_otp_for_signed_bignums_badarith_and_guards() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let mut actual = bxor_expression_cases()
+        .into_iter()
+        .map(|(left, right, _)| scenario.run_etf("bxor_result", vec![left, right]))
+        .collect::<Vec<_>>();
+    let invalid = compound_non_integer();
+    actual.push(scenario.run_etf("bxor_result", vec![invalid.clone(), etf_integer(7)]));
+    actual.push(scenario.run_etf("bxor_result", vec![etf_integer(7), invalid.clone()]));
+    actual.push(scenario.run_etf(
+        "bxor_result",
+        vec![
+            EtfTerm::Float(erly_etf::EtfFloat::try_from(1.0).expect("finite fixture float")),
+            etf_integer(7),
+        ],
+    ));
+    actual.push(scenario.run_etf(
+        "bxor_guard",
+        vec![
+            etf_power_of_two(100, true),
+            etf_power_of_two(100, false),
+            etf_power_of_two(101, true),
+        ],
+    ));
+    actual.push(scenario.run_etf("bxor_guard", vec![invalid, etf_integer(7), etf_integer(0)]));
+
+    let expected = etf_list(expected_bxor_rows());
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_bxor_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; bxor oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_bxor_matches_pinned_otp_at_the_maximum_bignum_boundary() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let actual = etf_list(vec![
+        scenario.run_etf(
+            "bxor_max_result",
+            vec![etf_max_bignum(false), etf_integer(-1)],
+        ),
+        scenario.run_etf("bxor_result", vec![etf_max_bignum(true), etf_integer(-1)]),
+        scenario.run_etf(
+            "bxor_guard",
+            vec![etf_max_bignum(false), etf_integer(-1), etf_integer(0)],
+        ),
+    ]);
+    let expected = expected_bxor_max_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_bxor_max_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; maximum-width bxor oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_early_service_finish_folds_base_reductions_once() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let entry = scenario.spawn(
+        "band_cost_run",
+        vec![etf_integer(1), etf_integer(-1), etf_integer(1)],
+    );
+    let metrics = scenario.scheduler.vm_registries().runtime_metrics.clone();
+    let before = metrics.reductions_total();
+
+    let first = scenario.scheduler.run_one();
+    assert!(
+        matches!(first, RunResult::Waiting(ref pid) if pid == &entry),
+        "the first lexical workspace boundary must park the selected process: {first:?}",
+    );
+    let vm_delta = metrics.reductions_total() - before;
+    let process_delta = scenario
+        .scheduler
+        .test_with_resident(&entry, |process| process.reductions)
+        .expect("the service-boundary process remains resident");
+    assert_eq!(
+        vm_delta, 1,
+        "the early slot must fold its one base reduction"
+    );
+    assert_eq!(
+        process_delta, vm_delta,
+        "process and VM reduction totals must share the early-finish fold",
+    );
+
+    assert_eq!(
+        scenario.drive_to_exit(&entry),
+        vec![Token::Atom("ok".to_owned())]
+    );
 }
 
 #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]

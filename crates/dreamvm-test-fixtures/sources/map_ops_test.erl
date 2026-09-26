@@ -24,6 +24,10 @@
     byte_size_guard/1,
     band_result/2,
     band_guard/3,
+    band_cost_run/3,
+    bxor_result/2,
+    bxor_max_result/2,
+    bxor_guard/3,
     exact_key/3,
     check_map/1,
     call_assoc_key/3,
@@ -245,6 +249,65 @@ band_result(Left, Right) ->
 band_guard(Left, Right, Expected)
   when Left band Right =:= Expected -> Expected;
 band_guard(_, _, _) -> not_band.
+
+%% A fixed GcBif2 followed by the lexical loop test crosses an early selected
+%% service boundary. Scheduler evidence uses one iteration to prove that the
+%% boundary folds the open slot's base reductions before the next slot reset.
+band_cost_run(Left, Right, Repeat) -> band_loop(Repeat, Left, Right).
+
+band_loop(0, _, _) -> ok;
+band_loop(Repeat, Left, Right) ->
+    _ = Left band Right,
+    band_loop(Repeat - 1, Left, Right).
+
+%% Keep bxor/2's arbitrary-precision signed semantics observable through a
+%% real fixed GcBif2. The exceptional path preserves both original arguments
+%% and the exact public BIF frame.
+bxor_result(Left, Right) ->
+    try Left bxor Right of
+        Value -> {ok, Value}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [SeenLeft, SeenRight], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        SeenLeft,
+                        SeenRight,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% The maximum-width rejection must retain both original arguments in its
+%% frame. Verify that before compacting the otherwise half-megabyte frame for
+%% the differential result.
+bxor_max_result(Left, Right) ->
+    try Left bxor Right of
+        Value -> {ok, Value}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{erlang, 'bxor', [SeenLeft, SeenRight], [{error_info, Info}]} | _]
+                  when SeenLeft =:= Left,
+                       SeenRight =:= Right,
+                       Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        erlang,
+                        'bxor',
+                        args_preserved,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% Invalid operands in guard position follow the fail label without
+%% materializing the expression form's badarith terminal.
+bxor_guard(Left, Right, Expected)
+  when Left bxor Right =:= Expected -> Expected;
+bxor_guard(_, _, _) -> not_bxor.
 
 %% put_map_assoc: insert/update unconditionally
 assoc_key(Map, Key, Value) ->
