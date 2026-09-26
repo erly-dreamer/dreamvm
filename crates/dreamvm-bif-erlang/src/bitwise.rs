@@ -277,8 +277,9 @@ enum SelectedBxorOperands {
 /// `erlang:bnot/1` -- bitwise complement.
 ///
 /// Raises `error:system_limit` when the result exceeds the maximum bignum
-/// (e.g. `bnot max_integer` = `-(max_integer+1)`), matching OTP's long-
-/// standing behaviour (`big_SUITE` `system_limit/1`).
+/// (e.g. `bnot max_integer` = `-(max_integer+1)`). This follows OTP 29's
+/// `erl_arith.c::bnot_1` and `big_bnot` paths.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bnot", arity = 1, cost = 2)]
 pub fn bif_bnot(a: Term) -> Result<Term, Exception> {
     match a.view() {
@@ -292,6 +293,75 @@ pub fn bif_bnot(a: Term) -> Result<Term, Exception> {
         }
         _ => Err(Exception::badarith_no_interner()),
     }
+}
+
+/// Selected lexical `erlang:bnot/1` implementation.
+///
+/// The operand is classified before its complete arbitrary-precision value is
+/// projected. `num_bigint` then applies the same infinite two's-complement law
+/// as OTP's `big_bnot`, and the destination owns canonical result construction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "bnot", arity = 1, cost = 2)]
+pub fn bif_bnot_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let operand = args.with_term_ref(0, |operand| {
+        if operand.class()? != LexicalTermClass::Integer {
+            return Ok(SelectedBnotOperand::Badarith);
+        }
+        match operand.as_number()? {
+            Some(TermNumber::Integer(value)) => Ok(SelectedBnotOperand::Integer(value)),
+            _ => Ok(SelectedBnotOperand::InvariantMismatch),
+        }
+    });
+    let operand = match operand {
+        Ok(Ok(SelectedBnotOperand::Integer(value))) => value,
+        Ok(Ok(SelectedBnotOperand::Badarith)) => {
+            return selected_bitwise_exception(call, ExceptionSpec::Badarith);
+        }
+        Ok(Ok(SelectedBnotOperand::InvariantMismatch)) => {
+            return selected_bitwise_exception(call, ExceptionSpec::RustPanic);
+        }
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_bitwise_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+            | RegionSetTermProjectionRejection::TraversalControlMismatch,
+        )) => return selected_bitwise_exception(call, ExceptionSpec::RustPanic),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_bitwise_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => return selected_bitwise_exception(call, ExceptionSpec::RustPanic),
+    };
+
+    let result = !operand;
+    if result.bits() > MAX_BIGNUM_BITS {
+        return selected_bitwise_exception(call, ExceptionSpec::SystemLimit);
+    }
+    match call.return_built(args, &[], move |builder| {
+        let value = builder.bigint(result)?;
+        builder.select(value)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            selected_bitwise_exception(call, selected_bitwise_install_exception(rejection))
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedBnotOperand {
+    Integer(NumBigInt),
+    Badarith,
+    InvariantMismatch,
 }
 
 // ---------------------------------------------------------------------------

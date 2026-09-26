@@ -28,6 +28,9 @@
     abs_guard/2,
     neg_result/1,
     neg_guard/2,
+    bnot_result/1,
+    bnot_max_result/1,
+    bnot_guard/2,
     band_result/2,
     band_guard/3,
     band_cost_run/3,
@@ -313,6 +316,51 @@ neg_result(Value) ->
 %% expression form's badarith terminal.
 neg_guard(Value, Expected) when -Value =:= Expected -> Expected;
 neg_guard(_, _) -> not_neg.
+
+%% Keep bnot/1's arbitrary-precision two's-complement semantics observable
+%% through a real fixed GcBif1. The exceptional path preserves the original
+%% argument and exact public BIF frame.
+bnot_result(Value) ->
+    try bnot Value of
+        Complement -> {ok, Complement}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [Argument], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        Argument,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% The maximum-width overflow must retain its original half-megabyte argument
+%% in the stack frame. Verify that before compacting the differential result.
+bnot_max_result(Value) ->
+    try bnot Value of
+        Complement -> {ok, Complement}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{erlang, 'bnot', [Argument], [{error_info, Info}]} | _]
+                  when Argument =:= Value,
+                       Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        erlang,
+                        'bnot',
+                        arg_preserved,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% Invalid operands and overflowing results in guard position follow the fail
+%% label without materializing badarith or system_limit.
+bnot_guard(Value, Expected) when bnot Value =:= Expected -> Expected;
+bnot_guard(_, _) -> not_bnot.
 
 %% Keep band/2's arbitrary-precision signed semantics observable through a
 %% real fixed GcBif2. The exceptional path preserves both original arguments
