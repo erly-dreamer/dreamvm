@@ -15,6 +15,8 @@
     gc_requester/1,
     hd_result/1,
     hd_guard/2,
+    tuple_size_result/1,
+    tuple_size_guard/2,
     map_size_result/1,
     map_size_guard/1,
     element_result/2,
@@ -185,6 +187,32 @@ hd_result(Value) ->
 %% materializing the expression form's badarg terminal.
 hd_guard(Value, Expected) when hd(Value) =:= Expected -> Expected;
 hd_guard(_, _) -> not_hd.
+
+%% Keep tuple_size/1's direct tuple-header semantics observable through a real
+%% fixed non-GC Bif1. The exceptional path preserves the original argument and
+%% exact public BIF frame.
+tuple_size_result(Value) ->
+    try erlang:tuple_size(Value) of
+        Size -> {ok, Size}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [Argument], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        Argument,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% A non-tuple guard operand follows the Bif1 fail label without materializing
+%% the expression form's badarg terminal.
+tuple_size_guard(Value, Expected)
+  when tuple_size(Value) =:= Expected -> Expected;
+tuple_size_guard(_, _) -> not_tuple.
 
 %% Keep both the successful and exceptional map_size/1 paths observable from
 %% real bytecode. The selected scheduler differential supplies empty, Flat,

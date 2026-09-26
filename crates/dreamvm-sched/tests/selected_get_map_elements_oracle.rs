@@ -61,6 +61,16 @@ fn fixture_bif_table() -> BifTable {
         table
             .resolve_bif(
                 &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"tuple_size").expect("tuple_size atom"),
+                1,
+            )
+            .is_some(),
+        "selected tuple_size proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
                 &Atom::from_utf8(b"map_size").expect("map_size atom"),
                 1,
             )
@@ -351,6 +361,49 @@ fn expected_hd_rows() -> EtfTerm {
         hd_compound_head(),
         etf_atom("not_hd"),
         etf_atom("not_hd"),
+    ])
+}
+
+fn tuple_size_nested_tuple() -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("outer"),
+        EtfTerm::Tuple(vec![
+            etf_atom("nested"),
+            EtfTerm::Tuple(vec![etf_atom("deep"), etf_power_of_two(100, false)]),
+        ]),
+        etf_list(vec![etf_atom("tail")]),
+    ])
+}
+
+fn tuple_size_compound_non_tuple() -> EtfTerm {
+    EtfTerm::List {
+        elements: vec![etf_atom("not_tuple")],
+        tail: Box::new(EtfTerm::Tuple(vec![etf_atom("nested"), etf_integer(42)])),
+    }
+}
+
+fn expected_tuple_size_badarg(argument: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("badarg"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("tuple_size"),
+            argument,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn expected_tuple_size_rows() -> EtfTerm {
+    let non_tuple = tuple_size_compound_non_tuple();
+    etf_list(vec![
+        etf_ok(etf_integer(0)),
+        etf_ok(etf_integer(1)),
+        etf_ok(etf_integer(3)),
+        expected_tuple_size_badarg(non_tuple),
+        etf_integer(3),
+        etf_atom("not_tuple"),
     ])
 }
 
@@ -1427,6 +1480,44 @@ fn run_hd_pinned_otp() -> Option<EtfTerm> {
     Some(erly_etf::decode_with_prefix(&output.stdout).expect("OTP hd oracle emits one ETF list"))
 }
 
+fn run_tuple_size_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         Nested = {{outer,{{nested,{{deep,1 bsl 100}}}},[tail]}}, \
+         NonTuple = [not_tuple|{{nested,42}}], \
+         Result = [map_ops_test:tuple_size_result({{}}), \
+                   map_ops_test:tuple_size_result({{one}}), \
+                   map_ops_test:tuple_size_result(Nested), \
+                   map_ops_test:tuple_size_result(NonTuple), \
+                   map_ops_test:tuple_size_guard(Nested,3), \
+                   map_ops_test:tuple_size_guard(NonTuple,0)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP tuple_size oracle");
+    assert!(
+        output.status.success(),
+        "OTP tuple_size oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP tuple_size oracle emits one ETF list"),
+    )
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 fn run_map_size_pinned_otp() -> Option<String> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
@@ -2395,6 +2486,58 @@ fn default_hd_matches_pinned_otp_for_proper_improper_badarg_and_guards() {
     assert_eq!(actual, expected);
     let Some(pinned) = run_hd_pinned_otp() else {
         eprintln!("pinned OTP unavailable; hd oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_tuple_size_matches_pinned_otp_for_tuple_badarg_and_guards() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("tuple_size argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
+        let args = args.iter().map(to_dream).collect::<Vec<_>>();
+        let value = run_default(harness, FIXTURE, function, &args);
+        dreamvm_etf::dream_to_etf(&value).expect("default tuple_size result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let nested = tuple_size_nested_tuple();
+    let non_tuple = tuple_size_compound_non_tuple();
+    let actual = etf_list(vec![
+        run(&mut harness, "tuple_size_result", &[EtfTerm::Tuple(vec![])]),
+        run(
+            &mut harness,
+            "tuple_size_result",
+            &[EtfTerm::Tuple(vec![etf_atom("one")])],
+        ),
+        run(
+            &mut harness,
+            "tuple_size_result",
+            std::slice::from_ref(&nested),
+        ),
+        run(
+            &mut harness,
+            "tuple_size_result",
+            std::slice::from_ref(&non_tuple),
+        ),
+        run(&mut harness, "tuple_size_guard", &[nested, etf_integer(3)]),
+        run(
+            &mut harness,
+            "tuple_size_guard",
+            &[non_tuple, etf_integer(0)],
+        ),
+    ]);
+    let expected = expected_tuple_size_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_tuple_size_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; tuple_size oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);
@@ -3396,6 +3539,9 @@ impl Scenario {
         let hd = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("hd"), 1)
             .expect("selected hd/1 provider");
+        let tuple_size = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("tuple_size"), 1)
+            .expect("selected tuple_size/1 provider");
         let abs = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("abs"), 1)
             .expect("selected abs/1 provider");
@@ -3447,6 +3593,26 @@ impl Scenario {
                             if *bif == hd && *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "hd_guard/2 must retain its Bif1 fail-label route",
+            );
+            assert!(
+                function_body(&module, "tuple_size_result", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::Bif1 { bif, fail, .. }
+                            if *bif == tuple_size && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "tuple_size_result/1 must retain its fixed non-GC Bif1 exception route",
+            );
+            assert!(
+                function_body(&module, "tuple_size_guard", 2)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::Bif1 { bif, fail, .. }
+                            if *bif == tuple_size && *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "tuple_size_guard/2 must retain its Bif1 fail-label route",
             );
             assert!(
                 function_body(&module, "abs_result", 1)
@@ -4060,6 +4226,32 @@ fn selected_hd_matches_pinned_otp_for_proper_improper_badarg_and_guards() {
     assert_eq!(actual, expected);
     let Some(pinned) = run_hd_pinned_otp() else {
         eprintln!("pinned OTP unavailable; hd oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_tuple_size_matches_pinned_otp_for_tuple_badarg_and_guards() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let nested = tuple_size_nested_tuple();
+    let non_tuple = tuple_size_compound_non_tuple();
+    let actual = etf_list(vec![
+        scenario.run_etf("tuple_size_result", vec![EtfTerm::Tuple(vec![])]),
+        scenario.run_etf(
+            "tuple_size_result",
+            vec![EtfTerm::Tuple(vec![etf_atom("one")])],
+        ),
+        scenario.run_etf("tuple_size_result", vec![nested.clone()]),
+        scenario.run_etf("tuple_size_result", vec![non_tuple.clone()]),
+        scenario.run_etf("tuple_size_guard", vec![nested, etf_integer(3)]),
+        scenario.run_etf("tuple_size_guard", vec![non_tuple, etf_integer(0)]),
+    ]);
+    let expected = expected_tuple_size_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_tuple_size_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; tuple_size oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);
