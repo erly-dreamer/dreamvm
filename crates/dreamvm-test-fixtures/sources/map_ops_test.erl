@@ -30,6 +30,9 @@
     bxor_result/2,
     bxor_max_result/2,
     bxor_guard/3,
+    div_result/2,
+    div_max_result/2,
+    div_guard/3,
     exact_key/3,
     check_map/1,
     call_assoc_key/3,
@@ -335,6 +338,55 @@ bxor_max_result(Left, Right) ->
 bxor_guard(Left, Right, Expected)
   when Left bxor Right =:= Expected -> Expected;
 bxor_guard(_, _, _) -> not_bxor.
+
+%% Keep div/2's signed arbitrary-precision and truncation semantics observable
+%% through a real fixed GcBif2. The exceptional path preserves both original
+%% arguments and the exact public BIF frame.
+div_result(Left, Right) ->
+    try Left div Right of
+        Value -> {ok, Value}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [SeenLeft, SeenRight], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        SeenLeft,
+                        SeenRight,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% The maximum-width zero-divisor path must retain both original arguments in
+%% its frame. Verify that before compacting the otherwise half-megabyte frame
+%% for the differential result.
+div_max_result(Left, Right) ->
+    try Left div Right of
+        Value -> {ok, Value}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{erlang, 'div', [SeenLeft, SeenRight], [{error_info, Info}]} | _]
+                  when SeenLeft =:= Left,
+                       SeenRight =:= Right,
+                       Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        erlang,
+                        'div',
+                        args_preserved,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% Invalid operands and zero divisors in guard position follow the fail label
+%% without materializing the expression form's badarith terminal.
+div_guard(Left, Right, Expected)
+  when Left div Right =:= Expected -> Expected;
+div_guard(_, _, _) -> not_div.
 
 %% put_map_assoc: insert/update unconditionally
 assoc_key(Map, Key, Value) ->

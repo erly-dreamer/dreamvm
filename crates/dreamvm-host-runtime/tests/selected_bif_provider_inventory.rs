@@ -26,6 +26,7 @@ fn final_selected_table_resolves_every_explicitly_anchored_provider_family() {
         ("erlang-bitwise", "erlang", "band", 2),
         ("erlang-bxor", "erlang", "bxor", 2),
         ("erlang-byte-size", "erlang", "byte_size", 1),
+        ("erlang-div", "erlang", "div", 2),
         ("erlang-element", "erlang", "element", 2),
         ("erlang-map-size", "erlang", "map_size", 1),
         ("erlang-type-tests", "erlang", "is_pid", 1),
@@ -123,6 +124,23 @@ fn selected_bxor_is_public_stateless_base_cost_two_provider() {
     let entry = table
         .entry_view(BifRef::new(bxor.index()))
         .expect("inspect selected erlang:bxor/2 registration");
+    assert_eq!(entry.cost_model.constant(), Some(2));
+    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+}
+
+#[test]
+fn selected_div_is_public_stateless_cost_two_provider() {
+    let table = dreamvm::build_bif_table();
+    let div = table
+        .lookup("erlang", "div", 2)
+        .expect("selected erlang:div/2 provider");
+    assert_eq!(
+        table.resolve_bif(&atom("erlang"), &atom("div"), 2),
+        Some(div),
+    );
+    let entry = table
+        .entry_view(BifRef::new(div.index()))
+        .expect("inspect selected erlang:div/2 registration");
     assert_eq!(entry.cost_model.constant(), Some(2));
     assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
 }

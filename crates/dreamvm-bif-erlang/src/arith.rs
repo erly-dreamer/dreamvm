@@ -740,6 +740,7 @@ pub fn bif_float_div(a: Term, b: Term) -> Result<Term, Exception> {
 /// OTP source: `erl_arith.c` lines 95-106 (`intdiv_2`):
 /// - Line 97: `if (BIF_ARG_2 == SMALL_ZERO) BIF_ERROR(BIF_P, BADARITH);`
 /// - Line 100: `Sint ires = signed_val(BIF_ARG_1) / signed_val(BIF_ARG_2);`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "div", arity = 2, cost = 2)]
 pub fn bif_div(a: Term, b: Term) -> Result<Term, Exception> {
     // div is integer-only; Float operands raise badarith.
@@ -765,6 +766,90 @@ pub fn bif_div(a: Term, b: Term) -> Result<Term, Exception> {
             Ok(Term::bigint(ai / bi))
         }
     }
+}
+
+/// Selected lexical `erlang:div/2` implementation.
+///
+/// The divisor is classified before either arbitrary-precision operand is
+/// copied, preserving OTP's up-front zero check. Both operands must then be
+/// integers before their complete values are projected. The destination owns
+/// canonical quotient construction and demotion back to a small integer.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "div", arity = 2, cost = 2)]
+pub fn bif_div_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let operands = args.with_term_ref_pair(0, 1, |left, right| {
+        let right_classification = right.integer_sign_magnitude()?;
+        if right_classification == TermIntegerSignMagnitude::Nonnegative(0) {
+            return Ok(SelectedDivOperands::Badarith);
+        }
+        if matches!(
+            right_classification,
+            TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger
+        ) {
+            return Ok(SelectedDivOperands::Badarith);
+        }
+
+        let left_classification = left.integer_sign_magnitude()?;
+        if matches!(
+            left_classification,
+            TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger
+        ) {
+            return Ok(SelectedDivOperands::Badarith);
+        }
+
+        match (left.as_number()?, right.as_number()?) {
+            (Some(TermNumber::Integer(left)), Some(TermNumber::Integer(right)))
+                if right != NumBigInt::ZERO =>
+            {
+                Ok(SelectedDivOperands::Integers(left, right))
+            }
+            _ => Ok(SelectedDivOperands::InvariantMismatch),
+        }
+    });
+    let (left, right) = match operands {
+        Ok(Ok(SelectedDivOperands::Integers(left, right))) => (left, right),
+        Ok(Ok(SelectedDivOperands::Badarith)) => {
+            return call
+                .raise(ExceptionSpec::Badarith)
+                .expect("a rejected div argument leaves the exception terminal available");
+        }
+        Ok(Ok(SelectedDivOperands::InvariantMismatch)) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("an inconsistent div projection leaves the exception terminal available");
+        }
+        Ok(Err(rejection)) => {
+            return call
+                .raise(selected_projection_exception(rejection))
+                .expect("a rejected div projection leaves the exception terminal available");
+        }
+        Err(rejection) => {
+            return call
+                .raise(selected_access_exception(rejection))
+                .expect("a rejected div access leaves the exception terminal available");
+        }
+    };
+
+    let quotient = left / right;
+    match call.return_built(args, &[], move |builder| {
+        let value = builder.bigint(quotient)?;
+        builder.select(value)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(selected_install_exception(rejection))
+            .expect("a rejected div build leaves the exception terminal available"),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedDivOperands {
+    Integers(NumBigInt, NumBigInt),
+    Badarith,
+    InvariantMismatch,
 }
 
 // ---------------------------------------------------------------------------
