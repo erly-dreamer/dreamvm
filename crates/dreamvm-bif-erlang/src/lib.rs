@@ -220,6 +220,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         phash2::bif_phash2_1_selected_shim as *const (),
         stdlib::bif_byte_size_selected_shim as *const (),
         stdlib::bif_element_selected_shim as *const (),
+        stdlib::bif_is_map_key_selected_shim as *const (),
         stdlib::bif_length_selected_shim as *const (),
         stdlib::bif_map_size_selected_shim as *const (),
         term_to_binary::bif_term_to_binary_1_selected_shim as *const (),

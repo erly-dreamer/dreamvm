@@ -117,6 +117,16 @@ fn fixture_bif_table() -> BifTable {
             .is_some(),
         "selected div proof must use the production provider, not the fixture fallback",
     );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"is_map_key").expect("is_map_key atom"),
+                2,
+            )
+            .is_some(),
+        "selected is_map_key proof must use the production provider, not the fixture fallback",
+    );
     let missing = dreamvm_bif_erlang::CANONICAL_BIFS
         .iter()
         .copied()
@@ -525,6 +535,102 @@ fn expected_div_max_rows() -> EtfTerm {
             ]),
         ]),
     ])
+}
+
+fn is_map_key_compound_map() -> EtfTerm {
+    EtfTerm::Map(vec![(compound_non_integer(), etf_atom("compound_key"))])
+}
+
+fn is_map_key_hamt_map() -> EtfTerm {
+    EtfTerm::Map(
+        (0..40)
+            .map(|value| (etf_integer(value), etf_integer(value)))
+            .collect(),
+    )
+}
+
+fn is_map_key_expression_cases() -> Vec<(EtfTerm, EtfTerm, bool)> {
+    let compound = compound_non_integer();
+    let big = etf_power_of_two(100, false);
+    let exact_numeric = EtfTerm::Map(vec![
+        (etf_integer(1), etf_atom("integer_key")),
+        (etf_float(1.0), etf_atom("float_key")),
+    ]);
+    let signed_zero = EtfTerm::Map(vec![
+        (etf_float(0.0), etf_atom("positive_zero")),
+        (etf_float(-0.0), etf_atom("negative_zero")),
+    ]);
+    let compound_map = is_map_key_compound_map();
+    let big_map = EtfTerm::Map(vec![(big.clone(), etf_atom("big_key"))]);
+    let hamt = is_map_key_hamt_map();
+    vec![
+        (etf_atom("missing"), EtfTerm::Map(Vec::new()), false),
+        (etf_integer(1), exact_numeric.clone(), true),
+        (etf_float(1.0), exact_numeric, true),
+        (
+            etf_float(1.0),
+            EtfTerm::Map(vec![(etf_integer(1), etf_atom("integer_key"))]),
+            false,
+        ),
+        (
+            etf_integer(1),
+            EtfTerm::Map(vec![(etf_float(1.0), etf_atom("float_key"))]),
+            false,
+        ),
+        (etf_float(0.0), signed_zero.clone(), true),
+        (etf_float(-0.0), signed_zero, true),
+        (
+            etf_float(0.0),
+            EtfTerm::Map(vec![(etf_float(-0.0), etf_atom("negative_zero"))]),
+            false,
+        ),
+        (
+            etf_float(-0.0),
+            EtfTerm::Map(vec![(etf_float(0.0), etf_atom("positive_zero"))]),
+            false,
+        ),
+        (compound, compound_map, true),
+        (big, big_map, true),
+        (etf_integer(0), hamt.clone(), true),
+        (etf_integer(39), hamt.clone(), true),
+        (etf_integer(99), hamt, false),
+    ]
+}
+
+fn compound_non_map_term() -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("not_a_map"),
+        EtfTerm::Tuple(vec![etf_atom("nested"), etf_integer(42)]),
+    ])
+}
+
+fn expected_is_map_key_badmap(key: EtfTerm, map: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        EtfTerm::Tuple(vec![etf_atom("badmap"), map.clone()]),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("is_map_key"),
+            key,
+            map,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn expected_is_map_key_rows() -> EtfTerm {
+    let mut rows = is_map_key_expression_cases()
+        .into_iter()
+        .map(|(_, _, present)| etf_ok(etf_atom(if present { "true" } else { "false" })))
+        .collect::<Vec<_>>();
+    rows.push(expected_is_map_key_badmap(
+        compound_non_integer(),
+        compound_non_map_term(),
+    ));
+    rows.push(etf_atom("present"));
+    rows.push(etf_atom("absent"));
+    rows.push(etf_atom("absent"));
+    etf_list(rows)
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -1138,6 +1244,62 @@ fn run_div_max_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
+fn run_is_map_key_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         Compound = {{not_integer,{{nested,42}}}}, \
+         NonMap = {{not_a_map,{{nested,42}}}}, \
+         P100 = 1 bsl 100, \
+         ExactNumeric = #{{1 => integer_key, 1.0 => float_key}}, \
+         SignedZero = #{{0.0 => positive_zero, -0.0 => negative_zero}}, \
+         CompoundMap = #{{Compound => compound_key}}, \
+         BigMap = #{{P100 => big_key}}, \
+         Hamt = maps:from_list([{{I,I}} || I <- lists:seq(0,39)]), \
+         Result = [map_ops_test:is_map_key_result(missing,#{{}}), \
+                   map_ops_test:is_map_key_result(1,ExactNumeric), \
+                   map_ops_test:is_map_key_result(1.0,ExactNumeric), \
+                   map_ops_test:is_map_key_result(1.0,#{{1 => integer_key}}), \
+                   map_ops_test:is_map_key_result(1,#{{1.0 => float_key}}), \
+                   map_ops_test:is_map_key_result(0.0,SignedZero), \
+                   map_ops_test:is_map_key_result(-0.0,SignedZero), \
+                   map_ops_test:is_map_key_result(0.0,#{{-0.0 => negative_zero}}), \
+                   map_ops_test:is_map_key_result(-0.0,#{{0.0 => positive_zero}}), \
+                   map_ops_test:is_map_key_result(Compound,CompoundMap), \
+                   map_ops_test:is_map_key_result(P100,BigMap), \
+                   map_ops_test:is_map_key_result(0,Hamt), \
+                   map_ops_test:is_map_key_result(39,Hamt), \
+                   map_ops_test:is_map_key_result(99,Hamt), \
+                   map_ops_test:is_map_key_result(Compound,NonMap), \
+                   map_ops_test:is_map_key_guard(Compound,CompoundMap), \
+                   map_ops_test:is_map_key_guard(99,Hamt), \
+                   map_ops_test:is_map_key_guard(Compound,NonMap)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP is_map_key oracle");
+    assert!(
+        output.status.success(),
+        "OTP is_map_key oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP is_map_key oracle emits one ETF list"),
+    )
+}
+
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn run_default(harness: &mut Harness, fixture: &str, function: &str, args: &[Term]) -> Term {
     harness
@@ -1590,6 +1752,55 @@ fn default_div_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     assert_eq!(pinned, expected);
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_is_map_key_matches_pinned_otp_for_exact_keys_badmap_and_guards() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("is_map_key argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
+        let args = args.iter().map(to_dream).collect::<Vec<_>>();
+        let value = run_default(harness, FIXTURE, function, &args);
+        dreamvm_etf::dream_to_etf(&value).expect("default is_map_key result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let mut actual = is_map_key_expression_cases()
+        .into_iter()
+        .map(|(key, map, _)| run(&mut harness, "is_map_key_result", &[key, map]))
+        .collect::<Vec<_>>();
+    let compound = compound_non_integer();
+    let nonmap = compound_non_map_term();
+    actual.push(run(
+        &mut harness,
+        "is_map_key_result",
+        &[compound.clone(), nonmap.clone()],
+    ));
+    actual.push(run(
+        &mut harness,
+        "is_map_key_guard",
+        &[compound.clone(), is_map_key_compound_map()],
+    ));
+    actual.push(run(
+        &mut harness,
+        "is_map_key_guard",
+        &[etf_integer(99), is_map_key_hamt_map()],
+    ));
+    actual.push(run(&mut harness, "is_map_key_guard", &[compound, nonmap]));
+
+    let expected = expected_is_map_key_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_is_map_key_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; is_map_key oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
 #[test]
 fn pinned_validator_rejects_invalid_multi_pair_aliases() {
     let Ok(otp) = dreamvm_test_toolchain::OtpInstallation::discover() else {
@@ -1743,6 +1954,9 @@ impl Scenario {
         let div = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("div"), 2)
             .expect("selected div/2 provider");
+        let is_map_key = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("is_map_key"), 2)
+            .expect("selected is_map_key/2 provider");
         let module: DreamModule = lower(&repr, &bif_table).expect("lower map fixture");
         if fixture == FIXTURE {
             assert!(
@@ -1824,6 +2038,26 @@ impl Scenario {
                             if *bif == div && *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "div_guard/3 must retain its GcBif2 fail-label route",
+            );
+            assert!(
+                function_body(&module, "is_map_key_result", 2)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::Bif2 { bif, fail, .. }
+                            if *bif == is_map_key && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "is_map_key_result/2 must retain its fixed non-GC Bif2 exception route",
+            );
+            assert!(
+                function_body(&module, "is_map_key_guard", 2)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::Bif2 { bif, fail, .. }
+                            if *bif == is_map_key && *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "is_map_key_guard/2 must retain its Bif2 fail-label route",
             );
         }
         let mut scheduler = Scheduler::new(AtomTable::default(), bif_table);
@@ -2412,6 +2646,36 @@ fn selected_div_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     assert_eq!(actual, expected);
     let Some(pinned) = run_div_max_pinned_otp() else {
         eprintln!("pinned OTP unavailable; maximum-width div oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_is_map_key_matches_pinned_otp_for_exact_keys_badmap_and_guards() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let mut actual = is_map_key_expression_cases()
+        .into_iter()
+        .map(|(key, map, _)| scenario.run_etf("is_map_key_result", vec![key, map]))
+        .collect::<Vec<_>>();
+    let compound = compound_non_integer();
+    let nonmap = compound_non_map_term();
+    actual.push(scenario.run_etf("is_map_key_result", vec![compound.clone(), nonmap.clone()]));
+    actual.push(scenario.run_etf(
+        "is_map_key_guard",
+        vec![compound.clone(), is_map_key_compound_map()],
+    ));
+    actual.push(scenario.run_etf(
+        "is_map_key_guard",
+        vec![etf_integer(99), is_map_key_hamt_map()],
+    ));
+    actual.push(scenario.run_etf("is_map_key_guard", vec![compound, nonmap]));
+
+    let expected = expected_is_map_key_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_is_map_key_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; is_map_key oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);

@@ -1065,6 +1065,7 @@ pub fn bif_map_get(key: Term, map: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erl_map.c:1185-1190` (`maps_is_key_2`): on a non-map second
 /// arg sets `fvalue = BIF_ARG_2` then `BIF_ERROR(BIF_P, BADMAP)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_map_key", arity = 2, cost = 1)]
 pub fn bif_is_map_key(key: Term, map: Term) -> Result<Term, Exception> {
     match map.view() {
@@ -1075,6 +1076,70 @@ pub fn bif_is_map_key(key: Term, map: Term) -> Result<Term, Exception> {
         ReprView::HamtMap(hamt) => Ok(bool_term(hamt.contains_key(&key))),
         _ => Err(Exception::badmap_no_interner(map)),
     }
+}
+
+/// Selected lexical `erlang:is_map_key/2` fallback.
+///
+/// A map argument is intercepted before stateless dispatch and resolved by the
+/// resident map-query authority. The registered body owns only OTP's non-map
+/// `badmap` fallback; reaching it with a map is a dispatch invariant failure.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_map_key", arity = 2, cost = 1)]
+pub fn bif_is_map_key_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let terminal = args.with_term_ref(1, |map| match map.class() {
+        Ok(LexicalTermClass::Map { .. }) => call.raise(ExceptionSpec::RustPanic),
+        Ok(_) => call.raise_badmap(map),
+        Err(RegionSetTermProjectionRejection::Allocation) => call.raise(ExceptionSpec::SystemLimit),
+        Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+            | RegionSetTermProjectionRejection::TraversalControlMismatch,
+        ) => call.raise(ExceptionSpec::RustPanic),
+    });
+    match terminal {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(failure)) => selected_is_map_key_install_failure(call, failure),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            selected_is_map_key_exception(call, ExceptionSpec::SystemLimit)
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => selected_is_map_key_exception(call, ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_map_key_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_is_map_key_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_map_key_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected is_map_key terminal leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------
