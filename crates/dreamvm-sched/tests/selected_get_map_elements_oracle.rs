@@ -91,6 +91,16 @@ fn fixture_bif_table() -> BifTable {
         table
             .resolve_bif(
                 &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"-").expect("unary minus atom"),
+                1,
+            )
+            .is_some(),
+        "selected unary minus proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
                 &Atom::from_utf8(b"band").expect("band atom"),
                 2,
             )
@@ -302,6 +312,58 @@ fn expected_abs_rows() -> EtfTerm {
 fn expected_abs_max_rows() -> EtfTerm {
     let max = etf_max_bignum(false);
     etf_list(vec![etf_ok(max.clone()), etf_ok(max)])
+}
+
+fn expected_neg_badarith(argument: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("badarith"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("-"),
+            argument,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn neg_expression_cases() -> Vec<(EtfTerm, EtfTerm)> {
+    vec![
+        (etf_integer(0), etf_integer(0)),
+        (etf_integer(17), etf_integer(-17)),
+        (etf_integer(-17), etf_integer(17)),
+        (etf_power_of_two(59, false), etf_power_of_two(59, true)),
+        (etf_power_of_two(59, true), etf_power_of_two(59, false)),
+        (etf_power_of_two(60, false), etf_power_of_two(60, true)),
+        (etf_power_of_two(60, true), etf_power_of_two(60, false)),
+        (etf_power_of_two(63, false), etf_power_of_two(63, true)),
+        (etf_power_of_two(63, true), etf_power_of_two(63, false)),
+        (etf_power_of_two(100, false), etf_power_of_two(100, true)),
+        (etf_power_of_two(100, true), etf_power_of_two(100, false)),
+        (etf_float(1.5), etf_float(-1.5)),
+        (etf_float(-1.5), etf_float(1.5)),
+        (etf_float(0.0), etf_float(-0.0)),
+        (etf_float(-0.0), etf_float(0.0)),
+    ]
+}
+
+fn expected_neg_rows() -> EtfTerm {
+    let invalid = compound_non_integer();
+    let mut rows = neg_expression_cases()
+        .into_iter()
+        .map(|(_, expected)| etf_ok(expected))
+        .collect::<Vec<_>>();
+    rows.push(expected_neg_badarith(invalid));
+    rows.push(etf_power_of_two(100, false));
+    rows.push(etf_atom("not_neg"));
+    etf_list(rows)
+}
+
+fn expected_neg_max_rows() -> EtfTerm {
+    etf_list(vec![
+        etf_ok(etf_max_bignum(true)),
+        etf_ok(etf_max_bignum(false)),
+    ])
 }
 
 fn expected_band_badarith(left: EtfTerm, right: EtfTerm) -> EtfTerm {
@@ -1187,6 +1249,88 @@ fn run_abs_max_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
+fn run_neg_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         P59 = 1 bsl 59, P60 = 1 bsl 60, P63 = 1 bsl 63, P100 = 1 bsl 100, \
+         Invalid = {{not_integer,{{nested,42}}}}, \
+         Result = [map_ops_test:neg_result(0), \
+                   map_ops_test:neg_result(17), \
+                   map_ops_test:neg_result(-17), \
+                   map_ops_test:neg_result(P59), \
+                   map_ops_test:neg_result(-P59), \
+                   map_ops_test:neg_result(P60), \
+                   map_ops_test:neg_result(-P60), \
+                   map_ops_test:neg_result(P63), \
+                   map_ops_test:neg_result(-P63), \
+                   map_ops_test:neg_result(P100), \
+                   map_ops_test:neg_result(-P100), \
+                   map_ops_test:neg_result(1.5), \
+                   map_ops_test:neg_result(-1.5), \
+                   map_ops_test:neg_result(0.0), \
+                   map_ops_test:neg_result(-0.0), \
+                   map_ops_test:neg_result(Invalid), \
+                   map_ops_test:neg_guard(-P100,P100), \
+                   map_ops_test:neg_guard(Invalid,0)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP unary minus oracle");
+    assert!(
+        output.status.success(),
+        "OTP unary minus oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP unary minus oracle emits one ETF list"),
+    )
+}
+
+fn run_neg_max_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         Max = erlang:system_info(max_integer), \
+         Result = [map_ops_test:neg_result(Max), map_ops_test:neg_result(-Max)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP maximum-width unary minus oracle");
+    assert!(
+        output.status.success(),
+        "OTP maximum-width unary minus oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP maximum-width unary minus oracle emits one ETF list"),
+    )
+}
+
 fn run_band_pinned_otp() -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -1671,6 +1815,89 @@ fn default_abs_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     assert_eq!(actual, expected);
     let Some(pinned) = run_abs_max_pinned_otp() else {
         eprintln!("pinned OTP unavailable; maximum-width abs oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_unary_minus_matches_pinned_otp_for_numeric_badarith_and_guards() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("unary minus argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
+        let args = args.iter().map(to_dream).collect::<Vec<_>>();
+        let value = run_default(harness, FIXTURE, function, &args);
+        dreamvm_etf::dream_to_etf(&value).expect("default unary minus result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let mut actual = neg_expression_cases()
+        .into_iter()
+        .map(|(argument, _)| run(&mut harness, "neg_result", &[argument]))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual.get(13),
+        Some(&etf_ok(etf_float(-0.0))),
+        "unary minus must flip positive zero's IEEE sign bit",
+    );
+    assert_eq!(
+        actual.get(14),
+        Some(&etf_ok(etf_float(0.0))),
+        "unary minus must clear negative zero's IEEE sign bit",
+    );
+    let invalid = compound_non_integer();
+    actual.push(run(
+        &mut harness,
+        "neg_result",
+        std::slice::from_ref(&invalid),
+    ));
+    actual.push(run(
+        &mut harness,
+        "neg_guard",
+        &[etf_power_of_two(100, true), etf_power_of_two(100, false)],
+    ));
+    actual.push(run(&mut harness, "neg_guard", &[invalid, etf_integer(0)]));
+
+    let expected = expected_neg_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_neg_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; unary minus oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_unary_minus_matches_pinned_otp_at_the_maximum_bignum_boundary() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value)
+            .expect("maximum unary minus argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, argument: EtfTerm) -> EtfTerm {
+        let value = run_default(harness, FIXTURE, "neg_result", &[to_dream(&argument)]);
+        dreamvm_etf::dream_to_etf(&value).expect("maximum unary minus result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let actual = etf_list(vec![
+        run(&mut harness, etf_max_bignum(false)),
+        run(&mut harness, etf_max_bignum(true)),
+    ]);
+    let expected = expected_neg_max_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_neg_max_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; maximum-width unary minus oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);
@@ -2211,6 +2438,9 @@ impl Scenario {
         let abs = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("abs"), 1)
             .expect("selected abs/1 provider");
+        let neg = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("-"), 1)
+            .expect("selected unary minus/1 provider");
         let band = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("band"), 2)
             .expect("selected band/2 provider");
@@ -2247,6 +2477,26 @@ impl Scenario {
                             if *bif == abs && *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "abs_guard/2 must retain its GcBif1 fail-label route",
+            );
+            assert!(
+                function_body(&module, "neg_result", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif1 { bif, fail, .. }
+                            if *bif == neg && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "neg_result/1 must retain its fixed GcBif1 exception route",
+            );
+            assert!(
+                function_body(&module, "neg_guard", 2)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif1 { bif, fail, .. }
+                            if *bif == neg && *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "neg_guard/2 must retain its GcBif1 fail-label route",
             );
             assert!(
                 function_body(&module, "band_result", 2)
@@ -2780,6 +3030,58 @@ fn selected_abs_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     assert_eq!(actual, expected);
     let Some(pinned) = run_abs_max_pinned_otp() else {
         eprintln!("pinned OTP unavailable; maximum-width abs oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_unary_minus_matches_pinned_otp_for_numeric_badarith_and_guards() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let mut actual = neg_expression_cases()
+        .into_iter()
+        .map(|(argument, _)| scenario.run_etf("neg_result", vec![argument]))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual.get(13),
+        Some(&etf_ok(etf_float(-0.0))),
+        "unary minus must flip positive zero's IEEE sign bit",
+    );
+    assert_eq!(
+        actual.get(14),
+        Some(&etf_ok(etf_float(0.0))),
+        "unary minus must clear negative zero's IEEE sign bit",
+    );
+    let invalid = compound_non_integer();
+    actual.push(scenario.run_etf("neg_result", vec![invalid.clone()]));
+    actual.push(scenario.run_etf(
+        "neg_guard",
+        vec![etf_power_of_two(100, true), etf_power_of_two(100, false)],
+    ));
+    actual.push(scenario.run_etf("neg_guard", vec![invalid, etf_integer(0)]));
+
+    let expected = expected_neg_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_neg_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; unary minus oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_unary_minus_matches_pinned_otp_at_the_maximum_bignum_boundary() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let actual = etf_list(vec![
+        scenario.run_etf("neg_result", vec![etf_max_bignum(false)]),
+        scenario.run_etf("neg_result", vec![etf_max_bignum(true)]),
+    ]);
+    let expected = expected_neg_max_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_neg_max_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; maximum-width unary minus oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);

@@ -24,6 +24,8 @@
     byte_size_guard/1,
     abs_result/1,
     abs_guard/2,
+    neg_result/1,
+    neg_guard/2,
     band_result/2,
     band_guard/3,
     band_cost_run/3,
@@ -256,6 +258,31 @@ abs_result(Value) ->
 %% expression form's badarg terminal.
 abs_guard(Value, Expected) when abs(Value) =:= Expected -> Expected;
 abs_guard(_, _) -> not_abs.
+
+%% Keep unary -/1's integer, bignum, float, and signed-zero semantics
+%% observable through a real fixed GcBif1. The exceptional path preserves the
+%% original argument and exact public BIF frame.
+neg_result(Value) ->
+    try -Value of
+        Negated -> {ok, Negated}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [Argument], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        Argument,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% A rejected unary -/1 guard follows its fail label without materializing the
+%% expression form's badarith terminal.
+neg_guard(Value, Expected) when -Value =:= Expected -> Expected;
+neg_guard(_, _) -> not_neg.
 
 %% Keep band/2's arbitrary-precision signed semantics observable through a
 %% real fixed GcBif2. The exceptional path preserves both original arguments

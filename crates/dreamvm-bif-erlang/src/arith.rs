@@ -162,10 +162,10 @@ pub fn bif_add(a: Term, b: Term) -> Result<Term, Exception> {
 /// and promotes to BigInt -- same shape as `bif_sub`'s `0 - i64::MIN`
 /// path, just one operand.
 ///
-/// OTP source: `erts/emulator/beam/bif.c::minus_1` -- routes to
-/// `erts_mixed_minus(p, SMALL_ZERO, arg)` for the integer case, which
-/// is exactly the `0 - arg` shape; for floats it negates the IEEE
-/// double; non-numbers BADARITH.
+/// OTP source: `erts/emulator/beam/erl_arith.c::sminus_1` routes to
+/// `erts_unary_minus`. Integers are negated with small-to-big promotion,
+/// floats have their IEEE sign flipped, and non-numbers raise `badarith`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "-", arity = 1, cost = 2)]
 pub fn bif_neg(a: Term) -> Result<Term, Exception> {
     match a.view() {
@@ -180,6 +180,55 @@ pub fn bif_neg(a: Term) -> Result<Term, Exception> {
         ReprView::BigInt(n) => Ok(Term::bigint_or_int(-(*n).clone())),
         ReprView::Float(f) => Ok(Term::from(-f)),
         _ => Err(Exception::badarith_no_interner()),
+    }
+}
+
+/// Selected lexical `erlang:-/1` implementation.
+///
+/// The operand is projected as one complete finite number. Integer negation
+/// uses arbitrary precision so every small-width boundary promotes exactly,
+/// while Rust's unary float negation preserves OTP's signed-zero flip. The
+/// destination owns canonical result construction and small-integer demotion.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "-", arity = 1, cost = 2)]
+pub fn bif_neg_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let number = match args.with_term_ref(0, |value| value.as_number()) {
+        Ok(Ok(Some(number))) => number,
+        Ok(Ok(None)) => {
+            return call
+                .raise(ExceptionSpec::Badarith)
+                .expect("a non-number leaves the negation exception terminal available");
+        }
+        Ok(Err(rejection)) => {
+            return call
+                .raise(selected_projection_exception(rejection))
+                .expect("a rejected negation projection leaves the exception terminal available");
+        }
+        Err(rejection) => {
+            return call
+                .raise(selected_access_exception(rejection))
+                .expect("a rejected negation access leaves the exception terminal available");
+        }
+    };
+
+    let result = match number {
+        TermNumber::Integer(value) => TermNumber::Integer(-value),
+        TermNumber::Float(value) => TermNumber::Float(-value),
+    };
+    match call.return_built(args, &[], move |builder| {
+        let value = match result {
+            TermNumber::Integer(value) => builder.bigint(value)?,
+            TermNumber::Float(value) => builder.float(value)?,
+        };
+        builder.select(value)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(selected_install_exception(rejection))
+            .expect("a rejected negation build leaves the exception terminal available"),
     }
 }
 
