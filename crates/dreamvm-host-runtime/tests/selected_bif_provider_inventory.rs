@@ -36,6 +36,7 @@ fn final_selected_table_resolves_every_explicitly_anchored_provider_family() {
         ("erlang-is-map-key", "erlang", "is_map_key", 2),
         ("erlang-map-get", "erlang", "map_get", 2),
         ("erlang-map-size", "erlang", "map_size", 1),
+        ("erlang-not", "erlang", "not", 1),
         ("erlang-rem", "erlang", "rem", 2),
         ("erlang-tuple-size", "erlang", "tuple_size", 1),
         ("erlang-unary-minus", "erlang", "-", 1),
@@ -131,6 +132,23 @@ fn selected_tuple_size_is_public_stateless_cost_one_provider() {
     let entry = table
         .entry_view(BifRef::new(tuple_size.index()))
         .expect("inspect selected erlang:tuple_size/1 registration");
+    assert_eq!(entry.cost_model.constant(), Some(1));
+    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+}
+
+#[test]
+fn selected_not_is_public_stateless_cost_one_provider() {
+    let table = dreamvm::build_bif_table();
+    let not = table
+        .lookup("erlang", "not", 1)
+        .expect("selected erlang:not/1 provider");
+    assert_eq!(
+        table.resolve_bif(&atom("erlang"), &atom("not"), 1),
+        Some(not),
+    );
+    let entry = table
+        .entry_view(BifRef::new(not.index()))
+        .expect("inspect selected erlang:not/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
     assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
 }

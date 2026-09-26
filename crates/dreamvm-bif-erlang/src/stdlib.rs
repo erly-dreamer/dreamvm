@@ -1450,15 +1450,86 @@ pub fn bif_or(a: Term, b: Term) -> Result<Term, Exception> {
 // erlang:not/1
 // ---------------------------------------------------------------------------
 
-/// `erlang:not/1` -- boolean NOT.
+/// `erlang:not/1` - boolean NOT.
 ///
 /// Raises `error:badarg` if the argument is not a boolean atom.
 ///
-/// OTP source: `bif.c` `not_1`.
+/// OTP source: `erts/emulator/beam/erl_bif_op.c::not_1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "not", arity = 1, cost = 1)]
 pub fn bif_not(a: Term) -> Result<Term, Exception> {
     let av = bool_val(&a)?;
     Ok(bool_term(!av))
+}
+
+/// Selected lexical `erlang:not/1` implementation.
+///
+/// Only the canonical atoms `true` and `false` are booleans. Their inverse is
+/// installed through the destination-owned immediate boolean terminal; every
+/// other atom and term class raises `badarg`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "not", arity = 1, cost = 1)]
+pub fn bif_not_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let inverted = match args.with_term_ref(0, |boolean| boolean.as_atom()) {
+        Ok(Ok(Some(atom))) if atom.as_str() == "true" => false,
+        Ok(Ok(Some(atom))) if atom.as_str() == "false" => true,
+        Ok(Ok(Some(_) | None)) => {
+            return selected_not_exception(call, ExceptionSpec::Badarg);
+        }
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_not_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+            | RegionSetTermProjectionRejection::TraversalControlMismatch,
+        )) => return selected_not_exception(call, ExceptionSpec::RustPanic),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_not_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => return selected_not_exception(call, ExceptionSpec::RustPanic),
+    };
+
+    match call.return_bool(args, inverted) {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_not_install_failure(call, failure),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_not_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_not_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_not_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected not terminal leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------

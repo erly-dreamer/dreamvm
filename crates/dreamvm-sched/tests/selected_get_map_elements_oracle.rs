@@ -101,6 +101,16 @@ fn fixture_bif_table() -> BifTable {
         table
             .resolve_bif(
                 &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"not").expect("not atom"),
+                1,
+            )
+            .is_some(),
+        "selected not proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
                 &Atom::from_utf8(b"abs").expect("abs atom"),
                 1,
             )
@@ -424,6 +434,36 @@ fn expected_tuple_size_rows() -> EtfTerm {
         expected_tuple_size_badarg(non_tuple),
         etf_integer(3),
         etf_atom("not_tuple"),
+    ])
+}
+
+fn expected_not_badarg(argument: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("badarg"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("not"),
+            argument,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn expected_not_rows() -> EtfTerm {
+    let compound = compound_non_integer();
+    etf_list(vec![
+        etf_ok(etf_atom("false")),
+        etf_ok(etf_atom("true")),
+        expected_not_badarg(etf_atom("ok")),
+        expected_not_badarg(etf_atom("undefined")),
+        expected_not_badarg(etf_atom("TRUE")),
+        expected_not_badarg(compound),
+        expected_not_badarg(etf_integer(42)),
+        etf_atom("false"),
+        etf_atom("true"),
+        etf_atom("not_boolean"),
+        etf_atom("not_boolean"),
     ])
 }
 
@@ -1911,6 +1951,45 @@ fn run_byte_size_pinned_otp() -> Option<String> {
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
 }
 
+fn run_not_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         Compound = {{not_integer,{{nested,42}}}}, \
+         Result = [map_ops_test:not_result(true), \
+                   map_ops_test:not_result(false), \
+                   map_ops_test:not_result(ok), \
+                   map_ops_test:not_result(undefined), \
+                   map_ops_test:not_result('TRUE'), \
+                   map_ops_test:not_result(Compound), \
+                   map_ops_test:not_result(42), \
+                   map_ops_test:not_guard(true,false), \
+                   map_ops_test:not_guard(false,true), \
+                   map_ops_test:not_guard(ok,false), \
+                   map_ops_test:not_guard(Compound,false)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP not oracle");
+    assert!(
+        output.status.success(),
+        "OTP not oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(erly_etf::decode_with_prefix(&output.stdout).expect("OTP not oracle emits one ETF list"))
+}
+
 fn run_abs_pinned_otp() -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -3055,6 +3134,66 @@ fn default_tuple_size_matches_pinned_otp_for_tuple_badarg_and_guards() {
     assert_eq!(actual, expected);
     let Some(pinned) = run_tuple_size_pinned_otp() else {
         eprintln!("pinned OTP unavailable; tuple_size oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_not_matches_pinned_otp_for_booleans_badarg_and_guards() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("not argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
+        let args = args.iter().map(to_dream).collect::<Vec<_>>();
+        let value = run_default(harness, FIXTURE, function, &args);
+        dreamvm_etf::dream_to_etf(&value).expect("default not result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let compound = compound_non_integer();
+    let mut actual = [
+        etf_atom("true"),
+        etf_atom("false"),
+        etf_atom("ok"),
+        etf_atom("undefined"),
+        etf_atom("TRUE"),
+        compound.clone(),
+        etf_integer(42),
+    ]
+    .into_iter()
+    .map(|argument| run(&mut harness, "not_result", &[argument]))
+    .collect::<Vec<_>>();
+    actual.push(run(
+        &mut harness,
+        "not_guard",
+        &[etf_atom("true"), etf_atom("false")],
+    ));
+    actual.push(run(
+        &mut harness,
+        "not_guard",
+        &[etf_atom("false"), etf_atom("true")],
+    ));
+    actual.push(run(
+        &mut harness,
+        "not_guard",
+        &[etf_atom("ok"), etf_atom("false")],
+    ));
+    actual.push(run(
+        &mut harness,
+        "not_guard",
+        &[compound, etf_atom("false")],
+    ));
+
+    let expected = expected_not_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_not_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; not oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);
@@ -4397,6 +4536,9 @@ impl Scenario {
         let tuple_size = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("tuple_size"), 1)
             .expect("selected tuple_size/1 provider");
+        let not_bif = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("not"), 1)
+            .expect("selected not/1 provider");
         let abs = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("abs"), 1)
             .expect("selected abs/1 provider");
@@ -4474,6 +4616,26 @@ impl Scenario {
                             if *bif == tuple_size && *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "tuple_size_guard/2 must retain its Bif1 fail-label route",
+            );
+            assert!(
+                function_body(&module, "not_result", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::Bif1 { bif, fail, .. }
+                            if *bif == not_bif && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "not_result/1 must retain its fixed non-GC Bif1 exception route",
+            );
+            assert!(
+                function_body(&module, "not_guard", 2)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::Bif1 { bif, fail, .. }
+                            if *bif == not_bif && *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "not_guard/2 must retain its Bif1 fail-label route",
             );
             assert!(
                 function_body(&module, "abs_result", 1)
@@ -5153,6 +5315,37 @@ fn selected_tuple_size_matches_pinned_otp_for_tuple_badarg_and_guards() {
     assert_eq!(actual, expected);
     let Some(pinned) = run_tuple_size_pinned_otp() else {
         eprintln!("pinned OTP unavailable; tuple_size oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_not_matches_pinned_otp_for_booleans_badarg_and_guards() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let compound = compound_non_integer();
+    let mut actual = [
+        etf_atom("true"),
+        etf_atom("false"),
+        etf_atom("ok"),
+        etf_atom("undefined"),
+        etf_atom("TRUE"),
+        compound.clone(),
+        etf_integer(42),
+    ]
+    .into_iter()
+    .map(|argument| scenario.run_etf("not_result", vec![argument]))
+    .collect::<Vec<_>>();
+    actual.push(scenario.run_etf("not_guard", vec![etf_atom("true"), etf_atom("false")]));
+    actual.push(scenario.run_etf("not_guard", vec![etf_atom("false"), etf_atom("true")]));
+    actual.push(scenario.run_etf("not_guard", vec![etf_atom("ok"), etf_atom("false")]));
+    actual.push(scenario.run_etf("not_guard", vec![compound, etf_atom("false")]));
+
+    let expected = expected_not_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_not_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; not oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);

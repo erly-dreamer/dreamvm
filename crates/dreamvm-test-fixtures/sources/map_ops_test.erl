@@ -26,6 +26,8 @@
     byte_size_tail_3/1,
     byte_size_tail_9/1,
     byte_size_guard/1,
+    not_result/1,
+    not_guard/2,
     abs_result/1,
     abs_guard/2,
     neg_result/1,
@@ -302,6 +304,31 @@ byte_size_tail_9(<<_:7, Tail/bitstring>>) -> erlang:byte_size(Tail).
 %% the expression form's badarg terminal.
 byte_size_guard(Value) when byte_size(Value) =:= 2 -> two_bytes;
 byte_size_guard(_) -> not_bitstring.
+
+%% Keep not/1's exact boolean-atom contract observable through a real fixed
+%% Bif1. The exceptional path preserves the original argument and public BIF
+%% frame.
+not_result(Value) ->
+    try not Value of
+        Result -> {ok, Result}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [Seen], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        Seen,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% Invalid values in guard position follow the fail label without materializing
+%% the expression form's badarg terminal.
+not_guard(Value, Expected) when (not Value) =:= Expected -> Expected;
+not_guard(_, _) -> not_boolean.
 
 %% Keep abs/1's integer, bignum, and float semantics observable through a
 %% real fixed GcBif1. The exceptional path preserves the original argument
