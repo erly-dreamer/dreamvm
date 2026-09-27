@@ -258,6 +258,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         type_tests::bif_is_pid_selected_shim as *const (),
         type_tests::bif_is_record_2_selected_shim as *const (),
         type_tests::bif_is_record_3_selected_shim as *const (),
+        type_tests::bif_is_tuple_selected_shim as *const (),
     ];
     core::hint::black_box(providers).len()
 }

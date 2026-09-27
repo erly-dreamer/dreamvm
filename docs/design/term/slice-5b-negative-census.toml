@@ -30,7 +30,7 @@ current_debt_loci = 0
 
 [[category]]
 name = "owning-term"
-current_debt_loci = 5631
+current_debt_loci = 5629
 
 [[debt]]
 profile = "selected-beam"
@@ -17221,22 +17221,6 @@ profile = "selected-beam"
 category = "owning-term"
 path = "crates/dreamvm-bif-erlang/src/type_tests.rs"
 owner = "dreamvm_bif_erlang::type_tests::fn bif_is_reference[0]"
-ast_path = "body/owning-term[1]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-bif-erlang/src/type_tests.rs"
-owner = "dreamvm_bif_erlang::type_tests::fn bif_is_tuple[0]"
-ast_path = "body/owning-term[0]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-bif-erlang/src/type_tests.rs"
-owner = "dreamvm_bif_erlang::type_tests::fn bif_is_tuple[0]"
 ast_path = "body/owning-term[1]"
 construct = "Term"
 

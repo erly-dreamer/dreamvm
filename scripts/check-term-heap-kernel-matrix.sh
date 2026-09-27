@@ -357,6 +357,18 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration \
     --test selected_bif_provider_inventory
 require_and_run_exact_test \
+    selected_is_tuple_oracle \
+    selected_is_tuple_matches_pinned_otp_for_tuple_native_record_identity_and_guard_routes \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_get_map_elements_oracle
+require_and_run_exact_test \
+    selected_is_tuple_composed_inventory \
+    selected_is_tuple_is_public_stateless_cost_one_provider \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_bif_provider_inventory
+require_and_run_exact_test \
     selected_list_to_atom_oracle \
     selected_list_to_atom_matches_pinned_otp_for_gc_call_errors_and_shared_table \
     cargo test -p dreamvm-sched --no-default-features \

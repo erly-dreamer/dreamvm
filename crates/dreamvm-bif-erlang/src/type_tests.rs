@@ -217,7 +217,7 @@ fn selected_is_atom_exception<'call>(
 // same answer as a guard.
 //
 // OTP source for each: `erts/emulator/beam/erl_bif_op.c`:
-//   is_list/1     `is_list_1`   is_tuple/1    line 181
+//   is_list/1     `is_list_1`   is_tuple/1    `is_tuple_1`
 //   is_binary/1   line 206   is_bitstring/1 line 215
 //   is_pid/1      line 223   is_reference/1 line 237
 //   is_port/1     line 251   is_function/1 line 265
@@ -303,9 +303,81 @@ fn selected_is_list_exception<'call>(
         .expect("a rejected is_list terminal leaves the exception terminal available")
 }
 
+/// `erlang:is_tuple/1` returns `true` for tuples of every arity and `false`
+/// for every other term family, including OTP native records.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_op.c::is_tuple_1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_tuple", arity = 1, cost = 1)]
 pub fn bif_is_tuple(term: Term) -> Result<Term, Exception> {
     Ok(bool_term(term.is_tuple()))
+}
+
+/// Selected lexical `erlang:is_tuple/1` implementation.
+///
+/// The lexical class identifies empty and nonempty tuples without projecting
+/// or copying their fields. Native records are a distinct term family and,
+/// like every other non-tuple class, return `false`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_tuple", arity = 1, cost = 1)]
+pub fn bif_is_tuple_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let is_tuple = match args.with_term_ref(0, |value| value.class()) {
+        Ok(Ok(LexicalTermClass::Tuple { .. })) => true,
+        Ok(Ok(_)) => false,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_is_tuple_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+            | RegionSetTermProjectionRejection::TraversalControlMismatch,
+        )) => return selected_is_tuple_exception(call, ExceptionSpec::RustPanic),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_is_tuple_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => return selected_is_tuple_exception(call, ExceptionSpec::RustPanic),
+    };
+
+    match call.return_bool(args, is_tuple) {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_is_tuple_install_failure(call, failure),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_tuple_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_is_tuple_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_tuple_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected is_tuple terminal leaves the exception terminal available")
 }
 
 /// `erlang:is_binary/1` returns `true` for bitstrings whose bit length is a

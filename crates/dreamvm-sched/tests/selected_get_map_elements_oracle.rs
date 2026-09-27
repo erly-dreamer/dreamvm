@@ -230,6 +230,16 @@ fn fixture_bif_table() -> BifTable {
         table
             .resolve_bif(
                 &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"is_tuple").expect("is_tuple atom"),
+                1,
+            )
+            .is_some(),
+        "selected is_tuple proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
                 &Atom::from_utf8(b"is_function").expect("is_function atom"),
                 2,
             )
@@ -1071,6 +1081,71 @@ fn is_number_guard_cases() -> Vec<(EtfTerm, bool)> {
     ]
 }
 
+fn is_tuple_expression_cases() -> Vec<(EtfTerm, bool)> {
+    let identity_node = Atom::known("identity@fixture");
+    vec![
+        (EtfTerm::Tuple(vec![]), true),
+        (EtfTerm::Tuple(vec![etf_atom("one")]), true),
+        (
+            EtfTerm::Tuple(vec![
+                etf_atom("outer"),
+                EtfTerm::Tuple(vec![etf_atom("inner"), etf_integer(42)]),
+                etf_list(vec![etf_atom("item")]),
+            ]),
+            true,
+        ),
+        (etf_atom("ok"), false),
+        (etf_integer(17), false),
+        (etf_power_of_two(80, false), false),
+        (etf_float(-0.0), false),
+        (EtfTerm::Nil, false),
+        (etf_list(vec![etf_atom("item")]), false),
+        (
+            EtfTerm::List {
+                elements: vec![etf_atom("head")],
+                tail: Box::new(etf_atom("tail")),
+            },
+            false,
+        ),
+        (
+            EtfTerm::Map(vec![(etf_atom("key"), etf_atom("value"))]),
+            false,
+        ),
+        (EtfTerm::Binary(vec![1, 2, 3]), false),
+        (
+            EtfTerm::BitBinary(
+                EtfBitBinary::new(vec![0b1010_0000], 3).expect("valid three-bit is_tuple fixture"),
+            ),
+            false,
+        ),
+        (
+            EtfTerm::Reference(
+                ErlRef::new(identity_node, 4, &[5, 6, 7]).expect("valid fixture reference"),
+            ),
+            false,
+        ),
+    ]
+}
+
+fn is_tuple_guard_cases() -> Vec<(EtfTerm, bool)> {
+    vec![
+        (EtfTerm::Tuple(vec![]), true),
+        (
+            EtfTerm::Tuple(vec![
+                etf_atom("outer"),
+                EtfTerm::Tuple(vec![etf_atom("inner")]),
+            ]),
+            true,
+        ),
+        (etf_atom("ok"), false),
+        (etf_list(vec![etf_atom("item")]), false),
+        (
+            EtfTerm::Map(vec![(etf_atom("key"), etf_atom("value"))]),
+            false,
+        ),
+    ]
+}
+
 const LIST_TO_ATOM_ASCII_NAME: &str = "selected_atom_ascii_47";
 const LIST_TO_ATOM_REPEAT_NAME: &str = "selected_dynamic_atom_6d22b7";
 
@@ -1297,6 +1372,21 @@ fn expected_is_number_rows() -> EtfTerm {
         is_number_guard_cases()
             .into_iter()
             .map(|(_, is_number)| etf_atom(if is_number { "number" } else { "not_number" })),
+    );
+    etf_list(rows)
+}
+
+fn expected_is_tuple_rows() -> EtfTerm {
+    let mut rows = is_tuple_expression_cases()
+        .into_iter()
+        .map(|(_, is_tuple)| etf_atom(if is_tuple { "true" } else { "false" }))
+        .collect::<Vec<_>>();
+    rows.push(etf_atom("false"));
+    rows.extend([etf_atom("false"), etf_atom("false")]);
+    rows.extend(
+        is_tuple_guard_cases()
+            .into_iter()
+            .map(|(_, is_tuple)| etf_atom(if is_tuple { "tuple" } else { "not_tuple" })),
     );
     etf_list(rows)
 }
@@ -4430,6 +4520,83 @@ fn run_is_number_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
+fn assert_pinned_qlc_pt_is_tuple_routes(erl: &std::path::Path) {
+    let eval = "{beam_file,qlc_pt,_,_,_,Functions} = beam_disasm:file(code:which(qlc_pt)), \
+         {function,is_bindable,1,_,ValueCode} = lists:keyfind(is_bindable,2,Functions), \
+         true = lists:any(fun({bif,is_tuple,{f,0},[_],_}) -> true; \
+                             (_) -> false \
+                          end, ValueCode), \
+         {function,integers,2,_,GuardCode} = lists:keyfind(integers,2,Functions), \
+         true = lists:any(fun({test,is_tuple,{f,Fail},[_]}) when Fail =/= 0 -> true; \
+                             (_) -> false \
+                          end, GuardCode), \
+         halt().";
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval", eval])
+        .output()
+        .expect("disassemble pinned qlc_pt is_tuple routes");
+    assert!(
+        output.status.success(),
+        "pinned qlc_pt lost its Bif1 value or IsTuple guard route: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+fn run_is_tuple_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    assert_pinned_qlc_pt_is_tuple_routes(&erl);
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         P80 = 1 bsl 80, Improper = [head|tail], \
+         Nested = {{outer,{{inner,42}},[item]}}, Map = #{{key=>value}}, \
+         Result = [map_ops_test:is_tuple_result({{}}), \
+                   map_ops_test:is_tuple_result({{one}}), \
+                   map_ops_test:is_tuple_result(Nested), \
+                   map_ops_test:is_tuple_result(ok), \
+                   map_ops_test:is_tuple_result(17), \
+                   map_ops_test:is_tuple_result(P80), \
+                   map_ops_test:is_tuple_result(-0.0), \
+                   map_ops_test:is_tuple_result([]), \
+                   map_ops_test:is_tuple_result([item]), \
+                   map_ops_test:is_tuple_result(Improper), \
+                   map_ops_test:is_tuple_result(Map), \
+                   map_ops_test:is_tuple_result(<<1,2,3>>), \
+                   map_ops_test:is_tuple_result(<<5:3>>), \
+                   map_ops_test:is_tuple_result(make_ref()), \
+                   map_ops_test:is_tuple_native_record_result(), \
+                   map_ops_test:is_tuple_fun_result(), \
+                   map_ops_test:is_tuple_pid_result(), \
+                   map_ops_test:is_tuple_guard({{}}), \
+                   map_ops_test:is_tuple_guard({{outer,{{inner}}}}), \
+                   map_ops_test:is_tuple_guard(ok), \
+                   map_ops_test:is_tuple_guard([item]), \
+                   map_ops_test:is_tuple_guard(Map)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP is_tuple oracle");
+    assert!(
+        output.status.success(),
+        "OTP is_tuple oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP is_tuple oracle emits one ETF list"),
+    )
+}
+
 fn assert_pinned_erl_scan_list_to_atom_routes(erl: &std::path::Path) {
     let eval = "{beam_file,erl_scan,_,_,_,Functions} = beam_disasm:file(code:which(erl_scan)), \
          {value,{function,scan_qatom,6,_,CallExtCode}} = \
@@ -6935,6 +7102,56 @@ fn default_is_number_matches_pinned_otp_for_integer_float_and_guard_routes() {
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
+fn default_is_tuple_matches_pinned_otp_for_tuple_native_record_identity_and_guard_routes() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("is_tuple argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, argument: EtfTerm) -> EtfTerm {
+        let value = run_default(harness, FIXTURE, function, &[to_dream(&argument)]);
+        dreamvm_etf::dream_to_etf(&value).expect("default is_tuple result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let mut actual = is_tuple_expression_cases()
+        .into_iter()
+        .map(|(argument, _)| run(&mut harness, "is_tuple_result", argument))
+        .collect::<Vec<_>>();
+    actual.push(
+        dreamvm_etf::dream_to_etf(&run_default(
+            &mut harness,
+            FIXTURE,
+            "is_tuple_native_record_result",
+            &[],
+        ))
+        .expect("default native-record observation is ETF-portable"),
+    );
+    for function in ["is_tuple_fun_result", "is_tuple_pid_result"] {
+        actual.push(
+            dreamvm_etf::dream_to_etf(&run_default(&mut harness, FIXTURE, function, &[]))
+                .expect("default identity observation is ETF-portable"),
+        );
+    }
+    actual.extend(
+        is_tuple_guard_cases()
+            .into_iter()
+            .map(|(argument, _)| run(&mut harness, "is_tuple_guard", argument)),
+    );
+
+    let expected = expected_is_tuple_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_is_tuple_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; is_tuple oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
 fn default_list_to_atom_matches_pinned_otp_for_gc_call_errors_and_repeat_create() {
     fn to_dream(value: &EtfTerm) -> Term {
         dreamvm_etf::etf_to_dream_unindexed(value).expect("list_to_atom argument is a DREAM term")
@@ -9064,6 +9281,9 @@ impl Scenario {
         let is_number = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("is_number"), 1)
             .expect("selected is_number/1 provider");
+        let is_tuple = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("is_tuple"), 1)
+            .expect("selected is_tuple/1 provider");
         let list_to_atom = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("list_to_atom"), 1)
             .expect("selected list_to_atom/1 process provider");
@@ -9333,6 +9553,26 @@ impl Scenario {
                             if *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "is_number_guard/1 must retain erl_eval's separate IsNumber fail-label route",
+            );
+            assert!(
+                function_body(&module, "is_tuple_result", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::Bif1 { bif, fail, .. }
+                            if *bif == is_tuple && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "is_tuple_result/1 must retain qlc_pt's fixed non-GC Bif1 value route",
+            );
+            assert!(
+                function_body(&module, "is_tuple_guard", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::IsTuple { fail, .. }
+                            if *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "is_tuple_guard/1 must retain qlc_pt's separate IsTuple fail-label route",
             );
             assert!(
                 function_body(&module, "list_to_atom_result", 1).iter().any(
@@ -10745,6 +10985,33 @@ fn selected_is_number_matches_pinned_otp_for_integer_float_and_guard_routes() {
     assert_eq!(etf_list(actual), expected);
     let Some(pinned) = run_is_number_pinned_otp() else {
         eprintln!("pinned OTP unavailable; is_number oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_is_tuple_matches_pinned_otp_for_tuple_native_record_identity_and_guard_routes() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let mut actual = is_tuple_expression_cases()
+        .into_iter()
+        .map(|(argument, _)| scenario.run_etf("is_tuple_result", vec![argument]))
+        .collect::<Vec<_>>();
+    actual.push(scenario.run_etf("is_tuple_native_record_result", vec![]));
+    for function in ["is_tuple_fun_result", "is_tuple_pid_result"] {
+        actual.push(scenario.run_etf(function, vec![]));
+    }
+    actual.extend(
+        is_tuple_guard_cases()
+            .into_iter()
+            .map(|(argument, _)| scenario.run_etf("is_tuple_guard", vec![argument])),
+    );
+
+    let expected = expected_is_tuple_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_is_tuple_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; is_tuple oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);

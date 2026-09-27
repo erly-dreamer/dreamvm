@@ -50,6 +50,7 @@ fn final_selected_table_resolves_every_explicitly_anchored_provider_family() {
         ("erlang-is-integer-range", "erlang", "is_integer", 3),
         ("erlang-is-list", "erlang", "is_list", 1),
         ("erlang-is-number", "erlang", "is_number", 1),
+        ("erlang-is-tuple", "erlang", "is_tuple", 1),
         ("erlang-is-map-key", "erlang", "is_map_key", 2),
         ("erlang-is-record-2", "erlang", "is_record", 2),
         ("erlang-is-record-3", "erlang", "is_record", 3),
@@ -331,6 +332,23 @@ fn selected_is_number_is_public_stateless_cost_one_provider() {
     let entry = table
         .entry_view(BifRef::new(is_number.index()))
         .expect("inspect selected erlang:is_number/1 registration");
+    assert_eq!(entry.cost_model.constant(), Some(1));
+    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+}
+
+#[test]
+fn selected_is_tuple_is_public_stateless_cost_one_provider() {
+    let table = dreamvm::build_bif_table();
+    let is_tuple = table
+        .lookup("erlang", "is_tuple", 1)
+        .expect("selected erlang:is_tuple/1 provider");
+    assert_eq!(
+        table.resolve_bif(&atom("erlang"), &atom("is_tuple"), 1),
+        Some(is_tuple),
+    );
+    let entry = table
+        .entry_view(BifRef::new(is_tuple.index()))
+        .expect("inspect selected erlang:is_tuple/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
     assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
 }

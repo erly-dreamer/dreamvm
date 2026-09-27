@@ -159,6 +159,12 @@ returns `false`. The value-producing `Bif1` in OTP's `erl_eval` uses this
 stateless row, while guard lowering retains the interpreter's separate
 `IsNumber` test opcode.
 
+Selected `erlang:is_tuple/1` classifies one borrowed lexical term without
+projecting or copying its fields. Empty and nonempty tuple classes return
+`true`; every other class, including OTP native records, returns `false`. The
+value-producing `Bif1` in OTP's `qlc_pt:is_bindable/1` uses this stateless row,
+while guard lowering retains the interpreter's separate `IsTuple` test opcode.
+
 Selected `erlang:float/1` returns a float argument through the original
 resident value, preserving its exact IEEE-754 bits. Integer arguments use
 OTP's native-word limb conversion order and build one finite float in the

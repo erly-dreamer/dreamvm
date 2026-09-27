@@ -61,6 +61,11 @@
     is_integer_guard/1,
     is_number_result/1,
     is_number_guard/1,
+    is_tuple_result/1,
+    is_tuple_guard/1,
+    is_tuple_native_record_result/0,
+    is_tuple_fun_result/0,
+    is_tuple_pid_result/0,
     list_to_atom_result/1,
     list_to_atom_gc_bif/1,
     list_to_atom_repeat/1,
@@ -681,6 +686,28 @@ is_number_result(Value) ->
 
 is_number_guard(Value) when is_number(Value) -> number;
 is_number_guard(_) -> not_number.
+
+%% Keep qlc_pt:is_bindable/1's value-producing is_tuple/1 form as a fixed
+%% Bif1. The separate guard remains the IsTuple test opcode so both routes
+%% agree that OTP 29 native records are not classic tuple records.
+is_tuple_result(Value) ->
+    erlang:is_tuple(Value).
+
+is_tuple_guard(Value) when is_tuple(Value) -> tuple;
+is_tuple_guard(_) -> not_tuple.
+
+%% Native records are not ETF-portable, so create one inside the real module
+%% and pass it through the same value-producing helper.
+is_tuple_native_record_result() ->
+    is_tuple_result(#selected_native{}).
+
+%% This differential does not transport a live PID or local fun across VMs.
+%% Construct each in the fixture and return only its total-predicate result.
+is_tuple_fun_result() ->
+    is_tuple_result(fun() -> ok end).
+
+is_tuple_pid_result() ->
+    is_tuple_result(self()).
 
 %% Keep list_to_atom/1 on the real CallExt1 route used by erl_scan's quoted
 %% atom scanner. The exceptional path preserves the original charlist and
