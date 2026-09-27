@@ -280,6 +280,16 @@ fn fixture_bif_table() -> BifTable {
         table
             .resolve_bif(
                 &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"float").expect("float atom"),
+                1,
+            )
+            .is_some(),
+        "selected float proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
                 &Atom::from_utf8(b"floor").expect("floor atom"),
                 1,
             )
@@ -630,6 +640,29 @@ fn etf_list(elements: Vec<EtfTerm>) -> EtfTerm {
 
 fn etf_float(value: f64) -> EtfTerm {
     EtfTerm::Float(erly_etf::EtfFloat::try_from(value).expect("finite fixture float"))
+}
+
+fn assert_ok_float_bits(row: &EtfTerm, expected: f64, context: &str) {
+    let EtfTerm::Tuple(fields) = row else {
+        panic!("{context} must return an ok tuple: {row:?}")
+    };
+    let [EtfTerm::Atom(ok), EtfTerm::Float(value)] = fields.as_slice() else {
+        panic!("{context} must return {{ok, Float}}: {row:?}")
+    };
+    assert_eq!(ok, &Atom::known("ok"), "{context} must return ok");
+    assert_eq!(
+        value.value().to_bits(),
+        expected.to_bits(),
+        "{context} must preserve exact IEEE-754 bits",
+    );
+}
+
+fn etf_list_rows(value: &EtfTerm) -> &[EtfTerm] {
+    let EtfTerm::List { elements, tail } = value else {
+        panic!("expected ETF list, got {value:?}")
+    };
+    assert_eq!(tail.as_ref(), &EtfTerm::Nil, "expected a proper ETF list");
+    elements
 }
 
 fn hd_compound_head() -> EtfTerm {
@@ -1994,6 +2027,98 @@ fn expected_abs_rows() -> EtfTerm {
 fn expected_abs_max_rows() -> EtfTerm {
     let max = etf_max_bignum(false);
     etf_list(vec![etf_ok(max.clone()), etf_ok(max)])
+}
+
+fn etf_float_limb_rounding_integer(negative: bool) -> EtfTerm {
+    let mut digits = vec![0; 15];
+    digits[0] = 1;
+    digits[7] = 1 << 7;
+    digits[14] = 1 << 4;
+    EtfTerm::BigInt(EtfBigInt {
+        sign: if negative {
+            EtfSign::Negative
+        } else {
+            EtfSign::Positive
+        },
+        digits,
+    })
+}
+
+fn expected_float_badarg(argument: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("badarg"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("float"),
+            argument,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn float_expression_cases() -> Vec<(EtfTerm, EtfTerm)> {
+    let two_pow_53 = 9_007_199_254_740_992.0_f64;
+    let two_pow_59 = 576_460_752_303_423_488.0_f64;
+    let two_pow_1023 = f64::from_bits(0x7fe0_0000_0000_0000);
+    vec![
+        (etf_float(0.0), etf_float(0.0)),
+        (etf_float(-0.0), etf_float(-0.0)),
+        (etf_float(1.5), etf_float(1.5)),
+        (etf_float(-1.5), etf_float(-1.5)),
+        (etf_float(f64::MAX), etf_float(f64::MAX)),
+        (etf_float(-f64::MAX), etf_float(-f64::MAX)),
+        (etf_integer(0), etf_float(0.0)),
+        (etf_integer(17), etf_float(17.0)),
+        (etf_integer(-17), etf_float(-17.0)),
+        (etf_power_of_two(59, false), etf_float(two_pow_59)),
+        (etf_power_of_two(59, true), etf_float(-two_pow_59)),
+        (etf_power_of_two_minus_one(53), etf_float(two_pow_53 - 1.0)),
+        (etf_power_of_two(53, false), etf_float(two_pow_53)),
+        (etf_power_of_two_plus_low(53, 1), etf_float(two_pow_53)),
+        (
+            etf_negative_power_of_two_plus_low(53, 1),
+            etf_float(-two_pow_53),
+        ),
+        (
+            etf_float_limb_rounding_integer(false),
+            etf_float(f64::from_bits(0x4730_0000_0000_0000)),
+        ),
+        (
+            etf_float_limb_rounding_integer(true),
+            etf_float(f64::from_bits(0xc730_0000_0000_0000)),
+        ),
+        (etf_power_of_two(1023, false), etf_float(two_pow_1023)),
+        (etf_power_of_two(1023, true), etf_float(-two_pow_1023)),
+        (
+            etf_exact_large_integer_from_float(f64::MAX),
+            etf_float(f64::MAX),
+        ),
+        (
+            etf_exact_large_integer_from_float(-f64::MAX),
+            etf_float(-f64::MAX),
+        ),
+    ]
+}
+
+fn expected_float_rows() -> EtfTerm {
+    let compound = compound_non_integer();
+    let overflow_positive = etf_power_of_two(1024, false);
+    let overflow_negative = etf_power_of_two(1024, true);
+    let limb_float = etf_float(f64::from_bits(0x4730_0000_0000_0000));
+    let mut rows = float_expression_cases()
+        .into_iter()
+        .map(|(_, expected)| etf_ok(expected))
+        .collect::<Vec<_>>();
+    rows.push(expected_float_badarg(overflow_positive));
+    rows.push(expected_float_badarg(overflow_negative));
+    rows.push(expected_float_badarg(etf_atom("not_number")));
+    rows.push(expected_float_badarg(compound));
+    rows.push(limb_float);
+    rows.push(etf_float(-0.0));
+    rows.push(etf_atom("not_number"));
+    rows.push(etf_atom("not_number"));
+    etf_list(rows)
 }
 
 fn etf_exact_large_integer_from_float(value: f64) -> EtfTerm {
@@ -4749,6 +4874,80 @@ fn run_abs_max_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
+fn run_float_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{beam_file,eval_bits,_,_,_,EvalFunctions}} = \
+             beam_disasm:file(code:which(eval_bits)), \
+         [EvalInstructions] = \
+             [Instructions || {{function,coerce_to_float,2,_,Instructions}} \
+                              <- EvalFunctions], \
+         [ok] = [ok || {{gc_bif,float,{{f,0}},2,[{{x,1}}],{{x,0}}}} \
+                           <- EvalInstructions], \
+         {{beam_file,qlc_pt,_,_,_,GuardFunctions}} = \
+             beam_disasm:file(code:which(qlc_pt)), \
+         [GuardInstructions] = \
+             [Instructions || {{function,has_int,1,_,Instructions}} \
+                              <- GuardFunctions], \
+         [ok] = [ok || {{gc_bif,float,{{f,Fail}},3,[{{x,2}}],{{x,1}}}} \
+                           <- GuardInstructions, Fail =/= 0], \
+         {{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         P53 = 1 bsl 53, P59 = 1 bsl 59, P63 = 1 bsl 63, \
+         P116 = 1 bsl 116, P1023 = 1 bsl 1023, P1024 = 1 bsl 1024, \
+         MaxFiniteInteger = ((1 bsl 53) - 1) bsl 971, \
+         Limb = P116 + P63 + 1, Invalid = {{not_integer,{{nested,42}}}}, \
+         Result = [map_ops_test:float_result(0.0), \
+                   map_ops_test:float_result(-0.0), \
+                   map_ops_test:float_result(1.5), \
+                   map_ops_test:float_result(-1.5), \
+                   map_ops_test:float_result(1.7976931348623157e308), \
+                   map_ops_test:float_result(-1.7976931348623157e308), \
+                   map_ops_test:float_result(0), \
+                   map_ops_test:float_result(17), \
+                   map_ops_test:float_result(-17), \
+                   map_ops_test:float_result(P59), \
+                   map_ops_test:float_result(-P59), \
+                   map_ops_test:float_result(P53 - 1), \
+                   map_ops_test:float_result(P53), \
+                   map_ops_test:float_result(P53 + 1), \
+                   map_ops_test:float_result(-(P53 + 1)), \
+                   map_ops_test:float_result(Limb), \
+                   map_ops_test:float_result(-Limb), \
+                   map_ops_test:float_result(P1023), \
+                   map_ops_test:float_result(-P1023), \
+                   map_ops_test:float_result(MaxFiniteInteger), \
+                   map_ops_test:float_result(-MaxFiniteInteger), \
+                   map_ops_test:float_result(P1024), \
+                   map_ops_test:float_result(-P1024), \
+                   map_ops_test:float_result(not_number), \
+                   map_ops_test:float_result(Invalid), \
+                   map_ops_test:float_guard(Limb,float(P116)), \
+                   map_ops_test:float_guard(-0.0,-0.0), \
+                   map_ops_test:float_guard(P1024,0.0), \
+                   map_ops_test:float_guard(Invalid,0.0)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP float oracle");
+    assert!(
+        output.status.success(),
+        "OTP float oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(erly_etf::decode_with_prefix(&output.stdout).expect("OTP float oracle emits one ETF list"))
+}
+
 fn run_floor_pinned_otp() -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -7233,6 +7432,79 @@ fn default_abs_matches_pinned_otp_at_the_maximum_bignum_boundary() {
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
+fn default_float_matches_pinned_otp_for_identity_rounding_overflow_badarg_and_guards() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("float argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
+        let args = args.iter().map(to_dream).collect::<Vec<_>>();
+        let value = run_default(harness, FIXTURE, function, &args);
+        dreamvm_etf::dream_to_etf(&value).expect("default float result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let mut actual = float_expression_cases()
+        .into_iter()
+        .map(|(argument, _)| run(&mut harness, "float_result", &[argument]))
+        .collect::<Vec<_>>();
+    let compound = compound_non_integer();
+    actual.push(run(
+        &mut harness,
+        "float_result",
+        &[etf_power_of_two(1024, false)],
+    ));
+    actual.push(run(
+        &mut harness,
+        "float_result",
+        &[etf_power_of_two(1024, true)],
+    ));
+    actual.push(run(&mut harness, "float_result", &[etf_atom("not_number")]));
+    actual.push(run(
+        &mut harness,
+        "float_result",
+        std::slice::from_ref(&compound),
+    ));
+    actual.push(run(
+        &mut harness,
+        "float_guard",
+        &[
+            etf_float_limb_rounding_integer(false),
+            etf_float(f64::from_bits(0x4730_0000_0000_0000)),
+        ],
+    ));
+    actual.push(run(
+        &mut harness,
+        "float_guard",
+        &[etf_float(-0.0), etf_float(-0.0)],
+    ));
+    actual.push(run(
+        &mut harness,
+        "float_guard",
+        &[etf_power_of_two(1024, false), etf_float(0.0)],
+    ));
+    actual.push(run(
+        &mut harness,
+        "float_guard",
+        &[compound, etf_float(0.0)],
+    ));
+    assert_ok_float_bits(&actual[1], -0.0, "default float(-0.0)");
+
+    let expected = expected_float_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_float_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; float oracle excluded precisely");
+        return;
+    };
+    assert_ok_float_bits(&etf_list_rows(&pinned)[1], -0.0, "pinned OTP float(-0.0)");
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
 fn default_floor_matches_pinned_otp_for_numbers_badarg_and_guards() {
     fn to_dream(value: &EtfTerm) -> Term {
         dreamvm_etf::etf_to_dream_unindexed(value).expect("floor argument is a DREAM term")
@@ -8834,6 +9106,9 @@ impl Scenario {
         let abs = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("abs"), 1)
             .expect("selected abs/1 provider");
+        let float = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("float"), 1)
+            .expect("selected float/1 provider");
         let floor = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("floor"), 1)
             .expect("selected floor/1 provider");
@@ -9313,6 +9588,26 @@ impl Scenario {
                             if *bif == abs && *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "abs_guard/2 must retain its GcBif1 fail-label route",
+            );
+            assert!(
+                function_body(&module, "float_result", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif1 { bif, fail, .. }
+                            if *bif == float && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "float_result/1 must retain eval_bits's fixed GcBif1 value route",
+            );
+            assert!(
+                function_body(&module, "float_guard", 2)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif1 { bif, fail, .. }
+                            if *bif == float && *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "float_guard/2 must retain qlc_pt's GcBif1 fail-label route",
             );
             assert!(
                 function_body(&module, "floor_result", 1)
@@ -10708,6 +11003,44 @@ fn selected_abs_matches_pinned_otp_at_the_maximum_bignum_boundary() {
         eprintln!("pinned OTP unavailable; maximum-width abs oracle excluded precisely");
         return;
     };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_float_matches_pinned_otp_for_identity_rounding_overflow_badarg_and_guards() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let mut actual = float_expression_cases()
+        .into_iter()
+        .map(|(argument, _)| scenario.run_etf("float_result", vec![argument]))
+        .collect::<Vec<_>>();
+    assert_ok_float_bits(&actual[1], -0.0, "selected float(-0.0)");
+    let compound = compound_non_integer();
+    actual.push(scenario.run_etf("float_result", vec![etf_power_of_two(1024, false)]));
+    actual.push(scenario.run_etf("float_result", vec![etf_power_of_two(1024, true)]));
+    actual.push(scenario.run_etf("float_result", vec![etf_atom("not_number")]));
+    actual.push(scenario.run_etf("float_result", vec![compound.clone()]));
+    actual.push(scenario.run_etf(
+        "float_guard",
+        vec![
+            etf_float_limb_rounding_integer(false),
+            etf_float(f64::from_bits(0x4730_0000_0000_0000)),
+        ],
+    ));
+    actual.push(scenario.run_etf("float_guard", vec![etf_float(-0.0), etf_float(-0.0)]));
+    actual.push(scenario.run_etf(
+        "float_guard",
+        vec![etf_power_of_two(1024, false), etf_float(0.0)],
+    ));
+    actual.push(scenario.run_etf("float_guard", vec![compound, etf_float(0.0)]));
+
+    let expected = expected_float_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_float_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; float oracle excluded precisely");
+        return;
+    };
+    assert_ok_float_bits(&etf_list_rows(&pinned)[1], -0.0, "pinned OTP float(-0.0)");
     assert_eq!(pinned, expected);
 }
 

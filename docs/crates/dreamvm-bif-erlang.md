@@ -159,6 +159,13 @@ returns `false`. The value-producing `Bif1` in OTP's `erl_eval` uses this
 stateless row, while guard lowering retains the interpreter's separate
 `IsNumber` test opcode.
 
+Selected `erlang:float/1` returns a float argument through the original
+resident value, preserving its exact IEEE-754 bits. Integer arguments use
+OTP's native-word limb conversion order and build one finite float in the
+destination; an overflowing integer or nonnumber raises `badarg`. The shipped
+`eval_bits` value call and `qlc_pt` guard call share the ordinary rooted
+stateless `GcBif1` holder and its retry-safe terminal settlement.
+
 Selected `erlang:list_to_tuple/1` walks the lexical resident list once. It
 retains each element as a transaction-local pin in list order, then installs
 one destination tuple build under the existing stateless root inventory.

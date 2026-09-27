@@ -1316,6 +1316,7 @@ pub fn bif_floor_selected<'call>(
 /// raises `badarg`; non-finite values never become observable terms.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_guard.c::float_1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "float", arity = 1, cost = 1)]
 pub fn bif_float(a: Term) -> Result<Term, Exception> {
     match a.view() {
@@ -1327,6 +1328,60 @@ pub fn bif_float(a: Term) -> Result<Term, Exception> {
         }
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// Selected lexical `erlang:float/1` implementation.
+///
+/// Float arguments retain their exact resident identity and IEEE-754 bits.
+/// Integer arguments use OTP's native-word limb conversion order before the
+/// destination builds one finite float. Non-numbers and integers outside the
+/// finite float range raise `badarg`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "float", arity = 1, cost = 1)]
+pub fn bif_float_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let number = match args.with_term_ref(0, |value| value.as_number()) {
+        Ok(Ok(Some(number))) => number,
+        Ok(Ok(None)) => return selected_float_exception(call, ExceptionSpec::Badarg),
+        Ok(Err(rejection)) => {
+            return selected_float_exception(call, selected_projection_exception(rejection));
+        }
+        Err(rejection) => {
+            return selected_float_exception(call, selected_access_exception(rejection));
+        }
+    };
+
+    match number {
+        TermNumber::Float(_) => match call.return_argument(args, 0) {
+            Ok(outcome) => outcome,
+            Err(rejection) => selected_float_exception(call, selected_install_exception(rejection)),
+        },
+        TermNumber::Integer(value) => {
+            let Some(result) = bigint_to_f64(&value) else {
+                return selected_float_exception(call, ExceptionSpec::Badarg);
+            };
+            match call.return_built(args, &[], move |builder| {
+                let value = builder.float(result)?;
+                builder.select(value)
+            }) {
+                Ok(outcome) => outcome,
+                Err(rejection) => {
+                    selected_float_exception(call, selected_install_exception(rejection))
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_float_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected float coercion leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------

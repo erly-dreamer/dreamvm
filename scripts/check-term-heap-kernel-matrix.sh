@@ -483,6 +483,18 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration \
     --test selected_bif_provider_inventory
 require_and_run_exact_test \
+    selected_float_oracle \
+    selected_float_matches_pinned_otp_for_identity_rounding_overflow_badarg_and_guards \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_get_map_elements_oracle
+require_and_run_exact_test \
+    selected_float_composed_inventory \
+    selected_float_is_public_stateless_cost_one_provider \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_bif_provider_inventory
+require_and_run_exact_test \
     selected_round_oracle \
     selected_round_matches_pinned_otp_for_numbers_badarg_and_guards \
     cargo test -p dreamvm-sched --no-default-features \

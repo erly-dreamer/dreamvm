@@ -81,6 +81,8 @@
     is_boolean_guard/1,
     abs_result/1,
     abs_guard/2,
+    float_result/1,
+    float_guard/2,
     floor_result/1,
     floor_guard/2,
     trunc_result/1,
@@ -858,6 +860,31 @@ abs_result(Value) ->
 %% expression form's badarg terminal.
 abs_guard(Value, Expected) when abs(Value) =:= Expected -> Expected;
 abs_guard(_, _) -> not_abs.
+
+%% Keep eval_bits's erlang:float/1 route observable as a real fixed GcBif1.
+%% Existing floats retain their exact bits, while integers expose OTP's exact
+%% limb-to-binary64 rounding and overflow behavior.
+float_result(Value) ->
+    try erlang:float(Value) of
+        Float -> {ok, Float}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [Argument], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        Argument,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% qlc_pt uses the same GcBif1 with a nonzero fail label. Invalid values and
+%% overflowing integers follow that label without materializing Badarg.
+float_guard(Value, Expected) when erlang:float(Value) =:= Expected -> Expected;
+float_guard(_, _) -> not_number.
 
 %% Keep the shipped inet_dns floor/1 route observable as a real fixed GcBif1.
 %% Integer identity, exact float-to-integer construction, and the original
