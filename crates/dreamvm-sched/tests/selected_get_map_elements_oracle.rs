@@ -151,6 +151,16 @@ fn fixture_bif_table() -> BifTable {
         table
             .resolve_bif(
                 &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"is_integer").expect("is_integer atom"),
+                3,
+            )
+            .is_some(),
+        "selected is_integer/3 proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
                 &Atom::from_utf8(b"is_atom").expect("is_atom atom"),
                 1,
             )
@@ -790,6 +800,144 @@ fn is_integer_guard_cases() -> Vec<EtfTerm> {
             EtfBitBinary::new(vec![0b1010_0000], 3).expect("valid three-bit bitstring"),
         ),
     ]
+}
+
+fn is_integer_range_cases() -> Vec<(EtfTerm, EtfTerm, EtfTerm, bool)> {
+    let p59 = etf_power_of_two(59, false);
+    let n59 = etf_power_of_two(59, true);
+    let p80 = etf_power_of_two(80, false);
+    let n80 = etf_power_of_two(80, true);
+    let max = etf_max_bignum(false);
+    let negative_max = etf_max_bignum(true);
+    vec![
+        (etf_integer(0), etf_integer(0), etf_integer(0), true),
+        (etf_integer(5), etf_integer(5), etf_integer(9), true),
+        (etf_integer(9), etf_integer(5), etf_integer(9), true),
+        (etf_integer(4), etf_integer(5), etf_integer(9), false),
+        (etf_integer(10), etf_integer(5), etf_integer(9), false),
+        (etf_integer(5), etf_integer(9), etf_integer(5), false),
+        (etf_integer(-5), etf_integer(-10), etf_integer(-1), true),
+        (etf_integer(-11), etf_integer(-10), etf_integer(-1), false),
+        (p59.clone(), p59, p80.clone(), true),
+        (n59.clone(), n80.clone(), n59, true),
+        (p80.clone(), n80.clone(), p80.clone(), true),
+        (n80.clone(), n80.clone(), p80.clone(), true),
+        (etf_integer(0), n80.clone(), p80.clone(), true),
+        (
+            etf_power_of_two(100, false),
+            n80.clone(),
+            p80.clone(),
+            false,
+        ),
+        (etf_float(5.0), n80.clone(), p80.clone(), false),
+        (compound_non_integer(), n80, p80, false),
+        (max.clone(), negative_max.clone(), max.clone(), true),
+        (
+            negative_max.clone(),
+            negative_max.clone(),
+            max.clone(),
+            true,
+        ),
+        (max.clone(), max.clone(), max, true),
+        (
+            negative_max.clone(),
+            negative_max.clone(),
+            negative_max,
+            true,
+        ),
+    ]
+}
+
+fn is_integer_range_badarg_cases() -> Vec<(EtfTerm, EtfTerm, EtfTerm)> {
+    let compound = compound_non_integer();
+    vec![
+        (etf_integer(5), etf_atom("bad_lower"), etf_integer(10)),
+        (etf_integer(5), etf_integer(0), etf_float(10.0)),
+        (
+            compound.clone(),
+            etf_atom("bad_lower"),
+            etf_power_of_two(80, false),
+        ),
+        (
+            compound,
+            etf_power_of_two(80, true),
+            etf_list(vec![etf_atom("bad_upper")]),
+        ),
+    ]
+}
+
+fn is_integer_range_guard_cases() -> Vec<(EtfTerm, EtfTerm, EtfTerm, bool)> {
+    let compound = compound_non_integer();
+    vec![
+        (etf_integer(5), etf_integer(0), etf_integer(10), true),
+        (
+            etf_power_of_two(59, false),
+            etf_power_of_two(59, false),
+            etf_power_of_two(80, false),
+            true,
+        ),
+        (
+            etf_power_of_two(80, true),
+            etf_power_of_two(80, true),
+            etf_power_of_two(59, true),
+            true,
+        ),
+        (etf_integer(11), etf_integer(0), etf_integer(10), false),
+        (
+            compound.clone(),
+            etf_power_of_two(80, true),
+            etf_power_of_two(80, false),
+            false,
+        ),
+        (etf_integer(5), etf_integer(10), etf_integer(0), false),
+        (
+            compound.clone(),
+            etf_atom("bad_lower"),
+            etf_power_of_two(80, false),
+            false,
+        ),
+        (
+            compound,
+            etf_power_of_two(80, true),
+            etf_atom("bad_upper"),
+            false,
+        ),
+    ]
+}
+
+fn expected_is_integer_range_badarg(value: EtfTerm, lower: EtfTerm, upper: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("badarg"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("is_integer"),
+            value,
+            lower,
+            upper,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn expected_is_integer_range_rows() -> EtfTerm {
+    let mut rows = is_integer_range_cases()
+        .into_iter()
+        .map(|(_, _, _, in_range)| etf_ok(etf_atom(if in_range { "true" } else { "false" })))
+        .collect::<Vec<_>>();
+    rows.extend(
+        is_integer_range_badarg_cases()
+            .into_iter()
+            .map(|(value, lower, upper)| expected_is_integer_range_badarg(value, lower, upper)),
+    );
+    rows.extend(
+        is_integer_range_guard_cases()
+            .into_iter()
+            .map(|(_, _, _, in_range)| {
+                etf_atom(if in_range { "in_range" } else { "out_of_range" })
+            }),
+    );
+    etf_list(rows)
 }
 
 fn max_length_atom() -> EtfTerm {
@@ -2774,6 +2922,62 @@ fn run_is_integer_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
+fn run_is_integer_range_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{beam_file,inet_db,_,_,_,ShippedFunctions}} = \
+             beam_disasm:file(code:which(inet_db)), \
+         [ShippedInstructions] = \
+             [Instructions || {{function,crypto_rand_range,1,_,Instructions}} \
+                              <- ShippedFunctions], \
+         [ok] = [ok || {{bif,is_integer,{{f,0}},Args,_}} <- ShippedInstructions, \
+                        length(Args) =:= 3], \
+         {{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         P59 = 1 bsl 59, P80 = 1 bsl 80, P100 = 1 bsl 100, \
+         Max = erlang:system_info(max_integer), Compound = {{not_integer,{{nested,42}}}}, \
+         Cases = [{{0,0,0}}, {{5,5,9}}, {{9,5,9}}, {{4,5,9}}, {{10,5,9}}, \
+                  {{5,9,5}}, {{-5,-10,-1}}, {{-11,-10,-1}}, \
+                  {{P59,P59,P80}}, {{-P59,-P80,-P59}}, \
+                  {{P80,-P80,P80}}, {{-P80,-P80,P80}}, {{0,-P80,P80}}, \
+                  {{P100,-P80,P80}}, {{5.0,-P80,P80}}, {{Compound,-P80,P80}}, \
+                  {{Max,-Max,Max}}, {{-Max,-Max,Max}}, {{Max,Max,Max}}, \
+                  {{-Max,-Max,-Max}}], \
+         BadCases = [{{5,bad_lower,10}}, {{5,0,10.0}}, \
+                     {{Compound,bad_lower,P80}}, \
+                     {{Compound,-P80,[bad_upper]}}], \
+         GuardCases = [{{5,0,10}}, {{P59,P59,P80}}, {{-P80,-P80,-P59}}, \
+                       {{11,0,10}}, {{Compound,-P80,P80}}, {{5,10,0}}, \
+                       {{Compound,bad_lower,P80}}, {{Compound,-P80,bad_upper}}], \
+         Result = [map_ops_test:is_integer_range_result(V,L,U) \
+                   || {{V,L,U}} <- Cases ++ BadCases] ++ \
+                  [map_ops_test:is_integer_range_guard(V,L,U) \
+                   || {{V,L,U}} <- GuardCases], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP is_integer/3 oracle");
+    assert!(
+        output.status.success(),
+        "OTP is_integer/3 oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP is_integer/3 oracle emits one ETF list"),
+    )
+}
+
 fn run_is_atom_pinned_otp() -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -4380,6 +4584,65 @@ fn default_is_integer_matches_pinned_otp_for_value_and_guard_routes() {
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
+fn default_is_integer_range_matches_pinned_otp_for_bounds_badarg_and_guards() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("is_integer/3 argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
+        let args = args.iter().map(to_dream).collect::<Vec<_>>();
+        let value = run_default(harness, FIXTURE, function, &args);
+        dreamvm_etf::dream_to_etf(&value).expect("default is_integer/3 result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let mut actual = is_integer_range_cases()
+        .into_iter()
+        .map(|(value, lower, upper, _)| {
+            run(
+                &mut harness,
+                "is_integer_range_result",
+                &[value, lower, upper],
+            )
+        })
+        .collect::<Vec<_>>();
+    actual.extend(
+        is_integer_range_badarg_cases()
+            .into_iter()
+            .map(|(value, lower, upper)| {
+                run(
+                    &mut harness,
+                    "is_integer_range_result",
+                    &[value, lower, upper],
+                )
+            }),
+    );
+    actual.extend(
+        is_integer_range_guard_cases()
+            .into_iter()
+            .map(|(value, lower, upper, _)| {
+                run(
+                    &mut harness,
+                    "is_integer_range_guard",
+                    &[value, lower, upper],
+                )
+            }),
+    );
+
+    let expected = expected_is_integer_range_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_is_integer_range_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; is_integer/3 oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
 fn default_is_atom_matches_pinned_otp_for_value_and_guard_routes() {
     fn to_dream(value: &EtfTerm) -> Term {
         dreamvm_etf::etf_to_dream_unindexed(value).expect("is_atom argument is a DREAM term")
@@ -5877,6 +6140,9 @@ impl Scenario {
         let is_integer = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("is_integer"), 1)
             .expect("selected is_integer/1 provider");
+        let is_integer_range = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("is_integer"), 3)
+            .expect("selected is_integer/3 provider");
         let is_atom = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("is_atom"), 1)
             .expect("selected is_atom/1 provider");
@@ -6063,6 +6329,28 @@ impl Scenario {
                             if *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "is_integer_guard/1 must retain its separate IsInteger fail-label route",
+            );
+            assert!(
+                function_body(&module, "is_integer_range_result", 3)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::Bif3 { bif, fail, .. }
+                            if *bif == is_integer_range
+                                && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "is_integer_range_result/3 must retain inet_db's fixed non-GC Bif3 value route",
+            );
+            assert!(
+                function_body(&module, "is_integer_range_guard", 3)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::Bif3 { bif, fail, .. }
+                            if *bif == is_integer_range
+                                && *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "is_integer_range_guard/3 must retain its Bif3 fail-label route",
             );
             assert!(
                 function_body(&module, "is_atom_result", 1)
@@ -6940,6 +7228,40 @@ fn selected_is_integer_matches_pinned_otp_for_value_and_guard_routes() {
     assert_eq!(etf_list(actual), expected);
     let Some(pinned) = run_is_integer_pinned_otp() else {
         eprintln!("pinned OTP unavailable; is_integer oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_is_integer_range_matches_pinned_otp_for_bounds_badarg_and_guards() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let mut actual = is_integer_range_cases()
+        .into_iter()
+        .map(|(value, lower, upper, _)| {
+            scenario.run_etf("is_integer_range_result", vec![value, lower, upper])
+        })
+        .collect::<Vec<_>>();
+    actual.extend(
+        is_integer_range_badarg_cases()
+            .into_iter()
+            .map(|(value, lower, upper)| {
+                scenario.run_etf("is_integer_range_result", vec![value, lower, upper])
+            }),
+    );
+    actual.extend(
+        is_integer_range_guard_cases()
+            .into_iter()
+            .map(|(value, lower, upper, _)| {
+                scenario.run_etf("is_integer_range_guard", vec![value, lower, upper])
+            }),
+    );
+
+    let expected = expected_is_integer_range_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_is_integer_range_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; is_integer/3 oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);

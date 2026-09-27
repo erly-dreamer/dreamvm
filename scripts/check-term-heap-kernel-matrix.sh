@@ -305,6 +305,18 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration \
     --test selected_bif_provider_inventory
 require_and_run_exact_test \
+    selected_is_integer_range_oracle \
+    selected_is_integer_range_matches_pinned_otp_for_bounds_badarg_and_guards \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_get_map_elements_oracle
+require_and_run_exact_test \
+    selected_is_integer_range_composed_inventory \
+    selected_is_integer_range_is_public_stateless_cost_two_provider \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_bif_provider_inventory
+require_and_run_exact_test \
     selected_is_atom_oracle \
     selected_is_atom_matches_pinned_otp_for_value_and_guard_routes \
     cargo test -p dreamvm-sched --no-default-features \

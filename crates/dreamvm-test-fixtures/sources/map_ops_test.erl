@@ -36,6 +36,8 @@
     or_guard/3,
     is_integer_result/1,
     is_integer_guard/1,
+    is_integer_range_result/3,
+    is_integer_range_guard/3,
     is_atom_result/1,
     is_atom_guard/1,
     is_boolean_result/1,
@@ -432,6 +434,33 @@ is_integer_result(Value) ->
 
 is_integer_guard(Value) when is_integer(Value) -> integer;
 is_integer_guard(_) -> not_integer.
+
+%% OTP 29's range predicate is a real non-GC Bif3. Its bounds are validated
+%% before Value, so a noninteger Value still raises when either bound is bad.
+%% The guarded form keeps the same Bif3 behind a nonzero fail label.
+is_integer_range_result(Value, Lower, Upper) ->
+    try erlang:is_integer(Value, Lower, Upper) of
+        InRange -> {ok, InRange}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [SeenValue, SeenLower, SeenUpper],
+                  [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        SeenValue,
+                        SeenLower,
+                        SeenUpper,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+is_integer_range_guard(Value, Lower, Upper)
+  when erlang:is_integer(Value, Lower, Upper) -> in_range;
+is_integer_range_guard(_, _, _) -> out_of_range.
 
 %% Keep the value-producing is_atom/1 form as a real fixed Bif1. The
 %% separate guarded clause must remain the IsAtom test opcode. Both routes

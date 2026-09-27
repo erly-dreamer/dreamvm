@@ -433,8 +433,9 @@ pub fn bif_is_bitstring(term: Term) -> Result<Term, Exception> {
 ///
 /// Raises `error:badarg` if `LB` or `UB` is not an integer.
 ///
-/// OTP source: `erts/preloaded/src/erlang.erl` `is_integer/3` (OTP 29.0).
+/// OTP source: `erts/emulator/beam/erl_bif_guard.c::is_integer_3` (OTP 29.0).
 /// OTP spec: `is_integer(Term, LB, UB) -> boolean() when LB, UB :: integer()`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_integer", arity = 3, cost = 2)]
 pub fn bif_is_integer_3(term: Term, lb: Term, ub: Term) -> Result<Term, Exception> {
     // LB and UB must be integers; raise badarg if not.
@@ -463,10 +464,182 @@ pub fn bif_is_integer_3(term: Term, lb: Term, ub: Term) -> Result<Term, Exceptio
     Ok(bool_term(ge_lb && le_ub))
 }
 
+/// Selected lexical `erlang:is_integer/3` implementation.
+///
+/// OTP validates the lower and upper bounds in that order before inspecting
+/// the candidate value. Exact integer comparisons borrow the rooted operands
+/// directly, so arbitrary-precision integers are never copied into an owned
+/// compatibility representation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_integer", arity = 3, cost = 2)]
+pub fn bif_is_integer_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let bounds_are_integers = match args.with_term_ref_pair(
+        1,
+        2,
+        |lower, upper| -> Result<bool, RegionSetTermProjectionRejection> {
+            if lower.class()? != LexicalTermClass::Integer {
+                return Ok(false);
+            }
+            Ok(upper.class()? == LexicalTermClass::Integer)
+        },
+    ) {
+        Ok(Ok(bounds_are_integers)) => bounds_are_integers,
+        Ok(Err(rejection)) => {
+            return selected_is_integer_3_exception(
+                call,
+                selected_is_integer_3_projection_exception(rejection),
+            );
+        }
+        Err(rejection) => {
+            return selected_is_integer_3_exception(
+                call,
+                selected_is_integer_3_access_exception(rejection),
+            );
+        }
+    };
+    if !bounds_are_integers {
+        return selected_is_integer_3_exception(call, ExceptionSpec::Badarg);
+    }
+
+    let term_is_integer = match args.with_term_ref(0, |term| term.class()) {
+        Ok(Ok(class)) => class == LexicalTermClass::Integer,
+        Ok(Err(rejection)) => {
+            return selected_is_integer_3_exception(
+                call,
+                selected_is_integer_3_projection_exception(rejection),
+            );
+        }
+        Err(rejection) => {
+            return selected_is_integer_3_exception(
+                call,
+                selected_is_integer_3_access_exception(rejection),
+            );
+        }
+    };
+    if !term_is_integer {
+        return selected_is_integer_3_return_bool(call, args, false);
+    }
+
+    let lower_order = match args.with_term_ref_pair(1, 0, |lower, term| lower.total_cmp(term)) {
+        Ok(Ok(order)) => order,
+        Ok(Err(rejection)) => {
+            return selected_is_integer_3_exception(
+                call,
+                selected_is_integer_3_projection_exception(rejection),
+            );
+        }
+        Err(rejection) => {
+            return selected_is_integer_3_exception(
+                call,
+                selected_is_integer_3_access_exception(rejection),
+            );
+        }
+    };
+    if !matches!(
+        lower_order,
+        std::cmp::Ordering::Less | std::cmp::Ordering::Equal
+    ) {
+        return selected_is_integer_3_return_bool(call, args, false);
+    }
+
+    let upper_order = match args.with_term_ref_pair(0, 2, |term, upper| term.total_cmp(upper)) {
+        Ok(Ok(order)) => order,
+        Ok(Err(rejection)) => {
+            return selected_is_integer_3_exception(
+                call,
+                selected_is_integer_3_projection_exception(rejection),
+            );
+        }
+        Err(rejection) => {
+            return selected_is_integer_3_exception(
+                call,
+                selected_is_integer_3_access_exception(rejection),
+            );
+        }
+    };
+    selected_is_integer_3_return_bool(
+        call,
+        args,
+        matches!(
+            upper_order,
+            std::cmp::Ordering::Less | std::cmp::Ordering::Equal
+        ),
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_integer_3_projection_exception(
+    rejection: RegionSetTermProjectionRejection,
+) -> ExceptionSpec {
+    match rejection {
+        RegionSetTermProjectionRejection::Allocation => ExceptionSpec::SystemLimit,
+        RegionSetTermProjectionRejection::OwnerStorageMalformed
+        | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+        | RegionSetTermProjectionRejection::TraversalControlMismatch => ExceptionSpec::RustPanic,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_integer_3_access_exception(rejection: BifArgAccessRejection) -> ExceptionSpec {
+    match rejection {
+        BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation) => {
+            ExceptionSpec::SystemLimit
+        }
+        BifArgAccessRejection::OutOfRange { .. }
+        | BifArgAccessRejection::Resident(_)
+        | BifArgAccessRejection::Projection(_)
+        | BifArgAccessRejection::BackendInvariant => ExceptionSpec::RustPanic,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_integer_3_return_bool<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    value: bool,
+) -> NativeOutcome<'call> {
+    match call.return_bool(args, value) {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_is_integer_3_install_failure(call, failure),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_integer_3_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_is_integer_3_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_integer_3_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected is_integer/3 terminal leaves the exception terminal available")
+}
+
 /// Compare two integer `Term` values for the is_integer/3 range check.
 ///
 /// Both `a` and `b` are guaranteed to be integers (Int or BigInt) by the
 /// caller. The Repr::BigInt path uses `num_bigint::BigInt` ordering.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn compare_terms_for_range(a: &Term, b: &Term) -> std::cmp::Ordering {
     use dreamvm_term::ReprView;
     match (a.view(), b.view()) {
