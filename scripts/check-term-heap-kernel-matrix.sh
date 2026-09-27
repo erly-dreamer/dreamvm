@@ -360,6 +360,21 @@ cargo test -p dreamvm-bif-erlang --no-default-features \
     --features term-heap-kernel-migration \
     --test selected_is_list_source_guard
 require_and_run_exact_test \
+    selected_is_record_oracle \
+    selected_is_record_two_and_three_match_pinned_otp_for_tuple_native_and_badarg_routes \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_get_map_elements_oracle
+require_and_run_exact_test \
+    selected_is_record_composed_inventory \
+    selected_is_record_two_and_three_are_public_stateless_cost_one_providers \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_bif_provider_inventory
+cargo test -p dreamvm-bif-erlang --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_is_record_source_guard
+require_and_run_exact_test \
     selected_is_binary_oracle \
     selected_is_binary_matches_pinned_otp_for_alignment_subbinaries_and_guards \
     cargo test -p dreamvm-sched --no-default-features \

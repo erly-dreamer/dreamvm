@@ -1133,10 +1133,11 @@ instruction_count = 7
 [[fixtures]]
 fixture = "native_records"
 module = "native_records"
-attributes = "l(t(a(vsn),l(i(FCB9F8B1D458081601BAADD691D3CB59))))"
+attributes = "l(t(a(vsn),l(i(A6D5210739FAE832FD459EC1852E4787))))"
 compile_info = "l(t(a(version),l(i(31),i(30),i(2E),i(30),i(2E),i(33))))"
 literals = [
   "t(a(not_a),a(record))",
+  "t(a(selected_record))",
   "t(a(a),a(b),a(c))",
   "t(a(native_records),a(pt3))",
   "t(a(native_records),a(mand))",
@@ -1203,17 +1204,22 @@ arity = 1
 [[fixtures.locals]]
 name = "-gc_stress/1-lc$^0/1-0-"
 arity = 1
-entry = 85
+entry = 91
 
 [[fixtures.locals]]
 name = "-gc_stress/1-lc$^1/1-1-"
 arity = 1
-entry = 81
+entry = 87
 
 [[fixtures.locals]]
 name = "-gc_stress/1-lc$^2/1-2-"
 arity = 1
-entry = 76
+entry = 82
+
+[[fixtures.locals]]
+name = "capture_is_record_size"
+arity = 1
+entry = 30
 
 [[fixtures.locals]]
 name = "id"
@@ -1228,12 +1234,12 @@ entry = 18
 [[fixtures.locals]]
 name = "pick"
 arity = 1
-entry = 28
+entry = 34
 
 [[fixtures.exports]]
 name = "accessible"
 arity = 1
-entry = 35
+entry = 41
 
 [[fixtures.exports]]
 name = "defaults"
@@ -1243,42 +1249,47 @@ entry = 7
 [[fixtures.exports]]
 name = "err_badfield_create"
 arity = 0
-entry = 47
+entry = 53
 
 [[fixtures.exports]]
 name = "err_badfield_read"
 arity = 0
-entry = 56
+entry = 62
 
 [[fixtures.exports]]
 name = "err_badfield_update"
 arity = 1
-entry = 51
+entry = 57
 
 [[fixtures.exports]]
 name = "err_badrecord_read"
 arity = 1
-entry = 60
+entry = 66
 
 [[fixtures.exports]]
 name = "err_badrecord_update"
 arity = 1
-entry = 64
+entry = 70
 
 [[fixtures.exports]]
 name = "err_novalue"
 arity = 0
-entry = 43
+entry = 49
 
 [[fixtures.exports]]
 name = "ext_mk_get"
 arity = 2
-entry = 33
+entry = 39
 
 [[fixtures.exports]]
 name = "gc_stress"
 arity = 1
-entry = 70
+entry = 76
+
+[[fixtures.exports]]
+name = "is_record_small_boundaries"
+arity = 0
+entry = 28
 
 [[fixtures.exports]]
 name = "isrec1"
@@ -1303,12 +1314,12 @@ entry = 4
 [[fixtures.exports]]
 name = "module_info"
 arity = 0
-entry = 72
+entry = 78
 
 [[fixtures.exports]]
 name = "module_info"
 arity = 1
-entry = 74
+entry = 80
 
 [[fixtures.exports]]
 name = "rname"
@@ -1375,93 +1386,105 @@ entry = 26
 instruction_count = 16
 
 [[fixtures.functions]]
+name = "is_record_small_boundaries"
+arity = 0
+entry = 28
+instruction_count = 28
+
+[[fixtures.functions]]
+name = "capture_is_record_size"
+arity = 1
+entry = 30
+instruction_count = 47
+
+[[fixtures.functions]]
 name = "pick"
 arity = 1
-entry = 28
+entry = 34
 instruction_count = 16
 
 [[fixtures.functions]]
 name = "ext_mk_get"
 arity = 2
-entry = 33
+entry = 39
 instruction_count = 19
 
 [[fixtures.functions]]
 name = "accessible"
 arity = 1
-entry = 35
+entry = 41
 instruction_count = 43
 
 [[fixtures.functions]]
 name = "err_novalue"
 arity = 0
-entry = 43
+entry = 49
 instruction_count = 23
 
 [[fixtures.functions]]
 name = "err_badfield_create"
 arity = 0
-entry = 47
+entry = 53
 instruction_count = 23
 
 [[fixtures.functions]]
 name = "err_badfield_update"
 arity = 1
-entry = 51
+entry = 57
 instruction_count = 29
 
 [[fixtures.functions]]
 name = "err_badfield_read"
 arity = 0
-entry = 56
+entry = 62
 instruction_count = 23
 
 [[fixtures.functions]]
 name = "err_badrecord_read"
 arity = 1
-entry = 60
+entry = 66
 instruction_count = 24
 
 [[fixtures.functions]]
 name = "err_badrecord_update"
 arity = 1
-entry = 64
+entry = 70
 instruction_count = 33
 
 [[fixtures.functions]]
 name = "gc_stress"
 arity = 1
-entry = 70
+entry = 76
 instruction_count = 33
 
 [[fixtures.functions]]
 name = "module_info"
 arity = 0
-entry = 72
+entry = 78
 instruction_count = 6
 
 [[fixtures.functions]]
 name = "module_info"
 arity = 1
-entry = 74
+entry = 80
 instruction_count = 7
 
 [[fixtures.functions]]
 name = "-gc_stress/1-lc$^2/1-2-"
 arity = 1
-entry = 76
+entry = 82
 instruction_count = 25
 
 [[fixtures.functions]]
 name = "-gc_stress/1-lc$^1/1-1-"
 arity = 1
-entry = 81
+entry = 87
 instruction_count = 21
 
 [[fixtures.functions]]
 name = "-gc_stress/1-lc$^0/1-0-"
 arity = 1
-entry = 85
+entry = 91
 instruction_count = 22
 
 # A compiler-emitted -on_load entry.

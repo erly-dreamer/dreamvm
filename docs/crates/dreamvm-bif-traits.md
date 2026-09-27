@@ -140,9 +140,10 @@ for<'call> fn(&mut NativeCall<'call>, BifArgs<'call>)
 It can lend owner-joined lower views only through higher-ranked visitors and
 cannot return a word, owner, slot, or storage projection. A body projects
 individual arguments as copyable, non-`Send`, non-`Sync` `TermRef` handles.
-The handle exposes canonical atom, owned numeric and binary-string
-observations, total order, small, nil, equality, hash, tuple, and cons
-operations, never an execution word or atom registry index. Its
+The handle exposes canonical atom and native-record module/name identities,
+owned numeric and binary-string observations, total order, small, nil,
+equality, hash, tuple, and cons operations, never an execution word or atom
+registry index. Its
 `with_binary_bytes` and `with_binary_window` methods lend byte-aligned leased
 storage through higher-ranked callbacks and use bounded call-local fallback
 storage for inline packed binaries. Partial bitstrings, match contexts, and

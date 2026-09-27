@@ -182,6 +182,18 @@ fn fixture_bif_table() -> BifTable {
             .is_some(),
         "selected is_list proof must use the production provider, not the fixture fallback",
     );
+    for arity in [2, 3] {
+        assert!(
+            table
+                .resolve_bif(
+                    &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                    &Atom::from_utf8(b"is_record").expect("is_record atom"),
+                    arity,
+                )
+                .is_some(),
+            "selected is_record/{arity} proof must use the production provider, not the fixture fallback",
+        );
+    }
     assert!(
         table
             .resolve_bif(
@@ -502,6 +514,77 @@ fn expected_is_record_small_boundary_rows() -> EtfTerm {
         etf_ok(etf_atom("false")),
         expected_is_record_small_boundary_badarg(etf_power_of_two(59, false)),
         expected_is_record_small_boundary_badarg(etf_negative_power_of_two_plus_low(59, 1)),
+    ])
+}
+
+fn expected_is_record_two_badarg(subject: EtfTerm, tag: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("badarg"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("is_record"),
+            subject,
+            tag,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn expected_is_record_three_badarg(subject: EtfTerm, tag: EtfTerm, third: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("badarg"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("is_record"),
+            subject,
+            tag,
+            third,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn expected_is_record_rows() -> EtfTerm {
+    let weak = EtfTerm::Tuple(vec![etf_atom("selected_tuple")]);
+    let exact = EtfTerm::Tuple(vec![
+        etf_atom("selected_tuple"),
+        EtfTerm::Tuple(vec![etf_atom("nested"), etf_integer(42)]),
+    ]);
+    let invalid_tag_two = EtfTerm::Tuple(vec![etf_atom("not_an_atom"), etf_integer(2)]);
+    let invalid_tag_three = EtfTerm::Tuple(vec![etf_atom("not_an_atom"), etf_integer(3)]);
+    let invalid_third = EtfTerm::Tuple(vec![etf_atom("invalid_size"), etf_integer(3)]);
+    etf_list(vec![
+        etf_ok(etf_atom("true")),
+        etf_ok(etf_atom("true")),
+        etf_ok(etf_atom("false")),
+        etf_ok(etf_atom("true")),
+        etf_ok(etf_atom("false")),
+        etf_ok(etf_atom("true")),
+        etf_ok(etf_atom("false")),
+        etf_ok(etf_atom("true")),
+        etf_ok(etf_atom("false")),
+        expected_is_record_two_badarg(weak, invalid_tag_two),
+        expected_is_record_three_badarg(exact.clone(), invalid_tag_three.clone(), etf_integer(2)),
+        expected_is_record_three_badarg(
+            exact.clone(),
+            etf_atom("selected_tuple"),
+            invalid_third.clone(),
+        ),
+        expected_is_record_three_badarg(exact.clone(), invalid_tag_three, invalid_third),
+        etf_ok(etf_atom("false")),
+        etf_ok(etf_atom("false")),
+        expected_is_record_three_badarg(
+            exact.clone(),
+            etf_atom("selected_tuple"),
+            etf_power_of_two(59, false),
+        ),
+        expected_is_record_three_badarg(
+            exact,
+            etf_atom("selected_tuple"),
+            etf_negative_power_of_two_plus_low(59, 1),
+        ),
     ])
 }
 
@@ -5492,6 +5575,59 @@ fn run_is_record_small_boundaries_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
+fn assert_pinned_erl_eval_is_record_routes(erl: &std::path::Path) {
+    let eval = "{beam_file,erl_eval,_,_,_,Functions} = beam_disasm:file(code:which(erl_eval)), \
+         [Code] = [Body || {function,expr,6,_,Body} <- Functions], \
+         true = lists:any(fun({bif,is_record,{f,0},[_,_],_}) -> true; \
+                             (_) -> false \
+                          end, Code), \
+         true = lists:any(fun({call_ext,3,{extfunc,erlang,is_record,3}}) -> true; \
+                             (_) -> false \
+                          end, Code), \
+         halt().";
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval", eval])
+        .output()
+        .expect("disassemble pinned erl_eval is_record routes");
+    assert!(
+        output.status.success(),
+        "pinned erl_eval lost its Bif2 or CallExt3 is_record route: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+fn run_is_record_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    assert_pinned_erl_eval_is_record_routes(&erl);
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         Result = map_ops_test:is_record_cases(), \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP is_record/2,3 oracle");
+    assert!(
+        output.status.success(),
+        "OTP is_record/2,3 oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP is_record/2,3 oracle emits one ETF list"),
+    )
+}
+
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
 fn default_is_record_three_rejects_dream_inline_values_outside_otp_small_range() {
@@ -5534,6 +5670,30 @@ fn default_is_record_three_rejects_dream_inline_values_outside_otp_small_range()
     );
     let actual = dreamvm_etf::dream_to_etf(&actual)
         .expect("default is_record/3 boundary result is ETF-portable");
+    assert_eq!(actual, pinned);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_is_record_two_and_three_match_pinned_otp_for_tuple_native_and_badarg_routes() {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
+        .expect("parse map_ops_test fixture");
+    let bif_table = BifTable::new();
+    let module = lower(&repr, &bif_table).expect("lower map_ops_test fixture");
+    assert_is_record_fixture_routes(&module, &bif_table);
+
+    let expected = expected_is_record_rows();
+    let pinned = run_is_record_pinned_otp()
+        .expect("the pinned OTP is required for the is_record/2,3 oracle");
+    assert_eq!(pinned, expected);
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let actual = run_default(&mut harness, FIXTURE, "is_record_cases", &[]);
+    let actual =
+        dreamvm_etf::dream_to_etf(&actual).expect("default is_record/2,3 result is ETF-portable");
     assert_eq!(actual, pinned);
 }
 
@@ -8126,6 +8286,38 @@ fn function_body<'module>(
     &module.instructions[start..end]
 }
 
+fn assert_is_record_fixture_routes(module: &DreamModule, bif_table: &BifTable) {
+    let is_record_two = bif_table
+        .resolve_bif(&Atom::known("erlang"), &Atom::known("is_record"), 2)
+        .expect("erlang:is_record/2 provider");
+    let is_record_three = bif_table
+        .resolve_bif(&Atom::known("erlang"), &Atom::known("is_record"), 3)
+        .expect("erlang:is_record/3 provider");
+    assert!(
+        function_body(module, "is_record_2_result", 2)
+            .iter()
+            .any(|instruction| matches!(
+                instruction,
+                Instruction::Bif2 { bif, fail, .. }
+                    if *bif == is_record_two && *fail == dreamvm_ir::Label::NO_FAIL
+            )),
+        "is_record_2_result/2 must retain erl_eval's non-GC Bif2 value route",
+    );
+    assert!(
+        function_body(module, "is_record_3_result", 3)
+            .iter()
+            .any(|instruction| matches!(
+                instruction,
+                Instruction::CallExt { arity: 3, dest }
+                    if dest.arity == 3
+                        && dest.bif_ref() == Some(is_record_three)
+                        && module.atom(dest.module).is_some_and(|atom| atom.as_str() == "erlang")
+                        && module.atom(dest.function).is_some_and(|atom| atom.as_str() == "is_record")
+            )),
+        "is_record_3_result/3 must retain erl_eval's CallExt3 value route",
+    );
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 struct Scenario {
     scheduler: Scheduler,
@@ -8239,6 +8431,7 @@ impl Scenario {
             .expect("selected map_get/2 provider");
         let module: DreamModule = lower(&repr, &bif_table).expect("lower map fixture");
         if fixture == FIXTURE {
+            assert_is_record_fixture_routes(&module, &bif_table);
             assert!(
                 function_body(&module, "hd_result", 1)
                     .iter()
@@ -9708,6 +9901,18 @@ fn selected_is_list_matches_pinned_otp_for_nil_cons_and_guard_routes() {
         eprintln!("pinned OTP unavailable; is_list oracle excluded precisely");
         return;
     };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_is_record_two_and_three_match_pinned_otp_for_tuple_native_and_badarg_routes() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let actual = scenario.run_etf("is_record_cases", vec![]);
+    let expected = expected_is_record_rows();
+    assert_eq!(actual, expected);
+    let pinned = run_is_record_pinned_otp()
+        .expect("the pinned OTP is required for the selected is_record/2,3 oracle");
     assert_eq!(pinned, expected);
 }
 

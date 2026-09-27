@@ -53,6 +53,9 @@
     or_guard/3,
     is_list_result/1,
     is_list_guard/1,
+    is_record_cases/0,
+    is_record_2_result/2,
+    is_record_3_result/3,
     is_integer_result/1,
     is_integer_guard/1,
     is_function_arity_result/2,
@@ -118,6 +121,10 @@
     has_literal/1,
     preserve_on_miss/4
 ]).
+
+%% One local OTP 29 native record keeps both native arms observable without
+%% asking ETF to represent a VM-private native-record value.
+-record #selected_native{value=selected}.
 
 %% get_map_elements: destructure a map by key
 get_key(Map, Key) ->
@@ -581,6 +588,73 @@ is_list_result(Value) ->
 %% label, while preserving the same nil-or-cons rule as the value-producing BIF.
 is_list_guard(Value) when is_list(Value) -> list;
 is_list_guard(_) -> not_list.
+
+%% Keep the weak tuple-record and native-record name routes behind a dynamic
+%% tag so the compiler emits the real non-GC Bif2 used by erl_eval.
+is_record_2_result(Subject, Tag) ->
+    try erlang:is_record(Subject, id(Tag)) of
+        Result -> {ok, Result}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [SeenSubject, SeenTag], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        SeenSubject,
+                        SeenTag,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% A dynamic third operand keeps the tuple-size and native module/name arms on
+%% the real CallExt3 route used by erl_eval. The wrapper preserves all three
+%% original arguments and exact OTP error metadata on Badarg.
+is_record_3_result(Subject, TagOrModule, SizeOrName) ->
+    try erlang:is_record(Subject, id(TagOrModule), id(SizeOrName)) of
+        Result -> {ok, Result}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [SeenSubject, SeenTag, SeenThird],
+                  [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        SeenSubject,
+                        SeenTag,
+                        SeenThird,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% Return only ETF-portable observations. Native stays private to this module,
+%% while its /2 name and /3 module/name identities are tested by the BIFs.
+is_record_cases() ->
+    WeakTuple = {selected_tuple},
+    ExactTuple = {selected_tuple, {nested, 42}},
+    Native = #selected_native{},
+    [is_record_2_result(WeakTuple, selected_tuple),
+     is_record_2_result(ExactTuple, selected_tuple),
+     is_record_2_result({wrong_tuple}, selected_tuple),
+     is_record_3_result(ExactTuple, selected_tuple, 2),
+     is_record_3_result(ExactTuple, selected_tuple, 1),
+     is_record_2_result(Native, selected_native),
+     is_record_2_result(Native, other_native),
+     is_record_3_result(Native, ?MODULE, selected_native),
+     is_record_3_result(Native, other_module, selected_native),
+     is_record_2_result(WeakTuple, {not_an_atom, 2}),
+     is_record_3_result(ExactTuple, {not_an_atom, 3}, 2),
+     is_record_3_result(ExactTuple, selected_tuple, {invalid_size, 3}),
+     is_record_3_result(ExactTuple, {not_an_atom, 3}, {invalid_size, 3}),
+     is_record_3_result(ExactTuple, selected_tuple, (1 bsl 59) - 1),
+     is_record_3_result(ExactTuple, selected_tuple, -(1 bsl 59)),
+     is_record_3_result(ExactTuple, selected_tuple, 1 bsl 59),
+     is_record_3_result(ExactTuple, selected_tuple, -(1 bsl 59) - 1)].
 
 %% Keep the value-producing is_integer/1 form as a real fixed Bif1. The
 %% separate guarded clause must remain the IsInteger test opcode so the two

@@ -15,7 +15,7 @@
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome,
+    NativeOutcome, TermRef,
 };
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
@@ -24,6 +24,8 @@ use dreamvm_term::{
     LexicalFunctionArityArgument, LexicalTermClass, RegionSetTermBuildRejection,
     RegionSetTermProjectionRejection,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // Internal helper
@@ -952,18 +954,10 @@ const OTP_SMALL_MAX: i64 = (1_i64 << 59) - 1;
 /// Returns `true` if `Term` is a native record (OTP 29 records concept);
 /// `false` otherwise.
 ///
-/// OTP 29 introduced "native records" as a language extension. In the
-/// current DREAM implementation, native records have not yet been introduced
-/// into the runtime; the only record form in BEAM is the traditional tuple
-/// record `{RecordName, Field1, ...}`. There is no runtime tag that
-/// distinguishes a native record from any other tuple.
+/// Native records are a distinct runtime family; ordinary tuple records do
+/// not satisfy this unary predicate.
 ///
-/// DREAM returns `false` for all terms: no native records exist yet.
-/// This is BEAM-faithful for any `.beam` file compiled before OTP 29's
-/// native-record extension; the moment DREAM adds native-record support,
-/// this BIF must be updated.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_record_1` (line 279).
+/// OTP source: `erts/emulator/beam/erl_bif_op.c::is_record_1`.
 /// OTP spec: `is_record(Term) -> boolean() when Term :: term()`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 1, cost = 1)]
 pub fn bif_is_record_1(term: Term) -> Result<Term, Exception> {
@@ -979,19 +973,19 @@ pub fn bif_is_record_1(term: Term) -> Result<Term, Exception> {
 ///
 /// Raises `error:badarg` if `Tag` is not an atom. Returns `true` when `Term`
 /// is a tuple of arity >= 1 whose first element is exactly `Tag` (the "weak"
-/// tuple-record test: the record size cannot be verified); `false` otherwise.
-/// OTP's native-record arm (definition-name match) is omitted because DREAM
-/// has no native records -- see [`bif_is_record_1`].
+/// tuple-record test: the record size cannot be verified), or a native record
+/// whose definition name is `Tag`; `false` otherwise.
 ///
-/// The compiler usually expands `is_record/2` in guards to primitive tuple
-/// tests; the BIF form survives where that is impossible (dynamic record
-/// names). OTP 29's `erl_eval` calls it in guard position, which is what
-/// makes this registration load-bearing for the interactive shell.
+/// The compiler usually expands `is_record/2` to primitive tuple tests; the
+/// value-producing BIF form survives where that is impossible (dynamic record
+/// names). OTP 29's `erl_eval` uses that form, which makes this registration
+/// load-bearing for the interactive shell.
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_record_2` (line 293).
+/// OTP source: `erts/emulator/beam/erl_bif_op.c::is_record_2`.
 /// Verified against OTP 29.0.5 via `apply(erlang, is_record, [...])`:
 ///   {foo,1,2}/foo -> true; {foo}/foo -> true; {bar,1}/foo -> false;
 ///   {}/foo -> false; foo/foo -> false; Tag=42 -> badarg.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 2, cost = 1)]
 pub fn bif_is_record_2(term: Term, tag: Term) -> Result<Term, Exception> {
     use dreamvm_term::ReprView;
@@ -1010,28 +1004,60 @@ pub fn bif_is_record_2(term: Term, tag: Term) -> Result<Term, Exception> {
     Ok(bool_term(native_match))
 }
 
+/// Selected lexical `erlang:is_record/2` implementation.
+///
+/// OTP validates the tag atom before inspecting the subject. Tuple records
+/// use the weak arity-at-least-one leading-tag test; native records match only
+/// their canonical definition name.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 2, cost = 1)]
+pub fn bif_is_record_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let tag = match selected_is_record_tag(args) {
+        Ok(tag) => tag,
+        Err(exception) => return selected_is_record_exception(call, exception),
+    };
+    let matched = match selected_is_record_access(args.with_term_ref(0, |term| {
+        if term.tuple_arity()?.is_some() {
+            return selected_tuple_record_matches(term, &tag, None);
+        }
+        Ok(term
+            .native_record_identity()?
+            .is_some_and(|(_, name)| name == tag))
+    })) {
+        Ok(matched) => matched,
+        Err(exception) => return selected_is_record_exception(call, exception),
+    };
+    selected_is_record_return(call, args, matched)
+}
+
 // ---------------------------------------------------------------------------
 // erlang:is_record/3
 // ---------------------------------------------------------------------------
 
-/// `erlang:is_record(Term, Tag, SizeOrModule) -> boolean()`
+/// `erlang:is_record(Term, TagOrModule, SizeOrName) -> boolean()`
 ///
-/// Raises `error:badarg` if `Tag` is not an atom. The third argument selects
-/// the test:
+/// Raises `error:badarg` if `TagOrModule` is not an atom. The third argument
+/// selects the test:
 ///
 /// - small integer `Size`: tuple-record test -- `true` iff `Term` is a tuple
-///   of exactly `Size` elements whose first element is `Tag`. A negative
-///   `Size` returns `false` (no tuple has negative arity), not `badarg`.
-/// - atom `Module`: native-record test (OTP 29) -- always `false` in DREAM
-///   (no native records; see [`bif_is_record_1`]).
+///   of exactly `Size` elements whose first element is `TagOrModule`. A
+///   negative `Size` returns `false` (no tuple has negative arity), not
+///   `badarg`.
+/// - atom `Name`: native-record test (OTP 29) -- `true` iff `Term` is a native
+///   record whose defining module is `TagOrModule` and whose definition name
+///   is `Name`.
 /// - anything else (float, bignum, ...): `badarg`.
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_record_3` (line 325).
+/// OTP source: `erts/emulator/beam/erl_bif_op.c::is_record_3`.
 /// Verified against OTP 29.0.5 via `apply(erlang, is_record, [...])`:
 ///   {foo,1,2}/foo/3 -> true; {foo,1,2}/foo/2 -> false; {foo}/foo/1 -> true;
 ///   {foo,1}/foo/some_atom -> false; {foo,1}/foo/-1 -> false;
 ///   {foo,1}/foo/1.0 -> badarg; {foo,1}/foo/<bignum> -> badarg;
 ///   Tag=42 (with valid size) -> badarg.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 3, cost = 1)]
 pub fn bif_is_record_3(term: Term, tag: Term, size_or_module: Term) -> Result<Term, Exception> {
     use dreamvm_term::ReprView;
@@ -1058,6 +1084,153 @@ pub fn bif_is_record_3(term: Term, tag: Term, size_or_module: Term) -> Result<Te
         // OTP's `is_small` rejects bignums (and everything else) with badarg.
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedRecordThirdArgument {
+    NativeName(Atom),
+    TupleArity(i64),
+    Invalid,
+}
+
+/// Selected lexical `erlang:is_record/3` implementation.
+///
+/// OTP validates the tag first, then classifies the third argument, and only
+/// then inspects the subject. Atom selectors match native module and name;
+/// signed OTP-small selectors match tuple arity and leading tag.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 3, cost = 1)]
+pub fn bif_is_record_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let tag = match selected_is_record_tag(args) {
+        Ok(tag) => tag,
+        Err(exception) => return selected_is_record_exception(call, exception),
+    };
+    let selector = match selected_is_record_access(args.with_term_ref(2, |selector| {
+        if let Some(name) = selector.as_atom()? {
+            return Ok(SelectedRecordThirdArgument::NativeName(name));
+        }
+        Ok(match selector.as_small() {
+            Some(arity) if (OTP_SMALL_MIN..=OTP_SMALL_MAX).contains(&arity) => {
+                SelectedRecordThirdArgument::TupleArity(arity)
+            }
+            _ => SelectedRecordThirdArgument::Invalid,
+        })
+    })) {
+        Ok(SelectedRecordThirdArgument::Invalid) => {
+            return selected_is_record_exception(call, ExceptionSpec::Badarg);
+        }
+        Ok(selector) => selector,
+        Err(exception) => return selected_is_record_exception(call, exception),
+    };
+    let matched = match selected_is_record_access(args.with_term_ref(0, |term| {
+        match &selector {
+            SelectedRecordThirdArgument::NativeName(name) => Ok(term
+                .native_record_identity()?
+                .is_some_and(|(module, record_name)| module == tag && record_name == *name)),
+            SelectedRecordThirdArgument::TupleArity(arity) => {
+                let Ok(arity) = usize::try_from(*arity) else {
+                    return Ok(false);
+                };
+                selected_tuple_record_matches(term, &tag, Some(arity))
+            }
+            SelectedRecordThirdArgument::Invalid => unreachable!("invalid selector returned early"),
+        }
+    })) {
+        Ok(matched) => matched,
+        Err(exception) => return selected_is_record_exception(call, exception),
+    };
+    selected_is_record_return(call, args, matched)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_record_tag(args: BifArgs<'_>) -> Result<Atom, ExceptionSpec> {
+    selected_is_record_access(args.with_term_ref(1, |tag| tag.as_atom()))?
+        .ok_or(ExceptionSpec::Badarg)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tuple_record_matches(
+    term: TermRef<'_>,
+    tag: &Atom,
+    exact_arity: Option<usize>,
+) -> Result<bool, RegionSetTermProjectionRejection> {
+    let Some(arity) = term.tuple_arity()? else {
+        return Ok(false);
+    };
+    if arity == 0 || exact_arity.is_some_and(|exact| exact != arity) {
+        return Ok(false);
+    }
+    let Some(leading_tag) = term.with_tuple_element(0, |element| element.as_atom())? else {
+        return Ok(false);
+    };
+    Ok(leading_tag?.as_ref() == Some(tag))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_record_access<T>(
+    result: Result<Result<T, RegionSetTermProjectionRejection>, BifArgAccessRejection>,
+) -> Result<T, ExceptionSpec> {
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+            | RegionSetTermProjectionRejection::TraversalControlMismatch,
+        ))
+        | Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_record_return<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    matched: bool,
+) -> NativeOutcome<'call> {
+    match call.return_bool(args, matched) {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_is_record_install_failure(call, failure),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_record_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_is_record_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_record_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected is_record terminal leaves the exception terminal available")
 }
 
 #[cfg(test)]

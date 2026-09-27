@@ -49,6 +49,8 @@ fn final_selected_table_resolves_every_explicitly_anchored_provider_family() {
         ("erlang-is-integer-range", "erlang", "is_integer", 3),
         ("erlang-is-list", "erlang", "is_list", 1),
         ("erlang-is-map-key", "erlang", "is_map_key", 2),
+        ("erlang-is-record-2", "erlang", "is_record", 2),
+        ("erlang-is-record-3", "erlang", "is_record", 3),
         ("erlang-map-get", "erlang", "map_get", 2),
         ("erlang-map-size", "erlang", "map_size", 1),
         ("erlang-not", "erlang", "not", 1),
@@ -299,6 +301,34 @@ fn selected_is_list_is_public_stateless_cost_one_provider() {
         .expect("inspect selected erlang:is_list/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
     assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+}
+
+#[test]
+fn selected_is_record_two_and_three_are_public_stateless_cost_one_providers() {
+    let table = dreamvm::build_bif_table();
+    let mut providers = Vec::new();
+    for arity in [2, 3] {
+        let bif = table
+            .lookup("erlang", "is_record", arity)
+            .unwrap_or_else(|| panic!("selected erlang:is_record/{arity} provider"));
+        assert_eq!(
+            table.resolve_bif(&atom("erlang"), &atom("is_record"), arity),
+            Some(bif),
+        );
+        let entry = table
+            .entry_view(BifRef::new(bif.index()))
+            .unwrap_or_else(|| panic!("inspect selected erlang:is_record/{arity} registration"));
+        assert_eq!(entry.cost_model.constant(), Some(1));
+        assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+        providers.push(bif);
+    }
+    providers.sort_unstable_by_key(|bif| bif.index());
+    providers.dedup();
+    assert_eq!(
+        providers.len(),
+        2,
+        "the two public is_record MFAs must remain distinct",
+    );
 }
 
 #[test]

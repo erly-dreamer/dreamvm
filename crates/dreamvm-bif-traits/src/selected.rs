@@ -387,6 +387,22 @@ impl<'view> TermRef<'view> {
         self.joined.as_atom()
     }
 
+    /// Project the canonical module and name of one native record.
+    ///
+    /// Non-record values return `Ok(None)`. The result carries only cloned
+    /// atom identities and exposes no field, resident owner, or storage
+    /// coordinate.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed resident storage.
+    pub fn native_record_identity(
+        self,
+    ) -> Result<Option<(Atom, Atom)>, RegionSetTermProjectionRejection> {
+        self.joined
+            .with_native_record(|record| (record.module().clone(), record.name().clone()))
+    }
+
     /// Project one finite number into owned scalar vocabulary.
     ///
     /// # Errors
