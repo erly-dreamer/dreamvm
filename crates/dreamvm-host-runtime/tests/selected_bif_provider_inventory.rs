@@ -41,6 +41,7 @@ fn final_selected_table_resolves_every_explicitly_anchored_provider_family() {
         ("erlang-map-get", "erlang", "map_get", 2),
         ("erlang-map-size", "erlang", "map_size", 1),
         ("erlang-not", "erlang", "not", 1),
+        ("erlang-or", "erlang", "or", 2),
         ("erlang-rem", "erlang", "rem", 2),
         ("erlang-round", "erlang", "round", 1),
         ("erlang-tuple-size", "erlang", "tuple_size", 1),
@@ -202,6 +203,20 @@ fn selected_and_is_public_stateless_cost_one_provider() {
     let entry = table
         .entry_view(BifRef::new(and.index()))
         .expect("inspect selected erlang:and/2 registration");
+    assert_eq!(entry.cost_model.constant(), Some(1));
+    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+}
+
+#[test]
+fn selected_or_is_public_stateless_cost_one_provider() {
+    let table = dreamvm::build_bif_table();
+    let or = table
+        .lookup("erlang", "or", 2)
+        .expect("selected erlang:or/2 provider");
+    assert_eq!(table.resolve_bif(&atom("erlang"), &atom("or"), 2), Some(or),);
+    let entry = table
+        .entry_view(BifRef::new(or.index()))
+        .expect("inspect selected erlang:or/2 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
     assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
 }
